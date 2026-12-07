@@ -26,7 +26,10 @@
 #             selected=[] result=404 and the jobs on-device (reason=ees-404).
 #             Reverted after.
 #   load      SIGUSR1 to eas-local (--load 5): EAS-KPI-PATCH svcKpi.avlComp=5
-#             (200), then 2 jobs: EES-SEL selected=[eas-regional] result=201.
+#             (200), then 2 jobs: EES-SEL selected=[eas-regional] result=201 and
+#             the jobs ok on eas-regional.
+# On any exit, `main` captures every service's log and tears the stack down;
+# `preflight`, pass or fail, tears down what its `compose run` created.
 #
 # Images: nextgcore-rust/<nf>:$NEXTGCORE_TAG (the 6G profile's features, eesd and
 # smfd with demo-d443a-edge-budget), nextgsim-gnb:$NEXTGSIM_TAG and
@@ -35,7 +38,8 @@
 #
 # Environment:
 #   NEXTGCORE_DIR   nextgcore checkout (default: ../nextgcore beside this repo)
-#   NEXTGSIM_DIR    nextgsim checkout the UE mounts config/ from (default: this repo)
+#   NEXTGSIM_DIR    nextgsim checkout the UE mounts config/ from (default: this
+#                   repo; a relative path is taken from the caller's directory)
 #   NEXTGCORE_TAG, NEXTGSIM_TAG
 #                   the image tags (read by the compose file; default latest)
 #   DEMO_ARTEFACTS  where logs are captured (default /tmp/demo-artefacts)
@@ -53,8 +57,15 @@ case "$mode" in
     *) demo_fail "usage: $0 preflight|main"; exit 1 ;;
 esac
 
-NEXTGCORE_DIR="$(cd "${NEXTGCORE_DIR:-$here/../../../nextgcore}" && pwd)"
-export NEXTGSIM_DIR="${NEXTGSIM_DIR:-$(cd "$here/../.." && pwd)}"
+d="${NEXTGCORE_DIR:-$here/../../../nextgcore}"
+NEXTGCORE_DIR="$(cd "$d" && pwd)" || { demo_fail "NEXTGCORE_DIR=$d is not a directory"; exit 1; }
+# Absolute before the cd below: compose resolves a relative NEXTGSIM_DIR against
+# the compose file's directory, so the UE would mount nextgcore's docker/rust/config.
+d="${NEXTGSIM_DIR:-$here/../..}"
+NEXTGSIM_DIR="$(cd "$d" && pwd)" || { demo_fail "NEXTGSIM_DIR=$d is not a directory"; exit 1; }
+export NEXTGSIM_DIR
+[ -f "$NEXTGSIM_DIR/config/ue.yaml" ] \
+    || { demo_fail "no config/ue.yaml under NEXTGSIM_DIR=$NEXTGSIM_DIR (the UE mounts its config/)"; exit 1; }
 compose_dir="$NEXTGCORE_DIR/docker/rust"
 [ -f "$compose_dir/docker-compose.demo-d443a.yml" ] \
     || { demo_fail "no docker-compose.demo-d443a.yml under $compose_dir"; exit 1; }
@@ -82,16 +93,21 @@ preflight() {
 }
 
 if [ "$mode" = preflight ]; then
-    preflight
+    # `compose run` has created the project's networks and volumes by now, pass
+    # or fail: a leftover core network (172.23.0.0/24) blocks every other stack
+    # on that subnet.
+    rc=0
+    preflight || rc=$?
     demo_compose down -v --remove-orphans >/dev/null 2>&1 || true
-    exit 0
+    exit "$rc"
 fi
 
+# Every service's log, the one-shots (sbi-tls) and the 5GC's included.
 capture() {
     local s
-    for s in nrf smf upf ees eas-local eas-regional eas-cloud gnb gnb-netem ue amf; do
+    while read -r s; do
         demo_logs "$s" "$DEMO_ARTEFACTS/$s.log"
-    done
+    done < <(demo_compose config --services)
 }
 teardown() {
     capture
@@ -106,7 +122,14 @@ since() { demo_compose logs --no-color --since "$1" "$3" > "$DEMO_ARTEFACTS/$2" 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 run_jobs() {
     demo_compose exec -T ue sh -c "nr-cli \$(nr-cli --dump | head -1) -e 'she-offload job count=$1'" \
-        > /dev/null
+        > /dev/null || { demo_fail "nr-cli she-offload job count=$1 failed in the ue container"; return 1; }
+}
+# A compose exec or kill an act needs; its failure is a named check failure.
+#                                                   WHAT COMPOSE-ARGS...
+act_cmd() {
+    local what="$1"
+    shift
+    demo_compose "$@" > /dev/null || { demo_fail "$what: docker compose $* failed"; return 1; }
 }
 # Poll until SERVICE logs a line matching ERE after SINCE, or fail: an act's
 # own lines, not the ones from before it.        SINCE SERVICE ERE SECS
@@ -146,7 +169,7 @@ run_jobs 10
 wait_job 10
 since "$t1" act1-ees.log ees
 since "$t1" act1-ue.log ue
-grep -E 'EES-SEL .*src=upf-n3\+upf-n6 selected=\[eas-local,' "$DEMO_ARTEFACTS/act1-ees.log" | head -1 \
+grep -m1 -E 'EES-SEL .*src=upf-n3\+upf-n6 selected=\[eas-local,' "$DEMO_ARTEFACTS/act1-ees.log" \
     || { demo_fail "Act 1: no EES-SEL selecting eas-local first on the UPF budget"; exit 1; }
 ok1="$(count 'JOB job=([1-9]|10) eas=eas-local .*result=ok' "$DEMO_ARTEFACTS/act1-ue.log")"
 [ "$ok1" -eq 10 ] || { demo_fail "Act 1: $ok1 of 10 jobs ok on eas-local"; exit 1; }
@@ -155,7 +178,7 @@ demo_info "Act 1: 10/10 jobs ok on eas-local"
 # Act 2.
 demo_info "Act 2: eas-local 4 -> 20 ms"
 t2="$(now)"
-demo_compose exec -T eas-local tc qdisc change dev eth0 root netem delay 20ms
+act_cmd "Act 2: eas-local netem 20 ms" exec -T eas-local tc qdisc change dev eth0 root netem delay 20ms
 # eesd ranks on the QOS_MON it was last notified (every 2 s), not on smfd's
 # measurement: wait for a notify carrying the new delay.
 wait_since "$t2" ees 'QOS_MON rt=[0-9]+ ms n6=\[10\.60\.0\.11=(9|[1-9][0-9])ms' 60
@@ -172,13 +195,13 @@ touched="$(count 'EAS-REG|EAS-KPI-PATCH' "$DEMO_ARTEFACTS/act2-eas-local.log")"
 [ "$touched" -eq 0 ] || { demo_fail "Act 2: eas-local re-registered or patched its KPI ($touched lines)"; exit 1; }
 demo_info "Act 2: eas-regional selected, eas-local's registration untouched"
 t2r="$(now)"
-demo_compose exec -T eas-local tc qdisc change dev eth0 root netem delay 4ms
+act_cmd "Act 2 revert: eas-local netem 4 ms" exec -T eas-local tc qdisc change dev eth0 root netem delay 4ms
 wait_since "$t2r" ees 'QOS_MON rt=[0-9]+ ms n6=\[10\.60\.0\.11=[1-5]ms' 60
 
 # Act 3.
 demo_info "Act 3: 20 ms on the gNB's egress"
 t3="$(now)"
-demo_compose exec -T gnb-netem tc qdisc add dev eth0 root netem delay 20ms
+act_cmd "Act 3: gNB netem 20 ms" exec -T gnb-netem tc qdisc add dev eth0 root netem delay 20ms
 wait_since "$t3" ees 'QOS_MON rt=(1[5-9]|[2-9][0-9]) ms' 60
 run_jobs 2
 wait_job 15
@@ -190,18 +213,21 @@ od="$(count 'JOB job=1[45] on-device fallback reason=ees-404' "$DEMO_ARTEFACTS/a
 [ "$od" -eq 2 ] || { demo_fail "Act 3: $od of 2 jobs on-device"; exit 1; }
 demo_info "Act 3: 404, both jobs on-device"
 t3r="$(now)"
-demo_compose exec -T gnb-netem tc qdisc del dev eth0 root
+act_cmd "Act 3 revert: gNB netem off" exec -T gnb-netem tc qdisc del dev eth0 root
 wait_since "$t3r" ees 'QOS_MON rt=[1-9] ms' 60
 
 # Load act.
 demo_info "load: SIGUSR1 to eas-local"
 t4="$(now)"
-demo_compose kill -s USR1 eas-local >/dev/null
+act_cmd "load: SIGUSR1 to eas-local" kill -s USR1 eas-local
 demo_wait_log eas-local 'EAS-KPI-PATCH eas=eas-local svcKpi\.avlComp=5 \(200\)' 30
 run_jobs 2
 wait_job 17
 since "$t4" load-ees.log ees
+since "$t4" load-ue.log ue
 grep -E 'EES-SEL .*selected=\[eas-regional\] .*result=201' "$DEMO_ARTEFACTS/load-ees.log" | tail -1 \
     || { demo_fail "load: no EES-SEL selected=[eas-regional] after the KPI patch"; exit 1; }
-demo_info "load: eas-regional selected after eas-local's KPI patch"
+ok4="$(count 'JOB job=1[67] eas=eas-regional .*result=ok' "$DEMO_ARTEFACTS/load-ue.log")"
+[ "$ok4" -eq 2 ] || { demo_fail "load: $ok4 of 2 jobs ok on eas-regional"; exit 1; }
+demo_info "load: eas-regional selected after eas-local's KPI patch, 2/2 jobs ok on it"
 demo_info "D443A compose: every act passed"

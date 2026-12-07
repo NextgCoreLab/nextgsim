@@ -2535,17 +2535,31 @@ jobs:
       # ("NET_ADMIN missing" / "sch_netem missing"), in the first minute. The
       # container has the EASes' capabilities (cap_drop ALL, NET_ADMIN), and the
       # script is nextgcore's own. d443a-check.sh runs it again in eas-local.
+      # The module is loaded first, as nextgcore's netem jobs do; a host without
+      # it still fails below, by name. The named reason is also an annotation,
+      # so the run summary says it.
       - name: netem preflight (NET_ADMIN, sch_netem)
         run: |
           set -euo pipefail
+          script=nextgcore/docker/rust/configs/demo-d443a/netem-preflight.sh
+          [ -f "$script" ] \
+            || { echo "::error::nextgcore ${NEXTGCORE_DEMO_REF} predates #2307: no $script"; exit 1; }
+          sudo modprobe sch_netem || true
           base="$(sed -nE 's/^FROM (debian:bookworm-slim@sha256:[0-9a-f]+).*/\1/p' nextgcore/docker/rust/Dockerfile.core | head -1)"
           [ -n "$base" ] || { echo "::error::no pinned debian base in Dockerfile.core"; exit 1; }
           nextgsim/docker/retry.sh docker pull -q "$base" >/dev/null
           printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends iproute2 >/dev/null && rm -rf /var/lib/apt/lists/*\n' "$base" \
             | docker build -q -t d443a-netem-preflight - >/dev/null
-          docker run --rm --cap-drop ALL --cap-add NET_ADMIN \
-            -v "$PWD/nextgcore/docker/rust/configs/demo-d443a/netem-preflight.sh:/netem-preflight.sh:ro" \
-            d443a-netem-preflight sh /netem-preflight.sh ci-runner
+          rc=0
+          out="$(docker run --rm --cap-drop ALL --cap-add NET_ADMIN \
+            -v "$PWD/$script:/netem-preflight.sh:ro" \
+            d443a-netem-preflight sh /netem-preflight.sh ci-runner 2>&1)" || rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            why="$(printf '%s\n' "$out" | grep -m1 -oE 'NET_ADMIN missing|sch_netem missing' || true)"
+            echo "::error::netem preflight failed, before any build: ${why:-exit $rc (see the step log)}"
+            exit 1
+          fi
 
       - name: The demo stack publishes no port (docker compose config)
         run: |
@@ -2587,10 +2601,12 @@ jobs:
               cargo build --release --locked -p nextgsim-she --features demo-d443a-edge-budget --bin nr-she-eas"
           sudo chown -R "$(id -u):$(id -g)" nextgcore/target nextgsim/target
           # The feature builds, not default ones (build-images.sh's strings).
-          grep -aqF 'edge-budget: on (mode=' nextgcore/target/release/nextgcore-eesd
-          grep -aqF '+n6Delays upf=' nextgcore/target/release/nextgcore-smfd
-          grep -aqF 'no EEC client in this UE' nextgsim/target/release/nr-ue
-          grep -aqF 'nr-she-eas runs only with demo' nextgsim/target/release/nr-she-eas
+          has() { grep -aqF "$2" "$1" || { echo "::error::$1 lacks '$2': wrong feature set"; exit 1; }; }
+          has nextgcore/target/release/nextgcore-eesd 'edge-budget: on (mode='
+          has nextgcore/target/release/nextgcore-eesd 'OAuth2 callback exemption (TS 33.501'
+          has nextgcore/target/release/nextgcore-smfd '+n6Delays upf='
+          has nextgsim/target/release/nr-ue 'no EEC client in this UE'
+          has nextgsim/target/release/nr-she-eas 'nr-she-eas runs only with demo'
 
       - name: Build the 5GC, gNB and UE images (not published)
         run: |

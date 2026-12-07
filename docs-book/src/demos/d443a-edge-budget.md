@@ -75,7 +75,8 @@ flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d443a-edge-budget measured-budg
 NEXTGCORE_DIR=<nextgcore checkout> NEXTGSIM_DIR=<nextgsim checkout> \
 NEXTGCORE_TAG=<core tag> NEXTGSIM_TAG=<sim tag> \
   scripts/demo/d443a-check.sh main         # netem preflight, the stack, every act
-NEXTGCORE_DIR=<nextgcore checkout> scripts/demo/d443a-check.sh preflight   # the netem preflight only
+NEXTGCORE_DIR=<nextgcore checkout> NEXTGSIM_TAG=<sim tag> \
+  scripts/demo/d443a-check.sh preflight    # the netem preflight only (in the nextgsim-ue image)
 ```
 
 - **Images:** `nextgcore-rust/<nf>:$NEXTGCORE_TAG` for the 11 NFs (the 6G profile's features, eesd and smfd with `demo-d443a-edge-budget`), `nextgsim-gnb:$NEXTGSIM_TAG`, and `nextgsim-ue:$NEXTGSIM_TAG` from nextgcore's `deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a` (nr-ue and nr-she-eas with `demo-d443a-edge-budget`, nr-cli). The tags default to `latest`.
@@ -84,14 +85,14 @@ NEXTGCORE_DIR=<nextgcore checkout> scripts/demo/d443a-check.sh preflight   # the
   2. It runs nextgcore's `configs/demo-d443a/netem-preflight.sh` in an eas-local container (`compose run --no-deps`, before the stack is up). The preflight fails by name: "NET_ADMIN missing" or "sch_netem missing".
   3. It brings the stack up with eas-local on `--load 5`, and waits for the three EAS-REG lines, eesd's first QOS_MON and the EEC.
   4. It runs Acts 1 to 3 and the load act. Each act is asserted only on lines logged after the act began. Act 2 waits for a QOS_MON that carries the new delay before it sends jobs.
-  5. It captures every service's log into `$DEMO_ARTEFACTS` (default `/tmp/demo-artefacts`) and tears the stack down (`D443A_KEEP=1` leaves it running).
-- **Mode:** `D443A_MODE=measured-budget` (the default) or `static`. `EAS_LOCAL_ARGS` sets eas-local's flags; the check sets `--load 5`.
+  5. On any exit, it captures every service's log (all 19) into `$DEMO_ARTEFACTS` (default `/tmp/demo-artefacts`) and tears the stack down (`D443A_KEEP=1` leaves it running). `preflight` tears down what `compose run` created, pass or fail.
+- **Mode:** the check asserts the measured-budget arm only. The compose file also takes `D443A_MODE=static`, but `d443a-check.sh main` then fails at Act 1 (`src=static`): that is its revert check. The check starts eas-local with `EAS_LOCAL_ARGS="--load 5"`, whatever the environment says.
 - **CI:** the `demo-d443a` job (schedule, or dispatch with `only_job=demo-d443a`) runs the same netem preflight on the runner first, before any build. It then builds the images from nextgcore pinned at `532b6a37` (#2307's merge) and this repository's HEAD, and runs `d443a-check.sh main`. It has not run yet.
 
 ## Results
 
 Two sources:
-- **Compose**, one run of the main arm on the merged mains (2026-12-07). It is the last subsection, [Compose: main on the merged mains](#compose-main-on-the-merged-mains).
+- **Compose**, the main arm on the merged mains (2026-12-07): one run in full, and a second run's budgets. It is the last subsection, [Compose: main on the merged mains](#compose-main-on-the-merged-mains).
 - **EKS**, every arm. Everything else in this section comes from it.
 
 Every EKS number and excerpt comes from **run 8** on devtest1 (namespace nextg-demo, one arm per hold of the EKS lock, torn down after each). The two exceptions are the oauth2 and no-upf-qos arms, which come from **run 10** (below). Run 8 is the first run with:
@@ -380,7 +381,10 @@ EES-SEL ac=ac-d443a src=upf-n3+upf-n6 selected=[eas-regional] budget=[eas-local=
 
 **Totals.** eesd logged 17 EES-SEL lines: 15 with result=201 and 2 with result=404. This run did not scrape eesd's `/metrics`.
 
-**Against EKS run 8.** The start-up N6 delays (3, 4 and 21 ms) and the Act 1, Act 2 and load-act budgets are the same as on EKS. Act 3's budgets are 1 ms higher (32/34/67 at `n3_rt=24`, against 31/33/66 at `n3_rt=23`).
+**Against EKS run 8, and run to run.** The start-up N6 delays (3, 4 and 21 ms) and the Act 1, Act 2 and load-act budgets are the same as on EKS. Act 3's are 32/34/67 at `n3_rt=24`, against EKS's 31/33/66 at `n3_rt=23`. The budgets move by 1-2 ms between runs, so that difference is not a property of compose. A second run the same day, with the check as revised in review (every service's log captured, a relative `NEXTGSIM_DIR`, the load act's jobs asserted), also passed, in 110 s:
+- Act 1 and Act 2 had the first run's budgets (11/13/46 and 27/13/46). Act 1's jobs ran at rtt 8-11 against a predicted 11.
+- Act 3 had 31/33/68 at `n3_rt=23`, and the load act 29/13/48.
+- The tallies were the same: 17 EES-SEL lines, 15 with result=201 and 2 with result=404, with jobs 14-15 on the device.
 
 **Earlier compose runs.** Runs on the unmerged branches needed nextgcore #2307 (a routable dn with no route off the host, the EAS healthcheck, the named netem preflight, the EES instance id) and nextgsim #597 (#596: the EES token target and the EEC's https NRF literal). No number on this page comes from them.
 
@@ -395,7 +399,7 @@ EES-SEL ac=ac-d443a src=upf-n3+upf-n6 selected=[eas-regional] budget=[eas-local=
   - **On EKS, netem runs in the temporary nextg-demo pods only.** The anchor had said "netem is compose-only (needs NET_ADMIN)". What changed:
     - the gNB's netem sidecar has NET_ADMIN only;
     - the EAS sidecar (`she-eas`, in the upf pod) runs as root, not privileged, with exactly NET_ADMIN (bridge, veths, tc), SYS_ADMIN (`ip netns` for the per-EAS namespaces), SETUID and SETGID (the drop to each EAS's uid): the set the operator approved on 2026-11-16, and analyze.py asserts it from the deployed pod spec in every arm;
-    - each nr-she-eas runs as a uid of its own (eas-local 65531, eas-regional 65532, eas-cloud 65533) with no capabilities. Each EAS makes its own 0700 key directory and its own JWK directory, and creates its CCA key there; the private key never leaves the pod, and no other EAS can read it (`eas_isolation`, from `scenario/eas-keys.txt`). Only the public JWKs go to the NRF.
+    - each nr-she-eas runs as a uid of its own (eas-local 65531, eas-regional 65532, eas-cloud 65533) with no capabilities. On EKS, each EAS makes its own 0700 key directory and its own JWK directory, and creates its CCA key there; the private key never leaves the pod, and no other EAS can read it (`eas_isolation`, from `scenario/eas-keys.txt`). Only the public JWKs go to the NRF. Compose differs: its EASes share one JWK directory (Compose JWK directory, below).
   - **Kernel modules on the nodes.** A NET_ADMIN tc in a pod can make its node's kernel autoload a qdisc or classifier module, which outlives the namespace. The operator accepts that for sch_netem on devtest1. Both sidecars log, at start and before any tc, which of sch_netem, sch_prio and cls_u32 their node had loaded, and the node's name. Every arm records both (`modules_upf`, `modules_gnb` in meta.txt), and the Results table gives them. Limits of that record:
     - The demo uses netem only, so it cannot load sch_prio or cls_u32. Where the table shows them `loaded`, they were loaded before the run. Runs 1-7 used a prio qdisc and a u32 classifier for Act 3 on the gnb nodes ip-10-10-22-121 and ip-10-10-29-194, so those runs may have loaded them there. ip-10-10-13-23 had them too. The one fresh gnb node in run 8, ip-10-10-23-254, had none of the three. The operator's acceptance names sch_netem only.
     - The runs share nodes, one after another. A `loaded` sch_netem in a later arm can be an earlier arm's autoload. The first record of a node in these runs is the one that says whether the module was there before this demo touched it.
@@ -408,7 +412,8 @@ EES-SEL ac=ac-d443a src=upf-n3+upf-n6 selected=[eas-regional] budget=[eas-local=
 - **Tokens.** The EASes and the EEC get NRF client-credential tokens, standing in for TS 33.558 / CAPIF. The EES is not an NRF NF type (TS 29.510; TS 23.558 §6.2), so a **labelled stand-in** EES profile (custom nfType `EES`) is registered at the NRF so that it issues `eees-*` tokens.
 - **Name resolution on EKS.** The UE's EEC is bound to its TUN and takes IP literals, so the ees and nrf ClusterIPs are resolved once at pod start, on the pod network.
 - **Compose isolation.** The compose file publishes no port, and its core network is `internal`. Its dn network cannot be: Docker's internal bridge drops every packet whose source or destination is outside the bridge's subnet, so the EASes' replies to the UEs (10.45.0.0/16) and their calls to core through the UPF never arrived (nextgcore #2307). dn is therefore a plain bridge with IP masquerade off and no IPv6. Its isolation is enforced by the containers, not by Docker: upfd and each EAS run `configs/demo-d443a/dn-isolate.sh` first, which deletes the IPv4 and IPv6 default routes, prohibits the bridge gateway 10.60.0.1, and exits if a route off the host or to the gateway remains. A root process with NET_ADMIN in those containers could add a route back. The EAS containers have `cap_drop: ALL` plus NET_ADMIN, SETUID and SETGID; their entrypoint uses them, then runs nr-she-eas as the EAS's own uid with no capabilities. upfd is privileged in any case.
+- **Compose JWK directory.** On compose the three EASes publish their public JWKs into one shared directory, the d443a_cca volume (sticky, mode 1777, set by `eas-entry.sh`), each as its own uid, and the NRF mounts the volume read-only as its trusted-key directory. In the second compose run, the directory was mode 1777 owned by root, and held one `<nfInstanceId>.jwk` per EAS, each owned by that EAS's uid (65531-65533). One EAS cannot replace another's JWK, but an EAS that starts first could take another's file name. Each EAS's private CCA key stays in its own container's `/tmp`, mode 0600, as its uid. On EKS each EAS publishes into a directory of its own.
 - **Known gaps.**
   - Outside the oauth2 arm, amfd and smfd run the dev SBI profile (no OAuth2 required), and eesd's Subscribe carries no token. The oauth2 arm (#1581, with nextgcore#1648 fixed by #1669) runs the same acts with OAuth2 required, and holds.
-  - Compose has run once, locally, and only the main arm. The static, restart-flip, gates, off, oauth2 and revert arms have run on EKS only. The CI job `demo-d443a` has not run yet.
+  - Compose has run only locally, twice, and only the main arm. The static, restart-flip, gates, off, oauth2 and revert arms have run on EKS only. The CI job `demo-d443a` has not run yet.
   - A SIGKILL'd eesd can orphan one QOS_MON subscription at smfd.
