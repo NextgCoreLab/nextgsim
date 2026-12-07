@@ -1026,10 +1026,6 @@ jobs:
           (cd nextgcore/docker/rust && ../../../nextgsim/docker/retry.sh docker compose pull mongodb)
           nextgsim/docker/retry.sh docker pull ubuntu:24.04
 
-      # nextgcore's builder compiles BOTH workspaces, including this repo's nr-gnb
-      # and nr-ue out of the sibling checkout. Reused rather than re-implemented:
-      # the build context is the parent of both trees, which is why the checkouts
-      # above use sibling paths.
       - name: Add swap headroom
         # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
         # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
@@ -1053,6 +1049,10 @@ jobs:
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
             done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
+      # nextgcore's builder compiles BOTH workspaces, including this repo's nr-gnb
+      # and nr-ue out of the sibling checkout. Reused rather than re-implemented:
+      # the build context is the parent of both trees, which is why the checkouts
+      # above use sibling paths.
       - name: Build both workspaces via nextgcore's builder
         run: |
           set -euo pipefail
@@ -1408,9 +1408,6 @@ jobs:
           (cd nextgcore/docker/rust && ../../../nextgsim/docker/retry.sh docker compose pull mongodb)
           nextgsim/docker/retry.sh docker pull rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
 
-      # The 5GC binaries come from nextgcore's builder, exactly as in
-      # interop-e2e. Its nr-gnb/nr-ue are default builds, so they are replaced
-      # below.
       - name: Add swap headroom
         # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
         # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
@@ -1434,6 +1431,9 @@ jobs:
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
             done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
+      # The 5GC binaries come from nextgcore's builder, exactly as in
+      # interop-e2e. Its nr-gnb/nr-ue are default builds, so they are replaced
+      # below.
       - name: Build the 5GC via nextgcore's builder
         run: |
           set -euo pipefail
