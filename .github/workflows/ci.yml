@@ -37,7 +37,7 @@ on:
         # #456: the demo-n2ho job builds its 5GC images from a PINNED nextgcore
         # commit (NEXTGCORE_DEMO_REF in that job), not main, so a demo result
         # names the image pair it ran. A dispatch may point it at a branch or sha.
-        description: "nextgcore ref for EVERY demo job (demo-n2ho, demo-d446a, demo-d440a) at once; empty: each job's own pinned NEXTGCORE_DEMO_REF"
+        description: "nextgcore ref for EVERY demo job (demo-n2ho, demo-d446a, demo-d441d, demo-d440a, demo-d443a) at once; empty: each job's own pinned NEXTGCORE_DEMO_REF"
         required: false
         default: ""
       d440a_seeds:
@@ -49,8 +49,9 @@ on:
       only_job:
         # #467: run ONE of the dispatch-only jobs below (docker-build,
         # interop-e2e, sixg-live-e2e, demo-n2ho, demo-d446a, demo-d441d,
-        # demo-d440a), by job id. Empty: every one, as before. The fast
-        # gate jobs (check, test, clippy, ...) run on every dispatch either way.
+        # demo-d440a, demo-d443a), by job id. Empty: every one, as before. The
+        # fast gate jobs (check, test, clippy, ...) run on every dispatch either
+        # way.
         description: "only this dispatch-only job (e.g. demo-d441d); empty: all of them"
         required: false
         default: ""
@@ -2488,3 +2489,162 @@ jobs:
           echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
           echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
           df -h /
+
+  demo-d443a:
+    name: Demo D443A edge budget (compose stack against pinned nextgcore)
+    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d443a') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # nextgcore main at #2307's merge (nextgsim#580): the compose stack's
+      # routable dn, the EAS healthcheck, configs/demo-d443a/netem-preflight.sh
+      # and the EES instance id the EAS and EEC token requests name (#596).
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '532b6a37bfb932cda44df179ad88988248417a0a' }}
+      D443A_CORE_FEATURES: >-
+        --features nextgcore-amfd/ntn --features nextgcore-smfd/compute-aware-upf
+        --features nextgcore-upfd/compute-aware-upf --features nextgcore-pcfd/intent-loop
+        --features nextgcore-udmd/nes --features nextgcore-eesd/demo-d443a-edge-budget
+        --features nextgcore-smfd/demo-d443a-edge-budget
+    steps:
+      - name: Checkout nextgsim
+        uses: actions/checkout@v4
+        with:
+          path: nextgsim
+
+      - name: Checkout nextgcore (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: NextgCoreLab/nextgcore
+          ref: ${{ env.NEXTGCORE_DEMO_REF }}
+          path: nextgcore
+
+      - name: Record the pair under test
+        run: |
+          set -euo pipefail
+          {
+            echo "### Demo D443A pair"
+            echo "| repo | commit |"
+            echo "|---|---|"
+            echo "| nextgsim (this repo, HEAD) | \`$(git -C nextgsim rev-parse HEAD)\` |"
+            echo "| nextgcore (pinned \`${NEXTGCORE_DEMO_REF}\`) | \`$(git -C nextgcore rev-parse HEAD)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # nextgsim#580: first, before any build. The acts are netem (each EAS's
+      # emulated distance, Act 2, Act 3); without NET_ADMIN in the containers or
+      # sch_netem on this host the demo cannot run, so it fails here, by name
+      # ("NET_ADMIN missing" / "sch_netem missing"), in the first minute. The
+      # container has the EASes' capabilities (cap_drop ALL, NET_ADMIN), and the
+      # script is nextgcore's own. d443a-check.sh runs it again in eas-local.
+      # The module is loaded first, as nextgcore's netem jobs do; a host without
+      # it still fails below, by name. The named reason is also an annotation,
+      # so the run summary says it.
+      - name: netem preflight (NET_ADMIN, sch_netem)
+        run: |
+          set -euo pipefail
+          script=nextgcore/docker/rust/configs/demo-d443a/netem-preflight.sh
+          [ -f "$script" ] \
+            || { echo "::error::nextgcore ${NEXTGCORE_DEMO_REF} predates #2307: no $script"; exit 1; }
+          sudo modprobe sch_netem || true
+          base="$(sed -nE 's/^FROM (debian:bookworm-slim@sha256:[0-9a-f]+).*/\1/p' nextgcore/docker/rust/Dockerfile.core | head -1)"
+          [ -n "$base" ] || { echo "::error::no pinned debian base in Dockerfile.core"; exit 1; }
+          nextgsim/docker/retry.sh docker pull -q "$base" >/dev/null
+          printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends iproute2 >/dev/null && rm -rf /var/lib/apt/lists/*\n' "$base" \
+            | docker build -q -t d443a-netem-preflight - >/dev/null
+          rc=0
+          out="$(docker run --rm --cap-drop ALL --cap-add NET_ADMIN \
+            -v "$PWD/$script:/netem-preflight.sh:ro" \
+            d443a-netem-preflight sh /netem-preflight.sh ci-runner 2>&1)" || rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            why="$(printf '%s\n' "$out" | grep -m1 -oE 'NET_ADMIN missing|sch_netem missing' || true)"
+            echo "::error::netem preflight failed, before any build: ${why:-exit $rc (see the step log)}"
+            exit 1
+          fi
+
+      - name: The demo stack publishes no port (docker compose config)
+        run: |
+          set -euo pipefail
+          . nextgsim/scripts/demo/lib.sh
+          export NEXTGSIM_DIR="$GITHUB_WORKSPACE/nextgsim"
+          demo_compose_init nextgcore/docker/rust/docker-compose.demo-d443a.yml
+          demo_assert_private
+
+      - name: Pre-pull the registry images (retried)
+        run: |
+          set -euo pipefail
+          nextgsim/docker/pull-base-images.sh \
+            nextgcore/docker/rust/Dockerfile.core nextgsim/Dockerfile.gnb-local \
+            nextgcore/deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a
+          (cd nextgcore/docker/rust && ../../../nextgsim/docker/retry.sh docker compose -f docker-compose.demo-d443a.yml pull mongodb)
+          nextgsim/docker/retry.sh docker pull rust:1-bookworm
+
+      # build-images.sh's recipe (deploy/eks/overlays/demo-d443a-edge-budget):
+      # the 6G profile's features, eesd and smfd with demo-d443a-edge-budget.
+      # In a bookworm container (the images are debian:bookworm-slim). LTO off
+      # and 16 codegen units for build time: a demo check, not a release
+      # artefact.
+      - name: Build the D443A 5GC (11 NFs) and nextgsim binaries
+        run: |
+          set -euo pipefail
+          deps='apt-get update -qq && apt-get install -y -qq --no-install-recommends pkg-config libssl-dev cmake g++ protobuf-compiler libclang-dev clang libsctp-dev >/dev/null'
+          docker run --rm -v "$PWD/nextgcore":/src -w /src/src -e CARGO_TARGET_DIR=/src/target \
+            -e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            rust:1-bookworm sh -c "$deps && cargo build --release --locked \
+              -p nextgcore-nrfd -p nextgcore-amfd -p nextgcore-smfd -p nextgcore-upfd \
+              -p nextgcore-ausfd -p nextgcore-udmd -p nextgcore-udrd -p nextgcore-pcfd \
+              -p nextgcore-nssfd -p nextgcore-bsfd -p nextgcore-eesd ${D443A_CORE_FEATURES}"
+          docker run --rm -v "$PWD/nextgsim":/src -w /src -e CARGO_TARGET_DIR=/src/target \
+            rust:1-bookworm sh -c "$deps && \
+              cargo build --release --locked -p nextgsim-gnb --bin nr-gnb && \
+              cargo build --release --locked -p nextgsim-cli --bin nr-cli && \
+              cargo build --release --locked -p nextgsim-ue --features demo-d443a-edge-budget --bin nr-ue && \
+              cargo build --release --locked -p nextgsim-she --features demo-d443a-edge-budget --bin nr-she-eas"
+          sudo chown -R "$(id -u):$(id -g)" nextgcore/target nextgsim/target
+          # The feature builds, not default ones (build-images.sh's strings).
+          has() { grep -aqF "$2" "$1" || { echo "::error::$1 lacks '$2': wrong feature set"; exit 1; }; }
+          has nextgcore/target/release/nextgcore-eesd 'edge-budget: on (mode='
+          has nextgcore/target/release/nextgcore-eesd 'OAuth2 callback exemption (TS 33.501'
+          has nextgcore/target/release/nextgcore-smfd '+n6Delays upf='
+          has nextgsim/target/release/nr-ue 'no EEC client in this UE'
+          has nextgsim/target/release/nr-she-eas 'nr-she-eas runs only with demo'
+
+      - name: Build the 5GC, gNB and UE images (not published)
+        run: |
+          set -euo pipefail
+          ctx="$RUNNER_TEMP/d443a-ctx"
+          mkdir -p "$ctx/core/binaries" "$ctx/sim/binaries" "$ctx/ue"
+          docker build -f nextgcore/docker/rust/Dockerfile.core -t nextgcore-core:latest nextgcore/docker/rust
+          for nf in nrf amf smf upf ausf udm udr pcf nssf bsf ees; do
+            cp "nextgcore/target/release/nextgcore-${nf}d" "$ctx/core/binaries/"
+            docker build -f nextgcore/docker/rust/Dockerfile.nf \
+              --build-arg CORE_IMAGE=nextgcore-core:latest \
+              --build-arg NF_NAME="nextgcore-${nf}d" \
+              -t "nextgcore-rust/${nf}:latest" "$ctx/core"
+          done
+          cp nextgsim/target/release/nr-gnb "$ctx/sim/binaries/"
+          docker build -f nextgsim/Dockerfile.gnb-local -t nextgsim-gnb:latest "$ctx/sim"
+          cp nextgsim/target/release/nr-ue nextgsim/target/release/nr-cli nextgsim/target/release/nr-she-eas "$ctx/ue/"
+          docker build -f nextgcore/deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a \
+            -t nextgsim-ue:latest "$ctx/ue"
+
+      - name: Netem preflight in eas-local, then the stack and every act
+        timeout-minutes: 20
+        env:
+          NEXTGCORE_DIR: ${{ github.workspace }}/nextgcore
+          NEXTGSIM_DIR: ${{ github.workspace }}/nextgsim
+          DEMO_ARTEFACTS: ${{ runner.temp }}/demo
+        run: nextgsim/scripts/demo/d443a-check.sh main
+
+      - name: Upload the captured logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-d443a-logs
+          path: ${{ runner.temp }}/demo
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Teardown
+        if: always()
+        run: |
+          docker compose -f nextgcore/docker/rust/docker-compose.demo-d443a.yml down -v --remove-orphans || true
