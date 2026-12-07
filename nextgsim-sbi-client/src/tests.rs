@@ -546,6 +546,55 @@ async fn the_token_request_matches_nextgcores_nrf_and_the_token_is_attached_and_
     }
 }
 
+/// **#596.** An instance-pinned scope (`Scope::at_instance`) names its
+/// producer by `targetNfInstanceId` ALONE: nextgcore's NRF refuses a
+/// `targetNfType` outside the TS 29.510 NFType enum even beside it
+/// (nextgcore#1753), and serves the instance. A type scope still sends
+/// `targetNfType` and no instance. The two are cached apart.
+///
+/// REVERT-VERIFIED: with the token request sending `targetNfType` whatever
+/// the scope, this fails at "the instance, not the type".
+#[tokio::test]
+async fn an_instance_scope_asks_for_the_instance_not_the_type_596() {
+    let stub = nrf_and_producer(granted()).await;
+    let key = CcaKey::generate();
+    let c = oauth_client(&stub, &key);
+    let pinned = nwdaf().at_instance("6b1d7e3c-0000-4000-8000-00000000471e");
+    assert_eq!(
+        pinned.target_nf_instance_id.as_deref(),
+        Some("6b1d7e3c-0000-4000-8000-00000000471e")
+    );
+    for scope in [&pinned, &nwdaf()] {
+        let v: serde_json::Value = c
+            .get_json(&stub.url("/nnwdaf-x"), Some(scope))
+            .await
+            .unwrap();
+        assert_eq!(v["ok"], true);
+    }
+    let seen = stub.seen();
+    let token_reqs: Vec<_> = seen.iter().filter(|s| s.path == TOKEN_PATH).collect();
+    assert_eq!(token_reqs.len(), 2, "one token per scope");
+    let f = form(&token_reqs[0].body);
+    assert_eq!(
+        (
+            f.get("targetNfInstanceId").map(String::as_str),
+            f.get("targetNfType").map(String::as_str)
+        ),
+        (Some("6b1d7e3c-0000-4000-8000-00000000471e"), None),
+        "the instance, not the type"
+    );
+    assert_eq!(f["scope"], "nnwdaf-analyticsinfo");
+    let f = form(&token_reqs[1].body);
+    assert_eq!(
+        (
+            f.get("targetNfInstanceId").map(String::as_str),
+            f.get("targetNfType").map(String::as_str)
+        ),
+        (None, Some("NWDAF")),
+        "a type scope names the type"
+    );
+}
+
 use p256::ecdsa::Signature;
 
 fn now_for_test() -> u64 {

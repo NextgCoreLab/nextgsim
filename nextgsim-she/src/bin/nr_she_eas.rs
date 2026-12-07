@@ -145,7 +145,8 @@ async fn run() -> Result<(), String> {
     ));
 
     let client = ees_client(config.ees.oauth2.as_ref(), None, Duration::from_secs(3)).await?;
-    let mut reg = Registrar::new(client, &config.ees.api_root, config.ad());
+    let mut reg = Registrar::new(client, &config.ees.api_root, config.ad())
+        .with_ees_instance(config.ees.nf_instance_id.as_deref());
     let interval = Duration::from_secs(config.check_interval_s.max(1));
     let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
         .map_err(|e| format!("SIGUSR1: {e}"))?;

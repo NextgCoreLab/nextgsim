@@ -52,7 +52,7 @@ mod tests;
 use std::time::{Duration, SystemTime};
 
 use nextgsim_common::config::NrfOAuth2Config;
-use nextgsim_sbi_client::{CcaKey, OAuth2Config, SbiClient, SbiClientConfig};
+use nextgsim_sbi_client::{CcaKey, OAuth2Config, SbiClient, SbiClientConfig, Scope};
 
 /// The demo key (nextgsim#458 convention); eesd and smfd use the same.
 pub const KEY: &str = "d443a-edge-budget";
@@ -63,8 +63,23 @@ pub const MODES: &[&str] = &["measured-budget", "static"];
 /// (PEN 32473, the RFC 5612 documentation PEN).
 pub const VENDOR_MEMBER: &str = "vendorSpecific-032473";
 
-/// The token audience (`targetNfType`) of the EES's APIs.
+/// The token audience (`targetNfType`) of the EES's APIs. Not a TS 29.510
+/// NFType (the EES is no NRF NF type; eesd registers a labelled stand-in), so
+/// nextgcore's NRF mints no token for it since nextgcore#1753: a client names
+/// the EES instance instead ([`ees_scope`], #596).
 pub const EES_NF_TYPE: &str = "EES";
+
+/// The token scope of the EES API `service`: for the EES instance
+/// `ees_nf_instance_id` when it is configured (`targetNfInstanceId`, which
+/// nextgcore's NRF serves), else for producers of type [`EES_NF_TYPE`], which
+/// it refuses since nextgcore#1753 (#596).
+pub fn ees_scope(service: &str, ees_nf_instance_id: Option<&str>) -> Scope {
+    let scope = Scope::new(EES_NF_TYPE, service);
+    match ees_nf_instance_id {
+        Some(id) => scope.at_instance(id),
+        None => scope,
+    }
+}
 /// eesd's OAuth2 scope of `Eees_EASRegistration`.
 pub const SCOPE_EASREGISTRATION: &str = "eees-easregistration";
 /// eesd's OAuth2 scope of `Eees_EECRegistration`.
