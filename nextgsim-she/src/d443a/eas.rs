@@ -8,6 +8,7 @@
 //! avl_comp: 50               # svcKpi.avlComp
 //! ees:
 //!   api_root: "http://172.23.0.31:7777"
+//!   nf_instance_id: "..."    # the EES's; its tokens are requested for it (#596)
 //!   oauth2: { nrf: "http://172.23.0.10:7777", nf_instance_id: "...",
 //!             cca_key_file: /var/lib/eas/cca.pem, register: true }
 //! demo:
@@ -32,7 +33,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::eel::{self, EasAd};
-use super::{EASREG_PATH, EES_NF_TYPE, KEY, SCOPE_EASREGISTRATION};
+use super::{ees_scope, EASREG_PATH, KEY, SCOPE_EASREGISTRATION};
 
 /// The sidecar's config file.
 #[derive(Debug, Clone, Deserialize)]
@@ -78,6 +79,11 @@ pub struct EesConfig {
     /// NRF OAuth2. Absent: calls carry no token, which eesd refuses (401).
     #[serde(default)]
     pub oauth2: Option<NrfOAuth2Config>,
+    /// The EES's nfInstanceId: the `eees-easregistration` token is requested
+    /// for this instance (`targetNfInstanceId`, #596). Absent: for the type
+    /// "EES", which nextgcore's NRF refuses since nextgcore#1753.
+    #[serde(default)]
+    pub nf_instance_id: Option<String>,
 }
 
 fn default_address() -> IpAddr {
@@ -141,10 +147,6 @@ impl EasConfig {
     }
 }
 
-fn scope() -> Scope {
-    Scope::new(EES_NF_TYPE, SCOPE_EASREGISTRATION)
-}
-
 /// The EAS's registration at the EES.
 ///
 /// The advertisement is the desired state: a load changes it at once
@@ -155,6 +157,8 @@ fn scope() -> Scope {
 pub struct Registrar {
     client: SbiClient,
     api_root: String,
+    /// The token every call carries ([`Registrar::with_ees_instance`]).
+    scope: Scope,
     ad: EasAd,
     /// The Individual EAS Registration resource, absolute.
     location: Option<String>,
@@ -181,10 +185,23 @@ impl Registrar {
         Self {
             client,
             api_root: api_root.trim_end_matches('/').to_string(),
+            scope: ees_scope(SCOPE_EASREGISTRATION, None),
             ad,
             location: None,
             kpi_pending: false,
         }
+    }
+
+    /// Request the calls' tokens for the EES instance `ees_nf_instance_id`
+    /// (`ees.nf_instance_id`, #596); `None` leaves them for the type "EES".
+    pub fn with_ees_instance(mut self, ees_nf_instance_id: Option<&str>) -> Self {
+        self.scope = ees_scope(SCOPE_EASREGISTRATION, ees_nf_instance_id);
+        self
+    }
+
+    /// The token scope the calls carry.
+    pub fn scope(&self) -> &Scope {
+        &self.scope
     }
 
     /// The registration resource, if any.
@@ -223,7 +240,7 @@ impl Registrar {
     /// pending KPI.
     pub async fn ensure(&mut self) -> Check {
         if let Some(loc) = self.location.clone() {
-            match self.client.get_json::<Value>(&loc, Some(&scope())).await {
+            match self.client.get_json::<Value>(&loc, Some(&self.scope)).await {
                 Ok(_) if !self.kpi_pending => return Check::Alive,
                 Ok(_) => match self.patch(&loc).await {
                     Ok(status) => {
@@ -249,7 +266,7 @@ impl Registrar {
         }
         let body = eel::eas_registration(&self.ad);
         let url = format!("{}{EASREG_PATH}", self.api_root);
-        match self.client.post_json(&url, &body, Some(&scope())).await {
+        match self.client.post_json(&url, &body, Some(&self.scope)).await {
             Ok(r) if r.status.as_u16() == 201 => {
                 let Some(raw) = r.headers.get("location").and_then(|v| v.to_str().ok()) else {
                     return Check::Failed("201 without a Location".into());
@@ -298,7 +315,7 @@ impl Registrar {
         let body = eel::avl_comp_patch(&self.ad, self.ad.avl_comp);
         match self
             .client
-            .patch_merge_json(loc, &body, Some(&scope()))
+            .patch_merge_json(loc, &body, Some(&self.scope))
             .await
         {
             Ok(r) if matches!(r.status.as_u16(), 200 | 204) => Ok(r.status.as_u16()),
@@ -316,7 +333,7 @@ impl Registrar {
         };
         let r = self
             .client
-            .delete(&loc, Some(&scope()))
+            .delete(&loc, Some(&self.scope))
             .await
             .map_err(|e| e.to_string())?;
         demo_log!(

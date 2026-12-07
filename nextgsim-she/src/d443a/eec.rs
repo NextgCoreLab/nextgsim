@@ -21,7 +21,7 @@ use nextgsim_sbi_client::{SbiClient, SbiError, Scope};
 use serde_json::Value;
 
 use super::eel::{self, Selected};
-use super::{job, EECREG_PATH, EES_NF_TYPE, KEY, SCOPE_EECREGISTRATION};
+use super::{ees_scope, job, EECREG_PATH, KEY, SCOPE_EECREGISTRATION};
 
 /// How one job ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,8 +77,10 @@ impl Outcome {
     }
 }
 
-fn scope() -> Scope {
-    Scope::new(EES_NF_TYPE, SCOPE_EECREGISTRATION)
+/// The token the EEC's calls carry: for the EES instance
+/// `eec.ees_nf_instance_id` when it is set (#596).
+pub fn scope(cfg: &EecClientConfig) -> Scope {
+    ees_scope(SCOPE_EECREGISTRATION, cfg.ees_nf_instance_id.as_deref())
 }
 
 /// Ask the EES for a selection: the `discoveredEas`, or the on-device reason.
@@ -86,7 +88,11 @@ pub async fn select(client: &SbiClient, cfg: &EecClientConfig) -> Result<Vec<Sel
     let api_root = cfg.ees.trim_end_matches('/');
     let body = eel::eec_registration(cfg);
     let r = client
-        .post_json(&format!("{api_root}{EECREG_PATH}"), &body, Some(&scope()))
+        .post_json(
+            &format!("{api_root}{EECREG_PATH}"),
+            &body,
+            Some(&scope(cfg)),
+        )
         .await
         .map_err(|e| match e {
             SbiError::Unauthorized { .. } => "ees-401".to_string(),
@@ -102,7 +108,7 @@ pub async fn select(client: &SbiClient, cfg: &EecClientConfig) -> Result<Vec<Sel
     if let Some(loc) = r.headers.get("location").and_then(|v| v.to_str().ok()) {
         match super::resolve_location(api_root, loc) {
             Some(url) => {
-                if let Err(e) = client.delete(&url, Some(&scope())).await {
+                if let Err(e) = client.delete(&url, Some(&scope(cfg))).await {
                     demo_log!(debug, KEY, "EEC deregistration {url}: {e}");
                 }
             }
@@ -187,9 +193,13 @@ pub fn validate(cfg: &EecClientConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// `http://<ip>:<port>[/...]`.
-fn ip_literal_authority(uri: &str) -> bool {
+/// `http://<ip>:<port>[/...]` or `https://<ip>:<port>[/...]`: the NRF is
+/// https since nextgcore#1617, and an IP literal is one whatever the scheme
+/// (#596; it used to accept `http://` only, so a bound EEC refused its own
+/// https NRF and never ran).
+pub fn ip_literal_authority(uri: &str) -> bool {
     uri.strip_prefix("http://")
+        .or_else(|| uri.strip_prefix("https://"))
         .map(|r| r.split('/').next().unwrap_or(""))
         .is_some_and(|a| a.parse::<std::net::SocketAddr>().is_ok())
 }

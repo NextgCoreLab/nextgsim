@@ -52,6 +52,7 @@ sequenceDiagram
   - `nr-she-eas`, three EAS sidecars: EDGE-3 registration, the STAMP reflector and the job listener.
   - The UE's EEC client: EDGE-1 registration with `easSelReqInd`, then the job on the first `discoveredEas`, or on-device on a 404.
   - `nr-cli <ue> she-offload job|status`.
+  - Their `eees-*` tokens name the EES instance (#596): `ees.nf_instance_id` on each EAS, `eec.ees_nf_instance_id` on the UE, sent as `targetNfInstanceId`. The EES is not a TS 29.510 NF type, and since nextgcore#1753 the NRF mints no token for the type "EES". Without the setting, every EAS registration loops on `invalid_request`.
 
 **Toggles (nextgsim#458):**
 - Cargo features `demo-d443a-edge-budget` on eesd, smfd, nextgsim-she and nextgsim-ue, plus the `demo:` block with key `d443a-edge-budget`.

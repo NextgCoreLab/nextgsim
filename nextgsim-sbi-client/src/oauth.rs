@@ -3,8 +3,9 @@
 //! `docker/rust/docker-compose.oauth2.yml` profile unchanged:
 //!
 //! - `POST {nrf}/nnrf-oauth2/v1/access-token` ([`TOKEN_PATH`]), form-encoded:
-//!   `grant_type=client_credentials`, `nfInstanceId`, `nfType`, `targetNfType`,
-//!   `scope`, `cca`.
+//!   `grant_type=client_credentials`, `nfInstanceId`, `nfType`, `targetNfType`
+//!   (or, for a [`crate::Scope::at_instance`] scope, `targetNfInstanceId`
+//!   instead, #596), `scope`, `cca`.
 //! - `cca` is a Client Credentials Assertion (TS 33.501 §13.3.8): a JWT with
 //!   header `{"alg":"ES256","typ":"JWT"}` and claims `sub` = `iss` = the
 //!   requester's nfInstanceId, `aud` = `"NRF"`, `iat`, `exp` = `iat` + 60 s.
@@ -16,7 +17,7 @@
 //!   absent, the format nextgcore's `load_or_create_es256_key` uses. A malformed
 //!   file is an error, never a silent regeneration.
 //!
-//! Tokens are cached per (targetNfType, scope) and refreshed 30 s before
+//! Tokens are cached per [`crate::Scope`] and refreshed 30 s before
 //! `expires_in`. The token request is a POST and is never retried.
 
 use std::collections::HashMap;
@@ -362,11 +363,18 @@ async fn fetch(
     );
     let target = parse_target(&uri)?;
     let cca = cfg.cca_key.mint_cca(&cfg.nf_instance_id, now_secs());
+    // #596: an instance-pinned scope names its producer by targetNfInstanceId
+    // alone. Beside a targetNfType outside the TS 29.510 enum, nextgcore's NRF
+    // would still refuse it (nextgcore#1753).
+    let audience = match &scope.target_nf_instance_id {
+        Some(id) => ("targetNfInstanceId", id.as_str()),
+        None => ("targetNfType", scope.target_nf_type.as_str()),
+    };
     let body = form_encode(&[
         ("grant_type", "client_credentials"),
         ("nfInstanceId", &cfg.nf_instance_id),
         ("nfType", &cfg.nf_type),
-        ("targetNfType", &scope.target_nf_type),
+        audience,
         ("scope", &scope.scope),
         ("cca", &cca),
     ]);

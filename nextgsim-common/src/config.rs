@@ -2941,6 +2941,12 @@ pub struct EecClientConfig {
     /// eesd refuses (401), and the job falls back on-device.
     #[serde(default)]
     pub oauth2: Option<NrfOAuth2Config>,
+    /// The EES's nfInstanceId: the EEC's `eees-eecregistration` token is
+    /// requested for this instance (`targetNfInstanceId`, nextgsim#596).
+    /// Absent: for the type "EES", which nextgcore's NRF refuses since
+    /// nextgcore#1753.
+    #[serde(default)]
+    pub ees_nf_instance_id: Option<String>,
 }
 
 impl EecClientConfig {

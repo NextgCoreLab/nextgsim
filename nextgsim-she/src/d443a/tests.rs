@@ -11,7 +11,7 @@ use nextgsim_common::config::EecClientConfig;
 use nextgsim_sbi_client::{SbiClient, SbiClientConfig};
 use serde_json::{json, Value};
 
-use super::eas::{Check, Registrar};
+use super::eas::{Check, EasConfig, Registrar};
 use super::eel::{self, EasAd};
 use super::stub_ees::{EecReply, StubEes};
 use super::*;
@@ -334,6 +334,98 @@ fn the_eec_body_is_the_ts24558_shape_471() {
         ..c.clone()
     };
     assert!(eec::validate(&bound).is_ok(), "an IP literal is fine bound");
+}
+
+/// **#596.** The EES tokens name the EES instance when it is configured:
+/// the EAS's `ees.nf_instance_id` and the EEC's `eec.ees_nf_instance_id`
+/// become `targetNfInstanceId` (nextgcore's NRF mints no token for the type
+/// "EES" since nextgcore#1753). Unset, they stay for the type, as before.
+///
+/// REVERT-VERIFIED: with `ees_scope` ignoring the instance, this fails at
+/// "the EAS's token names the EES instance".
+#[test]
+fn the_ees_tokens_name_the_ees_instance_when_configured_596() {
+    const EES_ID: &str = "6b1d7e3c-0000-4000-8000-00000000471e";
+    let eas: EasConfig = serde_yaml::from_str(&format!(
+        "eas_id: eas-local\nmax_resp_time_ms: 10\navl_comp: 50\n\
+         ees: {{api_root: \"http://172.23.0.31:7777\", nf_instance_id: \"{EES_ID}\"}}\n"
+    ))
+    .unwrap();
+    assert_eq!(eas.ees.nf_instance_id.as_deref(), Some(EES_ID));
+    let reg = Registrar::new(plain(), &eas.ees.api_root, eas.ad())
+        .with_ees_instance(eas.ees.nf_instance_id.as_deref());
+    assert_eq!(
+        (
+            reg.scope().target_nf_instance_id.as_deref(),
+            reg.scope().scope.as_str()
+        ),
+        (Some(EES_ID), "eees-easregistration"),
+        "the EAS's token names the EES instance"
+    );
+    let unpinned = Registrar::new(plain(), &eas.ees.api_root, eas.ad());
+    assert_eq!(unpinned.scope().target_nf_instance_id, None);
+    assert_eq!(unpinned.scope().target_nf_type, "EES");
+
+    let mut c = eec_cfg("http://172.23.0.31:7777");
+    assert_eq!(eec::scope(&c).target_nf_instance_id, None);
+    c = serde_yaml::from_str(&format!(
+        "ees: \"http://172.23.0.31:7777\"\neec_id: eec-471\neass: [eas-local]\n\
+         ees_nf_instance_id: \"{EES_ID}\"\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            eec::scope(&c).target_nf_instance_id.as_deref(),
+            eec::scope(&c).scope.as_str()
+        ),
+        (Some(EES_ID), "eees-eecregistration"),
+        "the EEC's token names the EES instance"
+    );
+}
+
+/// **#596.** A bound EEC takes an https:// NRF given by IP literal: the NRF
+/// is https since nextgcore#1617, and the check used to accept http:// only,
+/// so the UE refused its own `eec:` block and no EEC client ran. A name is
+/// still refused, whatever the scheme; `eec.ees` stays h2c (http://).
+///
+/// REVERT-VERIFIED: with `ip_literal_authority` accepting http:// only, this
+/// fails at the `https://172.23.0.10:7777` literal.
+#[test]
+fn a_bound_eec_takes_an_https_nrf_ip_literal_596() {
+    for ok in [
+        "http://172.23.0.10:7777",
+        "https://172.23.0.10:7777",
+        "https://172.23.0.10:7777/nnrf-oauth2/v1",
+        "https://[fd00::10]:7777",
+    ] {
+        assert!(eec::ip_literal_authority(ok), "{ok}");
+    }
+    for bad in [
+        "https://nrf.nextg.local:7777",
+        "http://nrf:7777",
+        "https://172.23.0.10",
+        "ftp://172.23.0.10:21",
+    ] {
+        assert!(!eec::ip_literal_authority(bad), "{bad}");
+    }
+    let c = eec_cfg("http://172.23.0.31:7777");
+    let oauth2 = |nrf: &str| nextgsim_common::config::NrfOAuth2Config {
+        nrf: nrf.into(),
+        nf_instance_id: "6b1d7e3c-0000-4000-8000-0000000471ee".into(),
+        cca_key_file: "/tmp/eec.key".into(),
+        public_jwk_dir: None,
+        register: true,
+    };
+    let bound = |nrf: &str| EecClientConfig {
+        device: Some("uesimtun0".into()),
+        oauth2: Some(oauth2(nrf)),
+        ..c.clone()
+    };
+    assert!(
+        eec::validate(&bound("https://172.23.0.10:7777")).is_ok(),
+        "an https NRF by IP literal"
+    );
+    assert!(eec::validate(&bound("https://nrf.nextg.local:7777")).is_err());
 }
 
 /// A selection in eesd's shape (PR #1523's `DiscoveredEas`: `eas` plus

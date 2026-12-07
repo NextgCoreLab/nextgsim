@@ -130,13 +130,21 @@ pub enum SbiError {
 pub type SbiResult<T> = Result<T, SbiError>;
 
 /// What token a call needs: the producer's NF type (the token audience) and
-/// the service (the scope), e.g. `NWDAF` / `nnwdaf-analyticsinfo`.
+/// the service (the scope), e.g. `NWDAF` / `nnwdaf-analyticsinfo`; or, for
+/// one producer instance, its nfInstanceId ([`Scope::at_instance`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Scope {
-    /// `targetNfType` of the token request.
+    /// `targetNfType` of the token request. Not sent when
+    /// `target_nf_instance_id` is set.
     pub target_nf_type: String,
     /// `scope` of the token request: the producer's service name.
     pub scope: String,
+    /// `targetNfInstanceId` of the token request (TS 29.510 `AccessTokenReq`):
+    /// a token for this one producer instance, sent INSTEAD of `targetNfType`
+    /// (#596). For a producer whose NF type is not a TS 29.510 NFType, such as
+    /// demo D443A's EES stand-in: nextgcore's NRF mints no token for such a type
+    /// (nextgcore#1753), but still serves an instance-pinned request.
+    pub target_nf_instance_id: Option<String>,
 }
 
 impl Scope {
@@ -145,7 +153,16 @@ impl Scope {
         Self {
             target_nf_type: target_nf_type.into(),
             scope: scope.into(),
+            target_nf_instance_id: None,
         }
+    }
+
+    /// This scope at the one producer instance `nf_instance_id` (#596): the
+    /// token request names it in `targetNfInstanceId` and carries no
+    /// `targetNfType`. `target_nf_type` stays for the logs.
+    pub fn at_instance(mut self, nf_instance_id: impl Into<String>) -> Self {
+        self.target_nf_instance_id = Some(nf_instance_id.into());
+        self
     }
 }
 
