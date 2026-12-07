@@ -1031,7 +1031,7 @@ jobs:
       # the build context is the parent of both trees, which is why the checkouts
       # above use sibling paths.
       - name: Add swap headroom
-        # The release builder compiles nextgcore-nr-rrc-gen (8.4 GB peak RSS)
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
         # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
         # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
         # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
@@ -1051,7 +1051,7 @@ jobs:
           ( while sleep 2; do
               awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
-            done > "$RUNNER_TEMP/mem.log" 2>/dev/null ) &
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       - name: Build both workspaces via nextgcore's builder
         run: |
@@ -1324,6 +1324,8 @@ jobs:
       - name: Peak memory
         if: always()
         run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
           echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
           echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
           df -h /
@@ -1360,7 +1362,7 @@ jobs:
     name: 6G live E2E (6G-featured gNB and UE against nextgcore)
     if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'sixg-live-e2e') }}
     runs-on: ubuntu-latest
-    # About twice the slowest healthy run (69 min): with swap headroom a
+    # About twice the slowest healthy run (74 min): with swap headroom a
     # memory squeeze slows the build instead of killing it, and this turns a
     # swap-thrash into a clear timeout instead of a 6-hour hang.
     timeout-minutes: 140
@@ -1410,7 +1412,7 @@ jobs:
       # interop-e2e. Its nr-gnb/nr-ue are default builds, so they are replaced
       # below.
       - name: Add swap headroom
-        # The release builder compiles nextgcore-nr-rrc-gen (8.4 GB peak RSS)
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
         # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
         # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
         # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
@@ -1430,7 +1432,7 @@ jobs:
           ( while sleep 2; do
               awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
-            done > "$RUNNER_TEMP/mem.log" 2>/dev/null ) &
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       - name: Build the 5GC via nextgcore's builder
         run: |
@@ -1578,6 +1580,8 @@ jobs:
       - name: Peak memory
         if: always()
         run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
           echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
           echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
           df -h /
@@ -1669,7 +1673,7 @@ jobs:
           (cd nextgcore/docker/rust && ../../../nextgsim/docker/retry.sh docker compose -f docker-compose.demo-n2ho.yml pull mongodb)
 
       - name: Add swap headroom
-        # The release builder compiles nextgcore-nr-rrc-gen (8.4 GB peak RSS)
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
         # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
         # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
         # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
@@ -1689,7 +1693,7 @@ jobs:
           ( while sleep 2; do
               awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
-            done > "$RUNNER_TEMP/mem.log" 2>/dev/null ) &
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       - name: Build both workspaces via nextgcore's builder
         run: |
@@ -1768,6 +1772,8 @@ jobs:
       - name: Peak memory
         if: always()
         run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
           echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
           echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
           df -h /
@@ -1839,7 +1845,7 @@ jobs:
           nextgsim/docker/retry.sh docker pull rust:1-bookworm
 
       - name: Add swap headroom
-        # The release builder compiles nextgcore-nr-rrc-gen (8.4 GB peak RSS)
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
         # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
         # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
         # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
@@ -1859,7 +1865,7 @@ jobs:
           ( while sleep 2; do
               awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
-            done > "$RUNNER_TEMP/mem.log" 2>/dev/null ) &
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       - name: Build the 5GC via nextgcore's builder, the gNB with the demo feature
         run: |
@@ -1954,6 +1960,8 @@ jobs:
       - name: Peak memory
         if: always()
         run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
           echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
           echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
           df -h /
@@ -2042,7 +2050,7 @@ jobs:
           echo "D441D_ORT_LIB=${lib}" >> "$GITHUB_ENV"
 
       - name: Add swap headroom
-        # The release builder compiles nextgcore-nr-rrc-gen (8.4 GB peak RSS)
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
         # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
         # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
         # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
@@ -2062,7 +2070,7 @@ jobs:
           ( while sleep 2; do
               awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
-            done > "$RUNNER_TEMP/mem.log" 2>/dev/null ) &
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       - name: Build the 5GC via nextgcore's builder, the gNB with the demo features
         run: |
@@ -2164,6 +2172,8 @@ jobs:
       - name: Peak memory
         if: always()
         run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
           echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
           echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
           df -h /
@@ -2257,7 +2267,7 @@ jobs:
           nextgsim/docker/retry.sh docker pull rust:1-bookworm
 
       - name: Add swap headroom
-        # The release builder compiles nextgcore-nr-rrc-gen (8.4 GB peak RSS)
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
         # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
         # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
         # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
@@ -2277,7 +2287,7 @@ jobs:
           ( while sleep 2; do
               awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
-            done > "$RUNNER_TEMP/mem.log" 2>/dev/null ) &
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       - name: Build both workspaces via nextgcore's builder
         run: |
@@ -2445,6 +2455,8 @@ jobs:
       - name: Peak memory
         if: always()
         run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
           echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
           echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
           df -h /
