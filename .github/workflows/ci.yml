@@ -969,6 +969,10 @@ jobs:
     name: Interop E2E (registers a real UE against nextgcore)
     if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'interop-e2e') }}
     runs-on: ubuntu-latest
+    # About twice the slowest healthy run (61 min): with swap headroom a
+    # memory squeeze slows the build instead of killing it, and this turns a
+    # swap-thrash into a clear timeout instead of a 6-hour hang.
+    timeout-minutes: 120
     needs: test
     env:
       # nextgcore's docker-compose.yml fails fast without it (nextgcore #837): no
@@ -1021,6 +1025,29 @@ jobs:
             nextgsim/Dockerfile.gnb-local nextgsim/Dockerfile.ue-local
           (cd nextgcore/docker/rust && ../../../nextgsim/docker/retry.sh docker compose pull mongodb)
           nextgsim/docker/retry.sh docker pull ubuntu:24.04
+
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (#278). A sampler records peak RAM
+        # and swap for the "Peak memory" step; it outlives this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       # nextgcore's builder compiles BOTH workspaces, including this repo's nr-gnb
       # and nr-ue out of the sibling checkout. Reused rather than re-implemented:
@@ -1322,6 +1349,15 @@ jobs:
           cd nextgcore/docker/rust
           docker compose down -v || true
 
+      - name: Peak memory
+        if: always()
+        run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
+
   # ====================================================================
   # #460: the LIVE 6G nightly. A 6G-featured gNB and UE run against nextgcore.
   #
@@ -1354,6 +1390,10 @@ jobs:
     name: 6G live E2E (6G-featured gNB and UE against nextgcore)
     if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'sixg-live-e2e') }}
     runs-on: ubuntu-latest
+    # About twice the slowest healthy run (74 min): with swap headroom a
+    # memory squeeze slows the build instead of killing it, and this turns a
+    # swap-thrash into a clear timeout instead of a 6-hour hang.
+    timeout-minutes: 140
     needs: test
     env:
       GRAFANA_ADMIN_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1395,6 +1435,29 @@ jobs:
             nextgsim/Dockerfile.gnb-local nextgsim/Dockerfile.ue-local
           (cd nextgcore/docker/rust && ../../../nextgsim/docker/retry.sh docker compose pull mongodb)
           nextgsim/docker/retry.sh docker pull rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (#278). A sampler records peak RAM
+        # and swap for the "Peak memory" step; it outlives this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       # The 5GC binaries come from nextgcore's builder, exactly as in
       # interop-e2e. Its nr-gnb/nr-ue are default builds, so they are replaced
@@ -1542,6 +1605,15 @@ jobs:
           cd nextgcore/docker/rust
           docker compose down -v || true
 
+      - name: Peak memory
+        if: always()
+        run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
+
   # ====================================================================
   # #456: the two-gNB N2 handover demo stack, the first demo-program nightly.
   #
@@ -1628,6 +1700,29 @@ jobs:
             nextgsim/Dockerfile.gnb-local nextgsim/Dockerfile.ue-local
           (cd nextgcore/docker/rust && ../../../nextgsim/docker/retry.sh docker compose -f docker-compose.demo-n2ho.yml pull mongodb)
 
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (#278). A sampler records peak RAM
+        # and swap for the "Peak memory" step; it outlives this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
+
       - name: Build both workspaces via nextgcore's builder
         run: |
           set -euo pipefail
@@ -1702,6 +1797,15 @@ jobs:
         run: |
           docker compose -f nextgcore/docker/rust/docker-compose.demo-n2ho.yml down -v --remove-orphans || true
 
+      - name: Peak memory
+        if: always()
+        run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
+
   # ====================================================================
   # Demo D446A (#483): load-balancing vs energy-saving agents over a booster
   # cell, on nextgcore's two-gNB stack (#456), scheduled and dispatch only.
@@ -1767,6 +1871,29 @@ jobs:
             nextgsim/Dockerfile.gnb-local nextgsim/Dockerfile.ue-local
           (cd nextgcore/docker/rust && ../../../nextgsim/docker/retry.sh docker compose -f docker-compose.demo-n2ho.yml pull mongodb)
           nextgsim/docker/retry.sh docker pull rust:1-bookworm
+
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (#278). A sampler records peak RAM
+        # and swap for the "Peak memory" step; it outlives this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       - name: Build the 5GC via nextgcore's builder, the gNB with the demo feature
         run: |
@@ -1858,6 +1985,15 @@ jobs:
         run: |
           docker compose -f nextgcore/docker/rust/docker-compose.demo-n2ho.yml down -v --remove-orphans || true
 
+      - name: Peak memory
+        if: always()
+        run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
+
   # ====================================================================
   # Demo D441D (#467): predictive N2 handover vs A3, the seeded A/B on
   # nextgcore's two-gNB stack (#456), scheduled and dispatch only. Decision
@@ -1940,6 +2076,29 @@ jobs:
           set -euo pipefail
           lib="$(nextgsim/scripts/fetch-onnxruntime.sh /tmp/ort)"
           echo "D441D_ORT_LIB=${lib}" >> "$GITHUB_ENV"
+
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (#278). A sampler records peak RAM
+        # and swap for the "Peak memory" step; it outlives this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       - name: Build the 5GC via nextgcore's builder, the gNB with the demo features
         run: |
@@ -2038,6 +2197,15 @@ jobs:
         run: |
           docker compose -f nextgcore/docker/rust/docker-compose.demo-n2ho.yml down -v --remove-orphans || true
 
+      - name: Peak memory
+        if: always()
+        run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
+
   # ====================================================================
   # Demo D440A M0 gate (#462): before predicted paging is measured, the base
   # stack must do what it is measured on. On nextgcore's two-gNB stack (#456),
@@ -2125,6 +2293,29 @@ jobs:
             nextgsim/Dockerfile.gnb-local nextgsim/Dockerfile.ue-local
           (cd nextgcore/docker/rust && ../../../nextgsim/docker/retry.sh docker compose -f docker-compose.demo-n2ho.yml pull mongodb)
           nextgsim/docker/retry.sh docker pull rust:1-bookworm
+
+      - name: Add swap headroom
+        # The release builder compiles nextgcore-nr-rrc-gen (8.6 GB peak RSS)
+        # and nextgcore-lte-rrc-gen (4.9 GB) next to the NF crates: 15.4 GB at
+        # -j4, measured 2026-12-06. Optimisation settings barely move it (O1
+        # 7.5 GB, 16 codegen units 8.8 GB); the memory is rustc's front end
+        # on the generated code. The runner has 16 GB of RAM and a 3 GB
+        # swapfile, so a run where they overlap dies mid-build: exit 137, or
+        # "The hosted runner lost communication with the server". Same failure
+        # and fix as the Test job (#278). A sampler records peak RAM
+        # and swap for the "Peak memory" step; it outlives this step.
+        run: |
+          set -eu
+          nproc; free -m; swapon --show; df -h / /mnt
+          sudo fallocate -l 12G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          free -m
+          ( while sleep 2; do
+              awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+                   END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
+            done ) > "$RUNNER_TEMP/mem.log" 2>/dev/null &
 
       - name: Build both workspaces via nextgcore's builder
         run: |
@@ -2288,3 +2479,12 @@ jobs:
         if: always()
         run: |
           docker compose -f nextgcore/docker/rust/docker-compose.demo-n2ho.yml down -v --remove-orphans || true
+
+      - name: Peak memory
+        if: always()
+        run: |
+          [ -s "$RUNNER_TEMP/mem.log" ] \
+            || { echo "no memory samples: the swap step did not run"; df -h /; exit 0; }
+          echo "peak used RAM (MB): $(sort -n -k1 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f1)"
+          echo "peak used swap (MB): $(sort -n -k2 "$RUNNER_TEMP/mem.log" | tail -1 | cut -d' ' -f2)"
+          df -h /
