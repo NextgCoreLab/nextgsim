@@ -1252,6 +1252,25 @@ jobs:
           if grep -F 'T3521 expired' /tmp/ue.log; then
             echo "::error::T3521 expired: the AMF did not answer the first request"; exit 1
           fi
+          # amfd logs some of these after the UE already has its Accept (the SM
+          # context release once came 39 ms after it), so its log is re-read
+          # until every line is in, not read once.
+          amf_lines=('Deregistration Request from CM-IDLE' 'Deregistration Accept sent to UE'
+                     'UE Context Release Command sent (UE' 'SMF SM Context Released: PSI=')
+          missing=
+          for _ in $(seq 1 15); do
+            docker compose logs amf > /tmp/amf.log 2>&1 || true
+            missing=
+            for line in "${amf_lines[@]}"; do
+              grep -qF -- "$line" /tmp/amf.log || missing="${missing} [${line}]"
+            done
+            [ -z "$missing" ] && break
+            sleep 1
+          done
+          [ -z "$missing" ] \
+            || { echo "::error::15 s after the UE's Deregistration Accept, amfd's log still \
+                 lacks:${missing}"; \
+                 grep -iE 'deregistration|context release|unhandled' /tmp/amf.log | tail -15; exit 1; }
           grep -F 'Deregistration Request from CM-IDLE' /tmp/amf.log | grep -F 'integrity verified' \
             || { echo "::error::amfd did not take the request as an integrity-verified \
                  initial NAS message from CM-IDLE"; \
@@ -1265,8 +1284,16 @@ jobs:
           ../../../nextgsim/scripts/assert-ordered.sh /tmp/amf.log \
             'Deregistration Request from CM-IDLE' \
             'SMF SM Context Released: PSI='
-          docker compose exec -T ue /tmp/nr-cli "$NODE" -e status | grep -F 'RM-DEREGISTERED' \
-            || { echo "::error::the UE is not RM-DEREGISTERED"; exit 1; }
+          # The CLI reads the state the NAS task publishes, which can trail the
+          # Accept: re-read it too.
+          for _ in $(seq 1 10); do
+            docker compose exec -T ue /tmp/nr-cli "$NODE" -e status > /tmp/ue-status.txt 2>&1 || true
+            grep -qF 'RM-DEREGISTERED' /tmp/ue-status.txt && break
+            sleep 1
+          done
+          grep -F 'RM-DEREGISTERED' /tmp/ue-status.txt \
+            || { echo "::error::10 s after its Deregistration Accept, the UE is not \
+                 RM-DEREGISTERED"; cat /tmp/ue-status.txt; exit 1; }
           echo "Deregistration from 5GMM-IDLE accepted by nextgcore."
 
       - name: Build the SBI client round trip (#457)
