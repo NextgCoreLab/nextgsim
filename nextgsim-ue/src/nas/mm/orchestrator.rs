@@ -584,6 +584,26 @@ pub const SERVICE_REJECT_BACKOFF_BASE: std::time::Duration = std::time::Duration
 /// Ceiling of the Service Reject backoff.
 pub const SERVICE_REJECT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(80);
 
+/// First wait before a session whose user plane the network did not re-establish
+/// is asked for again (#601). Doubled per consecutive failure of that session, up
+/// to [`UP_REESTABLISH_BACKOFF_MAX`], and reset when it comes back: TS 24.501
+/// §5.6.1.4.1 NOTE 1 leaves the retry to the UE.
+pub const UP_REESTABLISH_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ceiling of the user-plane re-establishment backoff (#601).
+pub const UP_REESTABLISH_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// One PDU session's user-plane re-establishment backoff (#601).
+#[derive(Debug, Clone, Copy, Default)]
+struct UpBackoff {
+    /// Consecutive SERVICE ACCEPTs that reported the session's user plane not
+    /// re-established. (A REGISTRATION ACCEPT that does is followed by a SERVICE
+    /// REQUEST at once, #337; only that request's failure counts.)
+    failures: u32,
+    /// No SERVICE REQUEST is started for the session before this instant.
+    until: Option<std::time::Instant>,
+}
+
 /// First wait before a data SERVICE REQUEST that a release or a lower-layer
 /// failure aborted is retried for the uplink still held (#344, TS 24.501
 /// §5.6.1.7 l)). Doubled per consecutive abort.
@@ -615,20 +635,34 @@ pub struct MmOrchestrator {
     /// context as an established exchange made the UE discard that reject and
     /// sit out T3517 instead of re-registering.
     secure_exchange: bool,
-    /// The user-plane resources of this UE's PDU sessions were lost with the
-    /// last NAS signalling connection, and no Service Request has re-established
-    /// them yet (nextgsim #288).
+    /// The PDU sessions whose user-plane resources are not established (#288,
+    /// #601), as a PDU session status bitmap (TS 24.501 §9.11.3.44, bit n = PSI
+    /// n). TS 24.501
+    /// §5.6.1.1 NOTE 1 has the lower layers tell the UE that per session;
+    /// nextgsim's RRC does not (nextgsim #605), so the NAS keeps it:
+    /// - a release of a registered UE's connection (RRC release or radio link
+    ///   failure) sets every active session;
+    /// - a SERVICE ACCEPT or REGISTRATION ACCEPT clears only the sessions the
+    ///   request named in its Uplink data status and the PDU session
+    ///   reactivation result does not report failed;
+    /// - a session established on the connection, or released, leaves it;
+    /// - a SERVICE REJECT whose cause releases the PDU sessions (#3/#6/#7,
+    ///   #9/#10) clears it; any other reject leaves it (#313).
     ///
-    /// Set when a registered UE's connection is released (RRC release or radio
-    /// link failure); cleared by SERVICE ACCEPT, or by a SERVICE REJECT whose
-    /// cause releases the PDU sessions (#3/#6/#7, #9/#10). Any other reject
-    /// leaves it set: no user plane came back (#313). A UE that
-    /// lost its cell and re-registered on a new one (mobility registration) is
-    /// CM-CONNECTED again with no user plane, and only a Service Request asks
-    /// the network to establish it (TS 24.501 §5.6.1.1). Without this flag the
-    /// UE treated "CM-CONNECTED" as "user plane up" and sent uplink on a DRB the
-    /// new gNB never set up, forever.
-    up_reactivation_pending: bool,
+    /// A session in it holds its uplink, and its uplink starts a SERVICE REQUEST
+    /// even in CM-CONNECTED (§5.6.1.1). A single flag, cleared by any SERVICE
+    /// ACCEPT, made a UE whose page was answered with 0 sessions, or whose
+    /// session the network failed to re-establish, send uplink to a gNB with no
+    /// tunnel for it and never ask again (#601, #288).
+    up_down: u16,
+    /// The user-plane re-establishment backoff of each PSI (#601), indexed by PSI.
+    up_backoff: [UpBackoff; 16],
+    /// The Uplink data status the last SERVICE REQUEST carried, if any (#601):
+    /// the sessions its SERVICE ACCEPT answers for.
+    sr_uplink_data_status: Option<u16>,
+    /// How far tests have moved the user-plane backoff clock forward (#601).
+    #[cfg(test)]
+    up_clock_advance: std::time::Duration,
     /// Consecutive SERVICE REJECTs that neither carried a T3346 value nor ended
     /// the UE's registration (#313). Sets [`Self::sr_backoff_until`]; cleared by
     /// SERVICE ACCEPT.
@@ -828,7 +862,11 @@ impl MmOrchestrator {
             timers: NasTimerManager::new(),
             sec: NasSecurityContext::new_3gpp(),
             secure_exchange: false,
-            up_reactivation_pending: false,
+            up_down: 0,
+            up_backoff: [UpBackoff::default(); 16],
+            sr_uplink_data_status: None,
+            #[cfg(test)]
+            up_clock_advance: std::time::Duration::ZERO,
             sr_reject_count: 0,
             sr_backoff_until: None,
             held_uplink_data_status: None,
@@ -1665,6 +1703,22 @@ impl MmOrchestrator {
                 self.retry_held_uplink_service_request("retry after an aborted Service Request"),
             );
         }
+        // #601: a session's user-plane re-establishment backoff is over, noticed
+        // once (the failure count, which sets the next wait, stays): its held
+        // uplink asks again.
+        let now = self.up_now();
+        let mut backoff_over = false;
+        for b in self.up_backoff.iter_mut() {
+            if b.until.is_some_and(|until| now >= until) {
+                b.until = None;
+                backoff_over = true;
+            }
+        }
+        if backoff_over {
+            outs.extend(
+                self.retry_held_uplink_service_request("User-plane re-establishment backoff over"),
+            );
+        }
         outs
     }
 
@@ -1672,18 +1726,110 @@ impl MmOrchestrator {
     /// once nothing bars it (#313 review). Nothing happens when no uplink is
     /// held, the user plane is up, or a request is already in flight.
     fn retry_held_uplink_service_request(&mut self, why: &str) -> Vec<MmOutput> {
-        let Some(status) = self.held_uplink_data_status else {
+        let Some(status) = self.uplink_data_status_to_request() else {
             return Vec::new();
         };
-        let user_plane_down = self.state.is_idle() || self.up_reactivation_pending;
-        if !self.state.is_registered() || !user_plane_down || self.timers.t3517.is_running() {
+        if !self.state.is_registered() || self.timers.t3517.is_running() {
             return Vec::new();
         }
         if self.service_request_barred(ServiceType::Data).is_some() {
             return Vec::new();
         }
-        info!("{why}: starting the Service Request for held uplink data");
-        self.start_service_request(ServiceType::Data, (status != 0).then_some(status))
+        info!("{why}: starting the Service Request for held uplink data ({status:#06x})");
+        self.start_service_request(ServiceType::Data, Some(status))
+    }
+
+    /// The Uplink data status a data SERVICE REQUEST started now names (#601):
+    /// the sessions with held uplink whose user plane is down (every session
+    /// from 5GMM-IDLE). `None` when none of them may start one: a session inside
+    /// its re-establishment backoff is named when a request goes anyway, but
+    /// does not start one, so a network that keeps refusing it is not asked in
+    /// a loop.
+    fn uplink_data_status_to_request(&self) -> Option<u16> {
+        let held = self.held_uplink_data_status?;
+        let down = if self.state.is_idle() {
+            u16::MAX
+        } else {
+            self.up_down
+        };
+        let pending = held & down;
+        (pending & !self.up_backoff_mask() != 0).then_some(pending)
+    }
+
+    /// Now, on the clock of the user-plane re-establishment backoff (#601),
+    /// which tests move forward.
+    fn up_now(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.up_clock_advance()
+    }
+
+    #[cfg(test)]
+    fn up_clock_advance(&self) -> std::time::Duration {
+        self.up_clock_advance
+    }
+
+    #[cfg(not(test))]
+    fn up_clock_advance(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    /// The PSIs inside their user-plane re-establishment backoff (#601).
+    fn up_backoff_mask(&self) -> u16 {
+        let now = self.up_now();
+        self.up_backoff
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.until.is_some_and(|until| now < until))
+            .fold(0, |mask, (psi, _)| mask | (1u16 << psi))
+    }
+
+    /// The user plane of the sessions in `restored` is established (#601): they
+    /// leave [`Self::up_down`], and their backoff resets.
+    fn note_user_plane_restored(&mut self, restored: u16) {
+        self.up_down &= !restored;
+        for psi in 1..16usize {
+            if restored & (1 << psi) != 0 {
+                self.up_backoff[psi] = UpBackoff::default();
+            }
+        }
+    }
+
+    /// The network did not re-establish the user plane of the sessions in
+    /// `failed` (#601): each backs off before it starts another SERVICE REQUEST,
+    /// 1 s doubled per consecutive failure, at most 60 s.
+    fn note_user_plane_failed(&mut self, failed: u16) {
+        let now = self.up_now();
+        for psi in 1..16usize {
+            if failed & (1 << psi) == 0 {
+                continue;
+            }
+            let b = &mut self.up_backoff[psi];
+            b.failures = b.failures.saturating_add(1);
+            let wait = UP_REESTABLISH_BACKOFF_BASE
+                .saturating_mul(1u32 << (b.failures - 1).min(16))
+                .min(UP_REESTABLISH_BACKOFF_MAX);
+            b.until = Some(now + wait);
+            info!(
+                "PSI {psi}: user plane not re-established ({} time(s) in a row); asking again \
+                 in {wait:?}",
+                b.failures
+            );
+        }
+    }
+
+    /// No session's user plane is pending any more (#601): the PDU sessions are
+    /// gone (a SERVICE REJECT that releases them, a de-registration).
+    fn clear_user_plane_state(&mut self) {
+        self.up_down = 0;
+        self.up_backoff = [UpBackoff::default(); 16];
+    }
+
+    /// Keep only the held uplink of sessions whose user plane is still down
+    /// (#601): the others' packets are sent by the TUN forwarder now.
+    fn trim_held_uplink(&mut self) {
+        if let Some(status) = self.held_uplink_data_status {
+            let left = status & self.up_down;
+            self.held_uplink_data_status = (left != 0).then_some(left);
+        }
     }
 
     /// Handle a single timer expiry event.
@@ -1986,9 +2132,17 @@ impl MmOrchestrator {
             && !self.high_priority_access;
         let uplink_data_status = match reg_type {
             RegistrationType::MobilityRegistrationUpdating
-                if !non_allowed && (self.state.is_idle() || self.up_reactivation_pending) =>
+                if !non_allowed && (self.state.is_idle() || self.up_down != 0) =>
             {
-                self.held_uplink_data_status.filter(|status| *status != 0)
+                // #601: the held sessions whose user plane is down.
+                let down = if self.state.is_idle() {
+                    u16::MAX
+                } else {
+                    self.up_down
+                };
+                self.held_uplink_data_status
+                    .map(|status| status & down)
+                    .filter(|status| *status != 0)
             }
             _ => None,
         };
@@ -2266,10 +2420,14 @@ impl MmOrchestrator {
                     requested
                 }
             };
+            // #601: per session. Only the requested sessions the result does not
+            // report failed have their user plane back. A failed one is asked for
+            // by the Service Request below at once; its backoff starts only if
+            // that request fails too (`handle_service_accept`).
+            self.note_user_plane_restored(requested & !failed);
+            self.trim_held_uplink();
             if failed == 0 {
                 info!("Registration Accept re-established the user plane for held uplink");
-                self.up_reactivation_pending = false;
-                self.held_uplink_data_status = None;
                 self.sr_abort_retries = 0;
                 self.sr_abort_retry_at = None;
                 self.stop_t3525("user-plane resources established");
@@ -2278,7 +2436,6 @@ impl MmOrchestrator {
                     "Registration Accept: user-plane reactivation failed for {failed:#06x}; \
                      a Service Request will ask again"
                 );
-                self.held_uplink_data_status = Some(failed);
             }
         }
         // TS 24.501 5.4.1.3.3: stop T3516 and delete RES* on registration accept
@@ -2442,7 +2599,10 @@ impl MmOrchestrator {
     /// PDU session `psi` is now active (#334): a registration update from
     /// 5GMM-IDLE names it in the PDU session status IE (TS 24.501 §5.5.1.3.2).
     pub fn on_pdu_session_established(&mut self, psi: u8) {
-        self.active_pdu_sessions |= uplink_data_status_bit(psi);
+        let bit = uplink_data_status_bit(psi);
+        self.active_pdu_sessions |= bit;
+        // #601: its establishment set its user plane up on this connection.
+        self.note_user_plane_restored(bit);
     }
 
     /// The PDU session status bitmap the UE would report (#334).
@@ -2456,6 +2616,9 @@ impl MmOrchestrator {
     pub fn on_pdu_session_released(&mut self, psi: u8) {
         let bit = uplink_data_status_bit(psi);
         self.active_pdu_sessions &= !bit;
+        // #601: a released session waits for no user plane any more, and its
+        // backoff goes with it.
+        self.note_user_plane_restored(bit);
         if let Some(status) = self.held_uplink_data_status.as_mut() {
             *status &= !bit;
             if *status == 0 {
@@ -2792,8 +2955,10 @@ impl MmOrchestrator {
     fn delete_registration_context(&mut self) {
         self.stored_guti = None;
         self.tai_list = None;
-        // De-registered: no session has uplink waiting for a service request.
+        // De-registered: no session has uplink waiting for a service request,
+        // nor a user plane to re-establish (#601).
         self.held_uplink_data_status = None;
+        self.clear_user_plane_state();
         self.registration_uplink_data_status = None;
         self.sec.reset();
         // TS 24.501 Annex C.1: the stored copy goes with the in-memory one.
@@ -3470,6 +3635,7 @@ impl MmOrchestrator {
 
         self.pending_service_type = Some(service_type);
         self.sr_from_idle = initial;
+        self.sr_uplink_data_status = uplink_data_status;
         self.state
             .switch_mm_state(MmSubState::ServiceRequestInitiated);
         self.timers.start(TIMER_T3517, true);
@@ -3557,37 +3723,117 @@ impl MmOrchestrator {
         true
     }
 
-    /// Whether uplink user data can be sent now: a NAS signalling connection
-    /// is up and no SERVICE REQUEST is awaiting its answer (T3517 stopped).
+    /// The PSIs whose uplink user data can be sent now, as a bitmap (bit n =
+    /// PSI n, #601): a NAS signalling connection is up and the session's user
+    /// plane is established ([`Self::up_down`]).
     ///
     /// From CM-IDLE the user plane comes back only once the service request
     /// procedure completes (TS 24.501 §5.6.1.2, TS 23.502 §4.2.3.2 steps
     /// 12-13: the AMF's Initial Context Setup re-establishes the N3 tunnel the
     /// Service Accept rides with). Data written before that -- including the
     /// packet that triggered the procedure -- has nowhere to go and must be
-    /// held (issue #267).
-    pub fn uplink_user_plane_ready(&self) -> bool {
-        self.state.is_connected()
-            && !self.timers.t3517.is_running()
-            && !self.up_reactivation_pending
+    /// held (issue #267), so nothing is ready while a request from 5GMM-IDLE
+    /// runs. A request from CM-CONNECTED holds only the sessions it asks for: a
+    /// session whose user plane is up keeps sending.
+    pub fn uplink_ready_psis(&self) -> u16 {
+        let held_back = !self.state.is_connected()
+            || (self.timers.t3517.is_running() && self.sr_from_idle)
             // §5.2.3.2.3 a): in ATTEMPTING-REGISTRATION-UPDATE the UE "shall not
             // send any user data", even over a user plane still up (#277 review).
-            && self.state.mm_substate() != MmSubState::RegisteredAttemptingRegistrationUpdate
+            || self.state.mm_substate() == MmSubState::RegisteredAttemptingRegistrationUpdate;
+        if held_back {
+            0
+        } else {
+            !self.up_down
+        }
     }
 
-    /// Whether uplink data in CM-CONNECTED must first trigger a Service Request
-    /// to re-establish the user plane lost with an earlier connection (#288).
+    /// Whether the uplink of every PDU session can be sent now
+    /// ([`Self::uplink_ready_psis`]), and a NAS signalling connection is up.
+    pub fn uplink_user_plane_ready(&self) -> bool {
+        let ready = self.uplink_ready_psis();
+        ready != 0 && ready & self.active_pdu_sessions == self.active_pdu_sessions
+    }
+
+    /// Whether uplink data in CM-CONNECTED for a session whose user plane is
+    /// down would start a Service Request now (#288, #601): a session is down
+    /// and outside its re-establishment backoff, no request runs, and none is
+    /// barred.
     ///
     /// False while a new data Service Request is barred (#313): under T3346 after
     /// a #22 reject, in 5GMM-REGISTERED.NON-ALLOWED-SERVICE after #28, or inside
     /// the backoff after another reject. The user plane stays down meanwhile, so
-    /// [`Self::uplink_user_plane_ready`] keeps holding the uplink.
+    /// [`Self::uplink_ready_psis`] keeps holding the uplink.
     pub fn user_plane_reactivation_needed(&self) -> bool {
-        self.up_reactivation_pending
+        self.up_down & !self.up_backoff_mask() != 0
             && self.state.is_registered()
             && self.state.is_connected()
             && !self.timers.t3517.is_running()
             && self.service_request_barred(ServiceType::Data).is_none()
+    }
+
+    /// Uplink user data is waiting for PSI `psi` (#601, TS 24.501 §5.6.1.1,
+    /// §5.6.1.2). The TUN forwarder sends it when the session's user plane is up
+    /// ([`Self::uplink_ready_psis`]) and holds it otherwise; this decides
+    /// whether that takes a SERVICE REQUEST, from 5GMM-IDLE or from
+    /// 5GMM-CONNECTED, and starts it.
+    ///
+    /// The request names in its Uplink data status the sessions with held
+    /// uplink whose user plane is down. One procedure at a time: while one runs
+    /// (T3517, §5.6.1.2, #317) the data is only recorded, and the Service Accept
+    /// asks for whatever it did not cover. A session inside its re-establishment
+    /// backoff starts no request, so a network that keeps refusing its user
+    /// plane is not asked once per packet.
+    pub fn uplink_pending(&mut self, psi: Option<u8>) -> Vec<MmOutput> {
+        if !self.state.is_registered() {
+            warn!(
+                "Cannot send Service Request: not registered (RM={}, CM={})",
+                self.state.rm_state(),
+                self.state.cm_state()
+            );
+            return Vec::new();
+        }
+        let bit = psi.map_or(0, uplink_data_status_bit);
+        if bit == 0 {
+            // No session to name: from 5GMM-IDLE a request without the IE, as
+            // before PSIs travelled with the trigger.
+            if self.state.is_idle() && !self.service_request_in_progress() {
+                return self.start_service_request(ServiceType::Data, None);
+            }
+            return Vec::new();
+        }
+        if self.uplink_ready_psis() & bit != 0 {
+            // Its user plane is up: the forwarder sends it.
+            return Vec::new();
+        }
+        if self.state.is_connected()
+            && self.up_down & bit == 0
+            && !self.service_request_in_progress()
+        {
+            // Connected and up, but held back for another reason (ATTEMPTING-
+            // REGISTRATION-UPDATE): no Service Request would change that.
+            return Vec::new();
+        }
+        self.held_uplink_data_status = Some(self.held_uplink_data_status.unwrap_or(0) | bit);
+        if self.service_request_in_progress() {
+            // The burst that follows the first packet (#317).
+            debug!("Service Request already in progress; uplink for PSI {psi:?} held");
+            return Vec::new();
+        }
+        let Some(status) = self.uplink_data_status_to_request() else {
+            debug!("Uplink for PSI {psi:?} held: its user plane re-establishment is backing off");
+            return Vec::new();
+        };
+        info!(
+            "Initiating Service Request (data-triggered, {}), uplink data status {status:#06x} \
+             for PSI {psi:?}",
+            if self.state.is_idle() {
+                "IDLE -> CONNECTED"
+            } else {
+                "CM-CONNECTED without user plane"
+            }
+        );
+        self.start_service_request(ServiceType::Data, Some(status))
     }
 
     /// Why a SERVICE REQUEST of `service_type` may not be initiated now, if it
@@ -3689,8 +3935,31 @@ impl MmOrchestrator {
         ) {
             self.stop_t3525("user-plane resources established");
         }
-        self.up_reactivation_pending = false;
-        self.held_uplink_data_status = None;
+        let accept = ServiceAccept::decode(&mut &plain[3..]);
+        // #601, TS 24.501 §5.6.1.4.1: the user plane is back only for the
+        // sessions the request named in its Uplink data status and the PDU
+        // session reactivation result does not report failed (bit n set = PSI
+        // n's user plane not re-established, §9.11.3.42). The AMF includes the
+        // result whenever the request named sessions; an Accept without it
+        // reports none failed. Reading the absence as a failure instead would
+        // hold a session's uplink for good against a network that omits the IE
+        // after setting the user plane up, because every new request would end
+        // the same way. (A Registration Accept without it is different: the
+        // Service Request that follows it decides, #337.)
+        //
+        // A request that named no session (answering a page, signalling) brings
+        // back none in the UE's view: the first uplink of a session the network
+        // did set up costs one more Service Request, which the network answers
+        // as not failed (nextgsim #605 would remove it).
+        let requested = self.sr_uplink_data_status.take().unwrap_or(0);
+        let failed = accept
+            .as_ref()
+            .ok()
+            .and_then(|acc| acc.pdu_session_reactivation_result)
+            .map_or(0, |result| result & requested);
+        self.note_user_plane_restored(requested & !failed);
+        self.note_user_plane_failed(failed);
+        self.trim_held_uplink();
         self.sr_reject_count = 0;
         self.sr_backoff_until = None;
         self.sr_abort_retries = 0;
@@ -3714,16 +3983,17 @@ impl MmOrchestrator {
         // the time it reaches here, so the procedure completed. Only the
         // optional reconciliation is lost.
         let mut outs = Vec::new();
-        match ServiceAccept::decode(&mut &plain[3..]) {
+        match accept {
             Ok(acc) => {
                 if let Some(status) = acc.pdu_session_status {
                     outs.push(MmOutput::NetworkPduSessionStatus(status));
                 }
                 // The reactivation result says which of the sessions the UE
-                // ASKED to reactivate the network actually brought up. It is
-                // reported rather than acted on: a session the network refused
-                // is still active on the UE per §5.6.1.4.2, and the PDU session
-                // status IE above is the member that decides releases.
+                // ASKED to reactivate the network actually brought up. A
+                // session the network refused is still active on the UE per
+                // §5.6.1.4.2, so it is asked for again after its backoff (#601);
+                // the PDU session status IE above is the member that decides
+                // releases.
                 if let Some(result) = acc.pdu_session_reactivation_result {
                     info!("Service Accept PDU session reactivation result: {result:#06x}");
                 }
@@ -3735,6 +4005,9 @@ impl MmOrchestrator {
                 );
             }
         }
+        // #601: uplink held for a session the request did not name (it arrived
+        // while the request ran) asks now; a failed one waits for its backoff.
+        outs.extend(self.retry_held_uplink_service_request("After the Service Accept"));
         outs
     }
 
@@ -3763,7 +4036,7 @@ impl MmOrchestrator {
         // §5.6.1.1: "a service request procedure is rejected" resets the
         // attempt counter (#323)
         self.reset_service_request_attempts();
-        // `up_reactivation_pending` is NOT cleared here (#313). Only the arms
+        // `up_down` is NOT cleared here (#313). Only the arms
         // that release the PDU sessions clear it; after any other reject the
         // user plane is still down, so uplink stays held and a new request is
         // gated on T3346, NON-ALLOWED-SERVICE, LIMITED-SERVICE, PLMN-SEARCH or
@@ -3788,7 +4061,7 @@ impl MmOrchestrator {
         match cause {
             MmCause::IllegalUe | MmCause::IllegalMe | MmCause::FiveGsServicesNotAllowed => {
                 // Same terminal handling as for registration (5.6.1.5)
-                self.up_reactivation_pending = false;
+                self.clear_user_plane_state();
                 self.held_uplink_data_status = None;
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
@@ -3809,7 +4082,7 @@ impl MmOrchestrator {
                 // §5.6.1.5 #9: 5U2, delete the 5G-GUTI, last visited registered
                 // TAI, TAI list and ngKSI, 5GMM-DEREGISTERED, and a new initial
                 // registration.
-                self.up_reactivation_pending = false;
+                self.clear_user_plane_state();
                 self.state.switch_update_status(UpdateStatus::NotUpdated);
                 self.held_uplink_data_status = None;
                 self.delete_registration_context();
@@ -3825,7 +4098,7 @@ impl MmOrchestrator {
                 // Nothing else is deleted: the 5G-GUTI and a full native context
                 // stay, so the registration is GUTI-based and integrity protected
                 // (#361 review; this used to share #9's deletions).
-                self.up_reactivation_pending = false;
+                self.clear_user_plane_state();
                 self.held_uplink_data_status = None;
                 let partial_or_mapped = self.sec.tsc() == SecurityContextType::Mapped
                     || self.sec.state() != SecurityContextState::Active;
@@ -3839,7 +4112,7 @@ impl MmOrchestrator {
             // #11 PLMN not allowed, #73 serving network not authorized: leave
             // the PLMN. From an SNPN cell both are abnormal (§5.6.1.7).
             MmCause::PlmnNotAllowed | MmCause::ServingNetworkNotAuthorized if !snpn => {
-                self.up_reactivation_pending = false;
+                self.clear_user_plane_state();
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 self.delete_registration_context();
@@ -3856,7 +4129,7 @@ impl MmOrchestrator {
             // #12 tracking area not allowed: the TA goes on the "regional
             // provision of service" list and the UE de-registers.
             MmCause::TrackingAreaNotAllowed => {
-                self.up_reactivation_pending = false;
+                self.clear_user_plane_state();
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 let tai = self.current_tai_for_reject();
@@ -3910,7 +4183,7 @@ impl MmOrchestrator {
             MmCause::TemporarilyNotAuthorizedForSnpn | MmCause::PermanentlyNotAuthorizedForSnpn
                 if snpn =>
             {
-                self.up_reactivation_pending = false;
+                self.clear_user_plane_state();
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 self.delete_registration_context();
@@ -4107,6 +4380,7 @@ impl MmOrchestrator {
 
     fn handle_deregistration_accept(&mut self) -> Vec<MmOutput> {
         self.held_uplink_data_status = None;
+        self.clear_user_plane_state();
         info!("Deregistration Accept received");
         self.timers.stop(TIMER_T3521, true);
         self.timers.stop(TIMER_T3512, true);
@@ -4269,9 +4543,9 @@ impl MmOrchestrator {
         }
         // A secure exchange belongs to one connection (§4.4.4.2).
         self.secure_exchange = false;
-        // So do the user-plane resources (#288).
+        // So do the user-plane resources, of every session (#288, #601).
         if self.state.is_registered() {
-            self.up_reactivation_pending = true;
+            self.up_down = self.active_pdu_sessions;
         }
         if std::mem::take(&mut self.mobility_registration_on_release) && self.state.is_registered()
         {
@@ -8574,6 +8848,8 @@ mod tests {
         let mut orch = establish_security_context();
         let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
         orch.handle_downlink(&acc);
+        // A PDU session, whose user plane goes with the connection (#601).
+        orch.on_pdu_session_established(1);
         orch.state_mut().switch_cm_state(CmState::Connected);
         assert!(orch.uplink_user_plane_ready());
         assert!(!orch.user_plane_reactivation_needed());
@@ -8613,6 +8889,8 @@ mod tests {
         let mut orch = establish_security_context();
         let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
         orch.handle_downlink(&acc);
+        // A PDU session, whose user plane goes with the connection (#601).
+        orch.on_pdu_session_established(1);
         orch.on_nas_signalling_connection_released();
         orch.state_mut().switch_cm_state(CmState::Connected);
         assert!(orch.user_plane_reactivation_needed());
@@ -8714,6 +8992,8 @@ mod tests {
         let mut orch = establish_security_context();
         let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
         orch.handle_downlink(&acc);
+        // A PDU session, whose user plane goes with the connection (#601).
+        orch.on_pdu_session_established(1);
         orch.on_nas_signalling_connection_released();
         assert!(orch.state().is_idle());
         orch
@@ -9377,6 +9657,8 @@ mod tests {
         let mut orch = establish_security_context();
         let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
         orch.handle_downlink(&acc);
+        // A PDU session, whose user plane goes with the connection (#601).
+        orch.on_pdu_session_established(1);
         orch.on_nas_signalling_connection_released();
         let outs = orch.start_service_request(ServiceType::Data, uplink_data_status(&[1]));
         assert!(outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))));
@@ -9633,7 +9915,11 @@ mod tests {
         acc.encode(&mut plain);
         orch.state_mut().switch_cm_state(CmState::Connected);
         let outs = orch.handle_downlink(&protect_downlink(&orch, &plain, 3));
-        assert!(orch.up_reactivation_pending, "the user plane is still down");
+        assert_eq!(
+            orch.up_down,
+            uplink_data_status_bit(1),
+            "the user plane is still down"
+        );
         assert_eq!(orch.held_uplink_data_status, uplink_data_status(&[1]));
         assert!(
             orch.timers().t3517.is_running(),
@@ -9663,7 +9949,7 @@ mod tests {
             acc.encode(&mut plain);
             orch.state_mut().switch_cm_state(CmState::Connected);
             orch.handle_downlink(&protect_downlink(&orch, &plain, 3));
-            assert_eq!(!orch.up_reactivation_pending, restored, "failed={failed:?}");
+            assert_eq!(orch.up_down == 0, restored, "failed={failed:?}");
             assert_eq!(
                 orch.held_uplink_data_status,
                 failed.filter(|f| *f != 0),
@@ -9811,7 +10097,7 @@ mod tests {
                 outs.contains(&MmOutput::ReleasePduSessionsLocally),
                 "{cause:?}: {outs:?}"
             );
-            assert!(!orch.up_reactivation_pending, "{cause:?}");
+            assert_eq!(orch.up_down, 0, "{cause:?}");
         }
     }
 
@@ -9869,7 +10155,7 @@ mod tests {
             assert!(orch.stored_guti().is_none() && orch.tai_list().is_none());
             assert!(orch.equivalent_plmns().is_empty(), "{cause:?}");
             assert_eq!(orch.forbidden_plmns(), &[orch.identity.plmn_bcd]);
-            assert!(!orch.up_reactivation_pending);
+            assert_eq!(orch.up_down, 0);
         }
     }
 
@@ -10457,6 +10743,8 @@ mod tests {
         let mut orch = establish_security_context();
         let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
         orch.handle_downlink(&acc);
+        // A PDU session, whose user plane goes with the connection (#601).
+        orch.on_pdu_session_established(1);
         orch.state_mut().switch_cm_state(CmState::Idle);
         assert!(!orch
             .start_service_request(ServiceType::Data, uplink_data_status(&[1]))
@@ -11972,5 +12260,375 @@ mod tests {
         let mut orch = new_orch();
         assert_eq!(orch.handle_lpp_container(&[0xFF; 6]), LppUplink::Nothing);
         assert_eq!(orch.lpp_replies_sent(), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // #601: per-session user-plane state in CM-CONNECTED
+    // ------------------------------------------------------------------
+
+    /// The Uplink data status of the SERVICE REQUEST in `outs`, and whether it
+    /// went from 5GMM-IDLE: `None` when `outs` sends none. Opened right after the
+    /// send, before any other uplink moves the COUNT.
+    fn sent_service_request_601(
+        orch: &MmOrchestrator,
+        outs: &[MmOutput],
+    ) -> Option<(bool, Option<u16>)> {
+        let pdu = outs.iter().find_map(|o| match o {
+            MmOutput::SendNasPdu(pdu) => Some(pdu.clone()),
+            _ => None,
+        })?;
+        if pdu[1] == 0x01 {
+            let (outer, inner) = open_initial_service_request(orch, &pdu);
+            let req = inner.unwrap_or(outer);
+            return Some((true, req.uplink_data_status));
+        }
+        let plain = open_uplink(orch, &pdu);
+        if plain[2] != 0x4C {
+            return None;
+        }
+        let req = ServiceRequest::decode(&mut &plain[3..]).expect("a SERVICE REQUEST");
+        Some((false, req.uplink_data_status))
+    }
+
+    /// A protected SERVICE ACCEPT whose PDU session reactivation result marks
+    /// `failed` (bit n set = PSI n not re-established), or carries none.
+    fn accept_service_request_601(
+        orch: &mut MmOrchestrator,
+        failed: Option<u16>,
+        dl_count: u8,
+    ) -> Vec<MmOutput> {
+        let mut accept = ServiceAccept::new();
+        accept.pdu_session_reactivation_result = failed;
+        let mut plain = Vec::new();
+        accept.encode(&mut plain);
+        let protected = protect_downlink(orch, &plain, dl_count);
+        orch.handle_downlink(&protected)
+    }
+
+    /// Registered with PDU sessions `psis` up, then the connection is lost
+    /// (radio link failure) and the UE is CM-CONNECTED again on a new cell: no
+    /// session has a user plane. The next downlink COUNT is 2.
+    fn connected_with_sessions_down_601(psis: &[u8]) -> MmOrchestrator {
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        for &psi in psis {
+            orch.on_pdu_session_established(psi);
+        }
+        let all = uplink_data_status(psis).unwrap();
+        assert_eq!(orch.uplink_ready_psis() & all, all, "precondition: up");
+        orch.on_nas_signalling_connection_released();
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        assert_eq!(orch.uplink_ready_psis() & all, 0, "the user plane went");
+        orch
+    }
+
+    fn psi_bits_601(psis: &[u8]) -> u16 {
+        uplink_data_status(psis).unwrap_or(0)
+    }
+
+    /// #601, the gNB-restart path seen live: RLF, a mobility registration on
+    /// the new gNB with nothing held (no follow-on), the AN release, a page
+    /// answered with a SERVICE REQUEST naming no session, and its SERVICE
+    /// ACCEPT. The user plane of PSI 1 is still down, so its next uplink in
+    /// CM-CONNECTED is held and asks with a SERVICE REQUEST naming exactly PSI 1.
+    /// Before, any SERVICE ACCEPT cleared one flag: the uplink went to a gNB with
+    /// no tunnel for it, and no request was ever sent.
+    #[test]
+    fn after_a_page_answered_for_no_session_uplink_asks_for_its_user_plane_601() {
+        let psi1 = psi_bits_601(&[1]);
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        orch.on_pdu_session_established(1);
+
+        // gNB restart: RLF, then a mobility registration with nothing held.
+        orch.on_nas_signalling_connection_released();
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        let (_outer, full) = open_registration_request(&orch, first_sent_pdu(&outs));
+        assert_eq!(full.uplink_data_status, None, "nothing held");
+        let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
+            SmsOverNasAllowed::NotAllowed,
+            RegistrationResultValue::ThreeGppAccess,
+        ));
+        acc.tai_list = Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]);
+        let mut plain = Vec::new();
+        acc.encode(&mut plain);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        assert_eq!(orch.uplink_ready_psis() & psi1, 0, "no user plane yet");
+
+        // The AN release, then a page answered from 5GMM-IDLE.
+        orch.on_nas_signalling_connection_released();
+        let outs = orch.start_service_request(ServiceType::MobileTerminatedServices, None);
+        assert_eq!(sent_service_request_601(&orch, &outs), Some((true, None)));
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        accept_service_request_601(&mut orch, None, 3);
+        assert!(!orch.service_request_in_progress());
+
+        assert_eq!(
+            orch.uplink_ready_psis() & psi1,
+            0,
+            "the page's SERVICE ACCEPT named no session: PSI 1's uplink is held"
+        );
+        let outs = orch.uplink_pending(Some(1));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1))),
+            "a SERVICE REQUEST from CM-CONNECTED naming PSI 1: {outs:?}"
+        );
+        // The burst behind the first packet sends nothing more.
+        assert!(orch.uplink_pending(Some(1)).is_empty());
+        assert_eq!(orch.uplink_ready_psis() & psi1, 0);
+
+        accept_service_request_601(&mut orch, Some(0), 4);
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1, "user plane back");
+        assert!(orch.uplink_user_plane_ready());
+        assert_eq!(orch.held_uplink_data_status, None);
+        assert!(orch.uplink_pending(Some(1)).is_empty(), "sent, no request");
+    }
+
+    /// #601, the reactivation-failure path (nextgcore #2309): the SERVICE
+    /// ACCEPT reports PSI 1 not re-established. Its uplink stays held, and it is
+    /// asked for again only after a backoff of 1 s, then 2 s, ...: not once per
+    /// packet. Success resets the backoff.
+    #[test]
+    fn a_session_the_network_did_not_re_establish_backs_off_before_asking_again_601() {
+        let psi1 = psi_bits_601(&[1]);
+        let mut orch = connected_with_sessions_down_601(&[1]);
+        let outs = orch.uplink_pending(Some(1));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1)))
+        );
+        let outs = accept_service_request_601(&mut orch, Some(psi1), 2);
+        assert!(outs.is_empty(), "no new request at once: {outs:?}");
+        assert_eq!(orch.uplink_ready_psis() & psi1, 0, "still down");
+        assert_eq!(orch.held_uplink_data_status, Some(psi1), "still held");
+
+        for _ in 0..50 {
+            assert!(
+                orch.uplink_pending(Some(1)).is_empty(),
+                "inside the backoff"
+            );
+        }
+        orch.up_clock_advance += std::time::Duration::from_millis(900);
+        assert!(
+            orch.tick().is_empty(),
+            "0.9 s: still inside the 1 s backoff"
+        );
+        orch.up_clock_advance += std::time::Duration::from_millis(150);
+        let outs = orch.tick();
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1))),
+            "1 s over: asked again with no new packet"
+        );
+
+        // A second failure doubles the wait.
+        accept_service_request_601(&mut orch, Some(psi1), 3);
+        orch.up_clock_advance += std::time::Duration::from_millis(1500);
+        assert!(orch.tick().is_empty(), "1.5 s of a 2 s backoff");
+        assert!(orch.uplink_pending(Some(1)).is_empty());
+        orch.up_clock_advance += std::time::Duration::from_millis(600);
+        let outs = orch.uplink_pending(Some(1));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1))),
+            "2 s over: the next packet asks"
+        );
+
+        // Success brings the user plane back and resets the backoff.
+        accept_service_request_601(&mut orch, Some(0), 4);
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1);
+        orch.on_nas_signalling_connection_released();
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        let outs = orch.uplink_pending(Some(1));
+        assert!(sent_service_request_601(&orch, &outs).is_some());
+        accept_service_request_601(&mut orch, Some(psi1), 5);
+        orch.up_clock_advance += std::time::Duration::from_millis(1050);
+        let outs = orch.tick();
+        assert!(
+            sent_service_request_601(&orch, &outs).is_some(),
+            "back to a 1 s backoff after the success"
+        );
+    }
+
+    /// #601: two sessions, the network re-establishes one. The good one flows
+    /// at once; the bad one stays held and alone is asked for again after its
+    /// backoff.
+    #[test]
+    fn with_two_sessions_a_partial_failure_lets_the_good_one_flow_601() {
+        let (psi1, psi5) = (psi_bits_601(&[1]), psi_bits_601(&[5]));
+        let mut orch = connected_with_sessions_down_601(&[1, 5]);
+        // Uplink on both; one request names what is held. (The first request
+        // times out with PSI 5's uplink arriving meanwhile, so the next one
+        // names both.)
+        let outs = orch.uplink_pending(Some(1));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1)))
+        );
+        assert!(orch.uplink_pending(Some(5)).is_empty(), "one at a time");
+        orch.handle_t3517_expiry();
+        orch.timers.stop(TIMER_T3517, true);
+        let outs = orch.uplink_pending(Some(1));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1 | psi5))),
+            "both down with uplink held"
+        );
+
+        // PSI 5 not re-established.
+        let outs = accept_service_request_601(&mut orch, Some(psi5), 2);
+        assert!(outs.is_empty(), "PSI 5 backs off: {outs:?}");
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1, "PSI 1 flows");
+        assert_eq!(orch.uplink_ready_psis() & psi5, 0, "PSI 5 held");
+        assert!(!orch.uplink_user_plane_ready(), "not every session is up");
+        assert!(
+            orch.uplink_pending(Some(1)).is_empty(),
+            "PSI 1 needs nothing"
+        );
+        assert!(orch.uplink_pending(Some(5)).is_empty(), "PSI 5 backs off");
+
+        orch.up_clock_advance += std::time::Duration::from_millis(1050);
+        let outs = orch.tick();
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi5))),
+            "PSI 5 alone is asked for again"
+        );
+        assert_eq!(
+            orch.uplink_ready_psis() & psi1,
+            psi1,
+            "PSI 1 keeps flowing while PSI 5's request runs"
+        );
+        accept_service_request_601(&mut orch, Some(0), 3);
+        assert_eq!(orch.uplink_ready_psis() & (psi1 | psi5), psi1 | psi5);
+        assert!(orch.uplink_user_plane_ready());
+    }
+
+    /// #601: a session released while its user plane is down (by the PDU
+    /// session status, or locally) leaves the state: it is not named again, and
+    /// its backoff does not start a request for it.
+    #[test]
+    fn a_released_session_drops_out_of_the_user_plane_state_601() {
+        let (psi1, psi5) = (psi_bits_601(&[1]), psi_bits_601(&[5]));
+        let mut orch = connected_with_sessions_down_601(&[1, 5]);
+        orch.uplink_pending(Some(5));
+        accept_service_request_601(&mut orch, Some(psi5), 2);
+        assert_eq!(orch.held_uplink_data_status, Some(psi5));
+
+        orch.on_pdu_session_released(5);
+        assert_eq!(orch.held_uplink_data_status, None, "its uplink goes");
+        assert_eq!(orch.up_down & psi5, 0, "no user plane to wait for");
+        orch.up_clock_advance += std::time::Duration::from_secs(120);
+        assert!(orch.tick().is_empty(), "no request for a released session");
+
+        // PSI 1 is still down and is named alone.
+        let outs = orch.uplink_pending(Some(1));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1)))
+        );
+        // Released while a request for it runs: the Accept does not bring it
+        // back, nor ask for it.
+        orch.uplink_pending(Some(5));
+        orch.on_pdu_session_released(1);
+        let outs = accept_service_request_601(&mut orch, Some(0), 3);
+        assert!(outs.is_empty(), "{outs:?}");
+        assert_eq!(orch.held_uplink_data_status, None);
+        assert_eq!(orch.active_pdu_sessions(), 0);
+    }
+
+    /// #601, TS 24.501 §5.6.1.2: one SERVICE REQUEST procedure at a time.
+    /// Uplink on any session while one runs starts no second one; the SERVICE
+    /// ACCEPT then asks for what its request did not name.
+    #[test]
+    fn one_service_request_procedure_at_a_time_601() {
+        let (psi1, psi5) = (psi_bits_601(&[1]), psi_bits_601(&[5]));
+        let mut orch = connected_with_sessions_down_601(&[1, 5]);
+        let outs = orch.uplink_pending(Some(1));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1)))
+        );
+        assert!(orch.timers().t3517.is_running());
+        for _ in 0..20 {
+            assert!(orch.uplink_pending(Some(1)).is_empty());
+            assert!(orch.uplink_pending(Some(5)).is_empty());
+        }
+        orch.up_clock_advance += std::time::Duration::from_secs(5);
+        assert!(
+            !orch
+                .tick()
+                .iter()
+                .any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+            "nothing while T3517 runs"
+        );
+
+        let outs = accept_service_request_601(&mut orch, Some(0), 2);
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi5))),
+            "the Accept asks for the session its request did not name"
+        );
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1);
+        assert_eq!(orch.uplink_ready_psis() & psi5, 0);
+    }
+
+    /// #601: against a network that refuses the user plane every time, a UE
+    /// with uplink on every 100 ms tick for 10 minutes sends a bounded number of
+    /// SERVICE REQUESTs, never two at once, spaced 1 s, 2 s, 4 s, ... and at most
+    /// 60 s apart. Without the backoff it sent one per packet.
+    #[test]
+    fn a_refusing_network_gets_a_bounded_number_of_service_requests_601() {
+        let psi1 = psi_bits_601(&[1]);
+        let step = std::time::Duration::from_millis(100);
+        let mut orch = connected_with_sessions_down_601(&[1]);
+        let mut dl = 2u8;
+        let mut sent_at = Vec::new();
+        for i in 0..6000u32 {
+            let mut outs = orch.tick();
+            if outs.is_empty() {
+                outs = orch.uplink_pending(Some(1));
+            }
+            if let Some((idle, uds)) = sent_service_request_601(&orch, &outs) {
+                assert!(!idle);
+                assert_eq!(uds, Some(psi1));
+                sent_at.push(step * i);
+                // The refusing stub answers at once: PSI 1 not re-established.
+                let outs = accept_service_request_601(&mut orch, Some(psi1), dl);
+                assert!(
+                    sent_service_request_601(&orch, &outs).is_none(),
+                    "no request straight after a refusal"
+                );
+                dl = dl.wrapping_add(1);
+            } else {
+                assert!(
+                    outs.iter().all(|o| !matches!(o, MmOutput::SendNasPdu(_))),
+                    "{outs:?}"
+                );
+            }
+            orch.up_clock_advance += step;
+        }
+        // 0, 1, 3, 7, 15, 31, 63, 123, 183, ... 543 s: 15 requests.
+        assert!(
+            (14..=16).contains(&sent_at.len()),
+            "{} requests: {sent_at:?}",
+            sent_at.len()
+        );
+        let gaps: Vec<_> = sent_at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps[0] >= std::time::Duration::from_secs(1), "{gaps:?}");
+        for w in gaps.windows(2) {
+            assert!(w[1] + step >= w[0], "the wait never shrinks: {gaps:?}");
+        }
+        assert!(
+            gaps.iter()
+                .all(|g| *g <= UP_REESTABLISH_BACKOFF_MAX + step * 2),
+            "capped at 60 s: {gaps:?}"
+        );
     }
 }

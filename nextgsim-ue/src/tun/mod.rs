@@ -25,4 +25,4 @@ pub use config::TunConfig;
 pub use interface::{TunError, TunInterface, TunReader, TunWriter};
 pub use packet::{is_valid_ip_packet, IpPacket, IpVersion};
 pub use task::{spawn_tun_reader, TunAppMessage, TunMessage, TunTask, TunTaskConfig};
-pub use uplink_buffer::{UplinkBuffer, DEFAULT_UPLINK_BUFFER_PACKETS};
+pub use uplink_buffer::{psi_bit, UplinkBuffer, DEFAULT_UPLINK_BUFFER_PACKETS};
