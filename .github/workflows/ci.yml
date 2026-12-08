@@ -1202,6 +1202,100 @@ jobs:
                  tail -60 /tmp/ue.log; exit 1; }
           echo "Idle-mode Service Request accepted by nextgcore."
 
+      - name: Deregister the UE from 5GMM-IDLE (#600)
+        # From 5GMM-IDLE the DEREGISTRATION REQUEST is an initial NAS message:
+        # integrity protected, NOT ciphered, and sent as is, since all its IEs
+        # are cleartext IEs (TS 24.501 §4.4.6, TS 33.501 §6.4.6). Before #600
+        # this UE ciphered it, amfd could not read the 5GS mobile identity
+        # ("Unhandled NAS message type"), and the UE ran out T3521 while the
+        # network kept its context and PDU session. Uses the gNB's nr-cli
+        # copied in by the previous step.
+        run: |
+          set -euo pipefail
+          cd nextgcore/docker/rust
+          # The UE's own CLI server binds 127.0.0.1 in its container too.
+          docker cp binaries/nr-cli nextgsim-ue:/tmp/nr-cli
+          docker compose exec -T --user root ue chmod 0755 /tmp/nr-cli
+          NODE=$(docker compose exec -T ue /tmp/nr-cli --dump | grep -m1 -E '^ue[0-9]+' || true)
+          test -n "$NODE" || { echo "::error::nr-cli lists no UE node"; exit 1; }
+          # The Service Request above left the UE CM-CONNECTED: release it again.
+          UE_ID=$(docker compose exec -T gnb /tmp/nr-cli gnb --exec 'ue-list' \
+                  | grep -oE 'ue_id: [0-9]+' | head -1 | grep -oE '[0-9]+')
+          test -n "$UE_ID" || { echo "::error::the gNB listed no UE context"; exit 1; }
+          docker compose logs ue > /tmp/ue.log 2>&1 || true
+          before=$(grep -cF 'Received RRC Release' /tmp/ue.log || true)
+          docker compose exec -T gnb /tmp/nr-cli gnb --exec "ue-release ${UE_ID}"
+          idle=
+          for _ in $(seq 1 30); do
+            docker compose exec -T ue /tmp/nr-cli "$NODE" -e status > /tmp/ue-status.txt 2>&1 || true
+            docker compose logs ue > /tmp/ue.log 2>&1 || true
+            if [ "$(grep -cF 'Received RRC Release' /tmp/ue.log || true)" -gt "$before" ] \
+               && grep -qF 'CM-IDLE' /tmp/ue-status.txt; then idle=1; break; fi
+            sleep 1
+          done
+          test -n "$idle" \
+            || { echo "::error::the UE did not return to CM-IDLE after the release"; \
+                 cat /tmp/ue-status.txt; tail -40 /tmp/ue.log; exit 1; }
+          docker compose exec -T ue /tmp/nr-cli "$NODE" -e 'deregister normal'
+          # T3521 is 15 s: a request the AMF cannot read times out inside this wait.
+          for _ in $(seq 1 30); do
+            docker compose logs ue > /tmp/ue.log 2>&1 || true
+            if grep -qF 'Deregistration Accept received' /tmp/ue.log; then break; fi
+            sleep 1
+          done
+          docker compose logs amf > /tmp/amf.log 2>&1 || true
+          grep -F 'Deregistration Accept received' /tmp/ue.log \
+            || { echo "::error::the UE never received a Deregistration Accept for its \
+                 request from 5GMM-IDLE"; \
+                 grep -iE 'deregistration|T3521' /tmp/ue.log | tail -10; \
+                 grep -iE 'deregistration|unhandled' /tmp/amf.log | tail -10; exit 1; }
+          if grep -F 'T3521 expired' /tmp/ue.log; then
+            echo "::error::T3521 expired: the AMF did not answer the first request"; exit 1
+          fi
+          # amfd logs some of these after the UE already has its Accept (the SM
+          # context release once came 39 ms after it), so its log is re-read
+          # until every line is in, not read once.
+          amf_lines=('Deregistration Request from CM-IDLE' 'Deregistration Accept sent to UE'
+                     'UE Context Release Command sent (UE' 'SMF SM Context Released: PSI=')
+          missing=
+          for _ in $(seq 1 15); do
+            docker compose logs amf > /tmp/amf.log 2>&1 || true
+            missing=
+            for line in "${amf_lines[@]}"; do
+              grep -qF -- "$line" /tmp/amf.log || missing="${missing} [${line}]"
+            done
+            [ -z "$missing" ] && break
+            sleep 1
+          done
+          [ -z "$missing" ] \
+            || { echo "::error::15 s after the UE's Deregistration Accept, amfd's log still \
+                 lacks:${missing}"; \
+                 grep -iE 'deregistration|context release|unhandled' /tmp/amf.log | tail -15; exit 1; }
+          grep -F 'Deregistration Request from CM-IDLE' /tmp/amf.log | grep -F 'integrity verified' \
+            || { echo "::error::amfd did not take the request as an integrity-verified \
+                 initial NAS message from CM-IDLE"; \
+                 grep -iE 'deregistration|unhandled' /tmp/amf.log | tail -10; exit 1; }
+          # amfd answers, then releases the UE: its NG connection, and its PDU
+          # session at the SMF.
+          ../../../nextgsim/scripts/assert-ordered.sh /tmp/amf.log \
+            'Deregistration Request from CM-IDLE' \
+            'Deregistration Accept sent to UE' \
+            'UE Context Release Command sent (UE'
+          ../../../nextgsim/scripts/assert-ordered.sh /tmp/amf.log \
+            'Deregistration Request from CM-IDLE' \
+            'SMF SM Context Released: PSI='
+          # The CLI reads the state the NAS task publishes, which can trail the
+          # Accept: re-read it too.
+          for _ in $(seq 1 10); do
+            docker compose exec -T ue /tmp/nr-cli "$NODE" -e status > /tmp/ue-status.txt 2>&1 || true
+            grep -qF 'RM-DEREGISTERED' /tmp/ue-status.txt && break
+            sleep 1
+          done
+          grep -F 'RM-DEREGISTERED' /tmp/ue-status.txt \
+            || { echo "::error::10 s after its Deregistration Accept, the UE is not \
+                 RM-DEREGISTERED"; cat /tmp/ue-status.txt; exit 1; }
+          echo "Deregistration from 5GMM-IDLE accepted by nextgcore."
+
       - name: Build the SBI client round trip (#457)
         # On the runner, then run in ubuntu:24.04 (the runner's own OS, so the
         # same glibc) on the compose network. No port is published.

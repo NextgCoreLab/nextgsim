@@ -1923,7 +1923,7 @@ impl MmOrchestrator {
                             ev.expiry_count, MAX_DEREGISTRATION_ATTEMPTS
                         );
                         self.timers.start(TIMER_T3521, false);
-                        let protected = self.protect_if_active(pdu);
+                        let protected = self.protect_deregistration_request(pdu);
                         return vec![MmOutput::SendNasPdu(protected)];
                     }
                     Vec::new()
@@ -4361,7 +4361,7 @@ impl MmOrchestrator {
             self.timers.start(TIMER_T3521, true);
         }
         info!("Sending Deregistration Request (switch_off={switch_off})");
-        let pdu = self.protect_if_active(plain);
+        let pdu = self.protect_deregistration_request(plain);
         if switch_off {
             // TS 24.501 §5.5.2.2.1: a switched-off UE may power down as soon as
             // the request is sent, and the AMF answers a switch-off with no
@@ -4376,6 +4376,29 @@ impl MmOrchestrator {
             self.state.switch_mm_state(MmSubState::Null);
         }
         vec![MmOutput::SendNasPdu(pdu)]
+    }
+
+    /// Protect a DEREGISTRATION REQUEST (UE originating) for sending now (#600).
+    ///
+    /// Sent from 5GMM-IDLE, it is an initial NAS message (TS 24.501 §4.4.6). With
+    /// a valid 5G NAS security context it is then integrity protected but not
+    /// ciphered: security header type 1 (TS 33.501 §6.4.6). Every IE it has (the
+    /// de-registration type, the ngKSI and the 5GS mobile identity) is a
+    /// cleartext IE, so it goes as is, with no NAS message container (§4.4.6 b)
+    /// 3)). The AMF reads the 5GS mobile identity to find the UE's context; sent
+    /// ciphered, it could not, and dropped the request ("Unhandled NAS message
+    /// type 0xa3"). On an established NAS signalling connection it is protected
+    /// like any other uplink message. A T3521 retransmission is protected for
+    /// the CM state it goes out in: from 5GMM-IDLE when T3521 expired before any
+    /// connection came up, on the connection otherwise. (A release of the
+    /// connection before the DEREGISTRATION ACCEPT should abort the procedure
+    /// instead, TS 24.501 §5.5.2.2.6 a): nextgsim #606.)
+    fn protect_deregistration_request(&mut self, plain: Vec<u8>) -> Vec<u8> {
+        if self.state.is_idle() && self.sec.is_active() {
+            self.protect_uplink(plain, SecurityHeaderType::IntegrityProtected)
+        } else {
+            self.protect_if_active(plain)
+        }
     }
 
     fn handle_deregistration_accept(&mut self) -> Vec<MmOutput> {
@@ -10997,6 +11020,170 @@ mod tests {
         );
         assert_eq!(orch.state().mm_substate(), MmSubState::Null);
         assert!(orch.state().is_deregistered());
+    }
+
+    /// The plain DEREGISTRATION REQUEST (UE originating) header: EPD, plain
+    /// security header, message type 0x45.
+    const DEREG_REQUEST_HEADER: [u8; 3] = [0x7E, 0x00, 0x45];
+
+    /// Check `pdu`'s MAC under `orch`'s context at uplink NAS COUNT `count`, and
+    /// return its security header type and its payload deciphered (as is when the
+    /// header says it is not ciphered).
+    fn opened_uplink(orch: &MmOrchestrator, pdu: &[u8], count: NasCount) -> (u8, Vec<u8>) {
+        let sec = orch.security_context();
+        let mac = compute_nas_mac(
+            sec.integrity_algorithm(),
+            sec.keys().knas_int().expect("KNASint"),
+            &count,
+            NasDirection::Uplink,
+            count.sqn,
+            &pdu[7..],
+        );
+        assert_eq!(&pdu[2..6], &mac, "the uplink MAC verifies: {pdu:02x?}");
+        assert_eq!(pdu[6], count.sqn, "the SQN is the uplink NAS COUNT's");
+        let mut payload = pdu[7..].to_vec();
+        if pdu[1] == u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered) {
+            nas_cipher(
+                sec.ciphering_algorithm(),
+                sec.keys().knas_enc().expect("KNASenc"),
+                &count,
+                NAS_BEARER,
+                NasDirection::Uplink,
+                &mut payload,
+            );
+        }
+        (pdu[1], payload)
+    }
+
+    /// A registered UE with an active NAS security context (NIA2/NEA2), in
+    /// `cm` state.
+    fn registered_ue_in(cm: CmState) -> MmOrchestrator {
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        assert!(orch.state().is_registered());
+        orch.state_mut().switch_cm_state(cm);
+        orch
+    }
+
+    /// **#600**, TS 24.501 §4.4.6, TS 33.501 §6.4.6. From 5GMM-IDLE the
+    /// DEREGISTRATION REQUEST is an initial NAS message. With a valid context it
+    /// goes integrity protected but NOT ciphered (security header type 1), the
+    /// whole message in clear: all its IEs are cleartext IEs, so there is no NAS
+    /// message container. The AMF reads its 5GS mobile identity to find the UE.
+    /// Sent ciphered (type 2), it was dropped as "Unhandled NAS message type
+    /// 0xa3". Switch-off from 5GMM-IDLE is an initial NAS message too.
+    ///
+    /// REVERT-VERIFIED: with `protect_if_active`, this fails at "security header
+    /// type 1".
+    #[test]
+    fn a_deregistration_request_from_5gmm_idle_is_integrity_protected_not_ciphered_600() {
+        for switch_off in [false, true] {
+            let mut orch = registered_ue_in(CmState::Idle);
+            let count = *orch.security_context().uplink_count();
+            let outs = orch.start_deregistration(switch_off);
+            let pdu = first_sent_pdu(&outs);
+            assert_eq!(
+                pdu[1],
+                u8::from(SecurityHeaderType::IntegrityProtected),
+                "security header type 1 (switch_off={switch_off}): {pdu:02x?}"
+            );
+            let (_, plain) = opened_uplink(&orch, pdu, count);
+            assert_eq!(
+                &pdu[7..10],
+                &DEREG_REQUEST_HEADER,
+                "the message is in clear"
+            );
+            DeregistrationRequestUeOriginating::decode(&mut &plain[3..])
+                .expect("a DEREGISTRATION REQUEST");
+        }
+    }
+
+    /// **#600**, the other half. On an established NAS signalling connection
+    /// (CM-CONNECTED) the DEREGISTRATION REQUEST is ciphered like any uplink
+    /// message: security header type 2. It passed in the #1346 run, and must stay.
+    ///
+    /// REVERT-VERIFIED: protecting it with type 1 whatever the CM state fails at
+    /// "security header type 2".
+    #[test]
+    fn a_deregistration_request_on_a_connection_is_ciphered_600() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let count = *orch.security_context().uplink_count();
+        let outs = orch.start_deregistration(false);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered),
+            "security header type 2: {pdu:02x?}"
+        );
+        let (_, plain) = opened_uplink(&orch, pdu, count);
+        assert_ne!(
+            &pdu[7..10],
+            &DEREG_REQUEST_HEADER,
+            "the message is ciphered"
+        );
+        assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER);
+    }
+
+    /// **#600**, TS 24.501 §4.4.4.3 f) and NOTE 2: with no valid 5G NAS security
+    /// context the DEREGISTRATION REQUEST from 5GMM-IDLE goes plain (security
+    /// header type 0), which the AMF may process.
+    ///
+    /// REVERT-VERIFIED: with type 1 whenever the UE is in 5GMM-IDLE, this fails
+    /// at "security header type 0".
+    #[test]
+    fn a_deregistration_request_without_a_security_context_goes_plain_600() {
+        let mut orch = registered_ue_in(CmState::Idle);
+        orch.sec.reset();
+        assert!(!orch.sec.is_active(), "precondition: no context");
+        let outs = orch.start_deregistration(false);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::NotProtected),
+            "security header type 0: {pdu:02x?}"
+        );
+        assert_eq!(&pdu[..3], &DEREG_REQUEST_HEADER);
+        DeregistrationRequestUeOriginating::decode(&mut &pdu[3..])
+            .expect("a DEREGISTRATION REQUEST");
+    }
+
+    /// **#600**: a T3521 retransmission is protected for the CM state it goes out
+    /// in. From 5GMM-IDLE (T3521 expired before any connection came up) it is an
+    /// initial NAS message again (type 1); on the connection, it is ciphered. The
+    /// test sets the CM state directly: a release before the DEREGISTRATION
+    /// ACCEPT should abort the procedure instead (TS 24.501 §5.5.2.2.6 a),
+    /// nextgsim #606).
+    ///
+    /// REVERT-VERIFIED: with `protect_if_active` in the T3521 arm, this fails at
+    /// "the retransmission from 5GMM-IDLE".
+    #[test]
+    fn a_t3521_retransmission_is_protected_for_its_cm_state_600() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.start_deregistration(false);
+
+        orch.state_mut().switch_cm_state(CmState::Idle);
+        let count = *orch.security_context().uplink_count();
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3521, true, 1));
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "the retransmission from 5GMM-IDLE: {pdu:02x?}"
+        );
+        opened_uplink(&orch, pdu, count);
+
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        let count = *orch.security_context().uplink_count();
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3521, true, 2));
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered),
+            "the retransmission on the connection: {pdu:02x?}"
+        );
+        let (_, plain) = opened_uplink(&orch, pdu, count);
+        assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER);
     }
 
     // TS 24.501 §5.4.3.3: the UE reuses a stored SUCI while T3519 runs and only
