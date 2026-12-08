@@ -12,7 +12,7 @@ use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::interval;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::tasks::{NasMessage, RlfCause, RlsMessage, RrcMessage, Task, TaskMessage, UeTaskBase};
 
@@ -1035,7 +1035,7 @@ impl RlsTask {
                     // delivery is per session and the radio bearer is not. Resolved
                     // rather than derived -- see `psi_for_drb`.
                     let psi = self.psi_for_drb(drb_id);
-                    debug!(
+                    trace!(
                         "Downlink data (RLC): drb_id={}, psi={}, len={}",
                         drb_id,
                         psi,
@@ -1118,7 +1118,7 @@ impl RlsTask {
                             }
                         };
 
-                        debug!(
+                        trace!(
                             "DRB SDU for NAS: drb_id={}, psi={}, len={}",
                             drb_id,
                             psi,
@@ -1303,7 +1303,7 @@ impl RlsTask {
         // two arrive at the reference point in different frames. Zero on a
         // terrestrial cell.
         let ntn_offset_us = self.apply_ntn_uplink_timing();
-        debug!(
+        trace!(
             "Uplink data (RLC): psi={}, drb_id={}, len={}, ntn_transmit_offset={}us",
             psi,
             drb_id,

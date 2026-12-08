@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, trace, warn};
 
 use nextgsim_common::OctetString;
 
@@ -253,7 +253,7 @@ impl TunTask {
                             Ok(buf) => {
                                 // Validate and parse the packet
                                 if let Some(packet) = IpPacket::parse(&buf) {
-                                    debug!(
+                                    trace!(
                                         "Read {:?} packet ({} bytes) from TUN interface for PSI {}",
                                         packet.version(),
                                         buf.len(),
@@ -356,7 +356,7 @@ impl TunTask {
 
         match writer.send(data).await {
             Ok(n) => {
-                debug!("Wrote {} bytes to TUN interface for PSI {}", n, psi);
+                trace!("Wrote {} bytes to TUN interface for PSI {}", n, psi);
             }
             Err(e) => {
                 error!("Failed to write to TUN interface for PSI {}: {}", psi, e);
@@ -410,7 +410,7 @@ pub fn spawn_tun_reader(
                 Ok(buf) => {
                     // Validate and parse the packet
                     if let Some(packet) = IpPacket::parse(&buf) {
-                        debug!(
+                        trace!(
                             "Read {:?} packet ({} bytes) from TUN interface for PSI {}",
                             packet.version(),
                             buf.len(),

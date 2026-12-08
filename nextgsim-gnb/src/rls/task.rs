@@ -12,7 +12,7 @@ use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::interval;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::tasks::{
     AgentMessage, GnbTaskBase, GtpMessage, NwdafMessage, RlsMessage, RrcMessage, Task, TaskMessage,
@@ -928,7 +928,7 @@ impl RlsTask {
         // tunnel is per session, and the radio bearer is not.
         let psi = self.psi_for_drb(ue_id, drb_id);
 
-        debug!(
+        trace!(
             "Uplink data (RLC): ue_id={}, drb_id={}, psi={}, len={}",
             ue_id,
             drb_id,
@@ -1006,7 +1006,7 @@ impl RlsTask {
                 }
             };
 
-            debug!(
+            trace!(
                 "DRB SDU for GTP: ue_id={}, psi={}, len={}",
                 ue_id,
                 psi,
@@ -1103,7 +1103,7 @@ impl RlsTask {
             return;
         }
 
-        debug!(
+        trace!(
             "Broadcast RRC: channel={:?}, pdu_id={}, len={}, destinations={}",
             rrc_channel,
             pdu_id,
@@ -1148,7 +1148,7 @@ impl RlsTask {
             }
         };
 
-        debug!(
+        trace!(
             "Downlink data (RLC): ue_id={}, psi={}, drb_id={}, len={}",
             ue_id,
             psi,

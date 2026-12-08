@@ -484,7 +484,8 @@ impl CellSelector {
     /// Update MIB information for a cell
     pub fn update_mib(&mut self, cell_id: i32, mib: MibInfo) {
         if let Some(cell) = self.cells.get_mut(&cell_id) {
-            tracing::debug!(
+            // Every 80 ms; the RRC task logs a change at INFO (#602).
+            tracing::trace!(
                 "MIB updated for cell {}: barred={}, intra_freq_reselect={}",
                 cell_id,
                 mib.is_barred,
@@ -497,7 +498,8 @@ impl CellSelector {
     /// Update SIB1 information for a cell
     pub fn update_sib1(&mut self, cell_id: i32, sib1: Sib1Info) {
         if let Some(cell) = self.cells.get_mut(&cell_id) {
-            tracing::debug!(
+            // Every 160 ms; the RRC task logs a change at INFO (#602).
+            tracing::trace!(
                 "SIB1 updated for cell {}: plmn={}, tac={}, reserved={}",
                 cell_id,
                 sib1.plmn,

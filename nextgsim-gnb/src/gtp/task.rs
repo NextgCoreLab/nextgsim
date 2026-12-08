@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use nextgsim_gtp::codec::{
     ntp_timestamp, GtpHeader, GtpMessageType, PduSessionInfo, QmpTimestamps,
@@ -787,7 +787,7 @@ impl GtpTask {
                     error!("Failed to send GTP-U uplink: {}", e);
                 } else {
                     self.note_user_plane_activity(ue_id);
-                    debug!(
+                    trace!(
                         "Sent uplink GTP-U: ue_id={}, psi={}, teid={:#x}, {} bytes",
                         ue_id,
                         psi,
@@ -1106,7 +1106,7 @@ impl GtpTask {
                 if let Err(e) = self.task_base.rls_tx.send(msg).await {
                     error!("Failed to send downlink data to RLS: {}", e);
                 } else {
-                    debug!(
+                    trace!(
                         "Forwarded downlink data: ue_id={}, psi={}, drb_id={}, qfi={:?}, rqi={}, \
                          {} bytes",
                         dl.ue_id,

@@ -60,6 +60,7 @@
 //!
 //! Based on UERANSIM's UE RRC implementation from `src/ue/rrc/`.
 
+pub mod broadcast_log;
 pub mod cell_selection;
 pub mod conditional_handover;
 pub mod handover;
