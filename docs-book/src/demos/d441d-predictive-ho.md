@@ -227,7 +227,11 @@ K seeds when K ≥ 10, which covers the 24-seed table, and on all K below that,
 which covers the 3-seed EKS validation. `a3` needs it on all K, with the UE's
 report inside the replica's range. Every planned seed must have exactly one row.
 A missing, duplicated or unplanned seed fails the table, and so does
-`D441D_MIN_CHAINS` outside 1..K. The lead time is not asserted positive.
+`D441D_MIN_CHAINS` outside 1..K. In `lsq` and `onnx` a chained seed counts
+only when it leads A3: the lead's lower bound must be above
+`D441D_A3_SLACK_MS` (250 ms by default), the slack the `a3` arm allows the UE's
+report around the replica. A chain that fired after A3 is still scored and
+shown, but it does not count toward the pass.
 
 The harness writes the rows to `rows.tsv` and the per-arm table to `table.md`,
 both under `$DEMO_ARTEFACTS/d441d/<arm>/`. Under GitHub Actions the table also
@@ -270,13 +274,15 @@ never passes (nextgsim#587). That is a product defect, not a harness one, and
 Dispatch [44331944869](https://github.com/NextgCoreLab/nextgsim/actions/runs/44331944869)
 on main 6ff00e4, with nextgcore pinned at a7917ba3, 2026-11-18. Seeds 1..=24 at σ 4 dB.
 
-| arm | seeds | chain held | bar | lead lower bound: median / p10 | lead upper bound: median | ping-pongs | returns | failures | A3 fallbacks | stranded | exhausted | verdict |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| lsq | 24 | 24 | 22 | 4070 / 3081 ms | 6670 ms | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
-| a3 | 24 | 24 | 24 | — | — | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
-| onnx | 24 | 0 | 22 | — | — | 0 | 0 | 0 | 24 | 0 | 0 | FAIL (#587) |
+| arm | seeds | chain held | bar | lead lower bound: median / p10 | lead lower bound > 250 ms | lead upper bound: median | ping-pongs | returns | failures | A3 fallbacks | stranded | exhausted | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| lsq | 24 | 24 | 22 | 4070 / 3081 ms | 24/24 | 6670 ms | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
+| a3 | 24 | 24 | 24 | — | — | — | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
+| onnx | 24 | 0 | 22 | — | 0/24 | — | 0 | 0 | 0 | 24 | 0 | 0 | FAIL (#587) |
 
-The lead's lower bound was positive on 24/24 lsq seeds. The same dispatch's
+The lead's lower bound was positive on 24/24 lsq seeds. This run predates the
+lead gate. Its per-seed rows (in the job log) clear the gate too: the lowest
+lower bound was 2071 ms, on seed 15. The same dispatch's
 `arms` job (off, invalid, conflict, runtime-switch) passed `off` and then
 stopped on a harness defect in the `invalid` arm: `compose up` fails when
 gnb-west refuses its config. The fix is nextgsim#586.
@@ -359,7 +365,9 @@ ping-pong at the target.
   the seeds differ, the neighbour's level is wrong with no other sign. Compare
   the gNBs' startup lines.
 - Lead time is measured at the source gNB, because the core cannot tell the
-  arms apart. It is not asserted positive on every seed.
+  arms apart. A seed counts toward an `lsq` or `onnx` pass only when the lead's
+  lower bound is above the replica's slack (`D441D_A3_SLACK_MS`, 250 ms). A
+  seed that falls short is still shown in the table.
 - A lead is not free. A UE handed over before A3 lands where the source is
   still the stronger cell. The ping-pong and failure columns are where that
   shows.

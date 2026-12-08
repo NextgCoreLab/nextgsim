@@ -1,0 +1,15 @@
+diff --git a/nextgsim-gnb/src/rrc/task.rs b/nextgsim-gnb/src/rrc/task.rs
+--- a/nextgsim-gnb/src/rrc/task.rs
++++ b/nextgsim-gnb/src/rrc/task.rs
+@@ -1321,6 +1321,11 @@
+     /// [`A3_FALLBACK_GRACE_MS`]: crate::nwdaf::d441d::A3_FALLBACK_GRACE_MS
+     #[cfg(feature = "demo-d441d-predictive-ho")]
+     fn d441d_shadow_a3_report(&mut self, ue_id: i32, pci: u16) -> bool {
++        // REVERT d441d-no-a3-hold: in the predictive modes A3 acts at once, as
++        // in mode a3 (no hold, no d441d_a3_pending entry).
++        if self.a3_in_shadow().is_some() {
++            return false;
++        }
+         let Some(mode) = self.a3_in_shadow() else {
+             return false;
+         };

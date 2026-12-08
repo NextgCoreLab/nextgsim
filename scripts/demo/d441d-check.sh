@@ -34,7 +34,11 @@
 #   lsq, onnx   the chain on >= K-2 of K seeds when K >= 10, else on all K: prediction -> NWDAF-recommended
 #               -> Sent Handover Required -> amfd HandoverNotify (and gnb-east's
 #               Sent Handover Notify) -> A3 would trigger -> lead time, with
-#               predictor=<arm>. Lead time is not asserted positive.
+#               predictor=<arm>, AND the lead's lower bound above
+#               D441D_A3_SLACK_MS (default 250; d441d_score.py --min-lead-ms,
+#               the a3 arm's replica slack): a chain that fired after A3 is
+#               scored and shown but does not pass (nextgsim#467 plan §5, the
+#               lead gate).
 #   a3          the chain on all K: measurement-triggered N2 handover to PCI 32
 #               -> Sent Handover Required -> HandoverNotify, no predictor line,
 #               and the UE's real report inside the replica's range
@@ -70,7 +74,9 @@
 #   D441D_SETTLE_S     then wait this long before scoring (default 15)
 #   D441D_PINGPONG_MS  ping-pong window after HandoverNotify (default 5000)
 #   D441D_A3_SLACK_MS  a3: the UE's report may fall this far outside the
-#                      replica's range and still count (default 250)
+#                      replica's range and still count (default 250); lsq,
+#                      onnx and runtime-switch: a seed passes only when its
+#                      lead's lower bound is above it (the lead gate)
 #   D441D_ORT_LIB      libonnxruntime.so.1.23.2 for the onnx arm (required there)
 #   NR_CLI             nr-cli to copy into gnb-west (default binaries/nr-cli;
 #                      required by off and runtime-switch)
@@ -125,6 +131,12 @@ k="${#seeds[@]}"
 case "$arm" in
     lsq|onnx) min_chains="${D441D_MIN_CHAINS:-$(( k >= 10 ? k - 2 : k ))}" ;;
     *) min_chains="${D441D_MIN_CHAINS:-$k}" ;;
+esac
+# What a passing seed is, in words: the scorer gates lsq and onnx (and
+# runtime-switch, scored as lsq) on the lead as well as the chain.
+case "$arm" in
+    lsq|onnx|runtime-switch) pass_rule="chained with lead lower bound > $a3_slack_ms ms" ;;
+    *) pass_rule="chained" ;;
 esac
 case "$min_chains" in '' | *[!0-9]*) echo "D441D_MIN_CHAINS must be a decimal integer" >&2; exit 2 ;; esac
 if [ "$min_chains" -lt 1 ] || [ "$min_chains" -gt "$k" ]; then
@@ -309,7 +321,7 @@ if [ "${D441D_DRY_RUN:-0}" = 1 ]; then
         printf '[dry-run] seed %s: %s\n' "$seed" "$(grep -hE '^  seed: |^    mode: |^  enabled: ' "$d/config/gnb.yaml" | tr -s ' ' | tr '\n' ' ')"
     done
     rm -rf "$root_artefacts"/seed-*/config/ort
-    demo_info "D441D $arm dry run: ${#seeds[@]} seed(s) staged, pass needs $min_chains chained (no docker)"
+    demo_info "D441D $arm dry run: ${#seeds[@]} seed(s) staged, pass needs $min_chains $pass_rule (no docker)"
     trap - EXIT
     exit 0
 fi
@@ -416,11 +428,12 @@ DEMO_ARTEFACTS="$root_artefacts"
 score_arm="$arm"
 [ "$arm" = runtime-switch ] && score_arm=lsq
 rc=0
-python3 -I "$score_py" table --arm "$score_arm" --seeds "${seeds[*]}" --min-chains "$min_chains" "$rows" \
+python3 -I "$score_py" table --arm "$score_arm" --seeds "${seeds[*]}" --min-chains "$min_chains" \
+    --min-lead-ms "$a3_slack_ms" "$rows" \
     > "$root_artefacts/table.md" || rc=$?
 cat "$root_artefacts/table.md"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     { echo "### D441D arm \`$arm\` (seeds ${seeds[*]}, sigma ${sigma} dB)"; cat "$root_artefacts/table.md"; echo; } >> "$GITHUB_STEP_SUMMARY"
 fi
-[ "$rc" = 0 ] || demo_fail "[$arm] fewer than $min_chains of $k seeds held the chain (see $root_artefacts/rows.tsv)"
+[ "$rc" = 0 ] || demo_fail "[$arm] fewer than $min_chains of $k seeds passed ($pass_rule; see $root_artefacts/rows.tsv)"
 demo_info "D441D $arm: $k seed(s) scored, the arm passes (logs in $root_artefacts)"
