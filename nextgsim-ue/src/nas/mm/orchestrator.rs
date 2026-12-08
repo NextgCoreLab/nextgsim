@@ -4115,8 +4115,11 @@ impl MmOrchestrator {
     /// 3)). The AMF reads the 5GS mobile identity to find the UE's context; sent
     /// ciphered, it could not, and dropped the request ("Unhandled NAS message
     /// type 0xa3"). On an established NAS signalling connection it is protected
-    /// like any other uplink message. The T3521 retransmission is decided anew,
-    /// since the connection may be gone by then.
+    /// like any other uplink message. A T3521 retransmission is protected for
+    /// the CM state it goes out in: from 5GMM-IDLE when T3521 expired before any
+    /// connection came up, on the connection otherwise. (A release of the
+    /// connection before the DEREGISTRATION ACCEPT should abort the procedure
+    /// instead, TS 24.501 §5.5.2.2.6 a): nextgsim #606.)
     fn protect_deregistration_request(&mut self, plain: Vec<u8>) -> Vec<u8> {
         if self.state.is_idle() && self.sec.is_active() {
             self.protect_uplink(plain, SecurityHeaderType::IntegrityProtected)
@@ -10798,7 +10801,11 @@ mod tests {
                 "security header type 1 (switch_off={switch_off}): {pdu:02x?}"
             );
             let (_, plain) = opened_uplink(&orch, pdu, count);
-            assert_eq!(&pdu[7..10], &DEREG_REQUEST_HEADER, "the message is in clear");
+            assert_eq!(
+                &pdu[7..10],
+                &DEREG_REQUEST_HEADER,
+                "the message is in clear"
+            );
             DeregistrationRequestUeOriginating::decode(&mut &plain[3..])
                 .expect("a DEREGISTRATION REQUEST");
         }
@@ -10822,13 +10829,43 @@ mod tests {
             "security header type 2: {pdu:02x?}"
         );
         let (_, plain) = opened_uplink(&orch, pdu, count);
-        assert_ne!(&pdu[7..10], &DEREG_REQUEST_HEADER, "the message is ciphered");
+        assert_ne!(
+            &pdu[7..10],
+            &DEREG_REQUEST_HEADER,
+            "the message is ciphered"
+        );
         assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER);
     }
 
+    /// **#600**, TS 24.501 §4.4.4.3 f) and NOTE 2: with no valid 5G NAS security
+    /// context the DEREGISTRATION REQUEST from 5GMM-IDLE goes plain (security
+    /// header type 0), which the AMF may process.
+    ///
+    /// REVERT-VERIFIED: with type 1 whenever the UE is in 5GMM-IDLE, this fails
+    /// at "security header type 0".
+    #[test]
+    fn a_deregistration_request_without_a_security_context_goes_plain_600() {
+        let mut orch = registered_ue_in(CmState::Idle);
+        orch.sec.reset();
+        assert!(!orch.sec.is_active(), "precondition: no context");
+        let outs = orch.start_deregistration(false);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::NotProtected),
+            "security header type 0: {pdu:02x?}"
+        );
+        assert_eq!(&pdu[..3], &DEREG_REQUEST_HEADER);
+        DeregistrationRequestUeOriginating::decode(&mut &pdu[3..])
+            .expect("a DEREGISTRATION REQUEST");
+    }
+
     /// **#600**: a T3521 retransmission is protected for the CM state it goes out
-    /// in. If the connection was released meanwhile, the retransmission is an
-    /// initial NAS message again (type 1); on the connection, it is ciphered.
+    /// in. From 5GMM-IDLE (T3521 expired before any connection came up) it is an
+    /// initial NAS message again (type 1); on the connection, it is ciphered. The
+    /// test sets the CM state directly: a release before the DEREGISTRATION
+    /// ACCEPT should abort the procedure instead (TS 24.501 §5.5.2.2.6 a),
+    /// nextgsim #606).
     ///
     /// REVERT-VERIFIED: with `protect_if_active` in the T3521 arm, this fails at
     /// "the retransmission from 5GMM-IDLE".
