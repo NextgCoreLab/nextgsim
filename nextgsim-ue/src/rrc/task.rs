@@ -3383,11 +3383,12 @@ impl RrcTask {
                     }
                 }
 
-                // Notify NAS that connection is back
+                // Notify NAS that the suspended connection is back: a resume, not a
+                // new connection, so NAS restores its secure exchange (#603).
                 if let Err(e) = self
                     .task_base
                     .nas_tx
-                    .send(NasMessage::RrcConnectionSetup)
+                    .send(NasMessage::RrcConnectionResumed)
                     .await
                 {
                     error!("Failed to notify NAS after RRC resume: {}", e);
@@ -3837,13 +3838,15 @@ impl RrcTask {
             tokio::time::Instant::now().into_std(),
         ));
 
-        // NAS is told the RRC connection is gone, because it is: RRC_INACTIVE has no
-        // SRB1 to carry a NAS message. NAS stays CM-CONNECTED as far as the core is
-        // concerned, and that is the AMF's view, not the UE's RRC layer's.
+        // NAS is told the RRC connection is suspended: RRC_INACTIVE has no SRB1 to
+        // carry a NAS message. NAS stays CM-CONNECTED as far as the core is
+        // concerned, and that is the AMF's view, not the UE's RRC layer's. Its own
+        // message rather than a release, so NAS keeps the secure exchange of the N1
+        // connection for the resume (TS 24.501 §5.3.1.4, §4.4.5, #603).
         if let Err(e) = self
             .task_base
             .nas_tx
-            .send(NasMessage::RrcConnectionRelease)
+            .send(NasMessage::RrcConnectionSuspended)
             .await
         {
             error!("Failed to notify NAS of the suspension: {e}");
@@ -7267,6 +7270,74 @@ mod tests {
                 }
                 other => panic!("expected RrcResumeComplete, got {other:?}"),
             }
+        });
+    }
+
+    /// The connection notifications the RRC task sent the NAS (#603).
+    fn connection_notifications_603(
+        rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                TaskMessage::Message(NasMessage::RrcConnectionSetup) => out.push("setup"),
+                TaskMessage::Message(NasMessage::RrcConnectionRelease) => out.push("release"),
+                TaskMessage::Message(NasMessage::RrcConnectionSuspended) => out.push("suspended"),
+                TaskMessage::Message(NasMessage::RrcConnectionResumed) => out.push("resumed"),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// **#603** (review M1), TS 24.501 §5.3.1.4: the RRC task tells the NAS a
+    /// suspend and a resume as such, not as a release and a new connection, so
+    /// the NAS keeps the N1 connection's secure exchange across them. A release
+    /// with no suspendConfig is still a release (the positive control).
+    ///
+    /// REVERT-VERIFIED: with the suspend sent as `RrcConnectionRelease`, this
+    /// fails at "a suspend"; with the resume sent as `RrcConnectionSetup`, at "a
+    /// resume".
+    #[test]
+    fn a_suspend_and_a_resume_reach_the_nas_as_such_603() {
+        use nextgsim_rrc::procedures::rrc_resume::{encode_rrc_resume, fresh_rrc_resume_params};
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            let _ = connection_notifications_603(&mut nas_rx);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+                .await;
+            assert_eq!(
+                connection_notifications_603(&mut nas_rx),
+                vec!["suspended"],
+                "a suspend"
+            );
+
+            task.handle_uplink_nas_delivery(2, OctetString::from_slice(&[0x7E, 0x00, 0x4D]))
+                .await;
+            while rls_rx.try_recv().is_ok() {}
+            let resume = encode_rrc_resume(&fresh_rrc_resume_params(0, None).expect("params"))
+                .expect("encode");
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&resume))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert_eq!(
+                connection_notifications_603(&mut nas_rx),
+                vec!["resumed"],
+                "a resume"
+            );
+        });
+
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            let _ = connection_notifications_603(&mut nas_rx);
+            task.handle_rrc_release().await;
+            assert_eq!(connection_notifications_603(&mut nas_rx), vec!["release"]);
         });
     }
 
