@@ -32,7 +32,7 @@ use std::net::Ipv4Addr;
 use nextgsim_common::config::UeConfig;
 use nextgsim_ue::app::MmStatePublisher;
 use nextgsim_ue::nas::mm::registration_type_for_cell_category;
-use nextgsim_ue::tun::{TunAppMessage, TunMessage, TunTask, TunTaskConfig, UplinkBuffer};
+use nextgsim_ue::tun::{psi_bit, TunAppMessage, TunMessage, TunTask, TunTaskConfig, UplinkBuffer};
 use nextgsim_ue::wiring::UeWiring;
 #[cfg(feature = "sidelink")]
 use nextgsim_ue::SidelinkMessage;
@@ -275,10 +275,12 @@ impl UeApp {
         // Create TUN task channel
         let (tun_tx, tun_rx) = tokio::sync::mpsc::channel::<TunMessage>(64);
         let (tun_app_tx, mut tun_app_rx) = tokio::sync::mpsc::channel::<TunAppMessage>(64);
-        // Whether uplink user data can be sent (issue #267): written by the NAS
-        // task, which owns the CM state and the service request procedure, and
-        // read by the TUN forwarder below, which holds data until it is.
-        let (up_ready_tx, mut up_ready_rx) = watch::channel(false);
+        // The PSIs whose uplink user data can be sent, as a bitmap (bit n = PSI
+        // n; issues #267, #601): written by the NAS task, which owns the CM
+        // state, the service request procedure and each session's user-plane
+        // state, and read by the TUN forwarder below, which holds a session's
+        // data until its bit is set.
+        let (up_ready_tx, mut up_ready_rx) = watch::channel(0u16);
 
         // Spawn TUN task (handles TUN interface for user plane data)
         // `tun_name` is the interface name prefix: `<tun_name><N>` (#427 review)
@@ -312,10 +314,11 @@ impl UeApp {
                         if changed.is_err() {
                             break;
                         }
-                        if *up_ready_rx.borrow_and_update() && !uplink_buffer.is_empty() {
-                            let held = uplink_buffer.drain();
+                        let ready = *up_ready_rx.borrow_and_update();
+                        if ready & uplink_buffer.held_psis() != 0 {
+                            let held = uplink_buffer.drain_ready(ready);
                             info!(
-                                "User plane ready: sending {} uplink packet(s) held during the service request",
+                                "User plane ready (PSIs {ready:#06x}): sending {} held uplink packet(s)",
                                 held.len()
                             );
                             for (psi, pdu) in held {
@@ -333,6 +336,14 @@ impl UeApp {
                     }
                     TunAppMessage::InterfaceDestroyed { psi } => {
                         info!("TUN interface destroyed for PSI {}", psi);
+                        // Its session was released: no user plane comes back
+                        // for what it still holds (#601).
+                        let discarded = uplink_buffer.discard(psi);
+                        if discarded > 0 {
+                            info!(
+                                "Discarded {discarded} held uplink packet(s) of released PSI {psi}"
+                            );
+                        }
                     }
                     TunAppMessage::UplinkData { psi, data } => {
                         info!("TUN uplink data: PSI={}, len={}", psi, data.len());
@@ -355,10 +366,12 @@ impl UeApp {
                             None
                         };
                         // Tell the NAS task uplink data is waiting. It decides
-                        // whether that needs a Service Request: none if the user
-                        // plane is up, and none while one is already in progress
-                        // (T3517 running, TS 24.501 §5.6.1.2, #317) -- so a burst
-                        // of packets still sends ONE request.
+                        // whether that needs a Service Request: none if the
+                        // session's user plane is up, none while one is already
+                        // in progress (T3517 running, TS 24.501 §5.6.1.2, #317)
+                        // -- so a burst of packets still sends ONE request -- and
+                        // none while the session's re-establishment backs off
+                        // (#601).
                         //
                         // The PSI travels with the trigger: it becomes the Uplink
                         // data status bit the SERVICE REQUEST advertises
@@ -372,14 +385,17 @@ impl UeApp {
                             })
                             .await;
                         // Forward uplink data to RLS for transmission to gNB --
-                        // or hold it while the user plane is down: from CM-IDLE
-                        // the gNB has no context for this UE and dropped the
-                        // packet that triggered the service request (#267).
+                        // or hold it while the session's user plane is down: from
+                        // CM-IDLE the gNB has no context for this UE and dropped
+                        // the packet that triggered the service request (#267);
+                        // in CM-CONNECTED it has no tunnel for a session whose
+                        // user plane was not re-established (#601).
                         let ready = *up_ready_rx.borrow();
                         let to_send = uplink_buffer.offer(ready, psi, data);
-                        if !ready {
+                        if ready & psi_bit(psi) == 0 {
                             debug!(
-                                "User plane not ready: holding uplink packet ({} held)",
+                                "User plane of PSI {psi} not ready: holding uplink packet \
+                                 ({} held)",
                                 uplink_buffer.len()
                             );
                         }
@@ -409,7 +425,7 @@ impl UeApp {
         task_base: UeTaskBase,
         mut rx: tokio::sync::mpsc::Receiver<TaskMessage<NasMessage>>,
         tun_tx: tokio::sync::mpsc::Sender<TunMessage>,
-        up_ready_tx: watch::Sender<bool>,
+        up_ready_tx: watch::Sender<u16>,
     ) {
         use nextgsim_nas::ies::ie1::ServiceType;
         use nextgsim_nas::ies::RegistrationType;
@@ -582,7 +598,9 @@ impl UeApp {
             // arm made (Service Accept, RRC release, ...) reaches the TUN
             // forwarder before the next message is read. send_if_modified wakes
             // the forwarder only on a real change.
-            let ready = orch.uplink_user_plane_ready();
+            // Only sessions the UE has: a released one's held uplink waits for
+            // its TUN interface to go, and is discarded then (#601).
+            let ready = orch.uplink_ready_psis() & orch.active_pdu_sessions();
             up_ready_tx.send_if_modified(|current| {
                 let changed = *current != ready;
                 *current = ready;
@@ -1041,73 +1059,28 @@ impl UeApp {
                                 )
                                 .await;
                             }
-                            // Data-triggered Service Request: UE has data to send while in IDLE
-                            if orch.service_request_in_progress() {
-                                // The burst that follows the first packet (#317).
-                                debug!("Service Request already in progress; uplink held");
-                            } else if orch.state().is_registered() && orch.state().is_idle() {
-                                // TS 24.501 §5.6.1.2 / §9.11.3.44: the Uplink data
-                                // status IE names the session with pending uplink
-                                // data. Built from the PSI the TUN write arrived on,
-                                // not from the hardcoded 0x2000 (PSI 13) this used
-                                // to send -- sessions allocate from PSI 1, so that
-                                // constant never matched a real session and the
-                                // network reactivated the wrong one.
-                                let uplink_data_status = psi
-                                    .map(|psi| nextgsim_ue::nas::mm::uplink_data_status(&[psi]))
-                                    .unwrap_or(None);
-                                info!(
-                                    "Initiating Service Request (data-triggered, IDLE -> CONNECTED), \
-                                     uplink data status {uplink_data_status:?} for PSI {psi:?}"
-                                );
-                                let outs = orch
-                                    .start_service_request(ServiceType::Data, uplink_data_status);
-                                process_mm_outputs(
-                                    outs,
-                                    &mut orch,
-                                    &mut sm_orch,
-                                    &sm_session_params,
-                                    &mut plmn_selector,
-                                    &task_base,
-                                    &tun_tx,
-                                    &mut pdu_counter,
-                                )
-                                .await;
-                            } else if orch.user_plane_reactivation_needed() {
-                                // CM-CONNECTED, but the user plane went with an
-                                // earlier connection (e.g. RLF and a mobility
-                                // registration on a new gNB): only a Service
-                                // Request re-establishes it (TS 24.501 §5.6.1.1,
-                                // nextgsim #288). The packet is held meanwhile.
-                                let uplink_data_status = psi
-                                    .map(|psi| nextgsim_ue::nas::mm::uplink_data_status(&[psi]))
-                                    .unwrap_or(None);
-                                info!(
-                                    "Initiating Service Request (data-triggered, CM-CONNECTED without \
-                                     user plane), uplink data status {uplink_data_status:?} for PSI {psi:?}"
-                                );
-                                let outs = orch
-                                    .start_service_request(ServiceType::Data, uplink_data_status);
-                                process_mm_outputs(
-                                    outs,
-                                    &mut orch,
-                                    &mut sm_orch,
-                                    &sm_session_params,
-                                    &mut plmn_selector,
-                                    &task_base,
-                                    &tun_tx,
-                                    &mut pdu_counter,
-                                )
-                                .await;
-                            } else if orch.state().is_registered() && orch.state().is_connected() {
-                                debug!("Service Request not needed: already in CM-CONNECTED");
-                            } else {
-                                warn!(
-                                    "Cannot send Service Request: not registered (RM={}, CM={})",
-                                    orch.state().rm_state(),
-                                    orch.state().cm_state()
-                                );
-                            }
+                            // Data-triggered Service Request (TS 24.501 §5.6.1.1,
+                            // §5.6.1.2): from 5GMM-IDLE, or from CM-CONNECTED for a
+                            // session whose user plane is down (#288, #601). The
+                            // orchestrator decides: none while the session's user
+                            // plane is up, one procedure at a time (#317), none
+                            // while the session's re-establishment backs off, and
+                            // the Uplink data status names the down sessions with
+                            // held uplink. The PSI is the one the TUN write arrived
+                            // on, not the hardcoded 0x2000 (PSI 13) this used to
+                            // send.
+                            let outs = orch.uplink_pending(psi);
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
                         }
                         NasMessage::NasTimerExpire { timer_id } => {
                             info!("NAS timer {} expired", timer_id);
