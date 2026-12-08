@@ -61,7 +61,7 @@ use crate::timer::{
 };
 
 use super::config_update::ConfigUpdateResult;
-use super::deregistration::DeregistrationProcedure;
+use super::deregistration::{DeregistrationCause, DeregistrationProcedure};
 use super::persistence::{SecurityContextSnapshot, UeStateSnapshot};
 use super::state::{CmState, MmStateMachine, MmSubState, UpdateStatus};
 use super::uuaa::{UuaaProcedure, UuaaReaction, UuaaState};
@@ -780,7 +780,14 @@ pub struct MmOrchestrator {
     n1_mode_disabled: bool,
 
     // -- deregistration state --
+    /// The DEREGISTRATION REQUEST of the UE-initiated de-registration in
+    /// progress, kept for the T3521 retransmissions. `None` when none is in
+    /// progress, or for a switch-off, which waits for no answer.
     dereg_pdu: Option<Vec<u8>>,
+    /// The de-registration in progress is for disabling 5GS services: however
+    /// it ends, completed (TS 24.501 §5.5.2.2.3 a)) or aborted (§5.5.2.2.6 a)
+    /// 1), c) 1)), the UE enters 5GMM-NULL, not 5GMM-DEREGISTERED (#606).
+    dereg_disables_5gs: bool,
     /// A network-initiated de-registration said "re-registration required"
     /// while the NAS signalling connection was up: the initial registration
     /// waits for that connection's release (TS 24.501 §5.5.2.3.2, issue #265).
@@ -905,6 +912,7 @@ impl MmOrchestrator {
             usim_invalid: false,
             n1_mode_disabled: false,
             dereg_pdu: None,
+            dereg_disables_5gs: false,
             reregistration_on_release: false,
             mobility_registration_on_release: false,
             connection_recovery_pending: false,
@@ -1540,6 +1548,9 @@ impl MmOrchestrator {
     /// mobility registration update once the UE camps again, in the same TA or
     /// another.
     pub fn on_radio_link_failure(&mut self) -> Vec<MmOutput> {
+        // First, so a de-registration in progress, which counts as
+        // RM-REGISTERED, arms no recovery update (§5.5.2.2.6 a), #606).
+        self.abort_deregistration("Radio link failure");
         if self.state.is_registered() {
             self.connection_recovery_pending = true;
         }
@@ -1916,23 +1927,31 @@ impl MmOrchestrator {
                 Vec::new()
             }
             TIMER_T3521 => {
+                // Only a de-registration still in progress retransmits or ends
+                // (#606): a release or lower-layer failure has aborted it
+                // (§5.5.2.2.6 a)), and a stale expiry after it ended otherwise
+                // must not move the UE again.
+                let Some(pdu) = self
+                    .dereg_pdu
+                    .clone()
+                    .filter(|_| self.deregistration_in_progress())
+                else {
+                    debug!("T3521 expired with no de-registration in progress: ignored");
+                    return Vec::new();
+                };
                 if ev.expiry_count < MAX_DEREGISTRATION_ATTEMPTS {
-                    if let Some(pdu) = self.dereg_pdu.clone() {
-                        info!(
-                            "T3521 expired ({} of {}): retransmitting Deregistration Request",
-                            ev.expiry_count, MAX_DEREGISTRATION_ATTEMPTS
-                        );
-                        self.timers.start(TIMER_T3521, false);
-                        let protected = self.protect_deregistration_request(pdu);
-                        return vec![MmOutput::SendNasPdu(protected)];
-                    }
-                    Vec::new()
+                    info!(
+                        "T3521 expired ({} of {}): retransmitting Deregistration Request",
+                        ev.expiry_count, MAX_DEREGISTRATION_ATTEMPTS
+                    );
+                    self.timers.start(TIMER_T3521, false);
+                    let protected = self.protect_deregistration_request(pdu);
+                    vec![MmOutput::SendNasPdu(protected)]
                 } else {
-                    // TS 24.501 5.5.2.2.6: abort and deregister locally
-                    warn!("T3521 exhausted: aborting deregistration, local detach");
-                    self.dereg_pdu = None;
-                    self.state
-                        .switch_mm_state(MmSubState::DeregisteredNormalService);
+                    // TS 24.501 §5.5.2.2.6 c): on the fifth expiry the procedure
+                    // is aborted.
+                    warn!("T3521 expired {MAX_DEREGISTRATION_ATTEMPTS} times: de-registration aborted");
+                    self.end_deregistration();
                     Vec::new()
                 }
             }
@@ -4319,13 +4338,28 @@ impl MmOrchestrator {
     // Deregistration procedure (TS 24.501 Section 5.5.2)
     // ========================================================================
 
-    /// Start a UE-originating deregistration.
+    /// Start a UE-originating deregistration: switch-off, or a normal
+    /// de-registration.
     pub fn start_deregistration(&mut self, switch_off: bool) -> Vec<MmOutput> {
+        self.start_deregistration_for(if switch_off {
+            DeregistrationCause::SwitchOff
+        } else {
+            DeregistrationCause::ExplicitDeregistration
+        })
+    }
+
+    /// Start a UE-originating deregistration for `cause`. A switch-off sends
+    /// de-registration type "switch off"; every other cause a normal
+    /// de-registration, which [`DeregistrationCause::Disable5g`] ends in
+    /// 5GMM-NULL (#606).
+    pub fn start_deregistration_for(&mut self, cause: DeregistrationCause) -> Vec<MmOutput> {
         use nextgsim_nas::ies::ie1::{
             DeRegistrationAccessType, IeDeRegistrationType, ReRegistrationRequired,
             SwitchOff as NasSwitchOff,
         };
 
+        let switch_off = cause == DeregistrationCause::SwitchOff;
+        self.dereg_disables_5gs = cause == DeregistrationCause::Disable5g;
         let dereg_type = IeDeRegistrationType::new(
             DeRegistrationAccessType::ThreeGppAccess,
             ReRegistrationRequired::NotRequired,
@@ -4360,7 +4394,7 @@ impl MmOrchestrator {
             self.dereg_pdu = Some(plain.clone());
             self.timers.start(TIMER_T3521, true);
         }
-        info!("Sending Deregistration Request (switch_off={switch_off})");
+        info!("Sending Deregistration Request (switch_off={switch_off}, cause={cause})");
         let pdu = self.protect_deregistration_request(plain);
         if switch_off {
             // TS 24.501 §5.5.2.2.1: a switched-off UE may power down as soon as
@@ -4390,9 +4424,9 @@ impl MmOrchestrator {
     /// type 0xa3"). On an established NAS signalling connection it is protected
     /// like any other uplink message. A T3521 retransmission is protected for
     /// the CM state it goes out in: from 5GMM-IDLE when T3521 expired before any
-    /// connection came up, on the connection otherwise. (A release of the
-    /// connection before the DEREGISTRATION ACCEPT should abort the procedure
-    /// instead, TS 24.501 §5.5.2.2.6 a): nextgsim #606.)
+    /// connection came up, on the connection otherwise. A release of the
+    /// connection before the DEREGISTRATION ACCEPT aborts the procedure instead
+    /// (TS 24.501 §5.5.2.2.6 a), #606), so no retransmission follows it.
     fn protect_deregistration_request(&mut self, plain: Vec<u8>) -> Vec<u8> {
         if self.state.is_idle() && self.sec.is_active() {
             self.protect_uplink(plain, SecurityHeaderType::IntegrityProtected)
@@ -4402,15 +4436,60 @@ impl MmOrchestrator {
     }
 
     fn handle_deregistration_accept(&mut self) -> Vec<MmOutput> {
+        if !self.deregistration_in_progress() {
+            // Nothing to complete: an aborted de-registration (#606) or a
+            // switch-off already left the UE in its final state.
+            info!(
+                "Deregistration Accept received with no de-registration in progress ({}): ignored",
+                self.state.mm_substate()
+            );
+            return Vec::new();
+        }
+        info!("Deregistration Accept received");
+        self.end_deregistration();
+        Vec::new()
+    }
+
+    /// A UE-initiated de-registration is in progress: 5GMM-DEREGISTERED-INITIATED
+    /// and waiting for the DEREGISTRATION ACCEPT (not a switch-off).
+    fn deregistration_in_progress(&self) -> bool {
+        self.state.mm_substate() == MmSubState::DeregisteredInitiated && self.dereg_pdu.is_some()
+    }
+
+    /// End the UE-initiated de-registration, completed or aborted: T3521 and
+    /// T3512 stopped, no uplink held, and 5GMM-NULL when it was disabling 5GS
+    /// services, 5GMM-DEREGISTERED otherwise (TS 24.501 §5.5.2.2.3,
+    /// §5.5.2.2.6 a), c)).
+    fn end_deregistration(&mut self) {
         self.held_uplink_data_status = None;
         self.clear_user_plane_state();
-        info!("Deregistration Accept received");
         self.timers.stop(TIMER_T3521, true);
         self.timers.stop(TIMER_T3512, true);
         self.dereg_pdu = None;
-        self.state
-            .switch_mm_state(MmSubState::DeregisteredNormalService);
-        Vec::new()
+        let next = if std::mem::take(&mut self.dereg_disables_5gs) {
+            MmSubState::Null
+        } else {
+            MmSubState::DeregisteredNormalService
+        };
+        self.state.switch_mm_state(next);
+    }
+
+    /// TS 24.501 §5.5.2.2.6 a): a lower-layer failure or a release of the N1
+    /// NAS signalling connection before the DEREGISTRATION ACCEPT aborts the
+    /// de-registration. T3521 stops and the UE enters 5GMM-DEREGISTERED, or
+    /// 5GMM-NULL when it was disabling 5GS services. Left in progress, the UE
+    /// sat in 5GMM-DEREGISTERED-INITIATED and retransmitted the request on each
+    /// T3521 expiry (#606).
+    fn abort_deregistration(&mut self, why: &str) {
+        if !self.deregistration_in_progress() {
+            return;
+        }
+        self.end_deregistration();
+        warn!(
+            "{why} before the Deregistration Accept: de-registration aborted, UE now {} \
+             (TS 24.501 §5.5.2.2.6 a))",
+            self.state.mm_substate()
+        );
     }
 
     /// Handle a network-initiated DEREGISTRATION REQUEST (UE terminated, `0x47`).
@@ -4514,12 +4593,15 @@ impl MmOrchestrator {
 
     /// The lower layers failed to establish the RRC connection a NAS message
     /// was waiting for (T300 expiry, RRC reject). A service request in progress
-    /// is aborted: T3517 stopped, 5GMM-REGISTERED (TS 24.501 §5.6.1.7 l), #316).
-    /// A registration in progress is left to T3510.
+    /// is aborted: T3517 stopped, 5GMM-REGISTERED (TS 24.501 §5.6.1.7 l), #316),
+    /// and so is a de-registration (§5.5.2.2.6 a), #606). A registration in
+    /// progress is left to T3510.
     pub fn on_rrc_establishment_failure(&mut self) {
         if self.abort_service_request("RRC connection establishment failed") {
             self.schedule_aborted_service_request_retry();
         }
+        // A de-registration is aborted too (§5.5.2.2.6 a), #606).
+        self.abort_deregistration("RRC connection establishment failed");
     }
 
     /// A SERVICE REQUEST was aborted by a release or a lower-layer failure
@@ -4556,6 +4638,8 @@ impl MmOrchestrator {
     /// (TS 24.501 §5.5.2.3.2), unless one has already been started.
     pub fn on_nas_signalling_connection_released(&mut self) -> Vec<MmOutput> {
         self.state.switch_cm_state(CmState::Idle);
+        // TS 24.501 §5.5.2.2.6 a): so does a de-registration (#606).
+        self.abort_deregistration("NAS signalling connection released");
         // TS 24.501 §5.6.1.7: a lower-layer release or failure before the
         // service request completes aborts the procedure; the UE stops T3517
         // and enters 5GMM-REGISTERED. Left running, T3517 kept the uplink held
@@ -11152,8 +11236,8 @@ mod tests {
     /// in. From 5GMM-IDLE (T3521 expired before any connection came up) it is an
     /// initial NAS message again (type 1); on the connection, it is ciphered. The
     /// test sets the CM state directly: a release before the DEREGISTRATION
-    /// ACCEPT should abort the procedure instead (TS 24.501 §5.5.2.2.6 a),
-    /// nextgsim #606).
+    /// ACCEPT aborts the procedure instead (TS 24.501 §5.5.2.2.6 a), #606;
+    /// `a_lower_layer_release_before_the_accept_aborts_the_deregistration_606`).
     ///
     /// REVERT-VERIFIED: with `protect_if_active` in the T3521 arm, this fails at
     /// "the retransmission from 5GMM-IDLE".
@@ -11184,6 +11268,194 @@ mod tests {
         );
         let (_, plain) = opened_uplink(&orch, pdu, count);
         assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER);
+    }
+
+    /// A registered UE in `cm` that started a normal de-registration for `cause`
+    /// and waits for the DEREGISTRATION ACCEPT (#606). The next downlink COUNT
+    /// is 2.
+    fn deregistering_ue_606(cm: CmState, cause: DeregistrationCause) -> MmOrchestrator {
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.state_mut().switch_cm_state(cm);
+        let outs = orch.start_deregistration_for(cause);
+        assert!(matches!(outs[..], [MmOutput::SendNasPdu(_)]), "{outs:?}");
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredInitiated
+        );
+        assert!(orch.timers().t3521.is_running());
+        orch
+    }
+
+    fn t3521_expiry_606(orch: &mut MmOrchestrator, count: u32) -> Vec<MmOutput> {
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3521, true, count))
+    }
+
+    fn deregistration_accept_606(orch: &mut MmOrchestrator, dl_count: u8) -> Vec<MmOutput> {
+        let mut accept = Vec::new();
+        nextgsim_nas::messages::mm::DeregistrationAcceptUeOriginating::new().encode(&mut accept);
+        let protected = protect_downlink(orch, &accept, dl_count);
+        orch.handle_downlink(&protected)
+    }
+
+    /// **#606**, TS 24.501 §5.5.2.2.6 a) 2): a release of the N1 NAS signalling
+    /// connection, a radio link failure, or a failure to establish the RRC
+    /// connection, before the DEREGISTRATION ACCEPT, aborts a normal
+    /// de-registration. T3521 stops and the UE enters 5GMM-DEREGISTERED, and
+    /// no T3521 expiry retransmits the request. Before, the UE stayed in
+    /// 5GMM-DEREGISTERED-INITIATED and retransmitted it.
+    ///
+    /// REVERT-VERIFIED: without the abort on a release, this fails at "aborted"
+    /// for the release (and, with the abort after the radio link failure's
+    /// recovery flag, at "arms no recovery update"); without it on an RRC
+    /// establishment failure, at "aborted" for that case.
+    #[test]
+    fn a_lower_layer_release_before_the_accept_aborts_the_deregistration_606() {
+        type Event = fn(&mut MmOrchestrator);
+        let cases: [(&str, CmState, Event); 3] = [
+            ("release", CmState::Connected, |o| {
+                o.on_nas_signalling_connection_released();
+            }),
+            ("radio link failure", CmState::Connected, |o| {
+                o.on_radio_link_failure();
+            }),
+            ("RRC establishment failure", CmState::Idle, |o| {
+                o.on_rrc_establishment_failure()
+            }),
+        ];
+        for (what, cm, event) in cases {
+            let mut orch = deregistering_ue_606(cm, DeregistrationCause::ExplicitDeregistration);
+            event(&mut orch);
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::DeregisteredNormalService,
+                "{what}: aborted into 5GMM-DEREGISTERED"
+            );
+            assert!(orch.state().is_deregistered(), "{what}");
+            assert!(!orch.timers().t3521.is_running(), "{what}: T3521 stopped");
+            assert!(!orch.timers().t3512.is_running(), "{what}: T3512 stopped");
+            assert!(
+                !orch.connection_recovery_pending,
+                "{what}: a de-registered UE arms no recovery update"
+            );
+            for count in 1..=MAX_DEREGISTRATION_ATTEMPTS {
+                assert!(
+                    t3521_expiry_606(&mut orch, count).is_empty(),
+                    "{what}: no retransmission after the abort (expiry {count})"
+                );
+            }
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::DeregisteredNormalService,
+                "{what}"
+            );
+        }
+    }
+
+    /// **#606**, TS 24.501 §5.5.2.2.6 a) 1): a de-registration for disabling
+    /// 5GS services that a release aborts ends in 5GMM-NULL. A late
+    /// DEREGISTRATION ACCEPT, or a stale T3521 expiry, then changes nothing.
+    ///
+    /// REVERT-VERIFIED: without the abort on a release, this fails at "aborted
+    /// into 5GMM-NULL"; with every end in 5GMM-DEREGISTERED, at the same
+    /// place; with the Accept acting with no de-registration in progress, at
+    /// "a late Accept"; with T3521's fifth expiry acting with no
+    /// de-registration in progress, at "a stale T3521 expiry".
+    #[test]
+    fn a_release_aborts_a_deregistration_disabling_5gs_into_5gmm_null_606() {
+        let mut orch = deregistering_ue_606(CmState::Connected, DeregistrationCause::Disable5g);
+        orch.on_nas_signalling_connection_released();
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::Null,
+            "aborted into 5GMM-NULL"
+        );
+        assert!(!orch.timers().t3521.is_running(), "T3521 stopped");
+
+        deregistration_accept_606(&mut orch, 2);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::Null,
+            "a late Accept"
+        );
+        assert!(t3521_expiry_606(&mut orch, MAX_DEREGISTRATION_ATTEMPTS).is_empty());
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::Null,
+            "a stale T3521 expiry"
+        );
+    }
+
+    /// **#606**, TS 24.501 §5.5.2.2.3 a): a de-registration for disabling 5GS
+    /// services that completes also ends in 5GMM-NULL; a normal one in
+    /// 5GMM-DEREGISTERED.
+    #[test]
+    fn a_completed_deregistration_disabling_5gs_enters_5gmm_null_606() {
+        for (cause, end) in [
+            (DeregistrationCause::Disable5g, MmSubState::Null),
+            (
+                DeregistrationCause::ExplicitDeregistration,
+                MmSubState::DeregisteredNormalService,
+            ),
+        ] {
+            let mut orch = deregistering_ue_606(CmState::Connected, cause);
+            deregistration_accept_606(&mut orch, 2);
+            assert_eq!(orch.state().mm_substate(), end, "{cause}");
+            assert!(!orch.timers().t3521.is_running(), "{cause}");
+        }
+    }
+
+    /// **#606**, TS 24.501 §5.5.2.2.6 c): with no release and no lower-layer
+    /// failure, the procedure is still live. Here no connection came up, so
+    /// each of the first four T3521 expiries retransmits the request, and the
+    /// fifth aborts it: 5GMM-DEREGISTERED, or 5GMM-NULL when disabling 5GS
+    /// services.
+    #[test]
+    fn t3521_expiry_with_no_connection_still_retransmits_606() {
+        for (cause, end) in [
+            (
+                DeregistrationCause::ExplicitDeregistration,
+                MmSubState::DeregisteredNormalService,
+            ),
+            (DeregistrationCause::Disable5g, MmSubState::Null),
+        ] {
+            let mut orch = deregistering_ue_606(CmState::Idle, cause);
+            for count in 1..MAX_DEREGISTRATION_ATTEMPTS {
+                let outs = t3521_expiry_606(&mut orch, count);
+                assert!(
+                    matches!(outs[..], [MmOutput::SendNasPdu(_)]),
+                    "{cause}: expiry {count} retransmits: {outs:?}"
+                );
+                assert_eq!(
+                    orch.state().mm_substate(),
+                    MmSubState::DeregisteredInitiated
+                );
+            }
+            assert!(t3521_expiry_606(&mut orch, MAX_DEREGISTRATION_ATTEMPTS).is_empty());
+            assert_eq!(orch.state().mm_substate(), end, "{cause}: fifth expiry");
+            assert!(!orch.timers().t3521.is_running(), "{cause}");
+        }
+    }
+
+    /// **#606**: a switch-off has already left the UE in 5GMM-NULL, waiting for
+    /// nothing (#266). A release, or a DEREGISTRATION ACCEPT the AMF should not
+    /// send, does not move it to 5GMM-DEREGISTERED.
+    ///
+    /// REVERT-VERIFIED: with the Accept acting with no de-registration in
+    /// progress, this fails at "an Accept".
+    #[test]
+    fn a_switch_off_is_not_undone_by_a_release_or_an_accept_606() {
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        orch.start_deregistration(true);
+        assert_eq!(orch.state().mm_substate(), MmSubState::Null);
+        orch.on_nas_signalling_connection_released();
+        assert_eq!(orch.state().mm_substate(), MmSubState::Null, "a release");
+        deregistration_accept_606(&mut orch, 2);
+        assert_eq!(orch.state().mm_substate(), MmSubState::Null, "an Accept");
     }
 
     // TS 24.501 §5.4.3.3: the UE reuses a stored SUCI while T3519 runs and only
