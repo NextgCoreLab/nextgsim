@@ -25,7 +25,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tokio::signal;
 use tokio::sync::watch;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use std::net::Ipv4Addr;
 
@@ -346,7 +346,7 @@ impl UeApp {
                         }
                     }
                     TunAppMessage::UplinkData { psi, data } => {
-                        info!("TUN uplink data: PSI={}, len={}", psi, data.len());
+                        trace!("TUN uplink data: PSI={}, len={}", psi, data.len());
                         // Classify the flow for URSP evaluation (issue #97). Only
                         // when the switch is on: classification is cheap but the
                         // descriptor it produces drives session establishment, and
@@ -1011,7 +1011,7 @@ impl UeApp {
                         NasMessage::UplinkDataDelivery { psi, data } => {
                             // This is actually downlink data (from network to UE)
                             // Write it to the TUN interface
-                            debug!("Downlink data received: psi={}, len={}", psi, data.len());
+                            trace!("Downlink data received: psi={}, len={}", psi, data.len());
                             let _ = tun_tx.send(TunMessage::WriteData { psi, data }).await;
                         }
                         NasMessage::InitiateServiceRequest { app, psi } => {
