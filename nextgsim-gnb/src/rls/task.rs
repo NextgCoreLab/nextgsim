@@ -928,7 +928,11 @@ impl RlsTask {
         // tunnel is per session, and the radio bearer is not.
         let psi = self.psi_for_drb(ue_id, drb_id);
 
-        trace!(
+        // DEBUG, not TRACE like the other per-packet lines (#602): it is the
+        // evidence two demo checks assert at the gNB's debug filter, nextgsim's
+        // scripts/demo/d446a-check.sh (the uplink burst, before lb-1) and
+        // nextgcore's deploy/eks/overlays/demo-d446a-agent-conflict/scenario.sh.
+        debug!(
             "Uplink data (RLC): ue_id={}, drb_id={}, psi={}, len={}",
             ue_id,
             drb_id,

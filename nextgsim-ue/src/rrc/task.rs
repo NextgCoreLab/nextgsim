@@ -5564,6 +5564,9 @@ impl RrcTask {
         // The cell ids are reassigned with the STI, so what was read from a cell
         // under an old id says nothing about the cell under that id now.
         self.cells_with_broadcast_sib1.clear();
+        // So does what each cell last broadcast: a cell rediscovered under a
+        // reused id is logged as new (#602).
+        self.broadcast_log = BroadcastLog::default();
         self.last_cell_selection = None;
     }
 
@@ -9489,8 +9492,9 @@ mod tests {
     /// lines carry what the per-broadcast ones did: PLMN, TAC, NCI and barring.
     ///
     /// REVERT-VERIFIED: with every broadcast logged as changed, this fails at
-    /// "once"; without forgetting a lost cell, at "heard again"; with BCCH PDUs at
-    /// DEBUG, at "broadcast PDUs".
+    /// "once"; without forgetting a lost cell, or without the reset on a local
+    /// release, at "heard again"; with BCCH PDUs at DEBUG, at "broadcast PDUs";
+    /// with every channel at TRACE, at "procedure-channel PDUs".
     #[test]
     fn broadcast_system_information_is_logged_on_first_sight_and_change_602() {
         let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
@@ -9529,6 +9533,19 @@ mod tests {
                     OctetString::from_slice(&sib1_tac_43),
                 )
                 .await;
+                // A local release reassigns the cell ids: a cell under a reused
+                // id is new.
+                task.handle_local_release_connection(false).await;
+                task.handle_signal_changed(7, -60).await;
+                task.handle_downlink_rrc(
+                    7,
+                    RrcChannel::BcchDlSch,
+                    OctetString::from_slice(&sib1_tac_43),
+                )
+                .await;
+                // A procedure channel's PDU, even one that does not decode.
+                task.handle_downlink_rrc(7, RrcChannel::DlCcch, OctetString::from_slice(&[0x00]))
+                    .await;
             });
         });
 
@@ -9562,13 +9579,19 @@ mod tests {
                 " INFO ",
                 "SIB1 from cell 7: plmn=262-2, tac=Some(43), nci=0xabcd"
             ),
-            2,
-            "the new TAC at INFO, and again when the cell is heard again after its loss:\n{logs}"
+            3,
+            "the new TAC at INFO, again when the cell is heard again after its loss, and \
+             again after a local release reassigned the cell ids:\n{logs}"
         );
         assert_eq!(
             count("DEBUG", "Downlink RRC: cell_id=7, channel=Bcch"),
             0,
             "broadcast PDUs are TRACE:\n{logs}"
+        );
+        assert_eq!(
+            count("DEBUG", "Downlink RRC: cell_id=7, channel=DlCcch"),
+            1,
+            "procedure-channel PDUs stay DEBUG:\n{logs}"
         );
     }
 
