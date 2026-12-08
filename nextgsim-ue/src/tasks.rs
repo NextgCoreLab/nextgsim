@@ -454,8 +454,9 @@ pub enum NasMessage {
     },
     /// Initiate deregistration (from App)
     InitiateDeregistration {
-        /// Deregistration cause
-        switch_off: bool,
+        /// Deregistration cause: switch-off, or a normal de-registration for
+        /// another reason (disabling 5GS services ends in 5GMM-NULL, #606)
+        cause: crate::nas::mm::DeregistrationCause,
     },
     /// Downlink data delivery (from NAS for data plane)
     DownlinkDataDelivery {

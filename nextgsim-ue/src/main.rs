@@ -1156,8 +1156,8 @@ impl UeApp {
                             )
                             .await;
                         }
-                        NasMessage::InitiateDeregistration { switch_off } => {
-                            info!("Initiating deregistration: switch_off={}", switch_off);
+                        NasMessage::InitiateDeregistration { cause } => {
+                            info!("Initiating deregistration: cause={cause}");
                             // Release the PDU sessions locally (the 5GMM
                             // deregistration implicitly releases them,
                             // TS 24.501 5.5.2.1)
@@ -1170,7 +1170,7 @@ impl UeApp {
                                 &mut pdu_counter,
                             )
                             .await;
-                            let outs = orch.start_deregistration(switch_off);
+                            let outs = orch.start_deregistration_for(cause);
                             process_mm_outputs(
                                 outs,
                                 &mut orch,

@@ -271,7 +271,7 @@ impl AppTask {
                     "Initiating deregistration: cause={}, switch_off={}",
                     cause, switch_off
                 );
-                let msg = NasMessage::InitiateDeregistration { switch_off };
+                let msg = NasMessage::InitiateDeregistration { cause };
                 if let Err(e) = self.task_base.nas_tx.send(msg).await {
                     error!("Failed to send deregistration request: {}", e);
                 }
@@ -594,6 +594,7 @@ impl Task for AppTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nas::mm::DeregistrationCause;
     use crate::tasks::{NasMessage, RlsMessage, RrcMessage, TaskHandle};
     use nextgsim_common::config::UeConfig;
     use std::sync::Arc;
@@ -927,8 +928,12 @@ mod tests {
                 .await
         );
         match nas_rx.try_recv() {
-            Ok(TaskMessage::Message(NasMessage::InitiateDeregistration { switch_off })) => {
-                assert!(!switch_off, "normal de-registration is not switch-off");
+            Ok(TaskMessage::Message(NasMessage::InitiateDeregistration { cause })) => {
+                assert_eq!(
+                    cause,
+                    DeregistrationCause::ExplicitDeregistration,
+                    "normal de-registration is not switch-off"
+                );
             }
             other => panic!("expected InitiateDeregistration, got {other:?}"),
         }
@@ -957,7 +962,7 @@ mod tests {
         assert!(matches!(
             nas_rx.try_recv(),
             Ok(TaskMessage::Message(NasMessage::InitiateDeregistration {
-                switch_off: true
+                cause: DeregistrationCause::SwitchOff
             }))
         ));
     }
