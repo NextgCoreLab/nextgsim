@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+            window.path_to_searchindex_js = "../searchindex-ee1ff50c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-50130fbe.js"></script>
@@ -408,7 +408,11 @@ K seeds when K ≥ 10, which covers the 24-seed table, and on all K below that,
 which covers the 3-seed EKS validation. <code>a3</code> needs it on all K, with the UE’s
 report inside the replica’s range. Every planned seed must have exactly one row.
 A missing, duplicated or unplanned seed fails the table, and so does
-<code>D441D_MIN_CHAINS</code> outside 1..K. The lead time is not asserted positive.</p>
+<code>D441D_MIN_CHAINS</code> outside 1..K. In <code>lsq</code> and <code>onnx</code> a chained seed counts
+only when it leads A3: the lead’s lower bound must be above
+<code>D441D_A3_SLACK_MS</code> (250 ms by default), the slack the <code>a3</code> arm allows the UE’s
+report around the replica. A chain that fired after A3 is still scored and
+shown, but it does not count toward the pass.</p>
 <p>The harness writes the rows to <code>rows.tsv</code> and the per-arm table to <code>table.md</code>,
 both under <code>$DEMO_ARTEFACTS/d441d/&lt;arm&gt;/</code>. Under GitHub Actions the table also
 goes to the job summary.</p>
@@ -448,16 +452,18 @@ on main 6ff00e4, with nextgcore pinned at a7917ba3, 2026-11-18. Seeds 1..=24 at 
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>arm</th><th>seeds</th><th>chain held</th><th>bar</th><th>lead lower bound: median / p10</th><th>lead upper bound: median</th><th>ping-pongs</th><th>returns</th><th>failures</th><th>A3 fallbacks</th><th>stranded</th><th>exhausted</th><th>verdict</th></tr>
+<tr><th>arm</th><th>seeds</th><th>chain held</th><th>bar</th><th>lead lower bound: median / p10</th><th>lead lower bound &gt; 250 ms</th><th>lead upper bound: median</th><th>ping-pongs</th><th>returns</th><th>failures</th><th>A3 fallbacks</th><th>stranded</th><th>exhausted</th><th>verdict</th></tr>
 </thead>
 <tbody>
-<tr><td>lsq</td><td>24</td><td>24</td><td>22</td><td>4070 / 3081 ms</td><td>6670 ms</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
-<tr><td>a3</td><td>24</td><td>24</td><td>24</td><td>—</td><td>—</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
-<tr><td>onnx</td><td>24</td><td>0</td><td>22</td><td>—</td><td>—</td><td>0</td><td>0</td><td>0</td><td>24</td><td>0</td><td>0</td><td>FAIL (#587)</td></tr>
+<tr><td>lsq</td><td>24</td><td>24</td><td>22</td><td>4070 / 3081 ms</td><td>24/24</td><td>6670 ms</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
+<tr><td>a3</td><td>24</td><td>24</td><td>24</td><td>—</td><td>—</td><td>—</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
+<tr><td>onnx</td><td>24</td><td>0</td><td>22</td><td>—</td><td>0/24</td><td>—</td><td>0</td><td>0</td><td>0</td><td>24</td><td>0</td><td>0</td><td>FAIL (#587)</td></tr>
 </tbody>
 </table>
 </div>
-<p>The lead’s lower bound was positive on 24/24 lsq seeds. The same dispatch’s
+<p>The lead’s lower bound was positive on 24/24 lsq seeds. This run predates the
+lead gate. Its per-seed rows (in the job log) clear the gate too: the lowest
+lower bound was 2071 ms, on seed 15. The same dispatch’s
 <code>arms</code> job (off, invalid, conflict, runtime-switch) passed <code>off</code> and then
 stopped on a harness defect in the <code>invalid</code> arm: <code>compose up</code> fails when
 gnb-west refuses its config. The fix is nextgsim#586.</p>
@@ -543,7 +549,9 @@ range that contains the UE’s report. It is not a single value.</li>
 the seeds differ, the neighbour’s level is wrong with no other sign. Compare
 the gNBs’ startup lines.</li>
 <li>Lead time is measured at the source gNB, because the core cannot tell the
-arms apart. It is not asserted positive on every seed.</li>
+arms apart. A seed counts toward an <code>lsq</code> or <code>onnx</code> pass only when the lead’s
+lower bound is above the replica’s slack (<code>D441D_A3_SLACK_MS</code>, 250 ms). A
+seed that falls short is still shown in the table.</li>
 <li>A lead is not free. A UE handed over before A3 lands where the source is
 still the stronger cell. The ping-pong and failure columns are where that
 shows.</li>
