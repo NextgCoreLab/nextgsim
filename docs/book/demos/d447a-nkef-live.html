@@ -1,0 +1,613 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>D447A: live-state knowledge exposure - NextGSim Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-50130fbe.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">NextGSim Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/NextgCoreLab/nextgsim" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="d447a-live-state-knowledge-exposure-nkef-live"><a class="header" href="#d447a-live-state-knowledge-exposure-nkef-live">D447A: live-state knowledge exposure (nkef-live)</a></h1>
+<p>Demo key <code>d447a-nkef-live</code>, ticket <a href="https://github.com/NextgCoreLab/nextgsim/issues/488">nextgsim#488</a>,
+program anchor <a href="https://github.com/NextgCoreLab/nextgsim/issues/458">#458</a>. A supporting
+(stage-2) demo: it reads core state and changes no nextgcore behaviour, apart from the
+base-core amfd change that records when amfd learnt a UE’s location
+(<a href="https://github.com/NextgCoreLab/nextgcore/pull/1422">nextgcore#1422</a>).</p>
+<h2 id="purpose"><a class="header" href="#purpose">Purpose</a></h2>
+<p>Show an agent developer that one question to the network returns one token-bounded
+bundle of live facts from RAN, N2 and SBA. Each fact is tagged with its domain, its
+producer and its age, and a fact expires when its source stops.</p>
+<p><strong>Not the point:</strong> this is not natural-language Q&amp;A and not retrieval-quality research.
+Ranking is lexical over about ten entities.</p>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How it works</a></h2>
+<pre><code class="language-mermaid">sequenceDiagram
+  participant UE
+  participant G as gNB + NKEF
+  participant AMF as amfd
+  participant NRF as nrfd
+  participant Ag as agent (nr-cli)
+  UE-&gt;&gt;G: RLS / RRC / NAS
+  G-&gt;&gt;AMF: NG Setup, InitialUEMessage (ULI)
+  Ag-&gt;&gt;G: nkef-query (internal / external)
+  G-&gt;&gt;AMF: Namf_EventExposure_Subscribe (immediateFlag) [non-normative: RAN node as consumer]
+  AMF-&gt;&gt;G: 201 + reportList
+  G-&gt;&gt;AMF: Namf_EventExposure_Unsubscribe
+  G-&gt;&gt;NRF: Nnrf_NFDiscovery_Request (poll every 5 s)
+  G-&gt;&gt;Ag: bundle
+</code></pre>
+<ul>
+<li><strong>RAN tee</strong> (RLS task): each measured cell-load window (connected UEs, throughput)
+and each UE’s received power and serving cell.</li>
+<li><strong>N2 tee</strong> (NGAP task): this gNB, the AMF it set up NG with (name, GUAMI) and each
+UE’s AMF UE NGAP ID.</li>
+<li><strong>SBA client</strong> (<code>nkef/sba.rs</code>, the #457 h2c client): at every query, a
+Namf_EventExposure subscription to LOCATION_REPORT and CONNECTIVITY_STATE_REPORT
+with <code>immediateFlag</code> for the configured SUPI. NKEF reads the <code>reportList</code> and
+deletes the subscription at once. The notify URI is a closed loopback port. NKEF
+also polls NRF discovery every <code>nrf_poll_secs</code>.</li>
+<li><strong>Expiry.</strong> The NRF returns only REGISTERED instances. When an NF stops
+heartbeating, the NRF suspends it (<code>missed heartbeat, marking SUSPENDED</code>), the next
+poll no longer returns it, and its fact gets <code>expired_at</code>. The fact is kept, so a
+consumer sees that the NF went away, and it is live again if the NF comes back. The
+checks kill the NF (SIGKILL): a graceful stop makes it NFDeregister, which also
+expires the fact but is a different path from the suspension shown here. In the
+Kubernetes overlay the scenario cuts the BSF with an egress deny-all NetworkPolicy instead, which has
+the same effect: no heartbeat and no NFDeregister.</li>
+<li><strong>An expired fact still reads <code>nfStatus=REGISTERED</code>.</strong> That value is the last status
+NKEF discovered, and NRF discovery never returns a SUSPENDED instance, so NKEF never
+sees the change. <code>expired_at</code> is the signal that the NF went away.</li>
+<li><strong>The join.</strong> The path is <code>ue&gt;cell&gt;gnb&gt;amf&gt;nf-instance</code>: the UE’s serving cell, this
+gNB, the AMF reached over N2, and the NRF instance whose <code>amfInfo.guamiList</code> holds
+that AMF’s GUAMI.</li>
+<li><strong>The header.</strong> <code>consistent=true</code> means the AMF’s last known NCGI is this gNB’s
+cell, with a <code>ueLocationTimestamp</code>. <code>unknown</code> means there is no timestamped
+location. <code>stale=true</code> means the AMF’s location predates this run.</li>
+<li><strong>Consumers.</strong> <code>internal</code> sees every fact. <code>external</code> gets the TS 23.502 §4.15.7
+shape: <code>area-N congestion=Low|Medium|High age=…</code>, with no location and no identity.
+The policy filters before ranking, and the token budget is a hard cap.</li>
+</ul>
+<h3 id="toggles"><a class="header" href="#toggles">Toggles</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>gate</th><th>value</th></tr>
+</thead>
+<tbody>
+<tr><td>cargo feature (nextgsim-gnb)</td><td><code>nkef-sba</code> (with <code>6g</code>, or at least <code>nextgsim-nkef</code>)</td></tr>
+<tr><td>config</td><td><code>nkef_enabled: true</code>, an <code>nkef_live:</code> block, and <code>demo: { enabled: true, d447a-nkef-live: { enabled: true, mode: on } }</code></td></tr>
+<tr><td>modes</td><td><code>on</code>: the tees and the SBA client feed NKEF. <code>baseline</code>: today’s NKEF, tees off, nothing live.</td></tr>
+<tr><td>switching</td><td><code>nr-cli &lt;gnb&gt; -e "demo d447a-nkef-live set mode=baseline"</code>, applied from the next query and audited</td></tr>
+<tr><td>visibility</td><td><code>WARN DEMO MODE ACTIVE: d447a-nkef-live=&lt;mode&gt;</code>, <code>nr-cli &lt;gnb&gt; -e "demo metrics"</code> → <code>nextg_demo_enabled{demo="d447a-nkef-live",mode=…} 1</code>, <code>[demo:d447a-nkef-live]</code> log prefix</td></tr>
+</tbody>
+</table>
+</div>
+<p>An unknown mode fails gNB startup (<code>DemoConfigError::UnknownMode</code>), with no fallback.
+With <code>demo.enabled: false</code>, or no <code>demo:</code> block, NKEF answers from an empty store and no
+tee sends anything. A default build does not register the demo at all.</p>
+<p>CLI: <code>nkef-query [--as internal|external] &lt;question&gt;</code> and <code>nkef-status</code>.</p>
+<h2 id="components"><a class="header" href="#components">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>gNB NKEF task and tees</td><td>nextgsim <code>nextgsim-gnb</code> (<code>nkef/live.rs</code>, <code>nkef/task.rs</code>; the RLS and NGAP tasks)</td><td>The RAN tee (cell load, each UE’s power and serving cell), the N2 tee (this gNB, the AMF and its GUAMI, each AMF UE NGAP ID), the bundle answer to <code>nkef-query</code></td><td>feature <code>nkef-sba</code>; <code>nkef_enabled</code>; an <code>nkef_live:</code> block; <code>demo.d447a-nkef-live.enabled</code> and <code>mode</code></td></tr>
+<tr><td>NKEF SBA client</td><td>nextgsim <code>nextgsim-gnb</code> (<code>nkef/sba.rs</code>, on <code>nextgsim-sbi-client</code>)</td><td>Per query, a Namf_EventExposure subscription with <code>immediateFlag</code> for the configured SUPI, deleted at once; an NRF discovery poll every <code>nrf_poll_secs</code></td><td>feature <code>nkef-sba</code>; <code>nkef_live.amf_sbi_uri</code>, <code>nkef_live.nrf_uri</code>, <code>nkef_live.supi</code></td></tr>
+<tr><td>Live store</td><td>nextgsim <code>nextgsim-nkef</code> (<code>live</code>)</td><td>The facts with domain, producer, age and <code>expired_at</code>; the path join, the consumer policy (internal or external) and the token budget</td><td>feature <code>nkef-sba</code> (pulls it in)</td></tr>
+<tr><td>amfd</td><td>nextgcore <code>nextgcore-amfd</code></td><td>Answers the subscription with a <code>reportList</code> (location with <code>ueLocationTimestamp</code>, CM state) and logs its creation and removal</td><td>base; <code>ueLocationTimestamp</code> since nextgcore#1422</td></tr>
+<tr><td>nrfd</td><td>nextgcore <code>nextgcore-nrfd</code></td><td>Answers discovery with REGISTERED instances only, and suspends an NF whose heart-beats stop</td><td>base</td></tr>
+<tr><td>UE</td><td>nextgsim <code>nextgsim-ue</code></td><td>Registers and holds a PDU session; its received power, serving cell, ULI and CM state are the live facts, and its ping burst drives the external level</td><td>base</td></tr>
+<tr><td>Compose check</td><td>nextgsim <code>scripts/demo/nkef-check.sh</code>, <code>config/demo-nkef/</code></td><td>The compose arms on <code>docker-compose.demo-n2ho.yml</code></td><td>demo harness</td></tr>
+<tr><td>Kubernetes overlay (<code>deploy/eks/overlays/demo-d447a-nkef-live</code>; used for the historical devtest1 runs)</td><td>nextgcore</td><td>The overlay, with the BSF egress cut for the expiry check</td><td>demo harness</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures"><a class="header" href="#interfaces-and-procedures">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>N2 (gNB ↔ amfd)</td><td>NG Setup (the AMF’s name and GUAMI)</td><td>TS 38.413 §8.7.1, §9.3.3.3</td></tr>
+<tr><td>N2 (gNB → amfd)</td><td>Initial UE Message, with the ULI the AMF later reports</td><td>TS 38.413 §8.6.1</td></tr>
+<tr><td>Namf (gNB NKEF → amfd)</td><td>Namf_EventExposure Subscribe (LOCATION_REPORT, CONNECTIVITY_STATE_REPORT, <code>immediateFlag</code>), then Unsubscribe; non-normative, a RAN node as the consumer</td><td>TS 29.518 §5.3.2.2.2, §5.3.2.3</td></tr>
+<tr><td>Nnrf (gNB NKEF → nrfd)</td><td>Nnrf_NFDiscovery NFDiscover, polled</td><td>TS 29.510 §5.3.2.2</td></tr>
+<tr><td>Nnrf (NF → nrfd)</td><td>NF Heart-Beat; its lapse suspends the NF, so its fact expires</td><td>TS 29.510 §5.2.2.3.2</td></tr>
+<tr><td>Northbound (gNB NKEF → external consumer)</td><td>The network status shape (<code>area-N congestion=Low|Medium|High</code>), with a project-defined load rule</td><td>TS 23.502 §4.15.7</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="how-to-run-it"><a class="header" href="#how-to-run-it">How to run it</a></h2>
+<h3 id="compose"><a class="header" href="#compose">Compose</a></h3>
+<pre><code class="language-bash"># 5GC images (nextgcore ./docker/rust/build.sh), and a gNB built with the demo feature:
+cargo build --release -p nextgsim-gnb -p nextgsim-cli --features nextgsim-gnb/6g,nextgsim-gnb/nkef-sba
+# (copy target/release/nr-gnb to binaries/ and build Dockerfile.gnb-local as nextgsim-gnb:latest)
+NEXTGCORE_DIR=../nextgcore NR_CLI=target/release/nr-cli scripts/demo/nkef-check.sh on
+NEXTGCORE_DIR=../nextgcore NR_CLI=target/release/nr-cli scripts/demo/nkef-check.sh baseline
+</code></pre>
+<p>The stack is nextgcore’s standalone <code>docker-compose.demo-n2ho.yml</code> with
+<code>config/demo-nkef/compose.override.yml</code>: one gNB and a stationary UE, with no published
+port.</p>
+<h3 id="revert-arms-scriptsdemorevert-runsh"><a class="header" href="#revert-arms-scriptsdemorevert-runsh">Revert arms (<code>scripts/demo/revert-run.sh</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>patch</th><th>expected failure</th></tr>
+</thead>
+<tbody>
+<tr><td><code>reverts/447-spawn-order.patch</code></td><td>the bundle has no live domain (the tees hold a base without the 6G handles)</td></tr>
+<tr><td><code>reverts/447-rls-tee.patch</code></td><td>no <code>ran</code> domain</td></tr>
+<tr><td><code>reverts/447-n2-tee.patch</code></td><td>no <code>n2</code> domain, and the path stops at <code>cell</code></td></tr>
+<tr><td><code>reverts/447-projection.patch</code></td><td>the external reply leaks</td></tr>
+<tr><td>amfd without nextgcore#1422</td><td><code>consistent=unknown</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="eks"><a class="header" href="#eks">EKS</a></h3>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>The overlay is <code>deploy/eks/overlays/demo-d447a-nkef-live/</code> in nextgcore
+(nextgcore#1426). It turns on <code>nkef_enabled</code> and adds the <code>nkef_live:</code> block to
+<code>gnb.yaml</code> (amfd and the NRF by Service name). The demo profile’s post-render then
+merges in the demo block with the run’s mode. Nothing in it adds a Service, a port or
+a listener. For the expiry check, the scenario applies <code>bsf-no-egress.yaml</code> mid-run.
+It exists only in the run’s namespace.</p>
+<p><strong>Images.</strong> The gNB must be the demo build, or it fails startup with
+<code>DemoConfigError::UnknownKey</code>. These are demo images for the devtest1 ECR only, under
+new tags; an existing tag is never overwritten. Check out nextgcore and nextgsim side
+by side (<code>&lt;dir&gt;/nextgcore</code> and <code>&lt;dir&gt;/nextgsim</code>), so that <code>demo-check.sh</code> records the
+right nextgsim commit.</p>
+<ol>
+<li>
+<p>Build the gNB and UE from nextgsim, in the pinned toolchain image (its bookworm
+glibc matches the runtime image):</p>
+<pre><code class="language-bash">docker run --rm -v "$PWD:/src:ro" -v /tmp/tgt:/tgt -w /src -e CARGO_TARGET_DIR=/tgt \
+  rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 \
+  sh -c 'cargo build --release --locked -p nextgsim-gnb --features 6g,nkef-sba --bin nr-gnb &amp;&amp;
+         cargo build --release --locked -p nextgsim-ue --bin nr-ue &amp;&amp;
+         cargo build --release --locked -p nextgsim-cli --bin nr-cli'
+mkdir -p binaries &amp;&amp; cp /tmp/tgt/release/nr-gnb /tmp/tgt/release/nr-ue binaries/
+TAG=demo-d447a-$(git rev-parse --short=7 HEAD)
+REG=&lt;account&gt;.dkr.ecr.&lt;region&gt;.amazonaws.com
+# never overwrite a tag: stop if either already exists
+for r in gnb ue; do
+  aws ecr describe-images --repository-name nextg/$r --image-ids imageTag=$TAG \
+    &gt;/dev/null 2&gt;&amp;1 &amp;&amp; { echo "nextg/$r:$TAG exists"; exit 1; }
+done
+aws ecr get-login-password | docker login --username AWS --password-stdin $REG
+docker build -f Dockerfile.gnb-local -t d447a-gnb-base:$TAG .
+docker build -f Dockerfile.ue-local -t $REG/nextg/ue:$TAG .
+# one layer on top: nr-cli, which the scenario uses to read the gNB
+mkdir -p /tmp/stage &amp;&amp; cp /tmp/tgt/release/nr-cli /tmp/stage/
+printf 'FROM d447a-gnb-base:%s\nCOPY nr-cli /usr/local/bin/nr-cli\n' $TAG \
+  | docker build -t $REG/nextg/gnb:$TAG -f - /tmp/stage
+docker push $REG/nextg/gnb:$TAG &amp;&amp; docker push $REG/nextg/ue:$TAG
+</code></pre>
+</li>
+<li>
+<p>Build the core from nextgcore. First build the ten NF binaries with the 6G
+profile’s features (<code>build-and-push.sh</code> prints the exact <code>cargo build</code> line when
+they are missing), then run:</p>
+<pre><code class="language-bash">PROFILE=demo DEMO_OVERLAY=demo-d447a-nkef-live CORE_BIN_DIR=&lt;bins&gt; \
+  IMAGE_TAG=demo-d447a-$(git rev-parse --short=7 HEAD) deploy/eks/build-and-push.sh
+</code></pre>
+<p><code>IMAGE_TAG</code> also tags the gnb/ue images that this script pushes. Those have no
+<code>nr-cli</code>, so the run below uses the gNB/UE tag from step 1 instead.</p>
+</li>
+</ol>
+<p><strong>Run.</strong> One arm at a time:</p>
+<pre><code class="language-bash"># from &lt;dir&gt;/nextgcore
+YES=true KUBE_CONTEXT=devtest1 CORE_IMAGE_TAG=demo-d447a-&lt;nextgcore sha&gt; \
+  SIM_IMAGE_TAG=demo-d447a-&lt;nextgsim sha&gt; k8s/demo-check.sh d447a-nkef-live on
+#   ... then the same with: k8s/demo-check.sh d447a-nkef-live baseline
+k8s/demo-check.sh off off                     # the demo-off control
+</code></pre>
+<p><code>demo-check.sh</code> deploys into its own temporary namespace (<code>nextg-demo</code>). It runs the
+base e2e and then the overlay’s <code>scenario.sh</code>, which reads the gNB with <code>nr-cli</code>
+through <code>kubectl exec</code>, because the CLI socket binds 127.0.0.1 in the pod. It captures
+the artefacts into <code>/tmp/eks-val/demos/&lt;key&gt;/&lt;mode&gt;/&lt;UTC&gt;/</code> and deletes the namespace
+afterwards.</p>
+<h2 id="results"><a class="header" href="#results">Results</a></h2>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>All of the output below is copied from the devtest1 EKS (historical) runs of 2026-11-11, built from
+the merge commits: nextgsim <code>2df55fa</code> (#508) and nextgcore <code>6371a57f</code> (nextgcore#1426). The
+core images are <code>demo-d447a-6371a57</code>, and the gNB/UE images are <code>demo-d447a-2df55fa</code>.
+Each run’s <code>verdict.txt</code> records <code>core=6371a57faa6a sim=2df55faad37b</code>, and its
+<code>images.txt</code> lists those tags on every NF and gNB pod. The <code>baseline</code> and off
+<code>images.txt</code> also list the UE pod. The <code>on</code> one has no UE pod, because the restart
+check had scaled the UE to zero before the capture. Its UE image
+(<code>nextg/ue:demo-d447a-2df55fa</code>) is in that run’s <code>events.txt</code>. Run directories:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Arm</th><th>Run directory</th><th>Verdict</th></tr>
+</thead>
+<tbody>
+<tr><td><code>on</code></td><td><code>/tmp/eks-val/demos/d447a-nkef-live/on/20261111T174413Z/</code></td><td>PASS: e2e PASS, scenario PASS, 1 <code>DEMO MODE ACTIVE</code> line, 11 <code>[demo:</code> lines, 1 <code>nextg_demo_enabled</code> series</td></tr>
+<tr><td><code>baseline</code></td><td><code>/tmp/eks-val/demos/d447a-nkef-live/baseline/20261111T180425Z/</code></td><td>PASS: e2e PASS, scenario PASS, 1 <code>DEMO MODE ACTIVE</code> line, 1 <code>[demo:</code> line, 1 <code>nextg_demo_enabled</code> series</td></tr>
+<tr><td>demo-off control</td><td><code>/tmp/eks-val/demos/off/off/20261111T181606Z/</code></td><td>PASS: e2e PASS, 0 <code>DEMO MODE ACTIVE</code> lines, 0 <code>[demo:</code> lines, 0 <code>nextg_demo_enabled</code> series</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="acceptance-coverage-488"><a class="header" href="#acceptance-coverage-488">Acceptance coverage (#488)</a></h3>
+<p>The EKS runs prove only some of the criteria. The #508 unit tests named below cover
+the rest, offline. They were not run on the cluster.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Criterion</th><th>Proven by</th></tr>
+</thead>
+<tbody>
+<tr><td>live bundle: <code>domains=ran,n2,sba consistent=true</code>, the full path, <code>ueLocationTimestamp</code> after the task start, amfd subscription created → removed</td><td>EKS <code>on</code> (<code>scenario.log</code>, <code>nkef/internal.txt</code>, <code>nkef/started-loc.txt</code>)</td></tr>
+<tr><td>the bundle’s AMF <code>nfInstanceId</code> equals the NRF’s</td><td>EKS <code>on</code> (<code>nkef/nrf-amf.json</code>)</td></tr>
+<tr><td>expiry within 2 × heartbeat + poll, with no <code>expired_at</code> before the cut</td><td>EKS <code>on</code> (NetworkPolicy cut, not <code>docker stop</code>; <code>nkef/expiry.txt</code>, <code>nkef/after-stop.txt</code>)</td></tr>
+<tr><td>external replies: Low at idle, Medium|High under a ping burst, no identifying field</td><td>EKS <code>on</code> (<code>nkef/external-*.txt</code>)</td></tr>
+<tr><td>gNB restarted without the UE → <code>stale=true</code></td><td>EKS <code>on</code> (<code>nkef/restart.txt</code>)</td></tr>
+<tr><td>AMF URI unset → no <code>sba</code> domain</td><td>unit test <code>without_an_amf_uri_there_is_no_sba_client</code> (nkef/sba.rs)</td></tr>
+<tr><td>UE not started → no <code>reportList</code> facts</td><td>unit test <code>an_amfd_report_list_becomes_location_and_cm_facts</code> (an answer without <code>reportList</code> yields no facts)</td></tr>
+<tr><td>revert arms <code>447-spawn-order</code>, <code>447-rls-tee</code>, <code>447-n2-tee</code>, <code>447-projection</code></td><td>offline only. <code>447-rls-tee</code> and <code>447-n2-tee</code> fail unit test <code>the_tees_feed_one_bundle_per_question</code>. <code>447-projection</code> fails that test and <code>an_external_consumer_gets_area_congestion_and_nothing_identifying</code>. <code>447-spawn-order</code> fails no test, but <code>the_tees_feed_one_bundle_per_question</code> asserts its offline counterpart: an App base without the 6G handles answers <code>NKEF task not running</code>. The live revert harness (<code>scripts/demo/revert-run.sh</code>) was not run.</td></tr>
+<tr><td>amfd timestamp removed → <code>consistent=unknown</code></td><td>unit test <code>without_a_timestamped_amf_location_consistency_is_unknown</code></td></tr>
+<tr><td>modes: <code>baseline</code> has no live domain and amfd logs no subscription</td><td>EKS <code>baseline</code> (<code>nkef/internal.txt</code>, <code>nkef/amf.log</code>); unit test <code>a_baseline_store_has_no_live_domain</code></td></tr>
+<tr><td>kill switch: <code>demo.enabled: false</code> does nothing</td><td>unit test <code>an_nkef_sba_build_registers_d447a_and_rejects_an_unknown_mode</code> (gnb demo.rs)</td></tr>
+<tr><td>runtime <code>set mode=bogus</code> is rejected, audited, and leaves the mode unchanged</td><td>EKS <code>on</code> (<code>nkef/set-bogus.txt</code>, <code>nkef/demo-show.txt</code>, <code>nkef/gnb.log</code>)</td></tr>
+<tr><td>demo off: base e2e unchanged and no <code>nextg_demo_enabled</code> series</td><td>EKS demo-off control</td></tr>
+<tr><td>invalid mode fails startup with <code>DemoConfigError::UnknownMode</code></td><td>unit test <code>an_nkef_sba_build_registers_d447a_and_rejects_an_unknown_mode</code></td></tr>
+<tr><td>the page uses the “knowledge exposure” name, the echo caveat and the stand-in placement</td><td>this page (see the honesty labels)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="on-vs-baseline"><a class="header" href="#on-vs-baseline">on vs baseline</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th><code>on</code></th><th><code>baseline</code></th></tr>
+</thead>
+<tbody>
+<tr><td>bundle header (<code>nkef/internal.txt</code>)</td><td><code>domains=ran,n2,sba consistent=true path=ue&gt;cell&gt;gnb&gt;amf&gt;nf-instance cm=CONNECTED stale=false</code></td><td><code>domains=none consistent=unknown path=none cm=unknown stale=unknown</code></td></tr>
+<tr><td>facts in the bundle</td><td>11</td><td>0</td></tr>
+<tr><td>tokens</td><td>93/400</td><td>9/400</td></tr>
+<tr><td>amfd Namf_EventExposure subscriptions (<code>logs/amf-*_amf.log</code>)</td><td>6 <code>Event subscription created</code>, 6 <code>removed</code></td><td>none</td></tr>
+<tr><td><code>nextg_demo_enabled</code> via <code>nr-cli demo metrics</code></td><td><code>mode="on"} 1</code></td><td><code>mode="baseline"} 1</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="one-question-one-bundle-on-nkefinternaltxt"><a class="header" href="#one-question-one-bundle-on-nkefinternaltxt">One question, one bundle (<code>on</code>, <code>nkef/internal.txt</code>)</a></h3>
+<pre><code class="language-text">NKEF bundle consumer=internal domains=ran,n2,sba consistent=true path=ue&gt;cell&gt;gnb&gt;amf&gt;nf-instance cm=CONNECTED stale=false amf_nf_instance=6b1d7e3c-0000-4000-8000-000000000af0 tokens=93/400
+fact domain=n2 producer=gnb-ngap subject=amf-0 age=94s amf_name=nextgcore-amf0 guami=999-70-020040
+fact domain=sba producer=amf subject=imsi-999700000000001 age=0s nrCellId=000000010 tac=0001 ueLocationTimestamp=2026-11-11T17:48:11Z ueLocationTimestampEpoch=1794419291
+fact domain=sba producer=amf subject=imsi-999700000000001 age=0s cmState=CONNECTED
+fact domain=ran producer=gnb-rls subject=cell-16 age=0s connected_ues=1 throughput_mbps=0.000
+fact domain=ran producer=gnb-rls subject=ue-0 age=0s cell=16 rsrp_dbm=-1
+fact domain=sba producer=nrf subject=nf-ab641635-f3d4-48b8-b9a1-9c91c008cd2b age=4s nfInstanceId=ab641635-f3d4-48b8-b9a1-9c91c008cd2b nfStatus=REGISTERED nfType=BSF
+fact domain=sba producer=nrf subject=nf-7ad07e1d-0692-4a45-99d7-917dd4a44572 age=4s nfInstanceId=7ad07e1d-0692-4a45-99d7-917dd4a44572 nfStatus=REGISTERED nfType=PCF
+fact domain=sba producer=nrf subject=nf-eb134be9-120d-4521-9e58-899012caa018 age=4s nfInstanceId=eb134be9-120d-4521-9e58-899012caa018 nfStatus=REGISTERED nfType=SMF
+fact domain=sba producer=nrf subject=nf-6b1d7e3c-0000-4000-8000-000000000af0 age=4s guamis=999-70-020040 nfInstanceId=6b1d7e3c-0000-4000-8000-000000000af0 nfStatus=REGISTERED nfType=AMF
+fact domain=n2 producer=gnb-ngap subject=ue-0 age=73s amf=amf-0 amf_ue_ngap_id=1
+fact domain=n2 producer=gnb-ngap subject=gnb-1 age=94s nci=16 tac=1
+</code></pre>
+<p>The bundle’s <code>amf_nf_instance</code> is the instance the NRF returns for that GUAMI. The AMF’s
+<code>ueLocationTimestamp</code> (17:48:11Z) is later than the moment the NKEF task started
+(<code>nkef/started-loc.txt</code>: <code>2026-11-11T17:47:50Z 2026-11-11T17:48:11Z</code>), so it is this
+run’s location.</p>
+<h3 id="the-baseline-bundle-baseline-nkefinternaltxt"><a class="header" href="#the-baseline-bundle-baseline-nkefinternaltxt">The baseline bundle (<code>baseline</code>, <code>nkef/internal.txt</code>)</a></h3>
+<pre><code class="language-text">NKEF bundle consumer=internal domains=none consistent=unknown path=none cm=unknown stale=unknown tokens=9/400
+</code></pre>
+<h3 id="external-consumer-on-nkefexternal-idletxt-and-nkefexternal-bursttxt"><a class="header" href="#external-consumer-on-nkefexternal-idletxt-and-nkefexternal-bursttxt">External consumer (<code>on</code>, <code>nkef/external-idle.txt</code> and <code>nkef/external-burst.txt</code>)</a></h3>
+<pre><code class="language-text"># idle
+NKEF bundle consumer=external areas=1 tokens=8/400
+area-1 congestion=Low age=0s
+# during a 1000 x 1200-byte ping burst from the UE (nkef/ping-burst.txt: 1000 received, 0% loss)
+NKEF bundle consumer=external areas=1 tokens=8/400
+area-1 congestion=Medium age=0s
+</code></pre>
+<p>Neither reply carries a location, a SUPI or an NF instance ID.</p>
+<h3 id="expiry-of-a-silent-nf-on"><a class="header" href="#expiry-of-a-silent-nf-on">Expiry of a silent NF (<code>on</code>)</a></h3>
+<p>The scenario applied <code>bsf-no-egress.yaml</code> (<code>nkef/policy.txt</code>). The NRF then suspended
+the BSF for a missed heartbeat, with no NF Deregister (<code>nkef/nrf.log</code>):</p>
+<pre><code class="language-text">[2026-11-11T17:50:05.196Z WARN  nextgcore_nrfd] NF instance ab641635-f3d4-48b8-b9a1-9c91c008cd2b missed heartbeat, marking SUSPENDED
+[2026-11-11T17:50:05.196Z WARN  nextgcore_nrfd::nnrf_handler] [ab641635-f3d4-48b8-b9a1-9c91c008cd2b] NF status: REGISTERED -&gt; SUSPENDED (missed heartbeat)
+</code></pre>
+<p>The gNB expired the fact at the next poll (<code>nkef/gnb-ts.log</code>). That was 25 s after the
+cut, within the 25 s bound (<code>nkef/expiry.txt</code>:
+<code>elapsed=25 heartBeatTimer=10 poll=5 bound=25</code>):</p>
+<pre><code class="language-text">2026-11-11T17:50:10.097564Z  WARN nextgsim_gnb::nkef::task: [demo:d447a-nkef-live] NKEF fact expired subject=nf-ab641635-f3d4-48b8-b9a1-9c91c008cd2b producer=nrf expired_at=2026-11-11T17:50:10Z
+</code></pre>
+<p>The fact stays in the bundle with <code>expired_at</code> (<code>nkef/after-stop.txt</code>). It still reads
+<code>nfStatus=REGISTERED</code>, the last status discovered, because discovery never returns a
+SUSPENDED instance:</p>
+<pre><code class="language-text">fact domain=sba producer=nrf subject=nf-ab641635-f3d4-48b8-b9a1-9c91c008cd2b age=7s nfInstanceId=ab641635-f3d4-48b8-b9a1-9c91c008cd2b nfStatus=REGISTERED nfType=BSF expired_at=2026-11-11T17:50:10Z
+</code></pre>
+<h3 id="restart-without-the-ue-on-nkefrestarttxt"><a class="header" href="#restart-without-the-ue-on-nkefrestarttxt">Restart without the UE (<code>on</code>, <code>nkef/restart.txt</code>)</a></h3>
+<p>The scenario scaled the UE to zero and restarted the gNB. The AMF’s location is now
+older than the new NKEF task, so the bundle flags it:</p>
+<pre><code class="language-text">NKEF bundle consumer=internal domains=ran,n2,sba consistent=true path=none cm=IDLE stale=true tokens=70/400
+</code></pre>
+<h3 id="gnb-log-chain-on-nkefgnblog"><a class="header" href="#gnb-log-chain-on-nkefgnblog">gNB log chain, on (<code>nkef/gnb.log</code>)</a></h3>
+<pre><code class="language-text">2026-11-11T17:47:50.090768Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d447a-nkef-live=on
+2026-11-11T17:47:50.090917Z  INFO nextgsim_gnb::wiring: NKEF task spawned
+2026-11-11T17:47:50.091641Z  INFO nextgsim_gnb::nkef::task: NKEF task started at=2026-11-11T17:47:50Z
+2026-11-11T17:49:24.666358Z  INFO nextgsim_gnb::nkef::sba: [demo:d447a-nkef-live] NKEF: amfd subscribe status=201 reports=2
+2026-11-11T17:49:24.666677Z  INFO nextgsim_gnb::nkef::sba: [demo:d447a-nkef-live] NKEF: amfd unsubscribe status=204
+2026-11-11T17:49:42.060369Z  WARN nextgsim_demo: [demo:d447a-nkef-live] audit: rejected set mode="bogus" from nr-cli: demo config: unknown mode "bogus" for demo "d447a-nkef-live" (known modes ["on", "baseline"]); mode unchanged (on)
+</code></pre>
+<p>amfd’s side of the same query (<code>nkef/amf.log</code>; the notify URI is a closed loopback port):</p>
+<pre><code class="language-text">[2026-11-11T17:49:24.618Z INFO  nextgcore_amfd::namf_server] Event subscription created: id=sub-c7d10330-a2fd-41bd-b3e4-78ea0fbd1b27, events=["LOCATION_REPORT", "CONNECTIVITY_STATE_REPORT"], notifyUri=http://127.0.0.1:9/&lt;redacted&gt;
+[2026-11-11T17:49:24.666Z INFO  nextgcore_amfd::namf_server] Event subscription removed: sub-c7d10330-a2fd-41bd-b3e4-78ea0fbd1b27
+</code></pre>
+<h3 id="gnb-log-chain-baseline-demo-chaintxt"><a class="header" href="#gnb-log-chain-baseline-demo-chaintxt">gNB log chain, baseline (<code>demo-chain.txt</code>)</a></h3>
+<pre><code class="language-text">2026-11-11T18:05:37.450261Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d447a-nkef-live=baseline
+2026-11-11T18:07:05.330471Z  INFO nextgsim_gnb::nkef::task: [demo:d447a-nkef-live] NKEF bundle consumer=internal domains=none consistent=unknown path=none cm=unknown stale=unknown tokens=9/400
+</code></pre>
+<h3 id="toggle-visibility-and-an-invalid-mode-on"><a class="header" href="#toggle-visibility-and-an-invalid-mode-on">Toggle visibility and an invalid mode (<code>on</code>)</a></h3>
+<pre><code class="language-text">$ nr-cli &lt;gnb&gt; -e "demo metrics"                              # metrics/&lt;gnb-pod&gt;-nr-cli.prom
+nextg_demo_enabled{demo="d447a-nkef-live",mode="on"} 1
+$ nr-cli &lt;gnb&gt; -e "demo d447a-nkef-live set mode=bogus"       # nkef/set-bogus.txt, exit 1
+ERROR: demo config: unknown mode "bogus" for demo "d447a-nkef-live" (known modes ["on", "baseline"])
+$ nr-cli &lt;gnb&gt; -e "demo d447a-nkef-live show"                 # nkef/demo-show.txt, after the rejected set
+demo=d447a-nkef-live active=true mode=on modes=on,baseline requires=-
+</code></pre>
+<h2 id="honesty-labels-and-limitations"><a class="header" href="#honesty-labels-and-limitations">Honesty labels and limitations</a></h2>
+<ul>
+<li><strong>Echo caveat.</strong> The AMF’s NCGI is the ULI this gNB sent, and the SUPI comes from
+NKEF’s config. <code>consistent=true</code> proves a round trip through the core, <strong>not</strong> an
+independent location fix.</li>
+<li>The NRF’s <code>nfInstanceId</code> and its suspension of a silent NF <strong>are</strong> an independent
+observer.</li>
+<li>NKEF in the gNB is a <strong>stand-in</strong> for an operator-side exposure function. A RAN node
+is not a Namf_EventExposure consumer (TS 29.518 lists NEF, SMF, UDM, NWDAF, DCCF,
+LMF, TSCTSF and GMLC).</li>
+<li>The load levels are a project-defined rule on measured cell throughput (below 0.05
+Mbit/s Low, below 5 Mbit/s Medium, else High). Under TS 23.502 §4.15.7 the NEF
+derives the NSR from NWDAF User Data Congestion analytics, so this is a departure.</li>
+<li>Freshness, staleness and expiry are project-defined.</li>
+<li>The baseline is today’s NKEF, which returns nothing live.</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<h3 id="3gpp-specifications"><a class="header" href="#3gpp-specifications">3GPP specifications</a></h3>
+<ul>
+<li>TS 29.518 §5.3.2.2.2, <em>Creation of a subscription</em> (in §5.3.2.2, <em>Subscribe</em>), and §5.3.2.3, <em>Unsubscribe</em> (Namf_EventExposure): the per-query subscription with <code>immediateFlag</code>, whose <code>reportList</code> carries the last known location and the CM state, and its removal. A RAN node is not among the service’s known consumers (§5.3.1, <em>Service Description</em>), hence the stand-in label.</li>
+<li>TS 29.510 §5.3.2.2, <em>NFDiscover</em>: the NRF poll that the expiry rests on.</li>
+<li>TS 29.510 §5.2.2.3.2, <em>NF Heart-Beat</em>: a stopped NF misses its heart-beats, and the NRF suspends it.</li>
+<li>TS 38.413 §8.7.1, <em>NG Setup</em>, and §9.3.3.3, <em>GUAMI</em>: the N2 tee’s AMF identity, joined to the NRF instance by its GUAMI.</li>
+<li>TS 38.413 §8.6.1, <em>Initial UE Message</em>: the ULI that the AMF echoes back (the echo caveat).</li>
+<li>TS 23.502 §4.15.7, <em>Network status reporting</em>: the shape of the external consumer’s answer. The load rule is project-defined (honesty labels).</li>
+</ul>
+<h3 id="tickets-and-pull-requests"><a class="header" href="#tickets-and-pull-requests">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#488; program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: NextgCoreLab/nextgsim#457 (the shared h2c SBI client; built by NextgCoreLab/nextgsim#501), NextgCoreLab/nextgsim#456 (the demo check library and revert harness; built by NextgCoreLab/nextgsim#503)</li>
+<li>Built by: NextgCoreLab/nextgsim#508, NextgCoreLab/nextgsim#512, NextgCoreLab/nextgcore#1422, NextgCoreLab/nextgcore#1426; later changes to its code: NextgCoreLab/nextgsim#582 (https toward the NRF for every NRF consumer, nextgcore#1617)</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../demos/d446a-agent-conflict.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../contributing.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../demos/d446a-agent-conflict.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../contributing.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

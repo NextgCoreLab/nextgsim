@@ -1,0 +1,584 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>D440B: verified model loading - NextGSim Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-50130fbe.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">NextGSim Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/NextgCoreLab/nextgsim" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="d440b-verified-oam-style-model-loading-with-serving-counters"><a class="header" href="#d440b-verified-oam-style-model-loading-with-serving-counters">D440B: verified OAM-style model loading with serving counters</a></h1>
+<p>Demo key <code>d440b-model-verify</code>, ticket
+<a href="https://github.com/NextgCoreLab/nextgsim/issues/463">nextgsim#463</a>, program
+anchor <a href="https://github.com/NextgCoreLab/nextgsim/issues/458">nextgsim#458</a>.</p>
+<h2 id="purpose"><a class="header" href="#purpose">Purpose</a></h2>
+<p>To give every model-based demo (#462, #467, #474, #486) one shared, verifiable
+proof that a specific model artefact was checked, activated and actually served
+live inferences, so that no demo can pass on a silent fallback.</p>
+<ul>
+<li><strong>Success signal:</strong> the gNB logs
+<code>NWDAF: model verified id=.. version=.. sha256=&lt;pinned&gt; ... golden=ok</code>, and
+<code>nwdaf-status</code> shows <code>onnx_inferences &gt; 0</code> and <code>fallback_inferences = 0</code>. A
+copy with one byte flipped logs <code>model refused (sha256 mismatch)</code>.</li>
+<li><strong>Not the point:</strong> this is not a model-accuracy result, not a TS 28.105 MnS
+implementation, and not a viewer-facing demo. It is a feature and groundwork
+ticket.</li>
+</ul>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How it works</a></h2>
+<pre><code class="language-mermaid">sequenceDiagram
+  participant OAM as Offline trainer (OAM role)
+  participant FS as Model dir / ConfigMap
+  participant gNB as gNB NWDAF task
+  participant REG as SharedModelRegistry
+  participant CLI as nr-cli
+  OAM-&gt;&gt;FS: model.onnx + manifest.json
+  gNB-&gt;&gt;FS: read nwdaf_model_path
+  gNB-&gt;&gt;REG: register_verified(manifest, path)
+  REG-&gt;&gt;REG: sha256, opset, shapes, golden vectors
+  REG--&gt;&gt;gNB: verified | refused(reason)
+  gNB-&gt;&gt;gNB: predict: onnx or fallback, with counters
+  CLI-&gt;&gt;gNB: nwdaf-status
+  gNB--&gt;&gt;CLI: inventory + counters + latency
+</code></pre>
+<h3 id="components-in-the-flow"><a class="header" href="#components-in-the-flow">Components in the flow</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Piece</th><th>Where</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td>Reference model and manifest</td><td><code>tools/d440b-model/</code></td><td><code>make_reference_model.py</code> plays the OAM role (TS 38.300 §16.20.2: training in the OAM, inference in the NG-RAN node). It writes <code>nwdaf-trajectory-cv.onnx</code> and <code>nwdaf-trajectory-cv.manifest.json</code> using only the standard library, and <code>--check</code> proves the committed files are byte-identical to what it writes.</td></tr>
+<tr><td>Manifest checks</td><td><code>nextgsim-ai/src/manifest.rs</code></td><td>Checks the sha256 over the file, then the default-domain opset and the graph input and output signature (read from the ONNX protobuf without ONNX Runtime), then every golden vector within <code>tolerance</code> on ONNX Runtime. Each failed check has its own reason: <code>sha256 mismatch</code>, <code>opset mismatch</code>, <code>input shape mismatch</code>, <code>output shape mismatch</code>, <code>golden mismatch</code>, as well as <code>manifest invalid</code>, <code>model unreadable</code>, <code>not an onnx model</code>, <code>runtime unavailable</code> and <code>load failed</code>.</td></tr>
+<tr><td>Verified registration</td><td><code>SharedModelRegistry::register_verified</code></td><td>Reads the file once and runs every check on those bytes. Only a model that passes is registered, and the engine that serves predictions is the one the golden vectors ran on.</td></tr>
+<tr><td>Serving counters</td><td><code>nextgsim-nwdaf/src/serving.rs</code></td><td>Counts every trajectory prediction by the method that produced it (<code>onnx_inferences</code>, <code>fallback_inferences</code>) with p50/p99 latency, plus <code>measurements_recorded</code>.</td></tr>
+<tr><td><code>nwdaf-status</code></td><td>gNB App task to NWDAF task</td><td>One line of JSON (<code>schema: nextgsim.nwdaf-status/1</code>) carrying <code>verified</code>, the model state, the counters, the latency and an inventory entry shaped like TS 28.105 <code>MLModel-Single</code> (<code>mLModelId</code>, <code>mLModelVersion</code>, <code>aIMLInferenceName</code>, <code>mLTrainingType</code>).</td></tr>
+</tbody>
+</table>
+</div>
+<p>The manifest sits beside the model as <code>&lt;stem&gt;.manifest.json</code>. The pinned
+reference model is
+<code>sha256=90a74d28c8e919ad8fdaa0f487976c8a4e803af3e318c5a30e02afcc3ec1f826</code>, opset
+13, input <code>positions:float32[1,-1,3]</code>, output <code>next_position:float32[1,1,3]</code>,
+with three golden vectors.</p>
+<h3 id="toggles"><a class="header" href="#toggles">Toggles</a></h3>
+<p>The demo follows the #458 convention. Both gates are off by default.</p>
+<ul>
+<li>
+<p><strong>Cargo:</strong> the gNB feature <code>model-registry</code> (it implies <code>nextgsim-nwdaf</code> and
+forwards to <code>nextgsim-nwdaf/model-registry</code> and <code>nextgsim-ai/model-registry</code>).
+Build it together with <code>6g</code>. A build without it, <code>6g</code> included, is unchanged.
+A default gNB build pulls in no <code>ort</code> crate at all.</p>
+</li>
+<li>
+<p><strong>Config</strong> (the gNB only; <code>nwdaf_enabled: true</code> and <code>nwdaf_model_path</code> name
+the artefact):</p>
+<pre><code class="language-yaml">nwdaf_enabled: true
+nwdaf_model_path: /etc/nextgsim/models/nwdaf-trajectory-cv.onnx
+demo:
+  enabled: true
+  d440b-model-verify:
+    enabled: true
+    mode: verify      # or fallback
+</code></pre>
+</li>
+</ul>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Mode</th><th>Behaviour</th></tr>
+</thead>
+<tbody>
+<tr><td><code>verify</code></td><td>The checks run, and the model is activated only on a pass.</td></tr>
+<tr><td><code>fallback</code></td><td>The model is neither verified nor activated, and every prediction uses linear extrapolation. This reproduces the silent-fallback state, so a consumer’s check can be shown to catch it.</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>While the demo is active, the NWDAF task serves one trajectory prediction per
+recorded UE measurement, which is what moves the counters in a live run.
+With the demo off, nothing is served.</li>
+<li>With <code>model-registry</code> built, the verification itself runs whenever
+<code>nwdaf_model_path</code> is set, demo or not.</li>
+<li>When the demo is active, the gNB logs <code>WARN DEMO MODE ACTIVE: d440b-model-verify=&lt;mode&gt;</code>,
+and <code>nr-cli &lt;gnb&gt; demo metrics</code> shows
+<code>nextg_demo_enabled{demo="d440b-model-verify",mode="&lt;mode&gt;"} 1</code>. Every demo
+line is prefixed <code>[demo:d440b-model-verify]</code>.</li>
+<li><strong>Switching</strong> happens at runtime, with
+<code>nr-cli &lt;gnb&gt; demo d440b-model-verify set mode=&lt;mode&gt;</code> (audited by
+<code>nextgsim-demo</code>). The switch applies from the next prediction. A model that a
+<code>fallback</code> start deferred is verified at the first <code>verify</code> prediction, and is
+never activated unchecked.
+A switch is refused, audited, and changes nothing when it would leave a
+D440A or D441D <code>onnx</code> without d440b in <code>verify</code>, the same check as at
+startup (nextgsim#537).</li>
+<li><strong>Startup failures:</strong>
+<ul>
+<li><code>mode: bogus</code> fails startup with <code>DemoConfigError::UnknownMode</code>, and
+<code>set mode=bogus</code> is rejected with the mode left unchanged;</li>
+<li>a <code>d440b-model-verify</code> block in a gNB built without <code>model-registry</code> fails
+with <code>DemoConfigError::UnknownKey</code>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="components"><a class="header" href="#components">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>Reference model</td><td>nextgsim <code>tools/d440b-model/</code> (<code>make_reference_model.py</code>)</td><td>Plays the OAM role: writes <code>nwdaf-trajectory-cv.onnx</code> and its manifest; <code>--check</code> proves the committed files are what it writes</td><td>base</td></tr>
+<tr><td>Manifest checks and registry</td><td>nextgsim <code>nextgsim-ai</code> (<code>manifest.rs</code>, <code>registry.rs</code> <code>SharedModelRegistry::register_verified</code>)</td><td>sha256, opset, input and output signature, golden vectors; registers only a model that passes</td><td>feature <code>nextgsim-ai/model-registry</code>, forwarded by the gNB’s <code>model-registry</code></td></tr>
+<tr><td>Serving counters</td><td>nextgsim <code>nextgsim-nwdaf</code> (<code>serving.rs</code>)</td><td>Counts each trajectory prediction by the method that produced it, with p50/p99 latency</td><td>feature <code>nextgsim-nwdaf/model-registry</code></td></tr>
+<tr><td>gNB</td><td>nextgsim <code>nextgsim-gnb</code> (NWDAF task, App task)</td><td>Verifies the model at <code>nwdaf_model_path</code>, serves one prediction per recorded UE measurement while the demo is active, answers <code>nwdaf-status</code></td><td>feature <code>model-registry</code> (built with <code>6g</code>); <code>nwdaf_enabled: true</code> and <code>nwdaf_model_path</code>; <code>demo.d440b-model-verify.enabled</code> and <code>mode</code> (<code>verify</code>, <code>fallback</code>)</td></tr>
+<tr><td>UE</td><td>nextgsim <code>nextgsim-ue</code></td><td>Its RLS heartbeats are the UE measurements the gNB serves predictions on</td><td>base</td></tr>
+<tr><td>Demo runtime</td><td>nextgsim <code>nextgsim-demo</code></td><td>The banner, <code>nextg_demo_enabled</code>, and the audited runtime switch</td><td>base</td></tr>
+<tr><td>nr-cli</td><td>nextgsim <code>nextgsim-cli</code></td><td><code>nwdaf-status</code>, <code>demo d440b-model-verify show</code> / <code>set mode=</code>, <code>demo metrics</code></td><td>base</td></tr>
+<tr><td>ONNX Runtime</td><td>external <code>libonnxruntime.so.1.23.2</code>, pinned by version and sha256 (<code>scripts/fetch-onnxruntime.sh</code>, CI job <code>model-verify</code>)</td><td>Runs the golden vectors and the model</td><td>base; <code>ORT_DYLIB_PATH</code>; without it the model is refused as <code>runtime unavailable</code></td></tr>
+<tr><td>Kubernetes overlay (<code>deploy/eks/overlays/demo-d440b-model-verify</code>; used for the historical devtest1 runs)</td><td>nextgcore</td><td>The <code>d440b-model</code> ConfigMap, the gNB demo block, <code>build-gnb-image.sh</code> and <code>scenario.sh</code></td><td>demo harness</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures"><a class="header" href="#interfaces-and-procedures">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>File drop (OAM → gNB; stands in for OAM)</td><td>ML model training in OAM, inference in the NG-RAN node</td><td>TS 38.300 §16.20.2</td></tr>
+<tr><td>File drop (OAM → gNB; stands in for OAM)</td><td>ML model loading: the manifest and its checks are this simulator’s choice</td><td>TS 28.105 §6.4.1.1 (loading is out of scope)</td></tr>
+<tr><td>CLI (nr-cli → gNB; local, not 3GPP)</td><td><code>nwdaf-status</code>: an inventory entry shaped like the MLModel IOC</td><td>TS 28.105 §7.2a.2.1 (shape only, not conformant)</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="how-to-run-it"><a class="header" href="#how-to-run-it">How to run it</a></h2>
+<h3 id="unit-and-runtime-tests"><a class="header" href="#unit-and-runtime-tests">Unit and runtime tests</a></h3>
+<pre><code class="language-bash"># No ONNX Runtime needed: every refusal reason, fallback, demo-off, the runtime switch
+cargo test -p nextgsim-ai --features model-registry
+cargo test -p nextgsim-nwdaf --features model-registry
+cargo test -p nextgsim-gnb --features 6g,model-registry
+
+# The golden-vector and "served by onnx" arms need ONNX Runtime &gt;= 1.23
+# (CI pins 1.23.2 by version and tarball sha256, job "Model verify")
+ORT_DYLIB_PATH=/path/to/libonnxruntime.so.1.23.2 \
+  cargo test -p nextgsim-gnb --features 6g,model-registry --lib d440b -- --include-ignored
+</code></pre>
+<h3 id="compose-local"><a class="header" href="#compose-local">Compose (local)</a></h3>
+<ol>
+<li>
+<p>Build the gNB with
+<code>cargo build --release -p nextgsim-gnb --features 6g,model-registry --bin nr-gnb</code>
+and image it with <code>Dockerfile.gnb-local</code>. Do not publish this image.</p>
+</li>
+<li>
+<p>Copy <code>tools/d440b-model/nwdaf-trajectory-cv.{onnx,manifest.json}</code> into
+<code>config/models/</code> in your local checkout, which nextgcore’s compose mounts
+at <code>/etc/nextgsim</code>. Add the config block above to that checkout’s
+<code>gnb.yaml</code>.</p>
+</li>
+<li>
+<p>Mount the pinned <code>libonnxruntime.so</code> into the gNB container and set
+<code>ORT_DYLIB_PATH</code> to it (for example with a compose override file of your
+own). Without it the model is refused as <code>runtime unavailable</code>; the gNB does
+not crash.</p>
+</li>
+<li>
+<p>Register a UE, then run:</p>
+<pre><code class="language-bash">nr-cli &lt;gnb&gt; nwdaf-status
+nr-cli &lt;gnb&gt; demo d440b-model-verify show
+nr-cli &lt;gnb&gt; demo metrics
+</code></pre>
+</li>
+</ol>
+<h3 id="eks"><a class="header" href="#eks">EKS</a></h3>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>The overlay is <code>deploy/eks/overlays/demo-d440b-model-verify/</code> in nextgcore
+(nextgcore#1427). It adds the pinned model and manifest as the <code>d440b-model</code>
+ConfigMap, mounted read-only at <code>/opt/nextgsim/models</code> in the gNB, and turns on
+the gNB NWDAF task with <code>nwdaf_model_path</code> pointing at it. It adds the demo
+block to <code>gnb.yaml</code> only. Nothing in it adds a Service, a port or a listener.
+The gNB image is the demo build (<code>6g,model-registry</code>, plus <code>nr-cli</code> and the
+pinned ONNX Runtime 1.23.2), made by the overlay’s <code>build-gnb-image.sh</code> and
+pushed under a new <code>demo-d440b-model-verify-&lt;sha&gt;</code> tag to the devtest1 ECR only.</p>
+<pre><code class="language-bash"># from a nextgcore checkout with nextgsim beside it
+YES=true KUBE_CONTEXT=devtest1 CORE_IMAGE_TAG=cab375953734-6g \
+  SIM_IMAGE_TAG=demo-d440b-model-verify-7179cc1c7237 \
+  k8s/demo-check.sh d440b-model-verify verify      # then: ... fallback
+k8s/demo-check.sh off off                          # the demo-off control
+</code></pre>
+<p><code>demo-check.sh</code> deploys into its own temporary namespace (<code>nextg-demo</code>) and
+runs the base e2e. It then runs the overlay’s <code>scenario.sh</code>, which reads the
+gNB with <code>nr-cli</code> through <code>kubectl exec</code>, because the CLI socket binds
+127.0.0.1 in the pod. It captures the artefacts into
+<code>/tmp/eks-val/demos/d440b-model-verify/&lt;mode&gt;/&lt;UTC&gt;/</code> and deletes the
+namespace afterwards. The scenario’s assertions are proved non-vacuous by
+<code>test-scenario.sh</code>, which makes each one fail on input missing its line.</p>
+<h2 id="results"><a class="header" href="#results">Results</a></h2>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>All of the output below is copied from the devtest1 EKS (historical) runs of
+2026-11-11, with the core images at <code>cab375953734-6g</code> and the gNB/UE at
+<code>demo-d440b-model-verify-7179cc1c7237</code>. That is nextgsim 7179cc1, the #504
+head; its d440b code is identical to the merge commit 817bdcf. The overlay was
+at nextgcore <code>ee4942d9</code>. Run directories:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Arm</th><th>Run directory</th><th>Verdict</th></tr>
+</thead>
+<tbody>
+<tr><td>demo-off control</td><td><code>/tmp/eks-val/demos/off/off/20261111T093238Z/</code></td><td>PASS: e2e PASS, 0 <code>DEMO MODE ACTIVE</code> lines, 0 <code>[demo:</code> lines, 0 <code>nextg_demo_enabled</code> series</td></tr>
+<tr><td><code>verify</code></td><td><code>/tmp/eks-val/demos/d440b-model-verify/verify/20261111T095339Z/</code></td><td>PASS: e2e PASS, scenario 10/10 checks</td></tr>
+<tr><td><code>fallback</code></td><td><code>/tmp/eks-val/demos/d440b-model-verify/fallback/20261111T100110Z/</code></td><td>PASS: e2e PASS, scenario 9/9 checks</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="verify-vs-fallback"><a class="header" href="#verify-vs-fallback">verify vs fallback</a></h3>
+<p>From <code>d440b/nwdaf-status-before-switch.json</code> (the status once at least 5
+predictions had been served) and <code>d440b/nwdaf-status.json</code> (the end of the run):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th><code>verify</code></th><th><code>fallback</code></th></tr>
+</thead>
+<tbody>
+<tr><td><code>model verified ... golden=ok</code> logged</td><td>yes, pinned sha256</td><td>no</td></tr>
+<tr><td><code>verified</code></td><td><code>true</code></td><td><code>false</code></td></tr>
+<tr><td><code>model.state</code></td><td><code>verified</code></td><td><code>deferred</code></td></tr>
+<tr><td><code>onnx_inferences</code> (before switch)</td><td>171</td><td>0</td></tr>
+<tr><td><code>fallback_inferences</code> (before switch)</td><td>0</td><td>79</td></tr>
+<tr><td><code>models[]</code> (MLModel NRM-shaped inventory)</td><td>1 entry</td><td>empty</td></tr>
+<tr><td>onnx latency p50 / p99 (end of run)</td><td>0.082 ms / 0.566 ms</td><td>n/a</td></tr>
+<tr><td>the #462-style consumer check (<code>verified &amp;&amp; onnx&gt;0 &amp;&amp; fallback==0</code>)</td><td>holds</td><td>fails, as it must</td></tr>
+<tr><td><code>nextg_demo_enabled</code> via <code>nr-cli demo metrics</code></td><td><code>mode="verify"} 1</code></td><td><code>mode="fallback"} 1</code></td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Revert arm (verify run).</strong> The scenario switched to <code>fallback</code> at runtime and
+back, and recorded the status each time:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Snapshot</th><th><code>force_fallback</code></th><th><code>onnx_inferences</code></th><th><code>fallback_inferences</code></th></tr>
+</thead>
+<tbody>
+<tr><td><code>nwdaf-status-before-switch.json</code></td><td>false</td><td>171</td><td>0</td></tr>
+<tr><td><code>nwdaf-status-after-switch.json</code> (after <code>set mode=fallback</code>)</td><td>true</td><td>173</td><td>1</td></tr>
+<tr><td><code>nwdaf-status-after-switch-back.json</code> (after <code>set mode=verify</code>)</td><td>false</td><td>175</td><td>2</td></tr>
+</tbody>
+</table>
+</div>
+<p>The counters are cumulative, so the run’s final <code>nwdaf-status.json</code> reads
+<code>onnx_inferences=178 fallback_inferences=2</code>. The two fallbacks are the ones
+served while the run was in <code>fallback</code> mode; one of them landed after the
+“after-switch” snapshot and before the switch back.</p>
+<h3 id="gnb-log-chain-verify-d440bchaintxt"><a class="header" href="#gnb-log-chain-verify-d440bchaintxt">gNB log chain, verify (<code>d440b/chain.txt</code>)</a></h3>
+<pre><code class="language-text">2026-11-11T09:55:08.982550Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d440b-model-verify=verify
+2026-11-11T09:55:09.006368Z  INFO nextgsim_nwdaf: NWDAF: model verified id=nwdaf-trajectory-cv version=1.0.0 sha256=90a74d28c8e919ad8fdaa0f487976c8a4e803af3e318c5a30e02afcc3ec1f826 opset=13 inputs=[positions:float32[1, -1, 3]] outputs=[next_position:float32[1, 1, 3]] golden=ok (3 vectors, tolerance 0.00001) path=/opt/nextgsim/models/nwdaf-trajectory-cv.onnx; trajectory predictions use the model
+2026-11-11T09:58:24.860225Z  WARN nextgsim_demo: [demo:d440b-model-verify] audit: mode verify -&gt; fallback from nr-cli; applies to the next decision
+2026-11-11T09:58:24.860234Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d440b-model-verify=fallback
+2026-11-11T09:58:26.882232Z  WARN nextgsim_demo: [demo:d440b-model-verify] audit: mode fallback -&gt; verify from nr-cli; applies to the next decision
+2026-11-11T09:58:26.882239Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d440b-model-verify=verify
+2026-11-11T09:58:29.005359Z  WARN nextgsim_demo: [demo:d440b-model-verify] audit: rejected set mode="bogus" from nr-cli: demo config: unknown mode "bogus" for demo "d440b-model-verify" (known modes ["verify", "fallback"]); mode unchanged (verify)
+</code></pre>
+<h3 id="gnb-log-fallback-d440bchaintxt-and-d440bgnblog"><a class="header" href="#gnb-log-fallback-d440bchaintxt-and-d440bgnblog">gNB log, fallback (<code>d440b/chain.txt</code> and <code>d440b/gnb.log</code>)</a></h3>
+<pre><code class="language-text">2026-11-11T10:02:32.449813Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d440b-model-verify=fallback
+2026-11-11T10:02:32.450005Z  WARN nextgsim_gnb::nwdaf::task: [demo:d440b-model-verify] mode=fallback: the model at /opt/nextgsim/models/nwdaf-trajectory-cv.onnx is neither verified nor activated; every trajectory prediction uses linear extrapolation
+2026-11-11T10:04:11.101899Z  WARN nextgsim_demo: [demo:d440b-model-verify] audit: rejected set mode="bogus" from nr-cli: demo config: unknown mode "bogus" for demo "d440b-model-verify" (known modes ["verify", "fallback"]); mode unchanged (fallback)
+</code></pre>
+<h3 id="nwdaf-status-verify-d440bnwdaf-statusjson-end-of-run"><a class="header" href="#nwdaf-status-verify-d440bnwdaf-statusjson-end-of-run"><code>nwdaf-status</code>, verify (<code>d440b/nwdaf-status.json</code>, end of run)</a></h3>
+<pre><code class="language-json">{"schema":"nextgsim.nwdaf-status/1","verified":true,"force_fallback":false,"model":{"state":"verified","id":"nwdaf-trajectory-cv","version":"1.0.0","sha256":"90a74d28c8e919ad8fdaa0f487976c8a4e803af3e318c5a30e02afcc3ec1f826","opset":13,"path":"/opt/nextgsim/models/nwdaf-trajectory-cv.onnx"},"measurements_recorded":181,"onnx_inferences":178,"fallback_inferences":2,"latency":{"onnx":{"count":178,"p50_ms":0.082253,"p99_ms":0.5657289999999999},"fallback":{"count":2,"p50_ms":0.0019690000000000003,"p99_ms":0.0019690000000000003}},"models":[{"id":"nwdaf-trajectory-cv:1.0.0","attributes":{"mLModelId":"nwdaf-trajectory-cv","mLModelVersion":"1.0.0","aIMLInferenceName":"NG_RAN_MOBILITY_OPTIMIZATION","mLTrainingType":"INITIAL_TRAINING"}}]}
+</code></pre>
+<h3 id="nwdaf-status-fallback-d440bnwdaf-statusjson-end-of-run"><a class="header" href="#nwdaf-status-fallback-d440bnwdaf-statusjson-end-of-run"><code>nwdaf-status</code>, fallback (<code>d440b/nwdaf-status.json</code>, end of run)</a></h3>
+<pre><code class="language-json">{"schema":"nextgsim.nwdaf-status/1","verified":false,"force_fallback":true,"model":{"state":"deferred","path":"/opt/nextgsim/models/nwdaf-trajectory-cv.onnx"},"measurements_recorded":85,"onnx_inferences":0,"fallback_inferences":84,"latency":{"onnx":{"count":0,"p50_ms":null,"p99_ms":null},"fallback":{"count":84,"p50_ms":0.0019360000000000002,"p99_ms":0.003453}},"models":[]}
+</code></pre>
+<h3 id="nr-cli-demo-metrics-metricsgnb-pod-nr-cliprom"><a class="header" href="#nr-cli-demo-metrics-metricsgnb-pod-nr-cliprom"><code>nr-cli demo metrics</code> (<code>metrics/&lt;gnb-pod&gt;-nr-cli.prom</code>)</a></h3>
+<pre><code class="language-text"># verify run
+nextg_demo_enabled{demo="d440b-model-verify",mode="verify"} 1
+# fallback run
+nextg_demo_enabled{demo="d440b-model-verify",mode="fallback"} 1
+</code></pre>
+<h3 id="runtime-switching-and-an-invalid-mode-d440btxt"><a class="header" href="#runtime-switching-and-an-invalid-mode-d440btxt">Runtime switching and an invalid mode (<code>d440b/*.txt</code>)</a></h3>
+<pre><code class="language-text">$ nr-cli &lt;gnb&gt; -e "demo d440b-model-verify set mode=fallback"     # switch-to-fallback.txt
+demo=d440b-model-verify mode=fallback (was verify; applies to the next decision)
+$ nr-cli &lt;gnb&gt; -e "demo d440b-model-verify set mode=verify"       # switch-back.txt
+demo=d440b-model-verify mode=verify (was fallback; applies to the next decision)
+$ nr-cli &lt;gnb&gt; -e "demo d440b-model-verify set mode=bogus"        # set-bogus.txt, exit 1
+ERROR: demo config: unknown mode "bogus" for demo "d440b-model-verify" (known modes ["verify", "fallback"])
+$ nr-cli &lt;gnb&gt; -e "demo d440b-model-verify show"                  # demo-show.txt
+demo=d440b-model-verify active=true mode=verify modes=verify,fallback requires=-
+</code></pre>
+<p>Not exercised on EKS: the refusal arms, such as a flipped byte logging
+<code>model refused (sha256 mismatch)</code>. They are covered by the unit and runtime
+tests above, not by this run.</p>
+<p>One earlier <code>verify</code> run (<code>verify/20261111T094407Z/</code>) is recorded as a FAIL.
+Its scenario passed, but the base e2e did not register the UE: the UDR
+container started at 09:47:09, after the UE’s attempts from 09:45:45 (UDM to
+UDR connection refused, AUSF 503, Registration Reject #90). That is a startup
+race in the base core, not this demo. The rerun above, on the same images,
+passed.</p>
+<h2 id="honesty-labels-and-limitations"><a class="header" href="#honesty-labels-and-limitations">Honesty labels and limitations</a></h2>
+<ul>
+<li><strong>Non-normative.</strong> TS 28.105 §6.4.1.1 says “The way for loading the ML model
+is not in scope of the present document”. The manifest and its checks are an
+implementation choice.</li>
+<li><strong>The <code>nwdaf-status</code> inventory is MLModel NRM-shaped, not TS 28.105
+conformant.</strong> It emits only <code>mLModelId</code>, <code>mLModelVersion</code>, <code>aIMLInferenceName</code>
+and <code>mLTrainingType</code>, and only those local properties are validated, because
+<code>Top</code> (TS 28.623) is not vendored.</li>
+<li><strong>The trainer is a file drop standing in for OAM</strong>, not an MnS producer, and
+no training happens. The reference “model” is a fixed constant-velocity graph
+(<code>next = 2*last - prev</code>, one sample step ahead), which the predictor stamps at
+the requested horizon. Its accuracy is not claimed.</li>
+<li><strong>The golden vectors are valid only on the pinned ONNX Runtime version.</strong></li>
+<li><strong><code>shadow_*</code> counters are not implemented.</strong> No shadow inference path exists
+on main; a consumer demo that runs a shadow arm adds its own.</li>
+<li><code>ort</code> 2.0.0-rc.11 marks its library slot initialised even after a failed
+load. The runtime probe therefore runs once per process and caches the
+result, and a process whose runtime failed never touches <code>ort</code> again.</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<h3 id="3gpp-specifications"><a class="header" href="#3gpp-specifications">3GPP specifications</a></h3>
+<ul>
+<li>TS 38.300 §16.20.2, <em>Principles</em>: “AI/ML algorithms and models are out of 3GPP scope”, and one supported scenario has “AI/ML Model Training … located in the OAM and AI/ML Model Inference … located in the NG-RAN node”; the reference model’s file drop stands in for that OAM side.</li>
+<li>TS 28.105 §6.4.1, <em>ML model loading</em> (§6.4.1.1): “The way for loading the ML model is not in scope of the present document”, so the manifest and its checks are this simulator’s implementation choice.</li>
+<li>TS 28.105 §7.2a.2.1, <em>MLModel</em>: the IOC whose <code>mLModelId</code>, <code>mLModelVersion</code>, <code>aIMLInferenceName</code> and <code>mLTrainingType</code> the <code>nwdaf-status</code> inventory entry is shaped after; the entry is not conformant.</li>
+</ul>
+<h3 id="tickets-and-pull-requests"><a class="header" href="#tickets-and-pull-requests">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#463; program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: none; this demo is itself the enabler of the <code>onnx</code> arms of NextgCoreLab/nextgsim#462 and NextgCoreLab/nextgsim#467</li>
+<li>Built by: NextgCoreLab/nextgsim#504, NextgCoreLab/nextgsim#565 (<code>set mode=</code> runs the startup per-mode checks, #537), NextgCoreLab/nextgsim#510 (this page’s EKS results), NextgCoreLab/nextgcore#1427</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../demos/d440a-ai-paging.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../demos/d440c-nwdaf-paging.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../demos/d440a-ai-paging.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../demos/d440c-nwdaf-paging.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

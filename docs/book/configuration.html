@@ -15,8 +15,8 @@
         <link rel="icon" href="favicon-de23e50b.svg">
         <link rel="shortcut icon" href="favicon-8114d1fc.png">
         <link rel="stylesheet" href="css/variables-8adf115d.css">
-        <link rel="stylesheet" href="css/general-e96d0476.css">
-        <link rel="stylesheet" href="css/chrome-d279d366.css">
+        <link rel="stylesheet" href="css/general-0392ca55.css">
+        <link rel="stylesheet" href="css/chrome-fc474251.css">
         <link rel="stylesheet" href="css/print-9e4910d8.css" media="print">
 
         <!-- Fonts -->
@@ -35,10 +35,10 @@
             const path_to_root = "";
             const default_light_theme = "navy";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-bbb7f802.js";
+            window.path_to_searchindex_js = "searchindex-21ec48bb.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-09918d46.js"></script>
+        <script src="toc-50130fbe.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -297,10 +297,11 @@ si_broadcast_period_ms: 80
 <tr><th>Parameter</th><th>Type</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>ngap_tngreloc_overall_secs</code></td><td>u64</td><td>5</td><td>TNGRELOCoverall: wait for UE Context Release Command after a UE Context Release Request (TS 38.413 §8.3.3.4)</td></tr>
+<tr><td><code>ngap_tngreloc_overall_secs</code></td><td>u64</td><td>5</td><td>TNGRELOCoverall: at a handover source, from the HANDOVER COMMAND reaching the UE to the UE Context Release Command; on expiry the release is requested (TS 38.413 §8.4.1.2, §8.3.3.4). Must cover UE sync at the target, Handover Notify, the SMF update and the source release. Also the wait for a UE Context Release Command after a UE Context Release Request</td></tr>
 <tr><td><code>ngap_tngreloc_prep_secs</code></td><td>u64</td><td>10</td><td>TNGRELOCprep: how long handover preparation may stay in flight (TS 38.413 §8.4.1.2)</td></tr>
 <tr><td><code>gtpu_echo_period_secs</code></td><td>u64</td><td>0</td><td>GTP-U Echo period for N3 path supervision (TS 29.281 §7.2.1). 0 disables the prober</td></tr>
 <tr><td><code>gtpu_echo_max_misses</code></td><td>u32</td><td>3</td><td>Unanswered Echo periods before the N3 path is declared down</td></tr>
+<tr><td><code>qos_monitoring</code></td><td>object</td><td>off</td><td>Per QoS flow QoS monitoring on N3 (TS 23.501 §5.33.3.2, TS 38.415 §5.5.2). <code>enabled</code> (false): when true, a QoS Monitoring Packet (QMP) for a flow the SMF asked to monitor (NGAP QoS Monitoring Request) is answered in the UL PDU Session Container with T1, T2 and T3, on the flow’s next uplink packet or in a dummy UL G-PDU after <code>dummy_response_after_ms</code> (10). <code>ran_dl_delay_ms</code> / <code>ran_ul_delay_ms</code> (unset): stated RAN-part delays reported as the DL/UL Delay Result; the simulator does not measure them. Off, a QMP is ignored and N3 is unchanged</td></tr>
 <tr><td><code>gtpu_restart_counter_path</code></td><td>path</td><td>none</td><td>File that keeps the GTP-U Recovery restart counter across restarts (TS 23.007). Unset advertises a fixed 0</td></tr>
 <tr><td><code>quic_enabled</code></td><td>bool</td><td>false</td><td>Research flag. A QUIC transport exists in <code>nextgsim-sctp</code>, but the SCTP task logs a warning and stays on SCTP when this is set</td></tr>
 </tbody>
@@ -364,7 +365,7 @@ si_broadcast_period_ms: 80
 <tr><td><code>isac_ekf_process_noise_accel</code></td><td>EKF acceleration process noise; unset uses the crate default</td></tr>
 <tr><td><code>isac_anchors</code></td><td>Anchor positions <code>[x, y, z]</code> in metres; defaults to a 100 m triangle at 10 m height</td></tr>
 <tr><td><code>agent_enabled</code></td><td>AI agent framework task</td></tr>
-<tr><td><code>federated_learning_enabled</code></td><td>Federated-learning aggregator task</td></tr>
+<tr><td><code>federated_learning_enabled</code></td><td>Removed (nextgsim#480): the gNB has no FL aggregator. <code>true</code> fails startup</td></tr>
 <tr><td><code>pqc</code></td><td>Post-quantum settings (<code>enabled</code>, <code>kem_algorithm</code>, <code>sign_algorithm</code>, <code>hybrid_mode</code>). The primitives are real, but no NAS or RRC path consumes them yet</td></tr>
 </tbody>
 </table>
@@ -434,7 +435,7 @@ tun_name: null
 <tr><td><code>gnb_search_list</code></td><td>list of string</td><td>Yes</td><td>-</td><td>gNB RLS addresses: IPs or hostnames, optionally <code>:port</code> (default 4997). Hostnames are re-resolved periodically and on losing the cell. Must be non-empty (validated)</td></tr>
 <tr><td><code>sessions</code></td><td>list</td><td>Yes</td><td>-</td><td>PDU sessions to establish after registration; may be <code>[]</code></td></tr>
 <tr><td><code>configured_nssai</code></td><td><code>{slices: [...]}</code></td><td>Yes</td><td>-</td><td>Configured NSSAI</td></tr>
-<tr><td><code>tun_name</code></td><td>string</td><td>No</td><td>none</td><td>TUN interface name; unset gives <code>uesimtun&lt;N&gt;</code></td></tr>
+<tr><td><code>tun_name</code></td><td>string</td><td>No</td><td>none</td><td>TUN interface name prefix: interfaces are <code>&lt;tun_name&gt;&lt;N&gt;</code>, the lowest N free in the process (<code>uesimtun</code> gives <code>uesimtun0</code> first); unset gives <code>uesimtun&lt;N&gt;</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -681,7 +682,7 @@ RUST_LOG=nextgsim_nas=trace nr-ue -c config/ue.yaml
 
         <script src="clipboard-1626706a.min.js"></script>
         <script src="highlight-abc7f01d.js"></script>
-        <script src="book-609e4cb8.js"></script>
+        <script src="book-c22b7243.js"></script>
 
         <!-- Custom JS scripts -->
 

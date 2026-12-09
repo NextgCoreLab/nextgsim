@@ -1,0 +1,557 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>D444A: app adaptation to a network-signalled Session-AMBR - NextGSim Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-50130fbe.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">NextGSim Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/NextgCoreLab/nextgsim" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="d444a-app-adaptation-to-a-network-signalled-session-ambr"><a class="header" href="#d444a-app-adaptation-to-a-network-signalled-session-ambr">D444A: app adaptation to a network-signalled Session-AMBR</a></h1>
+<p>Ticket: <a href="https://github.com/NextgCoreLab/nextgsim/issues/477">nextgsim#477</a>, program anchor <a href="https://github.com/NextgCoreLab/nextgsim/issues/458">#458</a>. Demo key <code>d444a-ambr-adapt</code>.</p>
+<h2 id="purpose"><a class="header" href="#purpose">Purpose</a></h2>
+<p>Show the people evaluating nextgcore that a PCF-changed Session-AMBR reaches the UE over NAS (TS 23.502 step 3b), and that a UE application adapts its send rate to it.</p>
+<ul>
+<li><strong>Success signal:</strong> after a throttle, the UE logs <code>rate target … from session-AMBR (PSI 1), keep 128-&gt;40</code>, and the sink’s next epoch has no <code>qer_gate</code> drops. The ordered smfd → gNB → UE NAS log chain proves it.</li>
+<li><strong>Not the point:</strong> this is not semantic-communication evidence. The codec is a fitted linear PCA, and its accuracy gap is generator ground truth.</li>
+</ul>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How it works</a></h2>
+<pre><code class="language-mermaid">sequenceDiagram
+  participant UE as UE (app + NAS)
+  participant G as gNB
+  participant AMF as amfd
+  participant SMF as smfd
+  participant PCF as pcfd
+  participant UPF as upfd
+  participant S as semantic-sink (UPF netns)
+  UE-&gt;&gt;UPF: UL feature datagrams over the PDU session (N3)
+  UPF-&gt;&gt;S: N6 (10.45.0.1:5444)
+  PCF-&gt;&gt;SMF: Npcf_SMPolicyControl_UpdateNotify (authSessAmbr UL 64 kbps)
+  SMF-&gt;&gt;UPF: PFCP Session Modification (Update QER)
+  SMF-&gt;&gt;AMF: N1N2MessageTransfer (N2 Modify Request Transfer + N1 PDU SESSION MODIFICATION COMMAND, PTI 0)
+  AMF-&gt;&gt;G: PDU SESSION RESOURCE MODIFY REQUEST
+  G-&gt;&gt;UE: NAS
+  UE-&gt;&gt;G: PDU SESSION MODIFICATION COMPLETE
+  Note over UE: NAS reports SessionParametersChanged (#454) -&gt; App -&gt; semantic codec task
+  UE-&gt;&gt;UPF: UL at keep 40 (49.6 kbit/s of IP)
+</code></pre>
+<p>Components:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Piece</th><th>Where</th><th>Gate</th></tr>
+</thead>
+<tbody>
+<tr><td>Codec, generator, wire datagram, epoch scorer</td><td><code>nextgsim-semantic/src/rate_adapt.rs</code></td><td>base</td></tr>
+<tr><td>UE stream (keep re-plan, 50 Hz datagrams, <code>semantic-status</code>)</td><td><code>nextgsim-ue/src/semantic_codec/d444a.rs</code></td><td>cargo <code>demo-d444a-ambr-adapt</code> + <code>demo:</code> block + <code>semantic_comm_enabled</code> + <code>semantic_stream:</code></td></tr>
+<tr><td>App task forwards #454’s event to the semantic codec task</td><td><code>nextgsim-ue/src/app/task.rs</code></td><td>compiled with <code>nextgsim-semantic</code>; the task ignores it unless the demo is active</td></tr>
+<tr><td><code>semantic-sink</code></td><td><code>nextgsim-semantic/src/bin/semantic_sink.rs</code></td><td>cargo <code>demo-d444a-ambr-adapt</code>; refuses to start unless the demo is enabled</td></tr>
+<tr><td>smfd step 3b</td><td>nextgcore#1385</td><td>base (spec-mandated)</td></tr>
+</tbody>
+</table>
+</div>
+<p>Link budget: 80 % of the uplink Session-AMBR, 50 datagrams per second, 28 B IP/UDP + 16 B header + 2 B per feature, <code>keep</code> a multiple of 8. 64 kbps gives 128 B per datagram, so keep 40 (124 B, 49.6 kbit/s). All 128 features is 300 B, 120 kbit/s: what the <code>raw</code> control sends and the QER polices.</p>
+<p>Modes (<code>demo.d444a-ambr-adapt.mode</code>):</p>
+<ul>
+<li><code>semantic</code>: the app follows the Session-AMBR with the PCA codec. The sink also scores the top-variance raw (fair) and mean-pool (ablation) baselines on the same received samples at the same keep, hence equal bytes.</li>
+<li><code>raw</code>: the control. The app ignores the AMBR and sends 128 raw features.</li>
+</ul>
+<p>Switching: <code>nr-cli &lt;ue&gt; demo d444a-ambr-adapt set mode=&lt;mode&gt;</code> (from the next epoch, audited); the sink is config plus restart. <code>nr-cli &lt;ue&gt; semantic-status</code> shows mode, keep, the last UL Session-AMBR and the counters.</p>
+<p>On the pinned generator (seed 444) the accuracy at each keep, over 2000 samples, is (<code>cargo test -p nextgsim-semantic --lib calibration_probe -- --ignored --nocapture</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>keep</th><th>PCA</th><th>top-variance raw</th><th>mean-pool</th></tr>
+</thead>
+<tbody>
+<tr><td>8</td><td>0.964</td><td>0.532</td><td>0.309</td></tr>
+<tr><td>40</td><td>0.966</td><td>0.832</td><td>0.661</td></tr>
+<tr><td>128</td><td>0.971</td><td>0.971</td><td>0.971</td></tr>
+</tbody>
+</table>
+</div>
+<p>That table is generator ground truth, not a result about semantic communication.</p>
+<h2 id="components"><a class="header" href="#components">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>pcfd</td><td>nextgcore <code>nextgcore-pcfd</code></td><td>Reads the subscriber’s Session-AMBR from its store (nextgcore#1461), keeps its UDR policy-data subscription alive (nextgcore#1467), and on the UDR’s notification re-authorises the live session with Npcf_SMPolicyControl_UpdateNotify</td><td>base</td></tr>
+<tr><td>udrd</td><td>nextgcore <code>nextgcore-udrd</code></td><td>Holds the UE’s <code>policy-data/ues/&lt;ueId&gt;/sm-data</code>, which the scenario PUTs (throttle and restore; PUT on this resource is a udrd extension), and notifies pcfd of the change</td><td>base</td></tr>
+<tr><td>smfd</td><td>nextgcore <code>nextgcore-smfd</code></td><td>Updates the QER over N4, then sends the N1N2MessageTransfer with the N2 Modify Request Transfer and the N1 PDU SESSION MODIFICATION COMMAND (step 3b, nextgcore#1385)</td><td>base</td></tr>
+<tr><td>upfd</td><td>nextgcore <code>nextgcore-upfd</code></td><td>Installs the new QER and polices the UL Session-AMBR, in kbit/s since nextgcore#1476 (<code>qer_gate</code> drops)</td><td>base</td></tr>
+<tr><td>amfd</td><td>nextgcore <code>nextgcore-amfd</code></td><td>Relays the N1N2 message to the gNB, and the PDU SESSION MODIFICATION COMPLETE back to smfd (nextgcore#1470)</td><td>base</td></tr>
+<tr><td>gNB</td><td>nextgsim <code>nextgsim-gnb</code></td><td>PDU SESSION RESOURCE MODIFY REQUEST and RESPONSE, and the NAS relay to the UE</td><td>base</td></tr>
+<tr><td>UE NAS</td><td>nextgsim <code>nextgsim-ue</code></td><td>Applies the PTI-0 modification, sends the COMPLETE, and reports <code>SessionParametersChanged</code> above NAS (#454)</td><td>base</td></tr>
+<tr><td>UE semantic codec task</td><td>nextgsim <code>nextgsim-ue</code> (<code>semantic_codec/d444a.rs</code>, with <code>nextgsim-semantic</code>)</td><td>Re-plans <code>keep</code> from the UL Session-AMBR, sends the 50 Hz UL feature stream bound to <code>uesimtun0</code>, and answers <code>semantic-status</code></td><td>feature <code>demo-d444a-ambr-adapt</code>; <code>demo.d444a-ambr-adapt.enabled</code>; <code>semantic_comm_enabled</code>; a <code>semantic_stream:</code> block (<code>follow_session_ambr</code>, <code>device</code>)</td></tr>
+<tr><td>semantic-sink</td><td>nextgsim <code>nextgsim-semantic</code> (<code>semantic-sink</code> binary)</td><td>Scores each epoch of the stream on the DN side (in the UPF’s network namespace), with the top-variance raw and mean-pool baselines at equal bytes</td><td>feature <code>demo-d444a-ambr-adapt</code>; refuses to start unless <code>demo.d444a-ambr-adapt.enabled</code></td></tr>
+<tr><td>Kubernetes overlay (<code>deploy/eks/overlays/demo-d444a-ambr-adapt</code>; used for the historical devtest1 runs)</td><td>nextgcore</td><td>The EKS scenario: the UDR throttle, the ordered chain, the epoch checks and the restore</td><td>demo harness</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures"><a class="header" href="#interfaces-and-procedures">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>Nudr (scenario → udrd)</td><td>PUT of the UE’s SmPolicyData on <code>policy-data/ues/{ueId}/sm-data</code>: a udrd extension, since the standard resource takes GET and PATCH only</td><td>TS 29.519 §5.2.5</td></tr>
+<tr><td>N36 (udrd → pcfd)</td><td>Policy Data Change Notification</td><td>TS 29.519 §5.3.2; TS 29.504 §5.2.2.8.2</td></tr>
+<tr><td>N7 (pcfd → smfd)</td><td>Npcf_SMPolicyControl_UpdateNotify: SM Policy Association Update request with the new authorised Session-AMBR</td><td>TS 29.512 §4.2.3.2, §4.2.3.5</td></tr>
+<tr><td>N4 (smfd → upfd)</td><td>PFCP Session Modification (Update QER, MBR in kbit/s)</td><td>TS 29.244 §6.3.3, §7.5.4, §8.2.8</td></tr>
+<tr><td>N11 (smfd → amfd)</td><td>Namf_Communication_N1N2MessageTransfer</td><td>TS 29.518 §5.2.2.3.1</td></tr>
+<tr><td>N2 (amfd → gNB)</td><td>PDU Session Resource Modify</td><td>TS 38.413 §8.2.3</td></tr>
+<tr><td>N1 (smfd ↔ UE, via amfd)</td><td>Network-requested PDU session modification: PDU SESSION MODIFICATION COMMAND (Session-AMBR) and COMPLETE</td><td>TS 24.501 §6.3.2, §8.3.9, §8.3.10, §9.11.4.14</td></tr>
+<tr><td>End to end (pcfd → smfd → amfd → gNB → UE)</td><td>UE or network requested PDU Session Modification, step 3b</td><td>TS 23.502 §4.3.3.2</td></tr>
+<tr><td>N3 / N6 (UE → sink)</td><td>The UL feature datagrams over the PDU session to the sink at 10.45.0.1:5444</td><td>none (application payload)</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="how-to-run-it"><a class="header" href="#how-to-run-it">How to run it</a></h2>
+<p>Compose: <code>config/demo-semantic/README.md</code> (over nextgcore’s standalone <code>docker-compose.demo-n2ho.yml</code>; UE config, sink in <code>network_mode: service:upf</code>).</p>
+<p><strong>EKS (devtest1):</strong></p>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>nextgcore <code>deploy/eks/overlays/demo-d444a-ambr-adapt/</code> (ClusterIP only), with nextgcore and nextgsim checked out side by side at the commits to test:</p>
+<ul>
+<li>Images. <code>build-images.sh</code> builds and pushes only <code>nextg/gnb</code> and <code>nextg/ue</code> (the UE image also carries <code>semantic-sink</code> and <code>nr-cli</code>), tagged <code>demo-d444a-ambr-adapt-&lt;nextgsim sha&gt;</code>. The ten core NFs must be built as well, from a nextgcore that has smfd’s step 3b (nextgcore#1385) and pcfd’s re-authorisation from its subscriber store (nextgcore#299, nextgcore#1461, nextgcore#1467). Build them with the demo profile’s 6G features (<code>deploy/eks/profiles/6g/profile.env</code>) in <code>rust:1.95.0-bookworm</code>, package them with <code>docker/rust/Dockerfile.nf</code> as <code>build-and-push.sh</code> does, and push them under a new <code>demo-d444a-ambr-adapt-&lt;nextgcore sha&gt;</code> tag. Never overwrite an existing tag.</li>
+<li>Run, one arm per lock hold:</li>
+</ul>
+<pre><code class="language-bash">export YES=true KUBE_CONTEXT=devtest1 CORE_IMAGE_TAG=demo-d444a-ambr-adapt-&lt;core sha&gt; \
+  SIM_IMAGE_TAG=demo-d444a-ambr-adapt-&lt;sim sha&gt; SIM_SHA=&lt;sim sha&gt;
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d444a-ambr-adapt semantic
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d444a-ambr-adapt raw
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh off off
+</code></pre>
+<ul>
+<li>Manual arms, all in <code>patches/ue-d444a-config.yaml</code> with the semantic arm. For <code>follow_session_ambr: false</code>, set it to <code>false</code>. For no <code>device:</code>, delete the <code>device:</code> line. Run the unknown mode as <code>k8s/demo-check.sh d444a-ambr-adapt bogus</code>.</li>
+<li>Harness: nextgcore#1472 or later. Without it, the UE’s log can rotate away before the restore chain is read (see Results). The raw control needs upfd’s MBR fix too (nextgcore#1476): before it, no Session-AMBR was policed at the UPF.</li>
+</ul>
+<p>Code revert arms: <code>scripts/demo/d444a-reverts.sh</code>.</p>
+<h2 id="results"><a class="header" href="#results">Results</a></h2>
+<p><strong>Both demo arms and the demo-off control passed on devtest1 EKS (historical).</strong> The semantic arm and the off control passed in round 2. The raw control failed then, on an upfd MBR unit defect (nextgcore#1475). It passes in round 3, on nextgcore main with that fix (nextgcore#1476) and the capture fix (nextgcore#1472) merged. The UPF now polices raw’s 120 kbit/s down to the 64 kbps UL Session-AMBR (<code>qer_gate 377 -&gt; 674</code>), and the sink receives 63.8 kbit/s. So the round-2 semantic result (no loss at 49.6 kbit/s) now stands against a UPF that does police at 64 kbps. The semantic arm itself was not rerun on the nextgcore#1476 images. The PCA-vs-baseline gap at keep 40 is what the pinned generator predicts (the table above), not a finding about semantic communication.</p>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>Captured on devtest1 EKS (historical) with <code>k8s/demo-check.sh</code>, one arm per lock hold, each in a <code>nextg-demo</code> namespace that the run created. Every quoted line is copied from the run artefacts under <code>/tmp/eks-val/demos/</code> on the operator host. The code blocks are selected lines. In each line, the kubelet timestamp prefix and the ANSI colour codes are trimmed. Nothing is reconstructed. The arms ran with <code>KEEP=true</code>, so that the subscriber’s restored state could be read back (<code>post/</code>) before a wrapper deleted the namespace in the same lock hold. That is why the verdicts say <code>teardown=kept</code>.</p>
+<h3 id="round-3-the-raw-control-on-nextgcore-main-1472-1476"><a class="header" href="#round-3-the-raw-control-on-nextgcore-main-1472-1476">Round 3: the raw control on nextgcore main (#1472, #1476)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>artefacts (under <code>/tmp/eks-val/demos/</code>)</th><th>harness (nextgcore)</th><th>VERDICT</th></tr>
+</thead>
+<tbody>
+<tr><td><code>d444a-ambr-adapt raw</code></td><td><code>d444a-ambr-adapt/raw/20261112T163446Z</code></td><td><code>55c6afcb0eda</code> (main)</td><td>PASS</td></tr>
+<tr><td><code>d444a-ambr-adapt raw</code> (first try)</td><td><code>d444a-ambr-adapt/raw/20261112T161809Z</code></td><td><code>55c6afcb0eda</code></td><td>FAIL before the demo: pcfd never registered with the NRF (nextgcore#1479), so the UE could not register</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li><strong>Images</strong> (devtest1 ECR, new tags only): <code>nextg/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf}:demo-d444a-ambr-adapt-55c6afcb0eda</code> (nextgcore main, the demo profile’s 6G features), and <code>nextg/{gnb,ue}:demo-d444a-ambr-adapt-65fa4c899312</code> (nextgsim main <code>65fa4c8</code>; the UE image carries <code>nr-cli</code> and <code>semantic-sink</code>, checked before the push).</li>
+<li><strong>e2e and toggle.</strong> <code>e2e_rc=0 scenario_rc=0</code>, <code>demo_banner_lines=2 demo_prefix_lines=29 nextg_demo_enabled_series=1</code>, <code>VERDICT: PASS</code>.</li>
+<li>The semantic arm was not rerun. nextgcore#1476 changes only how upfd reads the MBR, and the semantic stream stays under it (49.6 of 64 kbit/s).</li>
+</ul>
+<p>The scenario’s checks (<code>scenario.log</code>):</p>
+<pre><code>ok:   ordered smfd -&gt; gNB -&gt; UE chain (5 steps)
+ok:   raw: no rate target line
+ok:   epoch B: lost=234 qer_gate=297
+ok:   UL session AMBR and sm-data restored to the originals
+ok:   restore chain
+d444a scenario: PASS
+</code></pre>
+<p>The chain (<code>d444a/chain.txt</code>, head and tail):</p>
+<pre><code>[2026-11-12T16:37:59.382Z INFO  nextgcore_smfd] ref=1: network-requested PDU Session Modification (AMBR UL/DL 1000000000/1000000000 -&gt; 64000/1000000000 bps, 5QI 9 -&gt; 9, ARP PL 8 -&gt; 8)
+2026-11-12T16:37:59.400220Z  INFO nextgsim_ue::semantic_codec::d444a: [demo:d444a-ambr-adapt] session-AMBR (PSI 1) UL 64000 bps not followed: mode raw, keep 128
+</code></pre>
+<p>upfd installs the new QER and now polices to it. Epoch 7 is before the throttle, epoch 8 straddles it, and epochs 9 and 10 are under it (<code>logs/&lt;upf-pod&gt;_upf.log</code>; <code>d444a/sink-rows.txt</code>; <code>d444a/qer-gate.txt</code>):</p>
+<pre><code>[2026-11-12T16:37:59.381Z INFO  nextgcore_upfd] Installed 1 QERs for SEID=0x1
+2026-11-12T16:37:51.285815Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=7 mode=raw encoder=raw keep=128 received=500 lost=0 ip_bytes=150000 ul_kbps=120.0 acc=0.950
+2026-11-12T16:38:01.305810Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=8 mode=raw encoder=raw keep=128 received=460 lost=40 ip_bytes=138000 ul_kbps=110.4 acc=0.959
+2026-11-12T16:38:11.286412Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=9 mode=raw encoder=raw keep=128 received=266 lost=234 ip_bytes=79800 ul_kbps=63.8 acc=0.966
+2026-11-12T16:38:21.305919Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=10 mode=raw encoder=raw keep=128 received=267 lost=233 ip_bytes=80100 ul_kbps=64.1 acc=0.974
+qer_gate 377 -&gt; 674
+</code></pre>
+<p>The restore (<code>d444a/restore-chain.txt</code>, first line) and the subscriber afterwards (<code>post/mongo-ambr-after.json</code>; <code>post/udr-sm-data-after.json</code> is byte-identical to <code>d444a/orig-sm-data.json</code>):</p>
+<pre><code>[2026-11-12T16:38:31.313Z INFO  nextgcore_smfd] ref=1: network-requested PDU Session Modification (AMBR UL/DL 64000/1000000000 -&gt; 1000000000/1000000000 bps, 5QI 9 -&gt; 9, ARP PL 8 -&gt; 8)
+{"uplink":{"value":1,"unit":3},"downlink":{"value":1,"unit":3}}
+</code></pre>
+<p><strong>The first round-3 try failed in the base core, not in the demo.</strong> pcfd lost a start-up race and ran without an NRF registration. amfd’s AM policy create then failed on every attempt, so the UE never registered and the base e2e found no PDU session (<code>logs/&lt;pcf-pod&gt;_pcf.log</code>, <code>logs/&lt;amf-pod&gt;_amf.log</code>, <code>e2e-internet.log</code>):</p>
+<pre><code>[2026-11-12T16:18:58.513Z ERROR nextgcore_pcfd::app] PCF self instance not published by pcf_sbi_open; NRF registration and BSF pcfId would disagree. Continuing without NRF registration.
+[2026-11-12T16:19:50.017Z ERROR nextgcore_amfd::ngap_path] [imsi-999700000000001] Npcf_AMPolicyControl_Create failed: Request failed: AM policy create failed: HTTP/2 connection error: Connection refused (os error 111)
+</code></pre>
+<p>This was filed as nextgcore#1479 and is fixed on main by nextgcore#1483, which merged after these runs. The PASS run’s pcfd registered (<code>PCF registered with NRF (id=de13d6cf-a460-48f0-8f4a-94c2fc319657, status=201)</code>).</p>
+<h3 id="round-2"><a class="header" href="#round-2">Round 2</a></h3>
+<p>The build and run scripts of round 2 are kept beside its artefacts: <code>d444a-ambr-adapt/{build-core.sh,push-core.sh,run-arm.sh}</code>.</p>
+<p><strong>What ran (round 2).</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>artefacts (under <code>/tmp/eks-val/demos/</code>)</th><th>harness (nextgcore)</th><th>VERDICT</th></tr>
+</thead>
+<tbody>
+<tr><td><code>d444a-ambr-adapt semantic</code></td><td><code>d444a-ambr-adapt/semantic/20261112T125949Z</code></td><td><code>5c23175c</code> (nextgcore#1472)</td><td>PASS</td></tr>
+<tr><td><code>d444a-ambr-adapt raw</code></td><td><code>d444a-ambr-adapt/raw/20261112T131532Z</code></td><td><code>5c23175c</code></td><td>FAIL: <code>epoch B: qer_gate delta=0, want &gt; 0</code> (the upfd MBR defect)</td></tr>
+<tr><td><code>off off</code> (demo-off control)</td><td><code>off/off/20261112T133039Z</code></td><td><code>5c23175c</code></td><td>PASS</td></tr>
+<tr><td>manual: <code>follow_session_ambr: false</code></td><td><code>d444a-ambr-adapt/follow-false/20261112T134352Z</code> (<code>overlay.diff</code> is the edit)</td><td><code>5c23175c</code> + that edit</td><td>FAIL at the adapt step, as a revert arm must</td></tr>
+<tr><td><code>d444a-ambr-adapt semantic</code>, merged harness</td><td><code>d444a-ambr-adapt/semantic/20261112T124534Z</code></td><td><code>ff97da6b</code> (main)</td><td>FAIL: restore chain, lost to UE log rotation</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li><strong>Images</strong> (devtest1 ECR, new tags only):
+<ul>
+<li><code>nextg/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf}:demo-d444a-ambr-adapt-ff97da6b0185</code>: nextgcore main with nextgcore#1461 and nextgcore#1467, built with the demo profile’s 6G features;</li>
+<li><code>nextg/gnb:demo-d444a-ambr-adapt-7f36bcfcedf5</code> and <code>nextg/ue:demo-d444a-ambr-adapt-7f36bcfcedf5</code>: nextgsim at the #520 merge, unchanged since round 1. Nothing merged in nextgsim since then touches the UE, the sink or <code>k8s/</code>.</li>
+</ul>
+</li>
+<li><strong>e2e.</strong> In every arm, the base e2e (<code>e2e-internet.sh</code>, PROFILE=demo) passed: <code>e2e_rc=0</code>.</li>
+<li><strong>The demo-off control:</strong> <code>demo_banner_lines=0 demo_prefix_lines=0 nextg_demo_enabled_series=0</code>, <code>VERDICT: PASS</code>. With nextgcore#1461 in, the session now gets the subscriber’s provisioned Session-AMBR, with the demo off as well (<code>logs/&lt;smf-pod&gt;_smf.log</code>):</li>
+</ul>
+<pre><code>[2026-11-12T13:32:23.935Z INFO  nextgcore_smfd] SM policy created: id=ad601416-09fd-45a6-a7c7-ff715655ba1c, 5QI=9, AMBR UL/DL=1000000000/1000000000 bps, 1 PCC rule(s)
+</code></pre>
+<h3 id="semantic-the-chain-d444achaintxt"><a class="header" href="#semantic-the-chain-d444achaintxt">semantic: the chain (<code>d444a/chain.txt</code>)</a></h3>
+<p>The ordered smfd → gNB → UE chain, in the scenario’s own matched lines:</p>
+<pre><code>[2026-11-12T13:03:28.144Z INFO  nextgcore_smfd] ref=1: network-requested PDU Session Modification (AMBR UL/DL 1000000000/1000000000 -&gt; 64000/1000000000 bps, 5QI 9 -&gt; 9, ARP PL 8 -&gt; 8)
+2026-11-12T13:03:28.217628Z  INFO nextgsim_gnb::ngap::task: PDU Session Resource Modify Request: amf_ue_ngap_id=1, ran_ue_ngap_id=1, 1 items
+2026-11-12T13:03:28.217674Z  INFO nextgsim_gnb::ngap::task: PDU Session Resource Modify Response sent to AMF
+2026-11-12T13:03:28.218498Z  INFO nextgsim_ue::nas::sm::orchestrator: Sending PDU Session Modification Complete: PSI=1, PTI=0
+2026-11-12T13:03:28.218526Z  INFO nextgsim_ue::semantic_codec::d444a: [demo:d444a-ambr-adapt] rate target 51200 bps from session-AMBR (PSI 1), keep 128-&gt;40 (UL Session-AMBR 64000 bps, 50 Hz, 124 B per datagram)
+</code></pre>
+<h3 id="semantic-the-sink-d444asink-rowstxt"><a class="header" href="#semantic-the-sink-d444asink-rowstxt">semantic: the sink (<code>d444a/sink-rows.txt</code>)</a></h3>
+<p>These are the epoch that straddles the throttle, then epoch B (the first wholly after it), then the next one:</p>
+<pre><code>2026-11-12T13:03:29.571254Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=9 mode=semantic encoder=pca keep=128..40 received=500 lost=0 ip_bytes=138208 ul_kbps=110.6 acc=0.956 baseline top-variance-raw acc=0.936 mean-pool acc=0.926 (equal bytes) margin=+0.020/+0.030
+2026-11-12T13:03:39.571517Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=10 mode=semantic encoder=pca keep=40 received=500 lost=0 ip_bytes=62000 ul_kbps=49.6 acc=0.968 baseline top-variance-raw acc=0.810 mean-pool acc=0.684 (equal bytes) margin=+0.158/+0.284
+2026-11-12T13:03:49.570745Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=11 mode=semantic encoder=pca keep=40 received=500 lost=0 ip_bytes=62000 ul_kbps=49.6 acc=0.960 baseline top-variance-raw acc=0.806 mean-pool acc=0.672 (equal bytes) margin=+0.154/+0.288
+</code></pre>
+<p>The scenario’s verdict on epoch B (<code>scenario.log</code>) was <code>ok:   epoch B: acc=0.968 top-variance-raw=0.810 mean-pool=0.684 lost=0 qer_gate=0</code>, and the upfd counter read <code>qer_gate 0 -&gt; 0</code> (<code>d444a/qer-gate.txt</code>). That “no <code>qer_gate</code> drops” holds, but it is weaker than it looks. Because of the upfd defect below, the UPF would not have dropped anything at 120 kbit/s either. The stream staying at 49.6 kbit/s is the app’s doing, and it is not yet shown to matter at the UPF. Round 3 shows the UPF policing at 64 kbps since nextgcore#1476.</p>
+<h3 id="semantic-the-restore-d444arestore-chaintxt"><a class="header" href="#semantic-the-restore-d444arestore-chaintxt">semantic: the restore (<code>d444a/restore-chain.txt</code>)</a></h3>
+<pre><code>[2026-11-12T13:04:10.785Z INFO  nextgcore_smfd] ref=1: network-requested PDU Session Modification (AMBR UL/DL 64000/1000000000 -&gt; 1000000000/1000000000 bps, 5QI 9 -&gt; 9, ARP PL 8 -&gt; 8)
+2026-11-12T13:04:10.836579Z  INFO nextgsim_ue::nas::sm::orchestrator: Sending PDU Session Modification Complete: PSI=1, PTI=0
+2026-11-12T13:04:10.836602Z  INFO nextgsim_ue::semantic_codec::d444a: [demo:d444a-ambr-adapt] rate target 800000000 bps from session-AMBR (PSI 1), keep 40-&gt;128 (UL Session-AMBR 1000000000 bps, 50 Hz, 300 B per datagram)
+</code></pre>
+<p>The banners of both demo processes and the UE’s demo metric (<code>log-chain.txt</code>; <code>metrics/&lt;ue-pod&gt;-nr-cli.prom</code>):</p>
+<pre><code>2026-11-12T13:00:23.738718Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d444a-ambr-adapt=semantic
+2026-11-12T13:01:44.394304Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d444a-ambr-adapt=semantic
+nextg_demo_enabled{demo="d444a-ambr-adapt",mode="semantic"} 1
+</code></pre>
+<p>The first line is from the sink and the second from the UE. Each is shown without its <code>log-chain.txt</code> prefix (the kubelet stamp and the <code>[&lt;pod&gt;_&lt;container&gt;]</code> tag).</p>
+<p><strong>T3591.</strong> smfd retransmitted the PDU SESSION MODIFICATION COMMAND six times in this run (<code>logs/&lt;smf-pod&gt;_smf.log</code>). The UE sent its COMPLETE (the chains above), but amfd did not yet relay it to smfd at the time of this run. This was fixed by nextgcore#1470, which is in the round-3 core (<code>55c6afcb0eda</code>): the round-3 raw run on main logs no T3591 retransmission (<code>raw/20261112T163446Z/logs/&lt;smf-pod&gt;_smf.log</code>, no <code>T3591 expired</code> line):</p>
+<pre><code>[2026-11-12T13:03:44.154Z WARN  nextgcore_smfd] SMF_TIMER_T3591 expired for ref=1; retransmitting the 5GSM command (attempt 1)
+</code></pre>
+<p>These retransmissions are not counted as a failure. Neither chain depends on them.</p>
+<h3 id="raw-round-2-superseded-by-round-3-the-control-is-not-policed"><a class="header" href="#raw-round-2-superseded-by-round-3-the-control-is-not-policed">raw (round 2, superseded by round 3): the control is not policed</a></h3>
+<p>The chain and the raw UE line held (<code>d444a/chain.txt</code>, tail):</p>
+<pre><code>2026-11-12T13:18:46.634211Z  INFO nextgsim_ue::nas::sm::orchestrator: Sending PDU Session Modification Complete: PSI=1, PTI=0
+2026-11-12T13:18:46.634238Z  INFO nextgsim_ue::semantic_codec::d444a: [demo:d444a-ambr-adapt] session-AMBR (PSI 1) UL 64000 bps not followed: mode raw, keep 128
+</code></pre>
+<p>upfd installed the new QER, and then forwarded every datagram of the 120 kbit/s stream. Epoch 9 straddles the throttle, and epoch 10 is epoch B (<code>logs/&lt;upf-pod&gt;_upf.log</code>; <code>d444a/sink-rows.txt</code>; <code>d444a/upf.prom</code>):</p>
+<pre><code>[2026-11-12T13:18:46.532Z INFO  nextgcore_upfd] Installed 1 QERs for SEID=0x1
+2026-11-12T13:18:54.189598Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=9 mode=raw encoder=raw keep=128 received=500 lost=0 ip_bytes=150000 ul_kbps=120.0 acc=0.960
+2026-11-12T13:19:04.189767Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=10 mode=raw encoder=raw keep=128 received=500 lost=0 ip_bytes=150000 ul_kbps=120.0 acc=0.970
+upf_dataplane_dropped_packets_by_reason_total{reason="qer_gate"} 0
+</code></pre>
+<p><strong>Diagnosis: upfd’s MBR is 1000 times too loose.</strong> smfd encodes the MBR IE correctly, in kbit/s (TS 29.244 §8.2.8, <code>n4_build.rs</code> <code>add_mbr</code>, <code>div_ceil(1000)</code>). upfd’s parser then multiplies the kbit/s field by 1000 (“convert to bit/s for the internal rate policer”, upfd <code>n4_build.rs</code>, since c6877b26). But <code>ParsedCreateQer.ul_mbr</code> is documented as kbps, and the policer takes it as kbps: <code>DataPlaneQer::set_mbr(ul_kbps, …)</code> → <code>TokenBucket::from_mbr_kbps</code>, at kbps × 125 bytes/s. So a 64 kbps Session-AMBR is policed as 64 Mbps. The same conversion is applied to GBR. This was nextgcore#1475, fixed by nextgcore#1476; round 3 above is the raw arm on the fix.</p>
+<h3 id="follow_session_ambr-false-revert-arm"><a class="header" href="#follow_session_ambr-false-revert-arm">follow_session_ambr: false (revert arm)</a></h3>
+<p>With the flag off, the network side runs exactly as in the semantic arm, and the UE declines to adapt. The chain stops at the adapt step (<code>scenario.log</code>):</p>
+<pre><code>FAIL: chain: missing or out of order: /\[demo:d444a-ambr-adapt\] rate target 51200 bps from session-AMBR \(PSI 1\), keep 128-&gt;40/
+</code></pre>
+<p>The matched steps before it (<code>d444a/chain.txt</code>), the UE’s own lines (<code>d444a/ue.log</code>), and an epoch after the throttle (<code>d444a/sink-rows.txt</code>):</p>
+<pre><code>[2026-11-12T13:46:41.235Z INFO  nextgcore_smfd] ref=1: network-requested PDU Session Modification (AMBR UL/DL 1000000000/1000000000 -&gt; 64000/1000000000 bps, 5QI 9 -&gt; 9, ARP PL 8 -&gt; 8)
+2026-11-12T13:46:41.279180Z  INFO nextgsim_ue::nas::sm::orchestrator: Sending PDU Session Modification Complete: PSI=1, PTI=0
+2026-11-12T13:45:24.224727Z  INFO nextgsim_ue::semantic_codec::d444a: [demo:d444a-ambr-adapt] UL feature stream to 10.45.0.1:5444 via uesimtun0 at 50 Hz, mode semantic, keep 128, follow_session_ambr=false
+2026-11-12T13:46:41.279207Z  INFO nextgsim_ue::semantic_codec::d444a: [demo:d444a-ambr-adapt] session-AMBR (PSI 1) UL 64000 bps not followed: follow_session_ambr is false, keep 128
+2026-11-12T13:47:59.412778Z  INFO semantic_sink: [demo:d444a-ambr-adapt] epoch=14 mode=semantic encoder=pca keep=128 received=500 lost=0 ip_bytes=150000 ul_kbps=120.0 acc=0.954 baseline top-variance-raw acc=0.954 mean-pool acc=0.954 (equal bytes) margin=+0.000/+0.000
+</code></pre>
+<h3 id="the-restore-exit-trap"><a class="header" href="#the-restore-exit-trap">The restore (EXIT trap)</a></h3>
+<p>Every arm restored subscriber 999700000000001: semantic (both runs), raw and follow-false. <code>d444a/orig-ul.json</code> was <code>{"value":1,"unit":3}</code>. After the run, with the namespace still up, <code>post/mongo-ambr-after.json</code> read:</p>
+<pre><code>{"uplink":{"value":1,"unit":3},"downlink":{"value":1,"unit":3}}
+</code></pre>
+<p>The UDR’s <code>sm-data</code> read back afterwards (<code>post/udr-sm-data-after.json</code>) is byte-identical to the original GET (<code>d444a/orig-sm-data.json</code>). The restore PUT returned <code>204</code> (<code>d444a/udr-put-restore.txt</code>).</p>
+<h3 id="the-capture-fix-nextgcore-1472"><a class="header" href="#the-capture-fix-nextgcore-1472">The capture fix (nextgcore #1472)</a></h3>
+<p>On the merged harness (<code>semantic/20261112T124534Z</code>), the throttle chain and epoch B passed, and the restore chain failed (<code>scenario.log</code>):</p>
+<pre><code>FAIL: restore chain: missing or out of order: /network-requested PDU Session Modification \(AMBR UL/DL 64000//
+</code></pre>
+<p>smfd had sent the restore modification (<code>logs/&lt;smf-pod&gt;_smf.log</code>):</p>
+<pre><code>[2026-11-12T12:51:02.438Z INFO  nextgcore_smfd] ref=1: network-requested PDU Session Modification (AMBR UL/DL 64000/1000000000 -&gt; 1000000000/1000000000 bps, 5QI 9 -&gt; 9, ARP PL 8 -&gt; 8)
+</code></pre>
+<p>The scenario missed it because <code>d444a/restore.log</code> was empty. The UE logs every datagram and every MIB/SIB at info, so kubelet had rotated its container log. The re-collected merged log was shorter than the line count the scenario took before the restore, and the slice by line number ran past its end. nextgcore#1472 runs the d444a UE with <code>RUST_LOG=info,nr_ue=warn,nextgsim_ue::rrc=warn</code>, and slices by kubelet timestamp. In the round-2 arms the UE’s log is complete from its start, and the verdicts count both banners (<code>demo_banner_lines=2</code>).</p>
+<h3 id="round-1-superseded-the-pcfd-defects"><a class="header" href="#round-1-superseded-the-pcfd-defects">Round 1 (superseded): the pcfd defects</a></h3>
+<p>The first runs, on images <code>demo-d444a-ambr-adapt-2e04e3c9396e</code> (core) and <code>-7f36bcfcedf5</code> (sim), with the nextgcore#1446 harness, failed before the UE. pcfd subscribed to UDR policy-data changes only once, at startup, and lost that race to the UDR’s NRF registration in 4 of 6 deploys (fixed by nextgcore#1467). It also never opened its database, so every session got the 100 Mbps default and a re-authorisation changed nothing (fixed by nextgcore#1461). From the round-1 run where pcfd did subscribe (<code>d444a-ambr-adapt/semantic/20261112T075413Z</code>, <code>logs/&lt;pcf-pod&gt;_pcf.log</code>, <code>logs/&lt;smf-pod&gt;_smf.log</code>):</p>
+<pre><code>[2026-11-12T07:56:05.829Z WARN  nextgcore_pcfd::nudr_handler] [imsi-999700000000001] Failed to query session data from DB: Database not initialized, using defaults
+[2026-11-12T07:57:36.481Z INFO  nextgcore_smfd] Applying PCF-updated policy to ref=1: AMBR UL/DL=100000000/100000000 bps, 5QI=9
+</code></pre>
+<p>The other round-1 artefacts are <code>d444a-ambr-adapt/semantic/20261112T072955Z</code>, <code>d444a-ambr-adapt/raw/20261112T074032Z</code>, <code>off/off/20261112T074810Z</code> (PASS) and <code>d444a-ambr-adapt/semantic-diag-pcf-restart/20261112T080141Z</code> (a diagnostic, not a verdict). Two round-1 manual arms still stand, because the gnb/ue images are the same:</p>
+<ul>
+<li><strong>No <code>device:</code></strong> (<code>d444a-ambr-adapt/no-device/20261112T080920Z</code>). The arm’s verdict is <code>VERDICT: FAIL</code>, because it ran on the round-1 core with the pcfd defects; it is used here only for what the sink received. The UE started without <code>SO_BINDTODEVICE</code>, and the sink still received every datagram. On the EKS UE pod the routing table already sends 10.45.0.1 through the session’s TUN, so this arm does not discriminate there:</li>
+</ul>
+<pre><code>2026-11-12T08:11:09.306354Z  INFO nextgsim_ue::semantic_codec::d444a: [demo:d444a-ambr-adapt] UL feature stream to 10.45.0.1:5444 via the routing table at 50 Hz, mode semantic, keep 128, follow_session_ambr=true
+2026-11-12T08:15:24.075148Z DEBUG nextgsim_ue::tun::task: Read V4 packet (300 bytes) from TUN interface for PSI 1
+</code></pre>
+<ul>
+<li><strong>Mode <code>bogus</code></strong> (<code>d444a-ambr-adapt/mode-bogus/20261112T081824Z</code>). Both ends refuse to start, and the deploy fails (<code>deploy=false</code>). These lines have no ANSI codes in the artefacts:</li>
+</ul>
+<pre><code>2026-11-12T08:22:55.775679Z ERROR nr_ue: UE failed: Invalid demo block in /etc/nextgsim/ue.yaml: demo config: unknown mode "bogus" for demo "d444a-ambr-adapt" (known modes ["semantic", "raw"])
+2026-11-12T08:21:46.670010Z ERROR semantic_sink: semantic-sink: /tmp/sink.yaml: demo config: unknown mode "bogus" for demo "d444a-ambr-adapt" (known modes ["semantic", "raw"])
+</code></pre>
+<h2 id="honesty-labels-and-limitations"><a class="header" href="#honesty-labels-and-limitations">Honesty labels and limitations</a></h2>
+<ul>
+<li>Non-normative: the app, codec, datagram and sink have no Stage-3 behind them. TR 22.870 §9.13 (PR 9.13.6-1) is framing only, and it is downlink; this demo is uplink.</li>
+<li>The accuracy gap is the pinned generator’s spectrum. The datagram carries the sample’s ground-truth label so the sink can score it.</li>
+<li>“Raw is policed at 64 kbps” is arithmetic, a QER control, not a finding.</li>
+<li>The UE application staying under its Session-AMBR is an application choice, not the UE’s UL Session-AMBR enforcement (TS 23.501 §5.7.2.6), which nextgsim does not implement.</li>
+<li>The stream starts at keep 128 and learns the Session-AMBR only from a PDU SESSION MODIFICATION COMMAND, not from the establishment accept. After a re-establishment it keeps the last modified keep until the next change. The demo’s flow starts at the provisioned 1 Gbps, so this does not affect it.</li>
+<li>Below about 30 kbit/s the floor of 8 features (60 B per datagram, 24 kbit/s at 50 Hz) is above the 80 % target, although the log still prints the target.</li>
+<li>The throttle source: the EKS scenario lowers the subscriber’s session AMBR in the UDR and re-authorises the SM policy association (TS 29.512 §4.2.3.2). It still does so although #465’s pcfd controller has merged (nextgcore#1447); the scenario does not use that controller. On devtest1 (historical) it reached the UE from nextgcore#1461 and nextgcore#1467 on, and the UPF enforced it from nextgcore#1476 on (round 3).</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<h3 id="3gpp-specifications"><a class="header" href="#3gpp-specifications">3GPP specifications</a></h3>
+<ul>
+<li>TS 23.502 §4.3.3.2, <em>UE or network requested PDU Session Modification (non-roaming and roaming with local breakout)</em>: step 3b, the SMF-requested modification that carries the new Session-AMBR to the NG-RAN and the UE.</li>
+<li>TS 29.512 §4.2.3.2, <em>SM Policy Association Update request</em>, and §4.2.3.5, <em>Policy provisioning and enforcement of authorized AMBR per PDU session</em>: pcfd’s UpdateNotify with the throttled Session-AMBR.</li>
+<li>TS 29.519 §5.2.5, <em>Resource: SessionManagementPolicyData</em>: the UE’s <code>sm-data</code> resource, whose standard methods are GET and PATCH. The scenario’s PUT on it is a udrd extension, not a standard Data Update.</li>
+<li>TS 29.519 §5.3.2, <em>Policy Data Change Notification</em>, and TS 29.504 §5.2.2.8.2, <em>Notification to NF service consumer on data change</em>: udrd’s notification to pcfd.</li>
+<li>TS 29.244 §6.3.3, <em>PFCP Session Modification Procedure</em>, §7.5.4, <em>PFCP Session Modification Request</em>, and §8.2.8, <em>MBR</em>: the updated QER, whose MBR is in kbit/s.</li>
+<li>TS 29.518 §5.2.2.3.1, <em>N1N2MessageTransfer</em>: smfd’s request to amfd.</li>
+<li>TS 38.413 §8.2.3, <em>PDU Session Resource Modify</em>: the N2 leg to the gNB.</li>
+<li>TS 24.501 §6.3.2, <em>Network-requested PDU session modification procedure</em>, §8.3.9, <em>PDU session modification command</em>, §8.3.10, <em>PDU session modification complete</em>, and §9.11.4.14, <em>Session-AMBR</em>: the NAS leg the UE applies and answers.</li>
+<li>TS 23.501 §5.7.2.6, <em>Aggregate Bit Rates</em>: the UE’s UL Session-AMBR enforcement, which nextgsim does not implement (honesty labels).</li>
+<li>TR 22.870 §9.13, <em>Use case on intelligent transmission service for user experience improvement</em> (PR 9.13.6-1): framing only.</li>
+</ul>
+<h3 id="tickets-and-pull-requests"><a class="header" href="#tickets-and-pull-requests">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#477; program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: NextgCoreLab/nextgcore#1385 (smfd step 3b; built by NextgCoreLab/nextgcore#1406), NextgCoreLab/nextgcore#299 (pcfd’s UDR policy-data subscription; built by NextgCoreLab/nextgcore#311), NextgCoreLab/nextgcore#1461 and NextgCoreLab/nextgcore#1467 (pcfd reads its subscriber store, and keeps its UDR subscription), NextgCoreLab/nextgcore#1475 (upfd MBR units; fixed by NextgCoreLab/nextgcore#1476), NextgCoreLab/nextgcore#1465 (amfd relays the COMPLETE; fixed by NextgCoreLab/nextgcore#1470), NextgCoreLab/nextgcore#1479 (pcfd NRF registration race; fixed by NextgCoreLab/nextgcore#1483), NextgCoreLab/nextgsim#454 (Session-AMBR changes reported above NAS; built by NextgCoreLab/nextgsim#494, NextgCoreLab/nextgsim#496)</li>
+<li>Built by: NextgCoreLab/nextgsim#520, NextgCoreLab/nextgsim#523, NextgCoreLab/nextgcore#1446, NextgCoreLab/nextgcore#1472</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../demos/d443a-edge-budget.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../demos/d444c-task-vs-raw.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../demos/d443a-edge-budget.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../demos/d444c-task-vs-raw.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

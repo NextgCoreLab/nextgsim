@@ -1,0 +1,548 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>D445A: network-assisted federated learning over PDU sessions - NextGSim Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-50130fbe.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">NextGSim Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/NextgCoreLab/nextgsim" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="d445a-network-assisted-federated-learning-over-real-pdu-sessions"><a class="header" href="#d445a-network-assisted-federated-learning-over-real-pdu-sessions">D445A: network-assisted federated learning over real PDU sessions</a></h1>
+<p>Ticket: <a href="https://github.com/NextgCoreLab/nextgsim/issues/480">nextgsim#480</a>, program anchor <a href="https://github.com/NextgCoreLab/nextgsim/issues/458">#458</a>. Demo key <code>d445a-fl-t8</code>.</p>
+<h2 id="purpose"><a class="header" href="#purpose">Purpose</a></h2>
+<p>Show 5G-Advanced reviewers that an application-layer FL server (an AF) trains over real UE PDU sessions, that a NEF T8 Loss-of-Connectivity event removes a departed member before the next round, and that learning is proven against honest baselines. That is TS 23.501 §5.46.</p>
+<ul>
+<li><strong>Success signal:</strong> after <code>ue3</code> deregisters, the round that follows logs <code>participants=2</code>, preceded by <code>member_selection excluded=&lt;gpsi&gt; reason=nef_event</code>. A strictly ordered amfd → nefd → AF chain comes before that line. The AF’s held-out MSE beats local-only.</li>
+<li><strong>Not the point:</strong> this is not a gNB aggregator, not split training, and not a privacy proof.</li>
+</ul>
+<h2 id="what-holds-on-every-seed-and-what-holds-on-seed-480-only"><a class="header" href="#what-holds-on-every-seed-and-what-holds-on-seed-480-only">What holds on every seed, and what holds on seed 480 only</a></h2>
+<p>The demo pins seed 480. The library was measured on 23 seeds (480-499, 1, 7 and 42; <code>nextgsim-fl</code> <code>sim</code> module, nextgsim#528). These claims hold on <strong>every</strong> seed measured:</p>
+<ul>
+<li>every round’s held-out MSE is finite, and so are both baselines;</li>
+<li>after 10 rounds the federation beats the mean local-only model (≤ 0.8× local-only on 23 of 23);</li>
+<li>in the poisoned-UE arm, Krum scores UE 005 worst in every round and never selects it (23 of 23).</li>
+</ul>
+<p>These claims are <strong>seed-480 results</strong>, from one run each, not properties of the setup:</p>
+<ul>
+<li>round 10 ≤ 0.5× round 1 (19 of 23 seeds);</li>
+<li>round 10 ≤ 1.2× pooled (3 of 23: 480, 495, 1);</li>
+<li>median and trimmed mean each within 1.1× of their own run without the attacker (both together on 5 of 23: 480, 481, 489, 498, 499).</li>
+</ul>
+<p>On seed 480 (library run, x86_64 glibc, debug and release identical) the federation reaches 0.184× round 1, 0.466× local-only and 1.069× pooled. In the poisoned arm, median is 0.937× and trimmed mean (0.4) 1.042× their clean runs, and FedAvg diverges (about 1.9e6×).</p>
+<p>Seed table (lr 0.15, gradient-norm clip 1.0; each ratio is round-10 MSE over the baseline; the robust columns are poisoned over clean for the same rule):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>seed</th><th>r10/r1 (≤0.5)</th><th>r10/local (≤0.8)</th><th>r10/pooled (≤1.2)</th><th>median (≤1.1)</th><th>trimmed (≤1.1)</th><th>Krum worst/selected</th></tr>
+</thead>
+<tbody>
+<tr><td>480</td><td>0.184</td><td>0.466</td><td>1.069</td><td>0.937</td><td>1.042</td><td>10/0</td></tr>
+<tr><td>481</td><td>0.017</td><td>0.069</td><td>2.508</td><td>0.903</td><td>0.945</td><td>10/0</td></tr>
+<tr><td>482</td><td>0.050</td><td>0.344</td><td>2.670</td><td>2.964</td><td>1.954</td><td>10/0</td></tr>
+<tr><td>483</td><td>0.106</td><td>0.549</td><td>2.333</td><td>2.038</td><td>1.828</td><td>10/0</td></tr>
+<tr><td>484</td><td>0.618</td><td>0.530</td><td>1.740</td><td>1.050</td><td>1.103</td><td>10/0</td></tr>
+<tr><td>485</td><td>0.308</td><td>0.525</td><td>2.334</td><td>1.461</td><td>1.445</td><td>10/0</td></tr>
+<tr><td>486</td><td>0.527</td><td>0.713</td><td>3.011</td><td>1.189</td><td>1.927</td><td>10/0</td></tr>
+<tr><td>487</td><td>0.171</td><td>0.258</td><td>1.256</td><td>0.991</td><td>1.248</td><td>10/0</td></tr>
+<tr><td>488</td><td>0.581</td><td>0.271</td><td>3.704</td><td>1.365</td><td>2.291</td><td>10/0</td></tr>
+<tr><td>489</td><td>0.275</td><td>0.516</td><td>1.337</td><td>1.068</td><td>1.042</td><td>10/0</td></tr>
+<tr><td>490</td><td>0.330</td><td>0.279</td><td>2.279</td><td>1.099</td><td>1.316</td><td>10/0</td></tr>
+<tr><td>491</td><td>0.248</td><td>0.317</td><td>4.158</td><td>1.170</td><td>1.489</td><td>10/0</td></tr>
+<tr><td>492</td><td>0.234</td><td>0.533</td><td>2.167</td><td>1.877</td><td>2.260</td><td>10/0</td></tr>
+<tr><td>493</td><td>0.261</td><td>0.114</td><td>2.692</td><td>1.753</td><td>1.918</td><td>10/0</td></tr>
+<tr><td>494</td><td>0.088</td><td>0.522</td><td>1.670</td><td>1.870</td><td>1.920</td><td>10/0</td></tr>
+<tr><td>495</td><td>0.235</td><td>0.568</td><td>1.153</td><td>1.252</td><td>1.320</td><td>10/0</td></tr>
+<tr><td>496</td><td>0.431</td><td>0.648</td><td>4.289</td><td>1.836</td><td>1.913</td><td>10/0</td></tr>
+<tr><td>497</td><td>0.244</td><td>0.312</td><td>2.154</td><td>2.561</td><td>4.232</td><td>10/0</td></tr>
+<tr><td>498</td><td>0.457</td><td>0.582</td><td>2.106</td><td>0.912</td><td>0.980</td><td>10/0</td></tr>
+<tr><td>499</td><td>0.133</td><td>0.420</td><td>2.915</td><td>0.579</td><td>0.825</td><td>10/0</td></tr>
+<tr><td>1</td><td>0.028</td><td>0.614</td><td>1.113</td><td>1.760</td><td>2.030</td><td>10/0</td></tr>
+<tr><td>7</td><td>0.855</td><td>0.644</td><td>7.499</td><td>2.196</td><td>1.816</td><td>10/0</td></tr>
+<tr><td>42</td><td>0.132</td><td>0.367</td><td>2.243</td><td>1.712</td><td>2.269</td><td>10/0</td></tr>
+</tbody>
+</table>
+</div>
+<p>“The clean run” is read per rule: each robust rule against its own run without the attacker. Against clean FedAvg, median and trimmed mean sit at about 1.11× and 1.08× on seed 480, which is their cost without any attacker.</p>
+<p>Reruns are bit-identical <strong>per platform image</strong>: libm’s <code>tanh</code>, <code>ln</code> and <code>cos</code> differ across glibc, musl and macOS, and across x86_64 and aarch64, so an x86_64 AF and an arm64 UE are not expected to match bit for bit.</p>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How it works</a></h2>
+<pre><code class="language-mermaid">sequenceDiagram
+  participant UE as UE FL client (nr-ue)
+  participant AF as nr-fl-server (AF)
+  participant NEF as nefd
+  participant BSF as bsfd
+  participant UDM as udmd
+  participant AMF as amfd
+  UE-&gt;&gt;AF: Hello over the PDU session (uesimtunN, GTP-U, N6 without NAT)
+  AF-&gt;&gt;NEF: UE ID retrieval, TS 29.522 UeIdReq (afId, ueIpAddr)
+  NEF-&gt;&gt;BSF: Nbsf_Management_Discovery (ipv4Addr) -&gt; SUPI
+  NEF-&gt;&gt;UDM: Nudm_SDM GetSupiOrGpsi -&gt; GPSI
+  NEF-&gt;&gt;AF: UeIdInfo externalId (the AF-specific External Identifier)
+  AF-&gt;&gt;NEF: T8 Monitoring Event subscription, LOSS_OF_CONNECTIVITY, externalId
+  NEF-&gt;&gt;UDM: Nudm_EE_Subscribe
+  UDM-&gt;&gt;AMF: Namf_EventExposure_Subscribe (TS 23.502 §4.15.3.2.3 step 3a)
+  AF-&gt;&gt;UE: GlobalModel (round K)
+  UE-&gt;&gt;AF: Update (delta, samples, loss)
+  UE-&gt;&gt;AMF: Deregistration Request (ue3)
+  AMF-&gt;&gt;NEF: Namf_EventExposure_Notify (LOSS_OF_CONNECTIVITY, DEREGISTERED)
+  NEF-&gt;&gt;AF: T8 MonitoringNotification
+  AF-&gt;&gt;AF: exclude ue3; round K+1 at participants=2
+</code></pre>
+<p>Components:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Piece</th><th>Where</th><th>Gate</th></tr>
+</thead>
+<tbody>
+<tr><td>Seeded task, MLP, frames, aggregation rules</td><td><code>nextgsim-fl</code> (<code>seeded</code>, <code>synthetic</code>, <code>mlp</code>, <code>frame</code>, <code>sim</code>)</td><td>base</td></tr>
+<tr><td><code>nr-fl-server</code> AF: FL listener, rounds, scorecard</td><td><code>nextgsim-fl/src/d445a/server.rs</code>, <code>src/bin/nr_fl_server.rs</code></td><td>cargo <code>demo-d445a-fl-t8</code>; refuses to start unless <code>demo.d445a-fl-t8</code> is enabled</td></tr>
+<tr><td>NEF client and T8 callback listener (h2c)</td><td><code>nextgsim-fl/src/d445a/nef.rs</code></td><td>same</td></tr>
+<tr><td>UE FL client, <code>fl-train</code>, <code>fl-status</code></td><td><code>nextgsim-fl/src/d445a/client.rs</code>, <code>nextgsim-ue/src/fl_participant/d445a.rs</code></td><td>cargo <code>demo-d445a-fl-t8</code> on <code>nextgsim-ue</code> + <code>demo:</code> block + <code>federated_learning_enabled</code> + <code>fl:</code> block</td></tr>
+<tr><td>Revert knobs <code>--no-t8</code>, <code>--freeze-global</code>, <code>fl.leak_raw</code></td><td>the same files</td><td>cargo <code>revert-hooks</code>; refused without it</td></tr>
+<tr><td>UE ID retrieval, the compose stack, the Kubernetes overlay (<code>deploy/eks/overlays/demo-d445a-fl-t8</code>; used for the historical devtest1 runs), <code>demo-check.sh</code></td><td>nextgcore (plan item 7)</td><td><code>demo-d445a-fl-t8</code> + block in nefd</td></tr>
+</tbody>
+</table>
+</div>
+<p>The gNB has no FL task: its aggregator was removed (nextgsim#480). Federated learning is an application on the N6 side.</p>
+<h3 id="the-af"><a class="header" href="#the-af">The AF</a></h3>
+<ul>
+<li><strong>Join.</strong> A UE says <code>Hello { label: ueN }</code>. The AF asks the NEF who is behind the TCP source address (TS 29.522 UE ID retrieval). The answer’s <code>externalId</code> becomes the member’s GPSI <code>extid-&lt;externalId&gt;</code>. Only then does the AF subscribe to T8 <code>LOSS_OF_CONNECTIVITY</code> for it. A peer the NEF cannot identify is refused (<code>identity_unresolved</code>). That is what ties a member to a real PDU session. A label that comes back with a different GPSI, or a GPSI already bound to another label, is refused (<code>identity_mismatch</code>). The refusal comes before any T8 subscription is made for it, so one UE cannot hold two weights or take over another member’s label. There is no per-source join rate limit: every Hello still costs one UE ID call, bounded by the 16-connection cap and the 10 s Hello timeout.</li>
+<li><strong>Rounds.</strong> Each round selects the joined members that are not excluded, sends each the global model, and waits for their updates until all are in or the straggler deadline T (<code>round_deadline_ms</code>, default 30 s) passes (<code>straggler_timeout</code>). The AF aggregates with the library’s rule, applies the result and scores the model on the held-out set.</li>
+<li><strong>Exclusion.</strong> A T8 LoC report on one of the AF’s own subscriptions excludes the member at once, and the AF stops waiting for it: <code>member_selection excluded=&lt;gpsi&gt; member=ue3 reason=nef_event lossOfConnectReason=…</code>. A TCP EOF or RST is only logged (<code>transport_closed</code>). After a deregistration or a power cycle there is no user plane left to carry a FIN, as with a real handset that loses radio.</li>
+<li><strong>Readmission.</strong> The same identity joining again is <code>member_selection readmitted=&lt;gpsi&gt;</code> from the next round. Its old subscription is deleted and a new one made.</li>
+<li><strong>Holds</strong> make the check deterministic. <code>holds: [{before_round: 4, until: member-excluded}, {before_round: 7, until: members-full}]</code> pauses before round 4 until a T8 exclusion arrives, and before round 7 until everyone is back (each with a timeout).</li>
+<li><strong>Scoring.</strong> After each arm: <code>scorecard rule=… r1_mse last_mse local_only_mse pooled_mse last/r1 last/local last/pooled oracle_bit_identical</code>. The AF computes the baselines itself from the pinned synthetic task. <code>oracle_bit_identical</code> replays the run in process with the membership each round actually had. In <code>poisoned-ue</code> there is also <code>robustness rule=… poisoned_last_mse clean_last_mse ratio</code>, plus a <code>member_selection … rule=krum excluded=&lt;gpsi&gt; reason=krum_worst</code> line per Krum round.</li>
+</ul>
+<h3 id="trust-and-exposure"><a class="header" href="#trust-and-exposure">Trust and exposure</a></h3>
+<ul>
+<li>
+<p><code>Update.samples</code> is client-supplied and is the FedAvg weight. The AF caps it at <code>samples</code>, the per-member count of its task (<code>samples_capped</code>), so a <code>u32::MAX</code> claim weighs the same as an honest one.</p>
+</li>
+<li>
+<p>An update’s delta is client-supplied too. <code>max_update_norm</code> is a <strong>crash guard, not a poisoning defence</strong>. An attacker below the cap (such as UE 005’s ×10 deltas, about 90) is aggregated as usual, and robustness against it is the rules’ job (median, trimmed mean, Krum). A delta whose L2 norm exceeds <code>max_update_norm</code> (default 1000; the largest seed-480 update, the poisoned FedAvg arm’s, is about 90) is refused and not aggregated (<code>update_refused … reason=norm</code>). A round whose aggregate would make any weight non-finite is refused and the previous global carries over (<code>refused="non-finite"</code>), in the AF and in the library’s in-process run alike. So a member sending <code>f32::MAX</code> deltas cannot crash the AF or end an arm early.</p>
+</li>
+<li>
+<p>Frames are the strict <code>NFL1</code> codec: exactly 261 finite floats, a short plain label, at most 1 MiB. A refused frame closes the connection (<code>frame_refused</code>). Every received byte is scanned for the task’s canary rows; the run ends with <code>canary_rows=&lt;n&gt;</code>.</p>
+</li>
+<li>
+<p>Both AF listeners bind 127.0.0.1 by default, and the AF publishes no port (ClusterIP only). <code>listen</code> (FL) binds the <code>fl-dn</code> address the UEs reach through the UPF. <code>t8_listen</code> belongs on the network nefd reaches the AF on (the SBI or pod network), never on <code>fl-dn</code>. The AF never advertises a wildcard (<code>t8_notify_base</code> must name a host).</p>
+</li>
+<li>
+<p>The T8 callback listener answers only <code>POST /fl-af/v1/t8-notify/&lt;id&gt;</code> for ids the AF minted (128 random bits, given only to the NEF), with a 64 KiB body cap. Any other id gets 404. A notification whose <code>subscription</code> link is not the AF’s is ignored. It allows at most 16 streams per connection and a 16 KiB header list, and closes a connection that has had nothing in flight for 30 s. Eviction rules:</p>
+<ul>
+<li>One source address holds at most 8 connections. Past that, it evicts only its own oldest idle connection, never another source’s.</li>
+<li>At 64 connections in all, an eviction takes from the source holding the most, and only if that source holds at least two more than the newcomer’s source. A peer holding one connection is never evicted by a newcomer.</li>
+<li>A connection with a request in flight is never evicted. A connection still opening (accept, h2 handshake, first request, at most 2 s) is not evicted by its own source.</li>
+</ul>
+<p>So one flooding or churning host, or a flood spread over many addresses, cannot evict nefd’s connection. Deterministic tests of the eviction rules prove this, including their boundaries. Two churn smoke tests (200 notifications under a flood, with no loss) run separately and serially.</p>
+<p>Known limits:</p>
+<ul>
+<li><strong>nefd’s address must not be shared.</strong> Slots are counted per source address, so nefd must reach <code>t8_listen</code> on an address that no untrusted peer shares: pod-to-pod, with no SNAT between nefd and the AF, no hostNetwork, no NodePort or load-balancer path, and not the default 127.0.0.1 alongside other local processes. A peer that shares nefd’s address shares its 8 slots, and could keep them all opening.</li>
+<li><strong>Many hosts can still refuse nefd.</strong> With <code>k</code> notifications in flight at once, nefd’s k-th connection is refused only when every slot is held by a source with at most <code>k</code> connections. That takes about 64/k hosts: more than 64 for one notification at a time, about 32 for two simultaneous loss-of-connectivity reports.</li>
+<li><strong>IPv6 is not covered.</strong> On IPv6 one host with a /64 counts as many sources. The listener is IPv4 (pod network or loopback) here.</li>
+<li><strong>A raw SYN flood</strong> is below this layer and is the kernel’s to absorb (SYN cookies).</li>
+</ul>
+</li>
+<li>
+<p>An evicted connection had nothing in flight as the registry last saw it, but a request may already be on the wire. It therefore drains: GOAWAY, then the streams the peer opens in the first 250 ms are answered. Later ones are refused (<code>REFUSED_STREAM</code>), and at 2 s from the start of the drain the connection is closed whatever is in flight. No stream extends these deadlines. A connection closing after 30 s idle drains the same way and is never picked as an eviction victim.</p>
+<ul>
+<li><strong>The socket bound.</strong> Draining connections are out of the admission counts, so they never cause a refusal. They are capped on their own at 64; past that, the one draining longest is closed at once. The listener therefore holds at most 64 live plus 64 draining connections, each draining for at most 2 s. A connection evicted before its h2 handshake completes is closed at once.</li>
+</ul>
+</li>
+<li>
+<p>A refused connection is logged at debug level. A warn summary with the count goes out at most every 10 s, and the last window of a burst is flushed on a timer.</p>
+</li>
+<li>
+<p>With <code>nef.oauth2</code> every NEF call carries an NRF token for an <code>AF</code>-typed consumer, or is not sent. The scopes <code>nnef-ueid</code> and <code>nnef-eventexposure</code> are nextgcore’s NRF OAuth2 policy, not 3GPP surface: the 3GPP OpenAPI defines no scopes for these northbound APIs, and TS 23.222 / TS 33.122 put them behind CAPIF.</p>
+</li>
+</ul>
+<p>Modes (<code>demo.d445a-fl-t8.mode</code>, default <code>t8-exclusion</code> in the overlay):</p>
+<ul>
+<li><code>t8-exclusion</code>: 3 UEs. <code>ue3</code> deregisters, the NEF exclusion follows, then readmission. Rule FedAvg.</li>
+<li><code>poisoned-ue</code>: 5 UEs. UE 005 sends ×10 sign-flipped deltas. The AF runs four arms from the same seed (FedAvg, median, trimmed mean 0.4, Krum f=1) and scores each against its own clean run.</li>
+</ul>
+<p>Krum needs n &gt; 2f + 2 members. With f = 1 that is 5 or more, so in the 3-member <code>t8-exclusion</code> shape every Krum round is refused and names nobody. The exclusion line there comes from T8 only.</p>
+<p>Switching: <code>nr-cli &lt;ue-005&gt; demo d445a-fl-t8 set mode=&lt;mode&gt;</code> flips poisoning from the next round (audited; <code>mode=bogus</code> is rejected and the mode stays). The AF and nefd switch by config plus restart. <code>nr-cli &lt;ue&gt; fl-status</code> shows the member, state, sessions, rounds trained and the last loss. <code>nr-cli &lt;ue&gt; fl-train</code> starts a client configured with <code>autostart: false</code>.</p>
+<h2 id="components"><a class="header" href="#components">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>FL AF</td><td>nextgsim <code>nextgsim-fl</code> (<code>nr-fl-server</code>; <code>d445a/server.rs</code>, <code>d445a/nef.rs</code>)</td><td>The FL listener, rounds, holds and scorecard; the NEF client (UE ID retrieval, T8 subscriptions) and the h2c T8 callback listener</td><td>feature <code>demo-d445a-fl-t8</code>; refuses to start unless <code>demo.d445a-fl-t8.enabled</code>; <code>listen</code>, <code>t8_listen</code>, <code>t8_notify_base</code>, <code>nef:</code>; the revert knobs need <code>revert-hooks</code></td></tr>
+<tr><td>FL library</td><td>nextgsim <code>nextgsim-fl</code> (<code>seeded</code>, <code>synthetic</code>, <code>mlp</code>, <code>frame</code>, <code>sim</code>)</td><td>The seeded task, the MLP, the <code>NFL1</code> frames and the aggregation rules (FedAvg, median, trimmed mean, Krum)</td><td>base</td></tr>
+<tr><td>UE FL client</td><td>nextgsim <code>nextgsim-ue</code> (<code>fl_participant/d445a.rs</code>, with <code>nextgsim-fl</code>)</td><td>Trains over the PDU session’s TUN, answers <code>nr-cli &lt;ue&gt; fl-train</code> and <code>fl-status</code>, and poisons as UE 005 in <code>poisoned-ue</code></td><td>feature <code>demo-d445a-fl-t8</code>; <code>demo.d445a-fl-t8.enabled</code>; <code>federated_learning_enabled</code>; an <code>fl:</code> block</td></tr>
+<tr><td>nefd</td><td>nextgcore <code>nextgcore-nefd</code></td><td>Serves <code>POST /3gpp-ueid/v1/retrieve</code> (the BSF by UE address, then the UDM’s EXT_ID GPSI), and the T8 Monitoring Event API with its LOSS_OF_CONNECTIVITY delivery</td><td>feature <code>demo-d445a-fl-t8</code> and <code>demo.d445a-fl-t8.enabled</code> for the UE ID route; the T8 API is base</td></tr>
+<tr><td>bsfd</td><td>nextgcore <code>nextgcore-bsfd</code></td><td>Answers Nbsf_Management_Discovery by <code>ipv4Addr</code> with the UE’s SUPI</td><td>base</td></tr>
+<tr><td>udmd</td><td>nextgcore <code>nextgcore-udmd</code></td><td>Translates the SUPI to the <code>extid-</code> GPSI, takes the NEF’s EE subscription and forwards the LoC leg to the AMF, with its UECM fallback</td><td>base</td></tr>
+<tr><td>udrd</td><td>nextgcore <code>nextgcore-udrd</code></td><td>Holds each subscriber’s External Identifier, seeded by the Kubernetes overlay’s <code>subscribers.yaml</code> or by compose’s <code>configs/demo-d445a/mongo-d445a.js</code>, and serves it as the <code>extid-</code> GPSI that udmd translates to (nextgcore#1490)</td><td>base</td></tr>
+<tr><td>amfd</td><td>nextgcore <code>nextgcore-amfd</code></td><td>Reports LOSS_OF_CONNECTIVITY (DEREGISTERED) when ue3 deregisters</td><td>base</td></tr>
+<tr><td>upfd</td><td>nextgcore <code>nextgcore-upfd</code></td><td><code>--nat-exclude</code> keeps each UE’s own address toward <code>fl-dn</code>, so that the NEF can resolve it; <code>--session-metrics</code> gives the per-session byte counters that the <code>ul_delta</code> check reads</td><td>base; <code>--nat-exclude</code> / <code>UPF_NAT_EXCLUDE</code>, <code>--session-metrics</code> / <code>UPF_SESSION_METRICS</code> (off by default)</td></tr>
+<tr><td>nrfd</td><td>nextgcore <code>nextgcore-nrfd</code></td><td>Mints the AF’s tokens with the <code>nnef-ueid</code> and <code>nnef-eventexposure</code> scopes</td><td>base</td></tr>
+<tr><td>Kubernetes overlay (<code>deploy/eks/overlays/demo-d445a-fl-t8</code>; used for the historical devtest1 runs)</td><td>nextgcore</td><td>The twelve EKS arms and their checks</td><td>demo harness</td></tr>
+<tr><td>Compose stack</td><td>nextgcore <code>docker/rust/docker-compose.demo-d445a.yml</code></td><td>The compose stack</td><td>demo harness</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures"><a class="header" href="#interfaces-and-procedures">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>N3 / N6 (UE ↔ AF)</td><td>Hello, GlobalModel and Update frames over the PDU session, without NAT toward <code>fl-dn</code></td><td>none (application payload)</td></tr>
+<tr><td>N33 (AF → nefd)</td><td>UE ID retrieval: <code>UeIdReq</code> → <code>UeIdInfo.externalId</code></td><td>TS 23.502 §4.15.10; TS 29.522 (not vendored)</td></tr>
+<tr><td>Nbsf (nefd → bsfd)</td><td>Nbsf_Management_Discovery: retrieve the PCF binding for the UE’s address</td><td>TS 29.521 §4.2.4.2</td></tr>
+<tr><td>N52 (nefd → udmd)</td><td>Nudm_SDM_Get, Identifier Translation to the EXT_ID GPSI</td><td>TS 29.503 §5.2.2.2.10</td></tr>
+<tr><td>T8 (AF ↔ nefd)</td><td>Monitoring Event subscription (LOSS_OF_CONNECTIVITY, by <code>externalId</code>) and its notification</td><td>TS 23.502 §4.15.3.2.3; TS 29.122 (not vendored)</td></tr>
+<tr><td>N52 (nefd → udmd)</td><td>Nudm_EE Subscribe: Subscription to Notification of event occurrence</td><td>TS 29.503 §5.5.2.2.2</td></tr>
+<tr><td>N8 (udmd → amfd)</td><td>Namf_EventExposure Subscribe: Creation of a subscription (step 3a)</td><td>TS 29.518 §5.3.2.2.2</td></tr>
+<tr><td>N51 (amfd → nefd)</td><td>Namf_EventExposure Notify: LOSS_OF_CONNECTIVITY, <code>lossOfConnectReason</code> DEREGISTERED</td><td>TS 29.518 §5.3.2.4.1</td></tr>
+<tr><td>N1 (UE → amfd)</td><td>UE-initiated de-registration (ue3)</td><td>TS 24.501 §5.5.2.2</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="how-to-run-it"><a class="header" href="#how-to-run-it">How to run it</a></h2>
+<p>UE config, on top of a 6G-capable UE config:</p>
+<pre><code class="language-yaml">federated_learning_enabled: true
+fl:
+  server: 10.46.0.10:7480   # the AF on fl-dn, reached through the PDU session
+  device: uesimtun0         # bind the session's TUN
+  member: 3
+  clients: 3                # 5 in poisoned-ue
+demo:
+  enabled: true
+  d445a-fl-t8: { enabled: true, mode: t8-exclusion }
+</code></pre>
+<p>Build the UE with <code>--features demo-d445a-fl-t8</code> and the AF with <code>cargo build -p nextgsim-fl --features demo-d445a-fl-t8 --bin nr-fl-server</code>. The revert arms need <code>--features revert-hooks</code>.</p>
+<p>The compose overlay (a <code>nef</code> service, the <code>internal: true</code> <code>fl-dn</code> network, upfd <code>--nat-exclude</code>) and the Kubernetes overlay <code>deploy/eks/overlays/demo-d445a-fl-t8/</code> are in nextgcore (plan item 7). The EKS arms (devtest1):</p>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<pre><code class="language-bash">flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d445a-fl-t8 t8-exclusion
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d445a-fl-t8 poisoned-ue
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d445a-fl-t8 off
+</code></pre>
+<p>In-process arms (no core needed): <code>cargo test -p nextgsim-fl --features revert-hooks d445a</code> runs the AF against a stub nefd over h2c, with real TCP clients on distinct loopback source addresses. It covers exclusion and readmission, a mid-round exclusion, <code>--no-t8</code>, <code>--freeze-global</code>, <code>leak-raw</code>, the poisoned arm, the samples cap and an unidentifiable peer. Code revert arms: <code>scripts/demo/d445a-reverts.sh</code>.</p>
+<h2 id="results"><a class="header" href="#results">Results</a></h2>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>All twelve arms passed on devtest1 EKS (historical; us-west-2, cluster <code>devtest1</code>, namespace <code>nextg-demo</code>), driven from <a href="https://github.com/NextgCoreLab/nextgcore/pull/1492">nextgcore#1492</a>. Images
+<code>nextg/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf,nef}:demo-d445a-fl-t8-d477985d6d44</code>
+(nextgcore <code>d477985d6d44</code> from the build tree) and <code>nextg/{gnb,ue}:demo-d445a-fl-t8-96a2933668ab</code> (nextgsim <code>96a2933668ab</code>).</p>
+<p>The run surfaced six harness defects, each fixed on the PR branch and verified by rerun (nextgcore commits
+<code>d77aca49</code> pipe-into-grep under pipefail, <code>7d94bc46</code> the delivery lines are not ordered against round 4,
+<code>e6f4a81f</code> probe cycle 1 matches a first join, <code>00d27996</code> the demo rollout waits for demo-added NFs, <code>cec73d25</code> <code>auth[@]</code> under <code>set -u</code>, <code>1827d9cd</code> the nefd bogus gate line stays on one line). Eight arms passed on their first attempt: off, poisoned, no-t8, freeze-global, leak-raw, nat-on, nefd-down and udm-fallback. Four needed reruns, and every failed attempt is kept beside the passing one:</p>
+<ul>
+<li><strong>main</strong> failed once (<code>20261113T162254Z</code>, <code>VERDICT: FAIL</code>, <code>e2e_rc=1 scenario_rc=1</code>) for two independent reasons: <code>FAIL chain: no nefd T8 delivery on sub=2a7e4259-542f-4a2e-b78a-2b825bf5c849 between the Accept and round 4</code> (the <code>7d94bc46</code> defect below), and <code>FAIL  ping -I uesimtun0 -c 10 8.8.8.8: 10% loss</code> in the base e2e (9 of 10 received). The rerun (<code>164301Z</code>) passed both.</li>
+<li><strong>probe</strong> failed once (<code>170721Z</code>: cycle 1 only, the <code>e6f4a81f</code> defect).</li>
+<li><strong>gates</strong> failed three times: <code>174248Z</code> at deploy (nef not Ready in time, <code>00d27996</code>), <code>205257Z</code> (<code>cec73d25</code> and <code>1827d9cd</code>), <code>211711Z</code> (<code>1827d9cd</code>).</li>
+<li><strong>eth0</strong> failed once (<code>195747Z</code>): ue1 got <code>Registration Reject: cause PayloadNotForwarded (#90)</code> five times and only registered 12 min later, so its base e2e found no <code>uesimtun0</code>. Its scenario checks themselves held; the rerun (<code>210533Z</code>) passed.</li>
+</ul>
+<p><strong>The arms ran at different harness commits</strong> (each <code>verdict.txt</code>’s <code>core=</code>): off at <code>d77aca49</code>; main and poisoned at <code>7d94bc46</code>; probe, no-t8, freeze-global, leak-raw, nat-on, nefd-down and udm-fallback at <code>00d27996</code>; eth0 at <code>cec73d25</code>; gates at <code>1827d9cd</code>. Only gates ran with all six fixes. The later commits touch only the gates and probe shell predicates and the deploy-time rollout wait, and every scenario arm’s archived artefacts replay as HOLDS under the final <code>checks.py</code> (nextgcore#1492 review, round 6).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>artefacts (<code>/tmp/eks-val/demos/...</code>)</th><th>VERDICT</th><th>evidence</th></tr>
+</thead>
+<tbody>
+<tr><td>off</td><td><code>off/off/20261113T160241Z</code></td><td>PASS</td><td>base e2e ping 0% loss, UPF data plane stats UL 0-&gt;26 pkts, DL 0-&gt;25 pkts; <code>demo_banner_lines=0 demo_prefix_lines=0 nextg_demo_enabled_series=0</code>; no nef pod</td></tr>
+<tr><td>main</td><td><code>d445a-main/d445a-fl-t8/t8-exclusion/20261113T164301Z</code></td><td>PASS</td><td>chain: udmd forwarded x3, from the Accept amfd delivered +1.9 ms, nefd T8 sub=d248427d-bf65-4353-bb35-19b3804c07e2 +3.7 ms, AF excluded extid-ue003@fl.nextg (DEREGISTERED) +3.4 ms, round 4 participants=2 +3.4 ms, dur_ms=3 (&lt; 9000); scorecard rounds=10 last/r1=0.184 last/local=0.465 last/pooled=1.069 oracle_bit_identical=true; readmission rounds 7-10 participants=[3,3,3,3]; no_fin 7 segments 0 FIN/RST from the UE before the AF close; ul_delta per PDU session (0x1 +13094 &gt;= AF 12636; 0x2 +13094 &gt;= AF 12636; 0x3 released +3592 &gt;= AF 3592 at the mid scrape; 0x4 +6368 &gt;= AF 5910); AF uid 65534 CapEff/CapPrm/CapBnd 0 NoNewPrivs 1</td></tr>
+<tr><td>poisoned</td><td><code>d445a-poisoned/d445a-fl-t8/poisoned-ue/20261113T165432Z</code></td><td>PASS</td><td>sources 5 joins (.2 to .6); poisoned median 0.937 trimmed-mean 1.042 fedavg 1 855 570.625; krum 10/10 excluded extid-ue005@fl.nextg; canary 0/0; ul_delta all five sessions above AF bytes</td></tr>
+<tr><td>probe</td><td><code>d445a-probe/d445a-fl-t8/t8-exclusion/20261113T203158Z</code></td><td>PASS</td><td>10/10 cycles pass (one LoC on deregister with a reason, none within 20 s of the power cycle, readmission within 300 s)</td></tr>
+<tr><td>gates</td><td><code>d445a-gates/d445a-fl-t8/t8-exclusion/20261113T213450Z</code></td><td>PASS</td><td>every gate PASS, and one INFO (<code>the NRF minted the NWDAF probe no token for NEF, UDM, BSF or UDR</code>, so a non-AF consumer’s token at the UE ID route was not exercised in this run): AF nnef-ueid token 200 externalId=ue001@fl.nextg; no token 401 Bearer invalid_token; malformed token 401; NWDAF asks the NRF for nnef-ueid refused unauthorized_client; AF nnef-eventexposure-only token 403 insufficient_scope; nr-cli bogus rejected (mode stays); nr-ue bogus fails startup (rc 1); ue1 timed out on UPF:7481 and 10.46.0.10:7481, connected to 10.46.0.10:7480; AF bogus rc=1; nefd kill switch no banner, route 404 Resource not found, metrics unreachable; nefd bogus fails startup; nefd back on with the demo banner</td></tr>
+<tr><td>no-t8</td><td><code>d445a-no-t8/d445a-fl-t8/t8-exclusion/20261113T180327Z</code></td><td>PASS (revert arm holds)</td><td>chain FAILS; preconditions hold (Accept; ue3 joined t8=off; no udmd EE Subscribe, no forwarded leg); straggler_timeout round 4 member=ue3 after 30000 ms (T=30000)</td></tr>
+<tr><td>freeze-global</td><td><code>d445a-freeze-global/d445a-fl-t8/t8-exclusion/20261113T183050Z</code></td><td>PASS (revert arm holds)</td><td>scorecard FAILS rounds=10 last/r1=1.0 last/local=20.317 last/pooled=46.649 oracle_bit_identical=false; precondition last/r1=1.0 within [0.95, 1.05] (the global never moved)</td></tr>
+<tr><td>leak-raw</td><td><code>d445a-leak-raw/d445a-fl-t8/t8-exclusion/20261113T185120Z</code></td><td>PASS (revert arm holds)</td><td>canary FAILS canary_rows=10 refused_frames=10; precondition canary_rows &gt; 0 and frame_refused member=ue2</td></tr>
+<tr><td>nat-on</td><td><code>d445a-nat-on/d445a-fl-t8/t8-exclusion/20261113T191640Z</code></td><td>PASS (revert arm holds)</td><td>sources FAILS (every UE identity_unresolved as 10.46.0.1, the NATed source); precondition identity_unresolved from the NATed 10.46.0.1</td></tr>
+<tr><td>nefd-down</td><td><code>d445a-nefd-down/d445a-fl-t8/t8-exclusion/20261113T193839Z</code></td><td>PASS (revert arm holds)</td><td>chain FAILS (no AF exclusion after the Accept); straggler_timeout round 4 after 30000 ms; preconditions hold (Accept, udmd x3, no AF exclusion, amfd <code>Event notification delivery failed</code> on ue3’s leg sub-2a31f3b4-7b8a-4e4c-a884-53494bf13805)</td></tr>
+<tr><td>eth0</td><td><code>d445a-eth0/d445a-fl-t8/t8-exclusion/20261113T210533Z</code></td><td>PASS (revert arm holds)</td><td>sources FAILS (identity_unresolved ue2 peer=10.10.4.88); ul_delta FAILS (13 511 bytes from 10.10.4.88, no PDU session); preconditions hold (ue2 on eth0 reached the AF, identity_unresolved for ue2, ul_delta fails on the eth0 bytes, UPF member series present)</td></tr>
+<tr><td>udm-fallback</td><td><code>d445a-udm-fallback/d445a-fl-t8/t8-exclusion/20261113T201739Z</code></td><td>PASS (revert arm holds)</td><td>chain FAILS (<code>0 distinct udmd LoC leg(s) forwarded to AMF before the Deregistration Accept, need 3</code>); preconditions hold (Accept, udmd could not reach the AMF, udmd forwarded no leg, no amfd 2xx LoC); INFO: ue3 was still excluded through udmd’s UECM fallback (lossOfConnectReason=DEREGISTERED)</td></tr>
+</tbody>
+</table>
+</div>
+<p>The <code>main</code> scorecard reproduces the seed table’s r10/r1 and r10/pooled for seed 480 (0.184 and 1.069). r10/local is 0.465 on EKS against 0.466 in the table, a last-digit difference. <code>oracle_bit_identical=true</code> means the AF’s seeded math on the EKS node matched the pinned oracle. The poisoned arm’s <code>median 0.937</code> and <code>trimmed-mean 1.042</code> both sit at or below the 1.1 cap in the seed table, and krum selected UE 005 worst in every round, as expected.</p>
+<p>nefd carries the <code>[demo:d445a-fl-t8]</code> UE ID retrieval block and resolves each member by its PDU-session address when the AF subscribes for it at its join; that subscription then carries ue3’s one T8 delivery (from <code>main/scenario/nef.log</code>, in order):</p>
+<pre><code>[demo:d445a-fl-t8] ueid: on (mode=t8-exclusion; POST /3gpp-ueid/v1/retrieve, OAuth2 scope nnef-ueid required, BSF http://bsf.nextg-demo.svc.cluster.local:7777, UDM http://udm.nextg-demo.svc.cluster.local:7777, keys http://nrf.nextg-demo.svc.cluster.local:7777/nnrf-oauth2/v1/jwks)
+[demo:d445a-fl-t8] ueid ipv4=10.45.0.4 afId=d445a-fl-af af=... externalId=ue003@fl.nextg
+Monitoring event subscription created: id=d248427d-..., scsAsId=d445a-fl-af, type=LOSS_OF_CONNECTIVITY
+[demo:d445a-fl-t8] T8 delivery sub=d248427d-... monitoringType=LOSS_OF_CONNECTIVITY lossOfConnectReason=DEREGISTERED status=204 to http://10.10.11.234:7481/fl-af/v1/t8-notify/&lt;redacted&gt;
+</code></pre>
+<p>The AF runs unprivileged on EKS: <code>main/scenario/af-status.txt</code> is <code>Uid 65534</code>, <code>CapEff/CapPrm/CapBnd 0</code>, <code>NoNewPrivs 1</code>. <code>ip netns add</code> worked under the pod’s non-privileged capability set (<code>NET_ADMIN SYS_ADMIN NET_RAW CHOWN SETUID SETGID SETPCAP</code> plus <code>drop: [ALL]</code>); the privileged fallback was not needed.</p>
+<h3 id="harness-defects-surfaced-by-the-run"><a class="header" href="#harness-defects-surfaced-by-the-run">Harness defects surfaced by the run</a></h3>
+<ul>
+<li><code>nextgcore#1492</code> <a href="https://github.com/NextgCoreLab/nextgcore/commit/d77aca49">d77aca49</a> - three <code>cmd | grep -q</code> patterns were run under <code>set -uo pipefail</code>: a pipeline whose consumer or producer exits non-zero reported a miss even on a match. First caught in <code>build-images.sh</code>’s <code>nr-fl-server --no-t8</code> check.</li>
+<li><code>nextgcore#1492</code> <a href="https://github.com/NextgCoreLab/nextgcore/commit/7d94bc46">7d94bc46</a> - <code>check_chain</code> gated both the amfd and nefd 2xx delivery lines on <code>&lt; round 4</code>. The live run stamped nefd’s <code>T8 delivery</code> 364 microseconds AFTER the AF’s <code>round=4</code> line: the AF answers 204, excludes ue3 and runs round 4 before nefd logs the response. The docstring itself said the lines are not ordered against round 4, but the code was. Now bounded below by the Accept only; the amfd “no other leg” check keeps the (Accept, round 4) window where it is what it means. The departure ids (readmission mints new ones) pin each line to this episode.</li>
+<li><code>nextgcore#1492</code> <a href="https://github.com/NextgCoreLab/nextgcore/commit/e6f4a81f">e6f4a81f</a> - probe cycle 1 used a regex <code>"(A|B) "</code> whose first alternative required a space after <code>gpsi=</code>; the real log is <code>gpsi=extid-ue003@fl.nextg</code>. Cycles 2-10 passed because the previous cycle’s readmit line matched alt B. Drop the trailing space; cycle 1’s <code>member_joined</code> matches too.</li>
+<li><code>nextgcore#1492</code> <a href="https://github.com/NextgCoreLab/nextgcore/commit/00d27996">00d27996</a> - <code>deploy-eks.sh</code>’s <code>verify_images.py</code> expects every deployed NF Ready in 90 s, but <code>profile_rollout</code> (from the 5g profile) does not wait for demo-added NFs like <code>nef</code>. The d445a gates arm hit this: nef’s <code>wait-nrf</code> init container stalled for 2 m 20 s mid-wait, so nef was still in init when verify_images started. The demo profile now wraps <code>profile_rollout</code> and waits for every <code>PROFILE_CORE_NFS</code> entry not already on the 5g list. Review round 6 re-keyed the wait on the Deployments of the final render (<code>e310f5dc</code>): after nextgcore#1495, d441e adds the <code>nwdaf</code> image as two Deployments, <code>nwdaf-mtlf</code> and <code>nwdaf-anlf</code>.</li>
+<li><code>nextgcore#1492</code> <a href="https://github.com/NextgCoreLab/nextgcore/commit/cec73d25">cec73d25</a> - the gates arm’s <code>retrieve()</code> had <code>local auth=()</code> and then expanded <code>"${auth[@]}"</code>. Under <code>set -u</code>, an empty-array expansion is “unbound variable” on some bash builds, so the no-token request sent an empty curl invocation; two gates then reported FAIL for an unrelated reason. Fixed to the <code>${auth[@]+"${auth[@]}"}</code> idiom.</li>
+<li><code>nextgcore#1492</code> <a href="https://github.com/NextgCoreLab/nextgcore/commit/1827d9cd">1827d9cd</a> - the nefd bogus-mode gate’s <code>grep -m1 -oE 'alt1|alt2'</code> matched both alternatives on one log line; -o printed each match separated by a newline. The emitted gate text then had two lines, and <code>check_gates</code> read the second as a new gate row (no PASS/FAIL prefix, verdict FAIL). Pipe the match through <code>head -1</code>.</li>
+</ul>
+<p>No base-core bug was surfaced. Three failures came from the cluster, not the code, and each cleared on a rerun with the same images:</p>
+<ul>
+<li>main’s first attempt lost 1 of 10 ICMP packets to 8.8.8.8 in the base e2e (<code>162254Z</code>);</li>
+<li>in the first gates attempt (<code>174248Z</code>), nef’s <code>wait-nrf</code> init container stalled 2 m 20 s mid-poll (17:43:48.185 to 17:46:08.585), which exposed the <code>00d27996</code> rollout gap;</li>
+<li>in the first eth0 attempt (<code>195747Z</code>), ue1 got a one-time <code>PayloadNotForwarded</code> cause and took a 12 min registration retry before it succeeded.</li>
+</ul>
+<h2 id="honesty-labels-and-limitations"><a class="header" href="#honesty-labels-and-limitations">Honesty labels and limitations</a></h2>
+<ul>
+<li>Non-normative: the AF, the client, the frames and the aggregation are application logic, out of 3GPP scope (TS 23.501 §5.46.1). The NEF, UDM and AMF steps follow TS 23.502 §4.15.3.2.3 and §4.15.10.</li>
+<li>The data is synthetic and declared so. Learning is measured by the AF against local-only and pooled baselines it computes from the same pinned task.</li>
+<li>Robustness is claimed only against this fixed attacker (UE 005, ×10 sign-flipped deltas).</li>
+<li>Trust and secure aggregation are out of scope. This is not a privacy proof: the row-free frames and the canary scan show that no training row crosses the network, nothing more.</li>
+<li>UE ID retrieval follows the Rel-18 TS 29.522 OpenAPI (<code>TS29522_UEId.yaml</code>, 3gpp-ueid 1.1.1): <code>POST /3gpp-ueid/v1/retrieve</code> with a <code>UeIdReq</code>, answered by a <code>UeIdInfo</code> whose required <code>externalId</code> is the AF-specific External Identifier (TS 23.502 §4.15.10). The AF reads no other member. T8 names the UE by that <code>externalId</code> (TS 29.122 <code>MonitoringEventSubscription</code>), so nefd resolves it back to the UE. TS 29.522 is not vendored in nextgcore, so this is checked against the published OpenAPI only.</li>
+<li>Only the UE ID retrieval route is token-gated. <code>POST /3gpp-ueid/v1/retrieve</code> requires an OAuth2 token with scope <code>nnef-ueid</code>, and the gates arm proves it (401 with no or a malformed token, 403 without the scope). The rest of nefd’s northbound is <strong>not</strong> token-gated in this deployment: <code>NEXTGCORE_SBI_OAUTH2_REQUIRE</code> is unset (nextgcore#1421), and every captured <code>nef.log</code> carries nefd’s own warning <code>NEF northbound authentication DISABLED (no nef.sbi.oauth2.require / NEXTGCORE_SBI_OAUTH2_REQUIRE, no --verify-client): any caller can create and delete monitoring subscriptions, and ownership falls back to the caller-supplied scsAsId path segment.</code> So any caller inside the namespace can create or delete a T8 monitoring subscription. nefd is ClusterIP only, and nothing is published.</li>
+<li>T8 is not claimed to be faster than a TCP keepalive. The AF simply does not treat a closed transport as a departure.</li>
+<li>The AF has no <code>/metrics</code> listener (as with D444A’s sink). Its demo state is in the startup banner and the <code>[demo:d445a-fl-t8]</code> lines.</li>
+<li>One FL client per <code>nr-ue</code> process (the first UE instance): the overlay runs one UE per pod.</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<h3 id="3gpp-specifications"><a class="header" href="#3gpp-specifications">3GPP specifications</a></h3>
+<ul>
+<li>TS 23.501 §5.46, <em>Assistance to AI/ML Operations in the Application Layer</em> (§5.46.1, <em>General</em>): the framing of an application-layer FL server assisted by the 5GC. The FL logic itself is out of 3GPP scope.</li>
+<li>TS 23.502 §4.15.10, <em>AF specific UE ID retrieval</em>: the AF names a member by its PDU-session address and gets its External Identifier.</li>
+<li>TS 23.502 §4.15.3.2.3, <em>NEF service operations information flow</em>: the T8 monitoring subscription through the UDM to the AMF (step 3a), and the LoC report back.</li>
+<li>TS 29.521 §4.2.4.2, <em>Retrieve the PCF binding information for a PDU session</em>: nefd’s BSF lookup by <code>ipv4Addr</code>.</li>
+<li>TS 29.503 §5.2.2.2.10, <em>Identifier Translation</em>: nefd’s SUPI to EXT_ID GPSI request at udmd.</li>
+<li>TS 29.503 §5.5.2.2.2, <em>Subscription to Notification of event occurrence</em>: nefd’s EE subscription at udmd.</li>
+<li>TS 29.518 §5.3.2.2.2, <em>Creation of a subscription</em>, and §5.3.2.4.1, <em>General</em> (in §5.3.2.4, <em>Notify</em>): udmd’s LOSS_OF_CONNECTIVITY subscription at amfd, and amfd’s notification.</li>
+<li>TS 24.501 §5.5.2.2, <em>UE-initiated de-registration procedure</em>: ue3’s departure.</li>
+<li>TS 29.522 (UE ID retrieval, <code>TS29522_UEId.yaml</code>) and TS 29.122 (<code>MonitoringEventSubscription</code>): named without a clause; neither is vendored here.</li>
+</ul>
+<h3 id="tickets-and-pull-requests"><a class="header" href="#tickets-and-pull-requests">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#480; follow-ups NextgCoreLab/nextgsim#556 (the AF’s NRF heart-beat) and NextgCoreLab/nextgsim#552 (a d445a test flake); program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: NextgCoreLab/nextgcore#1455 (upfd <code>--nat-exclude</code> and per-session byte counters; built by NextgCoreLab/nextgcore#1463)</li>
+<li>Built by: NextgCoreLab/nextgsim#528, NextgCoreLab/nextgsim#530, NextgCoreLab/nextgsim#531, NextgCoreLab/nextgsim#533, NextgCoreLab/nextgsim#543, NextgCoreLab/nextgsim#577, NextgCoreLab/nextgsim#578, NextgCoreLab/nextgcore#1490, NextgCoreLab/nextgcore#1492, NextgCoreLab/nextgcore#1602, NextgCoreLab/nextgcore#1763, NextgCoreLab/nextgcore#1839, NextgCoreLab/nextgcore#2300; later changes to its code: NextgCoreLab/nextgsim#582 (https toward the NRF for every NRF consumer, nextgcore#1617)</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../demos/d444c-task-vs-raw.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../demos/d446a-agent-conflict.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../demos/d444c-task-vs-raw.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../demos/d446a-agent-conflict.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

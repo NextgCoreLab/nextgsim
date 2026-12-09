@@ -1,0 +1,769 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>D440C: NWDAF UE-mobility analytics steer AMF paging - NextGSim Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-50130fbe.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">NextGSim Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/NextgCoreLab/nextgsim" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="d440c-nwdaf-ue-mobility-analytics-steer-amf-paging"><a class="header" href="#d440c-nwdaf-ue-mobility-analytics-steer-amf-paging">D440C: NWDAF UE-mobility analytics steer AMF paging</a></h1>
+<p>Demo key <code>d440c-nwdaf-paging</code>, ticket
+<a href="https://github.com/NextgCoreLab/nextgsim/issues/464">nextgsim#464</a>, program
+anchor <a href="https://github.com/NextgCoreLab/nextgsim/issues/458">nextgsim#458</a>.
+The code ships in five PRs:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>PR</th><th>Repo</th><th>What</th></tr>
+</thead>
+<tbody>
+<tr><td>1, <a href="https://github.com/NextgCoreLab/nextgcore/pull/1456">nextgcore#1456</a></td><td>nextgcore</td><td>amfd <code>paging.strategy: nwdaf-mobility</code>, the base UE Mobility consumer</td></tr>
+<tr><td>2, <a href="https://github.com/NextgCoreLab/nextgcore/pull/1466">nextgcore#1466</a></td><td>nextgcore</td><td>Paging Attempt Information under the staged strategies</td></tr>
+<tr><td>3, <a href="https://github.com/NextgCoreLab/nextgcore/pull/1469">nextgcore#1469</a></td><td>nextgcore</td><td>the amfd demo: modes, demo lines, Recommended Cells from the prediction</td></tr>
+<tr><td>4, <a href="https://github.com/NextgCoreLab/nextgsim/pull/536">#536</a></td><td>nextgsim</td><td>the gNB’s Assistance Data for Paging decode and demo log, the seeded lap route, its configs, this page</td></tr>
+<tr><td>5</td><td>both</td><td>the EKS overlay, scenario and arms (nextgcore), the three-gNB compose and its check, the per-seed route table, and the Results below</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="purpose"><a class="header" href="#purpose">Purpose</a></h2>
+<p><em>(From the ticket.)</em> The core predicts an idle UE’s location (nwdafd
+UE_MOBILITY), and amfd, as a standard analytics consumer, uses the prediction
+to page the predicted gNB first and to send the predicted cells to it in NGAP
+PAGING.</p>
+<ul>
+<li><strong>Success signal:</strong> amfd <code>Paging sent ... scope=nwdaf-mobility targets=[gNB 0x..] attempt 1</code>,
+then <code>page answered ... via gNB 0x.. attempt 1</code>, preceded by an nwdafd 200
+for UE_MOBILITY naming that cell.</li>
+<li><strong>Not the point:</strong> ML accuracy (nwdafd’s predictor is first-order transition
+statistics), or the gNB-originated hint
+(<a href="https://github.com/NextgCoreLab/nextgsim/issues/462">#462</a>).</li>
+</ul>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How it works</a></h2>
+<pre><code class="language-mermaid">sequenceDiagram
+  participant UE
+  participant gA as gNB A
+  participant gB as gNB B
+  participant AMF as amfd
+  participant NWDAF as nwdafd
+  participant SMF as smfd
+  NWDAF-&gt;&gt;AMF: Namf_EventExposure_Subscribe (LOCATION_REPORT) (D441C)
+  loop three laps A -&gt; B -&gt; C -&gt; A, CM-CONNECTED
+    gB-&gt;&gt;AMF: HANDOVER NOTIFY (ULI: next cell)
+    AMF--&gt;&gt;NWDAF: Namf_EventExposure_Notify (LOCATION_REPORT)
+  end
+  AMF-&gt;&gt;gA: UE CONTEXT RELEASE COMMAND (UE goes CM-IDLE in A)
+  Note over UE: moves to B while idle, reselects B (one TAC: no registration)
+  SMF-&gt;&gt;AMF: Namf_Communication_N1N2MessageTransfer (downlink data)
+  AMF-&gt;&gt;NWDAF: Nnwdaf_AnalyticsInfo_Request (UE_MOBILITY, SUPI), off the paging pump
+  NWDAF--&gt;&gt;AMF: 200 ueMobs (predicted cell B, confidence)
+  AMF-&gt;&gt;gB: PAGING (Assistance Data for Paging: Recommended Cells [A, B], attempt 1/5)
+  AMF-&gt;&gt;gA: PAGING (same, A is the last known cell)
+  gB-&gt;&gt;UE: RRC Paging
+  UE-&gt;&gt;gB: Service Request
+  gB-&gt;&gt;AMF: INITIAL UE MESSAGE (page answered via gNB B, attempt 1)
+</code></pre>
+<ol>
+<li><strong>History.</strong> The UE rides seeded laps across three gNBs in one TAC while
+CM-CONNECTED. Every N2 handover gives amfd a HANDOVER NOTIFY, and amfd sends
+nwdafd a LOCATION_REPORT (<a href="d441c-amf-mobility.html">D441C</a>). Each transition
+out of A in the history is A -&gt; B.</li>
+<li><strong>Idle.</strong> The UE is released to CM-IDLE in A, then moves to B and reselects
+it. One TAC, so it does not register, and amfd’s last known cell stays A.</li>
+<li><strong>Prediction.</strong> Downlink data makes smfd send an N1N2MessageTransfer. amfd
+(<code>paging.strategy: nwdaf-mobility</code>, PR 1) asks nwdafd for UE Mobility with a
+future window, so the answer is a prediction: the most frequent next cell out
+of A, B. The query runs off the paging pump; a missing, slow or 204 answer
+pages the whole registration area on time.</li>
+<li><strong>Targeted page.</strong> Attempt 1 goes to the predicted gNB and the gNB of the
+last known cell, within the registration area: <code>targets=[gNB 0x2,gNB 0x1]</code>
+(nextgcore#1456 adds the last known gNB, so a UE that stayed put is still
+found on attempt 1). Each carries the Paging Attempt Information (PR 2) and,
+in this demo, the Recommended Cells (PR 3, a labelled departure, see below).
+Retransmissions widen to the whole area.</li>
+<li><strong>The gNB.</strong> gNB B decodes the Assistance Data for Paging and logs it (PR 4),
+then pages exactly as before. The UE answers on B, and amfd logs the page
+answered via gNB 0x2 on attempt 1.</li>
+</ol>
+<h3 id="components-in-the-flow"><a class="header" href="#components-in-the-flow">Components in the flow</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Piece</th><th>Where</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td>NWDAF UE Mobility consumer</td><td>amfd <code>nwdaf_mobility.rs</code> (base, nextgcore#1456)</td><td>TS 23.501 §5.4.3.1: the AMF “may also use analytics … on the UE’s mobility as provided by NWDAF”. <code>paging.strategy: nwdaf-mobility</code>; the default <code>registration-area</code> makes no NWDAF call. Maps the predicted NCGI to a gNB by the gNB-ID bits of the NCI (TS 38.413 §9.3.1.7).</td></tr>
+<tr><td>Paging Attempt Information</td><td>amfd (base, nextgcore#1466)</td><td>TS 38.413 §9.3.1.72 under the staged strategies: count, intended number (<code>max_retransmit + 1</code>, 5 by default), next scope <code>changed</code> after a targeted attempt 1.</td></tr>
+<tr><td>Demo layer</td><td>amfd <code>demo_d440c.rs</code> (nextgcore#1469)</td><td>The modes, the <code>[demo:d440c-nwdaf-paging]</code> lines, and the Recommended Cells from the prediction.</td></tr>
+<tr><td>Assistance Data for Paging decode</td><td>nextgsim-ngap <code>procedures::paging</code> (base, PR 4)</td><td>TS 38.413 §9.3.1.69-72: <code>PagingData::assistance_data</code> carries the Recommended Cells in received order (NR or E-UTRA CGI, Time Stayed in Cell) and the Paging Attempt Information. The IE’s criticality is <code>ignore</code> and §8.5.1.2 says it “may be used”, so an IE that decodes never fails the PAGING: an unknown extension value (for example a Next Paging Area Scope past {same, changed}) reads as absent. IE bytes that do not decode are a transfer syntax error (TS 38.413 §10.2): the PAGING is not decoded, as before, and the gNB answers with an Error Indication (cause transfer-syntax-error). Pinned against amfd’s own bytes, all four re-encoded byte-identically.</td></tr>
+<tr><td>PAGING assistance log</td><td>nextgsim gNB <code>handle_paging</code> (demo, PR 4)</td><td>With the demo active, a PAGING for a served TAI that carries the IE logs <code>[demo:d440c-nwdaf-paging] PAGING assistance: cells=[0x10,0x20] attempt 1/5 next-scope=changed</code>. Logged only: the RRC paging is unchanged.</td></tr>
+<tr><td>Lap route</td><td><code>config/demo-nwdaf-paging/</code> (PR 4)</td><td>Three gNB configs and the UE’s seeded <code>sim_route</code>, below.</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="the-lap"><a class="header" href="#the-lap">The lap</a></h3>
+<p><code>config/demo-nwdaf-paging/</code>: gNB A at (0, 0), B at (100, 0) and C at (50, 87)
+(<code>gnb-a.yaml</code>, <code>gnb-b.yaml</code>, <code>gnb-c.yaml</code>; NCI 0x10, 0x20, 0x30, so gNB IDs 1,
+2, 3; addresses 172.23.0.100, .102, .103), all TAC 1, each listing the other two
+as handover neighbours. The UE (<code>ue-lap.yaml</code>) registers on A and, 60 s after
+start-up, follows a <code>sim_route</code> (#462) at 2.5 m/s:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Phase</th><th>Waypoints</th><th>Time</th><th>What the network sees</th></tr>
+</thead>
+<tbody>
+<tr><td>Laps</td><td>3 x (B, C, A) corners, about 35 m from each gNB toward the centre</td><td>about 150 s</td><td>9 N2 handovers A-&gt;B-&gt;C-&gt;A, each a LOCATION_REPORT</td></tr>
+<tr><td>Dwell</td><td>out behind A to (-21, -10) and back</td><td>47 s</td><td>nothing: no neighbour comes within the A3 margin of A. The harness releases the UE here</td></tr>
+<tr><td>Idle</td><td>to (81, 11), 22 m from B</td><td>about 20 s</td><td>nothing until the page: idle reselection A -&gt; B</td></tr>
+</tbody>
+</table>
+</div>
+<p>The route is generated from a seed: each waypoint is moved up to 3 m off its
+nominal corner. The committed route is seed 464’s.
+<code>tests/src/d440c_lap_route.rs</code> checks that the committed file is exactly that
+seed’s route, and checks the geometry on seed 464 and on 32 other seeds, with
+the simulator’s channel model (<code>DistanceModel</code>, levels reported no higher than
+-31 dBm):</p>
+<ul>
+<li>the connected laps hand over exactly A-&gt;B-&gt;C-&gt;A three times, under the A3
+rule (offset 3 dB + hysteresis 1 dB) with a 640 ms and with a 3 s trigger;</li>
+<li>the dwell lasts at least 40 s, and no neighbour comes within the A3 margin of
+A during it;</li>
+<li>released at any point of the dwell, the idle UE reselects A -&gt; B and nothing
+else (R-criterion, q-Hyst 4 dB, Treselection 1 s and 3 s).</li>
+</ul>
+<p>To print another seed’s route:</p>
+<pre><code class="language-sh">D440C_SEED=7 cargo test -p nextgsim-integration-tests --test d440c_lap_route \
+    -- --ignored --nocapture print_the_lap_route
+</code></pre>
+<h3 id="toggles"><a class="header" href="#toggles">Toggles</a></h3>
+<p>Follows the #458 convention. Both gates are off by default, on every node.</p>
+<ul>
+<li><strong>amfd:</strong> cargo feature <code>demo-d440c-nwdaf-paging</code> and the <code>demo:</code> block. Config
+plus restart. The mode is the effective paging strategy and supersedes
+<code>amf.paging.strategy</code>; amfd logs which at startup. See
+<a href="https://github.com/NextgCoreLab/nextgcore/blob/main/docs-book/src/configuration/amf.md">amf.md</a>
+in nextgcore.</li>
+<li><strong>gNB:</strong> cargo feature <code>demo-d440c-nwdaf-paging</code> (it implies <code>6g</code>, the gate the
+ticket names) and the same block. Any active mode turns the PAGING assistance
+log on; what amfd sends is amfd’s decision. Runtime switching:
+<code>nr-cli &lt;node&gt; demo d440c-nwdaf-paging show | set mode=&lt;mode&gt;</code>.</li>
+<li><strong>nwdafd:</strong> live UE Mobility needs nwdafd built with <code>amf-mobility</code>
+(<a href="d441c-amf-mobility.html">D441C</a>). The stacks switch it on with its base knob
+<code>nwdaf.amf_mobility.enabled: true</code>, not with the <code>d441c-amf-mobility</code> demo
+block, so a run has one demo active and nwdafd logs no <code>DEMO MODE ACTIVE</code>
+line. The revert arm turns the knob off.</li>
+</ul>
+<pre><code class="language-yaml">demo:
+  enabled: true
+  d440c-nwdaf-paging:
+    enabled: true
+    mode: nwdaf-mobility   # or registration-area
+</code></pre>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Mode</th><th>amfd</th><th>gNB</th></tr>
+</thead>
+<tbody>
+<tr><td><code>nwdaf-mobility</code> (default)</td><td>strategy <code>nwdaf-mobility</code>; the NWDAF-steered attempt 1 carries the Recommended Cells</td><td>logs the PAGING assistance</td></tr>
+<tr><td><code>registration-area</code></td><td>the page-all baseline: the whole area on attempt 1, no Assistance Data</td><td>logs the PAGING assistance (none arrives)</td></tr>
+<tr><td><code>ran-recommendation</code></td><td><strong>not registered yet</strong>: it needs #462’s amfd <code>d440a-ai-paging</code> demo. Until then it fails startup with <code>UnknownMode</code> on both</td><td>same</td></tr>
+</tbody>
+</table>
+</div>
+<p>When the demo is active a node logs <code>WARN DEMO MODE ACTIVE: d440c-nwdaf-paging=&lt;mode&gt;</code>,
+prefixes its demo lines with <code>[demo:d440c-nwdaf-paging]</code>, and reports
+<code>nextg_demo_enabled{demo="d440c-nwdaf-paging",mode="&lt;mode&gt;"} 1</code> (amfd on
+<code>/metrics</code>, the gNB through <code>nr-cli &lt;node&gt; demo d440c-nwdaf-paging show</code>).</p>
+<p><strong>Startup failures</strong>, with no fallback:</p>
+<ul>
+<li><code>mode: bogus</code> gives <code>UnknownMode { demo: "d440c-nwdaf-paging", mode: "bogus" }</code>;</li>
+<li>the block in a build without the feature gives <code>UnknownKey</code>.</li>
+</ul>
+<p><strong>Demo off</strong> (no block, <code>demo.enabled: false</code>, or the kill switch off with the
+key on): PAGING is byte-identical, amfd makes no NWDAF call, the gNB prints no
+assistance line, and there is no <code>nextg_demo_enabled</code> series. The gNB still
+decodes the IE (base NGAP), and logs nothing about it.</p>
+<h2 id="components"><a class="header" href="#components">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>amfd (paging strategy)</td><td>nextgcore <code>nextgcore-amfd</code> (<code>nwdaf_mobility.rs</code>)</td><td>Asks nwdafd for the UE’s mobility prediction off the paging pump, pages the predicted gNB and the last known cell’s gNB on attempt 1, fails open to the whole area</td><td>base; <code>amf.paging.strategy: nwdaf-mobility</code></td></tr>
+<tr><td>amfd (Paging Attempt Information)</td><td>nextgcore <code>nextgcore-amfd</code></td><td>Count, intended number and next scope on every attempt of a staged strategy</td><td>base; any staged <code>amf.paging.strategy</code></td></tr>
+<tr><td>amfd demo layer</td><td>nextgcore <code>nextgcore-amfd</code> (<code>demo_d440c.rs</code>)</td><td>The modes, the demo lines, and the Recommended Cells from the prediction</td><td>feature <code>demo-d440c-nwdaf-paging</code>; <code>demo.d440c-nwdaf-paging.enabled</code> and <code>mode</code></td></tr>
+<tr><td>nwdafd</td><td>nextgcore <code>nextgcore-nwdafd</code> (<code>amf_mobility.rs</code>)</td><td>Subscribes to amfd’s LOCATION_REPORT, keeps the cell history, answers UE_MOBILITY with the most frequent next cell</td><td>feature <code>amf-mobility</code>; <code>nwdaf.amf_mobility.enabled: true</code> (base knob, not the D441C demo block)</td></tr>
+<tr><td>nrfd</td><td>nextgcore <code>nextgcore-nrfd</code></td><td>amfd discovers nwdafd; a scaled-down nwdafd is found missing (the <code>nwdaf-down</code> arm)</td><td>base</td></tr>
+<tr><td>smfd, upfd</td><td>nextgcore <code>nextgcore-smfd</code>, <code>nextgcore-upfd</code></td><td>Downlink data for the idle UE: the PFCP Session Report, then the N1N2MessageTransfer</td><td>base</td></tr>
+<tr><td>gNBs A, B, C</td><td>nextgsim <code>nextgsim-gnb</code> (NGAP <code>handle_paging</code>)</td><td>The laps’ N2 handovers; with the demo active, log the PAGING’s Assistance Data for Paging (logged only)</td><td>feature <code>demo-d440c-nwdaf-paging</code> (implies <code>6g</code>); <code>demo.d440c-nwdaf-paging.enabled</code> and <code>mode</code></td></tr>
+<tr><td>NGAP codec</td><td>nextgsim <code>nextgsim-ngap</code> (<code>procedures::paging</code>, <code>PagingData::assistance_data</code>)</td><td>Decodes Assistance Data for Paging</td><td>base</td></tr>
+<tr><td>UE</td><td>nextgsim <code>nextgsim-ue</code></td><td>Rides the seeded lap route (<code>ue-lap.yaml</code>), sends the A3 reports, reselects A -&gt; B while idle, answers the page</td><td>base; <code>sim_route</code> in the UE config</td></tr>
+<tr><td>Lap route</td><td>nextgsim <code>config/demo-nwdaf-paging/</code>, <code>tests/src/d440c_lap_route.rs</code></td><td>Three gNB configs and the seed-464 route, checked against the channel model</td><td>demo harness</td></tr>
+<tr><td>Compose harness</td><td>nextgsim <code>scripts/demo/d440c-check.sh</code>, <code>scripts/demo/d440c.compose.yml</code></td><td>The compose arms (wired, not yet run); the verdict comes from the overlay’s <code>analyze.py</code></td><td>demo harness</td></tr>
+<tr><td>Kubernetes overlay (<code>deploy/eks/overlays/demo-d440c-nwdaf-paging</code>; used for the historical devtest1 runs)</td><td>nextgcore (<code>analyze.py</code>)</td><td>The arms, and <code>analyze.py</code>, which gives the verdict on both stacks</td><td>demo harness</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures"><a class="header" href="#interfaces-and-procedures">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>Uu (UE → gNB; RRC over RLS, simulated)</td><td>Event A3 measurement reports that drive the laps’ handovers</td><td>TS 38.331 §5.5.4.4, §5.5.5</td></tr>
+<tr><td>N2 (gNB → amfd)</td><td>Handover Preparation and Handover Notification, nine times per run</td><td>TS 38.413 §8.4.1, §8.4.3</td></tr>
+<tr><td>Namf (nwdafd ↔ amfd)</td><td>Subscribe and Notify for LOCATION_REPORT, the history nwdafd counts (D441C)</td><td>TS 29.518 §5.3.2.2.2, §5.3.2.4.1 (event in §5.3.1.2)</td></tr>
+<tr><td>N2 (gNB ↔ amfd)</td><td>UE Context Release Request (from <code>nr-cli ue-release</code>), then UE Context Release (AMF initiated)</td><td>TS 38.413 §8.3.2, §8.3.3</td></tr>
+<tr><td>Uu (UE ↔ gNB; RRC over RLS, simulated)</td><td>Idle-mode cell reselection A -&gt; B</td><td>TS 38.304 §5.2.4.6</td></tr>
+<tr><td>N4 (upfd → smfd)</td><td>PFCP Session Report (downlink data)</td><td>TS 29.244 §6.3.5</td></tr>
+<tr><td>N11 (smfd → amfd)</td><td>Namf_Communication_N1N2MessageTransfer</td><td>TS 29.518 §5.2.2.3.1</td></tr>
+<tr><td>Nnrf (amfd → nrfd)</td><td>NFDiscover for an NWDAF</td><td>TS 29.510 §5.3.2.2</td></tr>
+<tr><td>Nnwdaf (amfd → nwdafd)</td><td>Nnwdaf_AnalyticsInfo_Request, UE_MOBILITY with a future window (a prediction)</td><td>TS 29.520 §4.3.2.2.2; analytics TS 23.288 §6.7.2</td></tr>
+<tr><td>(within amfd)</td><td>Paging strategy that uses NWDAF UE mobility analytics</td><td>TS 23.501 §5.4.3.1</td></tr>
+<tr><td>N2 (amfd → gNB)</td><td>Paging with Assistance Data for Paging: Recommended Cells and Paging Attempt Information</td><td>TS 38.413 §8.5.1; IEs §9.3.1.69 to §9.3.1.72</td></tr>
+<tr><td>N2 (gNB → amfd), N1 (UE → amfd)</td><td>Initial UE Message carrying the Service Request</td><td>TS 38.413 §8.6.1; TS 24.501 §5.6.1</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="how-to-run-it"><a class="header" href="#how-to-run-it">How to run it</a></h2>
+<p>Both stacks run the same scenario, and nextgcore’s
+<code>deploy/eks/overlays/demo-d440c-nwdaf-paging/analyze.py</code> gives the verdict for
+both, from kubelet- or docker-timestamped logs:</p>
+<ol>
+<li>the UE starts (EKS: the scenario restarts it) once nwdafd has subscribed to
+amfd’s LOCATION_REPORT, so its registration on A is in the history;</li>
+<li>it rides the laps (nine N2 handovers) and, at the dwell’s far point (172.8 s
+after its <code>Simulated motion started</code> line, computed from the deployed
+route), gNB A’s <code>nr-cli ue-release</code> sends it to CM-IDLE;</li>
+<li>it reselects B while idle; after the route’s end the check asks nwdafd for
+its UE_MOBILITY prediction (<code>ue-mobility.http</code>). This is corroboration
+only: a separate request a few seconds before amfd’s, with its own window.
+The evidence for amfd’s own exchange is its <code>predicted=</code> line and its
+<code>predicted</code> hint counter (nextgcore#1494);</li>
+<li>20 downlink pings from the UPF make smfd send the N1N2MessageTransfer, and
+amfd pages;</li>
+<li><code>analyze.py</code> checks the arm (its header lists every check).</li>
+</ol>
+<h3 id="the-arms"><a class="header" href="#the-arms">The arms</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Arm</th><th>Command</th><th>What must hold</th></tr>
+</thead>
+<tbody>
+<tr><td><code>nwdaf-mobility</code></td><td><code>k8s/demo-check.sh d440c-nwdaf-paging nwdaf-mobility</code></td><td>the ordered chain below; gNB C gets no PAGING</td></tr>
+<tr><td><code>registration-area</code></td><td><code>k8s/demo-check.sh d440c-nwdaf-paging registration-area</code></td><td><code>Paging sent to 3/3 ... scope=registration-area</code>, no NWDAF query, no Assistance Data</td></tr>
+<tr><td>demo off</td><td><code>k8s/demo-check.sh d440c-nwdaf-paging off</code></td><td>the base core on the same topology: <code>Paging sent to 3/3 gNB(s) serving the registration area</code>, no demo line, no NWDAF query, no <code>nextg_demo_enabled</code></td></tr>
+<tr><td>invalid</td><td><code>k8s/demo-check.sh d440c-nwdaf-paging bogus</code></td><td>amfd fails startup with <code>UnknownMode</code> and the run FAILS to deploy. The gNBs register the same modes and refuse <code>bogus</code> too (unit-tested), but on EKS they never start: their <code>wait-amf</code> init container waits for the crashing amfd, so only amfd’s <code>UnknownMode</code> is in the capture</td></tr>
+<tr><td><code>nwdaf-down</code></td><td><code>DEMO_VARIANT=nwdaf-down k8s/demo-check.sh d440c-nwdaf-paging nwdaf-mobility</code></td><td>nwdafd scaled to 0 before the downlink: a fail-open line, the whole area paged within the budget. A scaled-down nwdafd deregisters from the NRF, so the fail-open reason seen is <code>no NWDAF (NRF discovery found none ...)</code>, not a connection error or timeout</td></tr>
+<tr><td>revert</td><td><code>DEMO_VARIANT=revert k8s/demo-check.sh d440c-nwdaf-paging nwdaf-mobility</code></td><td>nwdafd’s knob off, which stands in for the #466 ingest patched out (no AMF subscription, UE_MOBILITY not served): its answer is 204, amfd pages the whole area, and the success chain does not hold</td></tr>
+</tbody>
+</table>
+</div>
+<p>Every arm also checks the common chain: nine handovers before the release,
+the idle reselection, the page answered on attempt 1 through gNB B
+(<code>Initial UE Message ... nci=0x20</code>, <code>page answered, T3513 stopped</code>), at least
+19 of the 20 downlink pings answered, and the PAGING within 2 s of smfd’s
+<code>PFCP Session Report Request</code>. <code>k8s/demo-check.sh &lt;key&gt; off</code> and
+<code>DEMO_VARIANT</code> are part of nextgcore PR 5 (see
+<code>deploy/eks/overlays/README.md</code>).</p>
+<p>The ordered chain of the <code>nwdaf-mobility</code> arm (strings are the ones the code
+emits):</p>
+<ol>
+<li>smfd: <code>PFCP Session Report Request</code> (the downlink data);</li>
+<li>amfd: <code>NWDAF UE mobility: ue=&lt;supi&gt; predicted=(999-70, 0x000000020) confidence=&lt;percent&gt;</code>,
+logged only when nwdafd answered 200 naming cell B;</li>
+<li>amfd: <code>[demo:d440c-nwdaf-paging] Paging sent to 2/2 ue=&lt;supi&gt; scope=nwdaf-mobility targets=[gNB 0x2,gNB 0x1] attempt 1</code>;</li>
+<li>gNB B: <code>[demo:d440c-nwdaf-paging] PAGING assistance: cells=[0x10,0x20] attempt 1/5 next-scope=changed</code>;</li>
+<li>amfd: <code>[demo:d440c-nwdaf-paging] page answered ue=&lt;supi&gt; via gNB 0x2 attempt 1</code>.</li>
+</ol>
+<p>The ticket’s chain says <code>Paging sent to 1/1 ... targets=[gNB 0x2]</code>. As built,
+attempt 1 also pages the last known cell’s gNB (A), so it is 2/2, and the
+Recommended Cells list A (visited, first) then B (predicted). The ticket’s
+first step, an nwdafd log line for the 200, did not exist in the build these
+runs used: nwdafd logged
+<code>Analytics Info Query: /nnwdaf-analyticsinfo/v1/analytics</code> without the query
+string, and pcfd polls the same path every 10 s, so nwdafd’s log could not tell
+amfd’s query apart (nextgcore#1494). amfd’s <code>predicted=</code> line, its
+<code>amf_paging_nwdaf_hints_total{outcome="predicted"}</code> and the check’s own GET
+are the evidence instead. nextgcore#1554 has since replaced that line with one
+per answer (<code>AnalyticsInfo UE_MOBILITY (tgt-ue supis=1): 200, ...</code>); the
+Results below predate it.</p>
+<h3 id="eks"><a class="header" href="#eks">EKS</a></h3>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<pre><code class="language-bash"># Images: amfd demo-d440c-nwdaf-paging, nwdafd amf-mobility, nr-gnb
+# demo-d440c-nwdaf-paging, the profile's other NFs, the default nr-ue; one new
+# tag, never an existing one; nr-cli goes to nextgsim's binaries/.
+deploy/eks/overlays/demo-d440c-nwdaf-paging/build-images.sh
+export CORE_IMAGE_TAG=&lt;tag&gt; SIM_IMAGE_TAG=&lt;tag&gt; SIM_SHA=&lt;nextgsim sha&gt;
+# The nr-ue must contain nextgsim#542 (#541: without it the UE stops sending
+# A3 reports after eight handovers and never finishes the laps). Either build
+# from a nextgsim that has #542, or build nr-ue alone from one and pass its
+# tag: UE_IMAGE_TAG overrides the ue image only (nextgcore#1496).
+export UE_IMAGE_TAG=&lt;ue tag&gt;
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d440c-nwdaf-paging nwdaf-mobility
+# ... one arm per lock hold, as in the table above
+</code></pre>
+<p>The overlay <code>deploy/eks/overlays/demo-d440c-nwdaf-paging/</code> (ClusterIP only)
+adds gnb-b and gnb-c (the base gNB is A), nwdafd, and gNB A’s and the UE’s
+configs. Its configs are <code>config/demo-nwdaf-paging/</code> with the compose
+addresses replaced by Service names and the demo block removed: the run’s mode
+goes in at render time. The overlay’s <code>test-scenario.sh</code> checks nothing else
+differs, so the cluster rides the committed seed-464 route. The one exception
+is <code>start_after_secs</code>: the overlay deploys the route parked (86400), so the
+deploy’s UE stays in A through the base e2e, and the scenario writes the
+committed 60 back just before it restarts the UE. If nwdafd ingests the
+deploy UE’s registration in A, its history has one A -&gt; A beside the three
+A -&gt; B and the prediction is B at 75%; if it does not, every transition out of
+A is A -&gt; B and the prediction is B at 100%. The Results quote the confidence
+the run’s amfd <code>predicted=</code> line shows.</p>
+<h3 id="compose"><a class="header" href="#compose">Compose</a></h3>
+<p><strong>Not yet run.</strong> The builder host has no docker compose, so no compose arm has
+passed yet; the devtest1 EKS (historical) run was the acceptance. The stack
+and its check are wired as below and checked statically only.</p>
+<pre><code class="language-bash"># nextgcore-rust/{amf,nwdaf}:d440c and nextgsim-gnb:d440c built with the demo
+# features (D440C_TAG overrides the tag); the other services use the n2ho
+# stack's images.
+NEXTGCORE_DIR=../nextgcore scripts/demo/d440c-check.sh nwdaf-mobility
+NEXTGCORE_DIR=../nextgcore scripts/demo/d440c-check.sh nwdaf-mobility revert
+</code></pre>
+<p><code>scripts/demo/d440c.compose.yml</code> overrides nextgcore’s
+<code>docker/rust/docker-compose.demo-n2ho.yml</code>: gnb-west and gnb-east run gnb-a
+and gnb-b, gnb-c joins at 172.23.0.103, nwdafd at 172.23.0.30, and the UE runs
+<code>ue-lap.yaml</code>. <code>D440C_MODE</code> goes into amfd’s and every gNB’s config at
+start-up. The stack publishes no port (the check asserts it before <code>up</code>).</p>
+<h2 id="results"><a class="header" href="#results">Results</a></h2>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>Run on devtest1 EKS (historical) on 2026-11-14 and 2026-11-15, namespace <code>nextg-demo</code>,
+seed 464, every arm on the images below. Each arm is one <code>k8s/demo-check.sh</code>
+run under <code>flock /tmp/eks-nextg-demo.lock</code>.
+The numbers and lines below are copied from each run’s <code>analyze.txt</code> <code>RESULT</code>
+line, <code>scenario/*.log</code> and <code>scenario/amf.prom</code> (artefacts under
+<code>/tmp/eks-val/demos/d440c-nwdaf-paging/&lt;arm&gt;/&lt;run&gt;/</code> on the builder host).</p>
+<p>Images (ECR <code>nextg/*</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Image</th><th>Tag</th><th>Built from</th></tr>
+</thead>
+<tbody>
+<tr><td>core NFs (amfd <code>demo-d440c-nwdaf-paging</code>, nwdafd <code>amf-mobility</code>)</td><td><code>demo-d440c-nwdaf-paging-d3bfb6f9</code></td><td>nextgcore#1496 at <code>d3bfb6f9</code>, its merge of main <code>7e150aeb</code> (nextgcore#1507). Later nextgcore#1496 commits change only the harness</td></tr>
+<tr><td>gNB (<code>demo-d440c-nwdaf-paging</code>)</td><td><code>demo-d440c-nwdaf-paging-71bb96ba-4a286315</code></td><td>nextgsim <code>4a28631</code></td></tr>
+<tr><td>UE</td><td><code>demo-d440c-f08a983e</code></td><td>nextgsim <code>f08a983</code> (#542), passed as <code>UE_IMAGE_TAG</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="the-arms-1"><a class="header" href="#the-arms-1">The arms</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Arm</th><th>Run</th><th>Core</th><th>Verdict</th><th>PAGINGs (A/B/C)</th><th>Attempt-1 hit</th><th>Hint outcome</th><th>Scope</th></tr>
+</thead>
+<tbody>
+<tr><td><code>nwdaf-mobility</code></td><td><code>20261114T224054Z</code></td><td><code>d3bfb6f9</code></td><td>PASS</td><td>2 (1/1/0)</td><td>yes, gNB B</td><td><code>predicted</code> 1</td><td><code>nwdaf-mobility</code>, <code>targets=[gNB 0x2,gNB 0x1]</code></td></tr>
+<tr><td><code>registration-area</code></td><td><code>20261115T161809Z</code></td><td><code>d3bfb6f9</code></td><td>PASS</td><td>3 (1/1/1)</td><td>yes, gNB B</td><td>no series</td><td><code>registration-area</code></td></tr>
+<tr><td>demo off</td><td><code>20261114T231812Z</code></td><td><code>d3bfb6f9</code></td><td>PASS</td><td>3 (1/1/1)</td><td>yes, gNB B</td><td>no series</td><td>base line only, no demo line</td></tr>
+<tr><td>invalid (<code>bogus</code>)</td><td><code>20261115T163005Z</code></td><td><code>d3bfb6f9</code></td><td>FAILS to deploy, as expected</td><td>-</td><td>-</td><td>-</td><td>amfd <code>UnknownMode</code></td></tr>
+<tr><td><code>nwdaf-down</code></td><td><code>20261114T230643Z</code></td><td><code>d3bfb6f9</code></td><td>PASS</td><td>3 (1/1/1)</td><td>yes, gNB B</td><td><code>error</code> 1</td><td><code>registration-area</code></td></tr>
+<tr><td>revert</td><td><code>20261114T225452Z</code></td><td><code>d3bfb6f9</code></td><td>PASS</td><td>3 (1/1/1)</td><td>yes, gNB B</td><td><code>no_prediction</code> 1</td><td><code>registration-area</code></td></tr>
+<tr><td><code>nwdaf-mobility</code>, rerun, harness <code>49f6be21</code></td><td><code>20261115T173746Z</code></td><td><code>d3bfb6f9</code></td><td>PASS</td><td>2 (1/1/0)</td><td>yes, gNB B</td><td><code>predicted</code> 1</td><td><code>nwdaf-mobility</code>, <code>targets=[gNB 0x2,gNB 0x1]</code></td></tr>
+<tr><td>revert, rerun, harness <code>49f6be21</code></td><td><code>20261115T174921Z</code></td><td><code>d3bfb6f9</code></td><td>PASS</td><td>3 (1/1/1)</td><td>yes, gNB B</td><td><code>no_prediction</code> 1</td><td><code>registration-area</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The two reruns use the same images under nextgcore#1496’s harness at
+<code>49f6be21</code>, whose own UE_MOBILITY GET sends <code>endTs</code> only. Their GETs answered
+<code>200</code> (cell <code>000000020</code>, confidence 75) and <code>204</code>.</p>
+<p>Every arm that deployed answered 20/20 downlink pings, and the PAGING went
+out 8-104 ms after smfd’s <code>PFCP Session Report Request</code> (budget 2000 ms).
+The demo’s point is the PAGING count: 2 with <code>nwdaf-mobility</code> against 3 for
+the whole registration area, and gNB C, which the UE never camps on while
+idle, is not paged.</p>
+<h3 id="baseline-vs-mode-the-page"><a class="header" href="#baseline-vs-mode-the-page">Baseline vs mode: the page</a></h3>
+<p><code>nwdaf-mobility</code> (<code>20261114T224054Z</code>), in order:</p>
+<pre><code>smfd  22:51:49.821 PFCP Session Report Request: SEID=0x0001000000000002, seq=48, peer=10.10.5.190:8805
+amfd  22:51:49.824 Discovered NWDAF instance: d512e14f-ab5e-4720-8dfa-8d002efbc700 (valid for 3600s)
+amfd  22:51:49.825 NWDAF UE mobility: ue=imsi-999700000000001 predicted=(999-70, 0x000000020) confidence=75%
+amfd  22:51:49.910 NWDAF UE mobility: predicted cell 0x000000020 is served by gNB 0x2 (association 1)
+amfd  22:51:49.910 NWDAF UE mobility: last known cell 0x000000010 is served by gNB 0x1 (association 3)
+amfd  22:51:49.910 Paging sent to 2/2 gNB(s) predicted by NWDAF UE mobility in the registration area: 5G-S-TMSI=(1, 0, 0xf9cbf78d), attempt 1
+amfd  22:51:49.910 [demo:d440c-nwdaf-paging] Paging sent to 2/2 ue=imsi-999700000000001 scope=nwdaf-mobility targets=[gNB 0x2,gNB 0x1] attempt 1
+gNB A 22:51:49.911 [demo:d440c-nwdaf-paging] PAGING assistance: cells=[0x10,0x20] attempt 1/5 next-scope=changed
+gNB B 22:51:49.912 [demo:d440c-nwdaf-paging] PAGING assistance: cells=[0x10,0x20] attempt 1/5 next-scope=changed
+UE    22:51:50.533 Paged by cell 1 in RRC_IDLE: 5G-S-TMSI [00, 40, f9, cb, f7, 8d]
+amfd  22:51:50.534 [demo:d440c-nwdaf-paging] page answered ue=imsi-999700000000001 via gNB 0x2 attempt 1
+amfd  22:51:50.534 Service Request from CM-IDLE: UE 2 -&gt; 3, Service Accept in Initial Context Setup with 1 PDU session(s) (page answered, T3513 stopped)
+</code></pre>
+<p>gNB C logged no <code>PAGING from AMF</code> in this run. amfd’s metrics:</p>
+<pre><code>nextg_demo_enabled{demo="d440c-nwdaf-paging",mode="nwdaf-mobility"} 1
+amf_paging_nwdaf_hints_total{outcome="predicted"} 1
+amf_paging_nwdaf_hints_total{outcome="no_prediction"} 0
+amf_paging_nwdaf_hints_total{outcome="error"} 0
+amf_paging_nwdaf_hints_total{outcome="timeout"} 0
+amf_paging_nwdaf_hints_total{outcome="cap_full"} 0
+amf_paging_nwdaf_hints_total{outcome="late"} 0
+</code></pre>
+<p>The confidence is 75%, not 100%: nwdafd ingested the deploy UE’s registration
+in A, so its history out of A is one A -&gt; A and three A -&gt; B (see “EKS” above).
+The check’s own UE_MOBILITY GET, about 2 s before the downlink and for its own
+window, is corroboration only: <code>200</code>, one <code>locInfos</code> entry with
+<code>nrCellId "000000020"</code> and <code>"confidence":75</code>.</p>
+<p><code>registration-area</code> (<code>20261115T161809Z</code>), the baseline:</p>
+<pre><code>amfd  16:26:48.692 Paging sent to 3/3 gNB(s) serving the registration area: 5G-S-TMSI=(1, 0, 0x34361ad5), attempt 1
+amfd  16:26:48.692 [demo:d440c-nwdaf-paging] Paging sent to 3/3 ue=imsi-999700000000001 scope=registration-area targets=[gNB 0x1,gNB 0x2,gNB 0x3] attempt 1
+amfd  16:26:49.821 [demo:d440c-nwdaf-paging] page answered ue=imsi-999700000000001 via gNB 0x2 attempt 1
+</code></pre>
+<p>Demo off (<code>20261114T231812Z</code>): <code>Paging sent to 3/3 gNB(s) serving the registration area: ..., attempt 1</code> and <code>... (page answered, T3513 stopped)</code>,
+with no <code>[demo:</code> line, no <code>DEMO MODE ACTIVE</code> banner, no <code>NWDAF UE mobility</code>
+line, and neither <code>nextg_demo_enabled</code> nor <code>amf_paging_nwdaf_hints_total</code> in
+amfd’s metrics.</p>
+<p>Revert (<code>20261114T225452Z</code>): nwdafd’s knob is off, so its answer is 204 (the
+check’s GET: <code>204</code>). amfd counts <code>amf_paging_nwdaf_hints_total{outcome="no_prediction"} 1</code>
+and pages <code>3/3 ... scope=registration-area</code>. The success chain does not hold,
+as it must not.</p>
+<p><code>nwdaf-down</code> (<code>20261114T230643Z</code>): no nwdaf pod left at the downlink, so the
+NRF lists no NWDAF (<code>Found 0 matching NF instances for type NWDAF</code>):</p>
+<pre><code>amfd  23:15:18.815 NWDAF UE mobility: ue=imsi-999700000000001 no prediction (no NWDAF (NRF discovery found none, NWDAF_SBI_ADDR unset)); paging the registration area
+amfd  23:15:18.889 Paging sent to 3/3 gNB(s) serving the registration area: 5G-S-TMSI=(1, 0, 0x43f19b84), attempt 1
+</code></pre>
+<p><code>error</code> 1, and the PAGING went out 76 ms after the downlink report.</p>
+<p>Invalid (<code>20261115T163005Z</code>), amfd:</p>
+<pre><code>Error: demo config: unknown mode "bogus" for demo "d440c-nwdaf-paging" (known modes ["nwdaf-mobility", "registration-area"]) (UnknownMode { demo: "d440c-nwdaf-paging", mode: "bogus", known: ["nwdaf-mobility", "registration-area"] })
+</code></pre>
+<p>amfd sits in CrashLoopBackOff, and the three gNBs in <code>Init:Error</code> behind
+<code>wait-amf</code>.</p>
+<h3 id="the-seed-table"><a class="header" href="#the-seed-table">The seed table</a></h3>
+<p>The route model (<code>print_the_seed_table</code> in <code>tests/src/d440c_lap_route.rs</code>;
+seconds from UE start-up, A3 trigger 0.64 s), with the EKS run of the committed
+seed beside it. Only seed 464 ran on devtest1 EKS (historical); the other rows are the model only.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>seed</th><th>handovers</th><th>last handover (s)</th><th>dwell (s)</th><th>release (s)</th><th>idle</th><th>reselected (s)</th><th>predicted out of A</th></tr>
+</thead>
+<tbody>
+<tr><td>464, EKS (every arm that deployed)</td><td>9</td><td>207.5-207.6</td><td>-</td><td>236.5-237.8</td><td>A-&gt;B</td><td>270.0</td><td>B, 75%</td></tr>
+<tr><td>464</td><td>9</td><td>203</td><td>209-256</td><td>233</td><td>A-&gt;B</td><td>266</td><td>B 3/3</td></tr>
+<tr><td>0</td><td>9</td><td>201</td><td>206-251</td><td>228</td><td>A-&gt;B</td><td>260</td><td>B 3/3</td></tr>
+<tr><td>1</td><td>9</td><td>194</td><td>199-246</td><td>223</td><td>A-&gt;B</td><td>257</td><td>B 3/3</td></tr>
+<tr><td>2</td><td>9</td><td>197</td><td>203-250</td><td>227</td><td>A-&gt;B</td><td>261</td><td>B 3/3</td></tr>
+<tr><td>3</td><td>9</td><td>197</td><td>205-248</td><td>226</td><td>A-&gt;B</td><td>259</td><td>B 3/3</td></tr>
+<tr><td>4</td><td>9</td><td>199</td><td>206-252</td><td>229</td><td>A-&gt;B</td><td>262</td><td>B 3/3</td></tr>
+<tr><td>5</td><td>9</td><td>198</td><td>204-250</td><td>227</td><td>A-&gt;B</td><td>260</td><td>B 3/3</td></tr>
+<tr><td>6</td><td>9</td><td>198</td><td>205-248</td><td>226</td><td>A-&gt;B</td><td>258</td><td>B 3/3</td></tr>
+<tr><td>7</td><td>9</td><td>198</td><td>203-247</td><td>226</td><td>A-&gt;B</td><td>258</td><td>B 3/3</td></tr>
+<tr><td>8</td><td>9</td><td>197</td><td>201-248</td><td>225</td><td>A-&gt;B</td><td>258</td><td>B 3/3</td></tr>
+<tr><td>9</td><td>9</td><td>202</td><td>209-254</td><td>232</td><td>A-&gt;B</td><td>265</td><td>B 3/3</td></tr>
+<tr><td>10</td><td>9</td><td>195</td><td>202-245</td><td>224</td><td>A-&gt;B</td><td>256</td><td>B 3/3</td></tr>
+<tr><td>11</td><td>9</td><td>202</td><td>209-253</td><td>231</td><td>A-&gt;B</td><td>264</td><td>B 3/3</td></tr>
+<tr><td>12</td><td>9</td><td>199</td><td>207-253</td><td>229</td><td>A-&gt;B</td><td>262</td><td>B 3/3</td></tr>
+<tr><td>13</td><td>9</td><td>196</td><td>201-247</td><td>224</td><td>A-&gt;B</td><td>257</td><td>B 3/3</td></tr>
+<tr><td>14</td><td>9</td><td>202</td><td>209-258</td><td>233</td><td>A-&gt;B</td><td>267</td><td>B 3/3</td></tr>
+<tr><td>15</td><td>9</td><td>201</td><td>209-250</td><td>229</td><td>A-&gt;B</td><td>262</td><td>B 3/3</td></tr>
+<tr><td>16</td><td>9</td><td>197</td><td>203-252</td><td>228</td><td>A-&gt;B</td><td>263</td><td>B 3/3</td></tr>
+<tr><td>17</td><td>9</td><td>200</td><td>206-252</td><td>230</td><td>A-&gt;B</td><td>263</td><td>B 3/3</td></tr>
+<tr><td>18</td><td>9</td><td>200</td><td>206-250</td><td>229</td><td>A-&gt;B</td><td>261</td><td>B 3/3</td></tr>
+<tr><td>19</td><td>9</td><td>199</td><td>205-252</td><td>228</td><td>A-&gt;B</td><td>262</td><td>B 3/3</td></tr>
+<tr><td>20</td><td>9</td><td>201</td><td>208-252</td><td>230</td><td>A-&gt;B</td><td>263</td><td>B 3/3</td></tr>
+<tr><td>21</td><td>9</td><td>194</td><td>201-246</td><td>224</td><td>A-&gt;B</td><td>256</td><td>B 3/3</td></tr>
+<tr><td>22</td><td>9</td><td>194</td><td>199-246</td><td>223</td><td>A-&gt;B</td><td>256</td><td>B 3/3</td></tr>
+<tr><td>23</td><td>9</td><td>190</td><td>196-244</td><td>220</td><td>A-&gt;B</td><td>254</td><td>B 3/3</td></tr>
+<tr><td>24</td><td>9</td><td>200</td><td>206-255</td><td>230</td><td>A-&gt;B</td><td>264</td><td>B 3/3</td></tr>
+<tr><td>25</td><td>9</td><td>200</td><td>206-251</td><td>230</td><td>A-&gt;B</td><td>263</td><td>B 3/3</td></tr>
+<tr><td>26</td><td>9</td><td>198</td><td>205-252</td><td>228</td><td>A-&gt;B</td><td>261</td><td>B 3/3</td></tr>
+<tr><td>27</td><td>9</td><td>205</td><td>211-260</td><td>235</td><td>A-&gt;B</td><td>270</td><td>B 3/3</td></tr>
+<tr><td>28</td><td>9</td><td>204</td><td>210-261</td><td>235</td><td>A-&gt;B</td><td>270</td><td>B 3/3</td></tr>
+<tr><td>29</td><td>9</td><td>191</td><td>198-243</td><td>221</td><td>A-&gt;B</td><td>255</td><td>B 3/3</td></tr>
+<tr><td>30</td><td>9</td><td>205</td><td>211-258</td><td>234</td><td>A-&gt;B</td><td>267</td><td>B 3/3</td></tr>
+<tr><td>31</td><td>9</td><td>200</td><td>207-255</td><td>230</td><td>A-&gt;B</td><td>264</td><td>B 3/3</td></tr>
+</tbody>
+</table>
+</div>
+<p>On EKS the motion starts at 60.0 s, as on the committed route. The run’s
+times are 3-5 s after the model’s for seed 464: the model takes the instant a
+rule is met, while the run’s times are when the UE logs it (A3 reporting, the
+handover itself, <code>nr-cli ue-release</code>, Treselection). The release is at the
+dwell’s far point either way. The model predicts B 3/3 out of A; the run says
+75% because of the deploy UE’s extra A -&gt; A (above).</p>
+<h2 id="honesty-labels-and-limitations"><a class="header" href="#honesty-labels-and-limitations">Honesty labels and limitations</a></h2>
+<ul>
+<li><strong>Recommended Cells from NWDAF are a departure.</strong> TS 38.413 §9.3.1.71 says the
+Recommended Cells for Paging IE “is transparent to the 5GC”, and TS 23.502
+§4.2.3.3 has the AMF convey the RAN’s own recommendation. Here amfd fills it
+from the NWDAF prediction, and only in the demo build with the demo on.</li>
+<li><strong>The prediction is statistics, not a model.</strong> nwdafd counts first-order cell
+transitions over the AMF-reported cells. The laps make the transition out of A
+always A -&gt; B, so the prediction is B by construction: the demo shows the
+loop from analytics into paging, not prediction quality.</li>
+<li><strong>The route is seeded and committed before the check.</strong> The geometry claims
+above hold on all 33 checked seeds. The PR 5 table reports the committed
+seed’s run, with the other seeds beside it.</li>
+<li><strong>The gNB only logs the assistance.</strong> Each simulated gNB serves one cell, so
+the Recommended Cells cannot narrow its paging; it pages every served cell of
+the TAI list as before (§8.5.1.2).</li>
+<li><strong>The radio is the simulator’s.</strong> Levels are the negated distance in metres
+(<code>DistanceModel</code>), not a path-loss model.</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<h3 id="3gpp-specifications"><a class="header" href="#3gpp-specifications">3GPP specifications</a></h3>
+<ul>
+<li>TS 23.501 §5.4.3.1, <em>General</em> (paging strategy handling): “If NWDAF is deployed, the AMF may also use analytics (i.e. statistics or predictions) on the UE’s mobility as provided by NWDAF”; this is amfd’s base <code>nwdaf-mobility</code> strategy.</li>
+<li>TS 23.288 §6.7.2, <em>UE mobility analytics</em>: the analytics nwdafd serves; here a prediction from first-order cell-transition counts.</li>
+<li>TS 29.520 §4.3.2.2.2, <em>Request and get from NWDAF Analytics information</em>: amfd’s UE_MOBILITY query with <code>tgt-ue</code> <code>supis</code> and a future window; the answer is §5.1.6.2.10, <em>Type UeMobility</em>.</li>
+<li>TS 29.518 §5.3.2.2.2, <em>Creation of a subscription</em>, and §5.3.2.4.1, <em>General</em> (Notify), for the Location-Report event of §5.3.1.2: the history nwdafd counts (D441C).</li>
+<li>TS 29.518 §5.2.2.3.1, <em>N1N2MessageTransfer</em>: smfd’s request that starts the page.</li>
+<li>TS 29.510 §5.3.2.2, <em>NFDiscover</em>: amfd finds nwdafd at the NRF.</li>
+<li>TS 38.413 §8.5.1, <em>Paging</em>, with §9.3.1.69, <em>Assistance Data for Paging</em>, §9.3.1.70, <em>Assistance Data for Recommended Cells</em>, §9.3.1.71, <em>Recommended Cells for Paging</em>, and §9.3.1.72, <em>Paging Attempt Information</em>: what amfd sends and the gNB decodes. §9.3.1.71 says the IE “is transparent to the 5GC”, so amfd filling it from NWDAF is a labelled departure.</li>
+<li>TS 23.502 §4.2.3.3, <em>Network Triggered Service Request</em>: the AMF may transparently convey the RAN’s own recommended cells; here they come from NWDAF instead (the same departure).</li>
+<li>TS 38.413 §9.3.1.7, <em>NR CGI</em>: the gNB ID is the NR Cell Identity’s leftmost bits, which is how amfd maps the predicted cell to a gNB.</li>
+<li>TS 38.413 §10.2, <em>Transfer Syntax Error</em>: an Assistance Data for Paging IE that does not decode.</li>
+<li>TS 38.413 §8.4.1, <em>Handover Preparation</em>, and §8.4.3, <em>Handover Notification</em>: the laps’ nine N2 handovers.</li>
+<li>TS 38.413 §8.3.2, <em>UE Context Release Request (NG-RAN node initiated)</em>, and §8.3.3, <em>UE Context Release (AMF initiated)</em>: the release to CM-IDLE in A.</li>
+<li>TS 38.413 §8.6.1, <em>Initial UE Message</em>, and TS 24.501 §5.6.1, <em>Service request procedure</em>: the answer to the page through gNB B.</li>
+<li>TS 29.244 §6.3.5, <em>PFCP Session Report Procedure</em>: the downlink data report that starts it.</li>
+<li>TS 38.331 §5.5.4.4, <em>Event A3 (Neighbour becomes offset better than SpCell)</em>, and §5.5.5, <em>Measurement reporting</em>: the UE’s reports during the laps.</li>
+<li>TS 38.304 §5.2.4.6, <em>Intra-frequency and equal priority inter-frequency Cell Reselection criteria</em>: the R-criterion behind the idle reselection A -&gt; B.</li>
+</ul>
+<h3 id="tickets-and-pull-requests"><a class="header" href="#tickets-and-pull-requests">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#464; program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: NextgCoreLab/nextgsim#466 (D441C, UE_MOBILITY from AMF location events), NextgCoreLab/nextgsim#525 (<code>sim_route</code>, from #462), NextgCoreLab/nextgsim#541 (the UE’s measurement reports stopped after <code>reportAmount</code> (8) for its lifetime, so the UE stopped after eight handovers and never finished the laps; fixed by NextgCoreLab/nextgsim#542)</li>
+<li>Built by: NextgCoreLab/nextgcore#1456, NextgCoreLab/nextgcore#1466, NextgCoreLab/nextgcore#1469, NextgCoreLab/nextgcore#1496, NextgCoreLab/nextgsim#536, NextgCoreLab/nextgsim#539; later fixes to its code: NextgCoreLab/nextgcore#1507 (nextgcore#1504: amfd now reaches nwdafd and asks for a pure prediction), NextgCoreLab/nextgcore#1544 (nextgcore#1508: statistics are not a prediction)</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../demos/d440b-model-verify.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../demos/d441a-congestion-loop.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../demos/d440b-model-verify.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../demos/d441a-congestion-loop.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>
