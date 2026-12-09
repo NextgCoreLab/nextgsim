@@ -67,6 +67,11 @@ pub struct NgapPduSession {
     pub downlink_teid: u32,
     /// UPF transport layer address
     pub upf_address: std::net::IpAddr,
+    /// The DRBs set up for this session, as `(DRB identity, LCID)`, from the
+    /// RRCReconfiguration that established them; what a release of the session's
+    /// resources releases (TS 38.331 §5.3.5.6.4, nextgsim #605). Empty until the
+    /// DRB reconfiguration is handed to RRC.
+    pub drbs: Vec<(u8, u8)>,
 }
 
 /// Access-Stratum security context established at Initial Context Setup
@@ -318,6 +323,7 @@ mod tests {
             uplink_teid: 0x12345678,
             downlink_teid: 0x87654321,
             upf_address: "10.0.0.1".parse().unwrap(),
+            drbs: Vec::new(),
             up_security_policy: UpSecurityPolicy::locally_configured_default(),
             up_security: DrbSecurityDecision::default(),
         };

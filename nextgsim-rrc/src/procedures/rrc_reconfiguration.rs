@@ -1049,6 +1049,60 @@ pub fn build_multi_drb_reconfiguration_params(
     })
 }
 
+/// Build an RRCReconfiguration that releases DRBs (TS 38.331 §5.3.5.6.4), each
+/// `(drb_id, lcid)` with its RLC bearer (`rlc-BearerToReleaseList`,
+/// §5.3.5.5.3), as a gNB does when the AMF releases a PDU session's resources
+/// (TS 38.413 §8.2.2.2) (nextgsim #605).
+///
+/// The PDU sessions are not named: the UE knows each DRB's from its
+/// `sdap-Config` at setup, and indicates the release of a session's user plane
+/// to its NAS once the session's last DRB goes (§5.3.5.6.1). Between 1 and
+/// maxDRB (29) bearers.
+pub fn build_drb_release_reconfiguration_params(
+    rrc_transaction_id: u8,
+    bearers: &[(u8, u8)],
+) -> Result<RrcReconfigurationParams, RrcReconfigurationError> {
+    if bearers.is_empty() || bearers.len() > 29 {
+        return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+            "a DRB release names 1 to 29 DRBs, not {}",
+            bearers.len()
+        )));
+    }
+    let rbc = RadioBearerConfig {
+        extensions: Default::default(),
+        srb_to_add_mod_list: None,
+        srb3_to_release: None,
+        drb_to_add_mod_list: None,
+        drb_to_release_list: Some(DRB_ToReleaseList(
+            bearers
+                .iter()
+                .map(|&(drb_id, _)| DRB_Identity(drb_id))
+                .collect(),
+        )),
+        security_config: None,
+    };
+    let mut cgc = build_multi_drb_cell_group_config(&[]);
+    cgc.rlc_bearer_to_release_list = Some(CellGroupConfigRlc_BearerToReleaseList(
+        bearers
+            .iter()
+            .map(|&(_, lcid)| LogicalChannelIdentity(lcid))
+            .collect(),
+    ));
+    Ok(RrcReconfigurationParams {
+        rrc_transaction_id,
+        radio_bearer_config: Some(encode_rrc(&rbc)?),
+        secondary_cell_group: None,
+        master_cell_group: Some(encode_rrc(&cgc)?),
+        full_config: false,
+        master_key_update: None,
+        meas_config: None,
+        ntn_config: None,
+        sl_config: None,
+        sl_l2_relay_ue_config: None,
+        sl_l2_remote_ue_config: None,
+    })
+}
+
 /// Whether a DRB's PDCP entity integrity-protects user data
 /// (TS 38.331 `PDCP-Config.drb.integrityProtection`, TS 33.501 §6.6.1).
 ///
@@ -1365,6 +1419,36 @@ mod tests {
             default_drb: false,
             integrity_protection: DrbIntegrityProtection::Disabled,
         }
+    }
+
+    /// #605: a DRB release names the DRBs and their RLC bearers and adds
+    /// nothing, and it decodes back through the RRCReconfiguration codec.
+    #[test]
+    fn a_drb_release_names_the_drbs_and_their_rlc_bearers_605() {
+        let params =
+            build_drb_release_reconfiguration_params(2, &[(1, 4), (17, 20)]).expect("two DRBs");
+        let data =
+            decode_rrc_reconfiguration(&encode_rrc_reconfiguration(&params).expect("encode"))
+                .expect("decode");
+        assert_eq!(data.rrc_transaction_id, 2);
+        let rbc: RadioBearerConfig =
+            decode_rrc(&data.radio_bearer_config.expect("a RadioBearerConfig")).expect("decode");
+        assert_eq!(
+            rbc.drb_to_release_list.map(|l| l.0),
+            Some(vec![DRB_Identity(1), DRB_Identity(17)])
+        );
+        assert!(rbc.drb_to_add_mod_list.is_none(), "nothing is added");
+        let cgc: CellGroupConfig =
+            decode_rrc(&data.master_cell_group.expect("a CellGroupConfig")).expect("decode");
+        assert_eq!(
+            cgc.rlc_bearer_to_release_list.map(|l| l.0),
+            Some(vec![LogicalChannelIdentity(4), LogicalChannelIdentity(20)])
+        );
+        assert!(cgc.rlc_bearer_to_add_mod_list.is_none());
+
+        assert!(build_drb_release_reconfiguration_params(0, &[]).is_err());
+        let thirty: Vec<(u8, u8)> = (1..=30).map(|d| (d, 3)).collect();
+        assert!(build_drb_release_reconfiguration_params(0, &thirty).is_err());
     }
 
     /// The equivalence that lets the pre-SDAP golden byte vectors go on testing the

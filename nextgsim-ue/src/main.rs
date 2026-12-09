@@ -835,6 +835,16 @@ impl UeApp {
                             )
                             .await;
                         }
+                        NasMessage::UserPlaneIndication { psi, established } => {
+                            // TS 24.501 §5.6.1.1 NOTE 1 (#605): the TUN forwarder
+                            // learns the change from the ready PSIs published at the
+                            // top of the loop.
+                            info!(
+                                "PSI {psi}: user plane {} (lower layers)",
+                                if established { "established" } else { "released" }
+                            );
+                            orch.on_user_plane_indication(psi, established);
+                        }
                         NasMessage::RrcEstablishmentFailure => {
                             warn!("RRC establishment failure");
                             // A lower-layer failure before the service request

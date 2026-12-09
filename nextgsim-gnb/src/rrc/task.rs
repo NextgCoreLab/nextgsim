@@ -7765,6 +7765,74 @@ mod tests {
         });
     }
 
+    /// **#605 review**, TS 38.331 §5.3.5.6.4: the DRB release the NGAP task sends
+    /// for a PDU SESSION RESOURCE RELEASE COMMAND rides the same
+    /// `RrcReconfiguration` message as the DRB setup, and reaches the UE alone.
+    /// The SCell and conditional-handover configurations that follow a setup
+    /// are once per UE, and the setup spent them, so the release drags neither
+    /// along. Pinned with both configured: setup, SCell, CHO, then the release
+    /// and nothing after it.
+    ///
+    /// REVERT-VERIFIED: with the SCell configuration not once per UE, this fails
+    /// at "the release alone"; likewise with the CHO configuration.
+    #[test]
+    fn a_drb_release_after_a_setup_reaches_the_ue_alone_605() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_release_reconfiguration_params, encode_rrc_reconfiguration,
+        };
+        let mut config = test_config();
+        config.scell_phys_cell_id = Some(42);
+        config.conditional_handover = true;
+        config.reselection.intra_freq_neighbours =
+            vec![nextgsim_common::config::IntraFreqNeighbourConfig {
+                phys_cell_id: 43,
+                q_offset_db: 0,
+            }];
+        // This arm forwards the PDU as it is: any bytes stand in for the setup.
+        let setup = vec![0xAA, 0x55];
+        let release = encode_rrc_reconfiguration(
+            &build_drb_release_reconfiguration_params(2, &[(1, 4)]).expect("build"),
+        )
+        .expect("encode");
+        let (task_base, _app_rx, _ngap_rx, rrc_tx_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        let (tx, rx) = tokio::sync::mpsc::channel::<TaskMessage<RrcMessage>>(4);
+        drop(rrc_tx_rx);
+
+        let sent = run_async(async {
+            establish_pending_setup(&mut task, 7).await;
+            while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+            for pdu in [&setup[..], &release[..]] {
+                tx.send(TaskMessage::Message(RrcMessage::RrcReconfiguration {
+                    ue_id: 7,
+                    pdu: OctetString::from_slice(pdu),
+                }))
+                .await
+                .expect("queued");
+            }
+            tx.send(TaskMessage::Shutdown).await.expect("queued");
+            drop(tx);
+            task.run(rx).await;
+            let mut sent = Vec::new();
+            while let Some((channel, pdu)) = try_take_downlink_rrc(&mut rls_rx, 7) {
+                assert_eq!(channel, RrcChannel::DlDcch);
+                sent.push(pdu.data().to_vec());
+            }
+            sent
+        });
+
+        assert_eq!(sent.first(), Some(&setup), "the setup first: {sent:02x?}");
+        assert_eq!(
+            sent.last(),
+            Some(&release),
+            "the release alone, last: {sent:02x?}"
+        );
+        assert_eq!(sent.len(), 4, "setup, SCell, CHO, release: {sent:02x?}");
+        assert_eq!(sent[1][0], SIM_RECONFIGURATION_WITH_SCELL);
+        assert_eq!(sent[2][0], SIM_RECONFIGURATION_WITH_CHO);
+    }
+
     /// An offset TS 38.331 does not allow must be refused, and must NOT consume the
     /// once-per-UE mark -- a corrected configuration on a later UE has to be tried.
     #[test]

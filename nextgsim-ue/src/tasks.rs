@@ -353,6 +353,18 @@ pub enum NasMessage {
     RrcEstablishmentFailure,
     /// Radio link failure (from RRC)
     RadioLinkFailure,
+    /// The user-plane resources of one PDU session were established or released
+    /// (from RRC; TS 24.501 §5.6.1.1 NOTE 1, nextgsim #605). RRC sends it when a
+    /// reconfiguration gives the session its first DRB (TS 38.331 §5.3.5.6.5) or
+    /// leaves it with none (§5.3.5.6.1). The end of the whole connection is
+    /// `RrcConnectionRelease` or `RadioLinkFailure` instead, with no per-session
+    /// indication.
+    UserPlaneIndication {
+        /// PDU session ID
+        psi: u8,
+        /// Established (`true`) or released (`false`)
+        established: bool,
+    },
     /// Paging indication (from RRC): the RRC layer received a PCCH `Paging`
     /// message (TS 38.331 §5.3.2.2) whose `PagingRecord` matched this UE's own
     /// 5G-S-TMSI, so the UE shall start the MT service request procedure

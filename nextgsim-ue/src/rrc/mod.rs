@@ -63,6 +63,7 @@
 pub mod broadcast_log;
 pub mod cell_selection;
 pub mod conditional_handover;
+pub mod drb_sessions;
 pub mod handover;
 pub mod inactive;
 pub mod measurement;
