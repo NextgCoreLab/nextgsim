@@ -429,7 +429,7 @@ impl UeApp {
     ) {
         use nextgsim_nas::ies::ie1::ServiceType;
         use nextgsim_nas::ies::RegistrationType;
-        use nextgsim_ue::nas::mm::{CmState, MmOrchestrator, MmUeIdentity};
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
         use nextgsim_ue::nas::sm::{SmOrchestrator, SmSessionParams};
         use nextgsim_ue::rrc::cell_selection::{parse_configured_plmn, Plmn, PlmnSelector};
 
@@ -790,11 +790,19 @@ impl UeApp {
                         }
                         NasMessage::RrcConnectionSetup => {
                             info!("RRC connection setup complete");
-                            orch.state_mut().switch_cm_state(CmState::Connected);
+                            orch.on_rrc_connection_setup();
                         }
-                        NasMessage::RrcConnectionRelease | NasMessage::RadioLinkFailure => {
+                        NasMessage::RrcConnectionResumed => {
+                            info!("RRC connection resumed");
+                            orch.on_rrc_connection_resumed();
+                        }
+                        NasMessage::RrcConnectionRelease
+                        | NasMessage::RrcConnectionSuspended
+                        | NasMessage::RadioLinkFailure => {
                             if matches!(msg, NasMessage::RadioLinkFailure) {
                                 warn!("Radio link failure");
+                            } else if matches!(msg, NasMessage::RrcConnectionSuspended) {
+                                info!("RRC connection suspended");
                             } else {
                                 info!("RRC connection released");
                             }
@@ -803,10 +811,14 @@ impl UeApp {
                             // §5.5.2.3.2, issue #265).
                             // A radio link failure also arms the §5.5.1.3.2 f)
                             // recovery update on the next camp (#372).
-                            let outs = if matches!(msg, NasMessage::RadioLinkFailure) {
-                                orch.on_radio_link_failure()
-                            } else {
-                                orch.on_nas_signalling_connection_released()
+                            // A suspend keeps the secure exchange for the resume
+                            // (TS 24.501 §5.3.1.4, #603).
+                            let outs = match msg {
+                                NasMessage::RadioLinkFailure => orch.on_radio_link_failure(),
+                                NasMessage::RrcConnectionSuspended => {
+                                    orch.on_rrc_connection_suspended()
+                                }
+                                _ => orch.on_nas_signalling_connection_released(),
                             };
                             process_mm_outputs(
                                 outs,

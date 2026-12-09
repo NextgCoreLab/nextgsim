@@ -627,14 +627,37 @@ pub struct MmOrchestrator {
     /// CURRENT NAS signalling connection (TS 24.501 §4.4.4.2, nextgsim #286).
     ///
     /// Distinct from `sec.is_active()`, which survives CM-IDLE: a UE that
-    /// holds a security context and opens a new connection with a Service
-    /// Request has no secure exchange on that connection until a message passes
-    /// its integrity check. Until then the §4.4.4.2 allow-list applies, which is
-    /// what lets a new AMF incarnation that knows nothing of the UE reject it
-    /// with an unprotected SERVICE REJECT #9 (§5.6.1.5). Treating the stored
-    /// context as an established exchange made the UE discard that reject and
-    /// sit out T3517 instead of re-registering.
+    /// holds a security context and opens a new connection with an initial NAS
+    /// message has no secure exchange on that connection until the AMF
+    /// re-establishes it (§4.4.2.5): with a downlink message that is integrity
+    /// protected AND ciphered under the current context and passes the integrity
+    /// check (a)), or with a security mode control procedure (b)). Until then:
+    /// - an unprotected downlink message is processed only if it is on the
+    ///   §4.4.4.2 allow-list, which is what lets a new AMF incarnation that
+    ///   knows nothing of the UE reject it with an unprotected SERVICE REJECT #9
+    ///   (§5.6.1.5). Treating the stored context as an established exchange made
+    ///   the UE discard that reject and sit out T3517 instead of re-registering.
+    ///   (An integrity-protected, unciphered message that passes its check is
+    ///   not gated by the allow-list.)
+    /// - uplink messages are integrity protected but not ciphered: §4.4.5
+    ///   starts ciphering when the secure exchange is established on the
+    ///   connection (#603).
+    ///
+    /// An RRC suspend does not end the N1 NAS signalling connection
+    /// (§5.3.1.4), so the exchange is set aside in
+    /// [`Self::suspended_secure_exchange`] and comes back with the resume.
     secure_exchange: bool,
+    /// The secure exchange of an N1 NAS signalling connection whose RRC
+    /// connection is suspended (RRC_INACTIVE, #603 review M1). TS 24.501
+    /// §5.3.1.4: the UE stays in 5GMM-CONNECTED mode with RRC inactive
+    /// indication, and §4.4.5 has it "send all NAS messages ciphered until the
+    /// N1 NAS signalling connection is released". nextgsim's NAS treats the
+    /// suspend as a release (CM-IDLE), so the exchange is kept here and only a
+    /// successful RRC resume of that connection restores it
+    /// ([`Self::on_rrc_connection_resumed`]). A release, a lower-layer failure,
+    /// a failed resume or a new RRC connection (the resume fell back to a setup)
+    /// drops it: that is a new connection with no exchange yet.
+    suspended_secure_exchange: bool,
     /// The PDU sessions whose user-plane resources are not established (#288,
     /// #601), as a PDU session status bitmap (TS 24.501 §9.11.3.44, bit n = PSI
     /// n). TS 24.501
@@ -869,6 +892,7 @@ impl MmOrchestrator {
             timers: NasTimerManager::new(),
             sec: NasSecurityContext::new_3gpp(),
             secure_exchange: false,
+            suspended_secure_exchange: false,
             up_down: 0,
             up_backoff: [UpBackoff::default(); 16],
             sr_uplink_data_status: None,
@@ -1860,7 +1884,7 @@ impl MmOrchestrator {
                 if self.pending_reg_type != RegistrationType::EmergencyRegistration {
                     info!("T3510 expired: releasing the NAS signalling connection locally");
                     self.state.switch_cm_state(CmState::Idle);
-                    self.secure_exchange = false;
+                    self.forget_secure_exchange();
                     outs.push(MmOutput::ReleaseConnectionLocally);
                 }
                 outs.extend(self.abnormal_registration_failure());
@@ -2017,7 +2041,7 @@ impl MmOrchestrator {
         // procedure": the connection the request opened from 5GMM-IDLE
         info!("T3517 expired on a request from 5GMM-IDLE: releasing the NAS signalling connection locally");
         self.state.switch_cm_state(CmState::Idle);
-        self.secure_exchange = false;
+        self.forget_secure_exchange();
         vec![MmOutput::ReleaseConnectionLocally]
     }
 
@@ -4597,6 +4621,9 @@ impl MmOrchestrator {
     /// and so is a de-registration (§5.5.2.2.6 a), #606). A registration in
     /// progress is left to T3510.
     pub fn on_rrc_establishment_failure(&mut self) {
+        // A resume that failed (T319, a reject, an RRCResume the UE could not
+        // apply) ends the suspended connection (#603 review M1).
+        self.suspended_secure_exchange = false;
         if self.abort_service_request("RRC connection establishment failed") {
             self.schedule_aborted_service_request_retry();
         }
@@ -4632,6 +4659,55 @@ impl MmOrchestrator {
         self.sr_abort_retry_at = Some(std::time::Instant::now() + wait);
     }
 
+    /// No secure exchange of NAS messages any more, on this connection or on a
+    /// suspended one (#603).
+    fn forget_secure_exchange(&mut self) {
+        self.secure_exchange = false;
+        self.suspended_secure_exchange = false;
+    }
+
+    /// The RRC connection was suspended (RRC_INACTIVE, TS 38.331 §5.3.8.3).
+    /// Handled as a release, as before, except that the secure exchange is
+    /// kept for the resume: the N1 NAS signalling connection survives the
+    /// suspend (TS 24.501 §5.3.1.4), and so does ciphering (§4.4.5). Clearing
+    /// it sent every non-initial uplink after the resume unciphered (#603
+    /// review M1). A suspend of a resumed-and-suspended connection (an RNA
+    /// update answered with another suspend) keeps it as well.
+    pub fn on_rrc_connection_suspended(&mut self) -> Vec<MmOutput> {
+        let exchange = self.secure_exchange || self.suspended_secure_exchange;
+        let outs = self.on_nas_signalling_connection_released();
+        self.suspended_secure_exchange = exchange;
+        outs
+    }
+
+    /// The suspended RRC connection was resumed (TS 38.331 §5.3.13.4): the UE
+    /// is CM-CONNECTED on the same N1 NAS signalling connection, with the
+    /// secure exchange it had before the suspend (#603 review M1).
+    pub fn on_rrc_connection_resumed(&mut self) {
+        self.state.switch_cm_state(CmState::Connected);
+        if std::mem::take(&mut self.suspended_secure_exchange) {
+            self.secure_exchange = true;
+        }
+        debug!(
+            "RRC connection resumed: secure exchange {}",
+            if self.secure_exchange {
+                "kept"
+            } else {
+                "not established"
+            }
+        );
+    }
+
+    /// An RRC connection was set up (TS 38.331 §5.3.3) or re-established
+    /// (§5.3.7): the UE is CM-CONNECTED. A setup is a new connection, so a
+    /// suspended exchange does not carry over to it (a resume that fell back to
+    /// a setup, §5.3.13.5); a re-establishment keeps the connection, and its
+    /// exchange, as it is.
+    pub fn on_rrc_connection_setup(&mut self) {
+        self.state.switch_cm_state(CmState::Connected);
+        self.suspended_secure_exchange = false;
+    }
+
     /// The NAS signalling connection was released (RRC release or radio link
     /// failure): the UE is CM-IDLE. Starts the initial registration a
     /// network-initiated de-registration deferred to this point
@@ -4649,7 +4725,7 @@ impl MmOrchestrator {
             self.schedule_aborted_service_request_retry();
         }
         // A secure exchange belongs to one connection (§4.4.4.2).
-        self.secure_exchange = false;
+        self.forget_secure_exchange();
         // So do the user-plane resources, of every session (#288, #601).
         if self.state.is_registered() {
             self.up_down = self.active_pdu_sessions;
@@ -4774,7 +4850,16 @@ impl MmOrchestrator {
             return Vec::new();
         }
         self.sec.update_downlink_count(&count);
-        self.secure_exchange = true;
+        // TS 24.501 §4.4.2.5 a): the AMF re-establishes the secure exchange on
+        // this connection "by replying with a NAS message that is integrity
+        // protected and ciphered" under the current context. An integrity
+        // protected message that is not ciphered does not establish it, so the
+        // UE keeps the uplink unciphered (§4.4.5, #603). Only here, after the
+        // MAC and COUNT checks: a forged or replayed ciphered message must not
+        // start ciphering.
+        if sht.is_ciphered() {
+            self.secure_exchange = true;
+        }
 
         let mut plain = payload.to_vec();
         if sht.is_ciphered() {
@@ -5183,13 +5268,27 @@ impl MmOrchestrator {
     // Uplink NAS protection (TS 24.501 Section 4.4)
     // ========================================================================
 
-    /// Protect an uplink plain NAS message when the security context is
-    /// active (integrity protected + ciphered); pass through otherwise.
+    /// Protect a non-initial uplink plain NAS message with the current 5G NAS
+    /// security context, if one is active; pass it through otherwise.
+    ///
+    /// TS 24.501 §4.4.5: "The UE shall start the ciphering and deciphering of
+    /// NAS messages when the secure exchange of NAS messages has been
+    /// established for an N1 NAS signalling connection". So the message is
+    /// integrity protected and ciphered (security header type 2) once the
+    /// secure exchange is established on the current connection, and only
+    /// integrity protected (type 1) before that: for example a T3521
+    /// retransmission on the connection the DEREGISTRATION REQUEST opened,
+    /// before any downlink message (#603), which used to go out ciphered as soon
+    /// as a context was active. Integrity protection stays on while the context
+    /// exists (TS 33.501 §6.4.3.2), and §5.4.2.5 applies the same rules to a
+    /// SECURITY MODE REJECT under the context in use before the command.
     pub fn protect_if_active(&mut self, plain: Vec<u8>) -> Vec<u8> {
-        if self.sec.is_active() {
+        if !self.sec.is_active() {
+            plain
+        } else if self.secure_exchange {
             self.protect_uplink(plain, SecurityHeaderType::IntegrityProtectedAndCiphered)
         } else {
-            plain
+            self.protect_uplink(plain, SecurityHeaderType::IntegrityProtected)
         }
     }
 
@@ -11270,6 +11369,324 @@ mod tests {
         assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER);
     }
 
+    /// A registered UE with an active context whose NAS signalling connection was
+    /// released, so the secure exchange of the old connection is gone (#603).
+    fn registered_ue_after_release_603() -> MmOrchestrator {
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_nas_signalling_connection_released();
+        assert!(orch.state().is_idle());
+        assert!(orch.security_context().is_active(), "the context survives");
+        orch
+    }
+
+    /// A 5GMM STATUS from the network, protected under `orch`'s context with
+    /// downlink SQN `sqn`: ciphered (security header type 2) when `ciphered`,
+    /// otherwise integrity protected only (type 1). The orchestrator hands it on
+    /// as not handled, so it only shows what the security header does.
+    fn network_status_603(orch: &MmOrchestrator, sqn: u8, ciphered: bool) -> Vec<u8> {
+        let mut plain = Vec::new();
+        FiveGMmStatus::new(MmCause::MessageTypeNonExistent).encode(&mut plain);
+        if ciphered {
+            return protect_downlink(orch, &plain, sqn);
+        }
+        let sec = orch.security_context();
+        let count = sec.estimate_downlink_count(sqn);
+        let mac = compute_nas_mac(
+            sec.integrity_algorithm(),
+            sec.keys().knas_int().unwrap(),
+            &count,
+            NasDirection::Downlink,
+            sqn,
+            &plain,
+        );
+        let mut out = vec![0x7E, u8::from(SecurityHeaderType::IntegrityProtected)];
+        out.extend_from_slice(&mac);
+        out.push(sqn);
+        out.extend_from_slice(&plain);
+        out
+    }
+
+    /// The next T3521 retransmission (expiry `n`): its security header type and
+    /// its payload, deciphered when the header says it is ciphered.
+    fn t3521_retransmission_603(orch: &mut MmOrchestrator, n: u32) -> (u8, Vec<u8>) {
+        let count = *orch.security_context().uplink_count();
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3521, true, n));
+        let pdu = first_sent_pdu(&outs).to_vec();
+        opened_uplink(orch, &pdu, count)
+    }
+
+    /// **#603**, TS 24.501 §4.4.5: "The UE shall start the ciphering and
+    /// deciphering of NAS messages when the secure exchange of NAS messages has
+    /// been established for an N1 NAS signalling connection". The
+    /// DEREGISTRATION REQUEST from 5GMM-IDLE opens a new connection (type 1,
+    /// #600). T3521 expires before the AMF has sent anything on it, so the
+    /// retransmission on that connection is integrity protected and NOT
+    /// ciphered. Once a ciphered downlink message passes its integrity check
+    /// (§4.4.2.5 a)), the next retransmission is ciphered.
+    ///
+    /// REVERT-VERIFIED: with `protect_if_active` ciphering whenever a context is
+    /// active, this fails at "before the secure exchange".
+    #[test]
+    fn a_retransmission_before_the_secure_exchange_is_not_ciphered_603() {
+        let mut orch = registered_ue_after_release_603();
+        let pdu = first_sent_pdu(&orch.start_deregistration(false)).to_vec();
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "the initial DEREGISTRATION REQUEST (#600)"
+        );
+        // The RRC connection the request opened is up (main.rs, RrcConnectionSetup).
+        orch.state_mut().switch_cm_state(CmState::Connected);
+
+        let (sht, plain) = t3521_retransmission_603(&mut orch, 1);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "before the secure exchange: integrity protected, not ciphered"
+        );
+        assert_eq!(
+            &plain[..3],
+            &DEREG_REQUEST_HEADER,
+            "the message is in clear"
+        );
+
+        let status = network_status_603(&orch, 2, true);
+        assert!(matches!(
+            orch.handle_downlink(&status)[..],
+            [MmOutput::NotHandled(_)]
+        ));
+        let (sht, plain) = t3521_retransmission_603(&mut orch, 2);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered),
+            "after a ciphered downlink: ciphered"
+        );
+        assert_eq!(
+            &plain[..3],
+            &DEREG_REQUEST_HEADER,
+            "deciphers to the request"
+        );
+    }
+
+    /// **#603**, TS 24.501 §4.4.2.5 a): from 5GMM-IDLE the AMF re-establishes
+    /// the secure exchange "by replying with a NAS message that is integrity
+    /// protected and ciphered". A downlink message that is integrity protected
+    /// but not ciphered does not establish it, so the uplink stays unciphered
+    /// until one that is ciphered arrives. (Whether the UE should process such a
+    /// message before the exchange at all is §4.4.4.2's question; this test
+    /// does not assert it.)
+    ///
+    /// REVERT-VERIFIED: with every integrity-checked downlink establishing the
+    /// exchange, this fails at "after an integrity-only downlink".
+    #[test]
+    fn an_integrity_only_downlink_does_not_start_ciphering_603() {
+        let mut orch = registered_ue_after_release_603();
+        orch.start_deregistration(false);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+
+        let status = network_status_603(&orch, 2, false);
+        orch.handle_downlink(&status);
+        let (sht, _) = t3521_retransmission_603(&mut orch, 1);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "after an integrity-only downlink: not ciphered"
+        );
+
+        let status = network_status_603(&orch, 3, true);
+        orch.handle_downlink(&status);
+        let (sht, plain) = t3521_retransmission_603(&mut orch, 2);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered),
+            "after a ciphered downlink: ciphered"
+        );
+        assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER);
+    }
+
+    /// **#603**, TS 24.501 §4.4.2.5 b): a security mode control procedure on
+    /// the new connection establishes the secure exchange too, so what the UE
+    /// sends after the SECURITY MODE COMPLETE is ciphered under the new context.
+    ///
+    /// REVERT-VERIFIED: without `secure_exchange = true` on an accepted SECURITY
+    /// MODE COMMAND, this fails at "after the security mode control procedure".
+    #[test]
+    fn a_security_mode_command_on_the_connection_starts_ciphering_603() {
+        let mut orch = registered_ue_after_release_603();
+        let pdu = first_sent_pdu(
+            &orch.start_registration(RegistrationType::MobilityRegistrationUpdating),
+        )
+        .to_vec();
+        assert_eq!(pdu[1], u8::from(SecurityHeaderType::IntegrityProtected));
+        orch.state_mut().switch_cm_state(CmState::Connected);
+
+        let smc = build_protected_smc(&orch, 2, 2, None);
+        let complete = first_sent_pdu(&orch.handle_downlink(&smc)).to_vec();
+        assert_eq!(complete[1], 0x04, "SECURITY MODE COMPLETE, new context");
+
+        let mut status = Vec::new();
+        FiveGMmStatus::new(MmCause::MessageTypeNonExistent).encode(&mut status);
+        let count = *orch.security_context().uplink_count();
+        let pdu = orch.protect_if_active(status.clone());
+        let (sht, plain) = opened_uplink(&orch, &pdu, count);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered),
+            "after the security mode control procedure: ciphered"
+        );
+        assert_eq!(plain, status);
+    }
+
+    /// **#603** (review m2), TS 24.501 §4.4.2.5 a), §4.4.4.2: only a ciphered
+    /// downlink that passes its integrity check AND is not a replay establishes
+    /// the secure exchange. One with a corrupted MAC, and one replayed from the
+    /// earlier connection, leave the T3521 retransmission unciphered; a fresh
+    /// one then ciphers it, so the test is not vacuous.
+    ///
+    /// REVERT-VERIFIED: with the exchange set before the MAC and COUNT checks,
+    /// this fails at "a bad MAC".
+    #[test]
+    fn a_forged_or_replayed_ciphered_downlink_does_not_start_ciphering_603() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        // A ciphered downlink on the first connection, kept for the replay.
+        let old = network_status_603(&orch, 2, true);
+        orch.handle_downlink(&old);
+        orch.on_nas_signalling_connection_released();
+        orch.start_deregistration(false);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+
+        let mut forged = network_status_603(&orch, 3, true);
+        forged[2] ^= 0xFF;
+        orch.handle_downlink(&forged);
+        let (sht, _) = t3521_retransmission_603(&mut orch, 1);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "a bad MAC does not establish the exchange"
+        );
+
+        orch.handle_downlink(&old);
+        let (sht, _) = t3521_retransmission_603(&mut orch, 2);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "a replay does not establish the exchange"
+        );
+
+        let fresh = network_status_603(&orch, 3, true);
+        orch.handle_downlink(&fresh);
+        let (sht, plain) = t3521_retransmission_603(&mut orch, 3);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered),
+            "a fresh ciphered downlink does"
+        );
+        assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER);
+    }
+
+    /// The security header type of a 5GMM STATUS `orch` would send now, and
+    /// the message it deciphers to (#603).
+    fn status_uplink_603(orch: &mut MmOrchestrator) -> (u8, Vec<u8>) {
+        let mut status = Vec::new();
+        FiveGMmStatus::new(MmCause::MessageTypeNonExistent).encode(&mut status);
+        let count = *orch.security_context().uplink_count();
+        let pdu = orch.protect_if_active(status.clone());
+        let (sht, plain) = opened_uplink(orch, &pdu, count);
+        assert_eq!(plain, status, "the uplink carries the 5GMM STATUS");
+        (sht, plain)
+    }
+
+    /// **#603** (review M1), TS 24.501 §5.3.1.4, §4.4.5: an RRC suspend does
+    /// not end the N1 NAS signalling connection, so after the resume the UE
+    /// still ciphers: a 5GMM STATUS and a REGISTRATION REQUEST from CM-CONNECTED
+    /// go out with security header type 2, as before the suspend. Also after a
+    /// second suspend before any downlink (an RNA update answered with another
+    /// suspend). Before, the suspend cleared the exchange like a release did,
+    /// and the uplink after the resume went out unciphered.
+    ///
+    /// REVERT-VERIFIED: with the suspend handled as a release (the exchange
+    /// cleared), this fails at "after the resume"; without the second-suspend
+    /// carry-over, at "after a second suspend".
+    #[test]
+    fn the_uplink_stays_ciphered_across_an_rrc_suspend_and_resume_603() {
+        let ciphered = u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered);
+        let mut orch = registered_ue_in(CmState::Connected);
+        assert_eq!(status_uplink_603(&mut orch).0, ciphered, "precondition");
+
+        orch.on_rrc_connection_suspended();
+        assert!(orch.state().is_idle(), "the suspend is handled as before");
+        orch.on_rrc_connection_resumed();
+        assert!(!orch.state().is_idle());
+        assert_eq!(status_uplink_603(&mut orch).0, ciphered, "after the resume");
+
+        let count = *orch.security_context().uplink_count();
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        let (sht, _) = opened_uplink(&orch, first_sent_pdu(&outs), count);
+        assert_eq!(sht, ciphered, "the REGISTRATION REQUEST from CM-CONNECTED");
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_rrc_connection_suspended();
+        orch.on_rrc_connection_suspended();
+        orch.on_rrc_connection_resumed();
+        assert_eq!(
+            status_uplink_603(&mut orch).0,
+            ciphered,
+            "after a second suspend"
+        );
+    }
+
+    /// **#603** (review M1): the exchange kept for a suspended connection goes
+    /// with that connection. A release, a radio link failure, a failed resume
+    /// or a new RRC connection (the resume fell back to a setup) all leave the
+    /// next connection unciphered until the AMF re-establishes the exchange
+    /// (§4.4.2.5). The positive control: an RRC re-establishment, which keeps
+    /// the connection, keeps it ciphered.
+    ///
+    /// REVERT-VERIFIED: with the kept exchange outliving the suspended
+    /// connection, this fails at each ending.
+    #[test]
+    fn a_suspended_exchange_does_not_outlive_its_connection_603() {
+        let ciphered = u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered);
+        let integrity = u8::from(SecurityHeaderType::IntegrityProtected);
+        type Ending = fn(&mut MmOrchestrator);
+        let endings: [(&str, Ending); 4] = [
+            ("a release", |o| {
+                o.on_nas_signalling_connection_released();
+            }),
+            ("a radio link failure", |o| {
+                o.on_radio_link_failure();
+            }),
+            ("a failed resume", |o| o.on_rrc_establishment_failure()),
+            ("a resume that fell back to a setup", |o| {
+                o.on_rrc_connection_setup()
+            }),
+        ];
+        for (ending, end) in endings {
+            let mut orch = registered_ue_in(CmState::Connected);
+            orch.on_rrc_connection_suspended();
+            end(&mut orch);
+            // Not even a resume indication brings it back now: it went with its
+            // connection.
+            orch.on_rrc_connection_resumed();
+            assert_eq!(status_uplink_603(&mut orch).0, integrity, "{ending}");
+            // Nor does the next connection have it.
+            orch.on_rrc_connection_setup();
+            assert_eq!(
+                status_uplink_603(&mut orch).0,
+                integrity,
+                "{ending}, then a setup"
+            );
+        }
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_rrc_connection_setup();
+        assert_eq!(
+            status_uplink_603(&mut orch).0,
+            ciphered,
+            "an RRC re-establishment keeps the connection and its exchange"
+        );
+    }
+
     /// A registered UE in `cm` that started a normal de-registration for `cause`
     /// and waits for the DEREGISTRATION ACCEPT (#606). The next downlink COUNT
     /// is 2.
@@ -12778,9 +13195,18 @@ mod tests {
         let all = uplink_data_status(psis).unwrap();
         assert_eq!(orch.uplink_ready_psis() & all, all, "precondition: up");
         orch.on_nas_signalling_connection_released();
-        orch.state_mut().switch_cm_state(CmState::Connected);
+        reconnected_601(&mut orch);
         assert_eq!(orch.uplink_ready_psis() & all, 0, "the user plane went");
         orch
+    }
+
+    /// CM-CONNECTED again, on a new NAS signalling connection the AMF has
+    /// answered. The initial NAS message that opened it and the AMF's ciphered
+    /// reply, which established the secure exchange on it (TS 24.501 §4.4.2.5
+    /// a)), are not modelled, so the uplink is ciphered (§4.4.5, #603).
+    fn reconnected_601(orch: &mut MmOrchestrator) {
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        orch.secure_exchange = true;
     }
 
     fn psi_bits_601(psis: &[u8]) -> u16 {
@@ -12903,7 +13329,7 @@ mod tests {
         accept_service_request_601(&mut orch, Some(0), 4);
         assert_eq!(orch.uplink_ready_psis() & psi1, psi1);
         orch.on_nas_signalling_connection_released();
-        orch.state_mut().switch_cm_state(CmState::Connected);
+        reconnected_601(&mut orch);
         let outs = orch.uplink_pending(Some(1));
         assert!(sent_service_request_601(&orch, &outs).is_some());
         accept_service_request_601(&mut orch, Some(psi1), 5);

@@ -342,6 +342,13 @@ pub enum NasMessage {
     RrcConnectionSetup,
     /// RRC connection release (from RRC)
     RrcConnectionRelease,
+    /// The RRC connection was suspended to RRC_INACTIVE (from RRC, TS 38.331
+    /// §5.3.8.3). The N1 NAS signalling connection survives it (TS 24.501
+    /// §5.3.1.4), so NAS keeps its secure exchange for the resume (#603).
+    RrcConnectionSuspended,
+    /// The suspended RRC connection was resumed (from RRC, TS 38.331
+    /// §5.3.13.4): the same N1 NAS signalling connection, not a new one (#603).
+    RrcConnectionResumed,
     /// RRC establishment failure (from RRC)
     RrcEstablishmentFailure,
     /// Radio link failure (from RRC)
