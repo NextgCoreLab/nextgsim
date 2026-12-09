@@ -37,7 +37,7 @@ sequenceDiagram
   gNB-->>CLI: inventory + counters + latency
 ```
 
-### Components
+### Components in the flow
 
 | Piece | Where | What it does |
 |---|---|---|
@@ -102,6 +102,28 @@ The demo follows the #458 convention. Both gates are off by default.
   - a `d440b-model-verify` block in a gNB built without `model-registry` fails
     with `DemoConfigError::UnknownKey`.
 
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| Reference model | nextgsim `tools/d440b-model/` (`make_reference_model.py`) | Plays the OAM role: writes `nwdaf-trajectory-cv.onnx` and its manifest; `--check` proves the committed files are what it writes | base |
+| Manifest checks and registry | nextgsim `nextgsim-ai` (`manifest.rs`, `registry.rs` `SharedModelRegistry::register_verified`) | sha256, opset, input and output signature, golden vectors; registers only a model that passes | feature `nextgsim-ai/model-registry`, forwarded by the gNB's `model-registry` |
+| Serving counters | nextgsim `nextgsim-nwdaf` (`serving.rs`) | Counts each trajectory prediction by the method that produced it, with p50/p99 latency | feature `nextgsim-nwdaf/model-registry` |
+| gNB | nextgsim `nextgsim-gnb` (NWDAF task, App task) | Verifies the model at `nwdaf_model_path`, serves one prediction per recorded UE measurement while the demo is active, answers `nwdaf-status` | feature `model-registry` (built with `6g`); `nwdaf_enabled: true` and `nwdaf_model_path`; `demo.d440b-model-verify.enabled` and `mode` (`verify`, `fallback`) |
+| UE | nextgsim `nextgsim-ue` | Its RLS heartbeats are the UE measurements the gNB serves predictions on | base |
+| Demo runtime | nextgsim `nextgsim-demo` | The banner, `nextg_demo_enabled`, and the audited runtime switch | base |
+| nr-cli | nextgsim `nextgsim-cli` | `nwdaf-status`, `demo d440b-model-verify show` / `set mode=`, `demo metrics` | base |
+| ONNX Runtime | external `libonnxruntime.so.1.23.2`, pinned by version and sha256 (`scripts/fetch-onnxruntime.sh`, CI job `model-verify`) | Runs the golden vectors and the model | base; `ORT_DYLIB_PATH`; without it the model is refused as `runtime unavailable` |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d440b-model-verify`; used for the historical devtest1 runs) | nextgcore | The `d440b-model` ConfigMap, the gNB demo block, `build-gnb-image.sh` and `scenario.sh` | demo harness |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| File drop (OAM → gNB; stands in for OAM) | ML model training in OAM, inference in the NG-RAN node | TS 38.300 §16.20.2 |
+| File drop (OAM → gNB; stands in for OAM) | ML model loading: the manifest and its checks are this simulator's choice | TS 28.105 §6.4.1.1 (loading is out of scope) |
+| CLI (nr-cli → gNB; local, not 3GPP) | `nwdaf-status`: an inventory entry shaped like the MLModel IOC | TS 28.105 §7.2a.2.1 (shape only, not conformant) |
+
 ## How to run it
 
 ### Unit and runtime tests
@@ -141,6 +163,8 @@ ORT_DYLIB_PATH=/path/to/libonnxruntime.so.1.23.2 \
 
 ### EKS
 
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
 The overlay is `deploy/eks/overlays/demo-d440b-model-verify/` in nextgcore
 (nextgcore#1427). It adds the pinned model and manifest as the `d440b-model`
 ConfigMap, mounted read-only at `/opt/nextgsim/models` in the gNB, and turns on
@@ -168,8 +192,10 @@ namespace afterwards. The scenario's assertions are proved non-vacuous by
 
 ## Results
 
-All of the output below is copied from the devtest1 runs of 2026-11-11, with
-the core images at `cab375953734-6g` and the gNB/UE at
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
+All of the output below is copied from the devtest1 EKS (historical) runs of
+2026-11-11, with the core images at `cab375953734-6g` and the gNB/UE at
 `demo-d440b-model-verify-7179cc1c7237`. That is nextgsim 7179cc1, the #504
 head; its d440b code is identical to the merge commit 817bdcf. The overlay was
 at nextgcore `ee4942d9`. Run directories:
@@ -295,3 +321,15 @@ passed.
 - `ort` 2.0.0-rc.11 marks its library slot initialised even after a failed
   load. The runtime probe therefore runs once per process and caches the
   result, and a process whose runtime failed never touches `ort` again.
+
+## References
+
+### 3GPP specifications
+- TS 38.300 §16.20.2, *Principles*: "AI/ML algorithms and models are out of 3GPP scope", and one supported scenario has "AI/ML Model Training ... located in the OAM and AI/ML Model Inference ... located in the NG-RAN node"; the reference model's file drop stands in for that OAM side.
+- TS 28.105 §6.4.1, *ML model loading* (§6.4.1.1): "The way for loading the ML model is not in scope of the present document", so the manifest and its checks are this simulator's implementation choice.
+- TS 28.105 §7.2a.2.1, *MLModel*: the IOC whose `mLModelId`, `mLModelVersion`, `aIMLInferenceName` and `mLTrainingType` the `nwdaf-status` inventory entry is shaped after; the entry is not conformant.
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#463; program anchor NextgCoreLab/nextgsim#458
+- Enablers: none; this demo is itself the enabler of the `onnx` arms of NextgCoreLab/nextgsim#462 and NextgCoreLab/nextgsim#467
+- Built by: NextgCoreLab/nextgsim#504, NextgCoreLab/nextgsim#565 (`set mode=` runs the startup per-mode checks, #537), NextgCoreLab/nextgsim#510 (this page's EKS results), NextgCoreLab/nextgcore#1427

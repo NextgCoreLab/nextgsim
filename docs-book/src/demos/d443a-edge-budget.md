@@ -39,15 +39,15 @@ sequenceDiagram
 - **nextgcore**
   - upfd: UN6DM (STAMP Session-Sender) and QFQM (QMP).
   - smfd:
-    - N6 delay measurement by configuration (#1502);
-    - QOS_MON exposure (#1390);
+    - N6 delay measurement by configuration (nextgcore#1502);
+    - QOS_MON exposure (nextgcore#1390);
     - with the demo on, the labelled `n6Delays` member in QOS_MON.
   - eesd:
     - the QOS_MON consumer;
     - `measured-budget` ranking with a deadline of 15 ms (EES local policy);
     - the labelled `achievableLatency`;
     - a 404 when no EAS fits;
-    - the token-less notify is admitted on its path token (#1525).
+    - the token-less notify is admitted on its path token (nextgcore#1525).
 - **nextgsim**
   - `nr-she-eas`, three EAS sidecars: EDGE-3 registration, the STAMP reflector and the job listener.
   - The UE's EEC client: EDGE-1 registration with `easSelReqInd`, then the job on the first `discoveredEas`, or on-device on a 404.
@@ -57,11 +57,43 @@ sequenceDiagram
 **Toggles (nextgsim#458):**
 - Cargo features `demo-d443a-edge-budget` on eesd, smfd, nextgsim-she and nextgsim-ue, plus the `demo:` block with key `d443a-edge-budget`.
 - Modes `measured-budget | static`. An unknown mode fails startup.
-- On EKS, eesd and smfd switch by config plus restart. The UE switches at runtime with `nr-cli <ue> demo d443a-edge-budget set mode=...` (audited). The UE's mode changes only the `mode=` it logs and reports in its JOB lines: the ranking is eesd's.
+- In the devtest1 EKS runs (historical), eesd and smfd switched by config plus restart. The UE switches at runtime with `nr-cli <ue> demo d443a-edge-budget set mode=...` (audited). The UE's mode changes only the `mode=` it logs and reports in its JOB lines: the ranking is eesd's.
+
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| eesd | nextgcore `nextgcore-eesd` | The EES: subscribes to QOS_MON at smfd, ranks the matching EASes on `rtDelays[0] + 2·N6 + ceil(reqComp/avlComp)` (`measured-budget`) or on `maxRespTime` (`static`), filters on the 15 ms local-policy deadline, answers 404 when no EAS fits, and serves `/metrics` | feature `demo-d443a-edge-budget`; `demo.d443a-edge-budget.enabled`; `ees.edge_budget` (`smf_uri`, `deadline_ms`) |
+| smfd | nextgcore `nextgcore-smfd` | Provisions N6 delay measurement over the N4 association (nextgcore#1502), provisions per-QoS-flow QoS monitoring for a QOS_MON subscription (nextgcore#1390), and, with the demo on, adds `vendorSpecific-032473.n6Delays` to each QOS_MON notification | base; `smf.n6_delay_measurement`; feature `demo-d443a-edge-budget` and `demo.d443a-edge-budget.enabled` for `n6Delays` |
+| upfd | nextgcore `nextgcore-upfd` | UN6DM: STAMP Session-Sender toward the three EAS endpoints, N6DR Node Reports. QFQM: QMP on the monitored flow, Session Reports. `--nat-exclude` keeps the UE's own address toward dn | base; `--n6-delay-measurement`, `--qos-flow-monitoring`, `--nat-exclude` (or `UPF_N6_DELAY_MEASUREMENT`, `UPF_QOS_FLOW_MONITORING`, `UPF_NAT_EXCLUDE`); all off by default |
+| amfd | nextgcore `nextgcore-amfd` | Relays smfd's N1N2MessageTransfer, which carries the N2 QoS Monitoring Request, to the gNB | base |
+| nrfd | nextgcore `nextgcore-nrfd` | Issues the EASes' and the EEC's `eees-*` tokens against the labelled stand-in EES profile, and eesd's 5GC token as an AF (oauth2 arm) | base |
+| gNB | nextgsim `nextgsim-gnb` | Answers the UPF's QMP on N3 for the flow the SMF asked it to monitor, and states its RAN delay | base; `qos_monitoring.enabled`, `qos_monitoring.ran_dl_delay_ms` / `ran_ul_delay_ms` (off by default) |
+| EAS sidecar | nextgsim `nextgsim-she` (`nr-she-eas`) | Three EASes: EDGE-3 registration, the KPI merge-patch on SIGUSR1, the RFC 8762 STAMP reflector and the job listener | feature `demo-d443a-edge-budget`; refuses to start unless `demo.d443a-edge-budget.enabled`; `ees.nf_instance_id` |
+| UE EEC client | nextgsim `nextgsim-ue` (with `nextgsim-she`) | EDGE-1 registration with `easSelReqInd` over the PDU session, then the job on the first `discoveredEas`, or on the device on a 404; `nr-cli <ue> she-offload` | feature `demo-d443a-edge-budget`; `demo.d443a-edge-budget.enabled`, `she_enabled`, an `eec:` block (`eec.ees_nf_instance_id`) |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d443a-edge-budget`; used for the historical devtest1 runs) | nextgcore | The EKS arms (`run-arms.sh`, `scenario.sh`, `analyze.py`) | demo harness |
+| Compose stack and check | nextgcore `docker/rust/docker-compose.demo-d443a.yml`; nextgsim `scripts/demo/d443a-check.sh` | The compose stack and its check | demo harness |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| EDGE-3 (EAS → eesd) | Eees_EASRegistration_Request; Eees_EASRegistration_Update (merge-patch of `svcKpi.avlComp`) | TS 29.558 §5.2.2.2, §5.2.2.3 |
+| EDGE-1 (UE EEC → eesd) | Eees_EECRegistration_Request with `easSelReqInd`; the EES selects from the matching EASes by local policy | TS 24.558 §5.2.2.2 |
+| Nsmf (eesd → smfd) | Nsmf_EventExposure_Subscribe, event QOS_MON, `anyUeInd`, PERIODIC | TS 29.508 §4.2.3.2 |
+| Nsmf (smfd → eesd) | Nsmf_EventExposure_Notify QOS_MON (`rtDelays`), plus the vendor-specific `n6Delays` member | TS 29.508 §4.2.2.2; TS 29.500 §6.6.3 |
+| N4 (smfd ↔ upfd) | Association Update with N6 Delay Measurement Control Information; Node Report (N6DR) | TS 29.244 §5.33.8.2, §5.33.8.3 |
+| N4 (smfd ↔ upfd) | Session Modification with QoS Monitoring per QoS flow Control Information; Session Report (QoS Monitoring Report) | TS 29.244 §5.24.4.1, §5.24.4.3 |
+| N11 (smfd → amfd) | Namf_Communication_N1N2MessageTransfer (N2 PDU Session Resource Modify Request Transfer) | TS 29.518 §5.2.2.3.1 |
+| N2 (amfd → gNB) | PDU Session Resource Modify, with the QoS Monitoring Request in the QoS Flow Level QoS Parameters | TS 38.413 §8.2.3, §9.3.1.12 |
+| N3 (upfd ↔ gNB) | QoS Monitoring Packet (QMP) in the PDU Session Container, and the gNB's answer | TS 38.415 §5.5.3.8 |
+| N6 (upfd → EAS) | STAMP test packets and their reflection | none (RFC 8762) |
 
 ## How to run it
 
 **EKS (devtest1, namespace nextg-demo):**
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
 
 ```bash
 CORE_SRC=<clean nextgcore> SIM_SRC=<clean nextgsim> \
@@ -69,7 +101,7 @@ CORE_SRC=<clean nextgcore> SIM_SRC=<clean nextgsim> \
 flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d443a-edge-budget measured-budget
 ```
 
-**Compose** (nextgcore's `docker/rust/docker-compose.demo-d443a.yml`, the same topology; nextgcore #2307 or later):
+**Compose** (nextgcore's `docker/rust/docker-compose.demo-d443a.yml`, the same topology; nextgcore#2307 or later):
 
 ```bash
 NEXTGCORE_DIR=<nextgcore checkout> NEXTGSIM_DIR=<nextgsim checkout> \
@@ -82,18 +114,20 @@ NEXTGCORE_DIR=<nextgcore checkout> NEXTGSIM_TAG=<sim tag> \
 - **Images:** `nextgcore-rust/<nf>:$NEXTGCORE_TAG` for the 11 NFs (the 6G profile's features, eesd and smfd with `demo-d443a-edge-budget`), `nextgsim-gnb:$NEXTGSIM_TAG`, and `nextgsim-ue:$NEXTGSIM_TAG` from nextgcore's `deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a` (nr-ue and nr-she-eas with `demo-d443a-edge-budget`, nr-cli). The tags default to `latest`.
 - **What `main` does, in order:**
   1. It asserts that the stack publishes no port and uses no host networking (`docker compose config`).
-  2. It runs nextgcore's `configs/demo-d443a/netem-preflight.sh` in an eas-local container (`compose run --no-deps`, before the stack is up). The preflight fails by name: "NET_ADMIN missing" or "sch_netem missing".
+  2. It runs nextgcore's `docker/rust/configs/demo-d443a/netem-preflight.sh` in an eas-local container (`compose run --no-deps`, before the stack is up). The preflight fails by name: "NET_ADMIN missing" or "sch_netem missing".
   3. It brings the stack up with eas-local on `--load 5`, and waits for the three EAS-REG lines, eesd's first QOS_MON and the EEC.
   4. It runs Acts 1 to 3 and the load act. Each act is asserted only on lines logged after the act began. Act 2 waits for a QOS_MON that carries the new delay before it sends jobs.
   5. On any exit, it captures every service's log (all 19) into `$DEMO_ARTEFACTS` (default `/tmp/demo-artefacts`) and tears the stack down (`D443A_KEEP=1` leaves it running). `preflight` tears down what `compose run` created, pass or fail.
 - **Mode:** the check asserts the measured-budget arm only. The compose file also takes `D443A_MODE=static`, but `d443a-check.sh main` then fails at Act 1 (`src=static`): that is its revert check. The check starts eas-local with `EAS_LOCAL_ARGS="--load 5"`, whatever the environment says.
-- **CI:** the `demo-d443a` job (schedule, or dispatch with `only_job=demo-d443a`) runs the same netem preflight on the runner first, before any build. It then builds the images from nextgcore pinned at `532b6a37` (#2307's merge) and this repository's HEAD, and runs `d443a-check.sh main`. It has not run yet.
+- **CI:** the `demo-d443a` job (schedule, or dispatch with `only_job=demo-d443a`) runs the same netem preflight on the runner first, before any build. It then builds the images from nextgcore pinned at `532b6a37` (nextgcore#2307's merge) and this repository's HEAD, and runs `d443a-check.sh main`. It has not run yet.
 
 ## Results
 
 Two sources:
 - **Compose**, the main arm on the merged mains (2026-12-07): one run in full, and the budgets of two more. It is the last subsection, [Compose: main on the merged mains](#compose-main-on-the-merged-mains).
-- **EKS**, every arm. Everything else in this section comes from it.
+- **devtest1 EKS (historical)**, every arm. Everything else in this section comes from it.
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
 
 Every EKS number and excerpt comes from **run 8** on devtest1 (namespace nextg-demo, one arm per hold of the EKS lock, torn down after each). The two exceptions are the oauth2 and no-upf-qos arms, which come from **run 10** (below). Run 8 is the first run with:
 - the revert arms;
@@ -102,14 +136,14 @@ Every EKS number and excerpt comes from **run 8** on devtest1 (namespace nextg-d
 - a netem-only Act 3;
 - the module record on both nodes.
 
-The analyzer is nextgcore PR #1555's `analyze.py`.
+The analyzer is nextgcore#1555's `analyze.py`.
 
 **Images** (new tags):
-- core NFs: `nextg/*:demo-d443a-edge-budget-f468351a73b3`. This is #1555's branch with nextgcore main (`d1028994`, #1581 included) merged in; the branch's own Rust change is doc comments in `edge_budget.rs`.
+- core NFs: `nextg/*:demo-d443a-edge-budget-f468351a73b3`. This is nextgcore#1555's branch with nextgcore main (`d1028994`, nextgcore#1581 included) merged in; the branch's own Rust change is doc comments in `edge_budget.rs`.
 - gnb, ue and nr-she-eas: `nextg/{gnb,ue}:demo-d443a-edge-budget-8eb6e19f5d37`, from nextgsim main `8eb6e19`. This page is docs only.
 
 **Run 10** reruns the two arms that power-cycle the UE, oauth2 and no-upf-qos. It used new images:
-- core: `nextg/*:demo-d443a-edge-budget-620372cc40ba`. This is #1555's branch with nextgcore main merged in, including #1669, the fix for nextgcore#1648: smfd's Namf requests now carry the NRF token.
+- core: `nextg/*:demo-d443a-edge-budget-620372cc40ba`. This is nextgcore#1555's branch with nextgcore main merged in, including nextgcore#1669, the fix for nextgcore#1648: smfd's Namf requests now carry the NRF token.
 - sim: `nextg/{gnb,ue}:demo-d443a-edge-budget-00394912afb8`, from nextgsim main `0039491`.
 
 Its harness, at `c8824872`, waits for the old UE pod to be gone before it captures anything, and records the UE pod at every snapshot. Without that, run 9's oauth2 arm (20261117T074344Z) read a terminating pod's log at the warm snapshot. Run 9 is superseded.
@@ -259,7 +293,7 @@ JOB job=11 eas=eas-local rtt=25 predicted=10 src=static-fallback deadline=15 mod
 
 ### oauth2: the same acts with SBI OAuth2 required (run 10)
 
-amfd and smfd run with `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` and CCA keys that the NRF trusts. eesd runs with `--nrf-uri` (#1581).
+amfd and smfd run with `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` and CCA keys that the NRF trusts. eesd runs with `--nrf-uri` (nextgcore#1581).
 
 **Enforcement.** A bare Subscribe at smfd is refused, and both NFs log that enforcement is on:
 ```
@@ -274,7 +308,7 @@ EES registered at the NRF as AF nfInstanceId 42255cd9-9d60-4e4d-ace4-2ad9db03abb
 [demo:d443a-edge-budget] Nsmf_EventExposure_Subscribe QOS_MON (anyUeInd, PERIODIC 2 s, QoSMonitoring) at http://smf.nextg-demo.svc.cluster.local:7777: 201 /nsmf-event-exposure/v1/subscriptions/a4a559fe-4fbf-408b-8020-be8efc29aabf
 ```
 
-**N1N2.** smfd's N1N2MessageTransfer carries its token since #1669, so it is accepted (`N1N2MessageTransfer (policy modification, ...) → 10.10.22.199:7777: status=200`). The NG-RAN then gets the QoS Monitoring Request, and 18 QOS_MON reports with n6Delays reach eesd before Act 1.
+**N1N2.** smfd's N1N2MessageTransfer carries its token since nextgcore#1669, so it is accepted (`N1N2MessageTransfer (policy modification, ...) → 10.10.22.199:7777: status=200`). The NG-RAN then gets the QoS Monitoring Request, and 18 QOS_MON reports with n6Delays reach eesd before Act 1.
 
 **The acts** match main's:
 - N6 is local 3, regional 4, cloud 21 ms.
@@ -297,7 +331,7 @@ Both are superseded.
 ### off: the demo-off arm
 
 The overlay's topology is deployed with no `demo:` block anywhere:
-- smfd still provisions N6 delay measurement, because #1502 is config only: `UPF 10.10.1.217:8805 accepted N6 Delay Measurement Control Information x1 (Association Update, TS 29.244 §5.33.8.2)`;
+- smfd still provisions N6 delay measurement, because nextgcore#1502 is config only: `UPF 10.10.1.217:8805 accepted N6 Delay Measurement Control Information x1 (Association Update, TS 29.244 §5.33.8.2)`;
 - no process logs a demo line, and smfd adds no `n6Delays`;
 - the UE answers `ERROR: Unknown command: she-offload`;
 - nr-she-eas refuses to start (rc=1): `nr-she-eas: /tmp/d443a/off.yaml: nr-she-eas runs only with demo d443a-edge-budget enabled (demo.enabled and demo.d443a-edge-budget.enabled)`.
@@ -328,7 +362,7 @@ Runs 1-7 (20261116T000159Z to 20261116T143326Z) are superseded, and nothing on t
 One run of `scripts/demo/d443a-check.sh main` on 2026-12-07, main arm only. **Result: PASS** (exit 0, `D443A compose: every act passed`), in 105 s wall clock, teardown included. Teardown left no container, volume or network of the project behind.
 
 **Source and images:**
-- nextgcore main `532b6a37` (#2307's merge) and nextgsim main `945143a` (#597's merge), with the check script of nextgsim#580.
+- nextgcore main `532b6a37` (nextgcore#2307's merge) and nextgsim main `945143a` (#597's merge), with the check script of nextgsim#580.
 - The binaries were built with Rust 1.95.0 on build-images.sh's features: the 6G profile's, plus `demo-d443a-edge-budget` on eesd and smfd. nr-ue and nr-she-eas were built with `demo-d443a-edge-budget`, and nr-gnb and nr-cli with the defaults. Release profile, with LTO off and 16 codegen units for build time.
 - The images are local and not published: `nextgcore-rust/<nf>:d443a-main`, `nextgsim-gnb:d443a-main` and `nextgsim-ue:d443a-main`. Each binary in them has the same sha256 as the build from those two commits.
 
@@ -388,7 +422,7 @@ EES-SEL ac=ac-d443a src=upf-n3+upf-n6 selected=[eas-regional] budget=[eas-local=
 
 In a third run, Act 2 ran at 29/13/46 (eas-local's N6 at 12 ms), and Act 3 at 23/25/58 with `n3_rt=15`, the first QOS_MON after the gNB netem, before 26 and 24. Both acts still gave their signal.
 
-**Earlier compose runs.** Runs on the unmerged branches needed nextgcore #2307 (a routable dn with no route off the host, the EAS healthcheck, the named netem preflight, the EES instance id) and nextgsim #597 (#596: the EES token target and the EEC's https NRF literal). No number on this page comes from them.
+**Earlier compose runs.** Runs on the unmerged branches needed nextgcore#2307 (a routable dn with no route off the host, the EAS healthcheck, the named netem preflight, the EES instance id) and nextgsim#597 (#596: the EES token target and the EEC's https NRF literal). No number on this page comes from them.
 
 ## Honesty labels and limitations
 
@@ -397,12 +431,12 @@ In a third run, Act 2 ran at 29/13/46 (eas-local's N6 at 12 ms), and Act 3 at 23
   - Base distances: local 4, regional 6, cloud 40 ms one way.
   - Act 2 sets eas-local's to 20 ms.
   - Act 3 adds 20 ms on all of the gNB's egress: N3 (GTP-U, so the QMP answers) and with it N2 and the radio link to the UE, which Act 3 does not depend on.
-  - On EKS the three EASes share the upf pod; without netem every N6 delay is about 1 ms.
-  - **On EKS, netem runs in the temporary nextg-demo pods only.** The anchor had said "netem is compose-only (needs NET_ADMIN)". What changed:
+  - In the Kubernetes overlay the three EASes share the upf pod; without netem, every N6 delay on devtest1 was about 1 ms.
+  - **In the Kubernetes overlay, netem runs in the temporary nextg-demo pods only.** The anchor had said "netem is compose-only (needs NET_ADMIN)". What changed:
     - the gNB's netem sidecar has NET_ADMIN only;
     - the EAS sidecar (`she-eas`, in the upf pod) runs as root, not privileged, with exactly NET_ADMIN (bridge, veths, tc), SYS_ADMIN (`ip netns` for the per-EAS namespaces), SETUID and SETGID (the drop to each EAS's uid): the set the operator approved on 2026-11-16, and analyze.py asserts it from the deployed pod spec in every arm;
-    - each nr-she-eas runs as a uid of its own (eas-local 65531, eas-regional 65532, eas-cloud 65533) with no capabilities. On EKS, each EAS makes its own 0700 key directory and its own JWK directory, and creates its CCA key there; the private key never leaves the pod, and no other EAS can read it (`eas_isolation`, from `scenario/eas-keys.txt`). Only the public JWKs go to the NRF. Compose differs: its EASes share one JWK directory (Compose JWK directory, below).
-  - **Kernel modules on the nodes.** A NET_ADMIN tc in a pod can make its node's kernel autoload a qdisc or classifier module, which outlives the namespace. The operator accepts that for sch_netem on devtest1. Both sidecars log, at start and before any tc, which of sch_netem, sch_prio and cls_u32 their node had loaded, and the node's name. Every arm records both (`modules_upf`, `modules_gnb` in meta.txt), and the Results table gives them. Limits of that record:
+    - each nr-she-eas runs as a uid of its own (eas-local 65531, eas-regional 65532, eas-cloud 65533) with no capabilities. In the Kubernetes overlay, each EAS makes its own 0700 key directory and its own JWK directory, and creates its CCA key there; the private key never leaves the pod, and no other EAS can read it (`eas_isolation`, from `scenario/eas-keys.txt`). Only the public JWKs go to the NRF. Compose differs: its EASes share one JWK directory (Compose JWK directory, below).
+  - **Kernel modules on the nodes.** A NET_ADMIN tc in a pod can make its node's kernel autoload a qdisc or classifier module, which outlives the namespace. The operator accepted that for sch_netem on devtest1. Both sidecars log, at start and before any tc, which of sch_netem, sch_prio and cls_u32 their node had loaded, and the node's name. Every arm records both (`modules_upf`, `modules_gnb` in meta.txt), and the Results table gives them. Limits of that record:
     - The demo uses netem only, so it cannot load sch_prio or cls_u32. Where the table shows them `loaded`, they were loaded before the run. Runs 1-7 used a prio qdisc and a u32 classifier for Act 3 on the gnb nodes ip-10-10-22-121 and ip-10-10-29-194, so those runs may have loaded them there. ip-10-10-13-23 had them too. The one fresh gnb node in run 8, ip-10-10-23-254, had none of the three. The operator's acceptance names sch_netem only.
     - The runs share nodes, one after another. A `loaded` sch_netem in a later arm can be an earlier arm's autoload. The first record of a node in these runs is the one that says whether the module was there before this demo touched it.
 - **Revert-arm faults are applied to the deployed overlay.** The demo-check deploys one overlay, so each revert arm's fault is set by `scenario.sh` before the act that needs it: an edited `ees-config` (no `smf_uri`), a QOS_MON subscription the scenario itself posts at smfd (wrong path token), `kubectl set env` on upfd (plus an upf and smf restart) or on the UE's EEC config init container. The oauth2 arm also restarts amfd, smfd and the gNB this way.
@@ -412,10 +446,30 @@ In a third run, Act 2 ran at 29/13/46 (eas-local's N6 at 12 ms), and Act 3 at 23
 - **Deadline.** The 15 ms deadline is EES local policy: `respTime` is a DurationSec and cannot carry 15 ms.
 - **STAMP security.** STAMP is unauthenticated, a TS 33.501 T.5 departure. The reflectors live on dn only, on port 8620 (on compose, dn has no route off the host: see Compose isolation below). The reflector refuses nonzero MBZ octets 24..44 and reflector ports, so that two reflectors cannot loop; refusing nonzero MBZ octets is itself a departure from RFC 8762's "ignored on receipt".
 - **Tokens.** The EASes and the EEC get NRF client-credential tokens, standing in for TS 33.558 / CAPIF. The EES is not an NRF NF type (TS 29.510; TS 23.558 §6.2), so a **labelled stand-in** EES profile (custom nfType `EES`) is registered at the NRF so that it issues `eees-*` tokens.
-- **Name resolution on EKS.** The UE's EEC is bound to its TUN and takes IP literals, so the ees and nrf ClusterIPs are resolved once at pod start, on the pod network.
-- **Compose isolation.** The compose file publishes no port, and its core network is `internal`. Its dn network cannot be: Docker's internal bridge drops every packet whose source or destination is outside the bridge's subnet, so the EASes' replies to the UEs (10.45.0.0/16) and their calls to core through the UPF never arrived (nextgcore #2307). dn is therefore a plain bridge with IP masquerade off and no IPv6. Its isolation is enforced by the containers, not by Docker: upfd and each EAS run `configs/demo-d443a/dn-isolate.sh` first, which deletes the IPv4 and IPv6 default routes, prohibits the bridge gateway 10.60.0.1, and exits if a route off the host or to the gateway remains. A root process with NET_ADMIN in those containers could add a route back. The EAS containers have `cap_drop: ALL` plus NET_ADMIN, SETUID and SETGID; their entrypoint uses them, then runs nr-she-eas as the EAS's own uid with no capabilities. upfd is privileged in any case.
-- **Compose JWK directory.** On compose the three EASes publish their public JWKs into one shared directory, the d443a_cca volume (sticky, mode 1777, set by `eas-entry.sh`), each as its own uid, and the NRF mounts the volume read-only as its trusted-key directory. In the second compose run, the directory was mode 1777 owned by root, and held one `<nfInstanceId>.jwk` per EAS, each owned by that EAS's uid (65531-65533). In the third run it also held the EEC's JWK (`6b1d7e3c-0000-4000-8000-0000000471ec.jwk`), owned by root: nr-ue runs as root in the ue container, and root there could replace any EAS's JWK, sticky bit or not (the EEC writes its JWK when its first job batch starts, so it is not there before Act 1). One EAS cannot replace another's JWK, but an EAS that starts first could take another's file name. Each EAS's private CCA key stays in its own container's `/tmp`, mode 0600, as its uid. On EKS each EAS publishes into a directory of its own.
+- **Name resolution in the Kubernetes overlay.** The UE's EEC is bound to its TUN and takes IP literals, so the ees and nrf ClusterIPs are resolved once at pod start, on the pod network.
+- **Compose isolation.** The compose file publishes no port, and its core network is `internal`. Its dn network cannot be: Docker's internal bridge drops every packet whose source or destination is outside the bridge's subnet, so the EASes' replies to the UEs (10.45.0.0/16) and their calls to core through the UPF never arrived (nextgcore#2307). dn is therefore a plain bridge with IP masquerade off and no IPv6. Its isolation is enforced by the containers, not by Docker: upfd and each EAS run `configs/demo-d443a/dn-isolate.sh` first, which deletes the IPv4 and IPv6 default routes, prohibits the bridge gateway 10.60.0.1, and exits if a route off the host or to the gateway remains. A root process with NET_ADMIN in those containers could add a route back. The EAS containers have `cap_drop: ALL` plus NET_ADMIN, SETUID and SETGID; their entrypoint uses them, then runs nr-she-eas as the EAS's own uid with no capabilities. upfd is privileged in any case.
+- **Compose JWK directory.** On compose the three EASes publish their public JWKs into one shared directory, the d443a_cca volume (sticky, mode 1777, set by `eas-entry.sh`), each as its own uid, and the NRF mounts the volume read-only as its trusted-key directory. In the second compose run, the directory was mode 1777 owned by root, and held one `<nfInstanceId>.jwk` per EAS, each owned by that EAS's uid (65531-65533). In the third run it also held the EEC's JWK (`6b1d7e3c-0000-4000-8000-0000000471ec.jwk`), owned by root: nr-ue runs as root in the ue container, and root there could replace any EAS's JWK, sticky bit or not (the EEC writes its JWK when its first job batch starts, so it is not there before Act 1). One EAS cannot replace another's JWK, but an EAS that starts first could take another's file name. Each EAS's private CCA key stays in its own container's `/tmp`, mode 0600, as its uid. In the Kubernetes overlay each EAS publishes into a directory of its own.
 - **Known gaps.**
-  - Outside the oauth2 arm, amfd and smfd run the dev SBI profile (no OAuth2 required), and eesd's Subscribe carries no token. The oauth2 arm (#1581, with nextgcore#1648 fixed by #1669) runs the same acts with OAuth2 required, and holds.
-  - Compose has run only locally, and only the main arm (the check's static-mode revert run aside, which fails at Act 1 by design). The static, restart-flip, gates, off, oauth2 and revert arms have run on EKS only. The CI job `demo-d443a` has not run yet.
+  - Outside the oauth2 arm, amfd and smfd run the dev SBI profile (no OAuth2 required), and eesd's Subscribe carries no token. The oauth2 arm (nextgcore#1581, with nextgcore#1648 fixed by nextgcore#1669) runs the same acts with OAuth2 required, and holds.
+  - Compose has run only locally, and only the main arm (the check's static-mode revert run aside, which fails at Act 1 by design). The static, restart-flip, gates, off, oauth2 and revert arms have run on devtest1 EKS (historical) only. The CI job `demo-d443a` has not run yet.
   - A SIGKILL'd eesd can orphan one QOS_MON subscription at smfd.
+
+## References
+
+### 3GPP specifications
+- TS 29.558 §5.2.2.2, *Eees_EASRegistration_Request*, and §5.2.2.3, *Eees_EASRegistration_Update*: each EAS's EDGE-3 registration, and eas-local's merge-patch of `svcKpi.avlComp` in the load act.
+- TS 24.558 §5.2.2.2, *Eees_EECRegistration_Request*: the UE's EEC registration with `easSelReqInd`. With the indication, the EES selects from the matching EASes "based on EES local policies", which is where the budget ranking and the deadline sit.
+- TS 29.508 §4.2.3.2, *Creating a new subscription*, and §4.2.2.2, *Notification about subscribed events*: eesd's QOS_MON subscription at smfd, and smfd's QOS_MON notifications with `rtDelays`.
+- TS 29.500 §6.6.3, *Vendor-specific extensions*: the `vendorSpecific-032473` member that carries `n6Delays` (smfd) and `achievableLatency` (eesd).
+- TS 23.501 §5.33.3.2, *Per QoS Flow per UE QoS Measurement*: the UE–PSA packet delay behind `rtDelays`.
+- TS 23.501 §5.8.2.23, *N6 Delay Measurement and Reporting*: the SMF triggers the N6 delay measurement from local configuration.
+- TS 29.244 §5.33.8.2, *Instructing the UPF to perform N6 delay measurements*, and §5.33.8.3, *N6 delay measurement information reporting*: smfd's Association Update and upfd's N6DR Node Reports.
+- TS 29.244 §5.24.4.1, *General*, and §5.24.4.3, *QoS Monitoring Reporting*, in §5.24.4, *Per QoS Flow Per UE QoS Monitoring*: the SRR that smfd installs for a QOS_MON subscription, and upfd's Session Reports.
+- TS 29.518 §5.2.2.3.1, *N1N2MessageTransfer*: smfd's request that carries the N2 QoS Monitoring Request to amfd.
+- TS 38.413 §8.2.3, *PDU Session Resource Modify*, and §9.3.1.12, *QoS Flow Level QoS Parameters*: the N2 leg whose QoS Monitoring Request asks the gNB to monitor the flow.
+- TS 38.415 §5.5.3.8, *QoS Monitoring Packet (QMP)*: the N3 probe that the gNB answers.
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#471; follow-ups NextgCoreLab/nextgsim#596 (the EES token target and the EEC's https NRF) and NextgCoreLab/nextgsim#580 (the compose run and the CI preflight); program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgcore#1389 (upfd GTP-U path, N6 delay and per-QoS-flow monitoring; built by NextgCoreLab/nextgcore#1417, NextgCoreLab/nextgcore#1429, NextgCoreLab/nextgcore#1451), NextgCoreLab/nextgcore#1390 (smfd QOS_MON exposure; built by NextgCoreLab/nextgcore#1468), NextgCoreLab/nextgcore#1502 (smfd N6 delay provisioning; built by NextgCoreLab/nextgcore#1503), NextgCoreLab/nextgcore#1455 (upfd `--nat-exclude`; built by NextgCoreLab/nextgcore#1463), NextgCoreLab/nextgsim#509 (the gNB's QMP; built by NextgCoreLab/nextgsim#519), NextgCoreLab/nextgcore#1540 (EndPoint has no port; fixed by NextgCoreLab/nextgcore#1578), NextgCoreLab/nextgcore#1648 (smfd's Namf requests carry the NRF token; fixed by NextgCoreLab/nextgcore#1669)
+- Built by: NextgCoreLab/nextgsim#555, NextgCoreLab/nextgsim#562, NextgCoreLab/nextgsim#578, NextgCoreLab/nextgsim#597, NextgCoreLab/nextgsim#598, NextgCoreLab/nextgcore#1523, NextgCoreLab/nextgcore#1552, NextgCoreLab/nextgcore#1555, NextgCoreLab/nextgcore#1581, NextgCoreLab/nextgcore#2307; later changes to its code: NextgCoreLab/nextgsim#582 (https toward the NRF for every NRF consumer, nextgcore#1617)

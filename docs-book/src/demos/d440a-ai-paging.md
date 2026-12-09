@@ -41,7 +41,7 @@ messages per mobile-terminated call, at the same reachability.
 
 ## How it works
 
-### Components
+### Components in the flow
 - **gNB** (`--features demo-d440a-ai-paging`):
   - The NWDAF task keeps each UE's heartbeat position history.
   - At release, the NGAP task asks it for a recommendation in the configured mode:
@@ -88,6 +88,36 @@ configs are generated from `config/demo-ai-paging/d440a-scenario.yaml` by
 - The harness releases it at `release_at_s` on whichever gNB serves it then.
 - At `page_at_s` the UPF pings it, so the SMF's N1N2MessageTransfer makes amfd page it.
 
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| gNB | nextgsim `nextgsim-gnb` (`nwdaf/d440a.rs`, `ngap/task.rs`) | At UE CONTEXT RELEASE the NGAP task asks the NWDAF task for a recommendation, resolves the predicted position to the nearest `paging_grid` gNB, and sends the IE in the UE CONTEXT RELEASE COMPLETE | feature `demo-d440a-ai-paging` (implies `6g`, `model-registry`); `demo.d440a-ai-paging.enabled` and `mode`; every mode but `page-all` also needs `nwdaf_enabled: true` and a `paging_grid` |
+| Predictors | nextgsim `nextgsim-nwdaf` (`constant_turn`, `predictor::least_squares_trajectory`) | The `ct` and `lsq` motion models the gNB's NWDAF task runs on the heartbeat positions | compiled with the gNB feature; picked by `mode` |
+| D440B model | nextgsim `tools/d440b-model/`, `nextgsim-ai` | The `onnx` arm's model (replay only, no live arm) | `mode: onnx` needs `d440b-model-verify` active in mode `verify` |
+| NGAP codec | nextgsim `nextgsim-ngap` (`procedures::ue_context_release`) | Encodes Information on Recommended Cells and RAN Nodes for Paging | base |
+| UE | nextgsim `nextgsim-ue` | Rides the seed's `sim_route`, reselects while idle, answers the page with a Service Request, and acts on PCCH only from its camped cell (#514) | base; `sim_route` in the UE config |
+| amfd | nextgcore `nextgcore-amfd` (`PagingStrategy::RecommendedFirst`) | Stores the IE at Release Complete, pages the recommended gNBs on attempt 1 and the registration area on every T3513 retransmission | base; `amf.paging.strategy: recommended-first` |
+| amfd demo layer | nextgcore `nextgcore-amfd` (`demo_d440a.rs`) | Accepts the gNB's five modes, forces `recommended-first`, adds the demo lines and `amf_paging_attempts_total{scope}` | feature `demo-d440a-ai-paging`; `demo.d440a-ai-paging.enabled` |
+| smfd, upfd | nextgcore `nextgcore-smfd`, `nextgcore-upfd` | Downlink data for the idle UE: the PFCP Session Report, then the N1N2MessageTransfer that starts the page | base |
+| nr-cli | nextgsim `nextgsim-cli` | `demo d440a-ai-paging show` / `set mode=`, and the harness's `ue-release` | base |
+| Compose harness | nextgsim `scripts/demo/d440a-check.sh` (CI job `demo-d440a`) | The six-gNB compose arms | demo harness |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d440a-ai-paging`; used for the historical devtest1 runs) | nextgcore (`analyze.py`) | The live arms, with `analyze.py` for the verdict | demo harness |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| N2 (gNB → amfd) | UE Context Release Request (NG-RAN node initiated), from the harness's `nr-cli ue-release` | TS 38.413 §8.3.2 |
+| N2 (amfd ↔ gNB) | UE Context Release (AMF initiated): the UE CONTEXT RELEASE COMPLETE carries Information on Recommended Cells and RAN Nodes for Paging | TS 38.413 §8.3.3; IE §9.3.1.100 (§9.3.1.71, §9.3.1.101) |
+| N2 (amfd → gNB) | Paging | TS 38.413 §8.5.1 |
+| N2 (gNB → amfd) | Initial UE Message (the Service Request that answers the page) | TS 38.413 §8.6.1 |
+| N1 (UE → amfd) | Service request | TS 24.501 §5.6.1 |
+| End to end (upfd → smfd → amfd → gNB → UE) | Network Triggered Service Request: the stored recommendation decides the (R)AN nodes paged first | TS 23.502 §4.2.3.3 |
+| N11 (smfd → amfd) | Namf_Communication_N1N2MessageTransfer, on downlink data | TS 29.518 §5.2.2.3.1 |
+| N4 (upfd → smfd) | PFCP Session Report (downlink data for the idle UE) | TS 29.244 §6.3.5 |
+| Uu (gNB → UE; RRC over RLS, simulated) | Paging monitored on the camped cell only | TS 38.304 §5.2.5 |
+
 ## How to run it
 
 ### Compose (nextgsim)
@@ -102,6 +132,9 @@ The nightly `demo-d440a` job runs seed 1 in every mode, plus both revert arms:
 Both must fail at `[amf] step 1/2 missing`. The dispatch input `d440a_seeds` runs all five seeds.
 
 ### EKS (devtest1)
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
 The overlay is nextgcore `deploy/eks/overlays/demo-d440a-ai-paging/`. It is
 ClusterIP only and publishes nothing. Its grid is generated from the configs
 above, with Service names in place of the compose addresses. The operator runs
@@ -182,8 +215,12 @@ This is one seed, so it is one data point per mode, not a rate. ct live also nam
 heartbeat jitter and real NGAP timing, which the replay does not model.
 
 ### Live, devtest1 EKS (seed 1)
-The operator authorized this run on 2026-11-18. It ran from nextgcore 5d5460fb
-(#1783) and nextgsim 88d6b9c (#584), under `flock /tmp/eks-nextg-demo.lock`,
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
+The operator authorized this devtest1 EKS (historical) run on 2026-11-18. It ran
+from nextgcore 5d5460fb (nextgcore#1783) and nextgsim 88d6b9c (#584), under
+`flock /tmp/eks-nextg-demo.lock`,
 one arm per hold. Every arm met its expectation, and every chain holds. The
 revert arm fails at `[amf] step 1/2` only.
 - Source: `/tmp/eks-val/demos/d440a-ai-paging/<arm>/latest/verdict.txt` and `scenario/result.txt`.
@@ -216,3 +253,22 @@ attempt 1.
 - **`onnx` is not ML.** The reference D440B model is a one-step constant-velocity graph (about 1 s ahead). Its row shows the verified loading path working, not a learned predictor. It has no live arm, because that would need the ONNX Runtime in the gNB image. Its replay row comes from the CI model-verify job.
 - **The replay does not model** amfd itself, NGAP round trips, connected-mode handovers, heartbeat jitter or T3513 delay. The live arms do, which is why their per-seed hit is recorded next to the replay's rather than compared against it.
 - **Families are not like-for-like.** A route that leaves coverage is redrawn within its own family. Compare modes within a family.
+
+## References
+
+### 3GPP specifications
+- TS 38.413 §8.3.2, *UE Context Release Request (NG-RAN node initiated)*: how the harness's `nr-cli ue-release` sends the UE to CM-IDLE.
+- TS 38.413 §8.3.3, *UE Context Release (AMF initiated)*: the UE CONTEXT RELEASE COMPLETE that carries the gNB's recommendation; its §8.3.3.2 has the AMF store the IE "if supported" and use it for subsequent paging.
+- TS 38.413 §9.3.1.100, *Information on Recommended Cells and RAN Nodes for Paging*, with §9.3.1.71, *Recommended Cells for Paging*, and §9.3.1.101, *Recommended RAN Nodes for Paging*: the IE the gNB encodes (serving cell and gNB first as visited, the predicted one after).
+- TS 38.413 §8.5.1, *Paging*, and §8.6.1, *Initial UE Message*: the page amfd sends, and the answer that comes back through whichever gNB the UE camps on.
+- TS 23.502 §4.2.3.3, *Network Triggered Service Request*: when the recommendation is available the AMF "shall take that information into account to determine the (R)AN nodes for paging"; this is amfd's base `recommended-first`.
+- TS 24.501 §5.6.1, *Service request procedure*: the UE's answer to the page.
+- TS 29.518 §5.2.2.3.1, *N1N2MessageTransfer*: smfd's request that makes amfd page the idle UE.
+- TS 29.244 §6.3.5, *PFCP Session Report Procedure*: upfd reports the downlink data for the idle UE to smfd.
+- TS 38.304 §5.2.5, *Camped Normally state*: the UE monitors the paging channel of the cell it camps on (the nextgsim#514 base fix).
+- TS 38.300 §16.20.2, *Principles*: "AI/ML algorithms and models are out of 3GPP scope"; the predictors are this simulator's own.
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#462; program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgsim#514 (an idle UE acts on PCCH only from its camped cell; fixed by NextgCoreLab/nextgsim#518), NextgCoreLab/nextgcore#1442 (amfd stores the IE and pages it first, `recommended-first`; built by NextgCoreLab/nextgcore#1448), NextgCoreLab/nextgsim#527 (the least-squares trajectory fit behind `lsq`, from #467), NextgCoreLab/nextgsim#463 (D440B verified model loading, the `onnx` arm)
+- Built by: NextgCoreLab/nextgsim#525, NextgCoreLab/nextgsim#535, NextgCoreLab/nextgsim#584, NextgCoreLab/nextgsim#565 (`set mode=` runs the startup per-mode checks, #537), NextgCoreLab/nextgsim#585 and NextgCoreLab/nextgsim#589 (this page), NextgCoreLab/nextgcore#1783

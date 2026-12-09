@@ -75,7 +75,7 @@ sequenceDiagram
    then pages exactly as before. The UE answers on B, and amfd logs the page
    answered via gNB 0x2 on attempt 1.
 
-### Components
+### Components in the flow
 
 | Piece | Where | What it does |
 |---|---|---|
@@ -169,6 +169,40 @@ key on): PAGING is byte-identical, amfd makes no NWDAF call, the gNB prints no
 assistance line, and there is no `nextg_demo_enabled` series. The gNB still
 decodes the IE (base NGAP), and logs nothing about it.
 
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| amfd (paging strategy) | nextgcore `nextgcore-amfd` (`nwdaf_mobility.rs`) | Asks nwdafd for the UE's mobility prediction off the paging pump, pages the predicted gNB and the last known cell's gNB on attempt 1, fails open to the whole area | base; `amf.paging.strategy: nwdaf-mobility` |
+| amfd (Paging Attempt Information) | nextgcore `nextgcore-amfd` | Count, intended number and next scope on every attempt of a staged strategy | base; any staged `amf.paging.strategy` |
+| amfd demo layer | nextgcore `nextgcore-amfd` (`demo_d440c.rs`) | The modes, the demo lines, and the Recommended Cells from the prediction | feature `demo-d440c-nwdaf-paging`; `demo.d440c-nwdaf-paging.enabled` and `mode` |
+| nwdafd | nextgcore `nextgcore-nwdafd` (`amf_mobility.rs`) | Subscribes to amfd's LOCATION_REPORT, keeps the cell history, answers UE_MOBILITY with the most frequent next cell | feature `amf-mobility`; `nwdaf.amf_mobility.enabled: true` (base knob, not the D441C demo block) |
+| nrfd | nextgcore `nextgcore-nrfd` | amfd discovers nwdafd; a scaled-down nwdafd is found missing (the `nwdaf-down` arm) | base |
+| smfd, upfd | nextgcore `nextgcore-smfd`, `nextgcore-upfd` | Downlink data for the idle UE: the PFCP Session Report, then the N1N2MessageTransfer | base |
+| gNBs A, B, C | nextgsim `nextgsim-gnb` (NGAP `handle_paging`) | The laps' N2 handovers; with the demo active, log the PAGING's Assistance Data for Paging (logged only) | feature `demo-d440c-nwdaf-paging` (implies `6g`); `demo.d440c-nwdaf-paging.enabled` and `mode` |
+| NGAP codec | nextgsim `nextgsim-ngap` (`procedures::paging`, `PagingData::assistance_data`) | Decodes Assistance Data for Paging | base |
+| UE | nextgsim `nextgsim-ue` | Rides the seeded lap route (`ue-lap.yaml`), sends the A3 reports, reselects A -> B while idle, answers the page | base; `sim_route` in the UE config |
+| Lap route | nextgsim `config/demo-nwdaf-paging/`, `tests/src/d440c_lap_route.rs` | Three gNB configs and the seed-464 route, checked against the channel model | demo harness |
+| Compose harness | nextgsim `scripts/demo/d440c-check.sh`, `scripts/demo/d440c.compose.yml` | The compose arms (wired, not yet run); the verdict comes from the overlay's `analyze.py` | demo harness |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d440c-nwdaf-paging`; used for the historical devtest1 runs) | nextgcore (`analyze.py`) | The arms, and `analyze.py`, which gives the verdict on both stacks | demo harness |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| Uu (UE → gNB; RRC over RLS, simulated) | Event A3 measurement reports that drive the laps' handovers | TS 38.331 §5.5.4.4, §5.5.5 |
+| N2 (gNB → amfd) | Handover Preparation and Handover Notification, nine times per run | TS 38.413 §8.4.1, §8.4.3 |
+| Namf (nwdafd ↔ amfd) | Subscribe and Notify for LOCATION_REPORT, the history nwdafd counts (D441C) | TS 29.518 §5.3.2.2.2, §5.3.2.4.1 (event in §5.3.1.2) |
+| N2 (gNB ↔ amfd) | UE Context Release Request (from `nr-cli ue-release`), then UE Context Release (AMF initiated) | TS 38.413 §8.3.2, §8.3.3 |
+| Uu (UE ↔ gNB; RRC over RLS, simulated) | Idle-mode cell reselection A -> B | TS 38.304 §5.2.4.6 |
+| N4 (upfd → smfd) | PFCP Session Report (downlink data) | TS 29.244 §6.3.5 |
+| N11 (smfd → amfd) | Namf_Communication_N1N2MessageTransfer | TS 29.518 §5.2.2.3.1 |
+| Nnrf (amfd → nrfd) | NFDiscover for an NWDAF | TS 29.510 §5.3.2.2 |
+| Nnwdaf (amfd → nwdafd) | Nnwdaf_AnalyticsInfo_Request, UE_MOBILITY with a future window (a prediction) | TS 29.520 §4.3.2.2.2; analytics TS 23.288 §6.7.2 |
+| (within amfd) | Paging strategy that uses NWDAF UE mobility analytics | TS 23.501 §5.4.3.1 |
+| N2 (amfd → gNB) | Paging with Assistance Data for Paging: Recommended Cells and Paging Attempt Information | TS 38.413 §8.5.1; IEs §9.3.1.69 to §9.3.1.72 |
+| N2 (gNB → amfd), N1 (UE → amfd) | Initial UE Message carrying the Service Request | TS 38.413 §8.6.1; TS 24.501 §5.6.1 |
+
 ## How to run it
 
 Both stacks run the same scenario, and nextgcore's
@@ -221,14 +255,19 @@ emits):
 The ticket's chain says `Paging sent to 1/1 ... targets=[gNB 0x2]`. As built,
 attempt 1 also pages the last known cell's gNB (A), so it is 2/2, and the
 Recommended Cells list A (visited, first) then B (predicted). The ticket's
-first step, an nwdafd log line for the 200, does not exist: nwdafd logs
+first step, an nwdafd log line for the 200, did not exist in the build these
+runs used: nwdafd logged
 `Analytics Info Query: /nnwdaf-analyticsinfo/v1/analytics` without the query
-string, and pcfd polls the same path every 10 s, so nwdafd's log cannot tell
+string, and pcfd polls the same path every 10 s, so nwdafd's log could not tell
 amfd's query apart (nextgcore#1494). amfd's `predicted=` line, its
 `amf_paging_nwdaf_hints_total{outcome="predicted"}` and the check's own GET
-are the evidence instead.
+are the evidence instead. nextgcore#1554 has since replaced that line with one
+per answer (`AnalyticsInfo UE_MOBILITY (tgt-ue supis=1): 200, ...`); the
+Results below predate it.
 
 ### EKS
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
 
 ```bash
 # Images: amfd demo-d440c-nwdaf-paging, nwdafd amf-mobility, nr-gnb
@@ -262,8 +301,8 @@ the run's amfd `predicted=` line shows.
 ### Compose
 
 **Not yet run.** The builder host has no docker compose, so no compose arm has
-passed yet; the EKS run is the acceptance. The stack and its check are wired as
-below and checked statically only.
+passed yet; the devtest1 EKS (historical) run was the acceptance. The stack
+and its check are wired as below and checked statically only.
 
 ```bash
 # nextgcore-rust/{amf,nwdaf}:d440c and nextgsim-gnb:d440c built with the demo
@@ -281,7 +320,9 @@ start-up. The stack publishes no port (the check asserts it before `up`).
 
 ## Results
 
-Run on devtest1 EKS on 2026-11-14 and 2026-11-15, namespace `nextg-demo`,
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
+Run on devtest1 EKS (historical) on 2026-11-14 and 2026-11-15, namespace `nextg-demo`,
 seed 464, every arm on the images below. Each arm is one `k8s/demo-check.sh`
 run under `flock /tmp/eks-nextg-demo.lock`.
 The numbers and lines below are copied from each run's `analyze.txt` `RESULT`
@@ -292,7 +333,7 @@ Images (ECR `nextg/*`):
 
 | Image | Tag | Built from |
 |---|---|---|
-| core NFs (amfd `demo-d440c-nwdaf-paging`, nwdafd `amf-mobility`) | `demo-d440c-nwdaf-paging-d3bfb6f9` | nextgcore#1496 at `d3bfb6f9`, its merge of main `7e150aeb` (nextgcore#1507). Later #1496 commits change only the harness |
+| core NFs (amfd `demo-d440c-nwdaf-paging`, nwdafd `amf-mobility`) | `demo-d440c-nwdaf-paging-d3bfb6f9` | nextgcore#1496 at `d3bfb6f9`, its merge of main `7e150aeb` (nextgcore#1507). Later nextgcore#1496 commits change only the harness |
 | gNB (`demo-d440c-nwdaf-paging`) | `demo-d440c-nwdaf-paging-71bb96ba-4a286315` | nextgsim `4a28631` |
 | UE | `demo-d440c-f08a983e` | nextgsim `f08a983` (#542), passed as `UE_IMAGE_TAG` |
 
@@ -398,7 +439,7 @@ amfd sits in CrashLoopBackOff, and the three gNBs in `Init:Error` behind
 
 The route model (`print_the_seed_table` in `tests/src/d440c_lap_route.rs`;
 seconds from UE start-up, A3 trigger 0.64 s), with the EKS run of the committed
-seed beside it. Only seed 464 runs on EKS; the other rows are the model only.
+seed beside it. Only seed 464 ran on devtest1 EKS (historical); the other rows are the model only.
 
 | seed | handovers | last handover (s) | dwell (s) | release (s) | idle | reselected (s) | predicted out of A |
 |---|---|---|---|---|---|---|---|
@@ -462,3 +503,28 @@ dwell's far point either way. The model predicts B 3/3 out of A; the run says
   the TAI list as before (§8.5.1.2).
 - **The radio is the simulator's.** Levels are the negated distance in metres
   (`DistanceModel`), not a path-loss model.
+
+## References
+
+### 3GPP specifications
+- TS 23.501 §5.4.3.1, *General* (paging strategy handling): "If NWDAF is deployed, the AMF may also use analytics (i.e. statistics or predictions) on the UE's mobility as provided by NWDAF"; this is amfd's base `nwdaf-mobility` strategy.
+- TS 23.288 §6.7.2, *UE mobility analytics*: the analytics nwdafd serves; here a prediction from first-order cell-transition counts.
+- TS 29.520 §4.3.2.2.2, *Request and get from NWDAF Analytics information*: amfd's UE_MOBILITY query with `tgt-ue` `supis` and a future window; the answer is §5.1.6.2.10, *Type UeMobility*.
+- TS 29.518 §5.3.2.2.2, *Creation of a subscription*, and §5.3.2.4.1, *General* (Notify), for the Location-Report event of §5.3.1.2: the history nwdafd counts (D441C).
+- TS 29.518 §5.2.2.3.1, *N1N2MessageTransfer*: smfd's request that starts the page.
+- TS 29.510 §5.3.2.2, *NFDiscover*: amfd finds nwdafd at the NRF.
+- TS 38.413 §8.5.1, *Paging*, with §9.3.1.69, *Assistance Data for Paging*, §9.3.1.70, *Assistance Data for Recommended Cells*, §9.3.1.71, *Recommended Cells for Paging*, and §9.3.1.72, *Paging Attempt Information*: what amfd sends and the gNB decodes. §9.3.1.71 says the IE "is transparent to the 5GC", so amfd filling it from NWDAF is a labelled departure.
+- TS 23.502 §4.2.3.3, *Network Triggered Service Request*: the AMF may transparently convey the RAN's own recommended cells; here they come from NWDAF instead (the same departure).
+- TS 38.413 §9.3.1.7, *NR CGI*: the gNB ID is the NR Cell Identity's leftmost bits, which is how amfd maps the predicted cell to a gNB.
+- TS 38.413 §10.2, *Transfer Syntax Error*: an Assistance Data for Paging IE that does not decode.
+- TS 38.413 §8.4.1, *Handover Preparation*, and §8.4.3, *Handover Notification*: the laps' nine N2 handovers.
+- TS 38.413 §8.3.2, *UE Context Release Request (NG-RAN node initiated)*, and §8.3.3, *UE Context Release (AMF initiated)*: the release to CM-IDLE in A.
+- TS 38.413 §8.6.1, *Initial UE Message*, and TS 24.501 §5.6.1, *Service request procedure*: the answer to the page through gNB B.
+- TS 29.244 §6.3.5, *PFCP Session Report Procedure*: the downlink data report that starts it.
+- TS 38.331 §5.5.4.4, *Event A3 (Neighbour becomes offset better than SpCell)*, and §5.5.5, *Measurement reporting*: the UE's reports during the laps.
+- TS 38.304 §5.2.4.6, *Intra-frequency and equal priority inter-frequency Cell Reselection criteria*: the R-criterion behind the idle reselection A -> B.
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#464; program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgsim#466 (D441C, UE_MOBILITY from AMF location events), NextgCoreLab/nextgsim#525 (`sim_route`, from #462), NextgCoreLab/nextgsim#541 (the UE's measurement reports stopped after `reportAmount` (8) for its lifetime, so the UE stopped after eight handovers and never finished the laps; fixed by NextgCoreLab/nextgsim#542)
+- Built by: NextgCoreLab/nextgcore#1456, NextgCoreLab/nextgcore#1466, NextgCoreLab/nextgcore#1469, NextgCoreLab/nextgcore#1496, NextgCoreLab/nextgsim#536, NextgCoreLab/nextgsim#539; later fixes to its code: NextgCoreLab/nextgcore#1507 (nextgcore#1504: amfd now reaches nwdafd and asks for a pure prediction), NextgCoreLab/nextgcore#1544 (nextgcore#1508: statistics are not a prediction)

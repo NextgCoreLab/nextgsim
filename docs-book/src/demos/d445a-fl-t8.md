@@ -87,12 +87,12 @@ Components:
 
 | Piece | Where | Gate |
 |---|---|---|
-| Seeded task, MLP, frames, aggregation rules | `nextgsim-fl` (`seeded`, `synthetic`, `mlp`, `frame`, `sim`) | library, no runtime effect |
+| Seeded task, MLP, frames, aggregation rules | `nextgsim-fl` (`seeded`, `synthetic`, `mlp`, `frame`, `sim`) | base |
 | `nr-fl-server` AF: FL listener, rounds, scorecard | `nextgsim-fl/src/d445a/server.rs`, `src/bin/nr_fl_server.rs` | cargo `demo-d445a-fl-t8`; refuses to start unless `demo.d445a-fl-t8` is enabled |
 | NEF client and T8 callback listener (h2c) | `nextgsim-fl/src/d445a/nef.rs` | same |
 | UE FL client, `fl-train`, `fl-status` | `nextgsim-fl/src/d445a/client.rs`, `nextgsim-ue/src/fl_participant/d445a.rs` | cargo `demo-d445a-fl-t8` on `nextgsim-ue` + `demo:` block + `federated_learning_enabled` + `fl:` block |
 | Revert knobs `--no-t8`, `--freeze-global`, `fl.leak_raw` | the same files | cargo `revert-hooks`; refused without it |
-| UE ID retrieval, compose and EKS overlays, `demo-check.sh` | nextgcore (plan item 7) | `demo-d445a-fl-t8` + block in nefd |
+| UE ID retrieval, the compose stack, the Kubernetes overlay (`deploy/eks/overlays/demo-d445a-fl-t8`; used for the historical devtest1 runs), `demo-check.sh` | nextgcore (plan item 7) | `demo-d445a-fl-t8` + block in nefd |
 
 The gNB has no FL task: its aggregator was removed (nextgsim#480). Federated learning is an application on the N6 side.
 
@@ -137,6 +137,37 @@ Krum needs n > 2f + 2 members. With f = 1 that is 5 or more, so in the 3-member 
 
 Switching: `nr-cli <ue-005> demo d445a-fl-t8 set mode=<mode>` flips poisoning from the next round (audited; `mode=bogus` is rejected and the mode stays). The AF and nefd switch by config plus restart. `nr-cli <ue> fl-status` shows the member, state, sessions, rounds trained and the last loss. `nr-cli <ue> fl-train` starts a client configured with `autostart: false`.
 
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| FL AF | nextgsim `nextgsim-fl` (`nr-fl-server`; `d445a/server.rs`, `d445a/nef.rs`) | The FL listener, rounds, holds and scorecard; the NEF client (UE ID retrieval, T8 subscriptions) and the h2c T8 callback listener | feature `demo-d445a-fl-t8`; refuses to start unless `demo.d445a-fl-t8.enabled`; `listen`, `t8_listen`, `t8_notify_base`, `nef:`; the revert knobs need `revert-hooks` |
+| FL library | nextgsim `nextgsim-fl` (`seeded`, `synthetic`, `mlp`, `frame`, `sim`) | The seeded task, the MLP, the `NFL1` frames and the aggregation rules (FedAvg, median, trimmed mean, Krum) | base |
+| UE FL client | nextgsim `nextgsim-ue` (`fl_participant/d445a.rs`, with `nextgsim-fl`) | Trains over the PDU session's TUN, answers `nr-cli <ue> fl-train` and `fl-status`, and poisons as UE 005 in `poisoned-ue` | feature `demo-d445a-fl-t8`; `demo.d445a-fl-t8.enabled`; `federated_learning_enabled`; an `fl:` block |
+| nefd | nextgcore `nextgcore-nefd` | Serves `POST /3gpp-ueid/v1/retrieve` (the BSF by UE address, then the UDM's EXT_ID GPSI), and the T8 Monitoring Event API with its LOSS_OF_CONNECTIVITY delivery | feature `demo-d445a-fl-t8` and `demo.d445a-fl-t8.enabled` for the UE ID route; the T8 API is base |
+| bsfd | nextgcore `nextgcore-bsfd` | Answers Nbsf_Management_Discovery by `ipv4Addr` with the UE's SUPI | base |
+| udmd | nextgcore `nextgcore-udmd` | Translates the SUPI to the `extid-` GPSI, takes the NEF's EE subscription and forwards the LoC leg to the AMF, with its UECM fallback | base |
+| udrd | nextgcore `nextgcore-udrd` | Holds each subscriber's External Identifier, seeded by the Kubernetes overlay's `subscribers.yaml` or by compose's `configs/demo-d445a/mongo-d445a.js`, and serves it as the `extid-` GPSI that udmd translates to (nextgcore#1490) | base |
+| amfd | nextgcore `nextgcore-amfd` | Reports LOSS_OF_CONNECTIVITY (DEREGISTERED) when ue3 deregisters | base |
+| upfd | nextgcore `nextgcore-upfd` | `--nat-exclude` keeps each UE's own address toward `fl-dn`, so that the NEF can resolve it; `--session-metrics` gives the per-session byte counters that the `ul_delta` check reads | base; `--nat-exclude` / `UPF_NAT_EXCLUDE`, `--session-metrics` / `UPF_SESSION_METRICS` (off by default) |
+| nrfd | nextgcore `nextgcore-nrfd` | Mints the AF's tokens with the `nnef-ueid` and `nnef-eventexposure` scopes | base |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d445a-fl-t8`; used for the historical devtest1 runs) | nextgcore | The twelve EKS arms and their checks | demo harness |
+| Compose stack | nextgcore `docker/rust/docker-compose.demo-d445a.yml` | The compose stack | demo harness |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| N3 / N6 (UE ↔ AF) | Hello, GlobalModel and Update frames over the PDU session, without NAT toward `fl-dn` | none (application payload) |
+| N33 (AF → nefd) | UE ID retrieval: `UeIdReq` → `UeIdInfo.externalId` | TS 23.502 §4.15.10; TS 29.522 (not vendored) |
+| Nbsf (nefd → bsfd) | Nbsf_Management_Discovery: retrieve the PCF binding for the UE's address | TS 29.521 §4.2.4.2 |
+| N52 (nefd → udmd) | Nudm_SDM_Get, Identifier Translation to the EXT_ID GPSI | TS 29.503 §5.2.2.2.10 |
+| T8 (AF ↔ nefd) | Monitoring Event subscription (LOSS_OF_CONNECTIVITY, by `externalId`) and its notification | TS 23.502 §4.15.3.2.3; TS 29.122 (not vendored) |
+| N52 (nefd → udmd) | Nudm_EE Subscribe: Subscription to Notification of event occurrence | TS 29.503 §5.5.2.2.2 |
+| N8 (udmd → amfd) | Namf_EventExposure Subscribe: Creation of a subscription (step 3a) | TS 29.518 §5.3.2.2.2 |
+| N51 (amfd → nefd) | Namf_EventExposure Notify: LOSS_OF_CONNECTIVITY, `lossOfConnectReason` DEREGISTERED | TS 29.518 §5.3.2.4.1 |
+| N1 (UE → amfd) | UE-initiated de-registration (ue3) | TS 24.501 §5.5.2.2 |
+
 ## How to run it
 
 UE config, on top of a 6G-capable UE config:
@@ -155,7 +186,9 @@ demo:
 
 Build the UE with `--features demo-d445a-fl-t8` and the AF with `cargo build -p nextgsim-fl --features demo-d445a-fl-t8 --bin nr-fl-server`. The revert arms need `--features revert-hooks`.
 
-The compose overlay (a `nef` service, the `internal: true` `fl-dn` network, upfd `--nat-exclude`) and the EKS overlay `deploy/eks/overlays/demo-d445a-fl-t8/` are in nextgcore (plan item 7). Then:
+The compose overlay (a `nef` service, the `internal: true` `fl-dn` network, upfd `--nat-exclude`) and the Kubernetes overlay `deploy/eks/overlays/demo-d445a-fl-t8/` are in nextgcore (plan item 7). The EKS arms (devtest1):
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
 
 ```bash
 flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d445a-fl-t8 t8-exclusion
@@ -167,7 +200,9 @@ In-process arms (no core needed): `cargo test -p nextgsim-fl --features revert-h
 
 ## Results
 
-All twelve arms pass on devtest1 EKS (us-west-2, cluster `devtest1`, namespace `nextg-demo`), driven from nextgcore PR [#1492](https://github.com/NextgCoreLab/nextgcore/pull/1492). Images
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
+All twelve arms passed on devtest1 EKS (historical; us-west-2, cluster `devtest1`, namespace `nextg-demo`), driven from [nextgcore#1492](https://github.com/NextgCoreLab/nextgcore/pull/1492). Images
 `nextg/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf,nef}:demo-d445a-fl-t8-d477985d6d44`
 (nextgcore `d477985d6d44` from the build tree) and `nextg/{gnb,ue}:demo-d445a-fl-t8-96a2933668ab` (nextgsim `96a2933668ab`).
 
@@ -180,7 +215,7 @@ The run surfaced six harness defects, each fixed on the PR branch and verified b
 - **gates** failed three times: `174248Z` at deploy (nef not Ready in time, `00d27996`), `205257Z` (`cec73d25` and `1827d9cd`), `211711Z` (`1827d9cd`).
 - **eth0** failed once (`195747Z`): ue1 got `Registration Reject: cause PayloadNotForwarded (#90)` five times and only registered 12 min later, so its base e2e found no `uesimtun0`. Its scenario checks themselves held; the rerun (`210533Z`) passed.
 
-**The arms ran at different harness commits** (each `verdict.txt`'s `core=`): off at `d77aca49`; main and poisoned at `7d94bc46`; probe, no-t8, freeze-global, leak-raw, nat-on, nefd-down and udm-fallback at `00d27996`; eth0 at `cec73d25`; gates at `1827d9cd`. Only gates ran with all six fixes. The later commits touch only the gates and probe shell predicates and the deploy-time rollout wait, and every scenario arm's archived artefacts replay as HOLDS under the final `checks.py` (nextgcore #1492 review, round 6).
+**The arms ran at different harness commits** (each `verdict.txt`'s `core=`): off at `d77aca49`; main and poisoned at `7d94bc46`; probe, no-t8, freeze-global, leak-raw, nat-on, nefd-down and udm-fallback at `00d27996`; eth0 at `cec73d25`; gates at `1827d9cd`. Only gates ran with all six fixes. The later commits touch only the gates and probe shell predicates and the deploy-time rollout wait, and every scenario arm's archived artefacts replay as HOLDS under the final `checks.py` (nextgcore#1492 review, round 6).
 
 | arm | artefacts (`/tmp/eks-val/demos/...`) | VERDICT | evidence |
 |---|---|---|---|
@@ -212,12 +247,12 @@ The AF runs unprivileged on EKS: `main/scenario/af-status.txt` is `Uid 65534`, `
 
 ### Harness defects surfaced by the run
 
-- `#1492` [d77aca49](https://github.com/NextgCoreLab/nextgcore/commit/d77aca49) - three `cmd | grep -q` patterns were run under `set -uo pipefail`: a pipeline whose consumer or producer exits non-zero reported a miss even on a match. First caught in `build-images.sh`'s `nr-fl-server --no-t8` check.
-- `#1492` [7d94bc46](https://github.com/NextgCoreLab/nextgcore/commit/7d94bc46) - `check_chain` gated both the amfd and nefd 2xx delivery lines on `< round 4`. The live run stamped nefd's `T8 delivery` 364 microseconds AFTER the AF's `round=4` line: the AF answers 204, excludes ue3 and runs round 4 before nefd logs the response. The docstring itself said the lines are not ordered against round 4, but the code was. Now bounded below by the Accept only; the amfd "no other leg" check keeps the (Accept, round 4) window where it is what it means. The departure ids (readmission mints new ones) pin each line to this episode.
-- `#1492` [e6f4a81f](https://github.com/NextgCoreLab/nextgcore/commit/e6f4a81f) - probe cycle 1 used a regex `"(A|B) "` whose first alternative required a space after `gpsi=`; the real log is `gpsi=extid-ue003@fl.nextg`. Cycles 2-10 passed because the previous cycle's readmit line matched alt B. Drop the trailing space; cycle 1's `member_joined` matches too.
-- `#1492` [00d27996](https://github.com/NextgCoreLab/nextgcore/commit/00d27996) - `deploy-eks.sh`'s `verify_images.py` expects every deployed NF Ready in 90 s, but `profile_rollout` (from the 5g profile) does not wait for demo-added NFs like `nef`. The d445a gates arm hit this: nef's `wait-nrf` init container stalled for 2 m 20 s mid-wait, so nef was still in init when verify_images started. The demo profile now wraps `profile_rollout` and waits for every `PROFILE_CORE_NFS` entry not already on the 5g list. Review round 6 re-keyed the wait on the Deployments of the final render (`e310f5dc`): after #1495, d441e adds the `nwdaf` image as two Deployments, `nwdaf-mtlf` and `nwdaf-anlf`.
-- `#1492` [cec73d25](https://github.com/NextgCoreLab/nextgcore/commit/cec73d25) - the gates arm's `retrieve()` had `local auth=()` and then expanded `"${auth[@]}"`. Under `set -u`, an empty-array expansion is "unbound variable" on some bash builds, so the no-token request sent an empty curl invocation; two gates then reported FAIL for an unrelated reason. Fixed to the `${auth[@]+"${auth[@]}"}` idiom.
-- `#1492` [1827d9cd](https://github.com/NextgCoreLab/nextgcore/commit/1827d9cd) - the nefd bogus-mode gate's `grep -m1 -oE 'alt1|alt2'` matched both alternatives on one log line; -o printed each match separated by a newline. The emitted gate text then had two lines, and `check_gates` read the second as a new gate row (no PASS/FAIL prefix, verdict FAIL). Pipe the match through `head -1`.
+- `nextgcore#1492` [d77aca49](https://github.com/NextgCoreLab/nextgcore/commit/d77aca49) - three `cmd | grep -q` patterns were run under `set -uo pipefail`: a pipeline whose consumer or producer exits non-zero reported a miss even on a match. First caught in `build-images.sh`'s `nr-fl-server --no-t8` check.
+- `nextgcore#1492` [7d94bc46](https://github.com/NextgCoreLab/nextgcore/commit/7d94bc46) - `check_chain` gated both the amfd and nefd 2xx delivery lines on `< round 4`. The live run stamped nefd's `T8 delivery` 364 microseconds AFTER the AF's `round=4` line: the AF answers 204, excludes ue3 and runs round 4 before nefd logs the response. The docstring itself said the lines are not ordered against round 4, but the code was. Now bounded below by the Accept only; the amfd "no other leg" check keeps the (Accept, round 4) window where it is what it means. The departure ids (readmission mints new ones) pin each line to this episode.
+- `nextgcore#1492` [e6f4a81f](https://github.com/NextgCoreLab/nextgcore/commit/e6f4a81f) - probe cycle 1 used a regex `"(A|B) "` whose first alternative required a space after `gpsi=`; the real log is `gpsi=extid-ue003@fl.nextg`. Cycles 2-10 passed because the previous cycle's readmit line matched alt B. Drop the trailing space; cycle 1's `member_joined` matches too.
+- `nextgcore#1492` [00d27996](https://github.com/NextgCoreLab/nextgcore/commit/00d27996) - `deploy-eks.sh`'s `verify_images.py` expects every deployed NF Ready in 90 s, but `profile_rollout` (from the 5g profile) does not wait for demo-added NFs like `nef`. The d445a gates arm hit this: nef's `wait-nrf` init container stalled for 2 m 20 s mid-wait, so nef was still in init when verify_images started. The demo profile now wraps `profile_rollout` and waits for every `PROFILE_CORE_NFS` entry not already on the 5g list. Review round 6 re-keyed the wait on the Deployments of the final render (`e310f5dc`): after nextgcore#1495, d441e adds the `nwdaf` image as two Deployments, `nwdaf-mtlf` and `nwdaf-anlf`.
+- `nextgcore#1492` [cec73d25](https://github.com/NextgCoreLab/nextgcore/commit/cec73d25) - the gates arm's `retrieve()` had `local auth=()` and then expanded `"${auth[@]}"`. Under `set -u`, an empty-array expansion is "unbound variable" on some bash builds, so the no-token request sent an empty curl invocation; two gates then reported FAIL for an unrelated reason. Fixed to the `${auth[@]+"${auth[@]}"}` idiom.
+- `nextgcore#1492` [1827d9cd](https://github.com/NextgCoreLab/nextgcore/commit/1827d9cd) - the nefd bogus-mode gate's `grep -m1 -oE 'alt1|alt2'` matched both alternatives on one log line; -o printed each match separated by a newline. The emitted gate text then had two lines, and `check_gates` read the second as a new gate row (no PASS/FAIL prefix, verdict FAIL). Pipe the match through `head -1`.
 
 No base-core bug was surfaced. Three failures came from the cluster, not the code, and each cleared on a rerun with the same images:
 
@@ -236,3 +271,21 @@ No base-core bug was surfaced. Three failures came from the cluster, not the cod
 - T8 is not claimed to be faster than a TCP keepalive. The AF simply does not treat a closed transport as a departure.
 - The AF has no `/metrics` listener (as with D444A's sink). Its demo state is in the startup banner and the `[demo:d445a-fl-t8]` lines.
 - One FL client per `nr-ue` process (the first UE instance): the overlay runs one UE per pod.
+
+## References
+
+### 3GPP specifications
+- TS 23.501 §5.46, *Assistance to AI/ML Operations in the Application Layer* (§5.46.1, *General*): the framing of an application-layer FL server assisted by the 5GC. The FL logic itself is out of 3GPP scope.
+- TS 23.502 §4.15.10, *AF specific UE ID retrieval*: the AF names a member by its PDU-session address and gets its External Identifier.
+- TS 23.502 §4.15.3.2.3, *NEF service operations information flow*: the T8 monitoring subscription through the UDM to the AMF (step 3a), and the LoC report back.
+- TS 29.521 §4.2.4.2, *Retrieve the PCF binding information for a PDU session*: nefd's BSF lookup by `ipv4Addr`.
+- TS 29.503 §5.2.2.2.10, *Identifier Translation*: nefd's SUPI to EXT_ID GPSI request at udmd.
+- TS 29.503 §5.5.2.2.2, *Subscription to Notification of event occurrence*: nefd's EE subscription at udmd.
+- TS 29.518 §5.3.2.2.2, *Creation of a subscription*, and §5.3.2.4.1, *General* (in §5.3.2.4, *Notify*): udmd's LOSS_OF_CONNECTIVITY subscription at amfd, and amfd's notification.
+- TS 24.501 §5.5.2.2, *UE-initiated de-registration procedure*: ue3's departure.
+- TS 29.522 (UE ID retrieval, `TS29522_UEId.yaml`) and TS 29.122 (`MonitoringEventSubscription`): named without a clause; neither is vendored here.
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#480; follow-ups NextgCoreLab/nextgsim#556 (the AF's NRF heart-beat) and NextgCoreLab/nextgsim#552 (a d445a test flake); program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgcore#1455 (upfd `--nat-exclude` and per-session byte counters; built by NextgCoreLab/nextgcore#1463)
+- Built by: NextgCoreLab/nextgsim#528, NextgCoreLab/nextgsim#530, NextgCoreLab/nextgsim#531, NextgCoreLab/nextgsim#533, NextgCoreLab/nextgsim#543, NextgCoreLab/nextgsim#577, NextgCoreLab/nextgsim#578, NextgCoreLab/nextgcore#1490, NextgCoreLab/nextgcore#1492, NextgCoreLab/nextgcore#1602, NextgCoreLab/nextgcore#1763, NextgCoreLab/nextgcore#1839, NextgCoreLab/nextgcore#2300; later changes to its code: NextgCoreLab/nextgsim#582 (https toward the NRF for every NRF consumer, nextgcore#1617)

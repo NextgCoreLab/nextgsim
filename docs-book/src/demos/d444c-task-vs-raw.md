@@ -52,7 +52,23 @@ The noise seed drives only the channel. Each sample's noise is drawn from `ChaCh
 | modes | `all` (every arm and the deltas), `task-encoder`, `top-variance`, `mean-pool` (one arm each) |
 | seed | `--seed <u64>` (default 444), the channel noise only |
 
-Crate-level limits of the #458 convention: the process has no `/metrics` and opens no listener, so the `nextg_demo_enabled` series is written once to stderr; the `WARN DEMO MODE ACTIVE` banner and the `[demo:d444c-task-vs-raw]` log lines go to stderr; the table goes to stdout and carries no prefix. There is no runtime switch (one-shot process). There is no nextgcore EKS overlay: the sweep has no network path. Instead, a portable demo-only Kubernetes Job runs the same example on any cluster (see [Run on Kubernetes](#run-on-kubernetes)); it shows that the shipped container reproduces the golden table, not anything about a network.
+Crate-level limits of the #458 convention: the process has no `/metrics` and opens no listener, so the `nextg_demo_enabled` series is written once to stderr; the `WARN DEMO MODE ACTIVE` banner and the `[demo:d444c-task-vs-raw]` log lines go to stderr; the table goes to stdout and carries no prefix. There is no runtime switch (one-shot process). There is no nextgcore Kubernetes overlay: the sweep has no network path. Instead, a portable demo-only Kubernetes Job runs the same example on any cluster (see [Run on Kubernetes](#run-on-kubernetes)); it shows that the shipped container reproduces the golden table, not anything about a network.
+
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| Sweep and example | nextgsim `nextgsim-semantic` (`task_vs_raw` module, `examples/task_vs_raw.rs`) | Runs keep × SNR × arm over the held-out samples and prints the table to stdout; the unit tests check it against `task_vs_raw/golden_seed444.txt` | feature `demo-d444c-task-vs-raw`; `--config` with `demo.enabled` and `demo.d444c-task-vs-raw.{enabled, mode}`; `--seed` |
+| Generator, encoders, wire, classifier | nextgsim `nextgsim-semantic` (`rate_adapt`, from #477; `metrics`) | The pinned generator, the PCA task encoder, the top-variance raw and mean-pool baselines, the i16 wire round trip, `NearestCentroid` and `ClassificationScore` | base |
+| Channel | nextgsim `nextgsim-semantic` (`AwgnChannel::transmit_with_rng`) | AWGN from the seeded `ChaCha8Rng` stream, at a per-vector SNR | base |
+| Toggle convention | nextgsim `nextgsim-demo` | Parses the `demo:` block, refuses an unknown mode, and writes the banner and the `nextg_demo_enabled` series to stderr | feature `demo-d444c-task-vs-raw` (pulls it in) |
+| Kubernetes run | nextgsim `docker/demo/Dockerfile.nr-semantic-demo`, `deploy/k8s/demo-d444c-task-vs-raw/`, `scripts/demo/d444c-k8s.sh` | A demo-only image and a hardened one-shot Job, whose log the runner diffs against the golden | demo harness; listed under `excluded` in `docker/release-images.json` |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| none | None: the sweep is in-process and sends no network message | none |
 
 ## How to run it
 
@@ -310,7 +326,7 @@ These runs used the runner as of commit `ae241d1`, which pins the context and gu
 
 The build pushed an OCI index `sha256:56e233c71805290dc79f9f30c5048855ab9cd953df9efb92697632e2e423699e`. It holds one amd64 image, manifest `sha256:cbb7bd211c7d643bbd9174fbce9acf599921f72e0a217c6572ce98ffb2422849` and config `sha256:9a0cacdf2b66caf6d862319c71ca5bb1bb1a0eee6f0ed306138c3f0fb601c5ff`, plus a build attestation. The pod `imageID` each cluster reports names the same image differently:
 
-- **EKS** pulls by tag and reports the repo digest, which is the index (`…/nextg/semantic-demo@sha256:56e233c7…`).
+- **devtest1 EKS (historical)** pulls by tag and reports the repo digest, which is the index (`…/nextg/semantic-demo@sha256:56e233c7…`).
 - **kind** gets the image through `kind load docker-image`, with no registry and no repo digest. Its containerd reports the image's config ID (`sha256:9a0cacdf…`).
 
 The first-round image (`demo-d444c-8b01512`, index `sha256:cca2eba1…`) has the same amd64 manifest and config. Only its attestation differs, so the binary that ran is the same in every run.
@@ -319,9 +335,11 @@ The first-round image (`demo-d444c-8b01512`, index `sha256:cca2eba1…`) has the
 |---|---|---|---|---|---|---|
 | kind (local, single node) | `kind-20261116T003656Z` (`--context`, `--image …:demo-d444c-ae241d1`) | v1.32.2 | `d444c-479k-control-plane`, imageID `sha256:9a0cacdf…` | Complete after 9 s | 85 lines, byte-identical to the golden, sha256 `be4bf0cd…43ec70` | created with UID `8e493608-…`, then deleted |
 | kind (local) | `kind-base-20261116T003644Z` (no `--context`, so the current context is pinned at start; the base image `:local`, pull `Never`) | v1.32.2 | `d444c-479k-control-plane`, imageID `sha256:9a0cacdf…` | Complete after 4 s | the same, sha256 `be4bf0cd…43ec70` | created with UID `e2e0ef13-…`, then deleted |
-| devtest1 EKS (us-west-2) | `eks-devtest1-20261116T003844Z` (`--context devtest1`, under `flock /tmp/eks-nextg-demo.lock`) | v1.36.5-eks-91f89a9 | `ip-10-10-13-23.us-west-2.compute.internal` (amd64); image pulled in 1.133 s; imageID `…/nextg/semantic-demo@sha256:56e233c7…` | Complete after 4 s | the same, sha256 `be4bf0cd…43ec70` | created with UID `95c41293-…`, then deleted |
+| devtest1 EKS (historical; us-west-2) | `eks-devtest1-20261116T003844Z` (`--context devtest1`, under `flock /tmp/eks-nextg-demo.lock`) | v1.36.5-eks-91f89a9 | `ip-10-10-13-23.us-west-2.compute.internal` (amd64); image pulled in 1.133 s; imageID `…/nextg/semantic-demo@sha256:56e233c7…` | Complete after 4 s | the same, sha256 `be4bf0cd…43ec70` | created with UID `95c41293-…`, then deleted |
 
 Every table has the sha256 of the local run in [Results](#results) above (`be4bf0cdab4bea412734bb4390194b4441c1bdcb3135d52898e77a5b2343ec70`), so the stdout block shown there is what each cluster printed. The first-round runs (`kind-20261115T234110Z` and `eks-devtest1-20261115T234126Z`, on the image built from `8b01512`, before the review fixes) passed with the same sha256.
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
 
 Runner output on devtest1:
 
@@ -372,3 +390,14 @@ Negative runs on kind. Each one's artefacts are kept under `/tmp/eks-val/demos/d
 - **Non-normative.** TR 22.870 §9.13 names semantic communication (`22870-k00.txt:33833-33835`) and §6.59.1 discusses token error tolerance (`:22020-22029`); both are Stage-1 framing only.
 - **Determinism** is per platform: the golden is pinned on Linux x86_64 with the platform's `f64` `ln`/`cos`/`sqrt`. The image is amd64 and the Job is pinned to amd64 nodes. On an arm64 node the amd64 binary would not start at all (`exec format error`), which is why the Job carries the nodeSelector. A native arm64 build is untested and may differ from the x86_64 golden in the last digit; the diff would report it.
 - **The Kubernetes run is a reproducibility check, not a network demo.** The Job talks to nothing, and the cluster contributes only scheduling and a container runtime.
+
+## References
+
+### 3GPP specifications
+- TR 22.870 §9.13, *Use case on intelligent transmission service for user experience improvement*: names semantic communication. Stage-1 framing only.
+- TR 22.870 §6.59.1, *Description* (in §6.59, *Use case on 6G provide communication service for AI traffic*): token error tolerance. Stage-1 framing only.
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#479; program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgsim#477 (the pinned generator, the encoders and the classifier; built by NextgCoreLab/nextgsim#520)
+- Built by: NextgCoreLab/nextgsim#545, NextgCoreLab/nextgsim#558

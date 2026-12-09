@@ -38,13 +38,13 @@ sequenceDiagram
   NWDAF-->>C: 200 ueMobs (ts, duration, locInfos A, B)
 ```
 
-### Components
+### Components in the flow
 
 | Piece | Where | What it does |
 |---|---|---|
-| LOCATION_REPORT on handover | amfd `handle_handover_notify`, `finish_path_switch` (#1419, ungated) | TS 29.518 Table 6.2.6.3.3-1: report the *"Updated Location ... when AMF becomes aware of a location change of the UE"*. Fired after the target location is written. Delivered only to subscriptions whose `locationFilterList` covers what changed (absent = TA changes only, Table 6.2.6.2.3-1). |
-| Subscriber | nwdafd `amf_mobility` (#1425) | Discovers an AMF at the NRF and subscribes with LOCATION_REPORT, anyUE, `[TAI, CELL_ID]`, and a 10-minute expiry renewed every 2 minutes. If the AMF lost the subscription (404 on renewal), nwdafd subscribes again. Logs `subscribed to AMF LOCATION_REPORT id=<id>`. |
-| Callback | `POST /nnwdaf-callback/v1/amf-location-notify/{token}` on nwdafd's existing SBI listener | TS 33.501 §13.4.1: OAuth 2.0 does not apply to notifications, so the AMF sends no token. The notify is authenticated by the 128-bit random token in the callback URI instead. A wrong token gets a 404 and ingests nothing, and the token is redacted from SBI logs. |
+| LOCATION_REPORT on handover | amfd `handle_handover_notify`, `finish_path_switch` (nextgcore#1419, ungated) | TS 29.518 Table 6.2.6.3.3-1: report the *"Updated Location ... when AMF becomes aware of a location change of the UE"*. Fired after the target location is written. Delivered only to subscriptions whose `locationFilterList` covers what changed (absent = TA changes only, Table 6.2.6.2.3-1). |
+| Subscriber | nwdafd `amf_mobility` (nextgcore#1425) | Discovers an AMF at the NRF and subscribes with LOCATION_REPORT, anyUE, `[TAI, CELL_ID]`, and a 10-minute expiry renewed every 2 minutes. If the AMF lost the subscription (404 on renewal), nwdafd subscribes again. Logs `subscribed to AMF LOCATION_REPORT id=<id>`. |
+| Callback | `POST /nnwdaf-callback/v1/amf-location-notify/{token}` on nwdafd's existing SBI listener | TS 33.501 §13.4.1: OAuth 2.0 does not apply to notifications, so the AMF sends no token. The notify is authenticated by the random token in the callback URI instead (a UUID v4, so 122 random bits). A wrong token gets a 404 and ingests nothing, and the token is redacted from SBI logs. |
 | UE_MOBILITY answer | nwdafd `Nnwdaf_AnalyticsInfo` | TS 29.520 `UeMobility`. Statistics: `ts` = the first observation, `duration` = the observed span, `locInfos` = cells in first-visit order, each with the AMF's own `UserLocation`. Prediction (a future `ana-req` period): the next cell, with `confidence` = the transition share. `tgt-ue` with `supis` is required (§4.3.2.2.2). |
 | Runtime support | nwdafd NRF profile, `/metrics` | `UE_MOBILITY` is in `nwdafInfo.eventIds` only while served. `/metrics` (feature builds only) carries `nwdaf_ue_mobility_serving`, `nwdaf_ue_mobility_amf_subscribed` and `nwdaf_ue_mobility_location_reports_total{result}`. |
 
@@ -80,6 +80,29 @@ Follows the #458 convention. Both gates are off by default.
   - the key in a build without the feature fails with `UnknownKey`.
 - amfd's LOCATION_REPORT on handover is base-core behaviour and is not gated.
 
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| amfd | nextgcore `nextgcore-amfd` (`ngap_path.rs` `handle_handover_notify`, `finish_path_switch`) | The Namf_EventExposure producer: takes nwdafd's anyUE subscription and sends LOCATION_REPORT when it learns a new location, including on HANDOVER NOTIFY and Path Switch, filtered by `locationFilterList` | base |
+| nwdafd | nextgcore `nextgcore-nwdafd` (`amf_mobility.rs`, `analytics.rs`) | Discovers an AMF, subscribes, takes the notifies on its token callback, keeps the per-SUPI cell history, answers UE_MOBILITY (statistics, or a prediction from transition counts) | feature `amf-mobility`; `demo.d441c-amf-mobility.enabled` and `mode` (`on`, `baseline`), or outside a demo `nwdaf.amf_mobility.enabled: true` |
+| nrfd | nextgcore `nextgcore-nrfd` | nwdafd discovers the AMF there, and advertises `UE_MOBILITY` in `nwdafInfo.eventIds` only while it serves it | base |
+| gNBs | nextgsim `nextgsim-gnb` (`gnb` west, `gnb-east`) | Registration on west, then the N2 handover to east whose HANDOVER NOTIFY gives amfd the new cell | base |
+| UE | nextgsim `nextgsim-ue` | Walks from west to east (`sim_movement`) | base |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d441c-amf-mobility`; used for the historical devtest1 runs) | nextgcore (`scenario.sh`) | nwdafd built with `amf-mobility`, `gnb-east` on the nextgsim#456 two-gNB topology, the UE's walk, the queries | demo harness |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| Nnrf (nwdafd → nrfd) | NFDiscover for an AMF | TS 29.510 §5.3.2.2 |
+| Namf (nwdafd → amfd) | Subscribe: LOCATION_REPORT, anyUE, `locationFilterList` `[TAI, CELL_ID]` | TS 29.518 §5.3.2.2.2 (Location-Report in §5.3.1.2; `AmfEvent` Table 6.2.6.2.3-1) |
+| Namf (amfd → nwdafd) | Notify to nwdafd's callback, with no OAuth2 token | TS 29.518 §5.3.2.4.1; TS 33.501 §13.4.1 |
+| N2 (gNB → amfd) | Initial UE Message (registration, the first cell) | TS 38.413 §8.6.1 |
+| N2 (gNB → amfd) | Handover Preparation and Handover Notification (the new cell) | TS 38.413 §8.4.1, §8.4.3 |
+| N2 (gNB → amfd) | Path Switch Request (also fires LOCATION_REPORT; not exercised by the EKS run) | TS 38.413 §8.4.4 |
+| Nnwdaf (consumer → nwdafd) | Nnwdaf_AnalyticsInfo_Request for UE_MOBILITY with `tgt-ue` `supis`; the answer is `UeMobility` | TS 29.520 §4.3.2.2.2, §5.1.6.2.10; analytics TS 23.288 §6.7.2 |
+
 ## How to run it
 
 ### Tests
@@ -92,6 +115,8 @@ cargo test -p nextgcore-nwdafd                            # demo-off: the 204 pa
 ```
 
 ### EKS
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
 
 ```bash
 k8s/demo-check.sh d441c-amf-mobility on
@@ -113,9 +138,11 @@ handover, then queries nwdafd and the NRF. It captures everything under
 
 ## Results
 
-All of the output below is copied from the devtest1 runs of 2026-11-11. Every
-arm ran on the same images, so only `mode` differs: core and gNB/UE at
-`demo-d441c-e0848a6`, the overlay at nextgcore e0848a62. Each run directory
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
+All of the output below is copied from the devtest1 EKS (historical) runs of
+2026-11-11. Every arm ran on the same images, so only `mode` differs: core and
+gNB/UE at `demo-d441c-e0848a6`, the overlay at nextgcore e0848a62. Each run directory
 sits under `/tmp/eks-val/demos/`.
 
 | Arm | Run directory | Verdict |
@@ -125,7 +152,7 @@ sits under `/tmp/eks-val/demos/`.
 | `on` | `d441c-amf-mobility/on/20261111T175711Z/` | PASS: e2e PASS, scenario PASS |
 
 - **Core.** `demo-d441c-e0848a6` is nextgcore e0848a62, the main that includes
-  nextgcore#1435 and #1436. It is a release build with the demo profile's
+  nextgcore#1435 and nextgcore#1436. It is a release build with the demo profile's
   features plus `nextgcore-nwdafd/amf-mobility`.
 - **gNB and UE.** These were built in this page's branch worktree, whose code
   is nextgsim ffca9c5; the branch adds only this page. Each run's
@@ -137,7 +164,7 @@ sits under `/tmp/eks-val/demos/`.
   ingest`. The delivery had happened: nwdafd ingested both cells and the GET
   returned 200. But amfd's `Event notification delivered` line was a `debug!`,
   and a dependency compiled every `debug!` out of release builds
-  (nextgcore#1433). nextgcore#1435 made that line INFO, and #1436 removed the
+  (nextgcore#1433). nextgcore#1435 made that line INFO, and nextgcore#1436 removed the
   cap. The scenario's assertion was not weakened. That run's `verdict.txt`
   records `sim=86cef79075ac`, which is wrong: demo-check.sh read it from an
   unrelated checkout. nextgcore#1434 fixed that recording.
@@ -237,10 +264,28 @@ subscription; UE_MOBILITY answers 204)` (18:10:21).
   still declares the event unavailable.
 - `ratio` is omitted: TS 29.520 makes it a group-of-UEs attribute, and the
   answer is for one UE.
-- Known follow-ups:
-  - nextgcore#1420: Path Switch fires no presence report.
-  - nextgcore#1421: an OAuth2-required listener rejects token-less
-    notifications.
-  - nextgcore#1424: Registration / Service Request LOCATION_REPORT ignores
-    `locationFilterList`.
-  - nextgcore#1428: the per-SUPI history map is unbounded.
+- Known follow-ups at the time of the runs above, all closed since; the
+  Results predate their fixes:
+  - nextgcore#1420: Path Switch fired no presence report (fixed by
+    nextgcore#1551).
+  - nextgcore#1421: an OAuth2-required listener rejected token-less
+    notifications (fixed by nextgcore#1519).
+  - nextgcore#1424: Registration / Service Request LOCATION_REPORT ignored
+    `locationFilterList` (fixed by nextgcore#1550).
+  - nextgcore#1428: the per-SUPI history map was unbounded (fixed by
+    nextgcore#1560, least recently reported evicted).
+
+## References
+
+### 3GPP specifications
+- TS 23.288 §6.7.2, *UE mobility analytics*: its §6.7.2.2, *Input Data* (Table 6.7.2.2-1), takes the "TA or cells that the UE enters" from the AMF, which is the input path this demo builds.
+- TS 29.518 §5.3.1.2, *Event types supported by the service* (Location-Report), §5.3.2.2.2, *Creation of a subscription*, and §5.3.2.4.1, *General* (Notify): nwdafd's subscription and amfd's notifies. Table 6.2.6.3.3-1 (*Enumeration AmfEventType*) has LOCATION_REPORT carry the "Updated Location ... when AMF becomes aware of a location change of the UE"; Table 6.2.6.2.3-1 (*Definition of type AmfEvent*) makes an absent `locationFilterList` mean TA changes only.
+- TS 29.520 §4.3.2.2.2, *Request and get from NWDAF Analytics information*, and §5.1.6.2.10, *Type UeMobility*: the consumer's UE_MOBILITY query (`tgt-ue` with `supis`) and the answer's `ts`, `duration` and `locInfos`.
+- TS 33.501 §13.4.1, *OAuth 2.0 based authorization of Network Function service access*: "The OAuth 2.0 framework does not apply to the notification operation", so the callback authenticates by its URI token.
+- TS 38.413 §8.6.1, *Initial UE Message*, §8.4.1, *Handover Preparation*, §8.4.3, *Handover Notification*, and §8.4.4, *Path Switch Request*: the N2 procedures whose User Location Information amfd reports.
+- TS 29.510 §5.3.2.2, *NFDiscover*: nwdafd finds an AMF.
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#466; program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgcore#1433 (release builds compiled out amfd's notify log; fixed by NextgCoreLab/nextgcore#1435)
+- Built by: NextgCoreLab/nextgcore#1419, NextgCoreLab/nextgcore#1425, NextgCoreLab/nextgsim#511 (this page); later fixes to its code: NextgCoreLab/nextgcore#1519 (nextgcore#1421), NextgCoreLab/nextgcore#1550 (nextgcore#1424), NextgCoreLab/nextgcore#1551 (nextgcore#1420), NextgCoreLab/nextgcore#1560 (nextgcore#1428)

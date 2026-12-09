@@ -48,8 +48,8 @@ sequenceDiagram
   poll no longer returns it, and its fact gets `expired_at`. The fact is kept, so a
   consumer sees that the NF went away, and it is live again if the NF comes back. The
   checks kill the NF (SIGKILL): a graceful stop makes it NFDeregister, which also
-  expires the fact but is a different path from the suspension shown here. On EKS
-  the scenario cuts the BSF with an egress deny-all NetworkPolicy instead, which has
+  expires the fact but is a different path from the suspension shown here. In the
+  Kubernetes overlay the scenario cuts the BSF with an egress deny-all NetworkPolicy instead, which has
   the same effect: no heartbeat and no NFDeregister.
 - **An expired fact still reads `nfStatus=REGISTERED`.** That value is the last status
   NKEF discovered, and NRF discovery never returns a SUSPENDED instance, so NKEF never
@@ -80,6 +80,30 @@ tee sends anything. A default build does not register the demo at all.
 
 CLI: `nkef-query [--as internal|external] <question>` and `nkef-status`.
 
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| gNB NKEF task and tees | nextgsim `nextgsim-gnb` (`nkef/live.rs`, `nkef/task.rs`; the RLS and NGAP tasks) | The RAN tee (cell load, each UE's power and serving cell), the N2 tee (this gNB, the AMF and its GUAMI, each AMF UE NGAP ID), the bundle answer to `nkef-query` | feature `nkef-sba`; `nkef_enabled`; an `nkef_live:` block; `demo.d447a-nkef-live.enabled` and `mode` |
+| NKEF SBA client | nextgsim `nextgsim-gnb` (`nkef/sba.rs`, on `nextgsim-sbi-client`) | Per query, a Namf_EventExposure subscription with `immediateFlag` for the configured SUPI, deleted at once; an NRF discovery poll every `nrf_poll_secs` | feature `nkef-sba`; `nkef_live.amf_sbi_uri`, `nkef_live.nrf_uri`, `nkef_live.supi` |
+| Live store | nextgsim `nextgsim-nkef` (`live`) | The facts with domain, producer, age and `expired_at`; the path join, the consumer policy (internal or external) and the token budget | feature `nkef-sba` (pulls it in) |
+| amfd | nextgcore `nextgcore-amfd` | Answers the subscription with a `reportList` (location with `ueLocationTimestamp`, CM state) and logs its creation and removal | base; `ueLocationTimestamp` since nextgcore#1422 |
+| nrfd | nextgcore `nextgcore-nrfd` | Answers discovery with REGISTERED instances only, and suspends an NF whose heart-beats stop | base |
+| UE | nextgsim `nextgsim-ue` | Registers and holds a PDU session; its received power, serving cell, ULI and CM state are the live facts, and its ping burst drives the external level | base |
+| Compose check | nextgsim `scripts/demo/nkef-check.sh`, `config/demo-nkef/` | The compose arms on `docker-compose.demo-n2ho.yml` | demo harness |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d447a-nkef-live`; used for the historical devtest1 runs) | nextgcore | The overlay, with the BSF egress cut for the expiry check | demo harness |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| N2 (gNB ↔ amfd) | NG Setup (the AMF's name and GUAMI) | TS 38.413 §8.7.1, §9.3.3.3 |
+| N2 (gNB → amfd) | Initial UE Message, with the ULI the AMF later reports | TS 38.413 §8.6.1 |
+| Namf (gNB NKEF → amfd) | Namf_EventExposure Subscribe (LOCATION_REPORT, CONNECTIVITY_STATE_REPORT, `immediateFlag`), then Unsubscribe; non-normative, a RAN node as the consumer | TS 29.518 §5.3.2.2.2, §5.3.2.3 |
+| Nnrf (gNB NKEF → nrfd) | Nnrf_NFDiscovery NFDiscover, polled | TS 29.510 §5.3.2.2 |
+| Nnrf (NF → nrfd) | NF Heart-Beat; its lapse suspends the NF, so its fact expires | TS 29.510 §5.2.2.3.2 |
+| Northbound (gNB NKEF → external consumer) | The network status shape (`area-N congestion=Low\|Medium\|High`), with a project-defined load rule | TS 23.502 §4.15.7 |
+
 ## How to run it
 
 ### Compose
@@ -107,6 +131,8 @@ port.
 | amfd without nextgcore#1422 | `consistent=unknown` |
 
 ### EKS
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
 
 The overlay is `deploy/eks/overlays/demo-d447a-nkef-live/` in nextgcore
 (nextgcore#1426). It turns on `nkef_enabled` and adds the `nkef_live:` block to
@@ -178,8 +204,10 @@ afterwards.
 
 ## Results
 
-All of the output below is copied from the devtest1 runs of 2026-11-11, built from
-the merge commits: nextgsim `2df55fa` (#508) and nextgcore `6371a57f` (#1426). The
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
+All of the output below is copied from the devtest1 EKS (historical) runs of 2026-11-11, built from
+the merge commits: nextgsim `2df55fa` (#508) and nextgcore `6371a57f` (nextgcore#1426). The
 core images are `demo-d447a-6371a57`, and the gNB/UE images are `demo-d447a-2df55fa`.
 Each run's `verdict.txt` records `core=6371a57faa6a sim=2df55faad37b`, and its
 `images.txt` lists those tags on every NF and gNB pod. The `baseline` and off
@@ -353,3 +381,18 @@ demo=d447a-nkef-live active=true mode=on modes=on,baseline requires=-
   derives the NSR from NWDAF User Data Congestion analytics, so this is a departure.
 - Freshness, staleness and expiry are project-defined.
 - The baseline is today's NKEF, which returns nothing live.
+
+## References
+
+### 3GPP specifications
+- TS 29.518 §5.3.2.2.2, *Creation of a subscription* (in §5.3.2.2, *Subscribe*), and §5.3.2.3, *Unsubscribe* (Namf_EventExposure): the per-query subscription with `immediateFlag`, whose `reportList` carries the last known location and the CM state, and its removal. A RAN node is not among the service's known consumers (§5.3.1, *Service Description*), hence the stand-in label.
+- TS 29.510 §5.3.2.2, *NFDiscover*: the NRF poll that the expiry rests on.
+- TS 29.510 §5.2.2.3.2, *NF Heart-Beat*: a stopped NF misses its heart-beats, and the NRF suspends it.
+- TS 38.413 §8.7.1, *NG Setup*, and §9.3.3.3, *GUAMI*: the N2 tee's AMF identity, joined to the NRF instance by its GUAMI.
+- TS 38.413 §8.6.1, *Initial UE Message*: the ULI that the AMF echoes back (the echo caveat).
+- TS 23.502 §4.15.7, *Network status reporting*: the shape of the external consumer's answer. The load rule is project-defined (honesty labels).
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#488; program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgsim#457 (the shared h2c SBI client; built by NextgCoreLab/nextgsim#501), NextgCoreLab/nextgsim#456 (the demo check library and revert harness; built by NextgCoreLab/nextgsim#503)
+- Built by: NextgCoreLab/nextgsim#508, NextgCoreLab/nextgsim#512, NextgCoreLab/nextgcore#1422, NextgCoreLab/nextgcore#1426; later changes to its code: NextgCoreLab/nextgsim#582 (https toward the NRF for every NRF consumer, nextgcore#1617)
