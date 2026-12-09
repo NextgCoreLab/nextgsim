@@ -84,6 +84,13 @@ pub const SM_RETRY_BASE_SECS: u32 = 2;
 /// Ceiling of the UE's own re-attempt wait.
 pub const SM_RETRY_MAX_SECS: u32 = 64;
 
+/// How long a configured PDU session has to stay established for the network
+/// releasing it by synchronisation to count as a first failure (#608): its
+/// re-establishment then waits [`SM_RETRY_BASE_SECS`]. A session released
+/// sooner counts as one more consecutive failure, so a network that keeps
+/// dropping it is asked at most once per [`SM_RETRY_MAX_SECS`] or so.
+pub const SM_REESTABLISH_STABLE_SECS: u64 = SM_RETRY_MAX_SECS as u64;
+
 /// The SM Retry Timer default (TS 24.501 §6.4.1.4.3, TS 24.368): the back-off
 /// a #70 reject without a Back-off timer value IE starts.
 pub const SM_RETRY_TIMER_DEFAULT_SECS: u32 = 12 * 60;
@@ -238,6 +245,10 @@ pub struct PduSession {
     /// Consecutive failed establishments of `wanted` before this attempt;
     /// scales the UE's own re-attempt wait.
     failures: u32,
+    /// When the PDU SESSION ESTABLISHMENT ACCEPT made it active: how long it
+    /// lived decides the wait before a configured session the network released
+    /// is asked for again (#608).
+    established_at: Option<std::time::Instant>,
 }
 
 impl PduSession {
@@ -253,6 +264,7 @@ impl PduSession {
             session_ambr: None,
             wanted: None,
             failures: 0,
+            established_at: None,
         }
     }
 }
@@ -437,9 +449,13 @@ pub struct SmOrchestrator {
     /// [`SmOrchestrator::establish_default_sessions`], less any the UE released
     /// itself.
     wanted: Vec<SmSessionParams>,
-    /// Configured sessions whose establishment failed, waiting to be
-    /// re-attempted (#379)
+    /// Configured sessions whose establishment failed (#379), or that the
+    /// network released by synchronisation (#608), waiting to be asked for
+    /// again
     retries: Vec<RetryEntry>,
+    /// Whether a configured session the network released by synchronisation is
+    /// established again (#608, `UeConfig::reestablish_configured_sessions`)
+    reestablish_released: bool,
     /// PTIs whose procedure timer expired while the UE had no NAS signalling
     /// connection: the retransmission waits for one (#409 follow-up). A 5GSM
     /// message travels in UL NAS TRANSPORT, which 5GMM sends only in
@@ -474,8 +490,16 @@ impl SmOrchestrator {
             type_override: HashMap::new(),
             wanted: Vec::new(),
             retries: Vec::new(),
+            reestablish_released: true,
             held_retransmissions: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Whether a configured PDU session the network released by
+    /// synchronisation is established again (#608): on by default, from
+    /// `UeConfig::reestablish_configured_sessions`.
+    pub fn set_reestablish_released_sessions(&mut self, on: bool) {
+        self.reestablish_released = on;
     }
 
     // ========================================================================
@@ -676,6 +700,16 @@ impl SmOrchestrator {
         }
     }
 
+    /// Test hook: every established session became active `secs` earlier.
+    #[cfg(test)]
+    pub(crate) fn age_sessions_for_test(&mut self, secs: u64) {
+        for s in self.sessions.iter_mut().flatten() {
+            s.established_at = s
+                .established_at
+                .and_then(|at| at.checked_sub(std::time::Duration::from_secs(secs)));
+        }
+    }
+
     fn retry_is_due(&self, r: &RetryEntry) -> bool {
         if std::time::Instant::now() < r.due_at {
             return false;
@@ -814,6 +848,52 @@ impl SmOrchestrator {
         {
             self.queue_retry(base, failures.saturating_add(1));
         }
+    }
+
+    /// Queue the re-establishment of a session the network released by
+    /// synchronising the UE's session state, if it serves a configured session
+    /// and the option is on (#608). The UE released it locally because the
+    /// network no longer holds it (a PDU session status IE that marks it
+    /// inactive, TS 24.501 §5.5.1.3.4, §5.6.1.4.1, §5.6.1.5; a PDU SESSION
+    /// MODIFICATION REJECT with #43, §6.4.2.5 b)). The UE-requested
+    /// establishment (§6.4.1) follows the #379 re-attempt rules: after any
+    /// back-off timer in the session's scope, otherwise after the UE's own wait.
+    ///
+    /// The wait is bounded so a network that keeps releasing the session is not
+    /// asked in a loop. A session that was up for [`SM_REESTABLISH_STABLE_SECS`]
+    /// counts as a first failure (2 s). One released sooner, or one still
+    /// being established (its establishment abandoned), counts as one more
+    /// consecutive failure, so the wait doubles up to [`SM_RETRY_MAX_SECS`]. A
+    /// session the UE released itself is no longer configured
+    /// (`send_release_request`), so `queue_retry` drops it.
+    fn reestablish_after_network_release(&mut self, session: Option<PduSession>) {
+        let Some(session) = session else {
+            return;
+        };
+        let Some(base) = session.wanted else {
+            return;
+        };
+        if !self.reestablish_released {
+            info!(
+                "Configured PDU session {} released by the network: not re-established \
+                 (reestablish_configured_sessions is off)",
+                session.psi
+            );
+            return;
+        }
+        let stable = session.established_at.is_some_and(|at| {
+            at.elapsed() >= std::time::Duration::from_secs(SM_REESTABLISH_STABLE_SECS)
+        });
+        let failures = if stable {
+            1
+        } else {
+            session.failures.saturating_add(1)
+        };
+        info!(
+            "Configured PDU session {} released by the network: re-establishing it (#608)",
+            session.psi
+        );
+        self.queue_retry(base, failures);
     }
 
     // ========================================================================
@@ -1157,14 +1237,17 @@ impl SmOrchestrator {
                     "PDU session status IE marks PSI {psi} inactive while it is active on \
                      the UE: releasing locally (TS 24.501 §5.6.1.4.2)"
                 );
-                self.clear_session(psi);
+                let session = self.take_session(psi);
                 // Abort any in-flight procedure for this PSI so its PTI is
                 // returned and its timer stopped, rather than left retransmitting
                 // against a session that no longer exists.
                 for (pti, _) in self.pt.abort_by_psi(psi) {
                     self.pending.remove(&pti);
+                    self.held_retransmissions.remove(&pti);
                 }
                 outs.push(SmOutput::SessionReleased { psi });
+                // A configured session is asked for again (#608)
+                self.reestablish_after_network_release(session);
             }
         }
         outs
@@ -1655,6 +1738,7 @@ impl SmOrchestrator {
 
         if let Some(s) = self.session_mut(psi) {
             s.state = PsState::Active;
+            s.established_at = Some(std::time::Instant::now());
             s.selected_type = Some(acc.selected_pdu_session_type.value);
             s.selected_ssc_mode = Some(acc.selected_ssc_mode.value);
             s.ipv4 = ipv4;
@@ -2008,10 +2092,13 @@ impl SmOrchestrator {
 
         let mut outs = Vec::new();
         match cause {
-            // 6.4.2.4: #43 "invalid PDU session identity" -> release locally
+            // §6.4.2.5 b): #43 "invalid PDU session identity" -> release
+            // locally. The SMF does not hold the session: a configured one is
+            // asked for again (#608).
             SmCause::InvalidPduSessionIdentity => {
-                self.clear_session(psi);
+                let session = self.take_session(psi);
                 outs.push(SmOutput::SessionReleased { psi });
+                self.reestablish_after_network_release(session);
             }
             // #26 / #67 / #69 / #70 with a back-off timer IE
             SmCause::InsufficientResources
@@ -4608,5 +4695,204 @@ mod tests {
         assert!(orch.has_pending_retry());
         orch.release_all_locally();
         assert!(!orch.has_pending_retry());
+    }
+
+    // ========================================================================
+    // #608: re-establishing a configured session the network released by
+    // synchronisation (TS 24.501 §5.5.1.3.4, §5.6.1.4.1, §5.6.1.5, §6.4.2.5 b))
+    // ========================================================================
+
+    /// The configured session `test_params()`, established by a real PDU
+    /// SESSION ESTABLISHMENT ACCEPT: (orchestrator, PSI).
+    fn configured_and_up_608() -> (SmOrchestrator, u8) {
+        let (mut orch, ids) = configured(&[test_params()]);
+        let (psi, pti) = ids[0];
+        let outs = deliver(&mut orch, conformant_accept_bytes(psi, pti), psi);
+        assert!(
+            outs.contains(&SmOutput::SessionEstablished {
+                psi,
+                ipv4: Some([10, 45, 0, 2])
+            }),
+            "{outs:?}"
+        );
+        (orch, psi)
+    }
+
+    /// The queued re-establishment goes out once its wait is over: the
+    /// configured session's DNN and S-NSSAI, an initial request. Returns
+    /// (PSI, PTI).
+    fn re_establishment_608(orch: &mut SmOrchestrator) -> (u8, u8) {
+        assert!(!orch.has_due_retry(), "not before the UE's own wait");
+        assert!(orch.retry_wanted_sessions().is_empty());
+        elapse_retry_waits(orch);
+        assert!(orch.has_due_retry());
+        let outs = orch.retry_wanted_sessions();
+        let reqs = sent_establishment_requests(&outs);
+        assert_eq!(reqs.len(), 1, "{outs:?}");
+        let (t, psi, pti) = &reqs[0];
+        assert_eq!(t.request_type, Some(RequestType::InitialRequest));
+        assert_eq!(t.dnn, Some(encode_dnn_value("internet")));
+        assert_eq!(t.s_nssai, Some(vec![0x01]));
+        assert!(!orch.has_pending_retry());
+        (*psi, *pti)
+    }
+
+    fn modification_reject_bytes_608(psi: u8, pti: u8, cause: SmCause) -> Vec<u8> {
+        use nextgsim_nas::ies::ie3;
+        let rej = PduSessionModificationReject::new(
+            psi,
+            pti,
+            ie3::SmCause::try_from(cause as u8).unwrap(),
+        );
+        let mut buf = Vec::new();
+        rej.encode(&mut buf);
+        buf
+    }
+
+    /// The #2309 / #601 live path: a PDU session status IE marks the configured
+    /// session inactive. The UE releases it locally and, after its own short
+    /// wait, asks for it again; the network's accept brings it back.
+    #[test]
+    fn a_configured_session_the_network_reports_inactive_is_re_established_608() {
+        let (mut orch, psi) = configured_and_up_608();
+
+        let outs = orch.reconcile_pdu_session_status(0);
+
+        assert_eq!(outs, vec![SmOutput::SessionReleased { psi }]);
+        assert!(orch.session(psi).is_none());
+        assert!(
+            orch.has_pending_retry(),
+            "a configured session is asked for again"
+        );
+        assert_eq!(queued_wait(&orch, &test_params()), 2);
+        let (psi, pti) = re_establishment_608(&mut orch);
+        let outs = deliver(&mut orch, conformant_accept_bytes(psi, pti), psi);
+        assert!(outs.contains(&SmOutput::SessionEstablished {
+            psi,
+            ipv4: Some([10, 45, 0, 2])
+        }));
+        assert!(!orch.has_pending_retry());
+    }
+
+    /// Bounded: a session the network releases again soon after each
+    /// re-establishment waits twice as long each time, up to 64 s; one that
+    /// stayed up for 64 s starts again from 2 s.
+    #[test]
+    fn a_session_released_again_soon_waits_longer_each_time_608() {
+        let (mut orch, mut psi) = configured_and_up_608();
+        for expected in [2, 4, 8, 16, 32, 64, 64] {
+            assert_eq!(
+                orch.reconcile_pdu_session_status(0),
+                vec![SmOutput::SessionReleased { psi }]
+            );
+            assert_eq!(queued_wait(&orch, &test_params()), expected);
+            let (p, pti) = re_establishment_608(&mut orch);
+            deliver(&mut orch, conformant_accept_bytes(p, pti), p);
+            psi = p;
+        }
+        // Up for 64 s this time: a first failure again
+        orch.age_sessions_for_test(SM_REESTABLISH_STABLE_SECS);
+        let outs = orch.reconcile_pdu_session_status(0);
+        assert_eq!(outs, vec![SmOutput::SessionReleased { psi }]);
+        assert_eq!(queued_wait(&orch, &test_params()), 2);
+    }
+
+    /// A running back-off timer in the session's scope holds the
+    /// re-establishment until it expires (TS 24.501 §6.4.1.4.2).
+    #[test]
+    fn a_running_back_off_timer_holds_the_re_establishment_608() {
+        let (mut orch, psi) = configured_and_up_608();
+        let outs = orch.start_modification(psi);
+        let (_, inner) = unwrap_ul(first_sent_pdu(&outs));
+        // Modification Reject #26 with a back-off timer (1 min): T3396 runs for
+        // the DNN while the session stays up
+        let rej = vec![0x2E, psi, inner[2], 0xCA, 26, 0x37, 0x01, 0xA1];
+        deliver(&mut orch, rej, psi);
+        assert!(orch.is_backed_off(Some(&[0x01]), Some("internet")));
+
+        orch.reconcile_pdu_session_status(0);
+
+        assert!(orch.has_pending_retry());
+        elapse_retry_waits(&mut orch);
+        assert!(!orch.has_due_retry(), "T3396 bars it");
+        assert!(orch.retry_wanted_sessions().is_empty());
+        expire_backoffs(&mut orch);
+        assert!(orch.has_due_retry());
+        one_request(&orch.retry_wanted_sessions());
+    }
+
+    /// §6.4.2.5 b): a MODIFICATION REJECT #43 says the SMF does not hold the
+    /// session. It is released locally, and a configured one is asked for again.
+    #[test]
+    fn a_modification_reject_43_re_establishes_a_configured_session_608() {
+        let (mut orch, psi) = configured_and_up_608();
+        let outs = orch.start_modification(psi);
+        let (_, inner) = unwrap_ul(first_sent_pdu(&outs));
+
+        let outs = deliver(
+            &mut orch,
+            modification_reject_bytes_608(psi, inner[2], SmCause::InvalidPduSessionIdentity),
+            psi,
+        );
+
+        assert!(
+            outs.contains(&SmOutput::SessionReleased { psi }),
+            "{outs:?}"
+        );
+        assert!(orch.session(psi).is_none());
+        assert_eq!(queued_wait(&orch, &test_params()), 2);
+        re_establishment_608(&mut orch);
+    }
+
+    /// An establishment the network abandoned (still pending when the status IE
+    /// marks it inactive) is a failed attempt: asked for again after the wait
+    /// for one more failure.
+    #[test]
+    fn an_abandoned_configured_establishment_is_asked_for_again_608() {
+        let (mut orch, ids) = configured(&[test_params()]);
+        let psi = ids[0].0;
+
+        assert_eq!(
+            orch.reconcile_pdu_session_status(0),
+            vec![SmOutput::SessionReleased { psi }]
+        );
+
+        assert!(!orch.pt.has_pending(), "T3580 stopped");
+        assert_eq!(queued_wait(&orch, &test_params()), 2);
+        re_establishment_608(&mut orch);
+    }
+
+    /// Only configured sessions the UE still holds come back: not a one-off
+    /// (CLI or application) session, not one the UE is releasing itself, and
+    /// none at all with `reestablish_configured_sessions` off.
+    #[test]
+    fn only_a_held_configured_session_is_re_established_608() {
+        // One-off
+        let (mut orch, psi) = established();
+        assert_eq!(
+            orch.reconcile_pdu_session_status(0),
+            vec![SmOutput::SessionReleased { psi }]
+        );
+        assert!(!orch.has_pending_retry(), "a one-off session");
+
+        // Released by the UE (ps-release): the status IE crosses the release
+        let (mut orch, psi) = configured_and_up_608();
+        assert!(!orch.start_release(psi).is_empty());
+        assert_eq!(
+            orch.reconcile_pdu_session_status(0),
+            vec![SmOutput::SessionReleased { psi }]
+        );
+        assert!(!orch.has_pending_retry(), "released by the UE");
+
+        // Option off
+        let (mut orch, psi) = configured_and_up_608();
+        orch.set_reestablish_released_sessions(false);
+        assert_eq!(
+            orch.reconcile_pdu_session_status(0),
+            vec![SmOutput::SessionReleased { psi }]
+        );
+        assert!(!orch.has_pending_retry(), "option off");
+        let outs = orch.start_modification(psi);
+        assert!(outs.is_empty(), "the session is gone");
     }
 }

@@ -9474,6 +9474,65 @@ mod tests {
         assert!(carries_establishment_request(&sm_outs), "{sm_outs:?}");
     }
 
+    /// #608, the nextgcore #2309 / #601 live path: a protected SERVICE ACCEPT
+    /// whose PDU session status IE marks the configured session inactive. The
+    /// UE releases it locally (TS 24.501 §5.6.1.4.1) and, after its own short
+    /// wait, asks for it again on the connection the Service Accept completed.
+    /// Before #608 it stayed registered with no PDU session.
+    #[test]
+    fn a_service_accept_marking_a_configured_session_inactive_re_establishes_it_608() {
+        use crate::nas::drive_session_retries;
+        use crate::nas::sm::{SmOrchestrator, SmOutput, SmSessionParams};
+        use nextgsim_nas::messages::sm::{PduSessionTypeValue, SscModeValue};
+
+        let mut sm = SmOrchestrator::new();
+        sm.establish_default_sessions(&[SmSessionParams {
+            session_type: PduSessionTypeValue::Ipv4,
+            ssc_mode: SscModeValue::SscMode1,
+            dnn: Some("internet".to_string()),
+            s_nssai: Some(vec![0x01]),
+            emergency: false,
+            requested_5qi: None,
+            subscription_index: 0,
+        }]);
+        assert_eq!(sm.activate_pending_sessions_for_test(), vec![1]);
+
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.on_nas_signalling_connection_released();
+        orch.start_service_request(ServiceType::Data, uplink_data_status(&[1]));
+        let mut accept = ServiceAccept::new();
+        accept.pdu_session_status = Some(0x0000);
+        let mut plain = Vec::new();
+        accept.encode(&mut plain);
+        let outs = orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        let status = outs
+            .iter()
+            .find_map(|o| match o {
+                MmOutput::NetworkPduSessionStatus(s) => Some(*s),
+                _ => None,
+            })
+            .expect("the PDU session status IE");
+        assert_eq!(
+            sm.reconcile_pdu_session_status(status),
+            vec![SmOutput::SessionReleased { psi: 1 }]
+        );
+
+        // Not at once ...
+        let (mm_outs, sm_outs) = drive_session_retries(&mut orch, &mut sm);
+        assert!(
+            mm_outs.is_empty() && sm_outs.is_empty(),
+            "{mm_outs:?} {sm_outs:?}"
+        );
+        // ... but after the UE's own wait, on the connection
+        sm.end_retry_waits_for_test();
+        let (mm_outs, sm_outs) = drive_session_retries(&mut orch, &mut sm);
+        assert!(mm_outs.is_empty(), "{mm_outs:?}");
+        assert!(carries_establishment_request(&sm_outs), "{sm_outs:?}");
+        assert!(!sm.has_pending_retry());
+    }
+
     /// #426 review: during a registration or deregistration procedure
     /// (5GMM-REGISTERED-INITIATED / -DEREGISTERED-INITIATED) a 5GSM
     /// retransmission is held, though connected; once 5GMM-REGISTERED it goes.
