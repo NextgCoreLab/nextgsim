@@ -3339,7 +3339,9 @@ impl MmOrchestrator {
 
     /// Handle a Security Mode Command received with a "new security
     /// context" security header (SHT 0x03/0x04). The NAS-MAC is verified
-    /// with the *new* keys before the context is activated.
+    /// with the *new* keys before the context is activated. Until it verifies,
+    /// the new keys exist only in a staged copy: a command the UE does not
+    /// accept leaves the context in use unchanged (#619).
     fn handle_security_mode_command(
         &mut self,
         payload: &[u8],
@@ -3417,33 +3419,43 @@ impl MmOrchestrator {
             return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
         }
 
+        // Steps 4) and 5) work on a STAGED copy of the context: the ABBA, KAMF,
+        // NAS keys, algorithms and COUNTs the command selects are committed only
+        // once its NAS-MAC verifies with the staged KNASint (TS 33.501 §6.7.2). On
+        // every failure the context in use stays exactly as it was, and the
+        // SECURITY MODE REJECT is protected with it (TS 24.501 §5.4.2.5). Changing
+        // it first let a command with a bad MAC switch a UE with an active context
+        // to NEA0 and reset its COUNTs, though the command was rejected (#619).
+        let mut staged = self.sec.clone();
+        let mut staged_abba = self.abba.clone();
+
         // 4) If the SMC signals a (different) ABBA, re-derive KAMF with it
         // (TS 33.501 Annex A.7: ABBA is a KAMF derivation input)
         if let Some(ref abba) = smc.abba {
-            if *abba != self.abba {
-                let Some(kseaf) = self.sec.keys().kseaf().copied() else {
+            if *abba != staged_abba {
+                let Some(kseaf) = staged.keys().kseaf().copied() else {
                     warn!("SMC carries new ABBA but no KSEAF stored");
                     return self
                         .send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
                 };
                 info!("SMC carries new ABBA {abba:02x?}: re-deriving KAMF");
-                self.abba = abba.clone();
-                let kamf = derive_kamf(&kseaf, self.identity.supi.as_bytes(), &self.abba);
-                self.sec.keys_mut().set_kamf(&kamf);
-                self.sec.keys_mut().abba = self.abba.clone();
+                staged_abba = abba.clone();
+                let kamf = derive_kamf(&kseaf, self.identity.supi.as_bytes(), &staged_abba);
+                staged.keys_mut().set_kamf(&kamf);
+                staged.keys_mut().abba = staged_abba.clone();
             }
         }
 
         // 5) Derive the NAS keys and verify the SMC NAS-MAC *before*
         // activating the new context (TS 33.501 6.7.2)
-        if let Err(e) = self.sec.derive_nas_keys(cipher_alg, integ_alg) {
+        if let Err(e) = staged.derive_nas_keys(cipher_alg, integ_alg) {
             warn!("NAS key derivation failed: {e}");
             return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
         }
-        self.sec.reset_counts();
+        staged.reset_counts();
 
         let count = NasCount::new(0, sqn);
-        let knas_int = *self.sec.keys().knas_int().expect("knas_int derived above");
+        let knas_int = *staged.keys().knas_int().expect("knas_int derived above");
         if let Err(e) = verify_nas_mac(
             integ_alg,
             &knas_int,
@@ -3453,11 +3465,13 @@ impl MmOrchestrator {
             payload,
             &mac,
         ) {
-            warn!("SMC NAS-MAC verification failed ({e}): rejecting, keys NOT activated");
+            warn!("SMC NAS-MAC verification failed ({e}): rejecting, context in use unchanged");
             return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
         }
 
-        // MAC verified: activate the new security context
+        // MAC verified: commit the staged context and activate it
+        self.sec = staged;
+        self.abba = staged_abba;
         self.sec.set_nas_ksi(smc.ng_ksi);
         self.sec.update_downlink_count(&count);
         self.secure_exchange = true;
@@ -7645,6 +7659,218 @@ mod tests {
             &kamf_new,
             "KAMF must be re-derived from the signalled ABBA"
         );
+    }
+
+    /// Everything a Security Mode Command could change, for comparing a UE
+    /// before and after one (#619): the whole NAS security context (state,
+    /// ngKSI, COUNTs, every key, the algorithms), the ABBA, the secure exchange.
+    fn security_state_619(orch: &MmOrchestrator) -> String {
+        state_of_619(orch.security_context(), orch)
+    }
+
+    fn state_of_619(sec: &NasSecurityContext, orch: &MmOrchestrator) -> String {
+        format!(
+            "{sec:?} abba={:02x?} secure_exchange={}",
+            orch.abba, orch.secure_exchange
+        )
+    }
+
+    /// [`security_state_619`] of `orch` once it has sent one more uplink
+    /// message under its current context, and changed nothing else: what a
+    /// rejected Security Mode Command must leave behind, the SECURITY MODE
+    /// REJECT having used one uplink COUNT (#619).
+    fn after_one_uplink_619(orch: &MmOrchestrator) -> String {
+        let mut sec = orch.security_context().clone();
+        sec.increment_uplink_count().expect("COUNT");
+        state_of_619(&sec, orch)
+    }
+
+    /// The security header type of an uplink `pdu` and the message it carries,
+    /// opened with `sec` (a copy of the context it should be protected with) at
+    /// that context's uplink COUNT (#619).
+    fn opened_with_619(sec: &NasSecurityContext, pdu: &[u8]) -> (u8, Vec<u8>) {
+        let count = *sec.uplink_count();
+        let mac = compute_nas_mac(
+            sec.integrity_algorithm(),
+            sec.keys().knas_int().expect("KNASint"),
+            &count,
+            NasDirection::Uplink,
+            count.sqn,
+            &pdu[7..],
+        );
+        assert_eq!(
+            &pdu[2..6],
+            &mac,
+            "the MAC verifies under the context: {pdu:02x?}"
+        );
+        assert_eq!(pdu[6], count.sqn, "the SQN is the context's uplink COUNT");
+        let mut payload = pdu[7..].to_vec();
+        if pdu[1] == u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered) {
+            nas_cipher(
+                sec.ciphering_algorithm(),
+                sec.keys().knas_enc().expect("KNASenc"),
+                &count,
+                NAS_BEARER,
+                NasDirection::Uplink,
+                &mut payload,
+            );
+        }
+        (pdu[1], payload)
+    }
+
+    /// A Security Mode Command selecting NEA2/NIA2 and signalling `abba`,
+    /// with its NAS-MAC computed under the KAMF that ABBA gives, or `bad_mac`
+    /// (#619).
+    fn smc_with_abba_619(orch: &MmOrchestrator, abba: &[u8], bad_mac: Option<[u8; 4]>) -> Vec<u8> {
+        let mut smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(2, 2),
+            NasKeySetIdentifier::new(nextgsim_nas::security::SecurityContextType::Native, 1),
+            replayed_caps(orch),
+        );
+        smc.abba = Some(abba.to_vec());
+        let mut inner = Vec::new();
+        smc.encode(&mut inner);
+        let kseaf = *orch.security_context().keys().kseaf().expect("KSEAF");
+        let kamf = derive_kamf(&kseaf, orch.identity.supi.as_bytes(), abba);
+        let knas_int = nextgsim_crypto::kdf::derive_knas_int(&kamf, 2);
+        let mac = bad_mac.unwrap_or_else(|| {
+            compute_nas_mac(
+                IntegrityAlgorithm::Nia2,
+                &knas_int,
+                &NasCount::new(0, 0),
+                NasDirection::Downlink,
+                0,
+                &inner,
+            )
+        });
+        let mut pdu = vec![0x7E, 0x03];
+        pdu.extend_from_slice(&mac);
+        pdu.push(0);
+        pdu.extend_from_slice(&inner);
+        pdu
+    }
+
+    /// **#619**, TS 24.501 §5.4.2.5, TS 33.501 §6.7.2: a Security Mode Command
+    /// whose NAS-MAC fails leaves the context in use exactly as it was, but for
+    /// the uplink COUNT its SECURITY MODE REJECT uses. Here
+    /// it selects NEA0, against a registered UE ciphering with NEA2. The
+    /// SECURITY MODE REJECT and the next uplink are both protected under the
+    /// old context (NEA2, the COUNTs carried on), so the uplink stays
+    /// ciphered. Before, the keys, algorithms and COUNTs were replaced before
+    /// the MAC check: the rejected command switched the UE to NEA0 (a
+    /// plaintext payload under security header type 2) and reset its COUNTs.
+    ///
+    /// REVERT-VERIFIED: with the command applied to the context in use before
+    /// the MAC check, this fails at "unchanged".
+    #[test]
+    fn a_security_mode_command_with_a_bad_mac_leaves_the_context_in_use_unchanged_619() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let expected = after_one_uplink_619(&orch);
+        let old = orch.security_context().clone();
+        assert_eq!(
+            old.ciphering_algorithm(),
+            CipheringAlgorithm::Nea2,
+            "precondition"
+        );
+        assert_ne!(
+            old.uplink_count().to_u32(),
+            0,
+            "precondition: COUNTs not at 0"
+        );
+
+        let smc = build_protected_smc(&orch, 0, 2, Some([0xDE, 0xAD, 0xBE, 0xEF]));
+        let outs = orch.handle_downlink(&smc);
+        assert_eq!(security_state_619(&orch), expected, "unchanged");
+
+        let reject = first_sent_pdu(&outs).to_vec();
+        let (sht, plain) = opened_with_619(&old, &reject);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered)
+        );
+        assert_eq!(plain[2], u8::from(MmMessageType::SecurityModeReject));
+        assert_ne!(&reject[7..], &plain[..], "the reject is ciphered (NEA2)");
+
+        let mut old = old;
+        old.increment_uplink_count().expect("COUNT");
+        let mut status = Vec::new();
+        FiveGMmStatus::new(MmCause::MessageTypeNonExistent).encode(&mut status);
+        let pdu = orch.protect_if_active(status.clone());
+        let (sht, plain) = opened_with_619(&old, &pdu);
+        assert_eq!(
+            sht,
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered)
+        );
+        assert_eq!(plain, status);
+        assert_ne!(
+            &pdu[7..],
+            &status[..],
+            "the next uplink is still ciphered (NEA2)"
+        );
+    }
+
+    /// **#619**: the same with a command that signals a new ABBA. The ABBA and
+    /// the KAMF it would re-derive stay as they were, with the rest of the
+    /// context. Before, both were overwritten before the MAC check.
+    ///
+    /// REVERT-VERIFIED: with the ABBA and KAMF applied to the context in use
+    /// before the MAC check, this fails at "unchanged".
+    #[test]
+    fn a_security_mode_command_with_a_new_abba_and_a_bad_mac_leaves_the_context_unchanged_619() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let expected = after_one_uplink_619(&orch);
+        let kamf = *orch.security_context().keys().kamf().expect("KAMF");
+
+        let smc = smc_with_abba_619(&orch, &[0x00, 0x01], Some([0xDE, 0xAD, 0xBE, 0xEF]));
+        let outs = orch.handle_downlink(&smc);
+        let reject = first_sent_pdu(&outs);
+        assert_eq!(
+            reject[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered)
+        );
+        assert_eq!(security_state_619(&orch), expected, "unchanged");
+        assert_eq!(orch.security_context().keys().kamf(), Some(&kamf));
+        assert_eq!(orch.abba, vec![0x00, 0x00]);
+    }
+
+    /// **#619**, the positive control: a Security Mode Command whose NAS-MAC
+    /// verifies still takes effect on a UE with an active context, and all of
+    /// it does: the new ABBA (in the orchestrator and in the context's keys),
+    /// the KAMF it gives, the ngKSI, and the COUNTs reset (the SECURITY MODE
+    /// COMPLETE goes out at uplink COUNT 0).
+    ///
+    /// REVERT-VERIFIED: committing the staged context without its ABBA fails
+    /// at "the new ABBA". Not committing the staged context at all fails every
+    /// test that needs an accepted command, this one in its fixture.
+    #[test]
+    fn a_security_mode_command_that_verifies_commits_the_whole_staged_context_619() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let new_abba = vec![0x00, 0x01];
+        let kseaf = *orch.security_context().keys().kseaf().expect("KSEAF");
+        let kamf_new = derive_kamf(&kseaf, orch.identity.supi.as_bytes(), &new_abba);
+
+        let smc = smc_with_abba_619(&orch, &new_abba, None);
+        let outs = orch.handle_downlink(&smc);
+        let complete = first_sent_pdu(&outs);
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext)
+        );
+        assert_eq!(
+            complete[6], 0,
+            "the SECURITY MODE COMPLETE is sent at uplink COUNT 0"
+        );
+        let sec = orch.security_context();
+        assert_eq!(sec.keys().kamf(), Some(&kamf_new), "the new KAMF");
+        assert_eq!(orch.abba, new_abba, "the new ABBA");
+        assert_eq!(sec.keys().abba, new_abba, "the new ABBA, in the keys");
+        assert_eq!(sec.ng_ksi(), 1, "the new ngKSI");
+        assert_eq!(
+            sec.uplink_count().to_u32(),
+            1,
+            "COUNTs reset, then the COMPLETE"
+        );
+        assert!(sec.is_active());
     }
 
     // ========================================================================
