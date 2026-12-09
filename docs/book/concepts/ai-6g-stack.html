@@ -15,8 +15,8 @@
         <link rel="icon" href="../favicon-de23e50b.svg">
         <link rel="shortcut icon" href="../favicon-8114d1fc.png">
         <link rel="stylesheet" href="../css/variables-8adf115d.css">
-        <link rel="stylesheet" href="../css/general-e96d0476.css">
-        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
         <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
 
         <!-- Fonts -->
@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-bbb7f802.js";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-09918d46.js"></script>
+        <script src="../toc-50130fbe.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -191,13 +191,18 @@ already carry per-row honesty badges, and everything here is at least as blunt.<
 that are compiled into the binaries but are switched OFF by default and are not
 exercised by the validated end-to-end (E2E) path.</strong> The one genuinely
 operational piece of ML infrastructure is an ONNX Runtime inference wrapper
-(<code>nextgsim-ai</code>), and <strong>no <code>.onnx</code> model ships with the repository</strong>, so even when
-a 6G task is enabled it typically runs a non-neural fallback (mean-pooling,
-linear extrapolation, TF-IDF, a kNN surrogate).</p>
+(<code>nextgsim-ai</code>), and <strong>no trained <code>.onnx</code> model ships with the repository</strong>: the
+one <code>.onnx</code> file in the tree is the D440B reference graph, a fixed
+constant-velocity step that a script writes and no training produced (see
+<a href="#models-used-by-the-demos">Models used by the demos</a>). So even when a 6G task
+is enabled it typically runs a non-neural fallback (mean-pooling, linear
+extrapolation, TF-IDF, a kNN surrogate).</p>
 <blockquote>
-<p><strong>Honesty note:</strong> These AI/6G modules are validated only by <strong>per-crate unit
-tests</strong> plus a <strong>channel-level integration test</strong>
-(<code>tests/src/sixg_task_integration.rs</code>); they are <strong>not</strong> third-party certified
+<p><strong>Honesty note:</strong> These AI/6G modules are validated by <strong>per-crate unit
+tests</strong>, <strong>channel- and wiring-level integration tests</strong>
+(<code>tests/src/sixg_task_integration.rs</code>, <code>tests/src/sixg_live_wiring.rs</code>) and,
+for the opt-in demos only, docker check scripts against NextGCore
+(<code>scripts/demo/*-check.sh</code>); they are <strong>not</strong> third-party certified
 and <strong>not</strong> conformance-tested. The project’s headline validation — the matched
 simulator driving its own gNB/UE against the NextGCore 5G core over N2
 (NGAP/SCTP) and N3 (GTP-U), with the <strong>UE→UPF GTP-U data plane verified</strong>
@@ -214,43 +219,57 @@ comments, phrased “per code comments”.</p>
 all of which default to “off”:</p>
 <ol>
 <li>
-<p><strong>Compile gate (UE only).</strong> In <code>nextgsim-ue/Cargo.toml</code> (lines 27-33) <strong>seven</strong>
+<p><strong>Compile gate.</strong> In <code>nextgsim-ue/Cargo.toml</code> (lines 129-135) <strong>seven</strong>
 client crates (<code>nextgsim-she</code>, <code>-nwdaf</code>, <code>-nkef</code>, <code>-isac</code>, <code>-agent</code>, <code>-fl</code>,
-<code>-semantic</code>) are declared <code>optional = true</code>. There is <strong>no <code>[features]</code> section
-and no <code>default</code> feature</strong> enabling them, so a normal <code>cargo build</code>/<code>nr-ue</code>
+<code>-semantic</code>) are declared <code>optional = true</code>, and <code>default = []</code> enables none of
+them. The <code>6g</code> feature enables five at once (<code>-she</code>, <code>-nwdaf</code>, <code>-isac</code>, <code>-fl</code>,
+<code>-semantic</code>), and some demo features enable one each (<code>demo-d444a-ambr-adapt</code>,
+<code>demo-d445a-fl-t8</code>, <code>demo-d443a-edge-budget</code>). So a normal <code>cargo build</code>/<code>nr-ue</code>
 binary does not contain them at all — every UE-side 6G task type is behind
 <code>#[cfg(feature = "nextgsim-…")]</code> in <code>nextgsim-ue/src/tasks.rs</code>. Only <strong>five</strong> of
 the seven (<code>-she</code>, <code>-nwdaf</code>, <code>-isac</code>, <code>-fl</code>, <code>-semantic</code>) actually gate UE task
-types (<code>tasks.rs</code> lines 117-159 etc.); <code>-nkef</code> and <code>-agent</code> are declared
+types (<code>tasks.rs</code> lines 96-139 etc.); <code>-nkef</code> and <code>-agent</code> are declared
 optional but are not consumed by any UE task type. On the gNB
-side (<code>nextgsim-gnb/Cargo.toml</code>) the six crates are non-optional, so they are
-always compiled in, but that only affects binary size, not behaviour.</p>
+side (<code>nextgsim-gnb/Cargo.toml</code>, lines 143-147) five crates (<code>-she</code>, <code>-nwdaf</code>,
+<code>-nkef</code>, <code>-isac</code>, <code>-agent</code>) are optional too: the gNB’s <code>6g</code> feature enables all
+five, and demo features enable all or some of them (for example
+<code>demo-d446a-agent-conflict</code>, <code>model-registry</code>, <code>nkef-sba</code>). A default gNB
+build contains none of them.</p>
 </li>
 <li>
 <p><strong>Spawn gate (config flag).</strong> Even when compiled, a 6G task loop is only
 <code>tokio::spawn</code>-ed if its config flag is set. On the gNB,
-<code>nextgsim-gnb/src/main.rs</code> computes <code>any_6g</code> from <code>she_enabled</code>,
-<code>nwdaf_enabled</code>, <code>nkef_enabled</code>, <code>isac_enabled</code>, <code>agent_enabled</code>,
-<code>federated_learning_enabled</code> and only then calls <code>init_6g_tasks</code>; each task is
-further guarded by its own flag. On the UE, <code>nextgsim-ue/src/main.rs</code>
-(<code>spawn_tasks</code>) does the same with <code>cfg!(feature = …) &amp;&amp; *_enabled</code>. Every one
+<code>nextgsim-gnb/src/wiring.rs</code> (<code>any_6g_enabled</code>) checks <code>she_enabled</code>,
+<code>nwdaf_enabled</code>, <code>nkef_enabled</code>, <code>isac_enabled</code>, <code>agent_enabled</code>, each with
+<code>cfg!(feature = …)</code> for its crate, and only then calls <code>init_6g_tasks</code>; each task is
+further guarded by its own flag. On the UE, <code>nextgsim-ue/src/wiring.rs</code>
+(<code>any_6g_enabled</code>) does the same with <code>cfg!(feature = …) &amp;&amp; *_enabled</code>. Every one
 of these flags defaults to <code>false</code> in <code>nextgsim-common/src/config.rs</code>
-(gNB: lines ~223-229; UE <code>UeConfig</code>: lines ~1168-1172) and is written <code>false</code>
-in the shipped YAML.</p>
+(gNB: lines ~589-650; UE <code>UeConfig</code>: lines ~2849-2861) and is written <code>false</code>
+in the default YAML (<code>config/gnb.yaml</code>, <code>config/ue.yaml</code>,
+<code>docker/exit-gate/gnb.yaml</code>); only the opt-in demo configs under
+<code>config/demo-*/</code> set some of them <code>true</code>.</p>
 </li>
 <li>
 <p><strong>Drive gate (a message actually arrives).</strong> A spawned task is an idle
-actor until something sends it a message. There are only <strong>four live
-send-sites</strong> across the gNB into these tasks (verified by grep): the RRC task
-routes UE-originated 6G RRC messages to SHE/ISAC/NKEF
-(<code>nextgsim-gnb/src/rrc/task.rs</code>, <code>route_6g_ai_ml</code> / <code>route_6g_isac</code> /
-<code>route_6g_semantic</code>), and the ISAC task forwards a fused position to NWDAF
-(<code>nextgsim-gnb/src/isac/task.rs</code>). Those RRC messages only exist if a UE with
-the (off-by-default) 6G features emits them.</p>
+actor until something sends it a message. The gNB’s send-sites into these
+tasks (verified by grep) are: the RRC task routes UE-originated 6G RRC
+messages to SHE/ISAC/NKEF (<code>nextgsim-gnb/src/rrc/task.rs</code>, <code>route_6g_ai_ml</code> /
+<code>route_6g_isac</code> / <code>route_6g_semantic</code>); the ISAC task forwards a fused
+position to NWDAF (<code>nextgsim-gnb/src/isac/task.rs</code>); the RLS task, with no UE
+6G feature needed, gives NWDAF each UE’s heartbeat measurement and the cell
+load, and gives the Agent a cell observation on the same tick, whenever the
+6G tasks exist (<code>nextgsim-gnb/src/rls/task.rs</code>, <code>forward_measurement_to_nwdaf</code>,
+<code>report_cell_load_to_nwdaf</code>); the App task relays <code>nr-cli</code> NKEF and NWDAF
+commands; and each demo adds its own while it is active (D440A’s NGAP
+recommendation request, D441D’s served-UE report, D446A’s agent reports,
+D447A’s NKEF live facts). The 6G RRC messages only exist if a UE with the
+(off-by-default) 6G features emits them, and a default build compiles none
+of these tasks.</p>
 </li>
 </ol>
 <pre><code>              compile gate            spawn gate              drive gate
- UE 6G crate  cargo feature   →   config *_enabled   →   a 6G RRC msg arrives
+ 6G crate     cargo feature   →   config *_enabled   →   a message arrives
  (optional,       OFF             (false in YAML)          (none on E2E path)
   no default)                                                     │
                                                                   ▼
@@ -270,19 +289,19 @@ placeholder). “Drives a live path?” is answered for a <em>default</em> build
 <tr><th>Component</th><th>Crate / module</th><th>Depth</th><th>Drives a live path?</th><th>Validation</th></tr>
 </thead>
 <tbody>
-<tr><td>ONNX inference engine</td><td><code>nextgsim-ai</code> (<code>inference.rs</code> <code>OnnxEngine</code>)</td><td>full (as a wrapper)</td><td>Only if a task is enabled <em>and</em> a model is loaded; <strong>no model ships</strong></td><td>unit tests</td></tr>
+<tr><td>ONNX inference engine</td><td><code>nextgsim-ai</code> (<code>inference.rs</code> <code>OnnxEngine</code>)</td><td>full (as a wrapper)</td><td>Only if a task is enabled <em>and</em> a model is loaded; <strong>no trained model ships</strong> (the D440B reference graph is the only <code>.onnx</code>)</td><td>unit tests</td></tr>
 <tr><td>AI/ML NR air-interface models</td><td><code>nextgsim-ai/src/nr_models.rs</code></td><td>illustrative stub (lifecycle mgmt only)</td><td>No — library types, not wired to PHY</td><td>unit tests</td></tr>
-<tr><td>Federated learning</td><td><code>nextgsim-fl</code> + gNB <code>fl/task.rs</code>, UE <code>fl_participant/</code></td><td>partial (FedAvg/FedProx/Byzantine/DP real)</td><td>No — off by default</td><td>unit tests + integration test</td></tr>
+<tr><td>Federated learning</td><td><code>nextgsim-fl</code> (library + the <code>nr-fl-server</code> AF), UE <code>fl_participant/</code>; no gNB task since nextgsim#480</td><td>partial (FedAvg/FedProx/Byzantine/DP real)</td><td>No — off by default</td><td>unit tests + integration test</td></tr>
 <tr><td>— “SecAgg” secure aggregation</td><td><code>nextgsim-fl</code> <code>AggregationAlgorithm::MaskedSumDemo</code></td><td><strong>illustrative stub</strong> (masking demo, NOT Bonawitz)</td><td>No</td><td>unit tests</td></tr>
 <tr><td>Semantic codec</td><td><code>nextgsim-semantic</code> + UE <code>semantic_codec/</code></td><td>illustrative stub (mean-pool / nearest-neighbour)</td><td>No — UE crate optional+off</td><td>unit tests (incl. honesty guard)</td></tr>
 <tr><td>ISAC (sensing)</td><td><code>nextgsim-isac</code> + gNB <code>isac/task.rs</code>, UE <code>isac_sensor/</code></td><td>partial (fusion core) / stub (ML, SaaS)</td><td>No — off by default</td><td>unit tests + integration test</td></tr>
-<tr><td>NWDAF analytics</td><td><code>nextgsim-nwdaf</code> + gNB <code>nwdaf/task.rs</code>, UE <code>nwdaf_reporter/</code></td><td>partial (linear extrapolation)</td><td>No — off by default</td><td>unit tests + integration test</td></tr>
+<tr><td>NWDAF analytics</td><td><code>nextgsim-nwdaf</code> + gNB <code>nwdaf/task.rs</code>, UE <code>nwdaf_reporter/</code></td><td>partial (least-squares extrapolation; opt-in demos add a constant-turn Kalman baseline and the untrained ONNX constant-velocity graph)</td><td>No — off by default</td><td>unit tests + integration test</td></tr>
 <tr><td>NKEF knowledge exposure</td><td><code>nextgsim-nkef</code> + gNB <code>nkef/task.rs</code></td><td>partial (TF-IDF) / stub (neural embed, LLM)</td><td>No — off by default</td><td>unit tests</td></tr>
-<tr><td>AI agent framework</td><td><code>nextgsim-agent</code> + gNB <code>agent/task.rs</code></td><td>partial (real intent executors, no LLM/RL)</td><td>No — off by default</td><td>unit tests + integration test</td></tr>
+<tr><td>AI agent framework</td><td><code>nextgsim-agent</code> + gNB <code>agent/task.rs</code></td><td>partial (real intent executors; no LLM; RL library unwired)</td><td>No — off by default</td><td>unit tests + integration test</td></tr>
 <tr><td>Service Hosting Env (SHE)</td><td><code>nextgsim-she</code> + gNB <code>she/task.rs</code>, UE <code>she_client/</code></td><td>partial (placement scheduler, no orchestration)</td><td>No — off by default</td><td>unit tests</td></tr>
 <tr><td>UE ambient IoT</td><td><code>nextgsim-ue/src/ambient_iot/</code></td><td>illustrative stub (fleet + energy model)</td><td>No — sim-internal</td><td>unit tests</td></tr>
 <tr><td>UE ProSe / sidelink</td><td><code>nextgsim-ue/src/sidelink/</code></td><td>partial (real PC5-S messages and SRAP over an in-process medium; no PC5 radio)</td><td>No — <code>sidelink</code> feature and <code>prose_enabled</code></td><td>unit tests + <code>sidelink_pc5_e2e</code></td></tr>
-<tr><td>UE ranging</td><td><code>nextgsim-ue/src/ranging/</code></td><td>partial (range from configured geometry, carried to the LMF over LPP)</td><td>No — <code>sidelink</code> feature and <code>ranging_config.enabled</code></td><td>unit tests + <code>ranging_report_e2e</code></td></tr>
+<tr><td>UE ranging</td><td><code>nextgsim-ue/src/ranging/</code></td><td>partial (range from configured geometry, reported to the LMF as SL-RTT over SLPP, TS 38.355)</td><td>No — <code>sidelink</code> feature and <code>ranging_config.enabled</code></td><td>unit tests + <code>ranging_report_e2e</code></td></tr>
 <tr><td>UE MINT / UAV</td><td><code>nextgsim-ue/src/mint/</code>, <code>src/uav.rs</code></td><td>integrated with NextGCore (see note below)</td><td>Task spawned but idle by default</td><td>unit tests + nextgcore feature E2E</td></tr>
 <tr><td>gNB energy saving</td><td><code>nextgsim-gnb/src/energy/</code></td><td>prototype (cell sleep model)</td><td>No — <code>energy_saving_enabled=false</code></td><td>unit tests</td></tr>
 <tr><td>gNB MBS (NGAP)</td><td><code>nextgsim-gnb/src/mbs_ngap.rs</code></td><td>partial (Rel-17 MBS session procedures decoded and answered)</td><td>Yes — when the AMF sends MBS procedures</td><td>unit tests</td></tr>
@@ -306,17 +325,20 @@ the “only operational inference backend”</strong>. <code>inference.rs</code>
 crate (<code>ort::session::Session</code>, <code>session.run(ort::inputs![…])</code>) with selectable
 execution providers (CPU/CUDA/CoreML/DirectML/TensorRT) via <code>config.rs</code>
 <code>ExecutionProvider</code>. <code>tensor.rs</code> (<code>TensorData</code>) and <code>metrics.rs</code> round it out.</p>
-<p>The load-bearing caveat is repeated in the same doc comment: <strong>no <code>.onnx</code> model
-ships with the repository</strong>. So the engine works, but every downstream crate that
-“would use a model in production” falls back to a non-neural path when none is
-loaded. <code>nr_models.rs</code> (cited “per code comments” to TS 38.843 AI/ML for the NR
+<p>The load-bearing caveat: <strong>no trained model ships with the repository</strong>. The
+one committed <code>.onnx</code>, the D440B reference graph (<code>tools/d440b-model/</code>), is
+written by a script and is a fixed constant-velocity step, not a trained model.
+(The crate doc still says no <code>.onnx</code> ships at all; that comment is out of date,
+NextgCoreLab/nextgsim#617.) So the engine works, but every downstream crate
+that “would use a model in production” falls back to a non-neural path when
+none is loaded. <code>nr_models.rs</code> (cited “per code comments” to TR 38.843 AI/ML for the NR
 air interface — CSI prediction, beam management, ML positioning) is a
 model-lifecycle bookkeeping module (<code>NrModelDomain</code>), not something wired to a
 physical layer; nextgsim has no PHY, so these are types without a live consumer.</p>
 <p>Depth: <strong>full</strong> as an inference wrapper; the surrounding “AI air interface” is
 lifecycle scaffolding.</p>
 <h3 id="nextgsim-fl--federated-learning-and-the-secagg-that-isnt"><a class="header" href="#nextgsim-fl--federated-learning-and-the-secagg-that-isnt">nextgsim-fl — federated learning, and the “SecAgg” that isn’t</a></h3>
-<p>This is the most built-out AI crate (<code>nextgsim-fl/src/lib.rs</code> is ~3.3k lines).
+<p>This is the most built-out AI crate (<code>nextgsim-fl/src/lib.rs</code> is ~3.8k lines).
 The genuinely real parts:</p>
 <ul>
 <li><strong>FedAvg</strong> (<code>FederatedAggregator::fedavg_aggregate</code>) — sample-weighted average.</li>
@@ -325,10 +347,12 @@ the global model.</li>
 <li><strong>Byzantine-robust rules</strong> — <code>krum_aggregate</code>, <code>multi_krum_aggregate</code>,
 <code>trimmed_mean_aggregate</code>, <code>median_aggregate</code>.</li>
 <li><strong>Differential privacy</strong> — real Gaussian mechanism via Box-Muller
-(<code>sample_gaussian</code>), L2 clip-then-noise (<code>apply_dp_with_rng</code>), and an
-authoritative <strong>Rényi-DP moments accountant</strong> (<code>privacy_tracker_renyi</code>) that
-actually <strong>enforces</strong> the ε budget (<code>start_round</code> refuses to run once
-<code>would_exceed_after_next_round</code>).</li>
+(<code>sample_gaussian</code>), L2 clip-then-noise (<code>apply_dp_with_rng</code>), a
+basic-composition budget tracker (<code>PrivacyBudgetTracker</code>) that actually
+<strong>enforces</strong> the ε budget (<code>start_round</code> refuses to run once
+<code>would_exceed_after_next_round</code>), and a <strong>Rényi-DP moments accountant</strong>
+(<code>privacy_tracker_renyi</code>) that records the tighter ε but is not consulted by
+<code>start_round</code>.</li>
 <li><strong>Async FL</strong> with staleness weighting (<code>AsyncFederatedAggregator</code>), gradient
 compression (<code>topk_compress</code>), and hierarchical tiers (<code>FLTier</code>).</li>
 </ul>
@@ -347,11 +371,14 @@ code, but it is deliberately labelled a demo, not secure aggregation.</p>
 <p>Standards positioning is in the crate doc: aligned “per code comments” with the
 FL concepts of TR 23.700-80 and the AI/ML training-management model of TS 28.105
 §6.2b.2.15, whose NOTE 2 places FL algorithms / DP / secure-aggregation <em>outside</em>
-the scope of standardization. The <code>mns_adapter</code> module is explicitly “illustrative
-only — NOT a conformant YANG/JSON MnS schema”.</p>
-<p>On a live run the gNB <code>FlAggregatorTask</code> (<code>nextgsim-gnb/src/fl/task.rs</code>) and UE
-<code>FlParticipantTask</code> are both <strong>off by default</strong>; the training round is exercised
-by <code>test_fl_task_full_training_round_via_channel</code> in the integration test.</p>
+the scope of standardization. The <code>mns_adapter</code> module is explicitly “<strong>conceptual
+alignment only.</strong> These are plain serde structs, NOT a conformant YANG/JSON MnS
+schema”.</p>
+<p>The gNB has no FL task: its <code>FlAggregatorTask</code> (a hard-coded <code>FedAvg, 2</code> with
+<code>loss: 0.0</code> and no producer) was removed in nextgsim#480. Federated learning is an
+application-layer AF on the N6 side (TS 23.501 §5.46: AI/ML logic “is out of
+scope of 3GPP”), not a RAN function. The UE <code>FlParticipantTask</code> is <strong>off by
+default</strong>.</p>
 <p>Depth: <strong>partial-to-full</strong> research engine; the “SecAgg” is an <strong>illustrative
 stub</strong> by design.</p>
 <h3 id="nextgsim-semantic--mean-pooling-wearing-a-neural-codec-label"><a class="header" href="#nextgsim-semantic--mean-pooling-wearing-a-neural-codec-label">nextgsim-semantic — mean-pooling wearing a neural-codec label</a></h3>
@@ -367,10 +394,12 @@ path. There is even a self-guarding unit test
 (<code>honesty_mean_pooling_fallback_label_present</code>) that fails if the “mean-pooling
 fallback” label is ever removed from the source.</p>
 <p>The crate doc (<code>nextgsim-semantic/src/lib.rs</code>) is careful about provenance:
-“per code comments”, TR 22.870 <strong>does not define a dedicated semantic-communication
-use case</strong>; the crate prototypes at concept level the AI-service use-case family
-it most naturally maps to (TR 22.870 §6.24 distributed AI computing, §6.25 AI/ML
-training/inference), and TR 22.870 is a Stage-1 study with no Stage-3 wire spec.
+“per code comments”, TR 22.870 §9.13 names semantic communication only inside a
+use-case description, which the D444A <code>rate_adapt</code> module uses as framing only
+(§9.13 is downlink, the demo is uplink); the crate also prototypes at concept
+level the AI-service use cases of TR 22.870 §6.24 (distributed AI computing) and
+§6.25 (AI/ML training/inference), and TR 22.870 is a Stage-1 study with no
+Stage-3 wire spec.
 Modules like <code>jscc.rs</code>, <code>rate_distortion.rs</code>, <code>knowledge.rs</code>, and <code>goal.rs</code> are
 concept prototypes in the same spirit.</p>
 <p>The UE <code>SemanticCodecTask</code> (<code>nextgsim-ue/src/semantic_codec/</code>) is behind the
@@ -387,9 +416,9 @@ implemented’”, and is therefore “a research prototype, NOT a conformance
 implementation.” It then separates real from stub:</p>
 <ul>
 <li><strong>Research-faithful:</strong> the fusion/positioning/tracking core — trilateration,
-an EKF, Bayesian fusion, and an OFDM-radar signal model (<code>mapping.rs</code>,
-<code>waveform.rs</code>, <code>saas.rs</code>).</li>
-<li><strong>Illustrative stubs:</strong> the Sensing-as-a-Service exposure API, the SHE workload
+an EKF, Bayesian fusion (<code>lib.rs</code>: <code>trilaterate</code>, <code>ExtendedKalmanFilter</code>, the
+multi-sensor fusion section), and an OFDM-radar signal model (<code>waveform.rs</code>).</li>
+<li><strong>Illustrative stubs:</strong> the Sensing-as-a-Service exposure API (<code>saas.rs</code>), the SHE workload
 integration, and — importantly — the <strong>ML positioning</strong>. In
 <code>ml_sensing.rs</code>, the <code>MlModelType</code> neural variants (<code>DeepPositioning</code>,
 <code>TrajectoryLstm</code>, <code>TransformerTracking</code>, <code>FingerprintCnn</code>) are labelled
@@ -412,12 +441,17 @@ code comments” (data collection → real-time z-score anomaly → predictive �
 prescriptive → closed-loop), with MTLF/AnLF split (<code>mtlf.rs</code>, <code>anlf.rs</code>),
 analytics IDs (<code>analytics_id.rs</code>), event exposure, DCCF, and federation modules.
 That is a lot more surface than the acronym-existence level.</p>
-<p>The operational reality is in <code>predictor.rs</code>: the header says the simulator ships
-no ONNX model, so <code>OnnxPredictor</code> runs <code>predict_linear</code> — “it fits a line through
-the recent position/time samples and projects forward.” It wraps the
-<code>nextgsim-ai</code> engine and <em>will</em> use a learned model if one is loaded, but since
-none is shipped, <strong>constant-velocity linear extrapolation is what executes</strong>, and
-<code>PredictionMethod::LinearExtrapolation</code> is reported accordingly.</p>
+<p>The operational reality is in <code>predictor.rs</code>: with no model loaded,
+<code>OnnxPredictor</code> runs least-squares linear extrapolation
+(<code>least_squares_trajectory</code>) — “it fits a line through the recent position/time
+samples, projects forward, and reports the fit’s R² as its confidence” — and
+reports <code>PredictionMethod::LinearExtrapolation</code>. It wraps the <code>nextgsim-ai</code>
+engine and runs a model only when <code>nwdaf_model_path</code> is set, reporting
+<code>PredictionMethod::OnnxModel</code>. No trained model ships: the one the opt-in D440B
+demo points it at is the committed constant-velocity graph. So
+<strong>constant-velocity linear extrapolation is what executes</strong> either way. (The
+header’s “the simulator ships no ONNX model” is out of date,
+NextgCoreLab/nextgsim#617.)</p>
 <p>The gNB <code>NwdafTask</code> (<code>nextgsim-gnb/src/nwdaf/task.rs</code>) can emit a handover
 recommendation back to RRC (<code>NwdafHandoverRecommendation</code>); the UE
 <code>NwdafReporterTask</code> reports measurements. Both off by default; exercised by
@@ -429,13 +463,18 @@ recommendation back to RRC (<code>NwdafHandoverRecommendation</code>); the UE
 (<code>storage.rs</code>, <code>ontology.rs</code>), keyword/vector query (<code>query.rs</code>, <code>vector.rs</code>),
 RAG context assembly (<code>rag.rs</code>), and access control (<code>access.rs</code>). Its embeddings
 are honest about themselves in <code>embedder.rs</code>: the <strong>operational</strong> embedder is
-<code>TextEmbedder</code>, computing <strong>TF-IDF</strong> vectors (no external model); the
-<code>OnnxEmbedder</code>, with no model loaded (the default), falls back to
-<code>mock_neural_embedding</code> — “a deterministic hash-based multi-scale mock, NOT a
-neural network.” It can load a sentence-transformer via <code>nextgsim-ai</code> if provided,
-but none ships. There is <strong>no LLM connection</strong> anywhere.</p>
+<code>TextEmbedder</code>, computing <strong>TF-IDF</strong> vectors (no external model). The
+<code>OnnxEmbedder</code>, with no model loaded (the default), falls back to that TF-IDF
+embedder. Its <code>load_model</code> ignores the path and loads nothing, and an embedder
+marked loaded runs <code>mock_neural_embedding</code>, a deterministic hash-based mock, not
+a neural network. There is no neural embedding path (some comments in
+<code>embedder.rs</code> say otherwise: NextgCoreLab/nextgsim#617). There is <strong>no LLM
+connection</strong> anywhere.</p>
 <p>The gNB <code>NkefTask</code> (<code>nextgsim-gnb/src/nkef/task.rs</code>) is off by default and is the
-sink for the gNB’s “semantic” RRC routing (metadata only, as noted above).</p>
+sink for the gNB’s “semantic” RRC routing (metadata only, as noted above). It
+also answers <code>nr-cli nkef-query</code> and <code>nkef-status</code>, and under the opt-in D447A
+demo (<code>nkef-sba</code>) it takes live RLS and N2 facts and polls the NRF and amfd
+over SBA.</p>
 <p>Depth: <strong>partial</strong> (TF-IDF) / <strong>illustrative stub</strong> (neural embedding, LLM/RAG).</p>
 <h3 id="nextgsim-agent--real-intent-executors-no-llmrl"><a class="header" href="#nextgsim-agent--real-intent-executors-no-llmrl">nextgsim-agent — real intent executors, no LLM/RL</a></h3>
 <p>Here an earlier audit finding is genuinely out of date. The gap analysis said
@@ -448,10 +487,13 @@ timing). The crate also has <code>conflict.rs</code> (multi-agent conflict resol
 <code>safety.rs</code> (guardrails), <code>audit.rs</code> (audit trail), <code>learning.rs</code>,
 <code>coordination.rs</code>, and <code>nwdaf_bridge.rs</code> / <code>nkef_bridge.rs</code>. Authentication is
 OAuth 2.0-style tokens (<code>lib.rs</code>). What is still <strong>not</strong> there: any LLM-based
-intent understanding, reinforcement learning, or an A2A/MCP protocol.</p>
+intent understanding or an A2A/MCP protocol. <code>learning.rs</code> has a tabular
+Q-learning/SARSA <code>RLAgent</code> (its DQN variant is a placeholder) that nothing
+outside the crate uses.</p>
 <p>The gNB <code>AgentTask</code> (<code>nextgsim-gnb/src/agent/task.rs</code>) is off by default;
 exercised by <code>test_agent_register_then_submit_intent</code>.</p>
-<p>Depth: <strong>partial</strong> — real deterministic executors, no learning/LLM layer.</p>
+<p>Depth: <strong>partial</strong> — real deterministic executors; no LLM layer, and the RL
+code is not wired in.</p>
 <h3 id="nextgsim-she--a-placement-scheduler-not-an-orchestrator"><a class="header" href="#nextgsim-she--a-placement-scheduler-not-an-orchestrator">nextgsim-she — a placement scheduler, not an orchestrator</a></h3>
 <p><code>nextgsim-she/src/lib.rs</code> calls itself “a <strong>research model</strong> for distributed
 AI/ML compute placement, inspired by the tiered-edge concepts of TS 23.558
@@ -461,8 +503,11 @@ with policies (ClosestToEdge / MostAvailable / LowestUtilization / PreferredFirs
 EnergyAware), resource capacity
 tracking (<code>resource.rs</code>), workload lifecycle (<code>workload.rs</code>), plus <code>autoscale.rs</code>,
 <code>sla.rs</code>, and <code>security.rs</code>. Tier latencies are configured constants, not
-measured; there is no real container/VM orchestration. The gNB <code>SheTask</code> can load
-ONNX models per tier through <code>nextgsim-ai</code> (subject to the no-model-ships caveat).</p>
+measured; there is no real container/VM orchestration. The crate’s own
+<code>nextgsim_she::SheTask</code> can load ONNX models per tier through <code>nextgsim-ai</code>, but
+no binary spawns it: the gNB runs its own <code>SheTask</code>
+(<code>nextgsim-gnb/src/she/task.rs</code>), which only places workloads and logs inference
+requests.</p>
 <p>Depth: <strong>partial</strong> — real scheduling logic, simulated infrastructure.</p>
 <h3 id="ue--and-gnb-side-prototype-modules"><a class="header" href="#ue--and-gnb-side-prototype-modules">UE- and gNB-side prototype modules</a></h3>
 <p>These live in the binaries rather than the AI crates, and are sim-internal Rust
@@ -487,42 +532,89 @@ C2 link quality thresholds, geofence, Remote-ID.</li>
 efficiency metrics — spawned only if <code>energy_saving_enabled</code>.</li>
 <li><strong>gNB MBS</strong> (<code>mbs_ngap.rs</code>, “Rel-17, TS 38.413 §8.21”): MBS session
 NGAP signalling, routed live from the NGAP task (#187, #188).</li>
-<li><strong>NTN</strong> (<code>rrc/ntn_gnb.rs</code>): satellite timing-advance / HARQ / beam models that
-are <strong>parsed but inert</strong> — the gNB stores the <code>ntn_config</code> block and logs it but
-does not wire it into live RRC/NGAP signalling (see the NTN row in
-<a href="../configuration.html#ntn-research-prototype">Configuration</a>).</li>
+<li><strong>NTN</strong> (<code>rrc/ntn_gnb.rs</code>): satellite timing-advance / HARQ / beam models with
+simplified maths. The <code>ntn_config</code> block is no longer inert:
+<code>rrc/system_info.rs</code> (<code>sib19_params</code>) turns it into a real SIB19 for one
+serving cell (see the NTN rows above and in
+<a href="../configuration.html#rel-1718-switches">Configuration</a>). The <code>ntn_gnb.rs</code>
+helpers themselves have no live consumer.</li>
 </ul>
-<p>The Rel-18 UE tasks (Ranging, MINT, Sidelink) are unusual: they are <strong>always
-compiled and always spawned</strong> (<code>nextgsim-ue/src/main.rs</code>, <code>spawn_tasks</code>), unlike
-the feature-gated AI tasks. But an always-spawned actor is still just an idle
+<p>The Rel-18 UE tasks Ranging and MINT are unusual: they are <strong>always
+compiled and always spawned</strong> (<code>nextgsim-ue/src/wiring.rs</code>), unlike
+the feature-gated AI tasks; Sidelink is spawned the same way, in a build with
+the <code>sidelink</code> feature. But an always-spawned actor is still just an idle
 message loop until a CLI command or config drives it, so on the standard E2E run
 they sit waiting.</p>
+<h2 id="models-used-by-the-demos"><a class="header" href="#models-used-by-the-demos">Models used by the demos</a></h2>
+<p>Every model the <a href="../demos/index.html">demos</a> run is listed here, in nextgsim and in
+NextGCore. No trained model ships. The one neural network, D445A’s 261-parameter
+MLP, is trained during the run on synthetic data and is not stored. Where a demo
+says “model”, it means one of these.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Model</th><th>Kind</th><th>Artefact</th><th>Verification</th><th>Loaded by</th><th>Used in</th></tr>
+</thead>
+<tbody>
+<tr><td><code>nwdaf-trajectory-cv</code> 1.0.0</td><td>Fixed ONNX graph (opset 13), a constant-velocity step <code>next = 2 * last - prev</code>. Not trained.</td><td>nextgsim <code>tools/d440b-model/nwdaf-trajectory-cv.onnx</code> and <code>.manifest.json</code>, written by <code>make_reference_model.py</code> (standard library only) and committed. NextGCore’s D440B and D441D overlays carry byte-identical copies (<code>deploy/eks/overlays/demo-d440b-model-verify/model/</code>, <code>demo-d441d-predictive-ho/model/</code>).</td><td>sha256 <code>90a74d28c8e919ad8fdaa0f487976c8a4e803af3e318c5a30e02afcc3ec1f826</code> in the manifest (and pinned in the D440B overlay’s <code>scenario.sh</code>); opset, input and output shapes, and 3 golden vectors at tolerance 1e-05, run on ONNX Runtime 1.23.2 (CI job <code>model-verify</code>). <code>make_reference_model.py --check</code> fails if the committed bytes differ from what it writes. No signature.</td><td>nextgsim <code>nextgsim-ai</code> (<code>SharedModelRegistry::register_verified</code>) and <code>nextgsim-nwdaf</code> (<code>serving</code>), in the gNB’s NWDAF task: feature <code>model-registry</code>, <code>nwdaf_enabled: true</code>, <code>nwdaf_model_path</code> (verified at start-up; the D440B demo in mode <code>fallback</code> defers it; a gNB built without <code>model-registry</code> loads the file without the manifest checks). D440A’s and D441D’s <code>onnx</code> modes also require D440B in mode <code>verify</code>.</td><td>D440B; D440A <code>onnx</code> (replay table) and D441D <code>onnx</code>, both only with d440b in <code>verify</code></td></tr>
+<tr><td>Least-squares trajectory</td><td>Code: a least-squares constant-velocity line through the recent position samples, projected ahead, with R² as its confidence</td><td>none (code: nextgsim <code>nextgsim-nwdaf/src/predictor.rs</code>, <code>least_squares_trajectory</code>)</td><td>unit tests; D441D’s seeded scorer (CI job <code>demo-d441d</code>)</td><td>nextgsim gNB NWDAF task (<code>nwdaf/d440a.rs</code>, <code>nwdaf/d441d.rs</code>): <code>nwdaf_enabled: true</code>; also what <code>OnnxPredictor</code> runs when no model is loaded</td><td>D440A <code>lsq</code>; D441D <code>lsq</code></td></tr>
+<tr><td>Constant turn</td><td>Code: a per-axis constant-velocity Kalman filter, a least-squares turn-rate fit, and an arc extrapolation</td><td>none (code: nextgsim <code>nextgsim-nwdaf/src/constant_turn.rs</code>)</td><td>unit tests</td><td>nextgsim gNB NWDAF task (<code>nwdaf/d440a.rs</code>): <code>demo.d440a-ai-paging.mode: ct</code></td><td>D440A <code>ct</code></td></tr>
+<tr><td>Occupancy line</td><td>Code: an ordinary least-squares line through the last 8 occupancy samples, with R² (percent) as its confidence. “Not a learned model.”</td><td>none (code: nextgsim <code>nextgsim-gnb/src/congestion/predictor.rs</code>)</td><td>unit tests</td><td>nextgsim gNB congestion exporter: feature <code>demo-d441a-congestion-loop</code>, <code>demo.d441a-congestion-loop.mode: prediction</code>. NextGCore nwdafd passes the gNB’s prediction through (<code>ran_congestion.rs</code>); it trains nothing.</td><td>D441A <code>prediction</code></td></tr>
+<tr><td><code>D444aModel</code>: PCA encoder and nearest-centroid classifier</td><td>A linear PCA and a per-class mean classifier, fitted on 2048 samples of a pinned synthetic generator</td><td>none: fitted at start from the seed (default 444) by <code>nextgsim-semantic</code> <code>rate_adapt::D444aModel::new</code>; the UE and the sink each rebuild the same model</td><td>determinism from one seed; D444C’s golden table <code>nextgsim-semantic/src/task_vs_raw/golden_seed444.txt</code>, checked by unit tests</td><td>nextgsim UE <code>semantic_codec/d444a.rs</code> (feature <code>demo-d444a-ambr-adapt</code>, <code>semantic_stream.seed</code>) and <code>semantic-sink</code> (<code>seed</code>); the <code>task_vs_raw</code> example (feature <code>demo-d444c-task-vs-raw</code>)</td><td>D444A; D444C</td></tr>
+<tr><td>D445A MLP</td><td>A 16→4→32→1 multilayer perceptron (261 parameters, tanh, MSE), trained by federated rounds (FedAvg; median, trimmed mean and Krum in the robust arms) on a pinned synthetic non-IID task</td><td>none: initialised and trained in the run from the seed (480); nothing is stored</td><td>each scorecard’s <code>oracle_bit_identical</code>: the network run’s model equals the in-process run of the same seed, bit for bit on the same platform image</td><td>nextgsim <code>nextgsim-fl</code> (<code>mlp</code>, <code>d445a::server</code> in <code>nr-fl-server</code>, <code>d445a::client</code> in <code>nr-ue</code>): feature <code>demo-d445a-fl-t8</code>, <code>demo.d445a-fl-t8</code>, <code>federated_learning_enabled</code>, <code>fl:</code> block</td><td>D445A</td></tr>
+<tr><td>UE mobility transitions</td><td>Code: first-order cell-transition counts; the next cell is the most frequent successor of the current one, with its share as the probability. A tie goes to whichever cell the hash map yields last, so it can differ from run to run (nextgcore#2328, open).</td><td>none (code: NextGCore <code>nextgcore-nwdafd/src/analytics.rs</code>, <code>predict_mobility</code>)</td><td>unit tests</td><td>NextGCore nwdafd: feature <code>amf-mobility</code>; <code>demo.d441c-amf-mobility.mode: on</code> or <code>nwdaf.amf_mobility.enabled: true</code></td><td>D441C (statistics and prediction); D440C (the prediction amfd pages with)</td></tr>
+<tr><td><code>nwdafd-load-predictor</code> v1 (NF_LOAD)</td><td>The fixed ordinary-least-squares extrapolation weights for a 5-sample window (<code>[-0.4, -0.1, 0.2, 0.5, 0.8]</code>, intercept 0), exported as one <code>ai.onnx.ml</code> LinearRegressor. Not fitted to data.</td><td>not committed: built at run time by the MTLF and served from memory, content-addressed at <code>.../models/NF_LOAD/{sha256}</code> with a <code>&lt;url&gt;.manifest.json</code> (NextGCore <code>nwdafd</code> <code>model_store.rs</code>, <code>onnx_export.rs</code>)</td><td>the AnLF checks the sha256, opset, inputs and outputs, and every golden vector computed as the unclamped float32 LinearRegressor output, with nwdafd’s own reader (<code>onnx_model.rs</code>), no ONNX Runtime. No signature: TS 33.501 Annex X.10 is not implemented.</td><td>NextGCore nwdafd AnLF (<code>model_retrain.rs</code>): feature <code>demo-d441e-model-retrain</code>, <code>nwdaf.role: anlf</code>, <code>demo.d441e-model-retrain</code></td><td>D441E</td></tr>
+<tr><td><code>nwdafd-load-predictor</code> v2 (NF_LOAD refit)</td><td>An AR(5) least-squares refit on the newest 48 points (3/4 train, 1/4 held out), in the same LinearRegressor form</td><td>as v1: published by the MTLF as a new version when accuracy falls below the threshold (<code>model_refit.rs</code>)</td><td>as v1</td><td>as v1, from an MTLF with <code>nwdaf.role: mtlf</code> in mode <code>retrain</code></td><td>D441E <code>retrain</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The other demos run no model:</p>
+<ul>
+<li><strong>D443A</strong>’s eesd ranks edge servers by a budget computed from the measured
+delays plus a compute stand-in; it “proves the loop, not the estimation”.</li>
+<li><strong>D446A</strong> has two agents act on thresholds and has a conflict detector
+arbitrate between them.</li>
+<li><strong>D447A</strong> ranks live facts by word overlap with the question, then by
+freshness (<code>nextgsim-nkef/src/live.rs</code>); the TF-IDF embedder is not on its
+path.</li>
+<li><strong>D444A</strong>’s keep count follows the Session-AMBR by arithmetic
+(<code>rate_adapt::keep_for_link_budget</code>); only the codec in the table above is
+fitted.</li>
+<li><strong>pcfd’s D441A loop</strong> throttles and restores on thresholds and guardrails.</li>
+<li><strong>The baseline arms are rules:</strong> D440A <code>page-all</code> and <code>last-served</code>, D440C
+<code>registration-area</code>, and D441D <code>a3</code>.</li>
+</ul>
 <h2 id="how-to-read-the-ai-native-claims"><a class="header" href="#how-to-read-the-ai-native-claims">How to read the AI-native claims</a></h2>
 <p>When you see “AI-native 6G” in nextgsim’s docs, banners, or crate names, translate
 it as follows, all verifiable against the files above:</p>
 <ul>
 <li><strong>“Supported” means “a crate/task exists and compiles”</strong>, not “runs on the
-default path.” Every AI/6G flag is <code>false</code> in the shipped YAML, and the UE
-crates are absent from a default build entirely.</li>
-<li><strong>“AI/ML” usually means a non-neural fallback.</strong> No <code>.onnx</code> model ships, so
+default path.” Every AI/6G flag is <code>false</code> in the default YAML (only the
+opt-in <code>config/demo-*/</code> files enable some), and the UE and gNB 6G crates are
+absent from a default build entirely.</li>
+<li><strong>“AI/ML” usually means a non-neural fallback.</strong> No trained <code>.onnx</code> model
+ships (the D440B reference graph is a fixed extrapolation), so
 semantic → mean-pooling, NWDAF → linear extrapolation, NKEF → TF-IDF/hash-mock,
-ISAC ML → kNN surrogate. The ONNX engine is real; the models are BYO.</li>
+ISAC ML → kNN surrogate. The ONNX engine is real; trained models are BYO.</li>
 <li><strong>“Secure aggregation” is a mask-cancellation demo</strong>, explicitly not the
 Bonawitz protocol and with zero privacy against the aggregator.</li>
 <li><strong>The crates are self-honest.</strong> Read the crate-root and struct doc comments
 first — they carry the caveats (and one, semantic’s codec, has a unit test that
-fails if the caveat label is deleted). The 3GPP TS/TR citations in this chapter
-are quoted from those comments and are frequently qualified in-source (e.g.
-TR 22.837 “shall not be implemented”; TR 22.870 “does not define a dedicated
-semantic use case”).</li>
+fails if the caveat label is deleted). A few have gone stale in the other
+direction, still saying no <code>.onnx</code> ships (NextgCoreLab/nextgsim#617). The 3GPP
+TS/TR citations in this chapter are quoted from those comments and are
+frequently qualified in-source (e.g. TR 22.837 “shall not be implemented”;
+TR 22.870 §9.13 used “as framing only”).</li>
 <li><strong>Validation is unit-level, not conformance-level.</strong> The channel-level
-<code>sixg_task_integration.rs</code> proves the tasks spawn, exchange messages, and change
-state; it does not prove any 3GPP behaviour, and it is not part of the
-UE→UPF GTP-U docker E2E.</li>
+<code>sixg_task_integration.rs</code> and the wiring-level <code>sixg_live_wiring.rs</code> prove the
+tasks spawn, exchange messages, and change state; they do not prove any 3GPP
+behaviour, and they are not part of the UE→UPF GTP-U docker E2E. The demos’
+docker checks exercise their own scenarios only.</li>
 </ul>
-<p>To actually <em>run</em> any of this, set the corresponding <code>*_enabled</code> flag in the gNB
-YAML (<code>config/gnb.yaml</code>) and — for the UE — build with the matching cargo feature
-<em>and</em> set the UE flag. See <a href="../configuration.html">Configuration</a> for the flag list.</p>
+<p>To actually <em>run</em> any of this, build the gNB with its <code>6g</code> feature (or a demo
+feature that implies it) <em>and</em> set the corresponding <code>*_enabled</code> flag in the gNB
+YAML (<code>config/gnb.yaml</code>), and — for the UE — build with the matching cargo
+feature <em>and</em> set the UE flag. See <a href="../configuration.html">Configuration</a> for the flag list.</p>
 <h2 id="where-to-look-next"><a class="header" href="#where-to-look-next">Where to look next</a></h2>
 <ul>
 <li><a href="../gaps/6g-gap-analysis.html">6G Gap Analysis</a> — the missing-component register
@@ -530,7 +622,7 @@ YAML (<code>config/gnb.yaml</code>) and — for the UE — build with the matchi
 <li><a href="../gaps/gap-protocols.html">Protocol Crates 6G Gap Analysis</a> — the NAS/NGAP/RRC
 side, including where NTN/sidelink encodings are bespoke and unwired.</li>
 <li><a href="../configuration.html">Configuration</a> — every <code>*_enabled</code> flag, the NTN
-“logging-only/inert” note, and the Rel-17/18 UE features (RedCap/SNPN/MINT/UAV)
+<code>ntn_config</code> switches, and the Rel-17/18 UE features (RedCap/SNPN/MINT/UAV)
 that <em>are</em> integrated E2E and are a separate tier from this stack.</li>
 <li><a href="../architecture/gnb.html">gNB Architecture</a> and <a href="../architecture/ue.html">UE Architecture</a>
 — the actor/task model these 6G tasks plug into, and how spawning is gated.</li>
@@ -589,7 +681,7 @@ summarises implemented / partial / prototype status per row.</li>
 
         <script src="../clipboard-1626706a.min.js"></script>
         <script src="../highlight-abc7f01d.js"></script>
-        <script src="../book-609e4cb8.js"></script>
+        <script src="../book-c22b7243.js"></script>
 
         <!-- Custom JS scripts -->
 

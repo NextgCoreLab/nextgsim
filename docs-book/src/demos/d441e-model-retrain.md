@@ -57,7 +57,7 @@ sequenceDiagram
   C->>AnLF: Nnwdaf_AnalyticsInfo (NF_LOAD)
 ```
 
-### Components
+### Components in the flow
 
 | Piece | Where | What it does |
 |---|---|---|
@@ -65,10 +65,10 @@ sequenceDiagram
 | ModelProvisionExt | nwdafd MTLF (PR 2, ungated) | TS 29.520 Table 5.4.8-1 feature 4, negotiated by `suppFeats` (TS 29.500 §6.6.2). With it, the MTLF keeps `mlEvRepCon.mlAccuracyThreshold` (0..100) and notifies `modelUniqueId` (the first 48 bits of the sha256). The NF profile declares `supportedFeatures: "8"`. |
 | `nwdaf.role` | nwdafd (PR 2, ungated) | `both` (default, unchanged), `mtlf` or `anlf`. An `anlf` instance neither advertises nor routes `nnwdaf-mlmodelprovision`. An unknown role fails startup. |
 | AnLF client | nwdafd `model_retrain` (PR 2, gated) | On `role: anlf` with the demo on: finds the MTLF (`nwdaf.anlf.mtlf_uri`, else NRF discovery), subscribes, and takes the Notify on `/nnwdaf-callback/v1/mtlf-model-notify/{token}` on the existing SBI listener. It downloads the model and manifest and verifies them with nwdafd's own reimplementation of #463's checks: the same manifest shape, sha256, opset and graph inputs/outputs, and every golden vector computed as the unclamped float32 `LinearRegressor` output. No ONNX Runtime runs; this is not nextgsim's `register_verified` path. A verified model becomes the NF_LOAD predictor, and a refused one leaves the current model in place. Downloads come only from the subscribed MTLF's host and port, each GET within 10 s and 1 MiB. Loads apply in Notify order. |
-| MLModelMonitor | nwdafd `model_monitor` (PR 3, gated) | The MTLF takes `POST/DELETE /nnwdaf-mlmodelmonitor/v1/registrations` and subscribes at the AnLF, which produces `/subscriptions` and sends `MLModelMonitorNotify` every 30 s: accuracy `1 - mean |error|` of a one-step backtest over the newest 20 points. The MTLF feeds each report to its `FeedbackRegistry` (rolling window of 3). 404 with the block off. |
+| MLModelMonitor | nwdafd `model_monitor` (PR 3, gated) | The MTLF takes `POST/DELETE /nnwdaf-mlmodelmonitor/v1/registrations` and subscribes at the AnLF, which produces `/subscriptions` and sends `MLModelMonitorNotify` every 30 s: accuracy `1 - mean \|error\|` of a one-step backtest over the newest 20 points. The MTLF feeds each report to its `FeedbackRegistry` (rolling window of 3). 404 with the block off. |
 | Retrain and seeded series | nwdafd `model_refit` (PR 4, gated) | Mode `retrain`: when a registration of the active model falls below its threshold, an AR(5) least-squares refit on the newest 48 points (3/4 train, 1/4 held out) becomes the predictor and is published and notified as v2. Both NWDAFs generate the same synthetic series from unix time: per 600 s cycle, calm `0.5 + 0.1 sin` for 120 s, then alternating `0.5 ± 0.3`, noise ±0.02. |
 | Compose stack and check | nextgcore `docker/rust/docker-compose.demo-d441e.yml`, `docker/rust/configs/demo-d441e/` (PR 5) | An NRF and the two NWDAFs, nothing published. `check.sh <arm>` and `reverts.sh`; `chain.py` asserts the ordered chain. |
-| EKS overlay | nextgcore `deploy/eks/overlays/demo-d441e-model-retrain/` (PR 5) | `nwdaf-mtlf` and `nwdaf-anlf` Deployments over the demo base, ClusterIP only; `scenario.sh` for `k8s/demo-check.sh`. |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d441e-model-retrain`; used for the historical devtest1 runs) | nextgcore `deploy/eks/overlays/demo-d441e-model-retrain/` (PR 5) | `nwdaf-mtlf` and `nwdaf-anlf` Deployments over the demo base, ClusterIP only; `scenario.sh` for `k8s/demo-check.sh`. |
 
 ### Toggles
 
@@ -98,8 +98,10 @@ Follows the #458 convention. Both gates are off by default.
 The AnLF behaves the same in both modes.
 
 **Two instances are needed.** The AnLF client runs only on `role: anlf`. A
-single `role: both` NWDAF runs no client: TS 23.288 §6.2E.3.1 leaves the
-co-located case implementation-dependent.
+single `role: both` NWDAF runs no client. TS 23.288 §6.2E.3.2 and §6.2E.3.3
+run between an NWDAF containing AnLF and an NWDAF containing MTLF; §6.2E.3.1
+makes them implementation dependent only in its NOTE on the VFL Server case,
+where the two are the same NWDAF.
 
 When the demo is active, nwdafd logs `WARN DEMO MODE ACTIVE: d441e-model-retrain=<mode>`,
 prefixes its lines with `[demo:d441e-model-retrain]`, and exports
@@ -128,6 +130,34 @@ exports these metrics:
 On the MTLF:
 - `MLModelProvision: model vN published sha256=...`;
 - `MLModelProvision: model vN provisioned sha256=... sub=...`.
+
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| nwdafd as MTLF | nextgcore `nextgcore-nwdafd` (`model_store.rs`, `onnx_export.rs`, `model_refit.rs`) | Publishes each NF_LOAD model as a content-addressed version with a manifest, provisions it to the subscribed AnLF, accepts the AnLF's registration, subscribes to and takes the accuracy reports, refits AR(5) on a drop in mode `retrain` and provisions v2 | base; `nwdaf.role: mtlf`; feature `demo-d441e-model-retrain`; `demo.d441e-model-retrain.enabled` and `mode` (the store and ModelProvisionExt are ungated) |
+| nwdafd as AnLF | nextgcore `nextgcore-nwdafd` (`model_retrain.rs`, `model_monitor.rs`, `onnx_model.rs`) | Subscribes at the MTLF, downloads and verifies each model (sha256, opset, inputs/outputs, golden vectors), loads it as the NF_LOAD predictor, produces MLModelMonitor and reports the accuracy every 30 s | base; `nwdaf.role: anlf`, optional `nwdaf.anlf` block; feature `demo-d441e-model-retrain`; `demo.d441e-model-retrain.enabled` and `mode` |
+| Role switch | nextgcore `nextgcore-nwdafd` (`role.rs`) | `both`, `mtlf` or `anlf`; an `anlf` instance does not serve `nnwdaf-mlmodelprovision` | base; `nwdaf.role` |
+| Seeded series | nextgcore `nextgcore-nwdafd` (`main.rs`, `nwdaf.retrain_series`) | The same synthetic NF_LOAD series on both NWDAFs, with the scripted regime change | feature `demo-d441e-model-retrain` |
+| nrfd | nextgcore `nextgcore-nrfd` | The AnLF discovers the MTLF (`nnwdaf-mlmodelprovision`), and the MTLF the AnLF (`nnwdaf-mlmodelmonitor`) | base |
+| Compose stack and check | nextgcore `docker/rust/docker-compose.demo-d441e.yml`, `docker/rust/configs/demo-d441e/` (`check.sh`, `reverts.sh`, `chain.py`) | The NRF and the two NWDAFs; the arms, the reverts and the ordered-chain assertion (CI job `demo-d441e`) | demo harness |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d441e-model-retrain`; used for the historical devtest1 runs) | nextgcore (`scenario.sh`) | `nwdaf-mtlf` and `nwdaf-anlf` over the demo base | demo harness |
+
+No nextgsim crate runs in this demo; its #463 manifest format and checks are
+the ones nwdafd reimplements.
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| Nnrf (AnLF, MTLF → nrfd) | NFDiscover: the AnLF finds the MTLF, the MTLF finds the AnLF | TS 29.510 §5.3.2.2 |
+| Nnwdaf (AnLF → MTLF) | Nnwdaf_MLModelProvision_Subscribe with `suppFeats` ModelProvisionExt and `mlAccuracyThreshold` | TS 29.520 §4.5.2.2, §5.4.8 (feature 4); TS 29.500 §6.6.2; TS 23.288 §6.2A.1 |
+| Nnwdaf (MTLF → AnLF) | Nnwdaf_MLModelProvision_Notify with `mLFileAddr.mLModelUrl` and `modelUniqueId`, for v1 and for v2 | TS 29.520 §4.5.2.4 (`MLModelAddr`, §5.4.6.2.8); TS 23.288 §6.2A.2, §6.2E.2 step 13 |
+| HTTP (AnLF → MTLF; not a 3GPP API) | GET the model at `mLModelUrl` and its `.manifest.json` | none (the URL is the TS 29.520 `mLModelUrl`) |
+| Nnwdaf (AnLF → MTLF) | Nnwdaf_MLModelMonitor_Register | TS 29.520 §4.7.2.2; TS 23.288 §6.2E.3.2 |
+| Nnwdaf (MTLF → AnLF) | Nnwdaf_MLModelMonitor_Subscribe | TS 29.520 §4.7.2.4; TS 23.288 §6.2E.3.3 |
+| Nnwdaf (AnLF → MTLF) | Nnwdaf_MLModelMonitor_Notify (`MLModelMonitorNotify`, accuracy every 30 s) | TS 29.520 §4.7.2.6, §5.6.6.2.4 |
+| Nnwdaf (consumer → AnLF) | Nnwdaf_AnalyticsInfo_Request for NF_LOAD | TS 29.520 §4.3.2.2.2; analytics TS 23.288 §6.5 |
 
 ## How to run it
 
@@ -170,6 +200,8 @@ every arm nightly (job `demo-d441e`).
 
 ### EKS
 
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
 ```bash
 flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d441e-model-retrain retrain
 flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d441e-model-retrain no-retrain
@@ -183,7 +215,11 @@ chain as the compose check (`chain.py`), by kubelet timestamp.
 
 ## Results
 
-Captured on EKS devtest1 on 2026-11-13 with `k8s/demo-check.sh`, one run per
+### devtest1 EKS runs
+
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
+Captured on devtest1 EKS (historical) on 2026-11-13 with `k8s/demo-check.sh`, one run per
 arm, each holding `/tmp/eks-nextg-demo.lock`, in namespace `nextg-demo`, which
 the run created and deleted. Images: nextgcore main `42626daa65fa`
 (`nextg/*:demo-d441e-model-retrain-42626daa65fa`) and nextgsim main
@@ -198,7 +234,7 @@ nwdafd's own `[time LEVEL module]` header is cut.
 | `no-retrain` | `20261113T153644Z` | PASS (deploy, base e2e rc 0, scenario rc 0) | the same drop to 0.64, `mode no-retrain, no retrain`, then 5 reports with max 0.64 and no v2 |
 | demo-off (`off off`) | `20261113T155742Z` | PASS (deploy, base e2e rc 0) | `demo_banner_lines=0 demo_prefix_lines=0 nextg_demo_enabled_series=0` |
 
-### `retrain`: the ordered chain (AnLF and MTLF, by kubelet timestamp)
+#### `retrain`: the ordered chain (AnLF and MTLF, by kubelet timestamp)
 
 ```text
 2026-11-13T15:30:28.679298228Z DEMO MODE ACTIVE: d441e-model-retrain=retrain
@@ -240,7 +276,7 @@ v2 http://10.10.17.155:7777/nnwdaf-mlmodelprovision/v1/models/NF_LOAD/14a62b901d
 
 Both NWDAFs' scrapes carry `nextg_demo_enabled{demo="d441e-model-retrain",mode="retrain"} 1`.
 
-### `no-retrain`: the same seeded run, no refit
+#### `no-retrain`: the same seeded run, no refit
 
 ```text
 2026-11-13T15:43:28.415755725Z [demo:d441e-model-retrain] accuracy 0.64 < 0.70: mode no-retrain, no retrain (modelId=56485635056013)
@@ -255,7 +291,7 @@ Before the change, v1 reported 0.99 on the calm part. There was no
 on the MTLF; and `nextg_demo_enabled{demo="d441e-model-retrain",mode="no-retrain"} 1`
 on both NWDAFs.
 
-### Baseline against the mode
+#### Baseline against the mode
 
 On the same series, after the change:
 - v1 kept in use (`no-retrain`) scores 0.63-0.64;
@@ -270,7 +306,7 @@ The MAE is reported, not asserted.
 nextgcore CI's `demo-d441e` job (run
 [43403156885](https://github.com/NextgCoreLab/nextgcore/actions/runs/43403156885),
 artefact `demo-d441e`) passed every arm on the compose stack. It ran on PR
-#1495's head `81e63125`, whose tree is identical to main `42626daa` (the same
+nextgcore#1495's head `81e63125`, whose tree is identical to main `42626daa` (the same
 git tree object, so the same under `docker/`, `deploy/`, `k8s/`, `.github/` and
 nwdafd):
 - bogus-mode: both NWDAFs exit 1 with
@@ -303,15 +339,40 @@ nwdafd):
   is not asserted to be better.
 - The two NWDAFs are the same binary in different roles. `role: both` runs no
   AnLF client, so the demo always uses two instances.
-- **Not under SBI OAuth2 enforcement yet.** With `NEXTGCORE_SBI_OAUTH2_REQUIRE=1`
-  (or `nwdaf.sbi.oauth2.require: true`) on the AnLF, the MTLF's token-less
-  Notify is refused with 401, although TS 33.501 §13.4.1 says OAuth 2.0 does
-  not apply to notifications. The callback authenticates by its 122-bit
-  token instead. Until
-  [nextgcore#1421](https://github.com/NextgCoreLab/nextgcore/issues/1421)
-  lands, the chain cannot run under OAuth2 enforcement. The compose and EKS
-  stacks run without it, and the ticket's OAuth2 criterion is still open.
+- **Not run under SBI OAuth2 enforcement.** When the runs above were made, with
+  `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` (or `nwdaf.sbi.oauth2.require: true`) on the
+  AnLF, the MTLF's token-less Notify was refused with 401, although TS 33.501
+  §13.4.1 says OAuth 2.0 does not apply to notifications. The callback
+  authenticates by its 122-bit token instead.
+  [nextgcore#1421](https://github.com/NextgCoreLab/nextgcore/issues/1421) has
+  since been fixed by nextgcore#1519, which exempts the `mtlf-model-notify` and
+  `mlmodel-monitor-notify` callbacks from the bearer check while their token is
+  held. The chain has not been re-run with enforcement on: the compose stack and
+  the historical devtest1 EKS stack ran without it, so the ticket's OAuth2 criterion is still unverified.
 - The AnLF's verification is nwdafd's own reimplementation of #463's checks,
   with no ONNX Runtime.
-- MTLF provisioning serves one lineage (NF_LOAD) for every subscribed event.
-  That gap is filed as nextgcore#1452.
+- MTLF provisioning serves one lineage (NF_LOAD). When the runs above were
+  made it served that lineage for every subscribed event (nextgcore#1452);
+  since nextgcore#1558 it provisions NF_LOAD only and reports the other events
+  in `failEventReports`.
+
+## References
+
+### 3GPP specifications
+- TS 23.288 §6.2A, *Procedure for ML Model Provisioning*: §6.2A.1, *ML Model Subscribe/Unsubscribe*, and §6.2A.2, *Contents of ML Model Provisioning*, are the AnLF's subscription and the MTLF's Notify.
+- TS 23.288 §6.2E.2, *Procedure for MTLF-based ML Model Accuracy Monitoring*: step 13 sends the "new or re-trained ML Model" to the AnLF, which is the v2 Notify.
+- TS 23.288 §6.2E.3, *Procedure for AnLF-assisted MTLF ML Models Accuracy Monitoring*: §6.2E.3.1, *General*: its NOTE makes §6.2E.3.2 and §6.2E.3.3 implementation dependent only where the MTLF is the VFL Server and so the same NWDAF as the AnLF; the demo runs the two roles as two NWDAFs. §6.2E.3.2, *Procedures for registering the monitoring of the analytics accuracy of an ML Model*: the AnLF's Register. §6.2E.3.3, *Procedures for monitoring the analytics accuracy of an ML Model*, step 9 lets the MTLF retrain on its own data.
+- TS 23.288 §5C.1, *General* (accuracy checking): the methods this demo's `1 - mean |error|` accuracy is not.
+- TS 23.288 §6.5, *NF load analytics*: what the provisioned model predicts and the consumer queries.
+- TS 29.520 §4.5.2.2, *Nnwdaf_MLModelProvision_Subscribe service operation*, and §4.5.2.4, *Nnwdaf_MLModelProvision_Notify service operation*, with §5.4.6.2.8, *Type MLModelAddr* (`mLModelUrl`): the provisioning exchange.
+- TS 29.520 §5.4.8, *Feature negotiation* (Table 5.4.8-1, feature 4 ModelProvisionExt), and TS 29.500 §6.6.2, *Feature negotiation*: `suppFeats` and the accuracy threshold.
+- TS 29.520 §4.7.2.2, *Nnwdaf_MLModelMonitor_Register service operation*, §4.7.2.4, *Nnwdaf_MLModelMonitor_Subscribe service operation*, and §4.7.2.6, *Nnwdaf_MLModelMonitor_Notify service operation*, with §5.6.6.2.4, *Type MLModelMonitorNotify*: the accuracy reports.
+- TS 29.520 §4.3.2.2.2, *Request and get from NWDAF Analytics information*: the consumer's NF_LOAD query to the AnLF.
+- TS 29.510 §5.3.2.2, *NFDiscover*: each NWDAF finds the other.
+- TS 33.501 §13.4.1, *OAuth 2.0 based authorization of Network Function service access*: OAuth 2.0 does not apply to notifications (see the OAuth2 limitation).
+- TS 33.501 Annex X.10, *Security for AI/ML model storage and sharing*: not implemented; the sha256 proves the transfer, not the provenance.
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#468; program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgsim#463 (the manifest format and checks nwdafd reimplements)
+- Built by: NextgCoreLab/nextgcore#1454, NextgCoreLab/nextgcore#1464, NextgCoreLab/nextgcore#1473, NextgCoreLab/nextgcore#1491, NextgCoreLab/nextgcore#1495, NextgCoreLab/nextgsim#526, NextgCoreLab/nextgsim#540 (this page); later fixes to its code: NextgCoreLab/nextgcore#1519 (nextgcore#1421), NextgCoreLab/nextgcore#1558 (nextgcore#1452), NextgCoreLab/nextgcore#2047 (nextgcore#1937), NextgCoreLab/nextgcore#2059 (nextgcore#2048)

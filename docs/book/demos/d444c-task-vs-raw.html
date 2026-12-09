@@ -1,0 +1,610 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>D444C: task-oriented classification vs raw under an emulated AWGN sweep - NextGSim Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-50130fbe.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">NextGSim Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/NextgCoreLab/nextgsim" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="d444c-task-oriented-classification-vs-raw-under-an-emulated-awgn-sweep"><a class="header" href="#d444c-task-oriented-classification-vs-raw-under-an-emulated-awgn-sweep">D444C: task-oriented classification vs raw under an emulated AWGN sweep</a></h1>
+<p>Ticket: <a href="https://github.com/NextgCoreLab/nextgsim/issues/479">nextgsim#479</a>, program anchor <a href="https://github.com/NextgCoreLab/nextgsim/issues/458">#458</a>. Demo key <code>d444c-task-vs-raw</code>.</p>
+<p><strong>This is a crate-level demo.</strong> It is supporting / stage-2 in the program: it changes no nextgcore behaviour and runs no gNB, UE or NF, so it is not presented as a program demo.</p>
+<h2 id="purpose"><a class="header" href="#purpose">Purpose</a></h2>
+<p>Give codec reviewers a seeded, reproducible accuracy-vs-bytes-vs-SNR table that compares the task-oriented encoder with raw at equal bytes.</p>
+<ul>
+<li><strong>Success signal:</strong> the <code>task_vs_raw</code> example prints the same table on every run with the same seed, and the golden test asserts each row.</li>
+<li><strong>Not the point:</strong> this is not a network demo. The noise is emulated in the receiver, and a PDU session would deliver the bytes bit-exact or drop them. It makes no claim beyond the pinned synthetic generator.</li>
+</ul>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How it works</a></h2>
+<p>This demo has no 3GPP participant and no network message. The sequence is in-process.</p>
+<pre><code class="language-mermaid">sequenceDiagram
+  participant Gen as seeded generator (pinned, D444A)
+  participant Enc as encoder (task / top-variance raw / mean-pool)
+  participant Ch as AwgnChannel (seeded)
+  participant Clf as NearestCentroid
+  Gen-&gt;&gt;Enc: held-out sample x, label y
+  Enc-&gt;&gt;Ch: keep values, i16 on the wire (2 bytes each, equal per arm)
+  Ch-&gt;&gt;Clf: x + n at SNR s (per-vector SNR)
+  Clf-&gt;&gt;Clf: predict, then score against y (top-1, macro, worst-class)
+</code></pre>
+<p>Components (all in <code>nextgsim-semantic</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Piece</th><th>Where</th><th>What</th></tr>
+</thead>
+<tbody>
+<tr><td>generator</td><td><code>rate_adapt::FeatureGenerator</code> (#477)</td><td>8 classes, 128 features; class means on a decaying spectrum in a random rotation; seed pinned at 444</td></tr>
+<tr><td>task encoder</td><td><code>rate_adapt::PcaEncoder</code> (#477)</td><td>linear PCA fitted on 2048 training samples; <code>encode(x, keep)</code> keeps the <code>keep</code> largest-variance components</td></tr>
+<tr><td>top-variance raw</td><td><code>rate_adapt::TopVarianceRaw</code> (#477)</td><td>the <code>keep</code> raw dimensions with the largest training variance (the fair baseline)</td></tr>
+<tr><td>mean-pool</td><td><code>rate_adapt::MeanPool</code> (#477)</td><td><code>keep</code> contiguous mean-pooled bins (an ablation)</td></tr>
+<tr><td>wire</td><td><code>rate_adapt::quantise_roundtrip</code></td><td>i16 fixed point with a per-vector scale, 2 bytes per value</td></tr>
+<tr><td>channel</td><td><code>AwgnChannel::transmit_with_rng</code></td><td>AWGN from a supplied RNG; <code>transmit()</code> still draws from <code>thread_rng()</code></td></tr>
+<tr><td>classifier</td><td><code>metrics::NearestCentroid</code></td><td>per-class means of the noiseless training encodings, squared-L2</td></tr>
+<tr><td>score</td><td><code>metrics::ClassificationScore</code></td><td>top-1, macro (mean per-class) and worst-class accuracy</td></tr>
+<tr><td>sweep</td><td><code>task_vs_raw</code> (feature-gated)</td><td>keep 8/16/32/64 × SNR 0/5/10/15/20 dB × 3 arms over held-out samples <code>0..2000</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The noise seed drives only the channel. Each sample’s noise is drawn from <code>ChaCha8Rng</code> (value-stable across <code>rand_chacha</code> versions) on stream <code>keep &lt;&lt; 32 | seq</code>, so it depends on (seed, keep, sample) only: every arm and every SNR sees the same unit draws, and a single-arm mode prints exactly its rows of <code>all</code>.</p>
+<h3 id="toggles"><a class="header" href="#toggles">Toggles</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Gate</th><th>Value</th></tr>
+</thead>
+<tbody>
+<tr><td>cargo feature</td><td><code>demo-d444c-task-vs-raw</code> on <code>nextgsim-semantic</code>; builds the <code>task_vs_raw</code> module and example (<code>required-features</code>)</td></tr>
+<tr><td>config</td><td><code>--config &lt;file&gt;</code> with only a <code>demo:</code> block: <code>demo.enabled</code> and <code>demo.d444c-task-vs-raw.{enabled, mode}</code>; <code>mode</code> is required</td></tr>
+<tr><td>modes</td><td><code>all</code> (every arm and the deltas), <code>task-encoder</code>, <code>top-variance</code>, <code>mean-pool</code> (one arm each)</td></tr>
+<tr><td>seed</td><td><code>--seed &lt;u64&gt;</code> (default 444), the channel noise only</td></tr>
+</tbody>
+</table>
+</div>
+<p>Crate-level limits of the #458 convention: the process has no <code>/metrics</code> and opens no listener, so the <code>nextg_demo_enabled</code> series is written once to stderr; the <code>WARN DEMO MODE ACTIVE</code> banner and the <code>[demo:d444c-task-vs-raw]</code> log lines go to stderr; the table goes to stdout and carries no prefix. There is no runtime switch (one-shot process). There is no nextgcore Kubernetes overlay: the sweep has no network path. Instead, a portable demo-only Kubernetes Job runs the same example on any cluster (see <a href="#run-on-kubernetes">Run on Kubernetes</a>); it shows that the shipped container reproduces the golden table, not anything about a network.</p>
+<h2 id="components"><a class="header" href="#components">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>Sweep and example</td><td>nextgsim <code>nextgsim-semantic</code> (<code>task_vs_raw</code> module, <code>examples/task_vs_raw.rs</code>)</td><td>Runs keep × SNR × arm over the held-out samples and prints the table to stdout; the unit tests check it against <code>task_vs_raw/golden_seed444.txt</code></td><td>feature <code>demo-d444c-task-vs-raw</code>; <code>--config</code> with <code>demo.enabled</code> and <code>demo.d444c-task-vs-raw.{enabled, mode}</code>; <code>--seed</code></td></tr>
+<tr><td>Generator, encoders, wire, classifier</td><td>nextgsim <code>nextgsim-semantic</code> (<code>rate_adapt</code>, from #477; <code>metrics</code>)</td><td>The pinned generator, the PCA task encoder, the top-variance raw and mean-pool baselines, the i16 wire round trip, <code>NearestCentroid</code> and <code>ClassificationScore</code></td><td>base</td></tr>
+<tr><td>Channel</td><td>nextgsim <code>nextgsim-semantic</code> (<code>AwgnChannel::transmit_with_rng</code>)</td><td>AWGN from the seeded <code>ChaCha8Rng</code> stream, at a per-vector SNR</td><td>base</td></tr>
+<tr><td>Toggle convention</td><td>nextgsim <code>nextgsim-demo</code></td><td>Parses the <code>demo:</code> block, refuses an unknown mode, and writes the banner and the <code>nextg_demo_enabled</code> series to stderr</td><td>feature <code>demo-d444c-task-vs-raw</code> (pulls it in)</td></tr>
+<tr><td>Kubernetes run</td><td>nextgsim <code>docker/demo/Dockerfile.nr-semantic-demo</code>, <code>deploy/k8s/demo-d444c-task-vs-raw/</code>, <code>scripts/demo/d444c-k8s.sh</code></td><td>A demo-only image and a hardened one-shot Job, whose log the runner diffs against the golden</td><td>demo harness; listed under <code>excluded</code> in <code>docker/release-images.json</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures"><a class="header" href="#interfaces-and-procedures">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>none</td><td>None: the sweep is in-process and sends no network message</td><td>none</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="how-to-run-it"><a class="header" href="#how-to-run-it">How to run it</a></h2>
+<pre><code class="language-sh">cargo run -p nextgsim-semantic --features demo-d444c-task-vs-raw --example task_vs_raw -- \
+    --config config/demo-task-vs-raw/task_vs_raw.yaml --seed 444
+cargo test -p nextgsim-semantic --features demo-d444c-task-vs-raw   # golden + acceptance
+scripts/demo/d444c-reverts.sh                                       # revert arms
+</code></pre>
+<p>There is no compose variant (crate-level). To run it on a cluster, see <a href="#run-on-kubernetes">Run on Kubernetes</a>.</p>
+<h2 id="results"><a class="header" href="#results">Results</a></h2>
+<p>Captured from this demo’s PR branch, debug build, Linux x86_64. Two runs with <code>--seed 444</code> printed byte-identical stdout (sha256 <code>be4bf0cdab4bea412734bb4390194b4441c1bdcb3135d52898e77a5b2343ec70</code>), equal to the committed golden <code>nextgsim-semantic/src/task_vs_raw/golden_seed444.txt</code>; <code>--seed 445</code> changed 81 of its 85 lines.</p>
+<h3 id="mode-all-seed-444-stdout"><a class="header" href="#mode-all-seed-444-stdout">Mode <code>all</code>, seed 444 (stdout)</a></h3>
+<pre><code class="language-text"># d444c-task-vs-raw mode=all: task encoder vs raw at equal bytes, emulated AWGN, non-normative
+# data: synthetic, pinned generator seed 444 (8 classes, 128 features); held-out 2000 samples; noise seed 444
+# channel: emulated AWGN on the dequantised i16 symbols, SNR per vector; classifier: nearest centroid fitted noiseless
+arm          keep bytes snr_db   top1  macro  worst
+task-encoder    8    16      0 0.6755 0.6757 0.6069
+task-encoder    8    16      5 0.8780 0.8777 0.8244
+task-encoder    8    16     10 0.9415 0.9411 0.9008
+task-encoder    8    16     15 0.9570 0.9568 0.9198
+task-encoder    8    16     20 0.9630 0.9628 0.9275
+task-encoder   16    32      0 0.7585 0.7579 0.7101
+task-encoder   16    32      5 0.9020 0.9020 0.8511
+task-encoder   16    32     10 0.9510 0.9511 0.9122
+task-encoder   16    32     15 0.9605 0.9605 0.9198
+task-encoder   16    32     20 0.9635 0.9634 0.9275
+task-encoder   32    64      0 0.8075 0.8068 0.7269
+task-encoder   32    64      5 0.9070 0.9060 0.8529
+task-encoder   32    64     10 0.9480 0.9478 0.9160
+task-encoder   32    64     15 0.9610 0.9609 0.9275
+task-encoder   32    64     20 0.9635 0.9633 0.9313
+task-encoder   64   128      0 0.8320 0.8320 0.7939
+task-encoder   64   128      5 0.9170 0.9168 0.8855
+task-encoder   64   128     10 0.9470 0.9470 0.9198
+task-encoder   64   128     15 0.9600 0.9600 0.9198
+task-encoder   64   128     20 0.9645 0.9642 0.9275
+top-variance    8    16      0 0.3790 0.3754 0.2311
+top-variance    8    16      5 0.4725 0.4688 0.3109
+top-variance    8    16     10 0.5150 0.5111 0.3571
+top-variance    8    16     15 0.5345 0.5303 0.3655
+top-variance    8    16     20 0.5340 0.5297 0.3739
+top-variance   16    32      0 0.4655 0.4630 0.3319
+top-variance   16    32      5 0.5825 0.5792 0.4538
+top-variance   16    32     10 0.6315 0.6280 0.4832
+top-variance   16    32     15 0.6610 0.6570 0.5042
+top-variance   16    32     20 0.6690 0.6650 0.5084
+top-variance   32    64      0 0.5960 0.5955 0.4328
+top-variance   32    64      5 0.7040 0.7029 0.5588
+top-variance   32    64     10 0.7515 0.7503 0.6092
+top-variance   32    64     15 0.7690 0.7675 0.6092
+top-variance   32    64     20 0.7740 0.7732 0.6261
+top-variance   64   128      0 0.7245 0.7236 0.6261
+top-variance   64   128      5 0.8435 0.8431 0.7479
+top-variance   64   128     10 0.8835 0.8832 0.8109
+top-variance   64   128     15 0.8940 0.8937 0.8277
+top-variance   64   128     20 0.8965 0.8962 0.8361
+mean-pool       8    16      0 0.2385 0.2411 0.1231
+mean-pool       8    16      5 0.2805 0.2832 0.1500
+mean-pool       8    16     10 0.2985 0.3012 0.1500
+mean-pool       8    16     15 0.3040 0.3069 0.1615
+mean-pool       8    16     20 0.3065 0.3095 0.1654
+mean-pool      16    32      0 0.3560 0.3537 0.1903
+mean-pool      16    32      5 0.4245 0.4211 0.2345
+mean-pool      16    32     10 0.4610 0.4577 0.2920
+mean-pool      16    32     15 0.4720 0.4689 0.3319
+mean-pool      16    32     20 0.4790 0.4763 0.3319
+mean-pool      32    64      0 0.4465 0.4456 0.3584
+mean-pool      32    64      5 0.5485 0.5486 0.4542
+mean-pool      32    64     10 0.5890 0.5887 0.5000
+mean-pool      32    64     15 0.6015 0.6013 0.5038
+mean-pool      32    64     20 0.6035 0.6032 0.5000
+mean-pool      64   128      0 0.6275 0.6243 0.4779
+mean-pool      64   128      5 0.7460 0.7435 0.6416
+mean-pool      64   128     10 0.7950 0.7927 0.6947
+mean-pool      64   128     15 0.8105 0.8085 0.7212
+mean-pool      64   128     20 0.8205 0.8189 0.7434
+delta        keep bytes snr_db task-minus-top-variance task-minus-mean-pool
+delta           8    16      0                 +0.2965              +0.4370
+delta           8    16      5                 +0.4055              +0.5975
+delta           8    16     10                 +0.4265              +0.6430
+delta           8    16     15                 +0.4225              +0.6530
+delta           8    16     20                 +0.4290              +0.6565
+delta          16    32      0                 +0.2930              +0.4025
+delta          16    32      5                 +0.3195              +0.4775
+delta          16    32     10                 +0.3195              +0.4900
+delta          16    32     15                 +0.2995              +0.4885
+delta          16    32     20                 +0.2945              +0.4845
+delta          32    64      0                 +0.2115              +0.3610
+delta          32    64      5                 +0.2030              +0.3585
+delta          32    64     10                 +0.1965              +0.3590
+delta          32    64     15                 +0.1920              +0.3595
+delta          32    64     20                 +0.1895              +0.3600
+delta          64   128      0                 +0.1075              +0.2045
+delta          64   128      5                 +0.0735              +0.1710
+delta          64   128     10                 +0.0635              +0.1520
+delta          64   128     15                 +0.0660              +0.1495
+delta          64   128     20                 +0.0680              +0.1440
+</code></pre>
+<p>Reading it: at every point the three arms send the same bytes (2 per kept value, measured from the encoded vectors). The task encoder leads top-variance raw by +0.0635 to +0.4290 top-1 and mean-pool by +0.1440 to +0.6565; at every SNR both leads are largest at keep 8 and smallest at keep 64. Top-1 accuracy is non-decreasing with SNR to within 0.01 for every arm and keep, and 20 dB ≥ 0 dB everywhere (the tested criterion). It is not strictly monotone: top-variance at keep 8 goes 0.5345 → 0.5340 (top-1) and 0.5303 → 0.5297 (macro) from 15 to 20 dB, and mean-pool at keep 32 goes 0.5038 → 0.5000 worst-class; that residual wiggle is held-out sampling noise (2000 samples). All of this is the pinned generator’s spectrum (see the honesty labels).</p>
+<h3 id="mode-all-seed-444-stderr"><a class="header" href="#mode-all-seed-444-stderr">Mode <code>all</code>, seed 444 (stderr)</a></h3>
+<pre><code class="language-text">2026-11-14T20:50:50.179050Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d444c-task-vs-raw=all
+2026-11-14T20:50:50.179101Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] nextg_demo_enabled{demo="d444c-task-vs-raw",mode="all"} 1 (one-shot: this process has no /metrics)
+2026-11-14T20:50:50.179118Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] sweep: mode all, noise seed 444, emulated AWGN (non-normative)
+2026-11-14T20:51:12.287660Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] printed 60 rows
+</code></pre>
+<h3 id="mode-task-encoder-first-five-rows-all-20-equal-the-task-encoder-rows-of-all"><a class="header" href="#mode-task-encoder-first-five-rows-all-20-equal-the-task-encoder-rows-of-all">Mode <code>task-encoder</code> (first five rows; all 20 equal the <code>task-encoder</code> rows of <code>all</code>)</a></h3>
+<pre><code class="language-text">task-encoder    8    16      0 0.6755 0.6757 0.6069
+task-encoder    8    16      5 0.8780 0.8777 0.8244
+task-encoder    8    16     10 0.9415 0.9411 0.9008
+task-encoder    8    16     15 0.9570 0.9568 0.9198
+task-encoder    8    16     20 0.9630 0.9628 0.9275
+</code></pre>
+<pre><code class="language-text">2026-11-14T20:52:08.299271Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d444c-task-vs-raw=task-encoder
+2026-11-14T20:52:08.299321Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] nextg_demo_enabled{demo="d444c-task-vs-raw",mode="task-encoder"} 1 (one-shot: this process has no /metrics)
+2026-11-14T20:52:08.299337Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] sweep: mode task-encoder, noise seed 444, emulated AWGN (non-normative)
+2026-11-14T20:52:18.239213Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] printed 20 rows
+</code></pre>
+<p>The <code>top-variance</code> and <code>mean-pool</code> modes likewise printed exactly their 20 rows of <code>all</code> and no delta section.</p>
+<h3 id="kill-switch-demoenabled-false-d444c-task-vs-rawenabled-true-exit-0-empty-stdout-no-warn"><a class="header" href="#kill-switch-demoenabled-false-d444c-task-vs-rawenabled-true-exit-0-empty-stdout-no-warn">Kill switch (<code>demo.enabled: false</code>, <code>d444c-task-vs-raw.enabled: true</code>): exit 0, empty stdout, no WARN</a></h3>
+<pre><code class="language-text">task_vs_raw: demo d444c-task-vs-raw is not enabled (demo.enabled and demo.d444c-task-vs-raw.enabled): no table
+</code></pre>
+<h3 id="invalid-mode-mode-bogus-exit-2-empty-stdout"><a class="header" href="#invalid-mode-mode-bogus-exit-2-empty-stdout">Invalid mode (<code>mode: bogus</code>): exit 2, empty stdout</a></h3>
+<pre><code class="language-text">task_vs_raw: bogus.yaml: demo config: unknown mode "bogus" for demo "d444c-task-vs-raw" (known modes ["all", "task-encoder", "top-variance", "mean-pool"])
+Demo(UnknownMode { demo: "d444c-task-vs-raw", mode: "bogus", known: ["all", "task-encoder", "top-variance", "mean-pool"] })
+</code></pre>
+<h3 id="revert-arms"><a class="header" href="#revert-arms">Revert arms</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Arm</th><th>Patch</th><th>Must fail</th></tr>
+</thead>
+<tbody>
+<tr><td><code>479-thread-rng</code></td><td>the seeded channel path draws from <code>thread_rng()</code></td><td><code>two_runs_with_the_same_seed_print_byte_identical_tables</code></td></tr>
+<tr><td><code>479-top-k-scorer</code></td><td>the sweep scores with <code>metrics::top_k_accuracy</code> (feature indices) instead of <code>NearestCentroid</code></td><td><code>shuffled_labels_score_at_chance</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Both fail as required (<code>scripts/demo/d444c-reverts.sh</code>, run in CI).</p>
+<h2 id="run-on-kubernetes"><a class="header" href="#run-on-kubernetes">Run on Kubernetes</a></h2>
+<p>The same sweep can run as a one-shot Kubernetes Job on any conformant cluster (kind, minikube, EKS, GKE, AKS, on-prem). The Job uses only kubectl and plain kustomize; nothing in it is cloud-specific.</p>
+<p>Two assumptions hold on most clusters but not all:</p>
+<ul>
+<li><strong>PodSecurity admission.</strong> The Pod Security <code>restricted</code> refusal described below needs the built-in PodSecurity admission plugin, which is on by default from Kubernetes 1.25. Without it, the label does nothing and the Job still runs.</li>
+<li><strong>OpenShift.</strong> The <code>restricted-v2</code> SCC assigns each namespace a UID range, and the fixed <code>runAsUser: 65532</code> falls outside it, so the pod is refused. On OpenShift, patch out <code>runAsUser</code> and <code>runAsGroup</code> (the image’s <code>USER</code> is non-root either way), or grant the namespace an SCC that allows the UID.</li>
+</ul>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Piece</th><th>Where</th><th>What</th></tr>
+</thead>
+<tbody>
+<tr><td>image</td><td><code>docker/demo/Dockerfile.nr-semantic-demo</code></td><td><code>nr-semantic-demo</code>: a self-contained two-stage build of the <code>task_vs_raw</code> example (<code>--features demo-d444c-task-vs-raw</code>, release) on <code>rust:1.95-bookworm</code>, copied into <code>gcr.io/distroless/cc-debian12:nonroot</code> (both pinned by digest). It has no shell, runs as uid 65532 and bakes in only <code>config/demo-task-vs-raw/task_vs_raw.yaml</code></td></tr>
+<tr><td>manifest</td><td><code>deploy/k8s/demo-d444c-task-vs-raw/</code></td><td>a kustomize base with one Job, <code>task_vs_raw --config /etc/nextgsim/task_vs_raw.yaml --seed 444</code> (mode <code>all</code>)</td></tr>
+<tr><td>runner</td><td><code>scripts/demo/d444c-k8s.sh</code></td><td>creates a temporary namespace, applies, waits, captures, diffs against the golden and always deletes the namespace</td></tr>
+<tr><td>self-test</td><td><code>scripts/demo/d444c-k8s-selftest.sh [--mutants]</code></td><td>the runner against a fake kubectl with one namespace store per context (including a context switched mid-run), run in CI (<code>demo-harness</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>The image is demo-only.</strong> It is listed under <code>excluded</code> in <code>docker/release-images.json</code> (with the local name <code>nextgsim/nr-semantic-demo</code>), so <code>release.yml</code> never builds or publishes it, and it changes no release image. Build it yourself, from the repo root:</p>
+<pre><code class="language-sh">docker build -f docker/demo/Dockerfile.nr-semantic-demo -t nextgsim/nr-semantic-demo:local .
+</code></pre>
+<p><strong>The Job is private and hardened.</strong> It has no Service, no ports, no <code>hostNetwork</code>, no <code>hostPath</code> and no volumes, and it opens no listener. The pod sets <code>runAsNonRoot</code>, <code>readOnlyRootFilesystem</code>, <code>allowPrivilegeEscalation: false</code>, drops ALL capabilities, uses seccomp <code>RuntimeDefault</code>, mounts no service-account token and gets no service links. It has CPU and memory requests (250m, 64Mi) and limits (1, 256Mi), <code>backoffLimit: 0</code>, <code>activeDeadlineSeconds: 300</code> and <code>ttlSecondsAfterFinished: 3600</code>. The runner labels its namespace <code>pod-security.kubernetes.io/enforce=restricted</code>, so the cluster itself refuses the pod if this hardening ever regresses. On kind, a copy of the Job with <code>allowPrivilegeEscalation: true</code> was refused (<code>FailedCreate: ... violates PodSecurity "restricted:latest"</code>), and the run failed (run <code>kind-neg-psa-20261116T003741Z</code> below).</p>
+<h3 id="running-it"><a class="header" href="#running-it">Running it</a></h3>
+<pre><code class="language-sh"># kind (or any cluster whose nodes already hold the image): the base's
+# nextgsim/nr-semantic-demo:local is imagePullPolicy Never, never pulled
+kind load docker-image nextgsim/nr-semantic-demo:local --name &lt;cluster&gt;
+scripts/demo/d444c-k8s.sh --context kind-&lt;cluster&gt;
+
+# a cluster that pulls from a registry: push the image there first
+docker tag nextgsim/nr-semantic-demo:local &lt;registry&gt;/&lt;repo&gt;:&lt;tag&gt;
+docker push &lt;registry&gt;/&lt;repo&gt;:&lt;tag&gt;
+scripts/demo/d444c-k8s.sh --context &lt;ctx&gt; --image &lt;registry&gt;/&lt;repo&gt;:&lt;tag&gt;   # or &lt;registry&gt;/&lt;repo&gt;@sha256:&lt;digest&gt;
+</code></pre>
+<p>Options:</p>
+<ul>
+<li><code>--namespace NS</code> sets the temporary namespace (default <code>d444c-&lt;run-id&gt;</code>). It must not already exist: the runner refuses an existing namespace and never adopts it.</li>
+<li><code>--context CTX</code> selects the cluster. Without it, the runner reads the current context <strong>once</strong> at start. Either way the context is pinned: every kubectl call passes <code>--context</code>, so a <code>kubectl config use-context</code>, <code>kind create cluster</code> or <code>aws eks update-kubeconfig</code> elsewhere during the run cannot redirect the run or its cleanup. The current context is never switched, and <code>KUBECONFIG</code> is honoured.</li>
+<li><code>--arch ARCH</code> sets the node architecture the Job is pinned to (<code>kubernetes.io/arch</code>, default <code>amd64</code>).</li>
+<li><code>--timeout SECS</code> defaults to 360.</li>
+<li><code>--run-id ID</code> names the artefact directory and the namespace’s <code>nextg.demo/run-id</code> label. It must be new.</li>
+</ul>
+<p>The runner creates the namespace with all its labels in one call and records its UID. It deletes the namespace only on the pinned context, and only while the UID and the run label still match. The delete itself selects by that label and the name.</p>
+<p>The image, pull policy, namespace and arch are plain kustomize fields, so without the runner you can write the same overlay yourself:</p>
+<pre><code class="language-yaml"># my-overlay/kustomization.yaml (copy or reference deploy/k8s/demo-d444c-task-vs-raw as ../base)
+resources: [../base]
+namespace: my-demo-ns
+images:
+  - name: nextgsim/nr-semantic-demo
+    newName: &lt;registry&gt;/&lt;repo&gt;
+    newTag: &lt;tag&gt;
+patches:
+  - target: {kind: Job, name: d444c-task-vs-raw}
+    patch: |-
+      - op: replace   # the base is Never: a registry image must be pulled
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
+      # - op: replace # only for a native arm64 build of the image
+      #   path: /spec/template/spec/nodeSelector/kubernetes.io~1arch
+      #   value: arm64
+</code></pre>
+<p><strong>Image pull and arch.</strong> The base image <code>nextgsim/nr-semantic-demo:local</code> is <code>imagePullPolicy: Never</code>. An unqualified name would resolve to Docker Hub’s <code>nextgsim</code> namespace, which this repo does not control, so a node that lacks the image fails with <code>ErrImageNeverPull</code> instead of pulling it. <code>--image</code> switches the policy to <code>IfNotPresent</code>.</p>
+<p>The image is amd64: it is built on an amd64 host, and the Dockerfile builds for the host. The Job therefore carries <code>nodeSelector: kubernetes.io/arch: amd64</code>, a well-known label every kubelet sets.</p>
+<ul>
+<li>On a mixed-arch cluster this keeps the pod off arm64 nodes, where an amd64 binary dies with <code>exec format error</code>.</li>
+<li>On an arm64-only cluster the pod stays Pending (<code>FailedScheduling</code>, untolerated or mismatched node affinity), and the run fails on its timeout.</li>
+</ul>
+<p>The runner names the pod state and the first <code>FailedCreate</code> or <code>FailedScheduling</code> event in its failure message. For arm64, build the image on an arm64 host and pass <code>--arch arm64</code>. Expect that a native arm64 build may differ from the x86_64-pinned golden in the last digit, which the diff then reports.</p>
+<p>The runner writes its artefacts to <code>/tmp/eks-val/demos/d444c-task-vs-raw/&lt;run-id&gt;/</code> (override the root with <code>D444C_ARTEFACTS_ROOT</code>):</p>
+<ul>
+<li><code>job.log</code> (the merged pod log), split into <code>table.txt</code> and <code>stderr.txt</code>;</li>
+<li><code>table.diff</code> and <code>table.sha256</code>;</li>
+<li><code>rendered.yaml</code>, <code>overlay-kustomization.yaml</code>, <code>job.yaml</code>, <code>job-describe.txt</code>, <code>pods.txt</code>, <code>pod-status.txt</code>, <code>pod-image.txt</code> (the node and the pod’s <code>imageID</code>, as the node’s runtime reports it) and <code>events.txt</code>;</li>
+<li><code>run.env</code>, which holds the pinned context, the namespace UID, the verdict and <code>namespace_deleted</code>.</li>
+</ul>
+<p>It exits 0 only when every check passes. A failed check (each prints <code>DEMO CHECK FAILED: &lt;why&gt;</code>) or a namespace it could not delete exits 1. A usage error, a reused run id, a failed create or an existing namespace exits 2, and INT or TERM exits 130 or 143, still deleting the namespace.</p>
+<h3 id="what-the-diff-proves"><a class="header" href="#what-the-diff-proves">What the diff proves</a></h3>
+<p><code>kubectl logs</code> merges stdout and stderr. The runner drops exactly the example’s stderr lines (tracing lines and its own <code>task_vs_raw:</code> messages) and keeps everything else, so a panic or a stray line fails the diff. It then requires the result to be byte-equal to <code>nextgsim-semantic/src/task_vs_raw/golden_seed444.txt</code>. That is the same file the unit test <code>the_seed_444_table_matches_the_committed_golden_row_by_row</code> reads with <code>include_str!</code>, so there is one source of truth: changing one golden row fails both the unit test and the cluster run (both were checked). The runner also requires the Job to be <code>Complete</code>, the <code>WARN DEMO MODE ACTIVE: d444c-task-vs-raw=all</code> banner, and the <code>nextg_demo_enabled{demo="d444c-task-vs-raw",mode="all"} 1</code> series.</p>
+<p>A pass proves that the image built from this tree, scheduled by that cluster on its nodes (their CPU and the image’s own bookworm glibc <code>libm</code>), prints the CI-pinned table byte for byte. In other words, the pinned determinism holds in a container on real nodes. It proves nothing about a network, a channel or 3GPP: the Job talks to nothing, and the noise is still emulated in-process (see the honesty labels).</p>
+<h3 id="results-1"><a class="header" href="#results-1">Results</a></h3>
+<p>These runs used the runner as of commit <code>ae241d1</code>, which pins the context and guards the delete by UID and label. The image was built from that commit as <code>nextgsim/nr-semantic-demo:demo-d444c-ae241d1</code>. In devtest1 ECR it is <code>nextg/semantic-demo:demo-d444c-ae241d1</code>; the ECR repos follow the <code>nextg/&lt;component&gt;</code> naming, and this repo holds only the demo-only <code>nr-semantic-demo</code> image.</p>
+<p>The build pushed an OCI index <code>sha256:56e233c71805290dc79f9f30c5048855ab9cd953df9efb92697632e2e423699e</code>. It holds one amd64 image, manifest <code>sha256:cbb7bd211c7d643bbd9174fbce9acf599921f72e0a217c6572ce98ffb2422849</code> and config <code>sha256:9a0cacdf2b66caf6d862319c71ca5bb1bb1a0eee6f0ed306138c3f0fb601c5ff</code>, plus a build attestation. The pod <code>imageID</code> each cluster reports names the same image differently:</p>
+<ul>
+<li><strong>devtest1 EKS (historical)</strong> pulls by tag and reports the repo digest, which is the index (<code>…/nextg/semantic-demo@sha256:56e233c7…</code>).</li>
+<li><strong>kind</strong> gets the image through <code>kind load docker-image</code>, with no registry and no repo digest. Its containerd reports the image’s config ID (<code>sha256:9a0cacdf…</code>).</li>
+</ul>
+<p>The first-round image (<code>demo-d444c-8b01512</code>, index <code>sha256:cca2eba1…</code>) has the same amd64 manifest and config. Only its attestation differs, so the binary that ran is the same in every run.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Cluster</th><th>Run id</th><th>Server</th><th>Node</th><th>Job</th><th>Table</th><th>Namespace</th></tr>
+</thead>
+<tbody>
+<tr><td>kind (local, single node)</td><td><code>kind-20261116T003656Z</code> (<code>--context</code>, <code>--image …:demo-d444c-ae241d1</code>)</td><td>v1.32.2</td><td><code>d444c-479k-control-plane</code>, imageID <code>sha256:9a0cacdf…</code></td><td>Complete after 9 s</td><td>85 lines, byte-identical to the golden, sha256 <code>be4bf0cd…43ec70</code></td><td>created with UID <code>8e493608-…</code>, then deleted</td></tr>
+<tr><td>kind (local)</td><td><code>kind-base-20261116T003644Z</code> (no <code>--context</code>, so the current context is pinned at start; the base image <code>:local</code>, pull <code>Never</code>)</td><td>v1.32.2</td><td><code>d444c-479k-control-plane</code>, imageID <code>sha256:9a0cacdf…</code></td><td>Complete after 4 s</td><td>the same, sha256 <code>be4bf0cd…43ec70</code></td><td>created with UID <code>e2e0ef13-…</code>, then deleted</td></tr>
+<tr><td>devtest1 EKS (historical; us-west-2)</td><td><code>eks-devtest1-20261116T003844Z</code> (<code>--context devtest1</code>, under <code>flock /tmp/eks-nextg-demo.lock</code>)</td><td>v1.36.5-eks-91f89a9</td><td><code>ip-10-10-13-23.us-west-2.compute.internal</code> (amd64); image pulled in 1.133 s; imageID <code>…/nextg/semantic-demo@sha256:56e233c7…</code></td><td>Complete after 4 s</td><td>the same, sha256 <code>be4bf0cd…43ec70</code></td><td>created with UID <code>95c41293-…</code>, then deleted</td></tr>
+</tbody>
+</table>
+</div>
+<p>Every table has the sha256 of the local run in <a href="#results">Results</a> above (<code>be4bf0cdab4bea412734bb4390194b4441c1bdcb3135d52898e77a5b2343ec70</code>), so the stdout block shown there is what each cluster printed. The first-round runs (<code>kind-20261115T234110Z</code> and <code>eks-devtest1-20261115T234126Z</code>, on the image built from <code>8b01512</code>, before the review fixes) passed with the same sha256.</p>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>Runner output on devtest1:</p>
+<pre><code class="language-text">[d444c-k8s] created namespace d444c-eks-devtest1-20261116t003844z (uid 95c41293-294a-48b0-bc20-1566cff2a141) on devtest1 (run eks-devtest1-20261116T003844Z, artefacts /tmp/eks-val/demos/d444c-task-vs-raw/eks-devtest1-20261116T003844Z)
+[d444c-k8s] applied job/d444c-task-vs-raw
+[d444c-k8s] job/d444c-task-vs-raw: Complete after 4s
+[d444c-k8s] table: 85 lines, byte-identical to nextgsim-semantic/src/task_vs_raw/golden_seed444.txt
+[d444c-k8s] PASS: job complete, banner present, table equals the golden; artefacts in /tmp/eks-val/demos/d444c-task-vs-raw/eks-devtest1-20261116T003844Z
+[d444c-k8s] deleting namespace d444c-eks-devtest1-20261116t003844z (uid 95c41293-294a-48b0-bc20-1566cff2a141) on devtest1
+[d444c-k8s] namespace d444c-eks-devtest1-20261116t003844z deleted
+</code></pre>
+<p>The pod’s stderr on devtest1 (<code>stderr.txt</code>):</p>
+<pre><code class="language-text">2026-11-16T00:44:31.375381Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d444c-task-vs-raw=all
+2026-11-16T00:44:31.375396Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] nextg_demo_enabled{demo="d444c-task-vs-raw",mode="all"} 1 (one-shot: this process has no /metrics)
+2026-11-16T00:44:31.375401Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] sweep: mode all, noise seed 444, emulated AWGN (non-normative)
+2026-11-16T00:44:32.604061Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] printed 60 rows
+</code></pre>
+<p>The pod’s stderr on kind (<code>kind-20261116T003656Z</code>):</p>
+<pre><code class="language-text">2026-11-16T00:36:57.217902Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d444c-task-vs-raw=all
+2026-11-16T00:36:57.217920Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] nextg_demo_enabled{demo="d444c-task-vs-raw",mode="all"} 1 (one-shot: this process has no /metrics)
+2026-11-16T00:36:57.217927Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] sweep: mode all, noise seed 444, emulated AWGN (non-normative)
+2026-11-16T00:36:58.684946Z  INFO task_vs_raw: [demo:d444c-task-vs-raw] printed 60 rows
+</code></pre>
+<p>The release build prints the table in about 1.2 s on devtest1 and 1.5 s on kind (from the <code>sweep:</code> line to the <code>printed</code> line), against about 22 s for the debug build above.</p>
+<p>Negative runs on kind. Each one’s artefacts are kept under <code>/tmp/eks-val/demos/d444c-task-vs-raw/&lt;run id&gt;/</code>.</p>
+<ul>
+<li><strong><code>kind-neg-pullnever-20261116T003552Z</code>: the base image was not loaded and no <code>--image</code> was given.</strong> The pod stayed Pending with <code>ErrImageNeverPull</code> (<code>Container image "nextgsim/nr-semantic-demo:local" is not present with pull policy of Never</code>). Nothing was pulled, and the runner named that cause in its Job failure.</li>
+<li><strong><code>kind-neg-golden-row-20261116T003723Z</code>: one golden row changed.</strong> In a scratch copy of the tree, the <code>task-encoder 16 32 0</code> top-1 went from <code>0.7585</code> to <code>0.7586</code> (the edited file is kept as <code>golden-as-edited.txt</code>). The runner printed <code>DEMO CHECK FAILED: the printed table differs ...</code> and exited 1. The same edit fails the unit test (<code>the_seed_444_table_matches_the_committed_golden_row_by_row ... FAILED</code>).</li>
+<li><strong><code>kind-neg-psa-20261116T003741Z</code>: <code>allowPrivilegeEscalation: true</code>, run with <code>--timeout 20</code>.</strong> Pod Security <code>restricted</code> refused the pod (<code>FailedCreate: ... violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false</code>), and the runner named that event. The run failed on the timeout, Job, banner and table checks, and the namespace was deleted.</li>
+</ul>
+<p><strong>How kind ran on this host.</strong> The host is cgroup v1 (docker <code>cgroupfs</code>), with kind v0.27.0 and the node image’s Kubernetes v1.32.2. On the first day, <code>kind create cluster</code> came up normally (control plane Ready after 18 s). On a later attempt, the node’s kubelet looped on <code>failed to initialize top level QOS containers ... missing paths: /sys/fs/cgroup/systemd/kubelet.slice/kubelet-kubepods.slice</code>, the same failure the reviewer hit. Creating that one directory inside the node container while kind waited (<code>docker exec &lt;node&gt; mkdir -p /sys/fs/cgroup/systemd/kubelet.slice/kubelet-kubepods.slice</code>) let the kubelet start, and the cluster went Ready. This is a host workaround for kind on cgroup v1, not part of the demo. On a cgroup v2 host, kind needs no workaround.</p>
+<h2 id="honesty-labels-and-limitations"><a class="header" href="#honesty-labels-and-limitations">Honesty labels and limitations</a></h2>
+<ul>
+<li><strong>Synthetic data.</strong> The generator is D444A’s pinned synthetic task. The gap between arms is set by its pinned spectrum: ground truth of the generator, not a learned or semantic-communication result.</li>
+<li><strong>The “task encoder” is an unsupervised linear PCA,</strong> fitted on generator samples without labels; no neural network and nothing trained by gradient. It is task-oriented only because the generator’s within-class noise is isotropic, so its top-variance directions are the discriminative ones. The classifier is nearest-centroid on class means.</li>
+<li><strong>The channel is emulated.</strong> AWGN is added in-process to the dequantised symbol values (an analog-channel abstraction: no bits, no coding, no fading, no network). SNR is relative to each transmitted vector’s own power, so every arm is compared at equal SNR.</li>
+<li><strong>Baselines at equal bytes:</strong> top-variance raw dimensions (the fair one) and mean-pool (an ablation).</li>
+<li><strong>Non-normative.</strong> TR 22.870 §9.13 names semantic communication (<code>22870-k00.txt:33833-33835</code>) and §6.59.1 discusses token error tolerance (<code>:22020-22029</code>); both are Stage-1 framing only.</li>
+<li><strong>Determinism</strong> is per platform: the golden is pinned on Linux x86_64 with the platform’s <code>f64</code> <code>ln</code>/<code>cos</code>/<code>sqrt</code>. The image is amd64 and the Job is pinned to amd64 nodes. On an arm64 node the amd64 binary would not start at all (<code>exec format error</code>), which is why the Job carries the nodeSelector. A native arm64 build is untested and may differ from the x86_64 golden in the last digit; the diff would report it.</li>
+<li><strong>The Kubernetes run is a reproducibility check, not a network demo.</strong> The Job talks to nothing, and the cluster contributes only scheduling and a container runtime.</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<h3 id="3gpp-specifications"><a class="header" href="#3gpp-specifications">3GPP specifications</a></h3>
+<ul>
+<li>TR 22.870 §9.13, <em>Use case on intelligent transmission service for user experience improvement</em>: names semantic communication. Stage-1 framing only.</li>
+<li>TR 22.870 §6.59.1, <em>Description</em> (in §6.59, <em>Use case on 6G provide communication service for AI traffic</em>): token error tolerance. Stage-1 framing only.</li>
+</ul>
+<h3 id="tickets-and-pull-requests"><a class="header" href="#tickets-and-pull-requests">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#479; program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: NextgCoreLab/nextgsim#477 (the pinned generator, the encoders and the classifier; built by NextgCoreLab/nextgsim#520)</li>
+<li>Built by: NextgCoreLab/nextgsim#545, NextgCoreLab/nextgsim#558</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../demos/d444a-ambr-adapt.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../demos/d445a-fl-t8.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../demos/d444a-ambr-adapt.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../demos/d445a-fl-t8.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

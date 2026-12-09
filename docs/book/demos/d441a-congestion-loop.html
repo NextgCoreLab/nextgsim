@@ -1,0 +1,876 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>D441A: RAN-fed User Data Congestion loop - NextGSim Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-50130fbe.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">NextGSim Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/NextgCoreLab/nextgsim" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="d441a-ran-fed-user-data-congestion-loop-to-session-ambr"><a class="header" href="#d441a-ran-fed-user-data-congestion-loop-to-session-ambr">D441A: RAN-fed User Data Congestion loop to Session-AMBR</a></h1>
+<p>Demo key <code>d441a-congestion-loop</code> (nextgsim#465, program #458). Modes:
+<code>statistics</code> (default), <code>prediction</code> and <code>no-loop</code> (the baseline).</p>
+<h2 id="purpose"><a class="header" href="#purpose">Purpose</a></h2>
+<p>The demo takes the cell occupancy measured at the RAN and has nwdafd serve it
+as TS 23.288 §6.8 <em>User Data Congestion</em>. That analytics output drives a real
+PCF policy change. The change reaches the UPF QER and protects a priority UE.
+The comparison is the same network with no loop.</p>
+<ul>
+<li>
+<p><strong>Success signal:</strong> with the loop on, during UE-B’s ramp:</p>
+<ul>
+<li>smfd logs <code>Applying PCF-updated policy … AMBR UL/DL=1000000/1000000 bps</code> for
+the best-effort UE (UE-B), followed by upfd <code>Installed 1 QERs for SEID=…</code>;</li>
+<li>the protected UE’s (UE-V’s) ping p95 stays flat.</li>
+</ul>
+<p>With the loop off, there is no policy update and the p95 rises.</p>
+</li>
+<li>
+<p><strong>Not the point:</strong></p>
+<ul>
+<li>It is not a prediction-accuracy demo. The prediction is a least-squares fit
+on a ramp, and it is a secondary arm.</li>
+<li>It is not a RAN scheduler demo.</li>
+</ul>
+</li>
+</ul>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How it works</a></h2>
+<pre><code class="language-mermaid">sequenceDiagram
+  participant UE as UE-V / UE-B
+  participant gNB
+  participant AMF as amfd
+  participant NWDAF as nwdafd
+  participant PCF as pcfd
+  participant SMF as smfd
+  participant UPF as upfd
+  gNB-&gt;&gt;NWDAF: POST /nnwdaf-randata/v1/cell-reports (non-normative, NRF token)
+  NWDAF-&gt;&gt;AMF: Namf_EventExposure_Subscribe (UES_IN_AREA_REPORT)
+  AMF--&gt;&gt;NWDAF: numberOfUes (201 immediate report, then notifies)
+  PCF-&gt;&gt;NWDAF: Nnwdaf_AnalyticsInfo USER_DATA_CONGESTION (anyUe, networkArea)
+  NWDAF--&gt;&gt;PCF: userDataCongInfos (nsi.congLevel[, confidence])
+  PCF-&gt;&gt;SMF: Npcf_SMPolicyControl_UpdateNotify (authSessAmbr = min(subscribed, cap))
+  SMF-&gt;&gt;UPF: PFCP Session Modification (Update QER)
+  SMF-&gt;&gt;UE: N1 PDU SESSION MODIFICATION COMMAND (Session-AMBR)
+  UPF-&gt;&gt;UE: downlink policed at the new MBR
+</code></pre>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>component</th><th>what it does</th></tr>
+</thead>
+<tbody>
+<tr><td>gNB (this repo, <code>nextgsim-gnb/src/congestion/</code>)</td><td>Serves every UE’s downlink through one FIFO, drained by a token bucket at the configured capacity C, with drop-tail at <code>queue_limit_bytes</code>. A flood from UE-B therefore delays UE-V’s packets. Each <code>window_ms</code> window, occupancy is computed as served bits / (C × window). The exporter registers at the NRF as an AF, takes an OAuth2 token (CCA, scope <code>nnwdaf-randata</code>) and POSTs a cell report: the measured occupancy, plus an 8-sample OLS prediction with R² confidence in mode <code>prediction</code>. In <code>no-loop</code> it sends nothing.</td></tr>
+<tr><td>nwdafd (nextgcore, <code>ran_congestion.rs</code>)</td><td>The ingest route checks its own token. Without one it answers 401; with the wrong scope, 403; and it ingests nothing in either case. For each reported TAI it subscribes to the AMF’s <code>UES_IN_AREA_REPORT</code> as a cross-check on the gNB’s connected-UE count. <code>USER_DATA_CONGESTION</code> answers per reported cell in the requested area, with <code>congLevel</code> = occupancy %. A past or absent <code>ana-req</code> gives statistics; a future <code>ana-req</code> gives the gNB’s prediction with <code>confidence</code>. A stale report gives 204.</td></tr>
+<tr><td>pcfd (nextgcore, <code>congestion_loop.rs</code>, <code>ambr_override.rs</code>)</td><td>Polls USER_DATA_CONGESTION for the configured cells: mode <code>prediction</code> asks for a future period, the other modes for statistics. It throttles UE-B’s Session-AMBR through a per-session override layer, which every subscription-derived re-notify also consults, so the cap survives a re-authorisation. When congestion clears it restores the subscribed value.</td></tr>
+<tr><td>smfd / upfd (existing)</td><td>smfd applies the notify as a delta over what the session enforces (nextgcore#1387, fixed by nextgcore#1401), updates the UPF QER and sends N1 Session-AMBR to the UE (nextgcore#1385).</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Guardrails (pcfd <code>pcf.congestion_loop</code>).</strong> The controller only acts within
+these limits:</p>
+<ul>
+<li><strong>Scope:</strong> only sessions on the configured slice and DNN.</li>
+<li><strong>Who:</strong> never a <code>protected_supis</code> UE, and only <code>best_effort_supis</code> UEs when
+that list is set.</li>
+<li><strong>How many:</strong> at most <code>max_sessions</code> sessions throttled.</li>
+<li><strong>How far:</strong> the cap is <code>throttle_kbps</code>, never below <code>floor_kbps</code> (default 500)
+and never above the subscribed AMBR.</li>
+<li><strong>When to throttle:</strong> at <code>congLevel &gt;= throttle_at</code>.</li>
+<li><strong>When to restore:</strong> after <code>restore_after_polls</code> polls below <code>restore_below</code>,
+and only once the throttle is at least <code>min_hold_secs</code> old.</li>
+<li><strong>Fail open:</strong> restore after <code>fail_open_secs</code> with no data.</li>
+<li><strong>Dry run:</strong> <code>dry_run</code> logs every action without taking it.</li>
+</ul>
+<p>An active demo with no <code>pcf.congestion_loop</code> block fails pcfd startup. So do
+two active demos that both write the override layer.</p>
+<h2 id="components"><a class="header" href="#components">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>gNB</td><td>nextgsim <code>nextgsim-gnb</code> (<code>congestion/</code>: <code>queue.rs</code>, <code>exporter.rs</code>, <code>predictor.rs</code>)</td><td>The capacity-C downlink queue, the occupancy per window, and the exporter that registers at the NRF as an AF, takes an OAuth2 token and POSTs a cell report each window, with the 8-sample OLS prediction in mode <code>prediction</code></td><td>feature <code>demo-d441a-congestion-loop</code> (implies <code>6g</code>, <code>sbi-client</code>); <code>demo.d441a-congestion-loop.enabled</code> and <code>mode</code>; <code>congestion_export</code> block</td></tr>
+<tr><td>SBI client</td><td>nextgsim <code>nextgsim-sbi-client</code></td><td>The exporter’s HTTP/2 client toward the NRF and nwdafd</td><td>feature <code>sbi-client</code></td></tr>
+<tr><td>nwdafd</td><td>nextgcore <code>nextgcore-nwdafd</code> (<code>ran_congestion.rs</code>)</td><td>The ingest route with its own token check, a UES_IN_AREA_REPORT subscription per reported TAI, and the USER_DATA_CONGESTION answers</td><td>feature <code>demo-d441a-congestion-loop</code> (implies <code>amf-mobility</code>); <code>demo.d441a-congestion-loop.enabled</code> and <code>mode</code></td></tr>
+<tr><td>pcfd</td><td>nextgcore <code>nextgcore-pcfd</code> (<code>congestion_loop.rs</code>, <code>ambr_override.rs</code>)</td><td>Polls USER_DATA_CONGESTION, throttles and restores UE-B’s Session-AMBR within the guardrails</td><td>feature <code>demo-d441a-congestion-loop</code> (implies <code>intent-loop</code>); <code>demo.d441a-congestion-loop.enabled</code> and <code>mode</code>; <code>pcf.congestion_loop</code> block (required when the demo is active)</td></tr>
+<tr><td>nrfd</td><td>nextgcore <code>nextgcore-nrfd</code></td><td>Registers the exporter, verifies its client credentials assertion against the trusted JWK, issues the <code>nnwdaf-randata</code> token, lets it discover nwdafd</td><td>base; <code>nrf.sbi.oauth2.cca_trusted_keys_dir</code></td></tr>
+<tr><td>amfd</td><td>nextgcore <code>nextgcore-amfd</code></td><td>Answers nwdafd’s UES_IN_AREA_REPORT subscription (<code>numberOfUes</code>)</td><td>base</td></tr>
+<tr><td>smfd, upfd</td><td>nextgcore <code>nextgcore-smfd</code>, <code>nextgcore-upfd</code></td><td>Apply the PCF’s Session-AMBR: the UPF QER, and the N1 PDU SESSION MODIFICATION COMMAND to the UE</td><td>base</td></tr>
+<tr><td>UEs</td><td>nextgsim <code>nextgsim-ue</code></td><td>UE-V (protected, pings at 10 Hz) and UE-B (best effort, the load)</td><td>base</td></tr>
+<tr><td>nr-cli</td><td>nextgsim <code>nextgsim-cli</code></td><td><code>congestion-status</code> and <code>demo d441a-congestion-loop set mode=</code> on the gNB</td><td>base</td></tr>
+<tr><td>Kubernetes overlay (<code>deploy/eks/overlays/demo-d441a-congestion-loop</code>; used for the historical devtest1 runs)</td><td>nextgcore (<code>scenario.sh</code>)</td><td>The configs, UE-B, the load ramp and the per-mode checks</td><td>demo harness</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures"><a class="header" href="#interfaces-and-procedures">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>Nnrf (gNB exporter → nrfd; the exporter acts as an AF)</td><td>NFRegister; Access Token Request with a client credentials assertion; NFDiscover for nwdafd</td><td>TS 29.510 §5.2.2.2, §5.4.2.2, §5.3.2.2; TS 33.501 §13.3.8</td></tr>
+<tr><td>HTTP (gNB → nwdafd; not a 3GPP API)</td><td><code>POST /nnwdaf-randata/v1/cell-reports</code>, standing in for data collection from OAM</td><td>none; stands in for TS 23.288 §6.2.3</td></tr>
+<tr><td>Namf (nwdafd ↔ amfd)</td><td>Subscribe and Notify for UES_IN_AREA_REPORT, the cross-check on the UE count</td><td>TS 29.518 §5.3.2.2.2, §5.3.2.4.1 (UEs-In-Area-Report in §5.3.1.2)</td></tr>
+<tr><td>N23 (pcfd → nwdafd)</td><td>Nnwdaf_AnalyticsInfo_Request for USER_DATA_CONGESTION (<code>anyUe</code>, <code>networkArea</code>), statistics or a prediction</td><td>TS 29.520 §4.3.2.2.2 (<code>UserDataCongestionInfo</code>, §5.1.6.2.17); analytics TS 23.288 §6.8</td></tr>
+<tr><td>N7 (pcfd → smfd)</td><td>Npcf_SMPolicyControl_UpdateNotify with the capped <code>authSessAmbr</code></td><td>TS 29.512 §4.2.3.2, §4.2.3.5</td></tr>
+<tr><td>N4 (smfd → upfd)</td><td>PFCP Session Modification (Update QER)</td><td>TS 29.244 §6.3.3, §7.5.4</td></tr>
+<tr><td>N11 (smfd → amfd), N2 (amfd → gNB), N1 (smfd → UE, via amfd)</td><td>N1N2MessageTransfer carrying the PDU SESSION MODIFICATION COMMAND (Session-AMBR) and the PDU Session Resource Modify</td><td>TS 29.518 §5.2.2.3.1; TS 24.501 §6.3.2; TS 38.413 §8.2.3</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="configuration-and-toggles"><a class="header" href="#configuration-and-toggles">Configuration and toggles</a></h2>
+<p>Two gates on every NF, both needed:</p>
+<ul>
+<li>the cargo feature <code>demo-d441a-congestion-loop</code>, on <code>nextgsim-gnb</code> (which
+implies <code>6g</code> and <code>sbi-client</code>), <code>nextgcore-nwdafd</code> and <code>nextgcore-pcfd</code>;</li>
+<li><code>demo: {enabled: true, d441a-congestion-loop: {enabled: true, mode: …}}</code> in
+gnb.yaml, nwdaf.yaml and pcf.yaml.</li>
+</ul>
+<p>An unknown mode fails startup with <code>DemoConfigError::UnknownMode</code>. Each NF logs
+<code>WARN DEMO MODE ACTIVE: d441a-congestion-loop=&lt;mode&gt;</code> and a <code>[demo:d441a-congestion-loop]</code>
+prefix on its lines. The nextgcore NFs export
+<code>nextg_demo_enabled{demo="d441a-congestion-loop",mode="&lt;mode&gt;"} 1</code> on
+<code>/metrics</code>.</p>
+<p>The gNB block, read only while the demo is active:</p>
+<pre><code class="language-yaml">congestion_export:
+  cell_capacity_mbps: 5.0        # C, required (a simulator construct)
+  queue_limit_bytes: 200000
+  window_ms: 1000
+  prediction_horizon_ms: 5000
+  nrf_uri: http://nrf:7777       # required
+  # nwdaf_uri: http://nwdaf:7777 # optional, skips discovery
+  nf_instance_id: 6b1d7e3c-0000-4000-8000-00000000465a
+  cca_key_file: /tmp/d441a-cca/exporter.key   # created 0600 if absent; an existing file
+                                              # must be a regular file, mode 0600, owned
+                                              # by the gNB's uid, or startup fails
+  cca_public_jwk_dir: /tmp/d441a-cca          # writes &lt;nf_instance_id&gt;.jwk
+</code></pre>
+<p>The NRF must trust the exporter’s public JWK, through
+<code>nrf.sbi.oauth2.cca_trusted_keys_dir</code>. If the key file or the JWK directory is
+unusable, gNB startup fails.</p>
+<p>Runtime switching applies to the gNB only:</p>
+<ul>
+<li><code>nr-cli &lt;gnb&gt; demo d441a-congestion-loop set mode=&lt;mode&gt;</code> takes effect from
+the next window;</li>
+<li><code>nr-cli &lt;gnb&gt; congestion-status</code> shows the mode, the last occupancy and
+prediction, the queue state and the export counters.</li>
+</ul>
+<p>nwdafd and pcfd switch only by changing their config and restarting.</p>
+<h2 id="how-to-run-it"><a class="header" href="#how-to-run-it">How to run it</a></h2>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p><strong>EKS (devtest1)</strong> uses the nextgcore overlay
+<code>deploy/eks/overlays/demo-d441a-congestion-loop/</code> and its harness from
+nextgcore#1485 or later (main). The restore knobs and their check need nextgcore#1481,
+and the load checks need nextgcore#1485. Run the arms in this order, each one under
+<code>flock /tmp/eks-nextg-demo.lock</code>, one arm per lock hold:</p>
+<pre><code class="language-bash">export YES=true KUBE_CONTEXT=devtest1 CORE_IMAGE_TAG=demo-d441a-congestion-loop-&lt;core sha&gt; \
+  SIM_IMAGE_TAG=demo-d441a-congestion-loop-&lt;sim sha&gt; SIM_SHA=&lt;sim sha&gt;
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh off off                           # demo-off control
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d441a-congestion-loop no-loop     # baseline first: its p95 is the reference
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d441a-congestion-loop statistics
+flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d441a-congestion-loop prediction
+</code></pre>
+<p>The images, each pushed under a new tag (never overwrite one):</p>
+<ul>
+<li>core NFs, nwdafd included, built with the demo profile’s 6G features plus
+<code>nextgcore-nwdafd/demo-d441a-congestion-loop</code> and
+<code>nextgcore-pcfd/demo-d441a-congestion-loop</code> (<code>deploy/eks/profiles/demo/profile.env</code>);</li>
+<li>the gNB with <code>--features demo-d441a-congestion-loop</code>;</li>
+<li>the UE image with <code>nr-cli</code> in it. Build <code>nextgsim-cli</code> into <code>nextgsim/binaries/</code>
+as well: the gNB pod’s <code>d441a-nr-cli</code> initContainer copies <code>nr-cli</code> from the UE
+image, and the scenario reads the gNB’s <code>congestion-status</code> through it.
+<code>Dockerfile.ue-local</code> copies <code>nr-cli</code> only if it is there and stays silent when
+it is not, so check the built image (<code>command -v nr-cli</code>) before pushing.
+Without it the gNB pod fails to start.</li>
+</ul>
+<p>What the overlay provides:</p>
+<ul>
+<li>nwdafd;</li>
+<li>pcf.yaml’s loop block: UE-V <code>imsi-999700000000001</code> protected, UE-B
+<code>imsi-999700000000002</code> best effort, a 1000 kbps cap, throttle at 80, restore
+after 15 consecutive polls below 3 and a 10 s hold. Before nextgcore#1481
+the restore was below 10 after 3 polls (see Results). The scenario refuses
+knobs that fall inside the occupancy the throttle itself leaves
+(<code>d441a_restore_hysteresis</code>);</li>
+<li>the gNB block with C = 5 Mbps, the gNB at <code>RUST_LOG=info</code> with a 1000m CPU
+limit, and <code>nr-cli</code> at <code>/opt/d441a/nr-cli</code>;</li>
+<li>UE-V and UE-B without their per-packet log lines, so kubelet does not rotate
+away the asserted lines;</li>
+<li>the NRF’s trusted-key directory;</li>
+<li>UE-B.</li>
+</ul>
+<p>The overlay’s <code>scenario.sh</code> then:</p>
+<ol>
+<li>hands the gNB’s JWK to the NRF;</li>
+<li>seeds UE-B’s subscriber and starts UE-B;</li>
+<li>pings the UPF gateway (10.45.0.1) from UE-V at 10 Hz for the whole run (900 pings);</li>
+<li>loads the downlink from UE-B with echo requests, whose replies are the downlink.
+Each step is <code>ping -i 0.001 -l 8</code>. The <code>-l 8</code> preload keeps the rate from being
+paced by the round trip, so the rate is set by the packet size. The ramp is ten
+4 s steps at IP packet sizes of 125·m bytes (m = 1..10), about 0.2C to 1.6C. Then
+comes a 12 s hold of two such pings at 1250-byte packets (about 3C). Then UE-B
+stops. Every ramp step’s and hold ping’s <code>kubectl exec</code> must exit 0 (nextgcore#1485);
+a failed one is named (<code>ramp step N (-s M): kubectl exec exited RC</code>). Each
+step must also have carried traffic (nextgcore#1485, <code>d441a_load_traffic</code>): it needs
+its ping summary, at least 100 requests a second of its deadline, and at
+least one reply. Otherwise the run fails with
+<code>load &lt;step&gt; produced no traffic: …</code>. In the loop modes the run then waits up
+to 60 s for UE-B’s restore (nextgcore#1481), since 15 quiet polls can outlast UE-V’s
+ping;</li>
+<li>samples the gNB’s measured occupancy once a second throughout
+(<code>nr-cli &lt;gnb&gt; congestion-status</code>, into <code>scenario/gnb-status.txt</code>);</li>
+<li>sends an unauthenticated POST to the ingest route;</li>
+<li>takes whole container logs after the load. A log whose first line is stamped
+after the load began was rotated, and the run fails. So does a needed capture
+that comes back empty;</li>
+<li>checks per mode:
+<ul>
+<li><code>no-loop</code>: nothing ingested, <code>export: off</code>, pcfd <code>hold(no-ran-data)</code>, no PCF
+policy update. The load must saturate the cell: if the peak measured
+occupancy is under 90 %, the run fails with “load did not saturate”. It then
+writes <code>saturated=yes</code> and requires UE-V’s p95 to be at least 100 ms;</li>
+<li><code>statistics</code> / <code>prediction</code>: the ordered chain (ingest, UDC 200, pcfd
+throttle, smfd 1 Mbps, upfd QER, UE-B’s N1 Session-AMBR before the restore,
+restore); exactly one throttle and one restore of UE-B and none of UE-V; the
+restore bound (nextgcore#1485), <code>T_STOP &lt;= restore &lt;= max(T_STOP + restore_after_polls·poll_ms, throttle + min_hold_secs) + 10 s</code>, so a mid-load or a late restore fails; the
+AMF/gNB UE-count cross-check; UE-V’s p95 at most 0.25× the newest no-loop
+arm’s. The comparison is only made when that arm’s <code>saturation.txt</code> says
+<code>saturated=yes</code>; otherwise the run fails with that reason;</li>
+<li>every mode: the tokenless POST is 401 and is followed by no throttle.</li>
+</ul>
+</li>
+</ol>
+<p>The artefacts go to <code>/tmp/eks-val/demos/d441a-congestion-loop/&lt;mode&gt;/&lt;UTC&gt;/</code>.</p>
+<p>The Results below were captured with two harnesses. The fix runs used the nextgcore#1481
+harness (<code>d75814c4</code>). The earlier runs (no-loop <code>162447Z</code>, statistics <code>164134Z</code>,
+prediction <code>165042Z</code> and <code>170200Z</code>, and the off control) used the nextgcore#1477 harness
+(<code>55c6afcb0eda</code>), which prints no knob line and no chain suffix at all. On main,
+two lines read differently from the nextgcore#1481 runs. The knob check prints its terms in another order. This is
+<code>d441a_restore_hysteresis</code> run on main’s overlay files:</p>
+<pre><code>restore hysteresis ok: 15 polls x 1000 ms &gt;= 12000 ms, restore_below 3 &lt;= 3, ceiling 20 %
+</code></pre>
+<p>The chain line also ends with the restore’s distance from UE-B’s stop. In main’s
+<code>scenario.sh</code> the chain’s <code>print</code> ends with the f-string
+<code>f"({(t7 - t_stop).total_seconds():.1f} s after UE-B stopped)"</code>.</p>
+<p><strong>Compose.</strong> No compose overlay ships for this demo yet. To run it by hand:</p>
+<ol>
+<li>Build nwdafd and pcfd with <code>--features demo-d441a-congestion-loop</code>, and the
+gNB with the same feature.</li>
+<li>Add the three configuration blocks above.</li>
+<li>Add a second UE (IMSI <code>999700000000002</code>) and its subscriber.</li>
+<li>Trust the gNB’s JWK at the NRF.</li>
+<li>Reproduce <code>scenario.sh</code>’s load.</li>
+</ol>
+<h2 id="results"><a class="header" href="#results">Results</a></h2>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p><strong>All four arms passed on devtest1 EKS (historical) with the restore-hysteresis
+fix (nextgcore#1481, merged).</strong> On the pre-fix main (nextgcore <code>55c6afcb0eda</code>), three of the four
+passed. The demo-off control, the no-loop baseline and the statistics loop
+passed there. On a saturated cell, the loop keeps UE-V’s ping p95 at 3.6 to
+4.2 ms against 320 ms with no loop, and the UPF polices UE-B at the 1 Mbps cap.</p>
+<p>The prediction arm failed on that pre-fix core in 2 of 2 runs. It restored UE-B while UE-B’s
+load was still offered and re-throttled it about 2 s later, because the
+overlay’s <code>restore_below: 10</code> sits inside the occupancy the throttle itself
+leaves (nextgcore#1480). With nextgcore#1481’s knobs (<code>restore_below: 3</code>,
+<code>restore_after_polls: 15</code>), prediction passed 2 of 2 and statistics passed. Each
+arm throttled once and restored once, after UE-B stopped. Two other attempts on
+nextgcore#1481 failed for reasons outside the demo, both while the cluster API was
+unreachable from the operator host (below). Since nextgcore#1485 (merged), the
+scenario names such a stalled load step instead of reading it as a restore.</p>
+<h3 id="with-the-restore-hysteresis-fix-nextgcore-1481"><a class="header" href="#with-the-restore-hysteresis-fix-nextgcore-1481">With the restore-hysteresis fix (nextgcore #1481)</a></h3>
+<p>Core images <code>nextg/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf,nwdaf}:demo-d441a-congestion-loop-d75814c46811</code>.
+nextgcore#1481 changes only the overlay and the scenario, so these are the same release
+binaries as the <code>55c6afcb0eda</code> images, repackaged under the fix commit’s tag.
+The gnb/ue images are the same <code>demo-d441a-congestion-loop-65fa4c899312</code>. The
+p95 baseline is the no-loop arm below (<code>no-loop/20261112T162447Z</code>,
+<code>saturated=yes</code>). The no-loop arm never restores, so it does not depend on the
+restore knobs.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>artefacts (<code>/tmp/eks-val/demos/d441a-congestion-loop/…</code>)</th><th>VERDICT</th><th>UE-V p95</th></tr>
+</thead>
+<tbody>
+<tr><td><code>statistics</code></td><td><code>statistics/20261112T180956Z</code></td><td>PASS</td><td>3.6 ms</td></tr>
+<tr><td><code>prediction</code></td><td><code>prediction/20261112T180021Z</code></td><td>PASS</td><td>4.2 ms</td></tr>
+<tr><td><code>prediction</code></td><td><code>prediction/20261112T181742Z</code></td><td>PASS</td><td>3.7 ms</td></tr>
+<tr><td><code>statistics</code></td><td><code>statistics/20261112T174900Z</code></td><td>FAIL: the load stalled, not the loop (below)</td><td>3.8 ms</td></tr>
+<tr><td><code>prediction</code></td><td><code>prediction/20261112T180011Z</code></td><td>FAIL: <code>deploy</code> (cluster API unreachable)</td><td>n/a</td></tr>
+</tbody>
+</table>
+</div>
+<p>Every run that deployed checked the knobs first (<code>scenario.log</code>):</p>
+<pre><code>[scenario] restore hysteresis ok: restore_below 3 &lt;= 3, 15 polls x 1000 ms &gt;= 12000 ms, ceiling 20 %
+</code></pre>
+<p>The prediction chain, one throttle during the load and one restore after UE-B
+stopped (<code>prediction/20261112T181742Z</code>, <code>scenario.log</code>):</p>
+<pre><code>[scenario] UE-B stopped at 2026-11-12T18:22:29Z
+[scenario] chain: ingest 2026-11-12 18:21:03.617850 → udc 2026-11-12 18:21:03.637976 → throttle 2026-11-12 18:21:50.638980 → smf 2026-11-12 18:21:50.647012 → upf 2026-11-12 18:21:50.647355 → ue-b 2026-11-12 18:21:50.732418 → restore 2026-11-12 18:22:46.639306
+[scenario] UE-V p95 3.7 ms vs no-loop 320.0 ms
+</code></pre>
+<p>The statistics chain (<code>statistics/20261112T180956Z</code>, <code>scenario/pcf-chain.txt</code>, <code>scenario.log</code>):</p>
+<pre><code>[2026-11-12T18:13:53.789Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=89(ran-user-data-congestion) action=throttle(supi=imsi-999700000000002) sm_policy_id=8b780551-dba2-4ff6-adc0-f06eac3606e5 ambr=1000000/1000000 bps (subscribed 1000000000/1000000000 bps, floor 500 kbps)
+[2026-11-12T18:14:48.787Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=0(ran-user-data-congestion) action=restore(supi=imsi-999700000000002) sm_policy_id=8b780551-dba2-4ff6-adc0-f06eac3606e5 reason=below-threshold
+[scenario] UE-V p95 3.6 ms vs no-loop 320.0 ms
+</code></pre>
+<p>Hysteresis margin. Here are the UDC <code>congLevel</code> answers pcfd received between
+the throttle and UE-B stopping, as the longest runs of consecutive polls below
+3 and below 10. These are counted by a script over each run’s
+<code>scenario/nwdaf-chain.txt</code>, so they are not quoted lines:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>run</th><th>knobs</th><th>in-load polls</th><th>min</th><th>longest &lt; 3</th><th>longest &lt; 10</th></tr>
+</thead>
+<tbody>
+<tr><td>statistics <code>164134Z</code></td><td>10 / 3</td><td>40</td><td>6</td><td>0</td><td>2 (passed by one poll)</td></tr>
+<tr><td>prediction <code>165042Z</code></td><td>10 / 3</td><td>40</td><td>0</td><td>6</td><td>7 (restored mid-load)</td></tr>
+<tr><td>prediction <code>170200Z</code></td><td>10 / 3</td><td>44</td><td>0</td><td>6</td><td>6 (restored mid-load)</td></tr>
+<tr><td>statistics <code>180956Z</code></td><td>3 / 15</td><td>40</td><td>1</td><td>1</td><td>1</td></tr>
+<tr><td>prediction <code>180021Z</code></td><td>3 / 15</td><td>43</td><td>0</td><td>4</td><td>6</td></tr>
+<tr><td>prediction <code>181742Z</code></td><td>3 / 15</td><td>39</td><td>0</td><td>5</td><td>6</td></tr>
+</tbody>
+</table>
+</div>
+<p>Under the old knobs, both prediction runs on the fix would have restored UE-B
+mid-load (a run of 6 below 10 against 3 polls). Under the new ones, the longest
+in-load run below 3 was 5 polls on the fix runs (6 across all six runs, the
+figure behind <code>D441A_INLOAD_LOW_RUN_POLLS=6</code>), against 15 required. The restore
+came 15.8 s (<code>180956Z</code>), 16.9 s (<code>180021Z</code>) and 17.6 s (<code>181742Z</code>) after UE-B
+stopped, and the scenario’s restore wait held it.</p>
+<p><strong>The two failed attempts.</strong> Neither is the loop.</p>
+<ul>
+<li>
+<p><code>statistics/20261112T174900Z</code>: ramp step 6’s <code>kubectl exec ping</code> failed
+without reaching the cluster (<code>scenario/ue-b-ramp.txt</code>, the whole of step 6):</p>
+<pre><code>Unable to connect to the server: dial tcp: lookup [REDACTED-HEX128].yl4.us-west-2.eks.amazonaws.com on 169.254.253.253:53: write udp 169.254.253.253:51345-&gt;169.254.253.253:53: write: operation not permitted
+</code></pre>
+<p>The once-a-second occupancy sampler (also a <code>kubectl exec</code>)
+logged nothing between 17:55:55 and 17:56:12. UE-B offered no load for those
+~17 s, so the gNB served only UE-V’s pings, and pcfd restored after 15 quiet
+polls, which is correct. Step 7 then re-loaded the cell and pcfd throttled
+again, hence two throttles. The scenario’s own nwdafd capture came back empty
+in the same run (<code>the nwdaf log does not reach back to the load start</code>), while
+demo-check’s later capture of the same container holds it. The gNB’s reports
+in that window (<code>logs/&lt;nwdaf-pod&gt;_nwdaf.log</code>):</p>
+<pre><code>[2026-11-12T17:55:55.400Z INFO  nextgcore_nwdafd::ran_congestion] [demo:d441a-congestion-loop] ran-ingest cell=99970-000000010 tai=99970-000001 occupancy=4.4% served_kbps=222/5000 connected_ues=2 amf_ues_in_area=2 from=6b1d7e3c-0000-4000-8000-00000000465a
+[2026-11-12T17:55:56.400Z INFO  nextgcore_nwdafd::ran_congestion] [demo:d441a-congestion-loop] ran-ingest cell=99970-000000010 tai=99970-000001 occupancy=0.1% served_kbps=7/5000 connected_ues=2 amf_ues_in_area=2 from=6b1d7e3c-0000-4000-8000-00000000465a
+</code></pre>
+<p>and pcfd’s throttle and restore (<code>scenario/pcf-chain.txt</code>):</p>
+<pre><code>[2026-11-12T17:55:52.972Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=84(ran-user-data-congestion) action=throttle(supi=imsi-999700000000002) sm_policy_id=49b02fca-d20e-40bc-869c-3bec1e521cb3 ambr=1000000/1000000 bps (subscribed 1000000000/1000000000 bps, floor 500 kbps)
+[2026-11-12T17:56:10.971Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=0(ran-user-data-congestion) action=restore(supi=imsi-999700000000002) sm_policy_id=49b02fca-d20e-40bc-869c-3bec1e521cb3 reason=below-threshold
+</code></pre>
+</li>
+<li>
+<p><code>prediction/20261112T180011Z</code>: deploy-eks.sh stopped with
+<code>[fail  ] cannot reach the cluster API. Check credentials and endpoint access.</code>
+It created nothing. The next run 10 s later deployed normally.</p>
+</li>
+</ul>
+<p>Since nextgcore#1485, <code>d441a_ue_b_load</code> checks every ramp and hold
+<code>kubectl exec</code>, and <code>d441a_load_traffic</code> fails a step with no ping summary,
+fewer than 100 requests a second of its deadline, or no replies. nextgcore#1485’s
+replay over the eight arms trips only <code>174900Z</code>, at step 6, once the old
+transcripts’ single <code>=== hold:</code> block is split into <code>=== hold ping N</code> sections,
+as nextgcore#1485 did. Run literally on these artefacts, main’s check fails all eight
+with <code>load hold ping 1: not in the transcript</code>, because the transcript format
+changed in nextgcore#1485. Run on main over
+this run’s <code>scenario/ue-b-ramp.txt</code>, it names the step:
+<code>load step 6 produced no traffic: no ping summary (Unable to connect to the server: …)</code>.</p>
+<p>Everything below is copied from the run artefacts under <code>/tmp/eks-val/demos/</code> on
+the operator host. Nothing is reconstructed. The code blocks are selected lines,
+with the kubelet timestamp prefix and the ANSI colour codes trimmed.</p>
+<h3 id="how-it-was-run"><a class="header" href="#how-it-was-run">How it was run</a></h3>
+<p>The arms ran with <code>KEEP=true</code>, so that UE-B’s post-run state could be read
+(<code>post/</code>). A wrapper then deleted the <code>nextg-demo</code> namespace that the run had
+created, in the same lock hold. That is why the verdicts say <code>teardown=kept</code>;
+every deployed arm’s <code>post/wrapper.txt</code> contains <code>namespace gone</code>. <code>prediction/20261112T180011Z</code> never deployed, created nothing, and has no <code>namespace gone</code>.</p>
+<ul>
+<li><strong>Harness:</strong> nextgcore <code>55c6afcb0eda</code>, main with nextgcore#1472, nextgcore#1476 (upfd MBR/GBR in
+kbit/s) and nextgcore#1477 (this scenario’s saturating load and its captures).</li>
+<li><strong>Images</strong> (devtest1 ECR, new tags only):
+<ul>
+<li><code>nextg/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf,nwdaf}:demo-d441a-congestion-loop-55c6afcb0eda</code>;</li>
+<li><code>nextg/{gnb,ue}:demo-d441a-congestion-loop-65fa4c899312</code> (nextgsim main
+<code>65fa4c8</code>). The UE image carries <code>nr-cli</code>, checked with <code>command -v nr-cli</code>
+before the push.</li>
+</ul>
+</li>
+<li><strong>e2e.</strong> Every arm’s base e2e (<code>e2e-internet.sh</code>, PROFILE=demo) passed: <code>e2e_rc=0</code>.</li>
+</ul>
+<h3 id="what-ran"><a class="header" href="#what-ran">What ran</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>artefacts (<code>/tmp/eks-val/demos/…</code>)</th><th>VERDICT</th><th>peak occupancy</th><th>UE-V p95</th></tr>
+</thead>
+<tbody>
+<tr><td><code>off off</code> (demo-off control)</td><td><code>off/off/20261112T161237Z</code></td><td>PASS</td><td>n/a</td><td>n/a</td></tr>
+<tr><td><code>d441a-congestion-loop no-loop</code></td><td><code>d441a-congestion-loop/no-loop/20261112T162447Z</code></td><td>PASS (<code>saturated=yes</code>)</td><td>100.0 %</td><td>320.0 ms</td></tr>
+<tr><td><code>d441a-congestion-loop statistics</code></td><td><code>d441a-congestion-loop/statistics/20261112T164134Z</code></td><td>PASS</td><td>82.1 %</td><td>3.7 ms</td></tr>
+<tr><td><code>d441a-congestion-loop prediction</code></td><td><code>d441a-congestion-loop/prediction/20261112T165042Z</code></td><td>FAIL: two throttles (nextgcore#1480)</td><td>100.0 %</td><td>3.9 ms</td></tr>
+<tr><td><code>d441a-congestion-loop prediction</code> (rerun)</td><td><code>d441a-congestion-loop/prediction/20261112T170200Z</code></td><td>FAIL: two throttles (nextgcore#1480)</td><td>99.9 %</td><td>4.3 ms</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>
+<p><strong>Demo-off control:</strong> <code>demo_banner_lines=0 demo_prefix_lines=0 nextg_demo_enabled_series=0</code>.</p>
+</li>
+<li>
+<p><strong>Demo arms:</strong> <code>demo_banner_lines=3</code> in every deployed demo arm except prediction
+<code>170200Z</code> and statistics <code>174900Z</code>, which have <code>demo_banner_lines=2</code>
+(<code>180011Z</code> never deployed: <code>demo_banner_lines=0</code>). The
+banners of pcfd, nwdafd and the gNB are all in the statistics capture
+(<code>statistics/20261112T164134Z/log-chain.txt</code>, prefixes trimmed):</p>
+<pre><code>[2026-11-12T16:42:25.486Z WARN  nextgcore_demo] DEMO MODE ACTIVE: d441a-congestion-loop=statistics
+[2026-11-12T16:42:25.649Z WARN  nextgcore_demo] DEMO MODE ACTIVE: d441a-congestion-loop=statistics
+2026-11-12T16:42:56.118969Z  WARN nextgsim_demo: DEMO MODE ACTIVE: d441a-congestion-loop=statistics
+nextg_demo_enabled{demo="d441a-congestion-loop",mode="statistics"} 1
+</code></pre>
+</li>
+<li>
+<p><strong>Not run:</strong> the runtime <code>nr-cli … set mode=</code> switch, and a compose arm (none ships).</p>
+</li>
+</ul>
+<h3 id="baseline-vs-mode"><a class="header" href="#baseline-vs-mode">Baseline vs mode</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th>no-loop</th><th>statistics</th><th>prediction (both runs)</th></tr>
+</thead>
+<tbody>
+<tr><td>peak measured occupancy (<code>saturation.txt</code>)</td><td>100.0 % (<code>saturated=yes</code>)</td><td>82.1 %</td><td>100.0 % / 99.9 %</td></tr>
+<tr><td>pcfd</td><td><code>hold(no-ran-data)</code></td><td>one throttle, one restore of UE-B</td><td>two throttles, two restores of UE-B</td></tr>
+<tr><td>smfd PCF-updated policies (<code>post/smf-pcf-updates.txt</code>)</td><td>0</td><td>2</td><td>4</td></tr>
+<tr><td>upfd <code>qer_gate</code> drops (end of run)</td><td>0</td><td>33937</td><td>32619 / 34644</td></tr>
+<tr><td>UE-B hold, echo replies received</td><td>2953 + 3035 of 20121</td><td>506 + 503 of 19213</td><td>502 + 504 / 514 + 514</td></tr>
+<tr><td>UE-V p95</td><td>320.0 ms</td><td>3.7 ms</td><td>3.9 ms / 4.3 ms</td></tr>
+<tr><td>tokenless POST</td><td>401</td><td>401</td><td>401</td></tr>
+<tr><td>pcfd durable caps after the run</td><td>0</td><td>0</td><td>0 / 0</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="no-loop-the-cell-saturates-and-ue-v-queues"><a class="header" href="#no-loop-the-cell-saturates-and-ue-v-queues">no-loop: the cell saturates and UE-V queues</a></h3>
+<p>With the nextgcore#1477 load, UE-B’s offered rate rises with the packet size. The cell
+starts to drop echoes from the seventh step on. The hold loses about 70 % of
+them, with no QER drops (<code>qer_gate</code> 0), so they are lost at the gNB’s capacity-C
+queue (<code>scenario/ue-b-ramp.txt</code>, the last ramp step
+and the two hold pings):</p>
+<pre><code>3320 packets transmitted, 1997 received, 39.8494% packet loss, time 3999ms
+10067 packets transmitted, 2953 received, 70.6665% packet loss, time 11998ms
+10054 packets transmitted, 3035 received, 69.813% packet loss, time 11992ms
+</code></pre>
+<p>UE-V’s pings share that queue (<code>scenario/ue-v-ping.txt</code>, <code>scenario/saturation.txt</code>):</p>
+<pre><code>rtt min/avg/max/mdev = 1.746/82.626/322.459/132.061 ms, pipe 4
+peak_occupancy_pct=100.0
+saturated=yes
+</code></pre>
+<p>The loop side stays off: the gNB exports nothing, and pcfd holds
+(<code>scenario/gnb-chain.txt</code>, <code>scenario/pcf-chain.txt</code>):</p>
+<pre><code>2026-11-12T16:28:12.000960Z  INFO nextgsim_gnb::congestion::exporter: [demo:d441a-congestion-loop] export: off (mode=no-loop)
+[2026-11-12T16:25:38.497Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=unavailable(ran-user-data-congestion) action=hold(no-ran-data) throttled=0
+</code></pre>
+<h3 id="statistics-the-loop-protects-ue-v"><a class="header" href="#statistics-the-loop-protects-ue-v">statistics: the loop protects UE-V</a></h3>
+<p>The scenario’s verdict on the chain (<code>scenario.log</code>):</p>
+<pre><code>[scenario] chain: ingest 2026-11-12 16:45:50.246111 → udc 2026-11-12 16:45:50.550294 → throttle 2026-11-12 16:46:35.551889 → smf 2026-11-12 16:46:35.557480 → upf 2026-11-12 16:46:35.557900 → ue-b 2026-11-12 16:46:35.642564 → restore 2026-11-12 16:47:18.550177
+[scenario] connected_ues=2 amf_ues_in_area=2
+[scenario] UE-V p95 3.7 ms vs no-loop 320.0 ms
+</code></pre>
+<p>The lines behind it, in order: the measured report crossing 80 %, nwdafd’s
+answer, pcfd’s throttle, smfd, upfd and UE-B’s N1 Session-AMBR. Then, after
+UE-B stopped (<code>UE-B stopped at 2026-11-12T16:47:15Z</code>), the restore
+(<code>scenario/nwdaf-chain.txt</code>, <code>pcf-chain.txt</code>, <code>smf-chain.txt</code>,
+<code>upf-chain.txt</code>, <code>ue-b-chain.txt</code>):</p>
+<pre><code>[2026-11-12T16:46:35.267Z INFO  nextgcore_nwdafd::ran_congestion] [demo:d441a-congestion-loop] ran-ingest cell=99970-000000010 tai=99970-000001 occupancy=82.1% served_kbps=4107/5000 connected_ues=2 amf_ues_in_area=2 from=6b1d7e3c-0000-4000-8000-00000000465a
+[2026-11-12T16:46:35.549Z INFO  nextgcore_nwdafd::ran_congestion] [demo:d441a-congestion-loop] udc GET USER_DATA_CONGESTION kind=statistics cell=000000010 congLevel=82 → 200
+[2026-11-12T16:46:35.551Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=82(ran-user-data-congestion) action=throttle(supi=imsi-999700000000002) sm_policy_id=25c63a39-827a-4c60-ae91-6b27e62dc965 ambr=1000000/1000000 bps (subscribed 1000000000/1000000000 bps, floor 500 kbps)
+[2026-11-12T16:46:35.557Z INFO  nextgcore_smfd] Applying PCF-updated policy to ref=2: AMBR UL/DL=1000000/1000000 bps, 5QI=9
+[2026-11-12T16:46:35.557Z INFO  nextgcore_upfd] Installed 1 QERs for SEID=0x2
+2026-11-12T16:46:35.642502Z  INFO nextgsim_ue::app::task: PDU session 1: network set Session-AMBR DL 1 (unit 6) / UL 1 (unit 6)
+[2026-11-12T16:47:18.550Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=0(ran-user-data-congestion) action=restore(supi=imsi-999700000000002) sm_policy_id=25c63a39-827a-4c60-ae91-6b27e62dc965 reason=below-threshold
+[2026-11-12T16:47:18.558Z INFO  nextgcore_smfd] Applying PCF-updated policy to ref=2: AMBR UL/DL=1000000000/1000000000 bps, 5QI=9
+[2026-11-12T16:47:18.559Z INFO  nextgcore_upfd] Installed 1 QERs for SEID=0x2
+2026-11-12T16:47:18.637044Z  INFO nextgsim_ue::app::task: PDU session 1: network set Session-AMBR DL 1 (unit 11) / UL 1 (unit 11)
+</code></pre>
+<p><strong>The cap is now enforced at the UPF</strong> (nextgcore#1476). In the round before it,
+upfd counted no <code>qer_gate</code> drops behind the same 1 Mbps QER. This time UE-B’s hold
+gets about 95 % of its echoes dropped by the QER, before they reach the gNB’s
+queue (<code>scenario/ue-b-ramp.txt</code>, <code>metrics/&lt;upf-pod&gt;.prom</code>):</p>
+<pre><code>9605 packets transmitted, 506 received, 94.7319% packet loss, time 11999ms
+upf_dataplane_dropped_packets_by_reason_total{reason="qer_gate"} 33937
+</code></pre>
+<p>UE-V’s RTT stays flat (<code>scenario/ue-v-ping.txt</code>):</p>
+<pre><code>rtt min/avg/max/mdev = 1.807/3.144/5.255/0.416 ms
+</code></pre>
+<p>nwdafd ingested every report and refused the tokenless one; pcfd’s durable
+state holds no cap after the restore (<code>metrics/&lt;nwdaf-pod&gt;.prom</code>,
+<code>post/pcf-state-caps.txt</code>):</p>
+<pre><code>nwdaf_ran_cell_reports_total{result="ingested"} 175
+nwdaf_ran_cell_reports_total{result="unauthorized"} 1
+demo_ambr_cap occurrences (non-null): 0 state_bytes: 5646
+</code></pre>
+<h3 id="prediction-on-pre-fix-main-55c6afcb0eda-it-throttles-in-time-then-restores-mid-load-nextgcore1480"><a class="header" href="#prediction-on-pre-fix-main-55c6afcb0eda-it-throttles-in-time-then-restores-mid-load-nextgcore1480">prediction on pre-fix main (<code>55c6afcb0eda</code>): it throttles in time, then restores mid-load (nextgcore#1480)</a></h3>
+<p>The prediction crossed 80 % and pcfd throttled UE-B. Then, with UE-B still
+loading, pcfd restored it and throttled it again 2 s later (<code>scenario.log</code>, cut
+at the first list item; <code>scenario/pcf-chain.txt</code>):</p>
+<pre><code>[scenario] FAIL: expected exactly one throttle of imsi-999700000000002, got ['[2026-11-12T16:57:19.676Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=88 confidence=25(ran-user-data-congestion) action=throttle(supi=imsi-999700000000002) sm_policy_id=e8b73b4e-6cce-4b1e-b39e-32dd62851951 ambr=1000000/1000000 bps (subscribed 1000000000/1000000000 bps, floor 500 kbps)',
+</code></pre>
+<pre><code>[2026-11-12T16:57:19.676Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=88 confidence=25(ran-user-data-congestion) action=throttle(supi=imsi-999700000000002) sm_policy_id=e8b73b4e-6cce-4b1e-b39e-32dd62851951 ambr=1000000/1000000 bps (subscribed 1000000000/1000000000 bps, floor 500 kbps)
+[2026-11-12T16:57:37.676Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=4 confidence=28(ran-user-data-congestion) action=restore(supi=imsi-999700000000002) sm_policy_id=e8b73b4e-6cce-4b1e-b39e-32dd62851951 reason=below-threshold
+[2026-11-12T16:57:39.676Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=100 confidence=56(ran-user-data-congestion) action=throttle(supi=imsi-999700000000002) sm_policy_id=e8b73b4e-6cce-4b1e-b39e-32dd62851951 ambr=1000000/1000000 bps (subscribed 1000000000/1000000000 bps, floor 500 kbps)
+[2026-11-12T16:58:02.674Z INFO  nextgcore_pcfd::congestion_loop] [demo:d441a-congestion-loop] congestion-loop: observed=congLevel=0 confidence=74(ran-user-data-congestion) action=restore(supi=imsi-999700000000002) sm_policy_id=e8b73b4e-6cce-4b1e-b39e-32dd62851951 reason=below-threshold
+</code></pre>
+<p>The rerun (<code>prediction/20261112T170200Z</code>) did the same: a throttle at
+17:08:53, a restore at 17:09:16 and a re-throttle at 17:09:18.</p>
+<p><strong>Diagnosis: a harness/config defect, not base core.</strong></p>
+<ul>
+<li>
+<p>With UE-B capped at 1 Mbps, the cell can be at most 20 % occupied. The
+measured occupancy after the throttle ran between 5.9 % and 17.7 %.</p>
+</li>
+<li>
+<p>The overlay’s <code>restore_below: 10</code> therefore lies inside the band that the
+throttle itself produces.</p>
+</li>
+<li>
+<p>In <code>prediction</code>, the gNB’s 8-sample least-squares fit extrapolates the
+throttle-induced drop to 0, so three polls under 10 come quickly once the 10 s
+hold has passed. Then nwdafd answers three polls under 10 in a row, and pcfd
+restores (<code>scenario/nwdaf-chain.txt</code>):</p>
+<pre><code>[2026-11-12T16:57:22.526Z INFO  nextgcore_nwdafd::ran_congestion] [demo:d441a-congestion-loop] ran-ingest cell=99970-000000010 tai=99970-000001 occupancy=8.8% served_kbps=442/5000 connected_ues=2 amf_ues_in_area=2 predicted=0.0% conf=51 horizon_ms=5000 from=6b1d7e3c-0000-4000-8000-00000000465a
+[2026-11-12T16:57:35.674Z INFO  nextgcore_nwdafd::ran_congestion] [demo:d441a-congestion-loop] udc GET USER_DATA_CONGESTION kind=prediction cell=000000010 congLevel=9 confidence=5 → 200
+[2026-11-12T16:57:36.674Z INFO  nextgcore_nwdafd::ran_congestion] [demo:d441a-congestion-loop] udc GET USER_DATA_CONGESTION kind=prediction cell=000000010 congLevel=6 confidence=22 → 200
+[2026-11-12T16:57:37.675Z INFO  nextgcore_nwdafd::ran_congestion] [demo:d441a-congestion-loop] udc GET USER_DATA_CONGESTION kind=prediction cell=000000010 congLevel=4 confidence=28 → 200
+</code></pre>
+</li>
+<li>
+<p>The statistics arm passed with the same knobs, but only just: its measured
+samples fell under 10 % for two polls in a row several times, and a third would
+have restored it too.</p>
+</li>
+<li>
+<p>The controller and the chain behave as configured. The thresholds are this
+demo’s choices (see the honesty labels). nextgcore#1480 records the
+threshold and the options for fixing it (a <code>restore_below</code> under the throttled
+floor, or a restore signal the throttle does not suppress). nextgcore#1481
+fixes it; the runs on the fix (now on main) are at the top of Results.</p>
+</li>
+</ul>
+<p>UE-V was still protected, because every throttle took effect at once
+(<code>metrics/&lt;upf-pod&gt;.prom</code>, <code>scenario/ue-v-ping.txt</code>):</p>
+<pre><code>upf_dataplane_dropped_packets_by_reason_total{reason="qer_gate"} 32619
+rtt min/avg/max/mdev = 1.803/7.039/319.695/28.896 ms, pipe 4
+</code></pre>
+<p>The 319 ms maximum is the ramp’s peak before the first throttle. p95 is 3.9 ms.</p>
+<h3 id="what-changed-since-the-first-run"><a class="header" href="#what-changed-since-the-first-run">What changed since the first run</a></h3>
+<p>The first run (nextgcore <code>ff97da6b0185</code>, nextgsim <code>ec4c32d</code>; artefacts
+<code>d441a-congestion-loop/{no-loop,statistics,prediction}/20261112T13*</code>) failed
+every demo arm on three defects. All three are fixed on main now:</p>
+<ul>
+<li>the load was paced by the round trip and never saturated C (peak 74 %, no-loop
+p95 4.3 ms). Fixed by nextgcore#1477’s <code>-l 8</code> size ramp: peak 100 %, p95 320 ms;</li>
+<li>upfd read the PFCP MBR 1000× too high, so the 1 Mbps QER policed nothing
+(<code>qer_gate</code> 0). Fixed by nextgcore#1476: <code>qer_gate</code> 33937;</li>
+<li>the scenario matched its own refused POST as an ingest, and DEBUG logs rotated
+away the banner and the throttle’s N1. Fixed by nextgcore#1477: the gNB banner and
+<code>export: off</code> are captured, and UE-B’s throttle N1 precedes the restore.</li>
+</ul>
+<h3 id="base-core-finding-from-the-same-session-not-d441a"><a class="header" href="#base-core-finding-from-the-same-session-not-d441a">Base-core finding from the same session (not D441A)</a></h3>
+<p>In the D444A rerun on the same core commit, pcfd once skipped its NRF
+registration, so no UE could register: a start-up race in
+<code>pcf_sbi_open</code>, nextgcore#1479 (fixed by nextgcore#1483). None of the D441A arms hit it. Each pcfd here
+logged <code>PCF registered with NRF</code>.</p>
+<h2 id="honesty-labels-and-limitations"><a class="header" href="#honesty-labels-and-limitations">Honesty labels and limitations</a></h2>
+<ul>
+<li><strong>Simulator constructs.</strong> C and the queue are simulator constructs: the gNB
+has no PHY or scheduler. The queue serves RLC UM data PDUs; RLC AM status and
+retransmission PDUs bypass it.</li>
+<li><strong>Stand-in for OAM.</strong> The gNB push stands in for the OAM PM path (TS 23.288
+§6.2.3, Table 6.8.2-1 “Radio Resource Utilization”). The ingest route is not
+a 3GPP API.</li>
+<li><strong>Implementation choices.</strong> How the NSI is derived (occupancy as
+<code>congLevel</code>) is left open by TS 23.288. The thresholds and the cap are this
+demo’s choices.</li>
+<li><strong>UE selection.</strong> UE-B is chosen from a configured list, which is PCF local
+policy. TS 23.503 targets “UEs reported as heavy users” through Data Dispersion
+analytics, which this demo does not implement.</li>
+<li><strong>Ingest token.</strong> The ingest route checks its own token instead of nwdafd
+enabling listener-wide OAuth2. When the demo was built, listener-wide OAuth2
+would have rejected amfd’s token-less notifies (TS 33.501 §13.4.1;
+nextgcore#1421). nextgcore#1519 has since exempted token-bearing callback
+routes from the bearer check, but the demo was not re-run with listener-wide
+OAuth2.</li>
+<li><strong>Lead time.</strong> The prediction’s lead time over statistics is reported, not
+asserted.</li>
+<li><strong>UE-B’s load is ICMP echo.</strong> <code>scenario.sh</code> makes UE-B’s downlink with large
+echo requests whose replies are the downlink, not an application flow. A
+throttle also polices the requests on the uplink.</li>
+<li><strong>One prediction horizon.</strong> nwdafd answers a prediction request with the
+gNB’s single prediction at its own <code>prediction_horizon_ms</code>, whatever future
+window <code>ana-req</code> names; <code>timeIntev</code> echoes the requested window.</li>
+<li><strong>pcfd restart.</strong> A cap is recorded with the session in pcfd’s durable
+state. A restarted pcfd <strong>with durable state configured</strong> (<code>--state-file</code> /
+<code>NEXTGCORE_PCF_STATE_FILE</code>) re-notifies the subscribed Session-AMBR for every
+capped session, retrying with backoff, and clears the record only once the
+SMF confirms it (2xx, or 404 for an association it no longer has). Without
+durable state there is no record and nothing is undone. <strong>On devtest1 EKS
+(historical)</strong> the overlay keeps the state file on the pod’s emptyDir (devtest1
+had no usable StorageClass): it survives a container restart, not a pod re-creation. After
+a pcfd pod is re-created mid-throttle, redeploy the arm (smfd included) or
+re-authorise UE-B.</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<h3 id="3gpp-specifications"><a class="header" href="#3gpp-specifications">3GPP specifications</a></h3>
+<ul>
+<li>TS 23.288 §6.8, <em>User Data Congestion Analytics</em>: what nwdafd serves, with <code>congLevel</code> set to the measured (or predicted) occupancy; §6.8.2, <em>Input data</em> (Table 6.8.2-1, Radio Resource Utilization from OAM), is the input the gNB’s push stands in for.</li>
+<li>TS 23.288 §6.2.3, <em>Data Collection from OAM</em>: the path the non-normative <code>/nnwdaf-randata/v1/cell-reports</code> route stands in for.</li>
+<li>TS 29.520 §4.3.2.2.2, <em>Request and get from NWDAF Analytics information</em>, and §5.1.6.2.17, <em>Type UserDataCongestionInfo</em>: pcfd’s query and nwdafd’s answer.</li>
+<li>TS 29.518 §5.3.2.2.2, <em>Creation of a subscription</em>, and §5.3.2.4.1, <em>General</em> (Notify), for the UEs-In-Area-Report event of §5.3.1.2: nwdafd’s cross-check on the gNB’s connected-UE count.</li>
+<li>TS 29.512 §4.2.3.2, <em>SM Policy Association Update request</em>, and §4.2.3.5, <em>Policy provisioning and enforcement of authorized AMBR per PDU session</em>: “The PCF may modify the authorized Session-AMBR at any time”; pcfd’s throttle and restore.</li>
+<li>TS 23.503 §6.1.1.3, <em>Policy decisions based on network analytics</em>: the PCF acts on congestion analytics, for “UEs reported as heavy users”; this demo picks UE-B from a configured list instead (see the limitations).</li>
+<li>TS 29.244 §6.3.3, <em>PFCP Session Modification Procedure</em>, and §7.5.4, <em>PFCP Session Modification Request</em>: smfd updates UE-B’s QER at the UPF.</li>
+<li>TS 29.518 §5.2.2.3.1, <em>N1N2MessageTransfer</em>, TS 24.501 §6.3.2, <em>Network-requested PDU session modification procedure</em>, and TS 38.413 §8.2.3, <em>PDU Session Resource Modify</em>: the new Session-AMBR to the UE and the gNB.</li>
+<li>TS 29.510 §5.2.2.2, <em>NFRegister</em>, §5.4.2.2, <em>Get (Access Token Request)</em>, and §5.3.2.2, <em>NFDiscover</em>: the exporter’s registration as an AF, its token and its discovery of nwdafd.</li>
+<li>TS 33.501 §13.3.8, <em>Client credentials assertion based authentication</em>: how the exporter authenticates for its token; §13.4.1, <em>OAuth 2.0 based authorization of Network Function service access</em>: “The OAuth 2.0 framework does not apply to the notification operation” (see the ingest-token limitation).</li>
+</ul>
+<h3 id="tickets-and-pull-requests"><a class="header" href="#tickets-and-pull-requests">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#465; program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: NextgCoreLab/nextgcore#1385 (smfd sends a PCF-changed Session-AMBR to the UE and the NG-RAN; fixed by NextgCoreLab/nextgcore#1406), NextgCoreLab/nextgcore#1387 (an UpdateNotify is applied as a delta; fixed by NextgCoreLab/nextgcore#1401), NextgCoreLab/nextgcore#1475 (upfd read the QER MBR 1000x too high; fixed by NextgCoreLab/nextgcore#1476), NextgCoreLab/nextgcore#1425 (the Namf_EventExposure client behind <code>amf-mobility</code>, from nextgsim#466)</li>
+<li>Built by: NextgCoreLab/nextgsim#516, NextgCoreLab/nextgcore#1447, NextgCoreLab/nextgcore#1477, NextgCoreLab/nextgcore#1481, NextgCoreLab/nextgcore#1485, NextgCoreLab/nextgsim#529 (this page’s results); later changes to its code: NextgCoreLab/nextgcore#1530 (nextgcore#1453: restore-path hardening), NextgCoreLab/nextgcore#1743 (nextgcore#1714: the demo’s pcfd tests), NextgCoreLab/nextgsim#582 (the exporter reaches the NRF over https, nextgcore#1617), NextgCoreLab/nextgcore#1839 (nextgcore#1780: nwdafd’s <code>ran_congestion</code> bearer gate answers as the shared gate does)</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../demos/d440c-nwdaf-paging.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../demos/d441c-amf-mobility.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../demos/d440c-nwdaf-paging.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../demos/d441c-amf-mobility.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

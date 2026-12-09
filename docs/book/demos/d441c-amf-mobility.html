@@ -1,0 +1,537 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>D441C: UE Mobility from AMF location events - NextGSim Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-50130fbe.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">NextGSim Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/NextgCoreLab/nextgsim" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="d441c-ue-mobility-analytics-from-amf-location-events"><a class="header" href="#d441c-ue-mobility-analytics-from-amf-location-events">D441C: UE Mobility analytics from AMF location events</a></h1>
+<p>Demo key <code>d441c-amf-mobility</code>, ticket
+<a href="https://github.com/NextgCoreLab/nextgsim/issues/466">nextgsim#466</a>, program
+anchor <a href="https://github.com/NextgCoreLab/nextgsim/issues/458">nextgsim#458</a>.
+The code is in nextgcore: amfd in
+<a href="https://github.com/NextgCoreLab/nextgcore/pull/1419">nextgcore#1419</a>, nwdafd
+in <a href="https://github.com/NextgCoreLab/nextgcore/pull/1425">nextgcore#1425</a>.</p>
+<h2 id="purpose"><a class="header" href="#purpose">Purpose</a></h2>
+<p>To turn nwdafd’s UE Mobility analytics from a pinned 204 into a 200 built from
+live amfd location events, through the normative Namf_EventExposure path, so
+that #464 and other consumers have real data.</p>
+<ul>
+<li><strong>Success signal:</strong> <code>GET /nnwdaf-analyticsinfo/v1/analytics?event-id=UE_MOBILITY&amp;tgt-ue=...</code>
+returns 200 with non-empty <code>ueMobs[].locInfos</code> for the simulated SUPI, and
+nwdafd logs <code>ue-mobility ingest supi=&lt;supi&gt; cell=&lt;ncgi&gt;</code>.</li>
+<li><strong>Not the point:</strong> this is not a viewer-facing demo and not a claim about
+prediction quality. It is a milestone that unblocks consumers.</li>
+</ul>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How it works</a></h2>
+<pre><code class="language-mermaid">sequenceDiagram
+  participant UE
+  participant gNB as gnb (west) / gnb-east
+  participant AMF as amfd
+  participant NWDAF as nwdafd
+  participant C as Consumer (curl)
+  NWDAF-&gt;&gt;AMF: Namf_EventExposure_Subscribe (LOCATION_REPORT, anyUE, [TAI, CELL_ID])
+  UE-&gt;&gt;gNB: Registration
+  gNB-&gt;&gt;AMF: INITIAL UE MESSAGE (ULI: cell A)
+  AMF--&gt;&gt;NWDAF: Namf_EventExposure_Notify (LOCATION_REPORT, cell A)
+  gNB-&gt;&gt;AMF: HANDOVER NOTIFY (ULI: cell B)
+  AMF--&gt;&gt;NWDAF: Namf_EventExposure_Notify (LOCATION_REPORT, cell B)
+  C-&gt;&gt;NWDAF: Nnwdaf_AnalyticsInfo_Request (UE_MOBILITY, tgt-ue supis)
+  NWDAF--&gt;&gt;C: 200 ueMobs (ts, duration, locInfos A, B)
+</code></pre>
+<h3 id="components-in-the-flow"><a class="header" href="#components-in-the-flow">Components in the flow</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Piece</th><th>Where</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td>LOCATION_REPORT on handover</td><td>amfd <code>handle_handover_notify</code>, <code>finish_path_switch</code> (nextgcore#1419, ungated)</td><td>TS 29.518 Table 6.2.6.3.3-1: report the <em>“Updated Location … when AMF becomes aware of a location change of the UE”</em>. Fired after the target location is written. Delivered only to subscriptions whose <code>locationFilterList</code> covers what changed (absent = TA changes only, Table 6.2.6.2.3-1).</td></tr>
+<tr><td>Subscriber</td><td>nwdafd <code>amf_mobility</code> (nextgcore#1425)</td><td>Discovers an AMF at the NRF and subscribes with LOCATION_REPORT, anyUE, <code>[TAI, CELL_ID]</code>, and a 10-minute expiry renewed every 2 minutes. If the AMF lost the subscription (404 on renewal), nwdafd subscribes again. Logs <code>subscribed to AMF LOCATION_REPORT id=&lt;id&gt;</code>.</td></tr>
+<tr><td>Callback</td><td><code>POST /nnwdaf-callback/v1/amf-location-notify/{token}</code> on nwdafd’s existing SBI listener</td><td>TS 33.501 §13.4.1: OAuth 2.0 does not apply to notifications, so the AMF sends no token. The notify is authenticated by the random token in the callback URI instead (a UUID v4, so 122 random bits). A wrong token gets a 404 and ingests nothing, and the token is redacted from SBI logs.</td></tr>
+<tr><td>UE_MOBILITY answer</td><td>nwdafd <code>Nnwdaf_AnalyticsInfo</code></td><td>TS 29.520 <code>UeMobility</code>. Statistics: <code>ts</code> = the first observation, <code>duration</code> = the observed span, <code>locInfos</code> = cells in first-visit order, each with the AMF’s own <code>UserLocation</code>. Prediction (a future <code>ana-req</code> period): the next cell, with <code>confidence</code> = the transition share. <code>tgt-ue</code> with <code>supis</code> is required (§4.3.2.2.2).</td></tr>
+<tr><td>Runtime support</td><td>nwdafd NRF profile, <code>/metrics</code></td><td><code>UE_MOBILITY</code> is in <code>nwdafInfo.eventIds</code> only while served. <code>/metrics</code> (feature builds only) carries <code>nwdaf_ue_mobility_serving</code>, <code>nwdaf_ue_mobility_amf_subscribed</code> and <code>nwdaf_ue_mobility_location_reports_total{result}</code>.</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="toggles"><a class="header" href="#toggles">Toggles</a></h3>
+<p>Follows the #458 convention. Both gates are off by default.</p>
+<ul>
+<li>
+<p><strong>Cargo:</strong> nwdafd feature <code>amf-mobility</code>. A default build has no route, no
+listener and no subscriber; UE_MOBILITY stays 204.</p>
+</li>
+<li>
+<p><strong>Config</strong> (nwdafd only, config plus restart):</p>
+<pre><code class="language-yaml">demo:
+  enabled: true
+  d441c-amf-mobility:
+    enabled: true
+    mode: on        # or baseline
+</code></pre>
+</li>
+</ul>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Mode</th><th>Behaviour</th></tr>
+</thead>
+<tbody>
+<tr><td><code>on</code></td><td>Subscribe, ingest, serve UE_MOBILITY, advertise it to the NRF.</td></tr>
+<tr><td><code>baseline</code></td><td>No AMF subscription. UE_MOBILITY answers 204 and is not advertised.</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>Outside a demo, <code>nwdaf.amf_mobility.enabled: true</code> turns the same feature on.
+An active demo block supersedes it.</li>
+<li>When the demo is active, nwdafd logs <code>WARN DEMO MODE ACTIVE: d441c-amf-mobility=&lt;mode&gt;</code>,
+prefixes its lines with <code>[demo:d441c-amf-mobility]</code>, and exports
+<code>nextg_demo_enabled{demo="d441c-amf-mobility",mode="&lt;mode&gt;"} 1</code>.</li>
+<li><strong>Startup failures:</strong>
+<ul>
+<li><code>mode: bogus</code> fails startup with
+<code>UnknownMode { demo: "d441c-amf-mobility", mode: "bogus" }</code>;</li>
+<li>the key in a build without the feature fails with <code>UnknownKey</code>.</li>
+</ul>
+</li>
+<li>amfd’s LOCATION_REPORT on handover is base-core behaviour and is not gated.</li>
+</ul>
+<h2 id="components"><a class="header" href="#components">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>amfd</td><td>nextgcore <code>nextgcore-amfd</code> (<code>ngap_path.rs</code> <code>handle_handover_notify</code>, <code>finish_path_switch</code>)</td><td>The Namf_EventExposure producer: takes nwdafd’s anyUE subscription and sends LOCATION_REPORT when it learns a new location, including on HANDOVER NOTIFY and Path Switch, filtered by <code>locationFilterList</code></td><td>base</td></tr>
+<tr><td>nwdafd</td><td>nextgcore <code>nextgcore-nwdafd</code> (<code>amf_mobility.rs</code>, <code>analytics.rs</code>)</td><td>Discovers an AMF, subscribes, takes the notifies on its token callback, keeps the per-SUPI cell history, answers UE_MOBILITY (statistics, or a prediction from transition counts)</td><td>feature <code>amf-mobility</code>; <code>demo.d441c-amf-mobility.enabled</code> and <code>mode</code> (<code>on</code>, <code>baseline</code>), or outside a demo <code>nwdaf.amf_mobility.enabled: true</code></td></tr>
+<tr><td>nrfd</td><td>nextgcore <code>nextgcore-nrfd</code></td><td>nwdafd discovers the AMF there, and advertises <code>UE_MOBILITY</code> in <code>nwdafInfo.eventIds</code> only while it serves it</td><td>base</td></tr>
+<tr><td>gNBs</td><td>nextgsim <code>nextgsim-gnb</code> (<code>gnb</code> west, <code>gnb-east</code>)</td><td>Registration on west, then the N2 handover to east whose HANDOVER NOTIFY gives amfd the new cell</td><td>base</td></tr>
+<tr><td>UE</td><td>nextgsim <code>nextgsim-ue</code></td><td>Walks from west to east (<code>sim_movement</code>)</td><td>base</td></tr>
+<tr><td>Kubernetes overlay (<code>deploy/eks/overlays/demo-d441c-amf-mobility</code>; used for the historical devtest1 runs)</td><td>nextgcore (<code>scenario.sh</code>)</td><td>nwdafd built with <code>amf-mobility</code>, <code>gnb-east</code> on the nextgsim#456 two-gNB topology, the UE’s walk, the queries</td><td>demo harness</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures"><a class="header" href="#interfaces-and-procedures">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>Nnrf (nwdafd → nrfd)</td><td>NFDiscover for an AMF</td><td>TS 29.510 §5.3.2.2</td></tr>
+<tr><td>Namf (nwdafd → amfd)</td><td>Subscribe: LOCATION_REPORT, anyUE, <code>locationFilterList</code> <code>[TAI, CELL_ID]</code></td><td>TS 29.518 §5.3.2.2.2 (Location-Report in §5.3.1.2; <code>AmfEvent</code> Table 6.2.6.2.3-1)</td></tr>
+<tr><td>Namf (amfd → nwdafd)</td><td>Notify to nwdafd’s callback, with no OAuth2 token</td><td>TS 29.518 §5.3.2.4.1; TS 33.501 §13.4.1</td></tr>
+<tr><td>N2 (gNB → amfd)</td><td>Initial UE Message (registration, the first cell)</td><td>TS 38.413 §8.6.1</td></tr>
+<tr><td>N2 (gNB → amfd)</td><td>Handover Preparation and Handover Notification (the new cell)</td><td>TS 38.413 §8.4.1, §8.4.3</td></tr>
+<tr><td>N2 (gNB → amfd)</td><td>Path Switch Request (also fires LOCATION_REPORT; not exercised by the EKS run)</td><td>TS 38.413 §8.4.4</td></tr>
+<tr><td>Nnwdaf (consumer → nwdafd)</td><td>Nnwdaf_AnalyticsInfo_Request for UE_MOBILITY with <code>tgt-ue</code> <code>supis</code>; the answer is <code>UeMobility</code></td><td>TS 29.520 §4.3.2.2.2, §5.1.6.2.10; analytics TS 23.288 §6.7.2</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="how-to-run-it"><a class="header" href="#how-to-run-it">How to run it</a></h2>
+<h3 id="tests"><a class="header" href="#tests">Tests</a></h3>
+<pre><code class="language-bash">cd nextgcore/src
+cargo test -p nextgcore-amfd --lib -- location_report location_filters intra_ta
+cargo test -p nextgcore-nwdafd --features amf-mobility    # includes the amfd end-to-end test
+cargo test -p nextgcore-nwdafd                            # demo-off: the 204 path is unchanged
+</code></pre>
+<h3 id="eks"><a class="header" href="#eks">EKS</a></h3>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<pre><code class="language-bash">k8s/demo-check.sh d441c-amf-mobility on
+k8s/demo-check.sh d441c-amf-mobility baseline
+k8s/demo-check.sh off off
+</code></pre>
+<p>The overlay <code>deploy/eks/overlays/demo-d441c-amf-mobility/</code> (ClusterIP only)
+adds:</p>
+<ul>
+<li>nwdafd built with <code>amf-mobility</code>;</li>
+<li>a second gNB <code>gnb-east</code> (NCI 0x020, same TAC), using the #456 two-gNB
+topology;</li>
+<li>the UE’s walk from west to east.</li>
+</ul>
+<p><code>scenario.sh</code> restarts the UE after the subscription, waits for the N2
+handover, then queries nwdafd and the NRF. It captures everything under
+<code>scenario/</code> in the run directory.</p>
+<h2 id="results"><a class="header" href="#results">Results</a></h2>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>All of the output below is copied from the devtest1 EKS (historical) runs of
+2026-11-11. Every arm ran on the same images, so only <code>mode</code> differs: core and
+gNB/UE at <code>demo-d441c-e0848a6</code>, the overlay at nextgcore e0848a62. Each run directory
+sits under <code>/tmp/eks-val/demos/</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Arm</th><th>Run directory</th><th>Verdict</th></tr>
+</thead>
+<tbody>
+<tr><td>demo-off control</td><td><code>off/off/20261111T182101Z/</code></td><td>PASS: e2e PASS, 0 <code>DEMO MODE ACTIVE</code> lines, 0 <code>[demo:</code> lines, 0 <code>nextg_demo_enabled</code> series</td></tr>
+<tr><td><code>baseline</code></td><td><code>d441c-amf-mobility/baseline/20261111T180932Z/</code></td><td>PASS: e2e PASS, scenario PASS</td></tr>
+<tr><td><code>on</code></td><td><code>d441c-amf-mobility/on/20261111T175711Z/</code></td><td>PASS: e2e PASS, scenario PASS</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li><strong>Core.</strong> <code>demo-d441c-e0848a6</code> is nextgcore e0848a62, the main that includes
+nextgcore#1435 and nextgcore#1436. It is a release build with the demo profile’s
+features plus <code>nextgcore-nwdafd/amf-mobility</code>.</li>
+<li><strong>gNB and UE.</strong> These were built in this page’s branch worktree, whose code
+is nextgsim ffca9c5; the branch adds only this page. Each run’s
+<code>verdict.txt</code> records <code>sim=ffca9c5550e0</code> (passed as <code>SIM_SHA</code>) and the
+deployed <code>core_image=</code> and <code>sim_image=</code>.</li>
+<li><strong>A superseded <code>on</code> run.</strong> The first <code>on</code> run
+(<code>on/20261111T153855Z/</code>, core <code>demo-d441c-64fa1c2</code> = nextgcore 64fa1c29)
+FAILED on one assertion: <code>no amfd delivery to sub-... at or after the cell A ingest</code>. The delivery had happened: nwdafd ingested both cells and the GET
+returned 200. But amfd’s <code>Event notification delivered</code> line was a <code>debug!</code>,
+and a dependency compiled every <code>debug!</code> out of release builds
+(nextgcore#1433). nextgcore#1435 made that line INFO, and nextgcore#1436 removed the
+cap. The scenario’s assertion was not weakened. That run’s <code>verdict.txt</code>
+records <code>sim=86cef79075ac</code>, which is wrong: demo-check.sh read it from an
+unrelated checkout. nextgcore#1434 fixed that recording.</li>
+</ul>
+<h3 id="on"><a class="header" href="#on"><code>on</code></a></h3>
+<p>From <code>scenario.log</code>:</p>
+<pre><code class="language-text">[scenario] restarting the UE (handover notifies before: 1)
+[scenario] UE_MOBILITY GET: 200
+[scenario] NRF profile lists UE_MOBILITY: yes; forged notify: 404
+[scenario] ueMobs[0].locInfos cells: ['000000010', '000000020']
+[scenario] ordered chain ok: created 2026-11-11T17:58:28.167915 &lt;= subscribed 2026-11-11T17:58:28.168908 &lt; ingest A 2026-11-11T17:58:54.229332 &lt; ingest B 2026-11-11T17:59:25.598149; 4 amfd deliveries to sub-903aca22-944a-4b43-8a65-40f79ec29a84
+[scenario] PASS (on)
+</code></pre>
+<p>The ordered chain, from <code>scenario/amf-chain.txt</code> and
+<code>scenario/nwdaf-chain.txt</code> (pod-log prefix trimmed):</p>
+<pre><code class="language-text">17:58:28.167915Z amfd   Event subscription created: id=sub-903aca22-944a-4b43-8a65-40f79ec29a84, events=["LOCATION_REPORT"], ...
+17:58:28.168908Z nwdafd [demo:d441c-amf-mobility] subscribed to AMF LOCATION_REPORT id=sub-903aca22-944a-4b43-8a65-40f79ec29a84
+17:58:54.229332Z nwdafd [demo:d441c-amf-mobility] ue-mobility ingest supi=imsi-999700000000001 cell=99970-000000010 tac=0001
+17:58:54.230093Z amfd   Event notification delivered: sub=sub-903aca22-944a-4b43-8a65-40f79ec29a84, status=204
+17:59:25.596418Z amfd   HandoverNotify from association 2 (amf_ue_ngap_id=1, ran_ue_ngap_id=1)
+17:59:25.598149Z nwdafd [demo:d441c-amf-mobility] ue-mobility ingest supi=imsi-999700000000001 cell=99970-000000020 tac=0001
+17:59:25.598917Z amfd   Event notification delivered: sub=sub-903aca22-944a-4b43-8a65-40f79ec29a84, status=204
+18:01:03.656053Z nwdafd [demo:d441c-amf-mobility] ue-mobility ingest supi=imsi-999700000000001 cell=99970-000000010 tac=0001
+18:01:03.656811Z amfd   Event notification delivered: sub=sub-903aca22-944a-4b43-8a65-40f79ec29a84, status=204
+18:01:35.048742Z amfd   HandoverNotify from association 2 (amf_ue_ngap_id=2, ran_ue_ngap_id=2)
+18:01:35.050464Z nwdafd [demo:d441c-amf-mobility] ue-mobility ingest supi=imsi-999700000000001 cell=99970-000000020 tac=0001
+18:01:35.051516Z amfd   Event notification delivered: sub=sub-903aca22-944a-4b43-8a65-40f79ec29a84, status=204
+18:01:44.074399Z nwdafd ue-mobility: location notify on a subscription this NWDAF does not hold; refused
+</code></pre>
+<p>The second pair of ingests is the scenario’s UE restart, which walks west to
+east again. The last line is the forged notify. Before the subscription
+succeeded, nwdafd logged <code>the NRF knows no AMF offering namf-evts; retrying</code>
+four times (17:57:58 to 17:58:12), until the AMF appeared at the NRF.</p>
+<p><code>scenario/ue-mobility.json</code> (HTTP 200):</p>
+<pre><code class="language-json">{"ueMobs":[{"ts":"2026-11-11T17:58:54+00:00","duration":161,"locInfos":[
+  {"loc":{"nrLocation":{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"0001"},"ncgi":{"plmnId":{"mcc":"999","mnc":"70"},"nrCellId":"000000010"},"ueLocationTimestamp":"2026-11-11T18:01:03Z"}}},
+  {"loc":{"nrLocation":{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"0001"},"ncgi":{"plmnId":{"mcc":"999","mnc":"70"},"nrCellId":"000000020"},"ueLocationTimestamp":"2026-11-11T18:01:35Z"}}}]}],
+ "start":"2026-11-11T18:01:42.075675490+00:00","expiry":"2026-11-11T19:01:42.075675490+00:00","timeStampGen":"2026-11-11T18:01:42.075675490+00:00"}
+</code></pre>
+<p><code>ts</code> is the first observation (17:58:54), and <code>duration</code> 161 s is the span to
+the last one (18:01:35). Each cell’s <code>ueLocationTimestamp</code> (from the AMF’s
+<code>UserLocation</code>) matches that cell’s latest report: 18:01:03 and 18:01:35,
+from the second walk.</p>
+<p>Runtime support, from the run’s nwdafd <code>/metrics</code> scrape and
+<code>scenario/nrf-nwdaf-profile.json</code>:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Signal</th><th><code>on</code></th><th><code>baseline</code></th></tr>
+</thead>
+<tbody>
+<tr><td>UE_MOBILITY GET</td><td>200, both cells</td><td>204</td></tr>
+<tr><td>NRF <code>nwdafInfo.eventIds</code></td><td><code>NF_LOAD</code>, <code>UE_MOBILITY</code></td><td><code>NF_LOAD</code></td></tr>
+<tr><td><code>nwdaf_ue_mobility_serving</code></td><td>1</td><td>0</td></tr>
+<tr><td><code>nwdaf_ue_mobility_amf_subscribed</code></td><td>1</td><td>0</td></tr>
+<tr><td><code>nwdaf_ue_mobility_location_reports_total{result="ingested"}</code></td><td>4</td><td>0</td></tr>
+<tr><td><code>nwdaf_ue_mobility_location_reports_total{result="refused"}</code></td><td>1 (the forged notify)</td><td>1 (the forged notify)</td></tr>
+<tr><td>forged notify (<code>scenario/forged-notify.status</code>)</td><td>404</td><td>404</td></tr>
+<tr><td>amfd <code>Event subscription created</code></td><td>1</td><td>0</td></tr>
+<tr><td><code>nextg_demo_enabled</code></td><td><code>{demo="d441c-amf-mobility",mode="on"} 1</code></td><td><code>{demo="d441c-amf-mobility",mode="baseline"} 1</code></td></tr>
+<tr><td>nwdafd banner</td><td><code>WARN DEMO MODE ACTIVE: d441c-amf-mobility=on</code></td><td><code>WARN DEMO MODE ACTIVE: d441c-amf-mobility=baseline</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The base e2e (<code>e2e-internet.log</code>) passed in every arm: ping 0% loss, dig and
+curl through the UE tunnel, and the 6G feature smoke.</p>
+<h3 id="baseline"><a class="header" href="#baseline"><code>baseline</code></a></h3>
+<p>From <code>scenario.log</code>:</p>
+<pre><code class="language-text">[scenario] restarting the UE (handover notifies before: 1)
+[scenario] UE_MOBILITY GET: 204
+[scenario] NRF profile lists UE_MOBILITY: no; forged notify: 404
+[scenario] PASS (baseline)
+</code></pre>
+<p>nwdafd logged <code>[demo:d441c-amf-mobility] ue-mobility: baseline (no AMF subscription; UE_MOBILITY answers 204)</code> (18:10:21).</p>
+<h2 id="honesty-labels-and-limitations"><a class="header" href="#honesty-labels-and-limitations">Honesty labels and limitations</a></h2>
+<ul>
+<li>The cell history is whatever the simulator’s gNBs report.</li>
+<li>The prediction is a first-order transition count, not a learned model.
+<code>confidence</code> is the share of observed transitions out of the current cell
+that went to the predicted one.</li>
+<li>UE_MOBILITY is served on Nnwdaf_AnalyticsInfo only. The EventsSubscription
+surface parses no <code>tgtUe</code>, which TS 29.520 requires for UE_MOBILITY, so it
+still declares the event unavailable.</li>
+<li><code>ratio</code> is omitted: TS 29.520 makes it a group-of-UEs attribute, and the
+answer is for one UE.</li>
+<li>Known follow-ups at the time of the runs above, all closed since; the
+Results predate their fixes:
+<ul>
+<li>nextgcore#1420: Path Switch fired no presence report (fixed by
+nextgcore#1551).</li>
+<li>nextgcore#1421: an OAuth2-required listener rejected token-less
+notifications (fixed by nextgcore#1519).</li>
+<li>nextgcore#1424: Registration / Service Request LOCATION_REPORT ignored
+<code>locationFilterList</code> (fixed by nextgcore#1550).</li>
+<li>nextgcore#1428: the per-SUPI history map was unbounded (fixed by
+nextgcore#1560, least recently reported evicted).</li>
+</ul>
+</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<h3 id="3gpp-specifications"><a class="header" href="#3gpp-specifications">3GPP specifications</a></h3>
+<ul>
+<li>TS 23.288 §6.7.2, <em>UE mobility analytics</em>: its §6.7.2.2, <em>Input Data</em> (Table 6.7.2.2-1), takes the “TA or cells that the UE enters” from the AMF, which is the input path this demo builds.</li>
+<li>TS 29.518 §5.3.1.2, <em>Event types supported by the service</em> (Location-Report), §5.3.2.2.2, <em>Creation of a subscription</em>, and §5.3.2.4.1, <em>General</em> (Notify): nwdafd’s subscription and amfd’s notifies. Table 6.2.6.3.3-1 (<em>Enumeration AmfEventType</em>) has LOCATION_REPORT carry the “Updated Location … when AMF becomes aware of a location change of the UE”; Table 6.2.6.2.3-1 (<em>Definition of type AmfEvent</em>) makes an absent <code>locationFilterList</code> mean TA changes only.</li>
+<li>TS 29.520 §4.3.2.2.2, <em>Request and get from NWDAF Analytics information</em>, and §5.1.6.2.10, <em>Type UeMobility</em>: the consumer’s UE_MOBILITY query (<code>tgt-ue</code> with <code>supis</code>) and the answer’s <code>ts</code>, <code>duration</code> and <code>locInfos</code>.</li>
+<li>TS 33.501 §13.4.1, <em>OAuth 2.0 based authorization of Network Function service access</em>: “The OAuth 2.0 framework does not apply to the notification operation”, so the callback authenticates by its URI token.</li>
+<li>TS 38.413 §8.6.1, <em>Initial UE Message</em>, §8.4.1, <em>Handover Preparation</em>, §8.4.3, <em>Handover Notification</em>, and §8.4.4, <em>Path Switch Request</em>: the N2 procedures whose User Location Information amfd reports.</li>
+<li>TS 29.510 §5.3.2.2, <em>NFDiscover</em>: nwdafd finds an AMF.</li>
+</ul>
+<h3 id="tickets-and-pull-requests"><a class="header" href="#tickets-and-pull-requests">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#466; program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: NextgCoreLab/nextgcore#1433 (release builds compiled out amfd’s notify log; fixed by NextgCoreLab/nextgcore#1435)</li>
+<li>Built by: NextgCoreLab/nextgcore#1419, NextgCoreLab/nextgcore#1425, NextgCoreLab/nextgsim#511 (this page); later fixes to its code: NextgCoreLab/nextgcore#1519 (nextgcore#1421), NextgCoreLab/nextgcore#1550 (nextgcore#1424), NextgCoreLab/nextgcore#1551 (nextgcore#1420), NextgCoreLab/nextgcore#1560 (nextgcore#1428)</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../demos/d441a-congestion-loop.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../demos/d441d-predictive-ho.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../demos/d441a-congestion-loop.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../demos/d441d-predictive-ho.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

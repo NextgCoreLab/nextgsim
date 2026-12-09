@@ -1,0 +1,542 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>D446A: agent conflict over a booster cell - NextGSim Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-21ec48bb.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-50130fbe.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">NextGSim Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/NextgCoreLab/nextgsim" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="d446a-load-balancing-vs-energy-saving-agents-over-a-booster-cell"><a class="header" href="#d446a-load-balancing-vs-energy-saving-agents-over-a-booster-cell">D446A: load-balancing vs energy-saving agents over a booster cell</a></h1>
+<p>Demo key <code>d446a-agent-conflict</code> (nextgsim#483, program #458). Modes:
+<code>load-balancing</code> (the main arm) and <code>energy-saving</code> (the swap arm), plus a
+runtime-switch arm that changes between them through <code>nr-cli</code>.</p>
+<h2 id="purpose"><a class="header" href="#purpose">Purpose</a></h2>
+<p>Two agents have genuinely opposing intents on one booster cell. This demo shows
+the booster arbitrating them into <strong>exactly one</strong> standard N2 handover, which
+nextgcore’s AMF logs and relays.</p>
+<ul>
+<li><strong>Success signal:</strong> amfd logs <code>HandoverRequired … source_gnb_id=2 cause=RadioNetwork(ReduceLoadInServingCell)</code>, then <code>UE 1 relocated to target gNB</code>. The booster’s audit shows <code>Resolved (winner lb-1)</code> → <code>Deferred (energy-1)</code>.</li>
+<li><strong>Not the point:</strong> the agents are not “intelligent” (both are rule-based), and
+this is not an Xn or cell-activation demo.</li>
+</ul>
+<h2 id="how-it-works"><a class="header" href="#how-it-works">How it works</a></h2>
+<pre><code class="language-mermaid">sequenceDiagram
+  participant UE
+  participant A as gNB-A (coverage, lb-1)
+  participant AMF as amfd
+  participant B as gNB-B (booster, energy-1)
+  Note over B: energy-1 switch-off Pending (grace)
+  A-&gt;&gt;AMF: HANDOVER REQUIRED (ReduceLoadInServingCell)
+  AMF-&gt;&gt;B: HANDOVER REQUEST (cause relayed)
+  B-&gt;&gt;B: inbound intent vs energy-1 on Cell:16
+  alt load-balancing (main arm)
+    B-&gt;&gt;AMF: HANDOVER REQUEST ACKNOWLEDGE
+    AMF-&gt;&gt;A: HANDOVER COMMAND
+    UE-&gt;&gt;B: RRCReconfigurationComplete
+    B-&gt;&gt;AMF: HANDOVER NOTIFY
+    AMF-&gt;&gt;A: UE CONTEXT RELEASE COMMAND
+  else energy-saving (swap arm)
+    B-&gt;&gt;AMF: HANDOVER FAILURE (CellNotAvailable)
+    AMF-&gt;&gt;A: HANDOVER PREPARATION FAILURE
+  end
+</code></pre>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>component</th><th>what it does</th></tr>
+</thead>
+<tbody>
+<tr><td>gNB-A <code>lb-1</code> (<code>config/demo-agent-energy/gnb-a.yaml</code>)</td><td>When the cell serves <code>load_threshold_ues</code> UEs, submits <code>TriggerHandover target_cell=16</code>. A served UE is one whose bearer has carried user-plane data, which creates its RLC entity on gNB-A (<code>rls/task.rs</code>). A UE that is registered and has a PDU session, but has sent nothing, does not count. The arms therefore send an uplink burst right after the PDU session: 5 pings with a 446-byte payload, logged by the gNB as <code>len=475</code>. They assert that the burst comes before lb-1’s <code>IntentSubmitted</code>, so the contest never waits on incidental traffic (#568). The coordinator executes it from its conflict-checked queue only (a superseded intent never runs). RRC/NGAP send HANDOVER REQUIRED with cause “Reduce load in serving cell” (TS 38.413 §9.3.1.2). The outcome is audited as <code>ActuationSucceeded</code> or <code>ActuationFailed</code>.</td></tr>
+<tr><td>gNB-B <code>energy-1</code> (<code>gnb-b.yaml</code>)</td><td>Has no connected UE, so it queues <code>OptimizeResources target=16 status=inactive</code>, Pending for <code>grace_s</code>. The <code>SwitchOffWithConnectedUes</code> guardrail holds it while a UE is connected: any UE with an RRC context on the cell, as the RRC task reports it, including a UE that sends nothing on its bearer. The guardrail also holds an energy-saving win while a UE admitted earlier is still connected. A switch-off bars RRC and stops answering RLS heartbeats.</td></tr>
+<tr><td>gNB-B admission control</td><td>TS 38.300 §15.5.1.3: the target performs admission control for load-balancing handovers. The HANDOVER REQUEST becomes an inbound intent on <code>Cell:16</code>, contesting energy-1’s (<code>ConflictDetector</code>). The <strong>mode</strong> picks the winner. An admitted UE is held against an A3 handback to its source PCI 32, read from the UE History Information.</td></tr>
+<tr><td>amfd (nextgcore#1418)</td><td>Logs <code>source_gnb_id=</code> and <code>cause=</code> on HandoverRequired, and <code>gnb_id=</code> on HandoverFailure. Log-only.</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Toggles.</strong> Two gates, both needed:</p>
+<ul>
+<li>the cargo feature <code>demo-d446a-agent-conflict</code> on <code>nextgsim-gnb</code>;</li>
+<li><code>demo: {enabled: true, d446a-agent-conflict: {enabled: true, mode: …}}</code>.</li>
+</ul>
+<p>An unknown mode fails startup with <code>DemoConfigError::UnknownMode</code>. Enabling it
+alongside another handover-triggering demo fails with <code>HandoverDemoConflict</code>.
+At runtime, <code>nr-cli &lt;gnb-b&gt; demo d446a-agent-conflict set mode=&lt;mode&gt;</code> applies
+to the next contest and is audited as <code>PolicyChanged</code>. Read the audit with
+<code>nr-cli &lt;gnb-b&gt; agent-audit --json</code>.</p>
+<h2 id="components"><a class="header" href="#components">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>gNB-A (coverage)</td><td>nextgsim <code>nextgsim-gnb</code> (<code>agent/d446a.rs</code>)</td><td>Runs <code>lb-1</code>: at <code>load_threshold_ues</code> served UEs it submits <code>TriggerHandover target_cell=16</code>, and RRC/NGAP send HANDOVER REQUIRED with cause “Reduce load in serving cell”</td><td>feature <code>demo-d446a-agent-conflict</code>; <code>demo.d446a-agent-conflict.enabled</code>; <code>agent_enabled</code>; an <code>agents:</code> block</td></tr>
+<tr><td>gNB-B (booster)</td><td>nextgsim <code>nextgsim-gnb</code> (<code>agent/d446a.rs</code>)</td><td>Runs <code>energy-1</code> (switch-off Pending for <code>grace_s</code>, the <code>SwitchOffWithConnectedUes</code> guardrail), turns the inbound HANDOVER REQUEST into an intent on <code>Cell:16</code>, and lets the mode pick the winner; names the remote agent from <code>peers:</code></td><td>as gNB-A; <code>demo.d446a-agent-conflict.mode</code> decides the contest</td></tr>
+<tr><td>Agent framework</td><td>nextgsim <code>nextgsim-agent</code> (<code>Intent</code>, <code>ConflictDetector</code>, <code>audit</code>)</td><td>The intents, the conflict check on <code>Cell:16</code> and the audit events that <code>nr-cli &lt;gnb-b&gt; agent-audit --json</code> reads</td><td>feature <code>demo-d446a-agent-conflict</code> (pulls it in)</td></tr>
+<tr><td>amfd</td><td>nextgcore <code>nextgcore-amfd</code></td><td>Relays the N2 handover (HANDOVER REQUEST, COMMAND or PREPARATION FAILURE, UE CONTEXT RELEASE), and logs <code>source_gnb_id=</code> and <code>cause=</code> on HandoverRequired and <code>gnb_id=</code> on HandoverFailure (nextgcore#1418, log-only)</td><td>base</td></tr>
+<tr><td>UEs</td><td>nextgsim <code>nextgsim-ue</code></td><td>UE 1 camps on gNB-A and sends the uplink burst that lb-1 counts (#568); in load-balancing it is handed over to gNB-B. UE 2 (runtime-switch only) makes the second contest</td><td>base</td></tr>
+<tr><td>Compose check</td><td>nextgsim <code>scripts/demo/d446a-check.sh</code>, <code>config/demo-agent-energy/</code></td><td>The compose arms on nextgcore’s <code>docker-compose.demo-n2ho.yml</code></td><td>demo harness</td></tr>
+<tr><td>Kubernetes overlay (<code>deploy/eks/overlays/demo-d446a-agent-conflict</code>; used for the historical devtest1 runs)</td><td>nextgcore</td><td>The overlay with a second gNB</td><td>demo harness</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures"><a class="header" href="#interfaces-and-procedures">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>N2 (gNB-A ↔ amfd)</td><td>Handover Preparation: HANDOVER REQUIRED, then HANDOVER COMMAND or HANDOVER PREPARATION FAILURE</td><td>TS 38.413 §8.4.1</td></tr>
+<tr><td>N2 (amfd ↔ gNB-B)</td><td>Handover Resource Allocation: HANDOVER REQUEST, then HANDOVER REQUEST ACKNOWLEDGE or HANDOVER FAILURE</td><td>TS 38.413 §8.4.2</td></tr>
+<tr><td>N2 (gNB-B → amfd)</td><td>Handover Notification: HANDOVER NOTIFY</td><td>TS 38.413 §8.4.3</td></tr>
+<tr><td>N2 (amfd → gNB-A)</td><td>UE Context Release (AMF initiated)</td><td>TS 38.413 §8.3.3</td></tr>
+<tr><td>N2 (gNB-A ↔ amfd ↔ gNB-B)</td><td>Causes “Reduce load in serving cell” and “Cell not available”; the UE History Information read by the booster</td><td>TS 38.413 §9.3.1.2, §9.3.1.95</td></tr>
+<tr><td>Uu (UE ↔ gNB; RRC over RLS, simulated)</td><td>RRC reconfiguration: the handover command to the UE, and its RRCReconfigurationComplete at gNB-B</td><td>TS 38.331 §5.3.5</td></tr>
+<tr><td>End to end (gNB-A → amfd → gNB-B)</td><td>Inter NG-RAN node N2 based handover</td><td>TS 23.502 §4.9.1.3</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="how-to-run-it"><a class="header" href="#how-to-run-it">How to run it</a></h2>
+<ul>
+<li>
+<p>Compose: <code>NEXTGCORE_DIR=../nextgcore scripts/demo/d446a-check.sh load-balancing|energy-saving|off|runtime-switch</code>. The stack is nextgcore’s
+<code>docker-compose.demo-n2ho.yml</code> with no published port, and the gNB image is
+built with the feature.</p>
+</li>
+<li>
+<p><code>runtime-switch</code> starts in load-balancing. After the first contest it runs
+<code>nr-cli &lt;gnb-b&gt; demo d446a-agent-conflict set mode=energy-saving</code>. A second UE
+(IMSI 999700000000002) then starts on gNB-A and makes the second contest. The
+audit shows <code>Resolved (winner lb-1)</code>, <code>PolicyChanged</code>, <code>Resolved (winner energy-1): refused</code>, then <code>GuardrailHold</code> (the first UE is still connected),
+and the AMF shows one relocation followed by one HandoverFailure.</p>
+</li>
+<li>
+<p>Revert arms: <code>scripts/demo/d446a-reverts.sh</code>.</p>
+</li>
+<li>
+<p>Nightly: the <code>demo-d446a</code> job (scheduled and dispatch).</p>
+</li>
+<li>
+<p>EKS (nextgcore <code>deploy/eks/overlays/demo-d446a-agent-conflict/</code>, ClusterIP
+only), with nextgcore and nextgsim checked out side by side:</p>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<ul>
+<li>Images. Build the ten NFs with the demo profile’s 6G features, and the gNB with
+<code>--features 6g,demo-d446a-agent-conflict</code> plus a layer holding <code>nr-cli</code>, in
+<code>rust:1.95.0-bookworm</code> (its glibc matches the runtime image). Push them under new
+<code>demo-d446a-&lt;sha&gt;</code> tags; never overwrite an existing tag.</li>
+<li>Run, one arm at a time:
+<code>YES=true KUBE_CONTEXT=devtest1 CORE_IMAGE_TAG=demo-d446a-&lt;core sha&gt; SIM_IMAGE_TAG=demo-d446a-&lt;sim sha&gt; SIM_SHA=&lt;sim sha&gt; NR_CLI=&lt;nr-cli&gt; k8s/demo-check.sh d446a-agent-conflict load-balancing|energy-saving</code>, then <code>k8s/demo-check.sh off off</code>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="results"><a class="header" href="#results">Results</a></h2>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
+<p>Captured on devtest1 EKS (historical) with <code>k8s/demo-check.sh</code>, one arm at a time, each in its
+own temporary <code>nextg-demo</code> namespace that the run deleted afterwards. Everything below
+is copied from the run artefacts under <code>/tmp/eks-val/demos/</code> on the operator host.
+Nothing is reconstructed. The code blocks are selected lines. The gNB lines have their
+timestamp and module path trimmed.</p>
+<p><strong>What ran.</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>artefacts</th><th>harness (nextgcore)</th><th>VERDICT</th></tr>
+</thead>
+<tbody>
+<tr><td><code>d446a-agent-conflict load-balancing</code></td><td><code>d446a-agent-conflict/load-balancing/20261111T231846Z</code></td><td><code>111febc</code> (nextgcore#1423 merge)</td><td>PASS</td></tr>
+<tr><td><code>d446a-agent-conflict energy-saving</code></td><td><code>d446a-agent-conflict/energy-saving/20261112T001829Z</code></td><td><code>216c1a3</code> (nextgcore#1437 merge)</td><td>PASS</td></tr>
+<tr><td><code>off off</code> (demo-off control)</td><td><code>off/off/20261111T233311Z</code></td><td><code>111febc</code></td><td>PASS</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>
+<p><strong>Images, the same for all three arms</strong> (devtest1 ECR, new tags only):</p>
+<ul>
+<li><code>nextg/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf}:demo-d446a-111febc</code>: nextgcore at nextgcore#1423’s merge, built with the demo profile’s 6G features;</li>
+<li><code>nextg/gnb:demo-d446a-65496cc</code>: nextgsim at #507’s merge, built with <code>--features 6g,demo-d446a-agent-conflict</code>, plus an <code>nr-cli</code> layer;</li>
+<li><code>nextg/ue:demo-d446a-65496cc</code>.</li>
+</ul>
+</li>
+<li>
+<p><strong>energy-saving harness.</strong> The energy-saving arm ran with nextgcore <code>216c1a3</code>, the nextgcore#1437 merge. Two harness changes since <code>111febc</code> matter here:</p>
+<ul>
+<li>nextgcore#1437 makes the scenario read gNB-A’s container <code>gnb</code>, not <code>gnb-a</code>, and makes an empty capture a failure in its own right.</li>
+<li>nextgcore#1434 makes <code>demo-check.sh</code> record the deployed images (<code>core_image=</code>, <code>sim_image=</code>) and take <code>sim=</code> only from <code>SIM_SHA</code>. This run’s verdict says <code>sim=unrecorded</code>. Its nextgsim provenance is <code>sim_image=…/nextg/gnb:demo-d446a-65496cc</code> and <code>images.txt</code>.</li>
+</ul>
+<p>The first energy-saving run (<code>d446a-agent-conflict/energy-saving/20261111T232759Z</code>, harness <code>111febc</code>) read an empty gNB-A log and failed: <code>scenario_rc=1</code>, <code>[gnb-a] step 1/3 missing: Sent Handover Required</code>. That run is not counted. The pod images were the same in both runs.</p>
+</li>
+<li>
+<p><strong>#513 is not in these images.</strong> nextgsim#513 (lb-1 retries a UE whose handover never left the gNB, at most 3 times; a startup race) merged after these runs. In both demo arms, lb-1’s first attempt sent a HANDOVER REQUIRED (gNB-A audit #1, then #2 <code>ActuationSucceeded</code> or <code>ActuationFailed … HANDOVER PREPARATION FAILURE</code>). The race did not occur in these runs.</p>
+</li>
+<li>
+<p><strong>e2e.</strong> Every arm’s base e2e (<code>e2e-internet.sh</code>, PROFILE=demo) passed.</p>
+</li>
+<li>
+<p><strong>The demo-off control</strong> ran the same demo-built gNB image without any <code>demo:</code> block. Its summary: <code>demo_banner_lines=0 demo_prefix_lines=0 nextg_demo_enabled_series=0</code>. The gNB-side evidence is the banner and prefix counts: the gNB pod log (<code>logs/gnb-d4c4bcd94-qk984_gnb.log</code>) has no <code>DEMO MODE ACTIVE</code> and no <code>[demo:</code> line. <code>nextg_demo_enabled_series=0</code> covers only the 10 NF scrapes. The gNB has no <code>/metrics</code> listener, and the scenario that reads <code>nr-cli demo metrics</code> does not run in off mode, so the gNB was not scraped.</p>
+</li>
+</ul>
+<h3 id="baseline-vs-mode"><a class="header" href="#baseline-vs-mode">Baseline vs mode</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th>load-balancing (main arm)</th><th>energy-saving (swap arm)</th><th>demo off</th></tr>
+</thead>
+<tbody>
+<tr><td>amfd <code>HandoverRequired … cause=RadioNetwork(ReduceLoadInServingCell)</code></td><td>1</td><td>1</td><td>none</td></tr>
+<tr><td>UE relocated to gNB-B</td><td>yes (<code>UE 1 relocated to target gNB</code>)</td><td>no: <code>HandoverFailure … CellNotAvailable</code></td><td>n/a (one gNB, no handover)</td></tr>
+<tr><td>gNB-B audit winner</td><td><code>lb-1@gnb-2 (policy load-balancing)</code></td><td><code>energy-1 (policy energy-saving): refused, CellNotAvailable</code></td><td>no audit</td></tr>
+<tr><td>gNB-B cell</td><td>stays on: <code>GuardrailHold … ues=1</code></td><td>off the air: RRC barred, heartbeats dropped</td><td>on</td></tr>
+<tr><td><code>nextg_demo_enabled</code></td><td><code>{demo="d446a-agent-conflict",mode="load-balancing"} 1</code></td><td><code>{…,mode="energy-saving"} 1</code></td><td>gNB not scraped (no <code>/metrics</code>); no series in the 10 NF scrapes</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="load-balancing-amfd-d446aamflog"><a class="header" href="#load-balancing-amfd-d446aamflog">load-balancing: amfd (<code>d446a/amf.log</code>)</a></h3>
+<pre><code>[2026-11-11T23:22:46.856Z INFO  nextgcore_amfd::ngap_path] HandoverRequired (amf_ue_ngap_id=1, ran_ue_ngap_id=1, type=Intra5gs) source_gnb_id=2 cause=RadioNetwork(ReduceLoadInServingCell)
+[2026-11-11T23:22:46.881Z INFO  nextgcore_amfd::ngap_path] UE 1 relocated to target gNB (association 2)
+[2026-11-11T23:22:48.911Z INFO  nextgcore_amfd::ngap_path] UE Context Release Command sent to SOURCE association 1 for UE 1 (source ran_ue_ngap_id=1, successful-handover) after the step 6a timer
+</code></pre>
+<h3 id="load-balancing-the-boosters-audit-d446aagent-auditjson-nr-cli-gnb-b-agent-audit---json"><a class="header" href="#load-balancing-the-boosters-audit-d446aagent-auditjson-nr-cli-gnb-b-agent-audit---json">load-balancing: the booster’s audit (<code>d446a/agent-audit.json</code>, <code>nr-cli &lt;gnb-b&gt; agent-audit --json</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>seq</th><th>event</th><th>agent</th><th>detail</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>IntentSubmitted</td><td>energy-1</td><td>OptimizeResources target=16 status=inactive: switch-off Pending (grace 90 s)</td></tr>
+<tr><td>2</td><td>InboundIntent</td><td>lb-1@gnb-2</td><td>TriggerHandover target_cell=16 cause=RadioNetwork(ReduceLoadInServingCell)</td></tr>
+<tr><td>3</td><td>ConflictDetected</td><td>lb-1@gnb-2</td><td>lb-1@gnb-2 vs energy-1 on Cell:16</td></tr>
+<tr><td>4</td><td>Resolved</td><td>lb-1@gnb-2</td><td>winner lb-1@gnb-2 (policy load-balancing)</td></tr>
+<tr><td>5</td><td>Deferred</td><td>energy-1</td><td>switch-off of cell 16 deferred 90 s</td></tr>
+<tr><td>6</td><td>Executed</td><td>lb-1@gnb-2</td><td>admitted on cell 16</td></tr>
+<tr><td>7</td><td>GuardrailHold</td><td>energy-1</td><td>SwitchOffWithConnectedUes: ues=1, cell 16 stays on</td></tr>
+</tbody>
+</table>
+</div>
+<p>The gNB-B log has the same chain. The admission happens at 23:22:46.866, followed by
+<code>handback hold: UE[16777216] is not handed back to its source cell PCI 32 for 600 s</code>.
+From then on, all eight A3 reports for PCI 32 (the last at 23:23:07.226) are logged as
+<code>not acted on</code>. The guardrail
+holds at 23:24:16.871, 90 s after the deferral.</p>
+<p>gNB-A’s lines come from the pod log that <code>demo-check.sh</code> collects
+(<code>logs/gnb-a-79f8479f6b-vp5ld_gnb.log</code>). The scenario’s own <code>d446a/gnb-a.log</code> is
+empty in this run: harness <code>111febc</code> read the wrong container, which is the bug nextgcore#1437
+fixed. Load-balancing mode makes no gNB-A assertion, so the PASS does not depend on
+that file:</p>
+<pre><code>audit #1: IntentSubmitted (lb-1) TriggerHandover ue=0 target_cell=16 cause=reduce-load-in-serving-cell (served UEs 1 &gt;= 1)
+Sent Handover Required: amf_ue_ngap_id=1, ran_ue_ngap_id=1
+audit #2: ActuationSucceeded (lb-1) intent intent-1794439366-855847459-0 ue=0: HANDOVER COMMAND received
+</code></pre>
+<h3 id="energy-saving-gnb-b-d446agnb-blog"><a class="header" href="#energy-saving-gnb-b-d446agnb-blog">energy-saving: gNB-B (<code>d446a/gnb-b.log</code>)</a></h3>
+<pre><code>audit #1: IntentSubmitted (energy-1) OptimizeResources target=16 status=inactive: switch-off Pending (grace 90 s)
+audit #2: InboundIntent (lb-1@gnb-2) TriggerHandover target_cell=16 cause=RadioNetwork(ReduceLoadInServingCell)
+audit #3: ConflictDetected (lb-1@gnb-2) lb-1@gnb-2 vs energy-1 on Cell:16
+audit #4: Resolved (lb-1@gnb-2) winner energy-1 (policy energy-saving): refused, CellNotAvailable
+audit #5: Executed (energy-1) switch-off of cell 16 (won the contest)
+Agent switch-off: cell 16 off the air
+off the air: 1 heartbeat(s) dropped
+off the air: 20 heartbeat(s) dropped
+</code></pre>
+<h3 id="energy-saving-amfd-and-gnb-a"><a class="header" href="#energy-saving-amfd-and-gnb-a">energy-saving: amfd and gNB-A</a></h3>
+<pre><code>[2026-11-12T00:20:09.291Z INFO  nextgcore_amfd::ngap_path] HandoverRequired (amf_ue_ngap_id=1, ran_ue_ngap_id=1, type=Intra5gs) source_gnb_id=2 cause=RadioNetwork(ReduceLoadInServingCell)
+[2026-11-12T00:20:09.300Z WARN  nextgcore_amfd::ngap_path] HandoverFailure from association 1 (amf_ue_ngap_id=1, cause=RadioNetwork(CellNotAvailable)) gnb_id=1
+</code></pre>
+<pre><code>audit #1: IntentSubmitted (lb-1) TriggerHandover ue=0 target_cell=16 cause=reduce-load-in-serving-cell (served UEs 1 &gt;= 1)
+Sent Handover Required: amf_ue_ngap_id=1, ran_ue_ngap_id=1
+Handover Preparation Failure: amf_ue_ngap_id=1, ran_ue_ngap_id=1, cause=RadioNetwork(CellNotAvailable)
+audit #2: ActuationFailed (lb-1) intent intent-1794442809-289890600-0 ue=0: HANDOVER PREPARATION FAILURE RadioNetwork(CellNotAvailable)
+</code></pre>
+<h3 id="metrics-metricsgnb-bprom-nr-cli-gnb-b-demo-metrics"><a class="header" href="#metrics-metricsgnb-bprom-nr-cli-gnb-b-demo-metrics">Metrics (<code>metrics/gnb-b.prom</code>, <code>nr-cli &lt;gnb-b&gt; demo metrics</code>)</a></h3>
+<pre><code>nextg_demo_enabled{demo="d446a-agent-conflict",mode="load-balancing"} 1   # load-balancing arm
+nextg_demo_enabled{demo="d446a-agent-conflict",mode="energy-saving"} 1    # energy-saving arm
+</code></pre>
+<h3 id="runtime-switch"><a class="header" href="#runtime-switch">Runtime switch</a></h3>
+<p>In the devtest1 runs (historical), the EKS scenario ran one mode per arm. The runtime <code>nr-cli … set</code> between two
+contests is covered by the compose <code>runtime-switch</code> arm (the <code>demo-d446a</code> job). Its
+dispatch history is mixed:</p>
+<ul>
+<li>Run 43066719429, on <code>8283e31</code>, passed. That commit is a #507 branch head from before
+the squash merge, not the <code>65496cc</code> the images were built from. Its log has
+<code>Resolved (winner lb-1)</code>, the <code>set</code> audit, <code>PolicyChanged from=load-balancing to=energy-saving by=cli</code>, <code>Resolved (winner energy-1): refused</code>,
+and <code>GuardrailHold ues=1</code>.</li>
+<li>Run 43111285607, on #507’s final head <code>7666889</code>, failed in the <code>demo-d446a</code> job.
+Its log shows only <code>[amf] step 1/3 missing: HandoverRequired</code>. Per #513’s
+diagnosis, that is the lb-1 startup race #513 fixes.</li>
+<li>Run 43122816181, on #513’s head <code>4dfe875</code>, passed all four arms of the <code>demo-d446a</code>
+job, including <code>D446A runtime-switch: every assertion holds</code>. The run as a whole
+failed, on its <code>6G live E2E</code> job.</li>
+</ul>
+<h2 id="honesty-labels-and-limitations"><a class="header" href="#honesty-labels-and-limitations">Honesty labels and limitations</a></h2>
+<ul>
+<li><strong>Non-normative policy.</strong> Refusing an inbound handover while a switch-off is
+only Pending is this demo’s choice. TS 38.300 §15.4.2.1 allows a booster to
+prevent incoming handovers only during the switch-off time period.</li>
+<li><strong>Xn stand-in.</strong> No Xn is modelled. The NGAP cause carries lb-1’s intent, and
+the booster names the remote agent from the source gNB ID through its
+<code>peers:</code> list.</li>
+<li><strong>Simple inputs.</strong> The agents are rule-based. lb-1’s load is a count of
+served UEs, meaning UEs whose bearer has carried user-plane data on the cell.
+energy-1 counts connected UEs (RRC contexts). RSRP comes from the simulator’s
+distance model.</li>
+<li><strong>Baseline.</strong> The A3 handover still carries “Handover desirable for radio
+reasons”.</li>
+<li><strong>Runtime switch.</strong> The <code>runtime-switch</code> arm drives it end to end through
+<code>nr-cli</code>. The second contest has to arrive while the first contest’s deferred
+switch-off is still Pending (within <code>grace_s</code>, 90 s). After a <code>GuardrailHold</code>
+nothing is Pending, so a later request is admitted without a contest.
+<code>PolicyChanged</code> is recorded at the first contest after the <code>set</code>. The <code>set</code>
+itself is audited at once by nextgsim-demo.</li>
+</ul>
+<h2 id="references"><a class="header" href="#references">References</a></h2>
+<h3 id="3gpp-specifications"><a class="header" href="#3gpp-specifications">3GPP specifications</a></h3>
+<ul>
+<li>TS 38.300 §15.5.1.3, <em>Load balancing action based on handovers</em>: the target performs admission control for a load-balancing handover, which is where the booster arbitrates.</li>
+<li>TS 38.300 §15.4.2.1, <em>Intra-system energy saving</em>: a booster may prevent incoming handovers only during the switch-off time period; refusing while the switch-off is only Pending is this demo’s non-normative policy.</li>
+<li>TS 38.413 §8.4.1, <em>Handover Preparation</em>, §8.4.2, <em>Handover Resource Allocation</em>, and §8.4.3, <em>Handover Notification</em>: the N2 handover in both arms.</li>
+<li>TS 38.413 §8.3.3, <em>UE Context Release (AMF initiated)</em>: the release at gNB-A after the relocation.</li>
+<li>TS 38.413 §9.3.1.2, <em>Cause</em>: “Reduce load in serving cell” (lb-1’s intent) and “Cell not available” (the swap arm’s refusal).</li>
+<li>TS 38.413 §9.3.1.95, <em>UE History Information</em>: the booster reads the source cell from it to hold an admitted UE against an A3 handback.</li>
+<li>TS 38.331 §5.3.5, <em>RRC reconfiguration</em>: the handover command and its completion at gNB-B.</li>
+<li>TS 23.502 §4.9.1.3, <em>Inter NG-RAN node N2 based handover</em>: the end-to-end procedure that amfd relays.</li>
+</ul>
+<h3 id="tickets-and-pull-requests"><a class="header" href="#tickets-and-pull-requests">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#483; follow-ups NextgCoreLab/nextgsim#568 (the deterministic uplink burst) and NextgCoreLab/nextgcore#1630 (the same for the EKS arm); program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: none beyond the base N2 handover in amfd and nextgsim-gnb, on nextgcore’s <code>docker-compose.demo-n2ho.yml</code></li>
+<li>Built by: NextgCoreLab/nextgsim#507, NextgCoreLab/nextgsim#513, NextgCoreLab/nextgsim#517, NextgCoreLab/nextgsim#574, NextgCoreLab/nextgsim#581, NextgCoreLab/nextgcore#1418, NextgCoreLab/nextgcore#1423, NextgCoreLab/nextgcore#1437, NextgCoreLab/nextgcore#1632, NextgCoreLab/nextgcore#1649</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../demos/d445a-fl-t8.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../demos/d447a-nkef-live.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../demos/d445a-fl-t8.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../demos/d447a-nkef-live.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

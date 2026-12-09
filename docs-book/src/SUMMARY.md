@@ -27,19 +27,20 @@
 
 # Demos
 
-- [D447A: live-state knowledge exposure](demos/d447a-nkef-live.md)
-- [D440B: verified model loading](demos/d440b-model-verify.md)
-- [D446A: agent conflict over a booster cell](demos/d446a-agent-conflict.md)
-- [D441C: UE Mobility from AMF location events](demos/d441c-amf-mobility.md)
-- [D444A: app adaptation to a network-signalled Session-AMBR](demos/d444a-ambr-adapt.md)
-- [D441A: RAN-fed User Data Congestion loop](demos/d441a-congestion-loop.md)
-- [D441E: MTLF→AnLF model provisioning and retrain](demos/d441e-model-retrain.md)
-- [D445A: network-assisted federated learning over PDU sessions](demos/d445a-fl-t8.md)
-- [D441D: predictive N2 handover vs A3](demos/d441d-predictive-ho.md)
-- [D440C: NWDAF UE-mobility analytics steer AMF paging](demos/d440c-nwdaf-paging.md)
+- [Overview](demos/index.md)
 - [D440A: gNB-predicted paging, recommended RAN nodes first](demos/d440a-ai-paging.md)
-- [D444C: task-oriented classification vs raw under an emulated AWGN sweep](demos/d444c-task-vs-raw.md)
+- [D440B: verified model loading](demos/d440b-model-verify.md)
+- [D440C: NWDAF UE-mobility analytics steer AMF paging](demos/d440c-nwdaf-paging.md)
+- [D441A: RAN-fed User Data Congestion loop](demos/d441a-congestion-loop.md)
+- [D441C: UE Mobility from AMF location events](demos/d441c-amf-mobility.md)
+- [D441D: predictive N2 handover vs A3](demos/d441d-predictive-ho.md)
+- [D441E: MTLF→AnLF model provisioning and retrain](demos/d441e-model-retrain.md)
 - [D443A: the EES picks the edge server on a UPF-measured budget](demos/d443a-edge-budget.md)
+- [D444A: app adaptation to a network-signalled Session-AMBR](demos/d444a-ambr-adapt.md)
+- [D444C: task-oriented classification vs raw under an emulated AWGN sweep](demos/d444c-task-vs-raw.md)
+- [D445A: network-assisted federated learning over PDU sessions](demos/d445a-fl-t8.md)
+- [D446A: agent conflict over a booster cell](demos/d446a-agent-conflict.md)
+- [D447A: live-state knowledge exposure](demos/d447a-nkef-live.md)
 
 # Community
 

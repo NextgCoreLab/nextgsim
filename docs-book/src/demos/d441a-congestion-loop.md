@@ -48,7 +48,7 @@ sequenceDiagram
 | gNB (this repo, `nextgsim-gnb/src/congestion/`) | Serves every UE's downlink through one FIFO, drained by a token bucket at the configured capacity C, with drop-tail at `queue_limit_bytes`. A flood from UE-B therefore delays UE-V's packets. Each `window_ms` window, occupancy is computed as served bits / (C × window). The exporter registers at the NRF as an AF, takes an OAuth2 token (CCA, scope `nnwdaf-randata`) and POSTs a cell report: the measured occupancy, plus an 8-sample OLS prediction with R² confidence in mode `prediction`. In `no-loop` it sends nothing. |
 | nwdafd (nextgcore, `ran_congestion.rs`) | The ingest route checks its own token. Without one it answers 401; with the wrong scope, 403; and it ingests nothing in either case. For each reported TAI it subscribes to the AMF's `UES_IN_AREA_REPORT` as a cross-check on the gNB's connected-UE count. `USER_DATA_CONGESTION` answers per reported cell in the requested area, with `congLevel` = occupancy %. A past or absent `ana-req` gives statistics; a future `ana-req` gives the gNB's prediction with `confidence`. A stale report gives 204. |
 | pcfd (nextgcore, `congestion_loop.rs`, `ambr_override.rs`) | Polls USER_DATA_CONGESTION for the configured cells: mode `prediction` asks for a future period, the other modes for statistics. It throttles UE-B's Session-AMBR through a per-session override layer, which every subscription-derived re-notify also consults, so the cap survives a re-authorisation. When congestion clears it restores the subscribed value. |
-| smfd / upfd (existing) | smfd applies the notify as a full replacement (nextgcore#1387), updates the UPF QER and sends N1 Session-AMBR to the UE (nextgcore#1385). |
+| smfd / upfd (existing) | smfd applies the notify as a delta over what the session enforces (nextgcore#1387, fixed by nextgcore#1401), updates the UPF QER and sends N1 Session-AMBR to the UE (nextgcore#1385). |
 
 **Guardrails (pcfd `pcf.congestion_loop`).** The controller only acts within
 these limits:
@@ -66,6 +66,33 @@ these limits:
 
 An active demo with no `pcf.congestion_loop` block fails pcfd startup. So do
 two active demos that both write the override layer.
+
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| gNB | nextgsim `nextgsim-gnb` (`congestion/`: `queue.rs`, `exporter.rs`, `predictor.rs`) | The capacity-C downlink queue, the occupancy per window, and the exporter that registers at the NRF as an AF, takes an OAuth2 token and POSTs a cell report each window, with the 8-sample OLS prediction in mode `prediction` | feature `demo-d441a-congestion-loop` (implies `6g`, `sbi-client`); `demo.d441a-congestion-loop.enabled` and `mode`; `congestion_export` block |
+| SBI client | nextgsim `nextgsim-sbi-client` | The exporter's HTTP/2 client toward the NRF and nwdafd | feature `sbi-client` |
+| nwdafd | nextgcore `nextgcore-nwdafd` (`ran_congestion.rs`) | The ingest route with its own token check, a UES_IN_AREA_REPORT subscription per reported TAI, and the USER_DATA_CONGESTION answers | feature `demo-d441a-congestion-loop` (implies `amf-mobility`); `demo.d441a-congestion-loop.enabled` and `mode` |
+| pcfd | nextgcore `nextgcore-pcfd` (`congestion_loop.rs`, `ambr_override.rs`) | Polls USER_DATA_CONGESTION, throttles and restores UE-B's Session-AMBR within the guardrails | feature `demo-d441a-congestion-loop` (implies `intent-loop`); `demo.d441a-congestion-loop.enabled` and `mode`; `pcf.congestion_loop` block (required when the demo is active) |
+| nrfd | nextgcore `nextgcore-nrfd` | Registers the exporter, verifies its client credentials assertion against the trusted JWK, issues the `nnwdaf-randata` token, lets it discover nwdafd | base; `nrf.sbi.oauth2.cca_trusted_keys_dir` |
+| amfd | nextgcore `nextgcore-amfd` | Answers nwdafd's UES_IN_AREA_REPORT subscription (`numberOfUes`) | base |
+| smfd, upfd | nextgcore `nextgcore-smfd`, `nextgcore-upfd` | Apply the PCF's Session-AMBR: the UPF QER, and the N1 PDU SESSION MODIFICATION COMMAND to the UE | base |
+| UEs | nextgsim `nextgsim-ue` | UE-V (protected, pings at 10 Hz) and UE-B (best effort, the load) | base |
+| nr-cli | nextgsim `nextgsim-cli` | `congestion-status` and `demo d441a-congestion-loop set mode=` on the gNB | base |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d441a-congestion-loop`; used for the historical devtest1 runs) | nextgcore (`scenario.sh`) | The configs, UE-B, the load ramp and the per-mode checks | demo harness |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| Nnrf (gNB exporter → nrfd; the exporter acts as an AF) | NFRegister; Access Token Request with a client credentials assertion; NFDiscover for nwdafd | TS 29.510 §5.2.2.2, §5.4.2.2, §5.3.2.2; TS 33.501 §13.3.8 |
+| HTTP (gNB → nwdafd; not a 3GPP API) | `POST /nnwdaf-randata/v1/cell-reports`, standing in for data collection from OAM | none; stands in for TS 23.288 §6.2.3 |
+| Namf (nwdafd ↔ amfd) | Subscribe and Notify for UES_IN_AREA_REPORT, the cross-check on the UE count | TS 29.518 §5.3.2.2.2, §5.3.2.4.1 (UEs-In-Area-Report in §5.3.1.2) |
+| N23 (pcfd → nwdafd) | Nnwdaf_AnalyticsInfo_Request for USER_DATA_CONGESTION (`anyUe`, `networkArea`), statistics or a prediction | TS 29.520 §4.3.2.2.2 (`UserDataCongestionInfo`, §5.1.6.2.17); analytics TS 23.288 §6.8 |
+| N7 (pcfd → smfd) | Npcf_SMPolicyControl_UpdateNotify with the capped `authSessAmbr` | TS 29.512 §4.2.3.2, §4.2.3.5 |
+| N4 (smfd → upfd) | PFCP Session Modification (Update QER) | TS 29.244 §6.3.3, §7.5.4 |
+| N11 (smfd → amfd), N2 (amfd → gNB), N1 (smfd → UE, via amfd) | N1N2MessageTransfer carrying the PDU SESSION MODIFICATION COMMAND (Session-AMBR) and the PDU Session Resource Modify | TS 29.518 §5.2.2.3.1; TS 24.501 §6.3.2; TS 38.413 §8.2.3 |
 
 ## Configuration and toggles
 
@@ -112,10 +139,12 @@ nwdafd and pcfd switch only by changing their config and restarting.
 
 ## How to run it
 
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
 **EKS (devtest1)** uses the nextgcore overlay
 `deploy/eks/overlays/demo-d441a-congestion-loop/` and its harness from
-nextgcore #1485 or later (main). The restore knobs and their check need #1481,
-and the load checks need #1485. Run the arms in this order, each one under
+nextgcore#1485 or later (main). The restore knobs and their check need nextgcore#1481,
+and the load checks need nextgcore#1485. Run the arms in this order, each one under
 `flock /tmp/eks-nextg-demo.lock`, one arm per lock hold:
 
 ```bash
@@ -143,7 +172,7 @@ What the overlay provides:
 - nwdafd;
 - pcf.yaml's loop block: UE-V `imsi-999700000000001` protected, UE-B
   `imsi-999700000000002` best effort, a 1000 kbps cap, throttle at 80, restore
-  after 15 consecutive polls below 3 and a 10 s hold. Before nextgcore #1481
+  after 15 consecutive polls below 3 and a 10 s hold. Before nextgcore#1481
   the restore was below 10 after 3 polls (see Results). The scenario refuses
   knobs that fall inside the occupancy the throttle itself leaves
   (`d441a_restore_hysteresis`);
@@ -163,13 +192,13 @@ The overlay's `scenario.sh` then:
    paced by the round trip, so the rate is set by the packet size. The ramp is ten
    4 s steps at IP packet sizes of 125·m bytes (m = 1..10), about 0.2C to 1.6C. Then
    comes a 12 s hold of two such pings at 1250-byte packets (about 3C). Then UE-B
-   stops. Every ramp step's and hold ping's `kubectl exec` must exit 0 (#1485);
+   stops. Every ramp step's and hold ping's `kubectl exec` must exit 0 (nextgcore#1485);
    a failed one is named (`ramp step N (-s M): kubectl exec exited RC`). Each
-   step must also have carried traffic (#1485, `d441a_load_traffic`): it needs
+   step must also have carried traffic (nextgcore#1485, `d441a_load_traffic`): it needs
    its ping summary, at least 100 requests a second of its deadline, and at
    least one reply. Otherwise the run fails with
    `load <step> produced no traffic: …`. In the loop modes the run then waits up
-   to 60 s for UE-B's restore (#1481), since 15 quiet polls can outlast UE-V's
+   to 60 s for UE-B's restore (nextgcore#1481), since 15 quiet polls can outlast UE-V's
    ping;
 5. samples the gNB's measured occupancy once a second throughout
    (`nr-cli <gnb> congestion-status`, into `scenario/gnb-status.txt`);
@@ -185,7 +214,7 @@ The overlay's `scenario.sh` then:
    - `statistics` / `prediction`: the ordered chain (ingest, UDC 200, pcfd
      throttle, smfd 1 Mbps, upfd QER, UE-B's N1 Session-AMBR before the restore,
      restore); exactly one throttle and one restore of UE-B and none of UE-V; the
-     restore bound (#1485), `T_STOP <= restore <= max(T_STOP + restore_after_polls·poll_ms,
+     restore bound (nextgcore#1485), `T_STOP <= restore <= max(T_STOP + restore_after_polls·poll_ms,
      throttle + min_hold_secs) + 10 s`, so a mid-load or a late restore fails; the
      AMF/gNB UE-count cross-check; UE-V's p95 at most 0.25× the newest no-loop
      arm's. The comparison is only made when that arm's `saturation.txt` says
@@ -194,11 +223,11 @@ The overlay's `scenario.sh` then:
 
 The artefacts go to `/tmp/eks-val/demos/d441a-congestion-loop/<mode>/<UTC>/`.
 
-The Results below were captured with two harnesses. The fix runs used the #1481
+The Results below were captured with two harnesses. The fix runs used the nextgcore#1481
 harness (`d75814c4`). The earlier runs (no-loop `162447Z`, statistics `164134Z`,
-prediction `165042Z` and `170200Z`, and the off control) used the #1477 harness
+prediction `165042Z` and `170200Z`, and the off control) used the nextgcore#1477 harness
 (`55c6afcb0eda`), which prints no knob line and no chain suffix at all. On main,
-two lines read differently from the #1481 runs. The knob check prints its terms in another order. This is
+two lines read differently from the nextgcore#1481 runs. The knob check prints its terms in another order. This is
 `d441a_restore_hysteresis` run on main's overlay files:
 
 ```
@@ -219,8 +248,10 @@ The chain line also ends with the restore's distance from UE-B's stop. In main's
 
 ## Results
 
-**All four arms pass on EKS with the restore-hysteresis fix (nextgcore #1481,
-merged).** On the pre-fix main (nextgcore `55c6afcb0eda`), three of the four
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
+**All four arms passed on devtest1 EKS (historical) with the restore-hysteresis
+fix (nextgcore#1481, merged).** On the pre-fix main (nextgcore `55c6afcb0eda`), three of the four
 passed. The demo-off control, the no-loop baseline and the statistics loop
 passed there. On a saturated cell, the loop keeps UE-V's ping p95 at 3.6 to
 4.2 ms against 320 ms with no loop, and the UPF polices UE-B at the 1 Mbps cap.
@@ -228,17 +259,17 @@ passed there. On a saturated cell, the loop keeps UE-V's ping p95 at 3.6 to
 The prediction arm failed on that pre-fix core in 2 of 2 runs. It restored UE-B while UE-B's
 load was still offered and re-throttled it about 2 s later, because the
 overlay's `restore_below: 10` sits inside the occupancy the throttle itself
-leaves (nextgcore#1480). With #1481's knobs (`restore_below: 3`,
+leaves (nextgcore#1480). With nextgcore#1481's knobs (`restore_below: 3`,
 `restore_after_polls: 15`), prediction passed 2 of 2 and statistics passed. Each
 arm throttled once and restored once, after UE-B stopped. Two other attempts on
-#1481 failed for reasons outside the demo, both while the cluster API was
-unreachable from the operator host (below). Since nextgcore #1485 (merged), the
+nextgcore#1481 failed for reasons outside the demo, both while the cluster API was
+unreachable from the operator host (below). Since nextgcore#1485 (merged), the
 scenario names such a stalled load step instead of reading it as a restore.
 
 ### With the restore-hysteresis fix (nextgcore #1481)
 
 Core images `nextg/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf,nwdaf}:demo-d441a-congestion-loop-d75814c46811`.
-#1481 changes only the overlay and the scenario, so these are the same release
+nextgcore#1481 changes only the overlay and the scenario, so these are the same release
 binaries as the `55c6afcb0eda` images, repackaged under the fix commit's tag.
 The gnb/ue images are the same `demo-d441a-congestion-loop-65fa4c899312`. The
 p95 baseline is the no-loop arm below (`no-loop/20261112T162447Z`,
@@ -330,14 +361,14 @@ stopped, and the scenario's restore wait held it.
   `[fail  ] cannot reach the cluster API. Check credentials and endpoint access.`
   It created nothing. The next run 10 s later deployed normally.
 
-Since nextgcore #1485, `d441a_ue_b_load` checks every ramp and hold
+Since nextgcore#1485, `d441a_ue_b_load` checks every ramp and hold
 `kubectl exec`, and `d441a_load_traffic` fails a step with no ping summary,
-fewer than 100 requests a second of its deadline, or no replies. #1485's
+fewer than 100 requests a second of its deadline, or no replies. nextgcore#1485's
 replay over the eight arms trips only `174900Z`, at step 6, once the old
 transcripts' single `=== hold:` block is split into `=== hold ping N` sections,
-as #1485 did. Run literally on these artefacts, main's check fails all eight
+as nextgcore#1485 did. Run literally on these artefacts, main's check fails all eight
 with `load hold ping 1: not in the transcript`, because the transcript format
-changed in #1485. Run on main over
+changed in nextgcore#1485. Run on main over
 this run's `scenario/ue-b-ramp.txt`, it names the step:
 `load step 6 produced no traffic: no ping summary (Unable to connect to the server: …)`.
 
@@ -352,8 +383,8 @@ The arms ran with `KEEP=true`, so that UE-B's post-run state could be read
 created, in the same lock hold. That is why the verdicts say `teardown=kept`;
 every deployed arm's `post/wrapper.txt` contains `namespace gone`. `prediction/20261112T180011Z` never deployed, created nothing, and has no `namespace gone`.
 
-- **Harness:** nextgcore `55c6afcb0eda`, main with #1472, #1476 (upfd MBR/GBR in
-  kbit/s) and #1477 (this scenario's saturating load and its captures).
+- **Harness:** nextgcore `55c6afcb0eda`, main with nextgcore#1472, nextgcore#1476 (upfd MBR/GBR in
+  kbit/s) and nextgcore#1477 (this scenario's saturating load and its captures).
 - **Images** (devtest1 ECR, new tags only):
   - `nextg/{nrf,amf,smf,upf,ausf,udm,udr,pcf,nssf,bsf,nwdaf}:demo-d441a-congestion-loop-55c6afcb0eda`;
   - `nextg/{gnb,ue}:demo-d441a-congestion-loop-65fa4c899312` (nextgsim main
@@ -402,7 +433,7 @@ every deployed arm's `post/wrapper.txt` contains `namespace gone`. `prediction/2
 
 ### no-loop: the cell saturates and UE-V queues
 
-With the #1477 load, UE-B's offered rate rises with the packet size. The cell
+With the nextgcore#1477 load, UE-B's offered rate rises with the packet size. The cell
 starts to drop echoes from the seventh step on. The hold loses about 70 % of
 them, with no QER drops (`qer_gate` 0), so they are lost at the gNB's capacity-C
 queue (`scenario/ue-b-ramp.txt`, the last ramp step
@@ -459,7 +490,7 @@ UE-B stopped (`UE-B stopped at 2026-11-12T16:47:15Z`), the restore
 2026-11-12T16:47:18.637044Z  INFO nextgsim_ue::app::task: PDU session 1: network set Session-AMBR DL 1 (unit 11) / UL 1 (unit 11)
 ```
 
-**The cap is now enforced at the UPF** (nextgcore #1476). In the round before it,
+**The cap is now enforced at the UPF** (nextgcore#1476). In the round before it,
 upfd counted no `qer_gate` drops behind the same 1 Mbps QER. This time UE-B's hold
 gets about 95 % of its echoes dropped by the QER, before they reach the gNB's
 queue (`scenario/ue-b-ramp.txt`, `metrics/<upf-pod>.prom`):
@@ -528,7 +559,7 @@ The rerun (`prediction/20261112T170200Z`) did the same: a throttle at
 - The controller and the chain behave as configured. The thresholds are this
   demo's choices (see the honesty labels). nextgcore#1480 records the
   threshold and the options for fixing it (a `restore_below` under the throttled
-  floor, or a restore signal the throttle does not suppress). nextgcore #1481
+  floor, or a restore signal the throttle does not suppress). nextgcore#1481
   fixes it; the runs on the fix (now on main) are at the top of Results.
 
 UE-V was still protected, because every throttle took effect at once
@@ -547,18 +578,18 @@ The first run (nextgcore `ff97da6b0185`, nextgsim `ec4c32d`; artefacts
 `d441a-congestion-loop/{no-loop,statistics,prediction}/20261112T13*`) failed
 every demo arm on three defects. All three are fixed on main now:
 - the load was paced by the round trip and never saturated C (peak 74 %, no-loop
-  p95 4.3 ms). Fixed by nextgcore #1477's `-l 8` size ramp: peak 100 %, p95 320 ms;
+  p95 4.3 ms). Fixed by nextgcore#1477's `-l 8` size ramp: peak 100 %, p95 320 ms;
 - upfd read the PFCP MBR 1000× too high, so the 1 Mbps QER policed nothing
-  (`qer_gate` 0). Fixed by nextgcore #1476: `qer_gate` 33937;
+  (`qer_gate` 0). Fixed by nextgcore#1476: `qer_gate` 33937;
 - the scenario matched its own refused POST as an ingest, and DEBUG logs rotated
-  away the banner and the throttle's N1. Fixed by #1477: the gNB banner and
+  away the banner and the throttle's N1. Fixed by nextgcore#1477: the gNB banner and
   `export: off` are captured, and UE-B's throttle N1 precedes the restore.
 
 ### Base-core finding from the same session (not D441A)
 
 In the D444A rerun on the same core commit, pcfd once skipped its NRF
 registration, so no UE could register: a start-up race in
-`pcf_sbi_open`, nextgcore#1479 (fixed by nextgcore #1483). None of the D441A arms hit it. Each pcfd here
+`pcf_sbi_open`, nextgcore#1479 (fixed by nextgcore#1483). None of the D441A arms hit it. Each pcfd here
 logged `PCF registered with NRF`.
 
 ## Honesty labels and limitations
@@ -576,8 +607,11 @@ logged `PCF registered with NRF`.
   policy. TS 23.503 targets "UEs reported as heavy users" through Data Dispersion
   analytics, which this demo does not implement.
 - **Ingest token.** The ingest route checks its own token instead of nwdafd
-  enabling listener-wide OAuth2. Listener-wide OAuth2 would reject amfd's
-  token-less notifies (TS 33.501 §13.4.1; nextgcore#1421).
+  enabling listener-wide OAuth2. When the demo was built, listener-wide OAuth2
+  would have rejected amfd's token-less notifies (TS 33.501 §13.4.1;
+  nextgcore#1421). nextgcore#1519 has since exempted token-bearing callback
+  routes from the bearer check, but the demo was not re-run with listener-wide
+  OAuth2.
 - **Lead time.** The prediction's lead time over statistics is reported, not
   asserted.
 - **UE-B's load is ICMP echo.** `scenario.sh` makes UE-B's downlink with large
@@ -591,8 +625,27 @@ logged `PCF registered with NRF`.
   `NEXTGCORE_PCF_STATE_FILE`) re-notifies the subscribed Session-AMBR for every
   capped session, retrying with backoff, and clears the record only once the
   SMF confirms it (2xx, or 404 for an association it no longer has). Without
-  durable state there is no record and nothing is undone. **On EKS** the
-  overlay keeps the state file on the pod's emptyDir (devtest1 has no usable
-  StorageClass): it survives a container restart, not a pod re-creation. After
+  durable state there is no record and nothing is undone. **On devtest1 EKS
+  (historical)** the overlay keeps the state file on the pod's emptyDir (devtest1
+  had no usable StorageClass): it survives a container restart, not a pod re-creation. After
   a pcfd pod is re-created mid-throttle, redeploy the arm (smfd included) or
   re-authorise UE-B.
+
+## References
+
+### 3GPP specifications
+- TS 23.288 §6.8, *User Data Congestion Analytics*: what nwdafd serves, with `congLevel` set to the measured (or predicted) occupancy; §6.8.2, *Input data* (Table 6.8.2-1, Radio Resource Utilization from OAM), is the input the gNB's push stands in for.
+- TS 23.288 §6.2.3, *Data Collection from OAM*: the path the non-normative `/nnwdaf-randata/v1/cell-reports` route stands in for.
+- TS 29.520 §4.3.2.2.2, *Request and get from NWDAF Analytics information*, and §5.1.6.2.17, *Type UserDataCongestionInfo*: pcfd's query and nwdafd's answer.
+- TS 29.518 §5.3.2.2.2, *Creation of a subscription*, and §5.3.2.4.1, *General* (Notify), for the UEs-In-Area-Report event of §5.3.1.2: nwdafd's cross-check on the gNB's connected-UE count.
+- TS 29.512 §4.2.3.2, *SM Policy Association Update request*, and §4.2.3.5, *Policy provisioning and enforcement of authorized AMBR per PDU session*: "The PCF may modify the authorized Session-AMBR at any time"; pcfd's throttle and restore.
+- TS 23.503 §6.1.1.3, *Policy decisions based on network analytics*: the PCF acts on congestion analytics, for "UEs reported as heavy users"; this demo picks UE-B from a configured list instead (see the limitations).
+- TS 29.244 §6.3.3, *PFCP Session Modification Procedure*, and §7.5.4, *PFCP Session Modification Request*: smfd updates UE-B's QER at the UPF.
+- TS 29.518 §5.2.2.3.1, *N1N2MessageTransfer*, TS 24.501 §6.3.2, *Network-requested PDU session modification procedure*, and TS 38.413 §8.2.3, *PDU Session Resource Modify*: the new Session-AMBR to the UE and the gNB.
+- TS 29.510 §5.2.2.2, *NFRegister*, §5.4.2.2, *Get (Access Token Request)*, and §5.3.2.2, *NFDiscover*: the exporter's registration as an AF, its token and its discovery of nwdafd.
+- TS 33.501 §13.3.8, *Client credentials assertion based authentication*: how the exporter authenticates for its token; §13.4.1, *OAuth 2.0 based authorization of Network Function service access*: "The OAuth 2.0 framework does not apply to the notification operation" (see the ingest-token limitation).
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#465; program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgcore#1385 (smfd sends a PCF-changed Session-AMBR to the UE and the NG-RAN; fixed by NextgCoreLab/nextgcore#1406), NextgCoreLab/nextgcore#1387 (an UpdateNotify is applied as a delta; fixed by NextgCoreLab/nextgcore#1401), NextgCoreLab/nextgcore#1475 (upfd read the QER MBR 1000x too high; fixed by NextgCoreLab/nextgcore#1476), NextgCoreLab/nextgcore#1425 (the Namf_EventExposure client behind `amf-mobility`, from nextgsim#466)
+- Built by: NextgCoreLab/nextgsim#516, NextgCoreLab/nextgcore#1447, NextgCoreLab/nextgcore#1477, NextgCoreLab/nextgcore#1481, NextgCoreLab/nextgcore#1485, NextgCoreLab/nextgsim#529 (this page's results); later changes to its code: NextgCoreLab/nextgcore#1530 (nextgcore#1453: restore-path hardening), NextgCoreLab/nextgcore#1743 (nextgcore#1714: the demo's pcfd tests), NextgCoreLab/nextgsim#582 (the exporter reaches the NRF over https, nextgcore#1617), NextgCoreLab/nextgcore#1839 (nextgcore#1780: nwdafd's `ran_congestion` bearer gate answers as the shared gate does)
