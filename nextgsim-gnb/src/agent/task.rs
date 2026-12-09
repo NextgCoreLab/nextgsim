@@ -60,7 +60,7 @@ impl AgentTask {
             let regs = task
                 .d446a
                 .as_ref()
-                .map(|d| d.registrations())
+                .map(super::d446a::D446a::registrations)
                 .unwrap_or_default();
             for (id, caps) in regs {
                 let kinds: Vec<String> = Vec::new();

@@ -184,7 +184,10 @@ impl D446a {
     }
 
     fn record(&self, event: &str, agent: &str, detail: String) {
-        let mut audit = self.audit.lock().unwrap_or_else(|p| p.into_inner());
+        let mut audit = self
+            .audit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seq = audit.len() as u64 + 1;
         nextgsim_demo::demo_log!(info, D446A_KEY, "audit #{seq}: {event} ({agent}) {detail}");
         audit.push(AuditRecord {
@@ -517,7 +520,9 @@ pub fn route_cli(command: &str) -> Option<Result<String, String>> {
             "agent-audit: no agent demo is running on this gNB".to_string()
         ));
     };
-    let audit = audit.lock().unwrap_or_else(|p| p.into_inner());
+    let audit = audit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Some(Ok(render(&audit, json)))
 }
 

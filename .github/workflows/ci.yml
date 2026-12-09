@@ -520,6 +520,16 @@ jobs:
           cargo test -p nextgsim-ue --features demo-d443a-edge-budget
       - name: cargo test (6g end to end)
         run: cargo test -p nextgsim-integration-tests --features 6g
+      # Demo d446a-agent-conflict (#483): the agent arbiter, its audit and the
+      # agent-task registration are behind `demo-d446a-agent-conflict`. Before
+      # #623 only the D441D conflict test (`d441d_with_d446a`) ran with it, so
+      # the rest of its tests ran in no job.
+      - name: cargo test (demo-d446a-agent-conflict)
+        run: cargo test -p nextgsim-gnb --features demo-d446a-agent-conflict
+      # Every feature the tests above enable is linted too, alone and in the
+      # combinations they are tested in. D446A was tested only together with
+      # D441D and linted nowhere, so its lib stopped compiling under -D warnings
+      # without CI noticing (#623).
       - name: cargo clippy
         run: |
           cargo clippy -p nextgsim-gnb --features 6g --all-targets -- -D warnings
@@ -528,15 +538,19 @@ jobs:
           cargo clippy -p nextgsim-gnb --features demo-d440c-nwdaf-paging --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d441a-congestion-loop --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho,demo-d446a-agent-conflict --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g,demo-d444a-ambr-adapt --all-targets -- -D warnings
           cargo clippy -p nextgsim-semantic --features demo-d444a-ambr-adapt --all-targets -- -D warnings
           cargo clippy -p nextgsim-semantic --no-deps --features demo-d444c-task-vs-raw --all-targets -- -D warnings
           cargo clippy -p nextgsim-fl --features revert-hooks --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features demo-d445a-fl-t8 --all-targets -- -D warnings
+          cargo clippy -p nextgsim-ue --features revert-hooks --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443a-edge-budget --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features demo-d443a-edge-budget --all-targets -- -D warnings
           cargo clippy -p nextgsim-integration-tests --features 6g --all-targets -- -D warnings
+          cargo clippy -p nextgsim-integration-tests --features demo-d441d-predictive-ho --all-targets -- -D warnings
 
   drb-pdcp:
     name: DRB PDCP (feature-gated)
