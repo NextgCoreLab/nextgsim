@@ -170,6 +170,33 @@ In the A3 arm, the handover follows the UE's A3 MeasurementReport
 line. The real report's time falls inside the replica's `A3 would trigger`
 range, which is what the arm checks the replica against.
 
+## Components
+
+| Component | Repo / crate | Role in this demo | Gate (feature / config) |
+|---|---|---|---|
+| gNB, source (`gnb-west`) and target (`gnb-east`) | nextgsim `nextgsim-gnb` (`nwdaf/d441d.rs`, `nwdaf/task.rs`, `rrc/task.rs`) | The decision core (the predictor, the shadow A3 replica and the guards), the NWDAF tick, A3 held in shadow and the NWDAF-recommended handover in RRC, and HANDOVER REQUIRED with the radio cause in NGAP. gnb-east is the base target | feature `demo-d441d-predictive-ho` (pulls in `6g` and `model-registry`); `demo.d441d-predictive-ho.enabled`; `demo.d441d-predictive-ho.mode` (`a3`, `lsq` or `onnx`) |
+| Least-squares predictor | nextgsim `nextgsim-nwdaf` (`predictor.rs`) | Mode `lsq`: the constant-velocity least-squares fit over the recent positions, with its R² as the confidence | feature `demo-d441d-predictive-ho` (pulls it in) |
+| Verified ONNX model | nextgsim `nextgsim-ai`, `nextgsim-nwdaf`; the D440B reference model nwdaf-trajectory-cv 1.0.0 | Mode `onnx`: the model verified by hash and served through ONNX Runtime 1.23.2 (`ORT_DYLIB_PATH`; pinned in `scripts/ort-pins.env`, fetched by `scripts/fetch-onnxruntime.sh`) | `mode: onnx` needs `demo.d440b-model-verify` active in mode `verify` |
+| Seeded shadowing | nextgsim `nextgsim-rls` (`channel.rs`), the gNB RLS task | Seeded, spatially consistent log-normal shadowing, identical on both gNBs | the base `shadowing` block (off by default) |
+| UE | nextgsim `nextgsim-ue` | Registers, opens its `internet` PDU session, drives the committed route from gnb-west toward gnb-east and sends its A3 MeasurementReport | base |
+| amfd | nextgcore `nextgcore-amfd` | The N2 handover: HANDOVER REQUIRED in, the SMF at PREPARING, HANDOVER REQUEST to gnb-east, HANDOVER COMMAND to gnb-west, HANDOVER NOTIFY | base |
+| smfd, upfd | nextgcore `nextgcore-smfd`, `nextgcore-upfd` | The PDU session follows the handover: hoState PREPARING, PREPARED, then COMPLETED, and the downlink N3 tunnel moved to gnb-east by an N4 session modification | base |
+| nr-cli | nextgsim `nextgsim-cli` | `demo d441d-predictive-ho show` and `set mode=`, `demo metrics` and `nwdaf-status`, which the harness reads on gnb-west | base |
+| Compose check | nextgsim `scripts/demo/d441d-check.sh`, `d441d_score.py`, `config/demo-predictive-ho/` | Seeded episodes on nextgcore's `docker-compose.demo-n2ho.yml`, and the episode scorer with its lead gate, which the overlay's scenario also uses | demo harness |
+| Kubernetes overlay (`deploy/eks/overlays/demo-d441d-predictive-ho`; local kind, and the historical devtest1 runs) | nextgcore | The overlay and its `scenario.sh`: the same arms on 3 seeds, scored by nextgsim's `d441d_score.py` checked out beside it | demo harness |
+
+### Interfaces and procedures
+
+| Interface | Procedure or service operation | 3GPP reference |
+|---|---|---|
+| Uu (UE → gNB; RRC over RLS, simulated) | MeasurementReport on event A3: the `a3` arm's trigger, and the condition the shadow replica models | TS 38.331 §5.5.4.4 |
+| N2 (gnb-west ↔ amfd) | Handover Preparation: HANDOVER REQUIRED, then HANDOVER COMMAND; one preparation per UE at a time | TS 38.413 §8.4.1 |
+| N2 (gnb-west → amfd) | Cause "Handover desirable for radio reasons" on HANDOVER REQUIRED, in every arm | TS 38.413 §9.3.1.2 |
+| N2 (amfd ↔ gnb-east) | Handover Resource Allocation: HANDOVER REQUEST, then HANDOVER REQUEST ACKNOWLEDGE | TS 38.413 §8.4.2 |
+| N2 (gnb-east → amfd) | Handover Notification: HANDOVER NOTIFY | TS 38.413 §8.4.3 |
+| N11 (amfd → smfd), N4 (smfd → upfd) | Nsmf_PDUSession_UpdateSMContext at each hoState; the N4 Session Modification that moves the downlink tunnel | TS 23.502 §4.9.1.3.2, §4.9.1.3.3 |
+| End to end (gnb-west → amfd → gnb-east) | Inter NG-RAN node N2 based handover | TS 23.502 §4.9.1.3 |
+
 ## How to run it
 
 Build the gNB with `--features demo-d441d-predictive-ho` and run nextgcore's
@@ -195,6 +222,11 @@ NEXTGCORE_DIR=../nextgcore D441D_ORT_LIB=/path/libonnxruntime.so.1.23.2 \
 NEXTGCORE_DIR=../nextgcore scripts/demo/d441d-check.sh off      # also invalid, conflict, runtime-switch
 D441D_DRY_RUN=1 scripts/demo/d441d-check.sh lsq                 # stage and check the configs only
 ```
+
+`D441D_ORT_LIB` is the pinned ONNX Runtime from
+`scripts/fetch-onnxruntime.sh`: x86_64 by default, or `ORT_PLATFORM=aarch64`
+on an arm64 Docker host, such as Docker Desktop on Apple silicon. Both pins
+live in `scripts/ort-pins.env` (nextgsim#635).
 
 The gNB image must be built with
 `--features demo-d441d-predictive-ho,demo-d446a-agent-conflict`. That is one
@@ -224,7 +256,7 @@ HandoverNotify. Every later hand-back is counted under `returns`.
 **Pass rule.** The operator decided it on 2026-11-18, and the coordinator ruled
 on K under that delegation. `lsq` and `onnx` need the chain on at least K−2 of
 K seeds when K ≥ 10, which covers the 24-seed table, and on all K below that,
-which covers the 3-seed EKS validation. `a3` needs it on all K, with the UE's
+which covers the 3-seed Kubernetes validation. `a3` needs it on all K, with the UE's
 report inside the replica's range. Every planned seed must have exactly one row.
 A missing, duplicated or unplanned seed fails the table, and so does
 `D441D_MIN_CHAINS` outside 1..K. In `lsq` and `onnx` a chained seed counts
@@ -254,23 +286,155 @@ out (`reverts/d441d-tick-off.patch`). The named unit test must then fail, and
 
 In CI, the `demo-d441d` job (schedule and dispatch, with the input
 `d441d_seeds`) runs one leg per arm (`a3`, `lsq`, `onnx`) and an `arms` leg for
-the rest. The EKS overlay is nextgcore's
+the rest. The Kubernetes overlay is nextgcore's
 `deploy/eks/overlays/demo-d441d-predictive-ho/`. It checks the overlay on 3
-seeds per arm.
+seeds per arm, on a local kind cluster. nextgsim must be checked out beside
+nextgcore, because the scenario scores with nextgsim's `d441d_score.py`:
+
+```bash
+KUBE_CONTEXT=kind-<cluster> REGISTRY=localhost:5002 KIND_SKIP_INTERNET_TCP=true \
+  CORE_IMAGE_TAG=<tag> SIM_IMAGE_TAG=<tag> SIM_SHA=<nextgsim sha> \
+  k8s/demo-check.sh d441d-predictive-ho <mode>   # DEMO_VARIANT=invalid|conflict (lsq), runtime-switch (a3)
+```
+
+`REGISTRY` is the kind cluster's local registry, which stands in for ECR.
+On nextgcore main, `deploy-eks.sh` still needs an `aws` on `PATH` that
+answers `sts get-caller-identity`, even on kind; the kind runs below used a
+stub that answers it (nextgcore#2343).
+
+On Docker Desktop, `KIND_SKIP_INTERNET_TCP=true` reports the base e2e's
+internet-TCP check as SKIPPED (environment), not counted in the verdict
+(nextgcore#2339, for nextgcore#2325). The overlay's `build-images.sh` builds
+the images for the Docker server's architecture, so aarch64 on Apple silicon,
+with ONNX Runtime from nextgsim's `scripts/ort-pins.env`, and refuses any
+binary that is not an ELF for it (nextgcore#2341). devtest1 EKS was retired
+on 2026-12-06.
 
 ## Results
 
 Pass bars (DECISIONS 2026-11-18-100000):
 - At K = 24 (compose), `lsq` and `onnx` must hold the chain on at least K−2 seeds, and `a3` on all K.
-- At K = 3 (EKS), every arm needs 3/3.
+- At K = 3 (Kubernetes: local kind, and devtest1 EKS historically), every arm needs 3/3.
+- On both stacks, an `lsq` or `onnx` seed counts only when its lead lower bound
+  is above 250 ms (`D441D_A3_SLACK_MS`; nextgsim#638, and nextgcore#2341 in the
+  Kubernetes overlay). On compose, `onnx` passes with at least 22 of 24 seeds
+  chained with a lead lower bound above 250 ms.
 - The scorer fails a missing or duplicated seed.
 
-**`onnx` fails on both stacks.** It falls back to A3 on every seed, because a
-one-waypoint model prediction scores a speed of 0. So `is_predicted_mobility`
-never passes (nextgsim#587). That is a product defect, not a harness one, and
-#467 stays open on it.
+**Every arm passes on compose and on local kind, `onnx` included.** On compose
+at 24 seeds per arm, `onnx` and `lsq` chained on all 24 seeds with a lead lower
+bound above 250 ms, and `a3` chained on all 24. `off`, `invalid`, `conflict`
+and `runtime-switch` passed, and the live tick-off revert failed the check as
+it must. On local kind at 3 seeds per arm, every arm passed. The `onnx` defect
+of 2026-11-18 (nextgsim#587) was fixed by nextgsim#591; its record is under
+History below.
 
-### Compose, 24 seeds per arm
+### Compose, 24 seeds per arm, 2026-12-08 to 2026-12-09 (after nextgsim#591)
+Images from nextgcore a6c16ceb (main at nextgcore#2311) and nextgsim 095b0b2
+(main at nextgsim#612), built locally for arm64 (Docker Desktop on Apple
+silicon) with the `demo-d441d` CI job's recipe, and scored with the lead gate
+of nextgsim#638. Seeds 1..=24 at σ 4 dB. `onnx` used the pinned aarch64 ONNX
+Runtime 1.23.2 (`scripts/ort-pins.env`, nextgsim#635).
+
+| arm | seeds | chain held | bar | lead lower bound: median / p10 | lead lower bound > 250 ms | lead upper bound: median | ping-pongs | returns | failures | A3 fallbacks | stranded | exhausted | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| onnx | 24 | 24 | 22 | 3007 / 2010 ms | 24/24 | 5607 ms | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
+| lsq | 24 | 24 | 22 | 4018 / 3024 ms | 24/24 | 6618 ms | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
+| a3 | 24 | 24 | 24 | — | — | — | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
+
+`onnx` ran from 23:51 UTC on 2026-12-08 to 00:48 UTC on 2026-12-09. `lsq` ran
+on 2026-12-09 from 16:13 to 17:09 UTC, and `a3` from 17:17 to 18:14 UTC.
+
+The arms, on the same images, 2026-12-09:
+
+| arm | result | verdict |
+|---|---|---|
+| off | 1/1 chained as base A3 (`active=false`) | PASS |
+| lsq + invalid | gnb-west refused `mode: bogus` (unknown mode) at startup, through 3 restarts | PASS |
+| lsq + conflict | gnb-west refused with HandoverDemoConflict at startup, through 3 restarts | PASS |
+| a3 + runtime-switch | `set mode=bogus` rejected and audited, `set mode=lsq` audited, seed scored as lsq: 1/1, lead lower bound 3061 ms | PASS |
+| lsq + live tick-off revert | nr-gnb rebuilt with `d441d-tick-off.patch`, one seed: `outcome=fallback chain=prediction`, so the check failed as the revert arm expects (`revert-run.sh`, tree restored) | PASS |
+
+Every arm was screened against the host's power log (`pmset -g log`). An arm
+during which macOS logged a Sleep is void and is run again, because a sleeping
+host freezes the Docker VM mid-seed (nextgcore#2336). Two `lsq` attempts on
+2026-12-09 (00:48 and 01:31 UTC) were void for this reason. The `lsq` row above
+is the re-run, with no Sleep in its window.
+
+During `onnx` seeds 10 to 15, from 00:14:38 to 00:25:06 UTC, a second compose
+stack ran on the same Docker VM, on another subnet. Those seeds' lead lower
+bounds were 3965, 3182, 3007, 2065, 3117 and 1013 ms, all above the gate. The
+other 18 seeds ranged from 1995 to 4036 ms. Seed 15 has the lowest lead in
+every run, compose and CI alike, so its 1013 ms is the seed, not the load.
+
+### Local kind (nextg-demo-kind, Docker Desktop), 3 seeds per arm, 2026-12-09
+nextgcore 3da81d4a (a6c16ceb plus the `KIND_SKIP_INTERNET_TCP` flag of
+nextgcore#2339) ran `k8s/demo-check.sh` against the cluster `nextg-demo-kind`
+(kindest/node v1.34.0, Docker Desktop on arm64), with nextgsim's scorer and its
+lead gate from nextgsim#638. The core images come from a6c16ceb's 6g profile,
+which is the demo profile here. The gNB and UE images are the compose images
+above, with the layer that the overlay's `build-images.sh` adds to the gNB
+(nextgcore#2341): nr-cli, and the aarch64 ONNX Runtime 1.23.2. One arm per
+run, in sequence.
+
+| arm | run | chain held | lead lower bound: median / p10 | lead lower bound > 250 ms | lead upper bound: median | ping-pongs / failures / fallbacks / stranded | verdict |
+|---|---|---|---|---|---|---|---|
+| onnx | 20261209T183434Z | 3/3 | 1535 / 1517 ms | 3/3 | 4135 ms | 0 / 0 / 0 / 0 | PASS |
+| lsq | 20261209T184600Z | 3/3 | 2598 / 2500 ms | 3/3 | 5198 ms | 0 / 0 / 0 / 0 | PASS |
+| a3 | 20261209T185724Z | 3/3 | — | — | — | 0 / 0 / 0 / 0 | PASS |
+| off | 20261209T190854Z | 1/1 (A3, `active=false`) | — | — | — | 0 / 0 / 0 / 0 | PASS |
+| lsq + invalid | 20261209T191510Z | gnb-west refused `mode: bogus` (unknown mode), never Ready, restored | — | — | — | — | PASS |
+| lsq + conflict | 20261209T191955Z | gnb-west refused with HandoverDemoConflict, never Ready, restored | — | — | — | — | PASS |
+| a3 + runtime-switch | 20261209T192436Z | `set mode=bogus` rejected and audited, `set mode=lsq` audited, seed scored as lsq: 1/1 | 2544 ms | 1/1 | 5144 ms | 0 / 0 / 0 / 0 | PASS |
+
+Every arm ended with demo-check's `VERDICT: PASS`, `deploy=true`,
+`scenario_rc=0` and `teardown=ok`. Each `onnx` seed's gNB loaded ONNX Runtime
+1.23.2, verified the model (`nwdaf-trajectory-cv` 1.0.0, sha256 90a74d28...)
+and predicted with `predictor=onnx`.
+
+The base e2e's internet-TCP check cannot pass from a pod on Docker Desktop.
+`KIND_SKIP_INTERNET_TCP=true` reports it as `SKIPPED (environment)`, and it is
+not counted in the verdict. On every arm it was the only e2e failure
+(`e2e_internet_tcp_only=yes`).
+
+The harness did not include nextgcore#2326 (the teardown verdict when the API
+is unreachable) or nextgcore#2327 (the macOS scrub fixes). So after each arm
+the namespace was checked by hand: `kubectl get namespace nextg-demo` found it
+gone every time. Every arm was screened against the host's power log, as on
+compose, and none was void.
+
+### Compose nightly, 2026-12-07 (the old CI pin)
+Scheduled run [47869574891](https://github.com/NextgCoreLab/nextgsim/actions/runs/47869574891),
+nextgsim 945143a5 with nextgcore pinned at a7917ba3, on the old CI pin. It is
+a record beside the compose result above, not a replacement for it. It was not
+the first nightly to pass after nextgsim#591. Between #591's merge on
+2026-11-18 and this run, 17 scheduled nightlies ran the four D441D legs, and
+all four passed in 7 of them. Each leg that failed in those nightlies either
+failed in the step that builds the 5GC and the gNB, or lost its hosted runner.
+No arm step failed. From its `demo-d441d-*` artefacts (`table.md` per arm):
+
+| arm | seeds | chain held | bar | lead lower bound: median / p10 | lead lower bound > 250 ms | lead upper bound: median | ping-pongs | returns | failures | A3 fallbacks | stranded | exhausted | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| onnx | 24 | 24 | 22 | 3060 / 2030 ms | 24/24 | 5660 ms | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
+| lsq | 24 | 24 | 22 | 4047 / 3032 ms | 24/24 | 6647 ms | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
+| a3 | 24 | 24 | 24 | — | — | — | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
+
+This run predates the lead gate, so its `table.md` has no gate column. The
+"> 250 ms" column above comes from its per-seed rows, which clear the gate too:
+the lowest lower bound was 1017 ms (onnx) and 2064 ms (lsq), both on seed 15.
+
+The `arms` leg passed `off` (1/1, base A3), `invalid`, `conflict` and
+`runtime-switch` (1/1 as lsq). Its live tick-off revert scored `fallback` with
+`chain=prediction`, as the revert arm expects.
+
+### History: 2026-11-18, before nextgsim#591
+On 2026-11-18, `onnx` failed on both stacks. It fell back to A3 on every seed,
+because a one-waypoint model prediction scored a speed of 0, so
+`is_predicted_mobility` never passed (nextgsim#587). That was a product
+defect, not a harness one, and nextgsim#591 fixed it. The two tables below
+are that day's record.
+
+#### Compose, 24 seeds per arm
 Dispatch [44331944869](https://github.com/NextgCoreLab/nextgsim/actions/runs/44331944869)
 on main 6ff00e4, with nextgcore pinned at a7917ba3, 2026-11-18. Seeds 1..=24 at σ 4 dB.
 
@@ -278,7 +442,7 @@ on main 6ff00e4, with nextgcore pinned at a7917ba3, 2026-11-18. Seeds 1..=24 at 
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | lsq | 24 | 24 | 22 | 4070 / 3081 ms | 24/24 | 6670 ms | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
 | a3 | 24 | 24 | 24 | — | — | — | 0 | 0 | 0 | 0 | 0 | 0 | PASS |
-| onnx | 24 | 0 | 22 | — | 0/24 | — | 0 | 0 | 0 | 24 | 0 | 0 | FAIL (#587) |
+| onnx | 24 | 0 | 22 | — | 0/24 | — | 0 | 0 | 0 | 24 | 0 | 0 | FAIL (#587, fixed by #591) |
 
 The lead's lower bound was positive on 24/24 lsq seeds. This run predates the
 lead gate. Its per-seed rows (in the job log) clear the gate too: the lowest
@@ -287,7 +451,9 @@ lower bound was 2071 ms, on seed 15. The same dispatch's
 stopped on a harness defect in the `invalid` arm: `compose up` fails when
 gnb-west refuses its config. The fix is nextgsim#586.
 
-### devtest1 EKS, 3 seeds per arm
+#### devtest1 EKS (historical), 3 seeds per arm
+> **Historical.** These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore `k8s/`; nextgcore#1346, nextgcore#2325).
+
 nextgcore 36f2b6b0 (the D441D overlay), plus the harness fixes of
 nextgcore#1806 cherry-picked. Images
 `demo-d441d-predictive-ho-36f2b6b0-20c21bf2`: core from 36f2b6b0, gnb and ue
@@ -298,13 +464,13 @@ hold. Teardown was ok on every arm.
 |---|---|---|---|---|---|---|
 | lsq | 20261118T161612Z | 3/3 | 2649 / 2588 ms | 5249 ms | 0 / 0 / 0 / 0 | PASS |
 | a3 | 20261118T181602Z | 3/3 | — | — | 0 / 0 / 0 / 0 | PASS |
-| onnx | 20261118T164725Z | 0/3 | — | — | 0 / 0 / 3 / 0 | FAIL (#587) |
+| onnx | 20261118T164725Z | 0/3 | — | — | 0 / 0 / 3 / 0 | FAIL (#587, fixed by #591) |
 | off | 20261118T170330Z | 1/1 (A3, `active=false`) | — | — | 0 / 0 / 0 / 0 | PASS |
 | lsq + invalid | 20261118T183340Z | gnb-west refused `mode: bogus` (UnknownMode), never Ready, restored | — | — | — | PASS |
 | lsq + conflict | 20261118T184152Z | gnb-west refused with HandoverDemoConflict, never Ready, restored | — | — | — | PASS |
 | a3 + runtime-switch | 20261118T174659Z | `set mode=bogus` rejected and audited, `set mode=lsq` audited, seed scored as lsq: 1/1 | 2789 ms | 5389 ms | 0 / 0 / 0 / 0 | PASS |
 
-The per-seed restart re-registers the same SUPI against the running core.
+The per-seed restart re-registered the same SUPI against the running core.
 This was the open risk of the EKS harness, and it held on every seed. Each lsq
 seed's handover had a new `amf_ue_ngap_id` and a HandoverNotify.
 
@@ -373,3 +539,18 @@ ping-pong at the target.
   shows.
 - `fallback=a3` and `stranded` are failures of the predictive arm, counted as
   such. A fallback handover is still a real N2 handover, but A3 triggered it.
+
+## References
+
+### 3GPP specifications
+- TS 38.413 §8.4.1, *Handover Preparation*: HANDOVER REQUIRED from gnb-west. §8.4.1.1 allows only one Handover Preparation procedure per UE at a time, which is why a second trigger during a preparation is absorbed.
+- TS 38.413 §8.4.2, *Handover Resource Allocation*, and §8.4.3, *Handover Notification*: the target side of the chain, ending in amfd's HandoverNotify.
+- TS 38.413 §9.3.1.2, *Cause*: "Handover desirable for radio reasons", the same in the predictive and A3 arms.
+- TS 38.331 §5.5.4.4, *Event A3 (Neighbour becomes offset better than SpCell)*: the baseline trigger and the shadow replica's condition.
+- TS 23.502 §4.9.1.3, *Inter NG-RAN node N2 based handover*: the core procedure both arms drive, including the SMF and UPF steps of its preparation (§4.9.1.3.2) and execution (§4.9.1.3.3) phases.
+- TS 38.300 §16.20, *Support of AI/ML for NG-RAN*: AI/ML algorithms and models are out of 3GPP scope (§16.20.2), so the prediction-to-handover trigger is gNB implementation.
+
+### Tickets and pull requests
+- Demo ticket: NextgCoreLab/nextgsim#467; follow-ups NextgCoreLab/nextgsim#587 (the `onnx` arm never predicted; fixed by NextgCoreLab/nextgsim#591); program anchor NextgCoreLab/nextgsim#458
+- Enablers: NextgCoreLab/nextgsim#456 (the two-gNB N2 handover compose stack and the revert-arm harness), NextgCoreLab/nextgsim#463 (D440B verified model loading), NextgCoreLab/nextgsim#525 (`sim_route`, from D440A), NextgCoreLab/nextgsim#560 (the source starts TNGRELOCoverall on HANDOVER COMMAND), NextgCoreLab/nextgcore#2325 and NextgCoreLab/nextgcore#2339 (the kind-only internet-TCP SKIPPED flag)
+- Built by: NextgCoreLab/nextgsim#524, NextgCoreLab/nextgsim#527, NextgCoreLab/nextgsim#534, NextgCoreLab/nextgsim#565, NextgCoreLab/nextgsim#583, NextgCoreLab/nextgsim#586, NextgCoreLab/nextgsim#588 (the 2026-11-18 page), NextgCoreLab/nextgsim#590, NextgCoreLab/nextgsim#591, NextgCoreLab/nextgcore#1782, NextgCoreLab/nextgcore#1806, NextgCoreLab/nextgsim#635, NextgCoreLab/nextgsim#638, NextgCoreLab/nextgcore#2341
