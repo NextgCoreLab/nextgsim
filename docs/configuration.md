@@ -274,6 +274,7 @@ tun_name: null
 | `lpp_arfcn_eutra` | u32 | 0 | `arfcnEUTRA` reported in an LPP E-CID measurement (configured, not measured) |
 | `plmn_user_preferred`, `plmn_operator_preferred` | list of `"mcc-mnc"` | `[]` | Preferred PLMN lists for automatic PLMN selection (TS 23.122) |
 | `plmn_hp_search_interval_secs` | u32 | none | Higher-priority PLMN search timer T; clamped to 6 min..8 h |
+| `reestablish_configured_sessions` | bool | true | Establish a configured PDU session (`sessions`) again after the network released it by synchronisation: a PDU session status IE in a Registration Accept, Service Accept or Service Reject marking it inactive, or a Modification Reject #43 (#608). It goes out after 2 s, doubled up to 64 s while the network keeps releasing it within 64 s of its establishment, and after any back-off timer. A session released with `ps-release` is not re-established |
 | `ursp_evaluation` | bool | false | Evaluate URSP rules (TS 24.526 §5.2) to pick DNN, S-NSSAI, SSC mode and session type. Off: sessions come from `sessions` only |
 | `ursp_rules` | list | `[]` | Locally configured URSP rules |
 | `ursp_os_id`, `ursp_os_app_id` | string | none | The OS Id / OS App Id the UE reports to URSP evaluation (the simulator detects no applications) |

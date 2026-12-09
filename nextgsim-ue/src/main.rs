@@ -482,6 +482,9 @@ impl UeApp {
         sm_orch.set_ursp_policy(nextgsim_ue::nas::sm::UrspPolicy::from_config(
             &task_base.config,
         ));
+        // #608: a configured session the network released by synchronisation is
+        // established again, unless the config turns that off.
+        sm_orch.set_reestablish_released_sessions(task_base.config.reestablish_configured_sessions);
         let sm_session_params = SmSessionParams::from_config(&task_base.config);
 
         // MINT (Rel-18, TS 23.761, #419): every subscription is its own UE

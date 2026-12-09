@@ -2546,6 +2546,26 @@ pub struct UeConfig {
     /// would ship without ever being compiled by the gate meant to cover it.
     #[serde(default)]
     pub ursp_evaluation: bool,
+    /// Whether a configured PDU session (one of `sessions`) that the network
+    /// released by synchronising the UE's session state is established again
+    /// (#608). Such a release is the UE's local release of a session the network
+    /// no longer holds: a PDU session status IE in a REGISTRATION ACCEPT, SERVICE
+    /// ACCEPT or SERVICE REJECT that marks it inactive (TS 24.501 §5.5.1.3.4,
+    /// §5.6.1.4.1, §5.6.1.5), or a PDU SESSION MODIFICATION REJECT with #43
+    /// "invalid PDU session identity" (§6.4.2.5 b)).
+    ///
+    /// The UE-requested establishment (§6.4.1) goes out after the UE's own wait
+    /// (2 s, doubled while each re-established session is released again within
+    /// 64 s of its establishment, up to 64 s) and after any back-off timer the
+    /// network started. A session the UE released itself (`ps-release`) is not
+    /// re-established. One the network released with a PDU SESSION RELEASE
+    /// COMMAND follows the command's cause instead (§6.3.3.3: #39 re-establishes
+    /// it, a congestion cause after its back-off timer, any other cause not).
+    ///
+    /// `true` by default: a UE configured with sessions keeps them. `false`
+    /// leaves a released session down until it is asked for again.
+    #[serde(default = "default_true")]
+    pub reestablish_configured_sessions: bool,
     /// Default paging cycle in radio frames (TS 38.331
     /// `PCCH-Config.defaultPagingCycle`): the `T` of TS 38.304 §7.1 this UE uses
     /// to work out its own paging occasion. Must be 32, 64, 128 or 256.
@@ -3098,6 +3118,7 @@ impl Default for UeConfig {
             configured_nssai: NetworkSlice::new(),
             tun_name: None,
             ursp_evaluation: false,
+            reestablish_configured_sessions: true,
             ursp_os_app_id: None,
             ursp_os_id: None,
             plmn_user_preferred: Vec::new(),
@@ -4023,6 +4044,34 @@ configured_nssai:
         assert_eq!(config.gnb_search_list.len(), 1);
     }
 
+    /// #608: re-establishing configured sessions is on unless the config turns
+    /// it off.
+    #[test]
+    fn reestablish_configured_sessions_defaults_on_608() {
+        let yaml = |extra: &str| {
+            format!(
+                "protection_scheme: 0\nhome_network_public_key_id: 1\n\
+                 home_network_public_key: []\nhplmn: {{mcc: 1, mnc: 1, long_mnc: false}}\n\
+                 key: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]\n\
+                 op: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]\nop_type: Opc\namf: [128, 0]\n\
+                 supported_algs: {{nia1: true, nia2: true, nia3: false, nea1: true, \
+                 nea2: true, nea3: false}}\ngnb_search_list: [127.0.0.1]\nsessions: []\n\
+                 configured_nssai: {{slices: []}}\n{extra}"
+            )
+        };
+        assert!(UeConfig::default().reestablish_configured_sessions);
+        assert!(
+            UeConfig::from_yaml(&yaml(""))
+                .unwrap()
+                .reestablish_configured_sessions
+        );
+        assert!(
+            !UeConfig::from_yaml(&yaml("reestablish_configured_sessions: false\n"))
+                .unwrap()
+                .reestablish_configured_sessions
+        );
+    }
+
     #[test]
     fn test_ue_config_to_yaml() {
         let config = UeConfig::default();
@@ -4052,6 +4101,7 @@ configured_nssai:
             configured_nssai: NetworkSlice::new(),
             tun_name: Some("tun0".to_string()),
             ursp_evaluation: false,
+            reestablish_configured_sessions: true,
             ursp_os_app_id: None,
             ursp_os_id: None,
             plmn_user_preferred: Vec::new(),
@@ -4347,6 +4397,7 @@ configured_nssai:
             configured_nssai: NetworkSlice::new(),
             tun_name: None,
             ursp_evaluation: false,
+            reestablish_configured_sessions: true,
             ursp_os_app_id: None,
             ursp_os_id: None,
             plmn_user_preferred: Vec::new(),
