@@ -1,0 +1,72 @@
+diff --git a/nextgsim-gnb/src/nwdaf/d441d.rs b/nextgsim-gnb/src/nwdaf/d441d.rs
+--- a/nextgsim-gnb/src/nwdaf/d441d.rs
++++ b/nextgsim-gnb/src/nwdaf/d441d.rs
+@@ -409,7 +409,9 @@
+     /// Whether `ue_id`'s state is worth keeping: served, handed away by the
+     /// predictor, or with an A3 in progress that has not completed.
+     fn keep(&self, ue_id: i32, st: &UeState) -> bool {
+-        self.served.contains(&ue_id)
++        // REVERT d441d-one-ue-map: one state for every UE, keyed by a constant.
++        let _ = ue_id;
++        !self.served.is_empty()
+             || (st.a3.is_none() && (st.predicted.is_some() || st.a3_started()))
+     }
+ 
+@@ -420,10 +422,10 @@
+     pub fn set_served(&mut self, ue_ids: &[i32], now_ms: u64) {
+         let now: BTreeSet<i32> = ue_ids.iter().copied().collect();
+         for &ue in now.difference(&self.served) {
+-            let rsrp = self.ues.remove(&ue).map(|s| s.rsrp).unwrap_or_default();
++            let rsrp = self.ues.remove(&0).map(|s| s.rsrp).unwrap_or_default();
+             let mut st = UeState::new_episode(Some(now_ms));
+             st.rsrp = rsrp;
+-            self.ues.insert(ue, st);
++            self.ues.insert(0, st);
+         }
+         self.served = now;
+         let drop: Vec<i32> = self
+@@ -441,7 +443,7 @@
+     /// (`fallback=a3`).
+     pub fn on_a3_fallback(&mut self, ue_id: i32) {
+         self.stats.a3_fallbacks += 1;
+-        if let Some(st) = self.ues.get_mut(&ue_id) {
++        if let Some(st) = self.ues.get_mut(&0) {
+             st.fell_back = true;
+         }
+     }
+@@ -458,7 +460,7 @@
+         let served = self.served.contains(&ue_id);
+         // A UE this gNB neither serves nor tracks is not this gNB's to evaluate
+         // (every gNB hears every UE); nothing is kept for it.
+-        let Some(st) = self.ues.get_mut(&ue_id) else {
++        let Some(st) = self.ues.get_mut(&0) else {
+             return Vec::new();
+         };
+         st.rsrp.push_back((now_ms, serving_dbm));
+@@ -533,7 +535,7 @@
+         }
+         // Handed away and seen by A3: nothing more to measure for it here.
+         if !served {
+-            self.ues.remove(&ue_id);
++            self.ues.remove(&0);
+         }
+         events
+     }
+@@ -574,7 +576,7 @@
+             .filter(|(id, st)| {
+                 let last_heard = st.last.map(|(t, _, _)| t);
+                 let last_event = last_heard.max(st.predicted.map(|(_, t)| t));
+-                !self.served.contains(id)
++                self.served.is_empty()
+                     && last_event.is_some_and(|t| now_ms.saturating_sub(t) > EVICT_AFTER_MS)
+             })
+             .map(|(id, _)| *id)
+@@ -587,7 +589,7 @@
+         }
+         let served: Vec<i32> = self.served.iter().copied().collect();
+         for ue_id in served {
+-            let Some(st) = self.ues.get_mut(&ue_id) else {
++            let Some(st) = self.ues.get_mut(&0) else {
+                 continue;
+             };
+             // Stranded: A3 completed, nothing moved the UE.

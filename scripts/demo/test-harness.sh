@@ -8,8 +8,9 @@
 # parentheses), demo_seed, demo_assert_private against a planted publish, every
 # revert-run.sh exit path (arm holds, arm broken, --expect mismatch, stale patch,
 # dirty tree, a TERM in the middle of the check), D441D's episode scorer and the
-# staging of every d441d-check.sh arm (dry run), and that every committed patch
-# under reverts/ still applies to this tree.
+# staging of every d441d-check.sh arm (dry run), its check that both gNBs run
+# the same shadowing seed, and that every committed patch under reverts/ still
+# applies to this tree.
 # `cond && ok ... || not_ok ...` throughout: ok only prints and cannot fail.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -183,7 +184,7 @@ for bad in 0 25 x; do
     [ "$rc" -eq 2 ] || not_ok "D441D_MIN_CHAINS=$bad was accepted (rc $rc)"
 done
 D441D_DRY_RUN=1 NEXTGCORE_DIR="$work" DEMO_ARTEFACTS="$work/d441d-mc" D441D_SEEDS="1 2 3" "$here/d441d-check.sh" lsq \
-    | grep -q 'pass needs 3 chained' && ok "d441d-check.sh: D441D_MIN_CHAINS outside 1..K is refused; lsq at K=3 needs 3/3" \
+    | grep -q 'pass needs 3 chained with lead lower bound > 250 ms' && ok "d441d-check.sh: D441D_MIN_CHAINS outside 1..K is refused; lsq at K=3 needs 3/3" \
     || not_ok "the K=3 lsq bar is not 3"
 grep -qx '  seed: 24' "$work/d441d/d441d/lsq/seed-24/config/gnb-n2ho-target.yaml" \
     && grep -qx '    mode: a3' "$work/d441d/d441d/a3/seed-1/config/gnb.yaml" \
@@ -238,6 +239,70 @@ rc=0; wait "$cpid" || rc=$?
 [ "$rc" -eq 143 ] && grep -q ' down -v --remove-orphans' "$work/fake-docker.log" \
     && ok "d441d-check.sh: a TERM mid-episode takes the stack down (exit 143)" \
     || not_ok "TERM rc=$rc: $(cat "$work/fake-docker.log")"
+
+# The two gNBs must run the same shadowing field (#534 review m4, nextgsim#467
+# plan §7 case 6): the replica reads east's level from west's copy of it. A
+# fake docker plays one a3 episode from canned logs; each gNB's shadowing line
+# carries the seed it read from its own staged config, and FAKE_EAST_SEED makes
+# gnb-east log another one (a stale image, or a config it did not read). The
+# check must fail on the mismatch by name, and pass it when the seeds agree
+# (the seed then reaches the scorer).
+mkdir -p "$work/fakebin-shadow"
+cat > "$work/fakebin-shadow/docker" <<'FAKE'
+#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$*" in
+    *" config --format json"*) echo '{"services":{"amf":{"image":"a"}}}'; exit 0 ;;
+    *" logs "*) ;;
+    *) exit 0 ;;
+esac
+for svc; do :; done   # the last argument (POSIX; "${*##* }" is dash-only)
+seed_of() { sed -n 's/^  seed: \([0-9][0-9]*\)$/\1/p' "$NEXTGSIM_DIR/config/$1"; }
+t="2026-12-08T10:00:00.000000000Z"
+shadow() { echo "$1-1  | $t INFO RLS: seeded log-normal shadowing on: sigma=4 dB seed=$2 decorrelation=20 m (non-normative simulator model)"; }
+case "$svc" in
+    gnb-west)
+        echo "gnb-west-1  | $t INFO Received NG Setup Response"
+        echo "gnb-west-1  | $t WARN DEMO MODE ACTIVE: d441d-predictive-ho=a3"
+        shadow gnb-west "$(seed_of gnb.yaml)" ;;
+    gnb-east)
+        echo "gnb-east-1  | $t INFO Received NG Setup Response"
+        shadow gnb-east "${FAKE_EAST_SEED:-$(seed_of gnb-n2ho-target.yaml)}" ;;
+    ue)
+        echo "ue-1  | $t INFO Received Registration Accept"
+        echo "ue-1  | $t INFO PDU session 1 is now ACTIVE"
+        echo "ue-1  | $t INFO Simulated motion started" ;;
+    amf) echo "amf-1  | $t INFO HandoverNotify from association 2 (amf_ue_ngap_id=1, ran_ue_ngap_id=1)" ;;
+esac
+FAKE
+chmod +x "$work/fakebin-shadow/docker"
+shadow_run() { # EAST_SEED|"" OUT: one fake a3 episode on seed 3
+    : > "$work/fake-docker-shadow.log"
+    env ${1:+FAKE_EAST_SEED="$1"} PATH="$work/fakebin-shadow:$PATH" FAKE_DOCKER_LOG="$work/fake-docker-shadow.log" \
+        NEXTGCORE_DIR="$work/core" DEMO_ARTEFACTS="$work/d441d-shadow" NR_CLI=/nonexistent \
+        D441D_SEEDS=3 D441D_SETTLE_S=0 "$here/d441d-check.sh" a3 >"$2" 2>&1
+}
+if shadow_run 4 "$work/d441d-shadow.out"; then not_ok "mismatched shadowing seeds passed"; fi
+grep -qF "DEMO CHECK FAILED: the gNBs' shadowing lines differ: west 'RLS: seeded log-normal shadowing on: sigma=4 dB seed=3 decorrelation=20 m ', east 'RLS: seeded log-normal shadowing on: sigma=4 dB seed=4 decorrelation=20 m '" \
+    "$work/d441d-shadow.out" && ! grep -q 'outcome=' "$work/d441d-shadow.out" \
+    && grep -q ' down -v --remove-orphans' "$work/fake-docker-shadow.log" \
+    && ok "d441d-check.sh: mismatched shadowing seeds on the two gNBs fail the seed by name, before scoring" \
+    || not_ok "shadowing mismatch: $(cat "$work/d441d-shadow.out")"
+shadow_run "" "$work/d441d-shadow-ok.out" || true
+! grep -q 'shadowing lines differ' "$work/d441d-shadow-ok.out" \
+    && grep -q '^\[demo\] seed 3: outcome=' "$work/d441d-shadow-ok.out" \
+    && ok "d441d-check.sh: agreeing shadowing seeds pass that check (the seed reaches the scorer)" \
+    || not_ok "shadowing agree: $(cat "$work/d441d-shadow-ok.out")"
+# The lead gate is D441D_A3_SLACK_MS (nextgsim#467 plan §5; PR 1 review M1):
+# the table the check prints must carry the operator's slack, not the
+# scorer's 250 ms default.
+: > "$work/fake-docker-shadow.log"
+env D441D_A3_SLACK_MS=400 PATH="$work/fakebin-shadow:$PATH" FAKE_DOCKER_LOG="$work/fake-docker-shadow.log" \
+    NEXTGCORE_DIR="$work/core" DEMO_ARTEFACTS="$work/d441d-slack" NR_CLI=/nonexistent \
+    D441D_SEEDS=3 D441D_SETTLE_S=0 "$here/d441d-check.sh" a3 >"$work/d441d-slack.out" 2>&1 || true
+grep -qF '| lead lower bound > 400 ms |' "$work/d441d-slack.out" \
+    && ok "d441d-check.sh: D441D_A3_SLACK_MS=400 is also the scorer's lead gate (the table reads > 400 ms)" \
+    || not_ok "the lead gate did not follow D441D_A3_SLACK_MS: $(cat "$work/d441d-slack.out")"
 
 # --- the committed revert patches still apply --------------------------------
 n=0

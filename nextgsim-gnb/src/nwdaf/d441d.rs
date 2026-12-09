@@ -1314,6 +1314,122 @@ mod tests {
         }
     }
 
+    /// Several UEs on one gNB (nextgsim#467 plan §7 case 7): each keeps its own
+    /// dwell clock, attempts, fallback and eviction.
+    /// - UE 2 joins at 6 s, while UE 1 still dwells: UE 1 is predicted at its
+    ///   own dwell (7 s), not 5 s after UE 2 joined.
+    /// - UE 1 walks east, is predicted three times and exhausts; UE 2, parked
+    ///   on a steady level beside this gNB, gets no event and no attempt.
+    /// - UE 1 then leaves by A3 (`fallback=a3`). When UE 2 walks east, its
+    ///   first prediction is attempt 1: neither UE 1's exhaustion nor its
+    ///   fallback suppressed it or counted against it.
+    /// - UE 1, handed away and never heard again, is evicted EVICT_AFTER_MS
+    ///   after its last event. UE 2 is kept more than EVICT_AFTER_MS after its
+    ///   own last event, because it is still served: eviction by time is only
+    ///   for UEs no longer served.
+    #[test]
+    fn two_ues_keep_independent_state() {
+        let mut nwdaf = NwdafManager::new(100);
+        let mut e = Engine::from_config(&west(0.0, 1)).unwrap();
+        e.set_served(&[1], 0);
+        let parked =
+            |e: &mut Engine, s: u64| e.on_measurement(2, -30, SimCoord::new(30, 0, 0), s * 1000);
+        for s in 0..8u64 {
+            if s == 6 {
+                e.set_served(&[1, 2], 6000);
+                assert_eq!(
+                    e.ues.get(&1).map(|st| st.served_since_ms),
+                    Some(Some(0)),
+                    "UE 2's arrival leaves UE 1's dwell clock alone"
+                );
+            }
+            assert!(parked(&mut e, s).is_empty());
+        }
+        straight(&mut e, &mut nwdaf, 1, 0, 8);
+        // The prediction for any UE moving is east-bound and confident; only
+        // each UE's own state decides whether it is sent.
+        fn predict(
+            nwdaf: &NwdafManager,
+        ) -> impl FnMut(i32) -> Option<(TrajectoryPrediction, Predictor)> + '_ {
+            move |id| match id {
+                1 => lsq_prediction(nwdaf, 1, HORIZON_MS, 7000).map(|p| (p, Predictor::Lsq)),
+                _ => ending_at(70.0)(id),
+            }
+        }
+        let mut attempts = Vec::new();
+        let mut exhausted = 0;
+        for s in 7..20u64 {
+            assert!(parked(&mut e, s).is_empty());
+            for ev in e.tick(s * 1000, true, predict(&nwdaf)) {
+                match ev {
+                    Event::Prediction {
+                        ue_id: 1, attempt, ..
+                    } => attempts.push((s, attempt)),
+                    Event::Exhausted { ue_id: 1, .. } => exhausted += 1,
+                    other => panic!("s {s}: UE 2 must be untouched: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(attempts, vec![(7, 1), (10, 2), (13, 3)]);
+        assert_eq!(exhausted, 1);
+        let ue2 = &e.ues[&2];
+        assert_eq!(
+            (
+                ue2.attempts,
+                ue2.exhausted,
+                ue2.predicted,
+                ue2.served_since_ms
+            ),
+            (0, false, None, Some(6000)),
+            "UE 2's own episode, from when it joined"
+        );
+        // UE 1 is handed away: exhausted here, so A3 moves it (RRC's
+        // fallback=a3). It is kept for the A3 its prediction is scored against.
+        e.on_a3_fallback(1);
+        e.set_served(&[2], 20_000);
+        assert_eq!(e.tracked_count(), 2);
+        // UE 2 walks east now, from where it stood: its level falls from the
+        // first step (21 s), before A3 could see it (x 60 at most).
+        let mut first = None;
+        for s in 20..26u64 {
+            let x = 30 + 5 * (s - 20) as i32;
+            e.on_measurement(2, -x, SimCoord::new(x, 0, 0), s * 1000);
+            for ev in e.tick(s * 1000, true, predict(&nwdaf)) {
+                match ev {
+                    Event::Prediction {
+                        ue_id: 2,
+                        attempt,
+                        target_nci,
+                        ..
+                    } => {
+                        first.get_or_insert((s, attempt, target_nci));
+                    }
+                    other => panic!("s {s}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            first,
+            Some((21, 1, EAST)),
+            "UE 2 predicted from attempt 1 once its level falls"
+        );
+        // UE 1's last event is its first prediction and last heartbeat, both
+        // at 7 s: evicted just after 7 s + EVICT_AFTER_MS; UE 2 stays.
+        e.tick(7000 + EVICT_AFTER_MS, true, |_| None);
+        assert!(e.ues.contains_key(&1), "not yet");
+        e.tick(7001 + EVICT_AFTER_MS, true, |_| None);
+        assert!(!e.ues.contains_key(&1), "UE 1 evicted");
+        assert!(e.ues.contains_key(&2), "UE 2 kept");
+        assert_eq!(e.tracked_count(), 1);
+        // UE 2 was last heard at 25 s: it is still served, so time alone never
+        // evicts it.
+        e.tick(25_001 + EVICT_AFTER_MS, true, |_| None);
+        assert!(
+            e.ues.contains_key(&2),
+            "UE 2, still served, kept past EVICT_AFTER_MS after its last event"
+        );
+    }
+
     /// A config with no positioned neighbour cannot run the demo.
     #[test]
     fn the_engine_needs_a_positioned_neighbour() {

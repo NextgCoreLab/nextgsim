@@ -6990,6 +6990,74 @@ mod tests {
         assert_eq!(init.target_tac, 7, "and its TAC");
     }
 
+    /// What RRC asked NGAP to start since the last drain (`InitiateHandover`),
+    /// in order.
+    fn initiations(
+        rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<NgapMessage>>,
+    ) -> Vec<crate::tasks::HandoverInitiation> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let TaskMessage::Message(NgapMessage::InitiateHandover(init)) = m {
+                out.push(*init);
+            }
+        }
+        out
+    }
+
+    /// The configured inter-gNB neighbour of the handover tests: NCI 1050, PCI
+    /// 1050 % 1008 = 42, TAC 7.
+    fn neighbour_1050(mut config: GnbConfig) -> GnbConfig {
+        config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
+            nci: 1050,
+            tac: 7,
+            gnb_id_length: None,
+            position: None,
+        }];
+        config
+    }
+
+    /// D441D's anchor (nextgsim#467): "the core sees the same NGAP cause in
+    /// both arms". An NWDAF-recommended handover and an A3-triggered one to the
+    /// same neighbour each reach the wire as one HANDOVER REQUIRED with cause
+    /// radioNetwork handover-desirable-for-radio-reason (TS 38.413 §9.3.1.2),
+    /// the cause the #483 baseline in `ngap::task` pins for the A3 path. Taken
+    /// from RRC's handler to the NGAP encoder, so a trigger that set its own
+    /// cause on either path fails here.
+    #[test]
+    fn the_nwdaf_and_the_a3_handover_carry_the_same_cause() {
+        use nextgsim_ngap::procedures::handover::HandoverCause;
+        use nextgsim_ngap::procedures::ng_setup::RadioNetworkCause;
+        for path in ["nwdaf", "a3"] {
+            let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(neighbour_1050(test_config()), 16);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                establish_pending_setup(&mut task, 7).await;
+                if let Some(ctx) = task.ue_manager.try_find_ue_mut(7) {
+                    ctx.on_setup_complete();
+                }
+                while ngap_rx.try_recv().is_ok() {}
+                if path == "nwdaf" {
+                    task.handle_nwdaf_handover(7, 1050, 0.95).await;
+                } else {
+                    let pdu = measurement_report_pdu(-100, 42, -80);
+                    task.handle_uplink_rrc(7, RrcChannel::UlDcch, OctetString::from_slice(&pdu))
+                        .await;
+                }
+            });
+            let asked = initiations(&mut ngap_rx);
+            assert_eq!(asked.len(), 1, "{path}");
+            assert_eq!(asked[0].target_cell_identity, 1050, "{path}");
+            let wire = run_async(crate::ngap::handover_required_on_the_wire(7, asked));
+            assert_eq!(wire.len(), 1, "{path}");
+            assert_eq!(
+                wire[0].cause,
+                HandoverCause::RadioNetwork(RadioNetworkCause::HandoverDesirableForRadioReason),
+                "{path}"
+            );
+        }
+    }
+
     /// #324: a better neighbour whose PCI no configured neighbour carries is not
     /// handed over to. Before, the PCI itself became the target gNB ID.
     #[test]
@@ -7368,6 +7436,104 @@ mod tests {
         }
         assert_eq!(initiated, 1, "the A3 fallback acts for it");
         assert_eq!(task.d441d_fallbacks, 1);
+    }
+
+    /// D441D (#467 plan §7 case 13): the mode switched from lsq to a3 inside
+    /// the A3 grace. In lsq the UE's first A3 report is held; then `set
+    /// mode=a3`. The UE's next A3 report acts at once (A3 is active now), and
+    /// when the grace runs out the sweep acts on the held report too
+    /// (`fallback=a3`): RRC asks NGAP twice, because the UE is marked executing
+    /// only at the HANDOVER COMMAND. NGAP runs one Handover Preparation per UE
+    /// at a time (TS 38.413 §8.4.1.1, TNGRELOCprep), so one HANDOVER REQUIRED
+    /// goes on the wire. Only a second one there would be a defect.
+    #[cfg(feature = "demo-d441d-predictive-ho")]
+    #[test]
+    fn d441d_mode_switch_mid_grace_prepares_once() {
+        use std::time::{Duration, Instant};
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(neighbour_1050(test_config()), 16);
+        let mut task = RrcTask::new(task_base);
+        let demo = d441d_runtime(true, "lsq");
+        task.d441d_demo = Some(demo);
+        let report = || OctetString::from_slice(&measurement_report_pdu(-100, 42, -80));
+        run_async(async {
+            establish_pending_setup(&mut task, 7).await;
+            if let Some(ctx) = task.ue_manager.try_find_ue_mut(7) {
+                ctx.on_setup_complete();
+            }
+            while ngap_rx.try_recv().is_ok() {}
+            task.handle_uplink_rrc(7, RrcChannel::UlDcch, report())
+                .await;
+        });
+        assert!(
+            initiations(&mut ngap_rx).is_empty(),
+            "lsq holds the A3 report"
+        );
+        assert!(task.d441d_a3_pending.contains_key(&7));
+        assert_eq!(
+            demo.set_mode(crate::demo::D441D_KEY, "a3", "test"),
+            Ok("lsq".to_string())
+        );
+        run_async(task.handle_uplink_rrc(7, RrcChannel::UlDcch, report()));
+        let mut asked = initiations(&mut ngap_rx);
+        assert_eq!(asked.len(), 1, "a3 acts on the next report");
+        // The held report's grace runs out.
+        task.d441d_a3_pending.get_mut(&7).expect("still held").1 =
+            Instant::now() - Duration::from_millis(1500);
+        run_async(task.d441d_a3_fallback_sweep());
+        assert!(task.d441d_a3_pending.is_empty(), "decided once");
+        assert_eq!(
+            task.d441d_fallbacks, 1,
+            "the sweep acted on the held report"
+        );
+        asked.extend(initiations(&mut ngap_rx));
+        // Both paths asked NGAP (if RRC is ever changed to ask once, this
+        // count changes, and the wire assertion below still holds).
+        assert_eq!(asked.len(), 2, "RRC asked NGAP from both paths");
+        let wire = run_async(crate::ngap::handover_required_on_the_wire(7, asked));
+        assert_eq!(wire.len(), 1, "one Handover Preparation per UE at a time");
+    }
+
+    /// D441D (#467 plan §7 case 13, the reverse): a3 -> lsq while the A3
+    /// handover's preparation is in flight. The UE is not executing yet (that
+    /// starts at the HANDOVER COMMAND), so a predictive recommendation for it
+    /// reaches RRC, which asks NGAP; NGAP's one-preparation rule (TS 38.413
+    /// §8.4.1.1) drops it. The A3 preparation stays the only HANDOVER REQUIRED
+    /// on the wire, and no A3 fallback follows.
+    #[cfg(feature = "demo-d441d-predictive-ho")]
+    #[test]
+    fn d441d_switch_to_lsq_during_an_a3_preparation_prepares_once() {
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(neighbour_1050(test_config()), 16);
+        let mut task = RrcTask::new(task_base);
+        let demo = d441d_runtime(true, "a3");
+        task.d441d_demo = Some(demo);
+        run_async(async {
+            establish_pending_setup(&mut task, 7).await;
+            if let Some(ctx) = task.ue_manager.try_find_ue_mut(7) {
+                ctx.on_setup_complete();
+            }
+            while ngap_rx.try_recv().is_ok() {}
+            let pdu = measurement_report_pdu(-100, 42, -80);
+            task.handle_uplink_rrc(7, RrcChannel::UlDcch, OctetString::from_slice(&pdu))
+                .await;
+        });
+        let mut asked = initiations(&mut ngap_rx);
+        assert_eq!(asked.len(), 1, "a3 acts on the report");
+        assert!(task.d441d_a3_pending.is_empty(), "a3 holds nothing");
+        assert_eq!(
+            demo.set_mode(crate::demo::D441D_KEY, "lsq", "test"),
+            Ok("a3".to_string())
+        );
+        run_async(async {
+            task.handle_nwdaf_handover(7, 1050, 0.95).await;
+            task.d441d_a3_fallback_sweep().await;
+        });
+        assert_eq!(task.d441d_fallbacks, 0, "no A3 fallback");
+        asked.extend(initiations(&mut ngap_rx));
+        assert_eq!(asked.len(), 2, "RRC passed the recommendation to NGAP");
+        let wire = run_async(crate::ngap::handover_required_on_the_wire(7, asked));
+        assert_eq!(wire.len(), 1, "the A3 preparation is the only one");
     }
 
     /// The negative control: a neighbour that does NOT beat the serving cell by the A3

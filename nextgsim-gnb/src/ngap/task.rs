@@ -7492,7 +7492,7 @@ impl Task for NgapTask {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tasks::{GnbTaskBase, DEFAULT_CHANNEL_CAPACITY};
     use nextgsim_common::config::GnbConfig;
@@ -9262,6 +9262,45 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The HANDOVER REQUIREDs NGAP sends on the wire for `initiations`, each
+    /// handled in order by `handle_initiate_handover`, the `InitiateHandover`
+    /// handler. The task has a ready AMF and a context for `ue_id` with one PDU
+    /// session, so each initiation is one NGAP could send. RRC's tests take
+    /// what RRC asked of NGAP through it (D441D, nextgsim#467): two triggers
+    /// for one UE inside its preparation are one HANDOVER REQUIRED (TS 38.413
+    /// §8.4.1.1).
+    pub(crate) async fn handover_required_on_the_wire(
+        ue_id: i32,
+        initiations: Vec<HandoverInitiation>,
+    ) -> Vec<nextgsim_ngap::procedures::handover::HandoverRequiredData> {
+        let (mut task, _rrc_rx, _gtp_rx, mut sctp_rx) = task_with_sctp(ue_id).await;
+        if let Some(ctx) = task.find_ue_context_mut(ue_id) {
+            ctx.add_pdu_session(NgapPduSession {
+                psi: 5,
+                qfi: Some(9),
+                uplink_teid: 1,
+                downlink_teid: 2,
+                upf_address: "10.45.0.1".parse().unwrap(),
+                up_security_policy: UpSecurityPolicy::locally_configured_default(),
+                up_security: DrbSecurityDecision::default(),
+            });
+        }
+        for initiation in initiations {
+            assert_eq!(initiation.ue_id, ue_id, "one UE's initiations");
+            task.handle_initiate_handover(initiation).await;
+        }
+        drain_sctp(&mut sctp_rx)
+            .iter()
+            .filter_map(|bytes| {
+                nextgsim_ngap::codec::decode_ngap_pdu(bytes)
+                    .ok()
+                    .and_then(|pdu| {
+                        nextgsim_ngap::procedures::handover::parse_handover_required(&pdu).ok()
+                    })
+            })
+            .collect()
     }
 
     /// The {NH, NCC} a HANDOVER REQUEST carries (the IE is mandatory).

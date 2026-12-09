@@ -38,3 +38,8 @@ pub use amf_context::{AmfContextInfo, AmfState, NgapAmfContext};
 pub use task::NgapTask;
 pub use timers::{GuardTimer, GuardTimers};
 pub use ue_context::{NgapUeContext, UeState};
+
+/// Test support for RRC's tests: NGAP's side of a handover trigger (D441D,
+/// nextgsim#467).
+#[cfg(test)]
+pub(crate) use task::tests::handover_required_on_the_wire;

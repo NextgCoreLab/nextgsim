@@ -154,6 +154,32 @@ class PredictiveArm(unittest.TestCase):
         r = e.score("lsq")
         self.assertEqual((r["outcome"], r["failures"]), ("failed", "1"))
 
+    def test_a_recommendation_ngap_dropped_is_not_a_predictive_handover(self):
+        # PR 1 review m5: a recommendation that arrives during an A3
+        # preparation is logged by RRC (INFO, chain line 2) and dropped by NGAP
+        # (TS 38.413 §8.4.1.1: one Handover Preparation per UE). In lsq and onnx
+        # the A3 path acts only through the fallback sweep (every report is
+        # held), so that preparation always carries the fallback line, and the
+        # seed scores as `fallback`, never `predictive`. RRC and NGAP are two
+        # tasks, so the A3 preparation's Required may land after RRC's line
+        # (first case) or before it (second); neither counts.
+        lo, hi = T0 + 4000, T0 + 6600
+        for name, rec_at, req_at in (("Required after the recommendation", 5005, 5020),
+                                     ("Required before the recommendation", 5030, 5010)):
+            e = Episode().add("west", 0, BANNER).add("amf", 0, "INFO amfd: NG Setup from gNB 2")
+            e.add("west", 5000, FALLBACK).add("west", 5001, A3REP)
+            for ms, line in sorted([(rec_at - 2, PRED.format(p="lsq")), (rec_at, REC), (req_at, REQ)]):
+                e.add("west", ms, line)
+            e.add("east", 5200, NOTIFY_GNB).add("amf", 5300, NOTIFY_AMF)
+            e.add("west", 7000, WOULD.format(lo=lo, hi=hi))
+            pt = T0 + rec_at - 2
+            e.add("west", 7001, LEAD.format(pt=pt, lo=lo, hi=hi, a=lo - pt, b=hi - pt))
+            r = e.score("lsq")
+            self.assertEqual((r["outcome"], r["fallbacks"]), ("fallback", "1"), f"{name}: {r}")
+            self.assertFalse(s.passes("lsq", r), name)
+            r["seed"] = "1"
+            self.assertFalse(s.table("lsq", [r], 1, [1])[1], name)
+
     def test_onnx_served_by_the_fallback_is_mislabelled(self):
         self.assertEqual(predictive(p="onnx").score("onnx")["outcome"], "predictive")
         self.assertEqual(predictive(p="fallback").score("onnx")["outcome"], "predictor-mislabelled")
@@ -262,15 +288,53 @@ class Table(unittest.TestCase):
         leads = [1000 * i for i in range(1, 21)]
         text, ok = s.table("lsq", self.rows(["predictive"] * 20, leads), 18, list(range(1, 21)))
         self.assertTrue(ok)
-        self.assertIn("| lsq | 20 | 20 | 10000 / 2000 | 12600 |", text)
+        self.assertIn("| lsq | 20 | 20 | 10000 / 2000 | 20/20 | 12600 |", text)
         self.assertIn("lead lower bound positive on 20/20", text)
+        self.assertIn("lead lower bound > 250 ms on 20/20 seeds", text)
 
     def test_too_few_chains_fail(self):
         outcomes = ["predictive"] * 17 + ["fallback", "stranded", "failed"]
         text, ok = s.table("lsq", self.rows(outcomes, [1000] * 17 + [None] * 3), 18, list(range(1, 21)))
         self.assertFalse(ok)
-        self.assertIn("VERDICT lsq: FAIL (17/20 chained, need 18;", text)
+        self.assertIn("VERDICT lsq: FAIL (17/20 chained with lead lower bound > 250 ms, need 18;", text)
         self.assertIn("fallback=1", text)
+
+    def test_the_lead_gate(self):
+        # nextgsim#467: lsq and onnx pass on chained seeds that LEAD A3, by more
+        # than the replica's 250 ms slack. A predictor that fired after A3
+        # (lead_ms=-300..900), or within the slack (lower bound exactly 250),
+        # still scores and shows as chained, but does not count.
+        r = predictive(lead=(-300, 900)).score("lsq")
+        self.assertEqual((r["outcome"], r["chain"], r["lead_lo_ms"], r["lead_hi_ms"]),
+                         ("predictive", "ok", "-300", "900"), r)
+        self.assertFalse(s.passes("lsq", r))
+        r["seed"] = "1"
+        text, ok = s.table("lsq", [r], 1, [1])
+        self.assertFalse(ok, text)
+        self.assertIn("| lsq | 1 | 1 | -300 / -300 | 0/1 | 900 |", text)
+        self.assertIn("VERDICT lsq: FAIL (0/1 chained with lead lower bound > 250 ms, need 1;", text)
+        for arm in ("lsq", "onnx"):
+            rows = self.rows(["predictive"] * 24, [1000] * 22 + [250, -300])
+            for row in rows:
+                row["arm"] = row["predictor"] = arm
+            text, ok = s.table(arm, rows, 23, list(range(1, 25)))
+            self.assertFalse(ok, text)
+            self.assertIn(f"| {arm} | 24 | 24 |", text)
+            self.assertIn("lead lower bound > 250 ms on 22/24 seeds", text)
+            self.assertTrue(s.table(arm, rows, 22, list(range(1, 25)))[1])
+            # The threshold is a knob: at 249 the 250 ms seed counts.
+            self.assertTrue(s.table(arm, rows, 23, list(range(1, 25)), min_lead_ms=249)[1])
+        # A seed with no lead line never passes lsq, even if mislabelled chained.
+        no_lead = self.rows(["predictive"], [None])
+        self.assertFalse(s.table("lsq", no_lead, 1, [1])[1])
+        # The A3 baseline has no lead: its chained rows pass as before.
+        a3 = self.rows(["a3"] * 3, [None] * 3)
+        for row in a3:
+            row["arm"] = "a3"
+        text, ok = s.table("a3", a3, 3, [1, 2, 3])
+        self.assertTrue(ok, text)
+        self.assertIn("| a3 | 3 | 3 | - / - | - |", text)
+        self.assertIn("VERDICT a3: PASS (3/3 chained, need 3;", text)
 
     def test_no_rows_fail(self):
         self.assertFalse(s.table("lsq", [], 1, [1])[1])
@@ -320,6 +384,33 @@ class Table(unittest.TestCase):
             self.assertEqual(s.main(["table", "--arm", "lsq", "--seeds", "3", "--min-chains", "0", out]), 1)
             self.assertEqual(s.main(["table", "--arm", "lsq", "--seeds", "3", "--min-chains", "2", out]), 1)
             self.assertEqual(s.main(["table", "--arm", "lsq", "--seeds", "2", "--min-chains", "1", out]), 1)
+            # The lead gate: a negative threshold is refused; above the row's
+            # 2400 ms lower bound, the seed no longer passes.
+            self.assertEqual(s.main(["table", "--arm", "lsq", "--seeds", "3", "--min-chains", "1",
+                                     "--min-lead-ms", "-1", out]), 1)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(s.main(["table", "--arm", "lsq", "--seeds", "3", "--min-chains", "1",
+                                     "--min-lead-ms", "2400", out]), 1)
+        # The failure names the gate that failed, not only the chain (review m3).
+        self.assertIn("DEMO CHECK FAILED: [lsq] too few seeds passed "
+                      "(chained with lead lower bound > 2400 ms)", err.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(s.main(["table", "--arm", "lsq", "--seeds", "3", "--min-chains", "1",
+                                     "--min-lead-ms", "2399", out]), 0)
+        # The same row labelled a3: `predictive` is not an a3 chain, and an
+        # ungated arm's failure names only the chain.
+        out_a3 = os.path.join(d, "rows-a3.tsv")
+        with open(out) as f, open(out_a3, "w") as g:
+            for line in f:
+                cells = line.split("\t")
+                if cells[0] != "seed":
+                    cells[1] = "a3"
+                g.write("\t".join(cells))
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(s.main(["table", "--arm", "a3", "--seeds", "3", "--min-chains", "1", out_a3]), 1)
+        self.assertIn("DEMO CHECK FAILED: [a3] too few seeds passed (chained)", err.getvalue())
         with open(out, "a") as f:
             f.write("1\tlsq\tpredictive\n")
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):

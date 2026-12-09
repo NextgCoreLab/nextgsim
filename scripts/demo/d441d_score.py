@@ -15,12 +15,19 @@ ngap/task.rs; nextgcore amfd).
         reason. With --ue, the episode's window (--window-ms, 120 s) starts at
         the UE's `Simulated motion started` line: a HandoverNotify after it
         does not count (decision Q4).
-    d441d_score.py table --arm lsq --seeds 1-24 --min-chains 22 ROWS.tsv
-        The per-arm summary (median and p10 of the lead's bounds, ping-pongs,
-        returns, failures, fallbacks, stranded, exhausted) as Markdown. Exit 1
-        when fewer than --min-chains seeds held the chain, when a planned seed
-        has no row, when a seed has two rows or a row is not planned, or when
-        a row is malformed.
+    d441d_score.py table --arm lsq --seeds 1-24 --min-chains 22 [--min-lead-ms 250] ROWS.tsv
+        The per-arm summary (median and p10 of the lead's bounds, how many
+        seeds led A3 by more than --min-lead-ms, ping-pongs, returns,
+        failures, fallbacks, stranded, exhausted) as Markdown. Exit 1 when
+        fewer than --min-chains seeds passed, when a planned seed has no row,
+        when a seed has two rows or a row is not planned, or when a row is
+        malformed.
+
+A seed passes when its outcome is the arm's chained one (below). For lsq and
+onnx it must also lead A3: the lead's lower bound above --min-lead-ms (default
+250 ms, d441d-check.sh's D441D_A3_SLACK_MS, the slack the a3 arm validates the
+replica with). A predictive chain that fired after A3, or within the replica's
+own uncertainty of it, is scored and shown, but it does not pass.
 
 Outcomes, per arm:
   lsq, onnx  predictive (the predictor's chain held), fallback (A3 moved the
@@ -232,6 +239,20 @@ def score(arm, seed, west, east, amf, pingpong_ms, a3_slack_ms, ue=None, window_
 
 
 CHAINED = {"lsq": {"predictive"}, "onnx": {"predictive"}, "a3": {"a3"}, "off": {"a3"}}
+# The lead gate of lsq and onnx (nextgsim#467): "earlier than A3" by more
+# than the replica's slack (d441d-check.sh D441D_A3_SLACK_MS).
+MIN_LEAD_MS = 250
+LEAD_GATED = ("lsq", "onnx")
+
+
+def passes(arm, row, min_lead_ms=MIN_LEAD_MS):
+    """Whether a row counts toward the arm's verdict: the chained outcome, and
+    for lsq and onnx a lead lower bound above min_lead_ms."""
+    if row["outcome"] not in CHAINED[arm]:
+        return False
+    if arm not in LEAD_GATED:
+        return True
+    return row["lead_lo_ms"] != "-" and int(row["lead_lo_ms"]) > min_lead_ms
 
 
 def p10(values):
@@ -248,17 +269,20 @@ def parse_seeds(spec):
     return [int(s) for s in re.split(r"[\s,]+", spec.strip()) if s]
 
 
-def table(arm, rows, min_chains, seeds):
+def table(arm, rows, min_chains, seeds, min_lead_ms=MIN_LEAD_MS):
     """Markdown summary of one arm, and whether it passes.
 
     Every planned seed needs exactly one row, and no row may be unplanned: a
-    seed that never ran must not pass as a short table."""
+    seed that never ran must not pass as a short table. min_chains counts the
+    rows that pass (see `passes`): for lsq and onnx, chained and leading A3 by
+    more than min_lead_ms."""
     n = len(rows)
     got = [int(r["seed"]) for r in rows]
     missing = sorted(set(seeds) - set(got))
     dupes = sorted({s for s in got if got.count(s) > 1})
     extra = sorted(set(got) - set(seeds))
     chained = sum(1 for r in rows if r["outcome"] in CHAINED[arm])
+    passed = sum(1 for r in rows if passes(arm, r, min_lead_ms))
     los = [int(r["lead_lo_ms"]) for r in rows if r["lead_lo_ms"] != "-"]
     his = [int(r["lead_hi_ms"]) for r in rows if r["lead_hi_ms"] != "-"]
 
@@ -270,11 +294,12 @@ def table(arm, rows, min_chains, seeds):
     outcomes = {}
     for r in rows:
         outcomes[r["outcome"]] = outcomes.get(r["outcome"], 0) + 1
+    gated = f"{passed}/{n}" if arm in LEAD_GATED else "-"
     lines = [
-        f"| arm | seeds | chain held | lead lower bound: median / p10 (ms) | lead upper bound: median (ms) "
-        f"| ping-pongs | returns | failures | A3 fallbacks | stranded | exhausted |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
-        f"| {arm} | {n} | {chained} | {stat(los, statistics.median_low)} / {stat(los, p10)} "
+        f"| arm | seeds | chain held | lead lower bound: median / p10 (ms) | lead lower bound > {min_lead_ms} ms "
+        f"| lead upper bound: median (ms) | ping-pongs | returns | failures | A3 fallbacks | stranded | exhausted |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        f"| {arm} | {n} | {chained} | {stat(los, statistics.median_low)} / {stat(los, p10)} | {gated} "
         f"| {stat(his, statistics.median_low)} | {total['pingpong']} | {total['returns']} "
         f"| {total['failures']} | {total['fallbacks']} | {total['stranded']} | {total['exhausted']} |",
         "",
@@ -283,11 +308,15 @@ def table(arm, rows, min_chains, seeds):
     positive = sum(1 for v in los if v > 0)
     if los:
         lines.append(f"lead lower bound positive on {positive}/{len(los)} scored seeds")
+    if arm in LEAD_GATED:
+        lines.append(f"lead lower bound > {min_lead_ms} ms on {passed}/{n} seeds (chained ones only)")
     plan_ok = not (missing or dupes or extra)
     if not plan_ok:
         lines.append(f"seed plan broken: missing {missing}, duplicated {dupes}, unplanned {extra}")
-    ok = plan_ok and n > 0 and chained >= min_chains
-    lines.append(f"VERDICT {arm}: {'PASS' if ok else 'FAIL'} ({chained}/{n} chained, need {min_chains};"
+    ok = plan_ok and n > 0 and passed >= min_chains
+    held = (f"{passed}/{n} chained with lead lower bound > {min_lead_ms} ms" if arm in LEAD_GATED
+            else f"{passed}/{n} chained")
+    lines.append(f"VERDICT {arm}: {'PASS' if ok else 'FAIL'} ({held}, need {min_chains};"
                  f" {len(seeds)} seed(s) planned)")
     return "\n".join(lines), ok
 
@@ -324,6 +353,8 @@ def main(argv):
     t.add_argument("--arm", required=True, choices=sorted(CHAINED))
     t.add_argument("--min-chains", required=True, type=int)
     t.add_argument("--seeds", required=True, help='the planned seeds, "A-B" or a list')
+    t.add_argument("--min-lead-ms", type=int, default=MIN_LEAD_MS,
+                   help="lsq/onnx: a passing seed's lead lower bound must exceed this (ms)")
     t.add_argument("rows")
     a = ap.parse_args(argv)
     if a.cmd == "score":
@@ -350,10 +381,15 @@ def main(argv):
     if not seeds or not 1 <= a.min_chains <= len(seeds):
         print(f"DEMO CHECK FAILED: --min-chains {a.min_chains} outside 1..{len(seeds)}", file=sys.stderr)
         return 1
-    text, ok = table(a.arm, rows, a.min_chains, seeds)
+    if a.min_lead_ms < 0:
+        print(f"DEMO CHECK FAILED: --min-lead-ms {a.min_lead_ms} is negative", file=sys.stderr)
+        return 1
+    text, ok = table(a.arm, rows, a.min_chains, seeds, a.min_lead_ms)
     print(text)
     if not ok:
-        print(f"DEMO CHECK FAILED: [{a.arm}] too few seeds held the chain", file=sys.stderr)
+        rule = (f"chained with lead lower bound > {a.min_lead_ms} ms" if a.arm in LEAD_GATED
+                else "chained")
+        print(f"DEMO CHECK FAILED: [{a.arm}] too few seeds passed ({rule})", file=sys.stderr)
     return 0 if ok else 1
 
 
