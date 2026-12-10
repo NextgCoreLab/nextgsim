@@ -11,161 +11,600 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
-### Added
-- SLPP sidelink positioning (TS 38.355, nextgcore #557). The new `nextgsim-slpp` crate is generated
-  from the verbatim TS 38.355 V19.2.0 ASN.1, and the UE's SLPP endpoint (`nas/slpp.rs`) answers
-  the LMF over UL/DL NAS TRANSPORT payload container type 12 (TS 24.501 §9.11.3.40). It handles
-  SL-RTT capability transfer, assistance data, location information transfer, errors and aborts,
-  as well as sequence numbers and acknowledgements per location session (the LCS correlation id,
-  forgotten after 10 minutes idle, TS 38.355 §4.3.2). The UE never requests acknowledgements or
-  retransmits, a stated deviation from §4.3.4. The ranging task now reports SL-RTT
-  measurements. The simulator-defined sidelink ranging report has been removed from LPP's EPDU,
-  so LPP no longer carries any simulator-defined payload.
-- Releases publish the `nextgsim-nr-gnb`, `nextgsim-nr-ue`, `nextgsim-lte-enb` and
-  `nextgsim-lte-ue` images to Docker Hub (nextgcore #420). On a version tag, `release.yml`
-  pushes every image in `docker/release-images.json` as `<namespace>/<image>:<version>`, then
-  moves `latest` once every versioned push has succeeded. Publishing needs the
-  `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets, and is skipped with a notice
-  without them. A CI check fails when a binary, Dockerfile or deployed image is missing from the
-  list. See `docs/ci-and-release.md`, "Docker Hub images".
-- `nextgsim-sbi-client` speaks `https://` toward the NRF (nextgcore #1617): HTTP/2 over TLS
-  (ALPN `h2`) with the deployment's CA as the only trust anchor (never public roots), a client
-  certificate, and a server-name override that applies only to the NRF's own authority. The
-  settings come from the variables nextgcore's NFs read: `NEXTGCORE_NRF_TLS_CA` (else
-  `NEXTGCORE_SBI_TLS_CA`, else `/etc/nextgcore/tls/ca.crt`), `NEXTGCORE_NRF_TLS_CLIENT_CERT` /
-  `_KEY` (else the `NEXTGCORE_SBI_TLS_CLIENT_*` pair) and `NEXTGCORE_NRF_TLS_SERVER_NAME`. Half a
-  client pair fails every `https` call before anything is dialled. Every NRF consumer uses them:
-  the D441A gNB congestion exporter, the D447A NKEF discovery, the D445A FL AF, the D443A EAS
-  sidecar and UE EEC, and `sbi-roundtrip`. `http://` (h2c) is unchanged; an `https://` URI on a
-  client without TLS settings is refused.
+## [0.2.0] — 2026-12-10
 
-## [0.2.0] — Unreleased (draft for operator review)
-
-Draft built from the PRs merged into `main` since the 0.1.0 tag (2026-07-02), cross-checked
-against `git log 0.1.0..main`. Every bullet cites its PR; the operator reviews this section
-before the tag. The validation line is filled from the release run, not carried over.
+Entries end with their 3GPP clause, where one applies, then `#issue → PR #n` (`PR #n` alone when
+there was no issue). `NextgCoreLab/nextgcore#n` is an issue or PR in the core repository.
 
 ### Highlights
+- **Thirteen working AI-native and 6G demos** (program anchor #458). Twelve drive real 3GPP core
+  procedures against nextgcore; D444C is a crate-level codec comparison. All are off by default and
+  have a scripted check and a page in the book. Ten are behind a `demo-*` feature, and eleven have
+  revert arms that must fail. See [Demos](#demos-feature-gated-off-by-default).
 - **A real LTE RAN.** New crates `nextgsim-enb`, `nextgsim-lte-ue`, `nextgsim-lte-rrc`,
-  `nextgsim-eps-nas` and `nextgsim-s1ap`: an eNB that completes S1 Setup, E-UTRA RRC, EPS NAS
+  `nextgsim-eps-nas` and `nextgsim-s1ap` provide an eNB that completes S1 Setup, E-UTRA RRC, EPS NAS
   attach with AS security, and an LTE user plane over PDCP/RLC UM and S1-U GTP-U into a UE TUN
-  (#221, #225, #236, #239), with container images and a ping self-test (#240).
-- **ASN.1 from NextgCoreLab/asn1-codegen.** The ASN.1 compiler and codecs are consumed from
-  asn1-codegen v0.1.0 and the vendored `vendor/asn1-*` copies are gone (#263).
-- **Paging and Service Request.** PCCH paging end to end (#100), paging occasion from a shared
-  frame clock (#130), and a Service Request from CM-IDLE per TS 24.501 §4.4.6 that answers a page
-  (#259), holding the triggering uplink packet until the user plane is back (#274); Service
-  Request ngKSI/service-type half-octet order and Notification access type (#261).
-- **RACS on the RAN side**: capability cache, UE Radio Capability ID Mapping and Info Indication,
-  the 5GMM RACS bit (#249, #251, #255).
-- **Restart and recovery** for the EKS runs: hostname peers, AMF reconnect with re-NG-Setup
-  (#289), a gNB restarted at a new IP is adopted (#294), `Recreate` strategy for gNB/UE
-  Deployments (#291).
+  (PR #221, PR #225, PR #236, PR #239), with container images and a ping self-test (PR #240). Later
+  additions are dedicated EPS bearers (PR #407), S1 paging to a SERVICE REQUEST (PR #354), tracking
+  area updating (PR #423) and detach in both directions (PR #308, PR #373).
+- **N2 handover end to end, under AS security.** Inter-gNB N2 handover can be driven and completes
+  (PR #355). Target keys, the UE's NH chain and the DRB re-key are handled (PR #396). T304 expiry
+  reverts to the source keys (PR #415), and TNGRELOCoverall and HANDOVER CANCEL follow TS 38.413
+  (PR #560, PR #573).
+- **AS security on, end to end.** SRB1 PDCP protection works both ways, and re-establishment works
+  under NEA2 (PR #373). A re-establishment changes nothing until its Complete verifies (PR #412,
+  PR #418, PR #422).
+- **5GMM and 5GSM abnormal cases** from TS 24.501 §5.5, §5.6, §6 and §7.5, covering Service Request,
+  registration, de-registration, 5GSM retransmission and message errors (PR #331 to PR #611, under
+  UE).
+- **ASN.1 from NextgCoreLab/asn1-codegen.** The ASN.1 compiler and codecs come from asn1-codegen
+  v0.1.0, and the vendored `vendor/asn1-*` copies are gone (PR #263).
+- **Paging and Service Request.** PCCH paging works end to end (PR #100), with the paging occasion
+  taken from a shared frame clock (PR #130). A Service Request from CM-IDLE follows TS 24.501 §4.4.6
+  and answers a page (PR #259), holding the triggering uplink packet until the user plane is back
+  (PR #274). Service Request ngKSI/service-type half-octet order and the Notification access type
+  are fixed (PR #261). Paging is acted on only from the camped cell (PR #518, PR #563).
+- **RACS on the RAN side:** a capability cache, UE Radio Capability ID Mapping and Info Indication,
+  and the 5GMM RACS bit (PR #249, PR #251, PR #255).
+- **Restart and recovery:**
+  - hostname peers, plus AMF reconnect with re-NG-Setup (PR #289);
+  - a gNB restarted at a new IP is adopted (PR #294), and one restarted in place is detected
+    (PR #370);
+  - an AMF restarted at the same address is reconnected (PR #393), and a kernel SCTP peer restart
+    tears the association down (PR #431);
+  - a `Recreate` strategy for the gNB and UE Deployments (PR #291).
+- **Images and SBI.** The four RAN images are published to Docker Hub (PR #429). A feature-gated
+  SBI client provides fail-closed NRF OAuth2 (PR #501) and https toward the NRF (PR #582).
+- **SLPP sidelink positioning** replaces the simulator-defined LPP EPDU report (PR #592).
+- **The whole workspace passes `clippy -D warnings`** in CI, including every feature-gated
+  invocation CI runs (PR #547, PR #579, PR #631).
 
 ### LTE (eNB, LTE UE, EPS NAS, S1AP)
-- Generated S1AP codec and S1 Setup (#221); E-UTRA RRC connection and NAS relay over RLS (#225);
-  EPS NAS attach, AS security and Initial Context Setup (#236); SRB2, DRBs on PDCP/RLC UM, S1-U
-  GTP-U and the UE TUN (#239); `Dockerfile.enb-local` / `Dockerfile.lte-ue-local`, env overrides
-  and a ping self-test (#240). Tracked as nextgsim #186.
+- The first LTE work, tracked as #186:
+  - a generated S1AP codec and S1 Setup (TS 36.413 §8.7.3; PR #221);
+  - the E-UTRA RRC connection and NAS relay over RLS (TS 36.331, TS 24.301; PR #225);
+  - EPS NAS attach, AS security and Initial Context Setup (TS 24.301, TS 33.401; #237, #238 →
+    PR #236);
+  - SRB2, DRBs on PDCP/RLC UM, S1-U GTP-U and the UE TUN (TS 36.323, TS 36.322, TS 29.281;
+    PR #239);
+  - `Dockerfile.enb-local` and `Dockerfile.lte-ue-local`, env overrides and a ping self-test
+    (PR #240).
+- EMM-IDLE uplink:
+  - a SERVICE REQUEST for uplink data, and re-attach after SERVICE REJECT `#9`, `#10` or `#40`
+    (TS 24.301 §8.2.25; #300 → PR #307);
+  - the uplink that starts a service request from RRC_IDLE is held (TS 24.301 §5.6.1.6; #435 →
+    PR #437);
+  - uplink NAS is ciphered once a SERVICE REQUEST's bearers are up (TS 24.301 §4.4.2.3; #318 →
+    PR #326).
+- S1 PAGING leads to RRC Paging, then to a SERVICE REQUEST (TS 36.413 §8.5, TS 36.331 §5.3.2.2;
+  #351 → PR #354). The eNB releases on user inactivity with UE CONTEXT RELEASE REQUEST, cause
+  user-inactivity (TS 36.413 §8.3.2, TS 23.401 §5.3.5; #350 → PR #353).
+- Detach:
+  - a network-initiated DETACH REQUEST is handled, and "re-attach required" re-attaches
+    (TS 24.301 §5.5.2.3; #301 → PR #308);
+  - UE-initiated detach on command, with `lte-ue detach`, `lte-ue-detach` and `nr-ue-deregister`
+    (TS 24.301 §5.5.2.2; #365 → PR #373, the content of PR #369).
+- Bearers:
+  - dedicated EPS bearers (TS 24.301 §6.4.2, TS 24.008 §10.5.6.12; #283 → PR #407);
+  - a TFT clash with the default bearer re-attaches, and deleted filters go to the network
+    (TS 24.301 §6.4.2.4 d); #408 → PR #417);
+  - bearer-modify and bearer-release control commands (TS 24.301 §6.5.4; #434 → PR #436).
+- Tracking area updating and the EPS bearer context status (TS 24.301; #356 → PR #423). A TAU that
+  answers paging is mt-Access, and T3412 extended is read from the ATTACH ACCEPT (PR #425).
+- An undecodable EMM or ESM message is answered with STATUS `#96` (TS 24.301 §7.5.1; #382 →
+  PR #400).
+- The EPC bring-up test sets the upfd/sgwud PFCP peer allowlists (#357 → PR #358).
 
 ### ASN.1 codecs
-- Consumed from NextgCoreLab/asn1-codegen v0.1.0, `vendor/asn1-*` dropped (#263).
-- Fixes made before the move upstream: CHOICE extension-arm encoding (#181), ENUMERATED extension
-  additions (#216), opt-in skipping of unknown IEs with criticality (#217), SEQUENCE OF SIZE
-  (#215), empty extension-set entries (#219), fragment lengths of 16K and over (#223), variable-size
-  BIT/OCTET STRING alignment (#227), extensible INTEGER past the root (#235), mixed range+value
-  constraint bounds (#242), character-string alignment (#247), SEQUENCE extension additions (#256).
-- Generated NRPPa codec answering the three positioning procedures (#195); Rel-19 RRC ASN.1
-  vendored (#184); residual hand-rolled RRC PDUs turned into UPER (#146); property-based codec
-  round trips with proptest (#109).
+- Consumed from NextgCoreLab/asn1-codegen v0.1.0, and `vendor/asn1-*` dropped (PR #263).
+- Fixes made before the move upstream:
+  - CHOICE extension-arm encoding (#117 → PR #181);
+  - ENUMERATED extension additions (#213 → PR #216);
+  - opt-in skipping of unknown IEs by criticality (TS 38.413 §10.3.4; #214 → PR #217);
+  - SEQUENCE OF SIZE (#212 → PR #215);
+  - empty extension-set entries (#218 → PR #219);
+  - fragment lengths of 16K and over (X.691 §11.9.3.8; #222 → PR #223);
+  - variable-size BIT/OCTET STRING alignment (#226 → PR #227);
+  - extensible INTEGER past the root (#231 → PR #235);
+  - mixed range+value constraint bounds (#241 → PR #242);
+  - character-string alignment (#246 → PR #247);
+  - SEQUENCE extension additions (#253 → PR #256).
+- Other codec work:
+  - a generated NRPPa codec that answers the three positioning procedures (TS 38.455; #45 →
+    PR #195);
+  - the Rel-19 RRC ASN.1, vendored (TS 38.331; #105 → PR #184);
+  - the remaining hand-rolled RRC PDUs turned into UPER (#107 → PR #146);
+  - property-based codec round trips with proptest (#23 → PR #109).
 
 ### gNB
-- NGAP: UE Context Modification with AS re-keying (#67), Error Indication handling (#69),
-  Overload Start/Stop (#70), AMF Status Indication (#71), AMF Configuration Update (#72), RAN
-  Configuration Update (#73, #145), slice-aware AMF selection (#74), GUAMI/AMF-set and multi-TNLA
-  (#75), guard timers (#92), PDU Session Resource Notify (#144), MBS session procedures (#187,
-  #194), TS 38.413 §10.3.4 criticality handling (#245, #269), message-level NAS-PDU of the Setup
-  Request delivered after the DRB (#298).
-- GTP-U Error Indication, Recovery counter and N3 path supervision (#90); purge a restarted GTP-U
-  peer's tunnels (#178).
-- RedCap restriction set and the 20 MHz ceiling (#63, #179, #193); SIB19 and NTN timing advance
-  (#189); MIB/SIB1 on BCCH (#108); measConfig from the generated codec (#182); QoS flows to DRBs
-  with SDAP (#183); AS keys handed to RRC before the SecurityModeCommand (#287).
-- CLI: the gNB converges on the registering CliServer so `nr-cli` reaches it (#198); `ue-list`
-  and `ue-suspend` work on real UEs (#200).
+- NGAP (TS 38.413):
+  - UE Context Modification with AS re-keying (§8.3.4; #40 → PR #67);
+  - Error Indication handling (§8.7.5; #42 → PR #69);
+  - for #41:
+    - Overload Start/Stop (§8.7.7; PR #70);
+    - AMF Status Indication (§8.7.6; PR #71);
+    - AMF Configuration Update (§8.7.3; PR #72);
+    - RAN Configuration Update (§8.7.2; PR #73, PR #145);
+    - slice-aware AMF selection (TS 23.501 §5.15.5.2.1; PR #74);
+    - GUAMI/AMF-set with multi-TNLA (TS 38.412 §7; PR #75);
+  - guard timers (#42 → PR #92);
+  - PDU Session Resource Notify (#98 → PR #144);
+  - MBS session procedures (#185 → PR #187, #188 → PR #194);
+  - criticality handling (§10.3.4; #244 → PR #245, #268 → PR #269);
+  - the Setup Request's message-level NAS-PDU delivered after the DRB (#297 → PR #298).
+- NG Setup and AMF loss:
+  - NG Setup is retried after a failure without Time to Wait, or with no response (TS 38.413
+    §8.7.1.4; #312 → PR #328);
+  - a late NG Setup Failure's Time to Wait defers the pending retry (TS 38.413 §8.7.1.3; PR #366);
+  - while no AMF is ready the cell is barred, and an unroutable Initial UE's RRC connection is
+    released (TS 38.304 §5.3.1, TS 38.413 §8.7.7; #336 → PR #392);
+  - each UE's GTP-U tunnels are released when the AMF association goes down (#310 → PR #327).
+- User-inactivity release after `inactivity_timer_secs` without user-plane traffic (TS 23.502
+  §4.2.6, TS 38.413 §8.3.2; #352 → PR #404).
+- RRC re-establishment (TS 38.331 §5.3.7.4 to §5.3.7.6, TS 33.501 §6.11):
+  - a re-establishment heard under a new RLS id is rebound to its context (#397 → PR #401);
+  - the new id is bound only on the verified Complete (#406 → PR #412);
+  - nothing changes until the Complete verifies (#414 → PR #418);
+  - DL-DCCH waits for a pending Complete (#421 → PR #422).
+- GTP-U Error Indication, the Recovery counter and N3 path supervision (TS 29.281 §7.3.1; #43 →
+  PR #90). A restarted GTP-U peer's tunnels are purged (TS 38.413 §8.3.5; #91 → PR #178).
+- Cell configuration and RRC:
+  - the RedCap restriction set and the 20 MHz ceiling (TS 38.331 §6.3.3; #57 → PR #63, #164 →
+    PR #179, #57 → PR #193);
+  - SIB19 and NTN timing advance (TS 38.331; #56 → PR #189);
+  - MIB/SIB1 on BCCH (TS 38.331 §5.2.1; #21 → PR #108);
+  - measConfig from the generated codec (TS 38.331; #170 → PR #182);
+  - QoS flows to DRBs with SDAP (TS 37.324 §6.2.2; #44 → PR #183);
+  - AS keys handed to RRC before the SecurityModeCommand (#284 → PR #287).
+- The initial NAS travels in RRCSetupComplete. The gNB's raw-NAS DCCH leniency is behind a
+  strict-RRC flag (TS 38.331 §5.3.3; #30 → PR #124).
+- The cell-load window counts downlink RLC PDU octets (#455 → PR #493).
+- A cell's broadcast is logged on first sight and on change. Per-packet lines are at TRACE (#602 →
+  PR #612).
+- The RLS wire coordinate `Vector3` is renamed `SimCoord`, distinct from the float
+  `nextgsim_common::Vector3`. The wire format is unchanged (#26 → PR #64).
+- The k8s wait-amf `nc` probe is bounded with `-w 2` (#569 → PR #571).
+- CLI: the gNB converges on the registering CliServer, so `nr-cli` reaches it (#197 → PR #198).
+  `ue-list` and `ue-suspend` work on real UEs (#199 → PR #200).
 
 ### UE
-- 5GMM: network-initiated de-registration (#60, #273, #282), SUCI reuse under T3519 (#61), PDU
-  session status and Uplink data status (#93), Annex C.1 non-volatile storage (#94), UE STATE
-  INDICATION and Payload container (#95), Configuration Update Command (#102), radio capability
-  ID in the REGISTRATION REQUEST (#121), UUAA-MM container (#125), KgNB from the SMComplete COUNT
-  (#204), an integrity-protected Registration Request from 5GMM-IDLE (#260), T3510 expiry releases
-  the NAS connection (#279), loss of identity at the network releases sessions before
-  re-registering (#296).
-- URSP rule evaluation (#96) and uplink traffic classification for it (#131).
-- RRC: library RrcTask driven by the UE binary with T300 (#76, #77), PLMN selection from the live
-  report (#78, #134), idle-mode reselection parameters and limited service (#143), measurements
-  A6/B1/B2 and leaving conditions (#114, #115, #116, #118), re-establishment shortMAC-I check
-  (#119), RRC_INACTIVE and authenticated resume (#149, #202), T300/T301/T311/T319 from the
-  broadcast (#177), T310 (#175), T304 (#172), guard-timer ticking (#159), DCCH/CCCH dispatch on
-  the decoded message (#152), cell reselection after radio link failure (#276).
-- CLI: `status` reports the real CM state (#281); `deregister` sends a UE-originated
-  DEREGISTRATION REQUEST (#271).
+- 5GMM:
+  - network-initiated de-registration (TS 24.501 §5.5.2.3.2; #36 → PR #60, #265 → PR #273,
+    #272 → PR #282);
+  - SUCI reuse under T3519 (TS 24.501 §5.4.3.3, TS 33.501 §6.12.4; #52 → PR #61);
+  - PDU session status and Uplink data status (TS 24.501 §5.6.1.4.2 a); #51 → PR #93);
+  - Annex C.1 non-volatile storage (#53 → PR #94);
+  - UE STATE INDICATION and the Payload container (#48 → PR #95);
+  - the Configuration Update Command (#19 → PR #102);
+  - the radio capability ID in the REGISTRATION REQUEST (TS 24.501 §8.2.6; #101 → PR #121);
+  - the UUAA-MM container (TS 24.501 §9.11.3.40; #58 → PR #125);
+  - KgNB from the SMComplete COUNT (TS 33.501 §6.2; #203 → PR #204);
+  - an integrity-protected Registration Request from 5GMM-IDLE (TS 24.501 §4.4.6; #258 → PR #260);
+  - T3510 expiry releases the NAS connection (#275 → PR #279);
+  - loss of identity at the network releases the sessions before re-registering (#295 → PR #296).
+- Service Request (TS 24.501 §5.6.1):
+  - a SERVICE REJECT does not mark the user plane as restored (§5.6.1.5; #313 → PR #331);
+  - a SERVICE REJECT is handled cause by cause, and forbidden TAIs reach cell selection
+    (§5.6.1.5; #322 → PR #373, the content of PR #361);
+  - the request is aborted on release or registration, one per procedure (§5.6.1.2; #316, #317 →
+    PR #332);
+  - T3517 expiry counts the attempts, starts T3525 and releases locally (§5.6.1.7 a); #323 →
+    PR #385);
+  - held uplink retries a request that a release aborted, a bounded number of times (§5.6.1.7 l);
+    #344 → PR #388).
+- Registration (TS 24.501 §5.5.1):
+  - a failed mobility or periodic registration update keeps the UE registered (§5.5.1.3.7; #277 →
+    PR #373, the content of PR #333);
+  - the fifth failed initial registration deletes the registration context (§5.5.1.2.7; #343 →
+    PR #390);
+  - a registration update from 5GMM-IDLE carries the PDU session status IE (§5.5.1.3.2; #334 →
+    PR #387);
+  - a cell change starts a mobility update only when one is due (§5.5.1.3.2 a); #372 → PR #391).
+- De-registration:
+  - from 5GMM-IDLE it is sent integrity protected, not ciphered (TS 24.501 §4.4.6, §4.4.4.3 f),
+    TS 33.501 §6.4.6; #600 → PR #604);
+  - it is aborted on a release or a lower-layer failure before the Accept (TS 24.501 §5.5.2.2.6 a);
+    #606 → PR #611).
+- Message errors (TS 24.501 §7.5):
+  - a 5GMM message with a bad mandatory IE is answered with 5GMM STATUS `#96` (§7.5.1; #381 →
+    PR #384);
+  - a bad ESTABLISHMENT ACCEPT gets RELEASE REQUEST `#96`, and a bad RELEASE COMMAND gets RELEASE
+    COMPLETE `#96` (§7.5.3 a), c); #383 → PR #386).
+- 5GSM:
+  - a configured PDU session is requested again after a back-off (TS 24.501 §6.2.7; #379 →
+    PR #380);
+  - each PDU session keeps its own user-plane state, so uplink in CM-CONNECTED asks for the
+    session that has none (TS 24.501 §5.6.1.1; #601 → PR #607);
+  - a 5GSM retransmission waits for a NAS signalling connection: only when there is none, never
+    for an emergency request, a bounded number of times, and it is flushed on the Service Accept
+    (TS 24.501 §6.4.1.6 a), §6.4.1.2; #409 → PR #420, PR #424, PR #426, PR #428);
+  - Session-AMBR changes are reported above NAS (TS 24.501 §6.3.2.2; #454 → PR #494, PR #496);
+  - the Session-AMBR unit table is read in decimal, so 1 Mbps is 1000 Kbps (TS 24.501; #515 →
+    PR #559).
+- MINT (TR 23.761): the secondary subscriptions' SM orchestrators are ticked (TS 24.501 §6.4.1.6;
+  #409 → PR #413). Each subscription runs as its own UE instance (TS 23.501 §5.38; #419 → PR #427).
+- URSP rule evaluation (#47 → PR #96), and uplink traffic classification for it (TS 24.526 §5.2;
+  #97 → PR #131).
+- RRC:
+  - the library RrcTask, driven by the UE binary with T300 (TS 38.331 §5.3.3; #30 → PR #76,
+    PR #77);
+  - PLMN selection from the live report (TS 23.122 §4.4.3; #49 → PR #78, PR #134);
+  - idle-mode reselection parameters and limited service (TS 38.304 §5.2.4.1; #50 → PR #143);
+  - measurements A6, B1 and B2, with leaving conditions (TS 38.331 §5.5.4; #20 → PR #114, #111 →
+    PR #115, #112 → PR #116, #113 → PR #118);
+  - the re-establishment shortMAC-I check (TS 33.501 §6.11; #37 → PR #119);
+  - RRC_INACTIVE and authenticated resume (TS 38.300 §9.2.2.2; #38 → PR #149, #201 → PR #202);
+  - T300, T301, T311 and T319 taken from the broadcast (TS 38.331 §7.1.1; #176 → PR #177);
+  - T310 (#168 → PR #175) and T304 (#167 → PR #172);
+  - guard timers that tick (#158 → PR #159);
+  - DCCH/CCCH dispatch on the decoded message (#151 → PR #152);
+  - cell reselection after a radio link failure (PR #276);
+  - after an RLF the UE re-establishes on the cell selected under T311 (TS 38.331 §5.3.7.3; #264 →
+    PR #349), and waits for that cell's SIB1 (PR #373, the content of PR #368).
+- Idle mode and paging:
+  - PCCH paging is acted on only from the camped cell (TS 38.304 §5.2.5; #514 → PR #518), and not
+    while camped on an acceptable cell (TS 38.304 §5.2.8, TS 24.501 §5.2.3.2.4; #521 → PR #563);
+  - cell suitability counts the registered and equivalent PLMNs, and S is applied to acceptable
+    cells (TS 38.304 §4.5; #567 → PR #575);
+  - the paging-occasion check reads one pinned SFN (#171 → PR #174), and its test waits on the
+    schedule that `handle_paging` used (#299 → PR #303).
+- RLS:
+  - a gNB restarted in place is detected by its heartbeat-ack incarnation (#337 → PR #370);
+  - a HeartbeatAck creates a cell only from a searched address, and the number of cells is capped
+    (#345 → PR #389);
+  - the "PDU from unknown source" warn set is bounded (#314 → PR #339).
+- NAS codec: the SLAR/C2AR bit order is settled as MSB-first, from the vendored TS 24.501 (#126 →
+  PR #180). Spec-derived wire goldens cover the PSI bitmaps (TS 24.501; PR #360).
+- Fixes from the first cluster runs (PR #83):
+  - cell ID 0 is selectable;
+  - non-IP `gnb_search_list` entries are rejected;
+  - 5G-AKA success is logged;
+  - the gNB/UE k8s manifests deploy on a real cluster.
+- Config and CLI:
+  - `tun_name` is a prefix; the shipped configs set `uesimtun`, and the app logs the real interface
+    (#432 → PR #433);
+  - `nr-cli` no longer talks to a dead instance after a container restart (#320 → PR #346);
+  - `status` reports the real CM state (#270 → PR #281);
+  - `deregister` sends a UE-originated DEREGISTRATION REQUEST (#266 → PR #271).
+- A configured PDU session that the network released by synchronisation is requested again. The
+  release comes from the PDU session status IE in a REGISTRATION ACCEPT, SERVICE ACCEPT or SERVICE
+  REJECT, or from a MODIFICATION REJECT `#43`. The back-off doubles for each short-lived cycle, up
+  to 64 s. `UeConfig::reestablish_configured_sessions`, on by default, turns this off
+  (TS 24.501 §5.5.1.3.4, §5.6.1.4.1, §5.6.1.5, §6.4.2.5 b); #608 → PR #630).
+- RRC tells NAS when each PDU session's user-plane resources are established or released. For a
+  session RRC has reported, that report decides; the Service Accept and Registration Accept
+  inference covers only the other sessions. A PDU SESSION RESOURCE RELEASE COMMAND also releases the
+  session's DRBs over Uu (TS 24.501 §5.6.1.1 NOTE 1, TS 38.331 §5.3.5.6.5, TS 38.413 §8.2.2.2; #605
+  → PR #641).
+- De-registration abnormal cases: a collision (d), a CONFIGURATION UPDATE COMMAND (e) or a TAI
+  change (f) during the procedure, and T3519/SUCI handling on the Accept
+  (TS 24.501 §5.5.2.2.6, §5.5.2.2.2; #610 → PR #634).
 
 ### Mobility
-- Inter-gNB handover with re-keying (#150), conditional handover armed from the gNB and driven
-  end to end (#161, #163, #166), handover arrival reported to the AMF (#157, #173).
+- Inter-gNB handover with re-keying (#39 → PR #150). Conditional handover is armed from the gNB and
+  driven end to end (#160 → PR #161, #162 → PR #163, #165 → PR #166). Handover arrival is reported
+  to the AMF (#156 → PR #157, #169 → PR #173).
+- N2 handover:
+  - it can be driven between gNBs and completes end to end (TS 38.331 §5.5.4.4, TS 38.413
+    §9.3.1.21; #324 → PR #355);
+  - under AS security it handles target keys, the UE's NH chain and the DRB re-key (TS 38.413
+    §9.2.3.4, TS 33.501 §6.7.3.1; #325 → PR #396);
+  - T304 expiry reverts to the source KgNB, NCC and NH chain (TS 38.331 §5.3.5.8.3, TS 33.501
+    §6.11; #399 → PR #415);
+  - the source starts TNGRELOCoverall on HANDOVER COMMAND (TS 38.413 §8.4.1.2; #538 → PR #560);
+  - a HANDOVER CANCEL keeps the command's to-release PDU sessions (TS 38.413 §8.4.5.1; #570 →
+    PR #573).
+- DRB L2 entities are released with the RRC connection and re-established on handover (TS 38.323
+  §5.1.2, TS 38.331 §5.3.11; #315 → PR #364). Tests cover every release sender (PR #402).
+- Measurements: a3-Offset is signalled in 0.5 dB units (TS 38.331; #359 → PR #395).
+  numberOfReportsSent is reset for each triggering, so reportAmount no longer caps a UE for its
+  whole life (TS 38.331 §5.5.4.1; #541 → PR #542).
 
 ### Security and user plane
-- AS security for real: one shared SRB PDCP layer, SMC verification, NEA3 (#147); DRB user data
-  protected with K_UPenc/K_UPint per the SMF's SecurityIndication (#148); DRB PDCP entity (#132,
-  new crate `nextgsim-pdcp`).
-- RLC: per-bearer entities and the UM reassembly window (#104), AM ARQ (#106), UMD SN only when
-  segmented (#133).
-- PQC primitives held to NIST ACVP vectors and gated off (#192); the `pqc` YAML key honoured and
-  unimplemented algorithms dropped (#84).
+- AS security for real:
+  - one shared SRB PDCP layer, SMC verification and NEA3 (TS 33.501 §5.11.1; #31 → PR #147);
+  - DRB user data protected with K_UPenc/K_UPint according to the SMF's SecurityIndication
+    (TS 33.501 §6.6.1; #32 → PR #148);
+  - the DRB PDCP entity, in the new crate `nextgsim-pdcp` (TS 38.323 §5.2.1; #33 → PR #132).
+- SRB1 PDCP protection end to end when AS security is enabled (#285 → PR #373, the content of
+  PR #348):
+  - downlink protection starts when the SecurityModeCommand is sent (TS 33.501 §6.7.4);
+  - a re-establishment under NEA2 suspends SRB1, re-keys with KgNB* and verifies integrity only;
+  - a re-establishment with another NCC is refused;
+  - a failed re-establishment does not leave SRB1 suspended.
+- RLC: per-bearer entities and the UM reassembly window (TS 38.322 §5.2.2.2; #34 → PR #104), AM ARQ
+  (#15 → PR #106), and the UMD SN carried only when the SDU is segmented (#103 → PR #133).
+- Uplink without NGAP-signalled PDU session resources is dropped, with no invented TEID (#293 →
+  PR #329).
+- GTP-U uplink forwards any SDU on a signalled session, not only IPv4 (TS 23.501 §5.6.10, TS 29.281
+  §5.1; #340 → PR #394).
+- QoS Monitoring Packet support in the N3 PDU Session Container (TS 23.501 §5.33.3.2, TS 38.415
+  §5.4.1.1; #509 → PR #519).
+- A PDU Session Resource Modify's released QoS flows leave the SDAP mapping (TS 38.413 §8.2.3.2,
+  TS 37.324 §5.3.1; #522 → PR #561).
+- PQC primitives are held to NIST ACVP vectors and gated off (#22 → PR #192). The `pqc` YAML key is
+  honoured, and unimplemented algorithms are dropped (PR #84).
+- NAS ciphering starts when the secure exchange is established on the connection (by a ciphered
+  downlink or an SMC), not as soon as a context is active. It lasts until the N1 connection is
+  released, and survives an RRC suspend and resume (TS 24.501 §4.4.5, §4.4.2.5, §5.3.1.4; #603 →
+  PR #632).
+- A Security Mode Command's MAC is verified with staged keys before anything is applied. A bad
+  NAS-MAC leaves the active context's keys, algorithms, ABBA and COUNTs untouched (TS 33.501 §6.7.2,
+  TS 24.501 §5.4.2.5; #619 → PR #636).
 
 ### Positioning, sidelink and relay
-- LPP requests from the LMF answered (#135); sidelink ranging pipeline with SL-PRS stimulus, report
-  to the LMF over LPP, CI run (#153, #154, #155) and the LPP EPDU form (#262).
-- Real PC5 procedures (#191); L2 UE-to-Network relay with SRAP (#196).
+- LPP requests from the LMF are answered (TS 37.355 §5.1.3; #46 → PR #135). The sidelink ranging
+  pipeline has an SL-PRS stimulus, a report to the LMF over LPP, and a CI run (#136 → PR #153,
+  #137 → PR #154, #139 → PR #155). The LPP EPDU form (TS 37.355 §6.5.7; PR #262) is replaced by
+  SLPP below.
+- SLPP sidelink positioning (TS 38.355; NextgCoreLab/nextgcore#557 → PR #592):
+  - The new `nextgsim-slpp` crate is generated from the verbatim TS 38.355 V19.2.0 ASN.1.
+  - The UE's SLPP endpoint (`nas/slpp.rs`) answers the LMF over UL/DL NAS TRANSPORT, payload
+    container type 12 (TS 24.501 §9.11.3.40).
+  - It handles SL-RTT capability transfer, assistance data, location information transfer, errors
+    and aborts. It also handles sequence numbers and acknowledgements per location session (the LCS
+    correlation id, forgotten after 10 minutes idle, TS 38.355 §4.3.2).
+  - The UE never requests acknowledgements or retransmits, a stated deviation from §4.3.4.
+  - The ranging task reports SL-RTT measurements.
+  - The simulator-defined sidelink ranging report is removed from LPP's EPDU, so LPP no longer
+    carries any simulator-defined payload.
+- LPP NR E-CID is answered with the serving NR cell (TS 37.355, TS 38.133 §10.1.6.1; #330 →
+  PR #362). A RequestCapabilities naming methods the UE lacks is answered for the ones it has
+  (TS 37.355 §5.1.3; #377 → PR #378).
+- The gNB half of NR Multi-RTT over NRPPa (TS 38.305 §8.10.3.2, TS 38.455 §8.2.6.2; #347 →
+  PR #376). The UE-associated NRPPa transport carries its Routing ID (TS 38.413 §9.2.9.1, §8.10;
+  #374 → PR #375).
+- Real PC5 procedures (TS 24.554, TS 23.304 §6.3.1.2; #141 → PR #191). L2 UE-to-Network relay with
+  SRAP (TS 38.351; #190 → PR #196).
 
 ### SCTP
-- The shared SCTP core comes from nextgcore, the client half stays here (#210); the patched
-  `sctp-proto` comes from nextgcore and the vendored copy is dropped (#234); structs taken from
-  libc (#211).
-- Userspace backend: PPID carried verbatim (#224), every message on a stream delivered (#229).
-- Kernel backend: PPID warning per association (#233), libsctp's int ABI honoured and partial
-  deliveries reassembled (#248).
+- The shared SCTP core comes from nextgcore and the client half stays here (#205 → PR #210). The
+  patched `sctp-proto` comes from nextgcore and the vendored copy is dropped (#230 → PR #234).
+  Structs are taken from libc (#209 → PR #211).
+- Userspace backend: the PPID is carried verbatim (TS 38.412 §7; #220 → PR #224), and every message
+  on a stream is delivered (#228 → PR #229).
+- Kernel backend:
+  - a PPID warning per association (#232 → PR #233);
+  - libsctp's int ABI is honoured, and partial deliveries are reassembled (#243 → PR #248);
+  - kernel SCTP notifications decode with `<linux/sctp.h>`'s numbers, and a peer restart tears
+    the association down (#430 → PR #431).
+- DNS and the SCTP connect run off the gNB SCTP and UE RLS loops (#311 → PR #342). Spawned
+  attempts always report back, and a replaced association is closed (PR #373, the content of
+  PR #367).
+- AMF events:
+  - an AMF restarted at the same address is detected and reconnected (#338 → PR #393);
+  - an AMF's SHUTDOWN ends the association when it happens (#411 → PR #416);
+  - the gNB's outbound stream count is the negotiated one, bounded by the AMF's MIS (#335 →
+    PR #398).
 
 ### CI and release
-- Nightly interop E2E against nextgcore (#208); a release is cut by promoting an E2E-validated
-  (nextgcore, nextgsim) pair (#207); the Test job no longer OOMs on the generated RRC codecs (#280).
+- Releases:
+  - a nightly interop E2E against nextgcore (#206 → PR #208);
+  - a release is cut by promoting an E2E-validated (nextgcore, nextgsim) pair
+    (NextgCoreLab/nextgcore#423 → PR #207);
+  - the Test job no longer OOMs on the generated RRC codecs (#278 → PR #280).
+- Releases publish the `nextgsim-nr-gnb`, `nextgsim-nr-ue`, `nextgsim-lte-enb` and
+  `nextgsim-lte-ue` images to Docker Hub (NextgCoreLab/nextgcore#420 → PR #429):
+  - On a version tag, `release.yml` pushes every image in `docker/release-images.json` as
+    `<namespace>/<image>:<version>`, then moves `latest` once every versioned push has succeeded.
+  - Publishing needs the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets. Without
+    them it is skipped, with a notice.
+  - A CI check fails when a binary, Dockerfile or deployed image is missing from the list.
+  - See `docs/ci-and-release.md`, "Docker Hub images".
+- Lint gate:
+  - a `clippy -D warnings` ratchet (PR #403), with rrc, pdcp and ngap added (PR #410);
+  - the whole workspace under clippy 1.95 (#506 → PR #547);
+  - every feature-gated clippy invocation denies warnings (#554 → PR #579);
+  - integration tests compile under every feature, and CI checks `--all-features` (#319 →
+    PR #321).
+- `nextgsim-gnb` is clippy-clean with `demo-d446a-agent-conflict`. The 6G job runs that feature's
+  tests. It also lints gNB `demo-d446a-agent-conflict`, gNB
+  `demo-d441d-predictive-ho,demo-d446a-agent-conflict`, UE `revert-hooks` and integration-tests
+  `demo-d441d-predictive-ho` (#623 → PR #631).
+- Flake and runner fixes:
+  - the guard-timer probes are timed from the timer's own deadline (PR #405);
+  - sbi-client count assertions no longer depend on runner speed (#564 → PR #576);
+  - registry pulls are retried in image builds, never the push (#448 → PR #450);
+  - interop-e2e pre-pulls every registry image with a bounded retry (#449 → PR #549);
+  - the sixg-live-e2e and demo nightlies retry their pulls (#548 → PR #572);
+  - swap headroom for the jobs that run nextgcore's release builder (PR #595).
+- Interop:
+  - `GRAFANA_ADMIN_PASSWORD` set for nextgcore's compose (PR #438);
+  - the SBI round trip dials the NRF over mTLS with its own certificates (PR #594);
+  - the sbi-client AF arm expects a granted token (NextgCoreLab/nextgcore#1412; PR #505);
+  - the 6G live E2E raises the gNB NWDAF log level (NextgCoreLab/nextgcore#1436; PR #532);
+  - a UE `6g` umbrella feature and a live 6G-featured gNB+UE nightly (#460 → PR #499).
+- `.dockerignore` keeps `target/` out of the build context (PR #88). The workspace license is
+  declared as AGPL-3.0, matching LICENSE and nextgcore (#306 → PR #309).
+- Docs: aligned with `main` before 0.2.0 (PR #305), and a first draft of this changelog
+  (PR #302).
 
 ### 6G research prototypes (feature-gated, off by default)
-- 6G/AI crates are optional gNB dependencies (#68); in-process pub/sub bus (#122), ONNX model
-  registry (#123), measured RLS data into the gNB NWDAF task (#127), ISAC EKF (#128), semantic
-  codec traits (#129), pluggable `ChannelModel` in `nextgsim-rls` (#110).
-- Honesty fixes: NWDAF (#62, #86, #87), NKEF vector search (#85), ranging and sidelink no longer
-  advertised as compliant (#65, #66, #140, #142).
+- Foundations:
+  - the 6G/AI crates are optional gNB dependencies (#24 → PR #68);
+  - an in-process pub/sub bus (#16 → PR #122);
+  - an ONNX model registry (#17 → PR #123);
+  - measured RLS data fed into the gNB NWDAF task (#18 → PR #127);
+  - an ISAC EKF (#27 → PR #128);
+  - semantic codec traits (#28 → PR #129);
+  - a pluggable `ChannelModel` in `nextgsim-rls` (TR 38.901; #25 → PR #110).
+- Honesty fixes:
+  - NWDAF (TS 23.288; #59 → PR #62, PR #86, PR #87);
+  - NKEF vector search (PR #85);
+  - ranging and sidelink no longer advertised as compliant (TS 23.586, TS 23.304; #55 → PR #65,
+    #54 → PR #66, #55 → PR #140, #54 → PR #142).
+- 6G/Rel-18 handles are installed before any task clones the base (#452 → PR #492), and NWDAF
+  back-pressure never stalls the RLS task (PR #495).
+- RSRP-only measurements are recorded, and RSRQ is optional in analytics (TS 38.215 §5.1.3; #453 →
+  PR #497).
+- Production producers for the Agent and the UE NWDAF reporter, with an FL hook (#459 → PR #498).
+- `nextgsim-sbi-client`:
+  - a feature-gated h2c SBI client crate with fail-closed NRF OAuth2 (TS 29.510 §6.3, TS 33.501
+    §13.3.8; #457 → PR #501);
+  - a response sent before the whole body is taken as the answer (#552 → PR #577).
+- `nextgsim-sbi-client` speaks `https://` toward the NRF (NextgCoreLab/nextgcore#1617 → PR #582):
+  - HTTP/2 over TLS (ALPN `h2`), with the deployment's CA as the only trust anchor (never public
+    roots), a client certificate, and a server-name override that applies only to the NRF's own
+    authority.
+  - The settings come from the variables nextgcore's NFs read: `NEXTGCORE_NRF_TLS_CA` (else
+    `NEXTGCORE_SBI_TLS_CA`, else `/etc/nextgcore/tls/ca.crt`), `NEXTGCORE_NRF_TLS_CLIENT_CERT` and
+    `_KEY` (else the `NEXTGCORE_SBI_TLS_CLIENT_*` pair), and `NEXTGCORE_NRF_TLS_SERVER_NAME`.
+  - Half a client pair fails every `https` call before anything is dialled.
+  - Every NRF consumer uses them: the D441A gNB congestion exporter, the D447A NKEF discovery, the
+    D445A FL AF, the D443A EAS sidecar and UE EEC, and `sbi-roundtrip`.
+  - `http://` (h2c) is unchanged. An `https://` URI on a client without TLS settings is refused.
+
+### Demos (feature-gated, off by default)
+The 13 working demos. Each one has a page in the book
+(https://nextgcorelab.github.io/nextgsim/book/) with its components, run recipe and Results; the
+demo pages arrive with the regenerated book (PR #622). Demo code that lives in nextgcore is named
+`NextgCoreLab/nextgcore#n`.
+
+- **Framework** (#458):
+  - the `nextgsim-demo` toggle crate, `nr-cli demo set/show` and a CI guard (#461 → PR #500), with
+    guard and error parity with NextgCoreLab/nextgcore#1410 (PR #502);
+  - `demo <key> set mode=` runs the startup per-mode checks (#537 → PR #565);
+  - the demo check library, the revert harness and the two-gNB N2 handover nightly (TS 23.502
+    §4.9.1.3, TS 38.413 §8.4.1; #456 → PR #503).
+- **D447A, live-state knowledge exposure (nkef-live).** One question gets one bundle of live state
+  (TS 23.502 §4.15.7; #488 → PR #508, PR #512).
+  [Page](docs-book/src/demos/d447a-nkef-live.md).
+- **D440B, verified model loading** with serving counters (TS 28.623; #463 → PR #504, PR #510).
+  [Page](docs-book/src/demos/d440b-model-verify.md).
+- **D446A, agent conflict over a booster cell.** Load-balancing and energy-saving agents are
+  arbitrated (TS 38.413 §8.4.2.3, TS 38.300 §15.5.1.3; #483 → PR #507, PR #513, PR #517). The arms
+  send a deterministic uplink burst for lb-1 (#568 → PR #574, PR #581).
+  [Page](docs-book/src/demos/d446a-agent-conflict.md).
+- **D441C, UE Mobility analytics from AMF location events** (#466 → PR #511; the producer is in
+  nextgcore). [Page](docs-book/src/demos/d441c-amf-mobility.md).
+- **D444A, app adaptation to a network-signalled Session-AMBR.** The UE app adapts its UL stream
+  (TS 23.502 §4.3.3.2, TS 24.501 §6.3.2.2; #477 → PR #520, PR #523), building on PR #494 and
+  PR #559 above. [Page](docs-book/src/demos/d444a-ambr-adapt.md).
+- **D441A, RAN-fed User Data Congestion loop.** It adds a capacity-C downlink queue and a RAN
+  cell-report exporter (TS 23.288 §6.8.1; #465 → PR #516, PR #529). It builds on PR #493, and its
+  results need NextgCoreLab/nextgcore#1481. [Page](docs-book/src/demos/d441a-congestion-loop.md).
+- **D441E, MTLF→AnLF model provisioning with an accuracy-triggered retrain** (#468 → PR #526,
+  PR #540; the code is in nextgcore). [Page](docs-book/src/demos/d441e-model-retrain.md).
+- **D445A, network-assisted federated learning over real PDU sessions** (#480):
+  - the demo library: seeded RNG, sorted FedAvg, MLP, non-IID task and Krum selection (PR #528);
+  - the `nr-fl-server` AF, the UE FL client and `fl-train`/`fl-status` (TS 29.522; PR #531);
+  - the T8 listener (PR #533);
+  - EKS results (PR #543);
+  - NF Heart-Beats keep the AF's NRF profile alive (TS 29.510 §5.2.2.3.2; #556 → PR #578);
+  - the gNB aggregator's removal (PR #530) is under Removed below.
+
+  [Page](docs-book/src/demos/d445a-fl-t8.md).
+- **D441D, predictive N2 handover vs A3** (TS 38.300 §16.20.2, TS 38.413 §8.4.1 and cause §9.3.1.2;
+  #467):
+  - seeded, spatially consistent log-normal shadowing, off by default (PR #524);
+  - a least-squares trajectory fit with an R² confidence (PR #527);
+  - the predictor in the gNB NWDAF (PR #534);
+  - the live K-seed harness, the episode scorer and the `demo-d441d` job (PR #583, PR #586,
+    PR #590);
+  - results from compose K=24 and devtest1 K=3 (PR #588);
+  - the onnx arm predicts (#587 → PR #591).
+
+  [Page](docs-book/src/demos/d441d-predictive-ho.md).
+  - Tests (PR #638):
+    - two UEs keep independent state;
+    - a mode switch mid-grace, or a switch to lsq during an A3 preparation, prepares once
+      (TS 38.413 §8.4.1.1);
+    - a harness case for mismatched seeds;
+    - the scorer's `--min-lead-ms` gate.
+  - Pinned ONNX Runtime downloads for aarch64 (`scripts/ort-pins.env`,
+    `fetch-onnxruntime.sh ORT_PLATFORM=aarch64`; PR #635).
+  - nextgcore's D441D image build sources those pins (NextgCoreLab/nextgcore#2341).
+  - 0.2.0 results from compose (K=24) and a local kind cluster (K=3), with every arm, onnx included,
+    which complete #467 (PR #640).
+- **D440C, NWDAF UE-mobility analytics steer AMF paging** (#464):
+  - the gNB decodes Assistance Data for Paging (TS 38.413 §9.3.1.69), with the D440C assistance
+    log and a seeded three-gNB lap route (PR #536);
+  - the three-gNB compose, a seed table and EKS results (PR #539).
+
+  [Page](docs-book/src/demos/d440c-nwdaf-paging.md).
+- **D440A, gNB-predicted paging, recommended RAN nodes first** (#462):
+  - `sim_route`, the gNB paging grid and the M0 gate (PR #525);
+  - the predictors, the Release Complete paging IE (TS 38.413 §9.3.1.100) and a seeded replay
+    table (PR #535);
+  - the six-gNB live harness in the nightly (TS 23.502 §4.2.3.3; PR #584);
+  - the page and results (PR #585, PR #589).
+
+  [Page](docs-book/src/demos/d440a-ai-paging.md).
+- **D444C, task-oriented classification vs raw under an emulated AWGN sweep** (#479):
+  - crate level (PR #545);
+  - JSCC channel paths draw from a supplied RNG (#546 → PR #550);
+  - a portable Kubernetes run with kind and devtest1 results (PR #558).
+
+  [Page](docs-book/src/demos/d444c-task-vs-raw.md).
+- **D443A, the EES picks the edge server on a UPF-measured budget** (#471):
+  - the EAS sidecar `nr-she-eas` (a STAMP reflector) and the UE EEC client (TS 24.558, TS 29.558;
+    PR #555);
+  - the latency bound is a ceiling (#544 → PR #551), and `migrate()` honours it (TS 23.558 §8.8.3;
+    #553 → PR #566);
+  - the page and results (PR #562);
+  - the EES tokens name the EES instance, and the EEC takes an https NRF by IP literal (TS 29.510;
+    #596 → PR #597);
+  - the compose run, a check script, and a CI job that runs the netem preflight first (#580 →
+    PR #598).
+
+  [Page](docs-book/src/demos/d443a-edge-budget.md).
+- Every demo page gets its components, interfaces (with reference points) and references. A demos
+  index adds a compose/kind/EKS status row per demo. The EKS runs are marked historical, because
+  devtest1 was retired on 2026-12-06, and kind is the supported path. The models table uses the
+  code's names, its UE mobility row gives nwdafd's tie rule (NextgCoreLab/nextgcore#2328), and the
+  book is regenerated (PR #622, PR #639).
 
 ### Removed
-- Vendored `vendor/asn1-*` and the vendored `sctp-proto` (#263, #234); the unreachable
-  `PerformMmCycle` attach path (#89); the dead RedCap PRB clamp (#63).
+- The vendored `vendor/asn1-*` and the vendored `sctp-proto` (PR #263, PR #234).
+- The unreachable `PerformMmCycle` attach path (PR #89).
+- The dead RedCap PRB clamp (PR #63).
+- The unreachable Xn handover stubs. The docs now describe N2 handover (#341 → PR #363).
+- The gNB FL aggregator. Federated learning is an AF on N6 (TS 23.501 §5.46.1; #480 → PR #530).
+- The simulator-defined sidelink ranging report in LPP's EPDU (PR #592).
+- Compiled simulator binaries are no longer tracked (PR #83).
 
 ### Known limitations / deferred to next release
-Issues labelled `post-0.2.0` (open, as of this draft):
-- #293 gnb: GTP `auto_create_upf_session` forwards uplink for a UE with no PDU Session Resource
-  Setup, with an invented TEID.
-- #285 ue: no SRB1 PDCP protection after AS security activation; `as_security_enabled: true` drops
-  every UL-DCCH PDU after SecurityModeComplete.
-- #283 LTE UE/eNB: no dedicated EPS bearer support.
-- #277 ue: a failed mobility/periodic registration update drops to 5GMM-DEREGISTERED instead of
-  ATTEMPTING-REGISTRATION-UPDATE.
-- #264 ue: cell reselection after radio link failure is incomplete (#276 is a partial fix).
+These issues are open in this release:
+- #643 ue nas: a session whose setup fails in a new connection's Initial Context Setup is still
+  inferred up from the Accept.
+- #637 ue nas: a re-authentication replaces the 5G NAS security context in use, instead of creating
+  a partial native context beside it (TS 24.501 §4.4.2.1, §5.4.2.5).
+- #633 ue nas: before the secure exchange, an integrity-protected (SHT 1) downlink is not gated by
+  the TS 24.501 §4.4.4.2 allow-list.
+- #629 ue sm: the PDU session status reconcile releases ACTIVE PENDING sessions, which TS 24.501
+  excludes.
+- #628 `d441d-check.sh`: the onnx arm accepts any "NWDAF: model verified" line without checking the
+  pinned sha256.
+- #627 gnb: the PDU session release NAS-PDU is sent before the DRB release, not in
+  dedicatedNAS-MessageList.
+- #626 gnb: the handover command carries no radioBearerConfig, and the UE handover path skips DRB
+  handling.
+- #625 ue nas: in 5GMM-DEREGISTERED.NO-SUPI the UE refuses an emergency registration.
+- #624 ue nas: a USIM-removal de-registration does not indicate "switch off" (TS 24.501
+  §5.5.2.2.1).
+- #621 ue: a dead collision branch in `deregistration.rs`. Also, a multi-payload DL NAS TRANSPORT
+  with a Service-level-AA entry is not ignored during de-registration.
+- #620 ue: a switched-off or 5GS-disabled UE (5GMM-NULL) starts an initial registration on its next
+  cell change.
+- #618 `pages.yml` publishes the committed `docs/book` without building it. The book in this release
+  is regenerated by hand (PR #622).
+- #617 ai/nkef/ue: source comments contradict the code.
+- #616 rrc/gnb: the DRB-setup RLC-BearerConfig omits rlc-Config and mac-LogicalChannelConfig
+  (TS 38.331).
+- #615 rrc/gnb: the DRB-setup RRCReconfiguration omits PDCP-Config fields that TS 38.331 makes
+  mandatory.
+- #614 pdcp: the Rel-18 PDCP SN gap report (TS 38.323 §5.16) is not implemented.
+- #613 agent: the in-flight handover count leaks on a blocked enqueue, a supersede or a non-Success
+  execution (demo-only).
+- #609 interop-e2e: there is no deterministic CI test for user-plane reactivation from
+  CM-CONNECTED.
+- #599 `uav_config.remote_id_enabled` is read by nothing, and the Remote ID broadcast code is
+  unreachable.
 
 ### Validation
-- _To be filled from the release run (`cargo test --workspace`, clippy, fmt, nightly E2E pair)._
+- Validated by the nextgcore CI run named as `validated_run_id` in the GitHub release's Provenance
+  table. The release contains the commit pair that run validated; commits merged after it were not
+  through that run.
 
 ## [0.1.0] — 2026-07-02
 
