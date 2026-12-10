@@ -660,14 +660,19 @@ pub struct MmOrchestrator {
     suspended_secure_exchange: bool,
     /// The PDU sessions whose user-plane resources are not established (#288,
     /// #601), as a PDU session status bitmap (TS 24.501 §9.11.3.44, bit n = PSI
-    /// n). TS 24.501
-    /// §5.6.1.1 NOTE 1 has the lower layers tell the UE that per session;
-    /// nextgsim's RRC does not (nextgsim #605), so the NAS keeps it:
+    /// n). TS 24.501 §5.6.1.1 NOTE 1 has the lower layers tell the UE that per
+    /// session, and RRC does when a reconfiguration gives a session its first
+    /// DRB or takes its last (nextgsim #605, [`Self::on_user_plane_indication`]):
     /// - a release of a registered UE's connection (RRC release or radio link
     ///   failure) sets every active session;
-    /// - a SERVICE ACCEPT or REGISTRATION ACCEPT clears only the sessions the
+    /// - RRC's indication clears a session ("established") or sets an active one
+    ///   ("released");
+    /// - a SERVICE ACCEPT or REGISTRATION ACCEPT clears the sessions the
     ///   request named in its Uplink data status and the PDU session
-    ///   reactivation result does not report failed;
+    ///   reactivation result does not report failed, unless RRC reported on
+    ///   the session on this connection ([`Self::lower_layer_reported`]): the
+    ///   fallback for a session whose DRB RRC never released, which the
+    ///   network answers as already up;
     /// - a session established on the connection, or released, leaves it;
     /// - a SERVICE REJECT whose cause releases the PDU sessions (#3/#6/#7,
     ///   #9/#10) clears it; any other reject leaves it (#313).
@@ -678,6 +683,14 @@ pub struct MmOrchestrator {
     /// session the network failed to re-establish, send uplink to a gNB with no
     /// tunnel for it and never ask again (#601, #288).
     up_down: u16,
+    /// The PDU sessions whose user plane RRC reported established or released
+    /// on this NAS signalling connection (TS 24.501 §5.6.1.1 NOTE 1, nextgsim
+    /// #605), as a bitmap; cleared when the connection goes. Once RRC has
+    /// reported on a session, its report decides: the SERVICE ACCEPT and
+    /// REGISTRATION ACCEPT inference leaves the session alone. Without it, an
+    /// Accept that came with no DRB for a session RRC had released marked the
+    /// session up, and its uplink went to a DRB that was gone (#605 review).
+    lower_layer_reported: u16,
     /// The user-plane re-establishment backoff of each PSI (#601), indexed by PSI.
     up_backoff: [UpBackoff; 16],
     /// The Uplink data status the last SERVICE REQUEST carried, if any (#601):
@@ -899,6 +912,7 @@ impl MmOrchestrator {
             secure_exchange: false,
             suspended_secure_exchange: false,
             up_down: 0,
+            lower_layer_reported: 0,
             up_backoff: [UpBackoff::default(); 16],
             sr_uplink_data_status: None,
             #[cfg(test)]
@@ -1915,6 +1929,7 @@ impl MmOrchestrator {
     /// gone (a SERVICE REJECT that releases them, a de-registration).
     fn clear_user_plane_state(&mut self) {
         self.up_down = 0;
+        self.lower_layer_reported = 0;
         self.up_backoff = [UpBackoff::default(); 16];
     }
 
@@ -2526,8 +2541,9 @@ impl MmOrchestrator {
             // #601: per session. Only the requested sessions the result does not
             // report failed have their user plane back. A failed one is asked for
             // by the Service Request below at once; its backoff starts only if
-            // that request fails too (`handle_service_accept`).
-            self.note_user_plane_restored(requested & !failed);
+            // that request fails too (`handle_service_accept`). #605: not one RRC
+            // reported on this connection; RRC's report decides it.
+            self.note_user_plane_restored(requested & !failed & !self.lower_layer_reported);
             self.trim_held_uplink();
             if failed == 0 {
                 info!("Registration Accept re-established the user plane for held uplink");
@@ -2727,6 +2743,32 @@ impl MmOrchestrator {
         self.active_pdu_sessions |= bit;
         // #601: its establishment set its user plane up on this connection.
         self.note_user_plane_restored(bit);
+    }
+
+    /// The lower layers indicate the user-plane resources of PDU session `psi`
+    /// established (`established`) or released (TS 24.501 §5.6.1.1 NOTE 1,
+    /// nextgsim #605). RRC sends one when a reconfiguration gives the session its
+    /// first DRB or takes its last (TS 38.331 §5.3.5.6.5, §5.3.5.6.1), whatever
+    /// procedure the network ran: a SERVICE REQUEST answering a page, which
+    /// names no session; a PDU Session Resource Setup or Release the network
+    /// started on its own.
+    /// - Established: the session leaves [`Self::up_down`] and its backoff
+    ///   resets, so its uplink is sent without another SERVICE REQUEST.
+    /// - Released: an active session joins it, so its uplink is held and asks
+    ///   for its user plane again with a SERVICE REQUEST (§5.6.1.1), as after a
+    ///   release of the connection. A session the UE does not hold is ignored.
+    ///
+    /// Either way the session is now one RRC reported on, for the rest of this
+    /// connection ([`Self::lower_layer_reported`]).
+    pub fn on_user_plane_indication(&mut self, psi: u8, established: bool) {
+        let bit = uplink_data_status_bit(psi);
+        self.lower_layer_reported |= bit;
+        if established {
+            self.note_user_plane_restored(bit);
+            self.trim_held_uplink();
+        } else if self.active_pdu_sessions & bit != 0 {
+            self.up_down |= bit;
+        }
     }
 
     /// The PDU session status bitmap the UE would report (#334).
@@ -4086,17 +4128,27 @@ impl MmOrchestrator {
         // Service Request that follows it decides, #337.)
         //
         // A request that named no session (answering a page, signalling) brings
-        // back none in the UE's view: the first uplink of a session the network
-        // did set up costs one more Service Request, which the network answers
-        // as not failed (nextgsim #605 would remove it).
+        // back none here. RRC indicates each session whose DRB the network sets
+        // up (nextgsim #605, `on_user_plane_indication`); this inference is the
+        // fallback for a session that kept its DRB, which no indication reports.
+        // It leaves alone a session RRC reported on this connection: RRC's
+        // report decides (`lower_layer_reported`). One RRC released and has not
+        // set up again by now is still down: the network answered without a
+        // DRB for it (from CM-CONNECTED the AMF builds the Accept before the
+        // RAN's outcome, TS 23.502 §4.2.3.2 step 12, and the gNB can fail the
+        // setup yet deliver it), so it backs off like a failed one rather than
+        // asking again on its next packet. A DRB after the Accept brings it up and resets the
+        // backoff (an Initial Context Setup delivers its NAS PDU before its DRBs,
+        // but on a new connection, where nothing is reported yet).
         let requested = self.sr_uplink_data_status.take().unwrap_or(0);
         let failed = accept
             .as_ref()
             .ok()
             .and_then(|acc| acc.pdu_session_reactivation_result)
             .map_or(0, |result| result & requested);
-        self.note_user_plane_restored(requested & !failed);
-        self.note_user_plane_failed(failed);
+        let reported = self.lower_layer_reported;
+        self.note_user_plane_restored(requested & !failed & !reported);
+        self.note_user_plane_failed(failed | (requested & reported & self.up_down));
         self.trim_held_uplink();
         self.sr_reject_count = 0;
         self.sr_backoff_until = None;
@@ -4890,10 +4942,13 @@ impl MmOrchestrator {
         }
         // A secure exchange belongs to one connection (§4.4.4.2).
         self.forget_secure_exchange();
-        // So do the user-plane resources, of every session (#288, #601).
+        // So do the user-plane resources, of every session (#288, #601), and
+        // what RRC reported about them (#605): the next connection's RRC
+        // reports afresh.
         if self.state.is_registered() {
             self.up_down = self.active_pdu_sessions;
         }
+        self.lower_layer_reported = 0;
         if std::mem::take(&mut self.mobility_registration_on_release) && self.state.is_registered()
         {
             info!(
@@ -14508,6 +14563,254 @@ mod tests {
             gaps.iter()
                 .all(|g| *g <= UP_REESTABLISH_BACKOFF_MAX + step * 2),
             "capped at 60 s: {gaps:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // #605: the lower layers' per-session user-plane indication
+    // ------------------------------------------------------------------
+
+    /// **#605**, the MT page (TS 24.501 §5.6.1.1 NOTE 1). PSI 1 is active and
+    /// the UE is in 5GMM-IDLE. It answers a page with a SERVICE REQUEST naming
+    /// no session, and the network sets up PSI 1's user plane: RRC indicates it
+    /// established, before the SERVICE ACCEPT (a connected-mode setup, the DRB
+    /// first) or after it (Initial Context Setup, the NAS PDU first). The first
+    /// uplink on PSI 1 is sent with no further SERVICE REQUEST. Before #605 the
+    /// Accept named no session, so PSI 1 stayed down and its first uplink cost
+    /// one more request, answered as already up (nextgcore #1728).
+    #[test]
+    fn after_a_page_the_first_uplink_of_a_session_the_network_set_up_asks_nothing_605() {
+        let psi1 = psi_bits_601(&[1]);
+        for indication_first in [false, true] {
+            let mut orch = establish_security_context();
+            let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+            orch.handle_downlink(&acc);
+            orch.state_mut().switch_cm_state(CmState::Connected);
+            orch.on_pdu_session_established(1);
+            orch.on_nas_signalling_connection_released();
+
+            let outs = orch.start_service_request(ServiceType::MobileTerminatedServices, None);
+            assert_eq!(sent_service_request_601(&orch, &outs), Some((true, None)));
+            orch.state_mut().switch_cm_state(CmState::Connected);
+            if indication_first {
+                orch.on_user_plane_indication(1, true);
+                assert_eq!(
+                    orch.uplink_ready_psis(),
+                    0,
+                    "the request from idle still runs"
+                );
+            }
+            accept_service_request_601(&mut orch, None, 2);
+            if !indication_first {
+                assert_eq!(
+                    orch.uplink_ready_psis() & psi1,
+                    0,
+                    "the Accept named no session"
+                );
+                orch.on_user_plane_indication(1, true);
+            }
+
+            assert_eq!(
+                orch.uplink_ready_psis() & psi1,
+                psi1,
+                "indication first: {indication_first}: PSI 1's user plane is up"
+            );
+            let outs = orch.uplink_pending(Some(1));
+            assert_eq!(
+                sent_service_request_601(&orch, &outs),
+                None,
+                "indication first: {indication_first}: no SERVICE REQUEST: {outs:?}"
+            );
+        }
+    }
+
+    /// **#605**, a network-initiated DRB release (the SMF deactivating PSI 1's
+    /// user plane, TS 23.502 §4.3.7). RRC indicates PSI 1's user plane released:
+    /// its uplink is held, and asks with a SERVICE REQUEST from CM-CONNECTED
+    /// naming exactly PSI 1 (§5.6.1.1); PSI 2 keeps sending. The DRB that answers
+    /// it brings PSI 1 back. A release for a session the UE does not hold changes
+    /// nothing. Before #605 the NAS never learned of the release, and PSI 1's
+    /// uplink went to a gNB that no longer forwarded it.
+    #[test]
+    fn a_user_plane_the_network_released_is_asked_for_again_605() {
+        let (psi1, psi2) = (psi_bits_601(&[1]), psi_bits_601(&[2]));
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        orch.on_pdu_session_established(1);
+        orch.on_pdu_session_established(2);
+        assert_eq!(orch.uplink_ready_psis() & (psi1 | psi2), psi1 | psi2);
+
+        orch.on_user_plane_indication(5, false);
+        assert_eq!(orch.up_down, 0, "PSI 5 is not the UE's");
+
+        orch.on_user_plane_indication(1, false);
+        assert_eq!(orch.uplink_ready_psis() & psi1, 0, "PSI 1's uplink is held");
+        assert_eq!(orch.uplink_ready_psis() & psi2, psi2, "PSI 2 keeps sending");
+        assert!(orch.uplink_pending(Some(2)).is_empty());
+        let outs = orch.uplink_pending(Some(1));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1))),
+            "a SERVICE REQUEST from CM-CONNECTED naming PSI 1: {outs:?}"
+        );
+
+        orch.on_user_plane_indication(1, true);
+        accept_service_request_601(&mut orch, Some(0), 2);
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1, "PSI 1 is back");
+        assert_eq!(orch.held_uplink_data_status, None);
+    }
+
+    /// Registered, CM-CONNECTED, with PDU session 1 up. The next downlink
+    /// COUNT is 2 (#605).
+    fn connected_with_session_up_605() -> MmOrchestrator {
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        orch.on_pdu_session_established(1);
+        assert_eq!(
+            orch.uplink_ready_psis() & psi_bits_601(&[1]),
+            psi_bits_601(&[1])
+        );
+        orch
+    }
+
+    /// What RRC indicates for one reconfiguration (#605): the sessions that got
+    /// their first DRB, then those that lost their last.
+    fn lower_layer_605(orch: &mut MmOrchestrator, established: &[u8], released: &[u8]) {
+        for &psi in established {
+            orch.on_user_plane_indication(psi, true);
+        }
+        for &psi in released {
+            orch.on_user_plane_indication(psi, false);
+        }
+    }
+
+    /// **#605 review**, TS 24.501 §5.6.1.1 NOTE 1: the SERVICE ACCEPT inference
+    /// does not override the lower layers. RRC released PSI 1's DRB on this
+    /// connection and the UE asked for it with a SERVICE REQUEST from
+    /// CM-CONNECTED. The SERVICE ACCEPT reports PSI 1 re-established, but no DRB
+    /// came: the AMF builds it before the RAN's outcome (TS 23.502 §4.2.3.2
+    /// step 12), and the gNB can fail the setup yet forward the NAS PDU. PSI 1
+    /// stays down, and its next SERVICE REQUEST waits out the #601 backoff, so a
+    /// network that answers without bearers is not asked once per packet. A DRB
+    /// that arrives after the Accept brings it up and resets the backoff. On the
+    /// next connection RRC has said nothing yet, so the inference applies again
+    /// (an INITIAL CONTEXT SETUP delivers the Accept before the DRBs).
+    ///
+    /// REVERT-VERIFIED: with RRC's report not recorded, or the SERVICE ACCEPT
+    /// inference not masked by it, this fails at "no DRB came with the Accept";
+    /// with no backoff for a reported session still down, at the Accept's
+    /// outputs (it asks again at once); with the report kept across the
+    /// connection release, at "a new connection".
+    #[test]
+    fn the_service_accept_does_not_override_the_lower_layers_605() {
+        let psi1 = psi_bits_601(&[1]);
+        let mut orch = connected_with_session_up_605();
+        lower_layer_605(&mut orch, &[], &[1]);
+        let outs = orch.uplink_pending(Some(1));
+        assert!(sent_service_request_601(&orch, &outs).is_some());
+        let outs = accept_service_request_601(&mut orch, Some(0), 2);
+        assert!(outs.is_empty(), "no new request at once: {outs:?}");
+        assert_eq!(
+            orch.uplink_ready_psis() & psi1,
+            0,
+            "no DRB came with the Accept: PSI 1 is still down"
+        );
+        for _ in 0..20 {
+            assert!(
+                orch.uplink_pending(Some(1)).is_empty(),
+                "inside the backoff"
+            );
+        }
+        orch.up_clock_advance += std::time::Duration::from_millis(1050);
+        let outs = orch.tick();
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi1))),
+            "asked again after 1 s"
+        );
+        // The DRB arrives late: up, and the backoff is gone.
+        lower_layer_605(&mut orch, &[1], &[]);
+        accept_service_request_601(&mut orch, Some(0), 3);
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1);
+        assert_eq!(orch.up_backoff[1].failures, 0, "backoff reset");
+        assert!(orch.up_backoff[1].until.is_none());
+
+        // A new connection from 5GMM-IDLE: the Accept comes before any DRB,
+        // and the lower layers have said nothing on this connection.
+        orch.on_nas_signalling_connection_released();
+        let outs = orch.uplink_pending(Some(1));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((true, Some(psi1)))
+        );
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        accept_service_request_601(&mut orch, Some(0), 4);
+        assert_eq!(
+            orch.uplink_ready_psis() & psi1,
+            psi1,
+            "a new connection: the Accept's inference applies until the lower layers speak"
+        );
+    }
+
+    /// **#605 review**: the REGISTRATION ACCEPT inference does not override the
+    /// lower layers either. A registration for mobility from CM-CONNECTED names
+    /// PSI 1, whose DRB RRC released, in its Uplink data status; the Accept
+    /// reports it re-established but no DRB came, so it stays down until one
+    /// does.
+    ///
+    /// REVERT-VERIFIED: with the REGISTRATION ACCEPT inference not masked by
+    /// RRC's report, or the report not recorded, this fails at "no DRB yet".
+    #[test]
+    fn the_registration_accept_does_not_override_the_lower_layers_605() {
+        let psi1 = psi_bits_601(&[1]);
+        let mut orch = connected_with_session_up_605();
+        lower_layer_605(&mut orch, &[], &[1]);
+        orch.held_uplink_data_status = Some(psi1);
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        let (_outer, full) = open_registration_request(&orch, first_sent_pdu(&outs));
+        assert_eq!(full.uplink_data_status, Some(psi1), "precondition");
+        let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
+            SmsOverNasAllowed::NotAllowed,
+            RegistrationResultValue::ThreeGppAccess,
+        ));
+        acc.tai_list = Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]);
+        acc.pdu_session_reactivation_result = Some(0);
+        let mut plain = Vec::new();
+        acc.encode(&mut plain);
+        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        assert_eq!(orch.uplink_ready_psis() & psi1, 0, "no DRB yet");
+        lower_layer_605(&mut orch, &[1], &[]);
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1);
+    }
+
+    /// **#605 review**: a session RRC brings up leaves the held uplink at once.
+    /// PSIs 1 and 2 both wait for their user plane, with uplink held for each;
+    /// RRC indicates PSI 1's DRB. PSI 1's packets go now, so only PSI 2 stays
+    /// held, and a later SERVICE REQUEST names only PSI 2 in its Uplink data
+    /// status (§5.6.1.2: the sessions with pending uplink data).
+    ///
+    /// REVERT-VERIFIED: with the held uplink not trimmed on "established", this
+    /// fails at "only PSI 2 is still held".
+    #[test]
+    fn a_session_rrc_brings_up_leaves_the_held_uplink_605() {
+        let mut orch = connected_with_sessions_down_601(&[1, 2]);
+        let outs = orch.uplink_pending(Some(1));
+        assert!(sent_service_request_601(&orch, &outs).is_some());
+        assert!(orch.uplink_pending(Some(2)).is_empty(), "one at a time");
+        assert_eq!(
+            orch.held_uplink_data_status,
+            Some(psi_bits_601(&[1, 2])),
+            "precondition: both held"
+        );
+        lower_layer_605(&mut orch, &[1], &[]);
+        assert_eq!(
+            orch.held_uplink_data_status,
+            Some(psi_bits_601(&[2])),
+            "only PSI 2 is still held"
         );
     }
 }

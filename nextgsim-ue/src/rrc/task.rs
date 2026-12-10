@@ -543,6 +543,11 @@ pub struct RrcTask {
     /// The DRBs keyed so far, as (PSI, DRB identity, integrity on), so a re-key
     /// re-installs their user-plane keys (#325).
     keyed_drbs: Vec<(i32, u8, bool)>,
+    /// The PDU session each DRB of this connection serves, from which RRC tells
+    /// the NAS when a session's user plane is established or released (TS 38.331
+    /// §5.3.5.6, TS 24.501 §5.6.1.1 NOTE 1, nextgsim #605). Cleared with the
+    /// connection, like `keyed_drbs`.
+    drb_sessions: super::drb_sessions::DrbSessions,
     /// The source PCell's security configuration, snapshotted when a handover
     /// command is applied (#399): the AS context, the NCC and the NH chain, which
     /// a `masterKeyUpdate` replaces with the target's. On T304 expiry the UE
@@ -829,6 +834,7 @@ impl RrcTask {
             kamf: None,
             nh_chain: None,
             keyed_drbs: Vec::new(),
+            drb_sessions: Default::default(),
             handover_source: None,
             pending_kgnb: None,
             srb1_config: None,
@@ -3457,6 +3463,7 @@ impl RrcTask {
         // this connection sets up start at COUNT 0 like the gNB's (#315).
         self.send_rls(RlsMessage::ReleaseDrbs).await;
         self.keyed_drbs.clear();
+        self.drb_sessions.clear();
         // A new connection: SRB1 is unprotected until this connection's own
         // SecurityModeCommand (§5.3.3.4, #285).
         self.srb1_pdcp = None;
@@ -4082,6 +4089,7 @@ impl RrcTask {
         // with it (#315).
         self.send_rls(RlsMessage::ReleaseDrbs).await;
         self.keyed_drbs.clear();
+        self.drb_sessions.clear();
         // SRB1 goes with the connection; a resume re-establishes it (#285).
         self.srb1_pdcp = None;
         // A suspension for a re-establishment does not outlive the connection it
@@ -4139,6 +4147,12 @@ impl RrcTask {
         // SDUs to the wrong session. AFTER the security above so the ordering matches
         // the stack: a bearer is keyed before it is mapped.
         self.apply_drb_sdap_mapping(bytes).await;
+
+        // §5.3.5.6: tell the NAS which PDU sessions this gave their first DRB or
+        // took their last (TS 24.501 §5.6.1.1 NOTE 1, #605). Queued to the NAS
+        // before any NAS message that follows this reconfiguration, such as the
+        // SERVICE ACCEPT of a connected-mode Service Request.
+        self.indicate_user_plane_changes(reconfiguration).await;
 
         // §5.3.5.3: apply the `measConfig` if the message carried one (issue #170).
         // BEFORE the acknowledgement, for the same reason the DRB security is: the
@@ -4205,6 +4219,44 @@ impl RrcTask {
         // message and only worked because the gNB pinned the tid to 0 (issue #151).
         self.send_reconfiguration_complete(reconfiguration.rrc_transaction_id)
             .await;
+    }
+
+    /// Apply a reconfiguration's DRB releases and additions to
+    /// [`Self::drb_sessions`], and tell the NAS each PDU session whose user plane
+    /// that established or released (TS 38.331 §5.3.5.6.1, §5.3.5.6.5; TS 24.501
+    /// §5.6.1.1 NOTE 1; nextgsim #605). Before this the NAS guessed it from the
+    /// SERVICE ACCEPT, so a session the network set up after a page, or released
+    /// on its own, was invisible to it.
+    async fn indicate_user_plane_changes(&mut self, reconfiguration: &RrcReconfigurationData) {
+        let Some(rbc_bytes) = reconfiguration.radio_bearer_config.as_ref() else {
+            return;
+        };
+        let Ok(rbc) = decode_rrc::<RadioBearerConfig>(rbc_bytes) else {
+            warn!("Could not decode the RadioBearerConfig; no user-plane indication to NAS");
+            return;
+        };
+        for change in self.drb_sessions.apply(&rbc, reconfiguration.full_config) {
+            info!(
+                "PSI {}: user plane {} (TS 38.331 §5.3.5.6)",
+                change.psi,
+                if change.established {
+                    "established"
+                } else {
+                    "released"
+                }
+            );
+            if let Err(e) = self
+                .task_base
+                .nas_tx
+                .send(NasMessage::UserPlaneIndication {
+                    psi: change.psi,
+                    established: change.established,
+                })
+                .await
+            {
+                error!("Failed to send the user-plane indication to NAS: {e}");
+            }
+        }
     }
 
     /// Apply the user-plane security configured for each DRB in an
@@ -5297,6 +5349,7 @@ impl RrcTask {
         // Going to RRC_IDLE releases the radio bearers (§5.3.11, #315).
         self.send_rls(RlsMessage::ReleaseDrbs).await;
         self.keyed_drbs.clear();
+        self.drb_sessions.clear();
         self.srb1_pdcp = None;
         // A suspension for a re-establishment does not outlive the connection it
         // was for: the next connection's SRB1 starts afresh (#348 run).
@@ -8291,6 +8344,89 @@ mod tests {
                 task.a3_margin(1),
                 Some((26, 12)),
                 "the margin the gNB put on the wire must be the one the UE evaluates"
+            );
+        });
+    }
+
+    /// **#605**, TS 24.501 §5.6.1.1 NOTE 1: RRC tells the NAS when a
+    /// reconfiguration off the wire gives a PDU session its first DRB
+    /// (TS 38.331 §5.3.5.6.5), and when one releases its last (§5.3.5.6.1);
+    /// another reconfiguration of a DRB the session has says nothing. A release
+    /// of the connection clears the map: the NAS learns that from the release.
+    #[test]
+    fn a_reconfiguration_tells_the_nas_a_sessions_user_plane_is_up_or_gone_605() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_reconfiguration_params, build_drb_release_reconfiguration_params,
+            encode_rrc_reconfiguration, DrbIntegrityProtection,
+        };
+
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        let indications = |nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>| {
+            std::iter::from_fn(|| nas_rx.try_recv().ok())
+                .filter_map(|m| match m {
+                    TaskMessage::Message(NasMessage::UserPlaneIndication { psi, established }) => {
+                        Some((psi, established))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // PSI 7 on DRB 3: different numbers, so a UE reading the DRB identity as
+        // the PSI fails.
+        let add = OctetString::from_slice(
+            &encode_rrc_reconfiguration(
+                &build_drb_reconfiguration_params(
+                    0,
+                    7,
+                    3,
+                    6,
+                    &[9],
+                    true,
+                    DrbIntegrityProtection::Disabled,
+                    None,
+                )
+                .expect("build"),
+            )
+            .expect("encode"),
+        );
+        let release = OctetString::from_slice(
+            &encode_rrc_reconfiguration(
+                &build_drb_release_reconfiguration_params(1, &[(3, 6)]).expect("build"),
+            )
+            .expect("encode"),
+        );
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            let _ = indications(&mut nas_rx);
+
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, add.clone())
+                .await;
+            assert_eq!(
+                indications(&mut nas_rx),
+                vec![(7, true)],
+                "PSI 7's first DRB"
+            );
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, add.clone())
+                .await;
+            assert_eq!(indications(&mut nas_rx), vec![], "a DRB PSI 7 has");
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, release)
+                .await;
+            assert_eq!(
+                indications(&mut nas_rx),
+                vec![(7, false)],
+                "PSI 7's last DRB"
+            );
+
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, add).await;
+            assert_eq!(indications(&mut nas_rx), vec![(7, true)]);
+            task.handle_rrc_release().await;
+            assert_eq!(task.drb_sessions.sessions(), 0, "the release took the DRBs");
+            assert_eq!(
+                indications(&mut nas_rx),
+                vec![],
+                "told as a release, not per PSI"
             );
         });
     }

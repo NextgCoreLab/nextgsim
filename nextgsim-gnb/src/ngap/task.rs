@@ -47,8 +47,8 @@ use nextgsim_rrc::procedures::handover_preparation::{
 // so the only remaining caller of the single-DRB one is a test, which imports it
 // itself rather than leaving an unused name in the production scope.
 use nextgsim_rrc::procedures::rrc_reconfiguration::{
-    build_multi_drb_reconfiguration_params, encode_rrc_reconfiguration, DrbIntegrityProtection,
-    DrbSpec, RrcReconfigurationParams,
+    build_drb_release_reconfiguration_params, build_multi_drb_reconfiguration_params,
+    encode_rrc_reconfiguration, DrbIntegrityProtection, DrbSpec, RrcReconfigurationParams,
 };
 use nextgsim_rrc::procedures::rrc_reestablishment::{phys_cell_id_from_nci, SIMULATED_C_RNTI};
 use nextgsim_rrc::procedures::security_mode::{
@@ -1823,6 +1823,15 @@ impl NgapTask {
                 if let Err(e) = self.task_base.rrc_tx.send(msg).await {
                     error!("Failed to hand RRCReconfiguration to RRC task: {}", e);
                 } else {
+                    // What a release of the session's resources releases (#605).
+                    if let Some(session) = self
+                        .ue_contexts
+                        .values_mut()
+                        .find(|c| c.ue_id == ue_id)
+                        .and_then(|c| c.pdu_sessions.get_mut(&psi))
+                    {
+                        session.drbs = specs.iter().map(|s| (s.drb_id, s.lcid)).collect();
+                    }
                     info!(
                         "Sent RRCReconfiguration establishing {} DRB(s) for PDU session {}: {} (all QFIs {:?})",
                         specs.len(),
@@ -1840,6 +1849,33 @@ impl NgapTask {
                 "Failed to encode RRCReconfiguration for PDU session {}: {}",
                 psi, e
             ),
+        }
+    }
+
+    /// Send the UE an RRCReconfiguration releasing `bearers`, each `(DRB
+    /// identity, LCID)` (TS 38.331 §5.3.5.6.4, §5.3.5.5.3; nextgsim #605).
+    async fn send_drb_release(&mut self, ue_id: i32, bearers: &[(u8, u8)]) {
+        let rrc_transaction_id = self
+            .ue_contexts
+            .values_mut()
+            .find(|c| c.ue_id == ue_id)
+            .map(|c| c.transactions.allocate(RrcProcedure::Reconfiguration))
+            .unwrap_or(0);
+        let pdu = build_drb_release_reconfiguration_params(rrc_transaction_id, bearers)
+            .and_then(|params| encode_rrc_reconfiguration(&params));
+        match pdu {
+            Ok(pdu) => {
+                let msg = RrcMessage::RrcReconfiguration {
+                    ue_id,
+                    pdu: OctetString::from_slice(&pdu),
+                };
+                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
+                    error!("Failed to hand the DRB release to RRC task: {e}");
+                } else {
+                    info!("Sent RRCReconfiguration releasing DRB(s) {bearers:?} of UE {ue_id}");
+                }
+            }
+            Err(e) => error!("Failed to build the DRB release for UE {ue_id}: {e}"),
         }
     }
 
@@ -2169,6 +2205,7 @@ impl NgapTask {
                 upf_address: upf_addr,
                 up_security_policy: policy,
                 up_security: decision,
+                drbs: Vec::new(),
             });
         }
 
@@ -2528,6 +2565,7 @@ impl NgapTask {
                     // downgrade a `required` session on any QoS change.
                     up_security_policy: existing.up_security_policy,
                     up_security: existing.up_security,
+                    drbs: existing.drbs.clone(),
                 });
             }
 
@@ -2717,6 +2755,8 @@ impl NgapTask {
         }
 
         let mut released_items = Vec::new();
+        // The released sessions' DRBs, released at the UE too (#605).
+        let mut released_drbs: Vec<(u8, u8)> = Vec::new();
 
         for item in &release_cmd.pdu_session_resource_to_release_list {
             let psi = item.pdu_session_id;
@@ -2735,8 +2775,12 @@ impl NgapTask {
             }
 
             // Remove from UE context
-            if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
-                ctx.remove_pdu_session(psi);
+            if let Some(session) = self
+                .ue_contexts
+                .get_mut(&ue_id)
+                .and_then(|ctx| ctx.remove_pdu_session(psi))
+            {
+                released_drbs.extend(session.drbs);
             }
 
             // Release GTP session
@@ -2763,6 +2807,17 @@ impl NgapTask {
                 pdu_session_id: psi,
                 transfer,
             });
+        }
+
+        // TS 38.413 §8.2.2.2: "release the corresponding resources over Uu and
+        // over NG". An RRCReconfiguration releasing the sessions' DRBs (TS 38.331
+        // §5.3.5.6.4) is what tells the UE's RRC, and through it the UE's NAS
+        // (TS 24.501 §5.6.1.1 NOTE 1), that a session's user plane is gone. Before
+        // #605 only the GTP tunnel went: after a release without a NAS message
+        // (the SMF deactivating the user plane, TS 23.502 §4.3.7) the UE kept
+        // sending uplink to a DRB the gNB no longer forwarded.
+        if !released_drbs.is_empty() {
+            self.send_drb_release(ue_id, &released_drbs).await;
         }
 
         let response_params = PduSessionResourceReleaseResponseParams {
@@ -3287,6 +3342,7 @@ impl NgapTask {
                 // is no source session here to inherit from.
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
+                drbs: Vec::new(),
             };
             ctx.add_pdu_session(session);
         }
@@ -5391,6 +5447,7 @@ impl NgapTask {
                 upf_address: upf_addr,
                 up_security_policy: policy,
                 up_security: decision,
+                drbs: Vec::new(),
             });
         }
 
@@ -9285,6 +9342,7 @@ pub(crate) mod tests {
                 upf_address: "10.45.0.1".parse().unwrap(),
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
+                drbs: Vec::new(),
             });
         }
         for initiation in initiations {
@@ -9819,6 +9877,7 @@ pub(crate) mod tests {
                 upf_address: "10.45.0.1".parse().unwrap(),
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
+                drbs: Vec::new(),
             });
         }
         let trigger = || HandoverInitiation {
@@ -10170,6 +10229,7 @@ pub(crate) mod tests {
                 upf_address: "10.45.0.1".parse().unwrap(),
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
+                drbs: Vec::new(),
             });
         }
         let capability = vec![0xCA, 0xFE, 0xBA, 0xBE];
@@ -10509,6 +10569,137 @@ pub(crate) mod tests {
         );
     }
 
+    /// The DRB identities and LCIDs an RRCReconfiguration adds (with the PDU
+    /// session of each DRB) and releases (#605).
+    fn drb_changes_605(pdu: &OctetString) -> (Vec<(u8, u8)>, Vec<u8>, Vec<u8>) {
+        use nextgsim_rrc::codec::generated::DRB_ToAddModCnAssociation;
+        use nextgsim_rrc::codec::{decode_rrc, CellGroupConfig, RadioBearerConfig};
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+        let data = decode_rrc_reconfiguration(pdu.data()).expect("a reconfiguration");
+        let rbc: RadioBearerConfig =
+            decode_rrc(&data.radio_bearer_config.expect("a RadioBearerConfig")).expect("decode");
+        let added = rbc
+            .drb_to_add_mod_list
+            .map(|l| {
+                l.0.iter()
+                    .filter_map(|d| match d.cn_association.as_ref() {
+                        Some(DRB_ToAddModCnAssociation::Sdap_Config(sdap)) => {
+                            Some((d.drb_identity.0, sdap.pdu_session.0))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let released = rbc
+            .drb_to_release_list
+            .map(|l| l.0.iter().map(|d| d.0).collect())
+            .unwrap_or_default();
+        let cgc: CellGroupConfig =
+            decode_rrc(&data.master_cell_group.expect("a CellGroupConfig")).expect("decode");
+        let released_lcids = cgc
+            .rlc_bearer_to_release_list
+            .map(|l| l.0.iter().map(|c| c.0).collect())
+            .unwrap_or_default();
+        (added, released, released_lcids)
+    }
+
+    /// **#605**, TS 38.413 §8.2.2.2: a PDU SESSION RESOURCE RELEASE COMMAND
+    /// releases the session's resources "over Uu" too. The gNB sends the UE an
+    /// RRCReconfiguration releasing exactly the DRBs and RLC bearers the session's
+    /// setup established, adding nothing (TS 38.331 §5.3.5.6.4), which is how the
+    /// UE's RRC tells its NAS the session's user plane is gone. Here the command
+    /// carries no NAS-PDU, as when the SMF deactivates the user plane (TS 23.502
+    /// §4.3.7). The session it does not name keeps its DRB, and a release of a
+    /// session the UE does not have sends nothing. Before #605 only the GTP tunnel
+    /// went.
+    #[tokio::test]
+    async fn a_released_sessions_drbs_are_released_at_the_ue_605() {
+        use nextgsim_ngap::procedures::pdu_session_resource::{
+            PduSessionResourceReleaseCommandData, PduSessionResourceSetupRequestData,
+            PduSessionResourceToReleaseItem,
+        };
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(33).await;
+        key_ue(&mut task, 33, 2, 2);
+        let ran = task.find_ue_context(33).unwrap().ran_ue_ngap_id as u32;
+        task.handle_pdu_session_resource_setup(
+            1,
+            1,
+            PduSessionResourceSetupRequestData {
+                amf_ue_ngap_id: 4242,
+                ran_ue_ngap_id: ran,
+                nas_pdu: None,
+                pdu_session_resource_setup_list: vec![
+                    setup_item_with_policy(1, None),
+                    setup_item_with_policy(2, None),
+                ],
+            },
+        )
+        .await;
+        let mut added = Vec::new();
+        while let Ok(TaskMessage::Message(msg)) = rrc_rx.try_recv() {
+            if let RrcMessage::RrcReconfiguration { pdu, .. } = msg {
+                added.extend(drb_changes_605(&pdu).0);
+            }
+        }
+        let psi2_drbs = task.find_ue_context(33).unwrap().pdu_sessions[&2]
+            .drbs
+            .clone();
+        assert!(!psi2_drbs.is_empty(), "PSI 2's setup recorded its DRBs");
+        assert_eq!(
+            added
+                .iter()
+                .filter(|(_, psi)| *psi == 2)
+                .map(|(drb, _)| *drb)
+                .collect::<Vec<_>>(),
+            psi2_drbs.iter().map(|(drb, _)| *drb).collect::<Vec<_>>(),
+            "the DRBs recorded are the ones the UE was given"
+        );
+
+        let release = |psi| PduSessionResourceReleaseCommandData {
+            amf_ue_ngap_id: 4242,
+            ran_ue_ngap_id: ran,
+            nas_pdu: None,
+            pdu_session_resource_to_release_list: vec![PduSessionResourceToReleaseItem {
+                pdu_session_id: psi,
+                transfer: vec![0x00],
+            }],
+        };
+        task.handle_pdu_session_resource_release(1, 1, release(2))
+            .await;
+
+        let reconfigurations: Vec<_> = std::iter::from_fn(|| rrc_rx.try_recv().ok())
+            .filter_map(|m| match m {
+                TaskMessage::Message(RrcMessage::RrcReconfiguration { pdu, .. }) => Some(pdu),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reconfigurations.len(), 1, "one DRB release for the UE");
+        let (added, released, released_lcids) = drb_changes_605(&reconfigurations[0]);
+        assert!(added.is_empty(), "nothing is added");
+        assert_eq!(
+            released,
+            psi2_drbs.iter().map(|(d, _)| *d).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            released_lcids,
+            psi2_drbs.iter().map(|(_, l)| *l).collect::<Vec<_>>()
+        );
+        let ctx = task.find_ue_context(33).unwrap();
+        assert!(!ctx.pdu_sessions.contains_key(&2));
+        assert!(!ctx.pdu_sessions[&1].drbs.is_empty(), "PSI 1 keeps its DRB");
+
+        task.handle_pdu_session_resource_release(1, 1, release(7))
+            .await;
+        assert!(
+            !std::iter::from_fn(|| rrc_rx.try_recv().ok()).any(|m| matches!(
+                m,
+                TaskMessage::Message(RrcMessage::RrcReconfiguration { .. })
+            )),
+            "no DRB to release for a session the UE does not have"
+        );
+    }
+
     /// #509: a QoS Monitoring Request on a flow of a PDU SESSION RESOURCE SETUP
     /// REQUEST reaches the GTP task with the session, so the gNB can "store this
     /// information" (TS 38.413 §8.2.1.2).
@@ -10644,6 +10835,13 @@ pub(crate) mod tests {
             .await
             .expect("setup");
         while gtp_rx.try_recv().is_ok() {}
+        let drbs = task.find_ue_context(ue_id).unwrap().pdu_sessions[&12]
+            .drbs
+            .clone();
+        assert!(
+            !drbs.is_empty(),
+            "#605: the setup recorded the session's DRBs"
+        );
         let ran_ue_ngap_id = task
             .find_ue_context(ue_id)
             .map(|c| c.ran_ue_ngap_id as u32)
@@ -10716,6 +10914,12 @@ pub(crate) mod tests {
             },
         )
         .await;
+        // #605: a modify rebuilds the session; its DRBs, which a later release
+        // releases at the UE, are kept.
+        assert_eq!(
+            task.find_ue_context(ue_id).unwrap().pdu_sessions[&12].drbs,
+            drbs
+        );
 
         let mut modified = None;
         while let Ok(TaskMessage::Message(msg)) = gtp_rx.try_recv() {
@@ -15092,6 +15296,7 @@ pub(crate) mod tests {
                 upf_address: "10.0.0.1".parse().unwrap(),
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
+                drbs: Vec::new(),
             });
         }
         task.handle_ue_context_release_request(10, UeReleaseRequestCause::RadioLinkFailure)

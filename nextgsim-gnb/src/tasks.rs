@@ -657,9 +657,10 @@ pub enum RrcMessage {
         /// (TS 38.331 §5.3.7.5, TS 33.501 §6.11, #285 review).
         kgnb: [u8; 32],
     },
-    /// RRC Reconfiguration delivery on DL-DCCH (from NGAP, on PDU Session
-    /// Resource Setup — TS 38.331 §5.3.5.6) establishing a PDU session's DRB.
-    /// Carries the encoded DL-DCCH RRCReconfiguration PDU.
+    /// RRC Reconfiguration delivery on DL-DCCH (from NGAP, TS 38.331 §5.3.5.6)
+    /// establishing a PDU session's DRBs (PDU Session Resource Setup) or
+    /// releasing them (PDU Session Resource Release, #605). Carries the encoded
+    /// DL-DCCH RRCReconfiguration PDU.
     RrcReconfiguration {
         /// UE ID
         ue_id: i32,
