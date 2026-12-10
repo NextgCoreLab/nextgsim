@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "navy";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-ee1ff50c.js";
+            window.path_to_searchindex_js = "searchindex-16266cd6.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-50130fbe.js"></script>
@@ -3496,7 +3496,7 @@ nextgcore#2325).</p>
 <tr><td><a href="#d440c-nwdaf-ue-mobility-analytics-steer-amf-paging">D440C</a></td><td>nextgsim#464</td><td>nwdafd UE-mobility analytics (first-order transition statistics, not ML) steer amfd’s paging</td><td>amfd (<code>nwdaf-mobility</code> paging), nwdafd, gNB (Assistance Data for Paging)</td><td>TS 23.501 §5.4.3.1; TS 38.413 §9.3.1.69, §9.3.1.71, §9.3.1.72</td><td>devtest1 EKS (historical): every arm passed, and the invalid mode failed to deploy, as expected</td></tr>
 <tr><td><a href="#d441a-ran-fed-user-data-congestion-loop-to-session-ambr">D441A</a></td><td>nextgsim#465</td><td>RAN-fed User Data Congestion analytics drive the Session-AMBR, policed at the UPF</td><td>gNB (congestion exporter), nwdafd, pcfd, smfd, upfd, amfd</td><td>TS 23.288 §6.8</td><td>devtest1 EKS (historical): all four arms passed with nextgcore#1481</td></tr>
 <tr><td><a href="#d441c-ue-mobility-analytics-from-amf-location-events">D441C</a></td><td>nextgsim#466</td><td>nwdafd answers UE_MOBILITY from amfd’s location events</td><td>amfd (LOCATION_REPORT), nwdafd (<code>amf_mobility</code>), gNBs (N2 handovers)</td><td>TS 29.518 Table 6.2.6.3.3-1 (LOCATION_REPORT); TS 29.520 §5.1.6.2.10 (<code>UeMobility</code>); TS 23.288 §6.7.2</td><td>devtest1 EKS (historical): <code>on</code>, <code>baseline</code> and the demo-off control passed</td></tr>
-<tr><td><a href="#d441d-predictive-n2-handover-vs-a3">D441D</a></td><td>nextgsim#467</td><td>A gNB mobility predictor triggers the N2 handover earlier than A3, as a seeded A/B</td><td>gNB (NWDAF task, RRC shadow A3), amfd</td><td>TS 38.331 §5.5.4.4; TS 38.300 §16.20</td><td>Pending the ONNX live arm</td></tr>
+<tr><td><a href="#d441d-predictive-n2-handover-vs-a3">D441D</a></td><td>nextgsim#467</td><td>A gNB mobility predictor triggers the N2 handover earlier than A3, as a seeded A/B</td><td>gNB (NWDAF task, RRC shadow A3), amfd</td><td>TS 38.331 §5.5.4.4; TS 38.413 §8.4.1; TS 38.300 §16.20</td><td>Compose (24 seeds per arm) and local kind (3 seeds per arm): every arm passed, <code>onnx</code> included, with the 250 ms lead gate</td></tr>
 <tr><td><a href="#d441e-mtlfanlf-model-provisioning-with-an-accuracy-triggered-retrain">D441E</a></td><td>nextgsim#468</td><td>MTLF→AnLF model provisioning, with a retrain triggered by measured accuracy; the model is OLS in one ONNX <code>LinearRegressor</code>, and no claim is made that it is good</td><td>nwdafd as MTLF and as AnLF</td><td>TS 23.288 §6.2A, §6.2E.2, §6.2E.3.1</td><td>devtest1 EKS (historical): <code>retrain</code>, <code>no-retrain</code> and the demo-off control passed. Compose: nextgcore CI’s <code>demo-d441e</code> job passed every arm (on nextgcore#1495’s head)</td></tr>
 <tr><td><a href="#d443a-the-ees-picks-the-edge-server-on-a-upf-measured-comm--compute-budget">D443A</a></td><td>nextgsim#471</td><td>eesd picks the EAS on a UPF-measured communication budget plus the EAS’s compute</td><td>eesd, smfd, upfd, amfd, nrfd, gNB, <code>nr-she-eas</code>, UE EEC client</td><td>TS 24.558 §5.2.2.2; TS 29.558 §5.2.2.2; TS 29.508 §4.2.3.2, §4.2.2.2; TS 29.244 §5.33.8.2, §5.24.4.1</td><td>devtest1 EKS (historical): all eleven arms passed (runs 8 and 10). Compose: the main arm passes on the merged mains (one local run). The CI job has not run yet</td></tr>
 <tr><td><a href="#d444a-app-adaptation-to-a-network-signalled-session-ambr">D444A</a></td><td>nextgsim#477</td><td>A PCF-changed Session-AMBR reaches the UE over NAS, and a UE application adapts its send rate to it</td><td>pcfd, udrd, smfd, upfd, amfd, gNB, UE (NAS, semantic codec task), <code>semantic-sink</code></td><td>TS 23.502 §4.3.3.2; TS 29.512 §4.2.3.2; TS 24.501 §6.3.2</td><td>devtest1 EKS (historical): <code>semantic</code> and the demo-off control passed (round 2), <code>raw</code> passed (round 3)</td></tr>
@@ -5840,6 +5840,43 @@ Sent Handover Required: amf_ue_ngap_id=..., ran_ue_ngap_id=...
 (<code>measurement-triggered N2 handover to PCI 32</code>). There is no <code>NWDAF-recommended</code>
 line. The real report’s time falls inside the replica’s <code>A3 would trigger</code>
 range, which is what the arm checks the replica against.</p>
+<h2 id="components-5"><a class="header" href="#components-5">Components</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Component</th><th>Repo / crate</th><th>Role in this demo</th><th>Gate (feature / config)</th></tr>
+</thead>
+<tbody>
+<tr><td>gNB, source (<code>gnb-west</code>) and target (<code>gnb-east</code>)</td><td>nextgsim <code>nextgsim-gnb</code> (<code>nwdaf/d441d.rs</code>, <code>nwdaf/task.rs</code>, <code>rrc/task.rs</code>)</td><td>The decision core (the predictor, the shadow A3 replica and the guards), the NWDAF tick, A3 held in shadow and the NWDAF-recommended handover in RRC, and HANDOVER REQUIRED with the radio cause in NGAP. gnb-east is the base target</td><td>feature <code>demo-d441d-predictive-ho</code> (pulls in <code>6g</code> and <code>model-registry</code>); <code>demo.d441d-predictive-ho.enabled</code>; <code>demo.d441d-predictive-ho.mode</code> (<code>a3</code>, <code>lsq</code> or <code>onnx</code>)</td></tr>
+<tr><td>Least-squares predictor</td><td>nextgsim <code>nextgsim-nwdaf</code> (<code>predictor.rs</code>)</td><td>Mode <code>lsq</code>: the constant-velocity least-squares fit over the recent positions, with its R² as the confidence</td><td>feature <code>demo-d441d-predictive-ho</code> (pulls it in)</td></tr>
+<tr><td>Verified ONNX model</td><td>nextgsim <code>nextgsim-ai</code>, <code>nextgsim-nwdaf</code>; the D440B reference model nwdaf-trajectory-cv 1.0.0</td><td>Mode <code>onnx</code>: the model verified by hash and served through ONNX Runtime 1.23.2 (<code>ORT_DYLIB_PATH</code>; pinned in <code>scripts/ort-pins.env</code>, fetched by <code>scripts/fetch-onnxruntime.sh</code>)</td><td><code>mode: onnx</code> needs <code>demo.d440b-model-verify</code> active in mode <code>verify</code></td></tr>
+<tr><td>Seeded shadowing</td><td>nextgsim <code>nextgsim-rls</code> (<code>channel.rs</code>), the gNB RLS task</td><td>Seeded, spatially consistent log-normal shadowing, identical on both gNBs</td><td>the base <code>shadowing</code> block (off by default)</td></tr>
+<tr><td>UE</td><td>nextgsim <code>nextgsim-ue</code></td><td>Registers, opens its <code>internet</code> PDU session, drives the committed route from gnb-west toward gnb-east and sends its A3 MeasurementReport</td><td>base</td></tr>
+<tr><td>amfd</td><td>nextgcore <code>nextgcore-amfd</code></td><td>The N2 handover: HANDOVER REQUIRED in, the SMF at PREPARING, HANDOVER REQUEST to gnb-east, HANDOVER COMMAND to gnb-west, HANDOVER NOTIFY</td><td>base</td></tr>
+<tr><td>smfd, upfd</td><td>nextgcore <code>nextgcore-smfd</code>, <code>nextgcore-upfd</code></td><td>The PDU session follows the handover: hoState PREPARING, PREPARED, then COMPLETED, and the downlink N3 tunnel moved to gnb-east by an N4 session modification</td><td>base</td></tr>
+<tr><td>nr-cli</td><td>nextgsim <code>nextgsim-cli</code></td><td><code>demo d441d-predictive-ho show</code> and <code>set mode=</code>, <code>demo metrics</code> and <code>nwdaf-status</code>, which the harness reads on gnb-west</td><td>base</td></tr>
+<tr><td>Compose check</td><td>nextgsim <code>scripts/demo/d441d-check.sh</code>, <code>d441d_score.py</code>, <code>config/demo-predictive-ho/</code></td><td>Seeded episodes on nextgcore’s <code>docker-compose.demo-n2ho.yml</code>, and the episode scorer with its lead gate, which the overlay’s scenario also uses</td><td>demo harness</td></tr>
+<tr><td>Kubernetes overlay (<code>deploy/eks/overlays/demo-d441d-predictive-ho</code>; local kind, and the historical devtest1 runs)</td><td>nextgcore</td><td>The overlay and its <code>scenario.sh</code>: the same arms on 3 seeds, scored by nextgsim’s <code>d441d_score.py</code> checked out beside it</td><td>demo harness</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="interfaces-and-procedures-5"><a class="header" href="#interfaces-and-procedures-5">Interfaces and procedures</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Interface</th><th>Procedure or service operation</th><th>3GPP reference</th></tr>
+</thead>
+<tbody>
+<tr><td>Uu (UE → gNB; RRC over RLS, simulated)</td><td>MeasurementReport on event A3: the <code>a3</code> arm’s trigger, and the condition the shadow replica models</td><td>TS 38.331 §5.5.4.4</td></tr>
+<tr><td>N2 (gnb-west ↔ amfd)</td><td>Handover Preparation: HANDOVER REQUIRED, then HANDOVER COMMAND; one preparation per UE at a time</td><td>TS 38.413 §8.4.1</td></tr>
+<tr><td>N2 (gnb-west → amfd)</td><td>Cause “Handover desirable for radio reasons” on HANDOVER REQUIRED, in every arm</td><td>TS 38.413 §9.3.1.2</td></tr>
+<tr><td>N2 (amfd ↔ gnb-east)</td><td>Handover Resource Allocation: HANDOVER REQUEST, then HANDOVER REQUEST ACKNOWLEDGE</td><td>TS 38.413 §8.4.2</td></tr>
+<tr><td>N2 (gnb-east → amfd)</td><td>Handover Notification: HANDOVER NOTIFY</td><td>TS 38.413 §8.4.3</td></tr>
+<tr><td>N11 (amfd → smfd), N4 (smfd → upfd)</td><td>Nsmf_PDUSession_UpdateSMContext at each hoState; the N4 Session Modification that moves the downlink tunnel</td><td>TS 23.502 §4.9.1.3.2, §4.9.1.3.3</td></tr>
+<tr><td>End to end (gnb-west → amfd → gnb-east)</td><td>Inter NG-RAN node N2 based handover</td><td>TS 23.502 §4.9.1.3</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="how-to-run-it-5"><a class="header" href="#how-to-run-it-5">How to run it</a></h2>
 <p>Build the gNB with <code>--features demo-d441d-predictive-ho</code> and run nextgcore’s
 two-gNB stack (<code>docker/rust/docker-compose.demo-n2ho.yml</code>, #456). Use:</p>
@@ -5860,6 +5897,10 @@ NEXTGCORE_DIR=../nextgcore D441D_ORT_LIB=/path/libonnxruntime.so.1.23.2 \
 NEXTGCORE_DIR=../nextgcore scripts/demo/d441d-check.sh off      # also invalid, conflict, runtime-switch
 D441D_DRY_RUN=1 scripts/demo/d441d-check.sh lsq                 # stage and check the configs only
 </code></pre>
+<p><code>D441D_ORT_LIB</code> is the pinned ONNX Runtime from
+<code>scripts/fetch-onnxruntime.sh</code>: x86_64 by default, or <code>ORT_PLATFORM=aarch64</code>
+on an arm64 Docker host, such as Docker Desktop on Apple silicon. Both pins
+live in <code>scripts/ort-pins.env</code> (nextgsim#635).</p>
 <p>The gNB image must be built with
 <code>--features demo-d441d-predictive-ho,demo-d446a-agent-conflict</code>. That is one
 image for every arm, and the D446A key is set only in <code>conflict</code>.</p>
@@ -5890,7 +5931,7 @@ HandoverNotify. Every later hand-back is counted under <code>returns</code>.</p>
 <p><strong>Pass rule.</strong> The operator decided it on 2026-11-18, and the coordinator ruled
 on K under that delegation. <code>lsq</code> and <code>onnx</code> need the chain on at least K−2 of
 K seeds when K ≥ 10, which covers the 24-seed table, and on all K below that,
-which covers the 3-seed EKS validation. <code>a3</code> needs it on all K, with the UE’s
+which covers the 3-seed Kubernetes validation. <code>a3</code> needs it on all K, with the UE’s
 report inside the replica’s range. Every planned seed must have exactly one row.
 A missing, duplicated or unplanned seed fails the table, and so does
 <code>D441D_MIN_CHAINS</code> outside 1..K. In <code>lsq</code> and <code>onnx</code> a chained seed counts
@@ -5917,21 +5958,160 @@ out (<code>reverts/d441d-tick-off.patch</code>). The named unit test must then f
 <code>d441d-check.sh lsq</code> must fail at <code>chain=prediction</code>.</p>
 <p>In CI, the <code>demo-d441d</code> job (schedule and dispatch, with the input
 <code>d441d_seeds</code>) runs one leg per arm (<code>a3</code>, <code>lsq</code>, <code>onnx</code>) and an <code>arms</code> leg for
-the rest. The EKS overlay is nextgcore’s
+the rest. The Kubernetes overlay is nextgcore’s
 <code>deploy/eks/overlays/demo-d441d-predictive-ho/</code>. It checks the overlay on 3
-seeds per arm.</p>
+seeds per arm, on a local kind cluster. nextgsim must be checked out beside
+nextgcore, because the scenario scores with nextgsim’s <code>d441d_score.py</code>:</p>
+<pre><code class="language-bash">KUBE_CONTEXT=kind-&lt;cluster&gt; REGISTRY=localhost:5002 KIND_SKIP_INTERNET_TCP=true \
+  CORE_IMAGE_TAG=&lt;tag&gt; SIM_IMAGE_TAG=&lt;tag&gt; SIM_SHA=&lt;nextgsim sha&gt; \
+  k8s/demo-check.sh d441d-predictive-ho &lt;mode&gt;   # DEMO_VARIANT=invalid|conflict (lsq), runtime-switch (a3)
+</code></pre>
+<p><code>REGISTRY</code> is the kind cluster’s local registry, which stands in for ECR.
+On nextgcore main, <code>deploy-eks.sh</code> still needs an <code>aws</code> on <code>PATH</code> that
+answers <code>sts get-caller-identity</code>, even on kind; the kind runs below used a
+stub that answers it (nextgcore#2343).</p>
+<p>On Docker Desktop, <code>KIND_SKIP_INTERNET_TCP=true</code> reports the base e2e’s
+internet-TCP check as SKIPPED (environment), not counted in the verdict
+(nextgcore#2339, for nextgcore#2325). The overlay’s <code>build-images.sh</code> builds
+the images for the Docker server’s architecture, so aarch64 on Apple silicon,
+with ONNX Runtime from nextgsim’s <code>scripts/ort-pins.env</code>, and refuses any
+binary that is not an ELF for it (nextgcore#2341). devtest1 EKS was retired
+on 2026-12-06.</p>
 <h2 id="results-5"><a class="header" href="#results-5">Results</a></h2>
 <p>Pass bars (DECISIONS 2026-11-18-100000):</p>
 <ul>
 <li>At K = 24 (compose), <code>lsq</code> and <code>onnx</code> must hold the chain on at least K−2 seeds, and <code>a3</code> on all K.</li>
-<li>At K = 3 (EKS), every arm needs 3/3.</li>
+<li>At K = 3 (Kubernetes: local kind, and devtest1 EKS historically), every arm needs 3/3.</li>
+<li>On both stacks, an <code>lsq</code> or <code>onnx</code> seed counts only when its lead lower bound
+is above 250 ms (<code>D441D_A3_SLACK_MS</code>; nextgsim#638, and nextgcore#2341 in the
+Kubernetes overlay). On compose, <code>onnx</code> passes with at least 22 of 24 seeds
+chained with a lead lower bound above 250 ms.</li>
 <li>The scorer fails a missing or duplicated seed.</li>
 </ul>
-<p><strong><code>onnx</code> fails on both stacks.</strong> It falls back to A3 on every seed, because a
-one-waypoint model prediction scores a speed of 0. So <code>is_predicted_mobility</code>
-never passes (nextgsim#587). That is a product defect, not a harness one, and
-#467 stays open on it.</p>
-<h3 id="compose-24-seeds-per-arm"><a class="header" href="#compose-24-seeds-per-arm">Compose, 24 seeds per arm</a></h3>
+<p><strong>Every arm passes on compose and on local kind, <code>onnx</code> included.</strong> On compose
+at 24 seeds per arm, <code>onnx</code> and <code>lsq</code> chained on all 24 seeds with a lead lower
+bound above 250 ms, and <code>a3</code> chained on all 24. <code>off</code>, <code>invalid</code>, <code>conflict</code>
+and <code>runtime-switch</code> passed, and the live tick-off revert failed the check as
+it must. On local kind at 3 seeds per arm, every arm passed. The <code>onnx</code> defect
+of 2026-11-18 (nextgsim#587) was fixed by nextgsim#591; its record is under
+History below.</p>
+<h3 id="compose-24-seeds-per-arm-2026-12-08-to-2026-12-09-after-nextgsim591"><a class="header" href="#compose-24-seeds-per-arm-2026-12-08-to-2026-12-09-after-nextgsim591">Compose, 24 seeds per arm, 2026-12-08 to 2026-12-09 (after nextgsim#591)</a></h3>
+<p>Images from nextgcore a6c16ceb (main at nextgcore#2311) and nextgsim 095b0b2
+(main at nextgsim#612), built locally for arm64 (Docker Desktop on Apple
+silicon) with the <code>demo-d441d</code> CI job’s recipe, and scored with the lead gate
+of nextgsim#638. Seeds 1..=24 at σ 4 dB. <code>onnx</code> used the pinned aarch64 ONNX
+Runtime 1.23.2 (<code>scripts/ort-pins.env</code>, nextgsim#635).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>seeds</th><th>chain held</th><th>bar</th><th>lead lower bound: median / p10</th><th>lead lower bound &gt; 250 ms</th><th>lead upper bound: median</th><th>ping-pongs</th><th>returns</th><th>failures</th><th>A3 fallbacks</th><th>stranded</th><th>exhausted</th><th>verdict</th></tr>
+</thead>
+<tbody>
+<tr><td>onnx</td><td>24</td><td>24</td><td>22</td><td>3007 / 2010 ms</td><td>24/24</td><td>5607 ms</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
+<tr><td>lsq</td><td>24</td><td>24</td><td>22</td><td>4018 / 3024 ms</td><td>24/24</td><td>6618 ms</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
+<tr><td>a3</td><td>24</td><td>24</td><td>24</td><td>—</td><td>—</td><td>—</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
+</tbody>
+</table>
+</div>
+<p><code>onnx</code> ran from 23:51 UTC on 2026-12-08 to 00:48 UTC on 2026-12-09. <code>lsq</code> ran
+on 2026-12-09 from 16:13 to 17:09 UTC, and <code>a3</code> from 17:17 to 18:14 UTC.</p>
+<p>The arms, on the same images, 2026-12-09:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>result</th><th>verdict</th></tr>
+</thead>
+<tbody>
+<tr><td>off</td><td>1/1 chained as base A3 (<code>active=false</code>)</td><td>PASS</td></tr>
+<tr><td>lsq + invalid</td><td>gnb-west refused <code>mode: bogus</code> (unknown mode) at startup, through 3 restarts</td><td>PASS</td></tr>
+<tr><td>lsq + conflict</td><td>gnb-west refused with HandoverDemoConflict at startup, through 3 restarts</td><td>PASS</td></tr>
+<tr><td>a3 + runtime-switch</td><td><code>set mode=bogus</code> rejected and audited, <code>set mode=lsq</code> audited, seed scored as lsq: 1/1, lead lower bound 3061 ms</td><td>PASS</td></tr>
+<tr><td>lsq + live tick-off revert</td><td>nr-gnb rebuilt with <code>d441d-tick-off.patch</code>, one seed: <code>outcome=fallback chain=prediction</code>, so the check failed as the revert arm expects (<code>revert-run.sh</code>, tree restored)</td><td>PASS</td></tr>
+</tbody>
+</table>
+</div>
+<p>Every arm was screened against the host’s power log (<code>pmset -g log</code>). An arm
+during which macOS logged a Sleep is void and is run again, because a sleeping
+host freezes the Docker VM mid-seed (nextgcore#2336). Two <code>lsq</code> attempts on
+2026-12-09 (00:48 and 01:31 UTC) were void for this reason. The <code>lsq</code> row above
+is the re-run, with no Sleep in its window.</p>
+<p>During <code>onnx</code> seeds 10 to 15, from 00:14:38 to 00:25:06 UTC, a second compose
+stack ran on the same Docker VM, on another subnet. Those seeds’ lead lower
+bounds were 3965, 3182, 3007, 2065, 3117 and 1013 ms, all above the gate. The
+other 18 seeds ranged from 1995 to 4036 ms. Seed 15 has the lowest lead in
+every run, compose and CI alike, so its 1013 ms is the seed, not the load.</p>
+<h3 id="local-kind-nextg-demo-kind-docker-desktop-3-seeds-per-arm-2026-12-09"><a class="header" href="#local-kind-nextg-demo-kind-docker-desktop-3-seeds-per-arm-2026-12-09">Local kind (nextg-demo-kind, Docker Desktop), 3 seeds per arm, 2026-12-09</a></h3>
+<p>nextgcore 3da81d4a (a6c16ceb plus the <code>KIND_SKIP_INTERNET_TCP</code> flag of
+nextgcore#2339) ran <code>k8s/demo-check.sh</code> against the cluster <code>nextg-demo-kind</code>
+(kindest/node v1.34.0, Docker Desktop on arm64), with nextgsim’s scorer and its
+lead gate from nextgsim#638. The core images come from a6c16ceb’s 6g profile,
+which is the demo profile here. The gNB and UE images are the compose images
+above, with the layer that the overlay’s <code>build-images.sh</code> adds to the gNB
+(nextgcore#2341): nr-cli, and the aarch64 ONNX Runtime 1.23.2. One arm per
+run, in sequence.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>run</th><th>chain held</th><th>lead lower bound: median / p10</th><th>lead lower bound &gt; 250 ms</th><th>lead upper bound: median</th><th>ping-pongs / failures / fallbacks / stranded</th><th>verdict</th></tr>
+</thead>
+<tbody>
+<tr><td>onnx</td><td>20261209T183434Z</td><td>3/3</td><td>1535 / 1517 ms</td><td>3/3</td><td>4135 ms</td><td>0 / 0 / 0 / 0</td><td>PASS</td></tr>
+<tr><td>lsq</td><td>20261209T184600Z</td><td>3/3</td><td>2598 / 2500 ms</td><td>3/3</td><td>5198 ms</td><td>0 / 0 / 0 / 0</td><td>PASS</td></tr>
+<tr><td>a3</td><td>20261209T185724Z</td><td>3/3</td><td>—</td><td>—</td><td>—</td><td>0 / 0 / 0 / 0</td><td>PASS</td></tr>
+<tr><td>off</td><td>20261209T190854Z</td><td>1/1 (A3, <code>active=false</code>)</td><td>—</td><td>—</td><td>—</td><td>0 / 0 / 0 / 0</td><td>PASS</td></tr>
+<tr><td>lsq + invalid</td><td>20261209T191510Z</td><td>gnb-west refused <code>mode: bogus</code> (unknown mode), never Ready, restored</td><td>—</td><td>—</td><td>—</td><td>—</td><td>PASS</td></tr>
+<tr><td>lsq + conflict</td><td>20261209T191955Z</td><td>gnb-west refused with HandoverDemoConflict, never Ready, restored</td><td>—</td><td>—</td><td>—</td><td>—</td><td>PASS</td></tr>
+<tr><td>a3 + runtime-switch</td><td>20261209T192436Z</td><td><code>set mode=bogus</code> rejected and audited, <code>set mode=lsq</code> audited, seed scored as lsq: 1/1</td><td>2544 ms</td><td>1/1</td><td>5144 ms</td><td>0 / 0 / 0 / 0</td><td>PASS</td></tr>
+</tbody>
+</table>
+</div>
+<p>Every arm ended with demo-check’s <code>VERDICT: PASS</code>, <code>deploy=true</code>,
+<code>scenario_rc=0</code> and <code>teardown=ok</code>. Each <code>onnx</code> seed’s gNB loaded ONNX Runtime
+1.23.2, verified the model (<code>nwdaf-trajectory-cv</code> 1.0.0, sha256 90a74d28…)
+and predicted with <code>predictor=onnx</code>.</p>
+<p>The base e2e’s internet-TCP check cannot pass from a pod on Docker Desktop.
+<code>KIND_SKIP_INTERNET_TCP=true</code> reports it as <code>SKIPPED (environment)</code>, and it is
+not counted in the verdict. On every arm it was the only e2e failure
+(<code>e2e_internet_tcp_only=yes</code>).</p>
+<p>The harness did not include nextgcore#2326 (the teardown verdict when the API
+is unreachable) or nextgcore#2327 (the macOS scrub fixes). So after each arm
+the namespace was checked by hand: <code>kubectl get namespace nextg-demo</code> found it
+gone every time. Every arm was screened against the host’s power log, as on
+compose, and none was void.</p>
+<h3 id="compose-nightly-2026-12-07-the-old-ci-pin"><a class="header" href="#compose-nightly-2026-12-07-the-old-ci-pin">Compose nightly, 2026-12-07 (the old CI pin)</a></h3>
+<p>Scheduled run <a href="https://github.com/NextgCoreLab/nextgsim/actions/runs/47869574891">47869574891</a>,
+nextgsim 945143a5 with nextgcore pinned at a7917ba3, on the old CI pin. It is
+a record beside the compose result above, not a replacement for it. It was not
+the first nightly to pass after nextgsim#591. Between #591’s merge on
+2026-11-18 and this run, 17 scheduled nightlies ran the four D441D legs, and
+all four passed in 7 of them. Each leg that failed in those nightlies either
+failed in the step that builds the 5GC and the gNB, or lost its hosted runner.
+No arm step failed. From its <code>demo-d441d-*</code> artefacts (<code>table.md</code> per arm):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>arm</th><th>seeds</th><th>chain held</th><th>bar</th><th>lead lower bound: median / p10</th><th>lead lower bound &gt; 250 ms</th><th>lead upper bound: median</th><th>ping-pongs</th><th>returns</th><th>failures</th><th>A3 fallbacks</th><th>stranded</th><th>exhausted</th><th>verdict</th></tr>
+</thead>
+<tbody>
+<tr><td>onnx</td><td>24</td><td>24</td><td>22</td><td>3060 / 2030 ms</td><td>24/24</td><td>5660 ms</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
+<tr><td>lsq</td><td>24</td><td>24</td><td>22</td><td>4047 / 3032 ms</td><td>24/24</td><td>6647 ms</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
+<tr><td>a3</td><td>24</td><td>24</td><td>24</td><td>—</td><td>—</td><td>—</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
+</tbody>
+</table>
+</div>
+<p>This run predates the lead gate, so its <code>table.md</code> has no gate column. The
+“&gt; 250 ms” column above comes from its per-seed rows, which clear the gate too:
+the lowest lower bound was 1017 ms (onnx) and 2064 ms (lsq), both on seed 15.</p>
+<p>The <code>arms</code> leg passed <code>off</code> (1/1, base A3), <code>invalid</code>, <code>conflict</code> and
+<code>runtime-switch</code> (1/1 as lsq). Its live tick-off revert scored <code>fallback</code> with
+<code>chain=prediction</code>, as the revert arm expects.</p>
+<h3 id="history-2026-11-18-before-nextgsim591"><a class="header" href="#history-2026-11-18-before-nextgsim591">History: 2026-11-18, before nextgsim#591</a></h3>
+<p>On 2026-11-18, <code>onnx</code> failed on both stacks. It fell back to A3 on every seed,
+because a one-waypoint model prediction scored a speed of 0, so
+<code>is_predicted_mobility</code> never passed (nextgsim#587). That was a product
+defect, not a harness one, and nextgsim#591 fixed it. The two tables below
+are that day’s record.</p>
+<h4 id="compose-24-seeds-per-arm"><a class="header" href="#compose-24-seeds-per-arm">Compose, 24 seeds per arm</a></h4>
 <p>Dispatch <a href="https://github.com/NextgCoreLab/nextgsim/actions/runs/44331944869">44331944869</a>
 on main 6ff00e4, with nextgcore pinned at a7917ba3, 2026-11-18. Seeds 1..=24 at σ 4 dB.</p>
 <div class="table-wrapper">
@@ -5942,7 +6122,7 @@ on main 6ff00e4, with nextgcore pinned at a7917ba3, 2026-11-18. Seeds 1..=24 at 
 <tbody>
 <tr><td>lsq</td><td>24</td><td>24</td><td>22</td><td>4070 / 3081 ms</td><td>24/24</td><td>6670 ms</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
 <tr><td>a3</td><td>24</td><td>24</td><td>24</td><td>—</td><td>—</td><td>—</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>PASS</td></tr>
-<tr><td>onnx</td><td>24</td><td>0</td><td>22</td><td>—</td><td>0/24</td><td>—</td><td>0</td><td>0</td><td>0</td><td>24</td><td>0</td><td>0</td><td>FAIL (#587)</td></tr>
+<tr><td>onnx</td><td>24</td><td>0</td><td>22</td><td>—</td><td>0/24</td><td>—</td><td>0</td><td>0</td><td>0</td><td>24</td><td>0</td><td>0</td><td>FAIL (#587, fixed by #591)</td></tr>
 </tbody>
 </table>
 </div>
@@ -5952,7 +6132,10 @@ lower bound was 2071 ms, on seed 15. The same dispatch’s
 <code>arms</code> job (off, invalid, conflict, runtime-switch) passed <code>off</code> and then
 stopped on a harness defect in the <code>invalid</code> arm: <code>compose up</code> fails when
 gnb-west refuses its config. The fix is nextgsim#586.</p>
-<h3 id="devtest1-eks-3-seeds-per-arm"><a class="header" href="#devtest1-eks-3-seeds-per-arm">devtest1 EKS, 3 seeds per arm</a></h3>
+<h4 id="devtest1-eks-historical-3-seeds-per-arm"><a class="header" href="#devtest1-eks-historical-3-seeds-per-arm">devtest1 EKS (historical), 3 seeds per arm</a></h4>
+<blockquote>
+<p><strong>Historical.</strong> These runs used the devtest1 EKS cluster, which was retired on 2026-12-06. The supported Kubernetes path is now a local kind cluster (nextgcore <code>k8s/</code>; nextgcore#1346, nextgcore#2325).</p>
+</blockquote>
 <p>nextgcore 36f2b6b0 (the D441D overlay), plus the harness fixes of
 nextgcore#1806 cherry-picked. Images
 <code>demo-d441d-predictive-ho-36f2b6b0-20c21bf2</code>: core from 36f2b6b0, gnb and ue
@@ -5966,7 +6149,7 @@ hold. Teardown was ok on every arm.</p>
 <tbody>
 <tr><td>lsq</td><td>20261118T161612Z</td><td>3/3</td><td>2649 / 2588 ms</td><td>5249 ms</td><td>0 / 0 / 0 / 0</td><td>PASS</td></tr>
 <tr><td>a3</td><td>20261118T181602Z</td><td>3/3</td><td>—</td><td>—</td><td>0 / 0 / 0 / 0</td><td>PASS</td></tr>
-<tr><td>onnx</td><td>20261118T164725Z</td><td>0/3</td><td>—</td><td>—</td><td>0 / 0 / 3 / 0</td><td>FAIL (#587)</td></tr>
+<tr><td>onnx</td><td>20261118T164725Z</td><td>0/3</td><td>—</td><td>—</td><td>0 / 0 / 3 / 0</td><td>FAIL (#587, fixed by #591)</td></tr>
 <tr><td>off</td><td>20261118T170330Z</td><td>1/1 (A3, <code>active=false</code>)</td><td>—</td><td>—</td><td>0 / 0 / 0 / 0</td><td>PASS</td></tr>
 <tr><td>lsq + invalid</td><td>20261118T183340Z</td><td>gnb-west refused <code>mode: bogus</code> (UnknownMode), never Ready, restored</td><td>—</td><td>—</td><td>—</td><td>PASS</td></tr>
 <tr><td>lsq + conflict</td><td>20261118T184152Z</td><td>gnb-west refused with HandoverDemoConflict, never Ready, restored</td><td>—</td><td>—</td><td>—</td><td>PASS</td></tr>
@@ -5974,7 +6157,7 @@ hold. Teardown was ok on every arm.</p>
 </tbody>
 </table>
 </div>
-<p>The per-seed restart re-registers the same SUPI against the running core.
+<p>The per-seed restart re-registered the same SUPI against the running core.
 This was the open risk of the EKS harness, and it held on every seed. Each lsq
 seed’s handover had a new <code>amf_ue_ngap_id</code> and a HandoverNotify.</p>
 <p>Captured chain, lsq seed 1 on devtest1 (kubelet timestamps, abridged):</p>
@@ -6042,6 +6225,22 @@ still the stronger cell. The ping-pong and failure columns are where that
 shows.</li>
 <li><code>fallback=a3</code> and <code>stranded</code> are failures of the predictive arm, counted as
 such. A fallback handover is still a real N2 handover, but A3 triggered it.</li>
+</ul>
+<h2 id="references-5"><a class="header" href="#references-5">References</a></h2>
+<h3 id="3gpp-specifications-5"><a class="header" href="#3gpp-specifications-5">3GPP specifications</a></h3>
+<ul>
+<li>TS 38.413 §8.4.1, <em>Handover Preparation</em>: HANDOVER REQUIRED from gnb-west. §8.4.1.1 allows only one Handover Preparation procedure per UE at a time, which is why a second trigger during a preparation is absorbed.</li>
+<li>TS 38.413 §8.4.2, <em>Handover Resource Allocation</em>, and §8.4.3, <em>Handover Notification</em>: the target side of the chain, ending in amfd’s HandoverNotify.</li>
+<li>TS 38.413 §9.3.1.2, <em>Cause</em>: “Handover desirable for radio reasons”, the same in the predictive and A3 arms.</li>
+<li>TS 38.331 §5.5.4.4, <em>Event A3 (Neighbour becomes offset better than SpCell)</em>: the baseline trigger and the shadow replica’s condition.</li>
+<li>TS 23.502 §4.9.1.3, <em>Inter NG-RAN node N2 based handover</em>: the core procedure both arms drive, including the SMF and UPF steps of its preparation (§4.9.1.3.2) and execution (§4.9.1.3.3) phases.</li>
+<li>TS 38.300 §16.20, <em>Support of AI/ML for NG-RAN</em>: AI/ML algorithms and models are out of 3GPP scope (§16.20.2), so the prediction-to-handover trigger is gNB implementation.</li>
+</ul>
+<h3 id="tickets-and-pull-requests-5"><a class="header" href="#tickets-and-pull-requests-5">Tickets and pull requests</a></h3>
+<ul>
+<li>Demo ticket: NextgCoreLab/nextgsim#467; follow-ups NextgCoreLab/nextgsim#587 (the <code>onnx</code> arm never predicted; fixed by NextgCoreLab/nextgsim#591); program anchor NextgCoreLab/nextgsim#458</li>
+<li>Enablers: NextgCoreLab/nextgsim#456 (the two-gNB N2 handover compose stack and the revert-arm harness), NextgCoreLab/nextgsim#463 (D440B verified model loading), NextgCoreLab/nextgsim#525 (<code>sim_route</code>, from D440A), NextgCoreLab/nextgsim#560 (the source starts TNGRELOCoverall on HANDOVER COMMAND), NextgCoreLab/nextgcore#2325 and NextgCoreLab/nextgcore#2339 (the kind-only internet-TCP SKIPPED flag)</li>
+<li>Built by: NextgCoreLab/nextgsim#524, NextgCoreLab/nextgsim#527, NextgCoreLab/nextgsim#534, NextgCoreLab/nextgsim#565, NextgCoreLab/nextgsim#583, NextgCoreLab/nextgsim#586, NextgCoreLab/nextgsim#588 (the 2026-11-18 page), NextgCoreLab/nextgsim#590, NextgCoreLab/nextgsim#591, NextgCoreLab/nextgcore#1782, NextgCoreLab/nextgcore#1806, NextgCoreLab/nextgsim#635, NextgCoreLab/nextgsim#638, NextgCoreLab/nextgcore#2341</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="d441e-mtlfanlf-model-provisioning-with-an-accuracy-triggered-retrain"><a class="header" href="#d441e-mtlfanlf-model-provisioning-with-an-accuracy-triggered-retrain">D441E: MTLF→AnLF model provisioning with an accuracy-triggered retrain</a></h1>
@@ -6186,7 +6385,7 @@ exports these metrics:</p>
 <li><code>MLModelProvision: model vN published sha256=...</code>;</li>
 <li><code>MLModelProvision: model vN provisioned sha256=... sub=...</code>.</li>
 </ul>
-<h2 id="components-5"><a class="header" href="#components-5">Components</a></h2>
+<h2 id="components-6"><a class="header" href="#components-6">Components</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6205,7 +6404,7 @@ exports these metrics:</p>
 </div>
 <p>No nextgsim crate runs in this demo; its #463 manifest format and checks are
 the ones nwdafd reimplements.</p>
-<h3 id="interfaces-and-procedures-5"><a class="header" href="#interfaces-and-procedures-5">Interfaces and procedures</a></h3>
+<h3 id="interfaces-and-procedures-6"><a class="header" href="#interfaces-and-procedures-6">Interfaces and procedures</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6397,8 +6596,8 @@ made it served that lineage for every subscribed event (nextgcore#1452);
 since nextgcore#1558 it provisions NF_LOAD only and reports the other events
 in <code>failEventReports</code>.</li>
 </ul>
-<h2 id="references-5"><a class="header" href="#references-5">References</a></h2>
-<h3 id="3gpp-specifications-5"><a class="header" href="#3gpp-specifications-5">3GPP specifications</a></h3>
+<h2 id="references-6"><a class="header" href="#references-6">References</a></h2>
+<h3 id="3gpp-specifications-6"><a class="header" href="#3gpp-specifications-6">3GPP specifications</a></h3>
 <ul>
 <li>TS 23.288 §6.2A, <em>Procedure for ML Model Provisioning</em>: §6.2A.1, <em>ML Model Subscribe/Unsubscribe</em>, and §6.2A.2, <em>Contents of ML Model Provisioning</em>, are the AnLF’s subscription and the MTLF’s Notify.</li>
 <li>TS 23.288 §6.2E.2, <em>Procedure for MTLF-based ML Model Accuracy Monitoring</em>: step 13 sends the “new or re-trained ML Model” to the AnLF, which is the v2 Notify.</li>
@@ -6413,7 +6612,7 @@ in <code>failEventReports</code>.</li>
 <li>TS 33.501 §13.4.1, <em>OAuth 2.0 based authorization of Network Function service access</em>: OAuth 2.0 does not apply to notifications (see the OAuth2 limitation).</li>
 <li>TS 33.501 Annex X.10, <em>Security for AI/ML model storage and sharing</em>: not implemented; the sha256 proves the transfer, not the provenance.</li>
 </ul>
-<h3 id="tickets-and-pull-requests-5"><a class="header" href="#tickets-and-pull-requests-5">Tickets and pull requests</a></h3>
+<h3 id="tickets-and-pull-requests-6"><a class="header" href="#tickets-and-pull-requests-6">Tickets and pull requests</a></h3>
 <ul>
 <li>Demo ticket: NextgCoreLab/nextgsim#468; program anchor NextgCoreLab/nextgsim#458</li>
 <li>Enablers: NextgCoreLab/nextgsim#463 (the manifest format and checks nwdafd reimplements)</li>
@@ -6487,7 +6686,7 @@ in <code>failEventReports</code>.</li>
 <li>Modes <code>measured-budget | static</code>. An unknown mode fails startup.</li>
 <li>In the devtest1 EKS runs (historical), eesd and smfd switched by config plus restart. The UE switches at runtime with <code>nr-cli &lt;ue&gt; demo d443a-edge-budget set mode=...</code> (audited). The UE’s mode changes only the <code>mode=</code> it logs and reports in its JOB lines: the ranking is eesd’s.</li>
 </ul>
-<h2 id="components-6"><a class="header" href="#components-6">Components</a></h2>
+<h2 id="components-7"><a class="header" href="#components-7">Components</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6507,7 +6706,7 @@ in <code>failEventReports</code>.</li>
 </tbody>
 </table>
 </div>
-<h3 id="interfaces-and-procedures-6"><a class="header" href="#interfaces-and-procedures-6">Interfaces and procedures</a></h3>
+<h3 id="interfaces-and-procedures-7"><a class="header" href="#interfaces-and-procedures-7">Interfaces and procedures</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6866,8 +7065,8 @@ JOB job=15 on-device fallback reason=ees-404 mode=measured-budget
 </ul>
 </li>
 </ul>
-<h2 id="references-6"><a class="header" href="#references-6">References</a></h2>
-<h3 id="3gpp-specifications-6"><a class="header" href="#3gpp-specifications-6">3GPP specifications</a></h3>
+<h2 id="references-7"><a class="header" href="#references-7">References</a></h2>
+<h3 id="3gpp-specifications-7"><a class="header" href="#3gpp-specifications-7">3GPP specifications</a></h3>
 <ul>
 <li>TS 29.558 §5.2.2.2, <em>Eees_EASRegistration_Request</em>, and §5.2.2.3, <em>Eees_EASRegistration_Update</em>: each EAS’s EDGE-3 registration, and eas-local’s merge-patch of <code>svcKpi.avlComp</code> in the load act.</li>
 <li>TS 24.558 §5.2.2.2, <em>Eees_EECRegistration_Request</em>: the UE’s EEC registration with <code>easSelReqInd</code>. With the indication, the EES selects from the matching EASes “based on EES local policies”, which is where the budget ranking and the deadline sit.</li>
@@ -6881,7 +7080,7 @@ JOB job=15 on-device fallback reason=ees-404 mode=measured-budget
 <li>TS 38.413 §8.2.3, <em>PDU Session Resource Modify</em>, and §9.3.1.12, <em>QoS Flow Level QoS Parameters</em>: the N2 leg whose QoS Monitoring Request asks the gNB to monitor the flow.</li>
 <li>TS 38.415 §5.5.3.8, <em>QoS Monitoring Packet (QMP)</em>: the N3 probe that the gNB answers.</li>
 </ul>
-<h3 id="tickets-and-pull-requests-6"><a class="header" href="#tickets-and-pull-requests-6">Tickets and pull requests</a></h3>
+<h3 id="tickets-and-pull-requests-7"><a class="header" href="#tickets-and-pull-requests-7">Tickets and pull requests</a></h3>
 <ul>
 <li>Demo ticket: NextgCoreLab/nextgsim#471; follow-ups NextgCoreLab/nextgsim#596 (the EES token target and the EEC’s https NRF) and NextgCoreLab/nextgsim#580 (the compose run and the CI preflight); program anchor NextgCoreLab/nextgsim#458</li>
 <li>Enablers: NextgCoreLab/nextgcore#1389 (upfd GTP-U path, N6 delay and per-QoS-flow monitoring; built by NextgCoreLab/nextgcore#1417, NextgCoreLab/nextgcore#1429, NextgCoreLab/nextgcore#1451), NextgCoreLab/nextgcore#1390 (smfd QOS_MON exposure; built by NextgCoreLab/nextgcore#1468), NextgCoreLab/nextgcore#1502 (smfd N6 delay provisioning; built by NextgCoreLab/nextgcore#1503), NextgCoreLab/nextgcore#1455 (upfd <code>--nat-exclude</code>; built by NextgCoreLab/nextgcore#1463), NextgCoreLab/nextgsim#509 (the gNB’s QMP; built by NextgCoreLab/nextgsim#519), NextgCoreLab/nextgcore#1540 (EndPoint has no port; fixed by NextgCoreLab/nextgcore#1578), NextgCoreLab/nextgcore#1648 (smfd’s Namf requests carry the NRF token; fixed by NextgCoreLab/nextgcore#1669)</li>
@@ -6952,7 +7151,7 @@ JOB job=15 on-device fallback reason=ees-404 mode=measured-budget
 </table>
 </div>
 <p>That table is generator ground truth, not a result about semantic communication.</p>
-<h2 id="components-7"><a class="header" href="#components-7">Components</a></h2>
+<h2 id="components-8"><a class="header" href="#components-8">Components</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -6972,7 +7171,7 @@ JOB job=15 on-device fallback reason=ees-404 mode=measured-budget
 </tbody>
 </table>
 </div>
-<h3 id="interfaces-and-procedures-7"><a class="header" href="#interfaces-and-procedures-7">Interfaces and procedures</a></h3>
+<h3 id="interfaces-and-procedures-8"><a class="header" href="#interfaces-and-procedures-8">Interfaces and procedures</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -7188,8 +7387,8 @@ upf_dataplane_dropped_packets_by_reason_total{reason="qer_gate"} 0
 <li>Below about 30 kbit/s the floor of 8 features (60 B per datagram, 24 kbit/s at 50 Hz) is above the 80 % target, although the log still prints the target.</li>
 <li>The throttle source: the EKS scenario lowers the subscriber’s session AMBR in the UDR and re-authorises the SM policy association (TS 29.512 §4.2.3.2). It still does so although #465’s pcfd controller has merged (nextgcore#1447); the scenario does not use that controller. On devtest1 (historical) it reached the UE from nextgcore#1461 and nextgcore#1467 on, and the UPF enforced it from nextgcore#1476 on (round 3).</li>
 </ul>
-<h2 id="references-7"><a class="header" href="#references-7">References</a></h2>
-<h3 id="3gpp-specifications-7"><a class="header" href="#3gpp-specifications-7">3GPP specifications</a></h3>
+<h2 id="references-8"><a class="header" href="#references-8">References</a></h2>
+<h3 id="3gpp-specifications-8"><a class="header" href="#3gpp-specifications-8">3GPP specifications</a></h3>
 <ul>
 <li>TS 23.502 §4.3.3.2, <em>UE or network requested PDU Session Modification (non-roaming and roaming with local breakout)</em>: step 3b, the SMF-requested modification that carries the new Session-AMBR to the NG-RAN and the UE.</li>
 <li>TS 29.512 §4.2.3.2, <em>SM Policy Association Update request</em>, and §4.2.3.5, <em>Policy provisioning and enforcement of authorized AMBR per PDU session</em>: pcfd’s UpdateNotify with the throttled Session-AMBR.</li>
@@ -7202,7 +7401,7 @@ upf_dataplane_dropped_packets_by_reason_total{reason="qer_gate"} 0
 <li>TS 23.501 §5.7.2.6, <em>Aggregate Bit Rates</em>: the UE’s UL Session-AMBR enforcement, which nextgsim does not implement (honesty labels).</li>
 <li>TR 22.870 §9.13, <em>Use case on intelligent transmission service for user experience improvement</em> (PR 9.13.6-1): framing only.</li>
 </ul>
-<h3 id="tickets-and-pull-requests-7"><a class="header" href="#tickets-and-pull-requests-7">Tickets and pull requests</a></h3>
+<h3 id="tickets-and-pull-requests-8"><a class="header" href="#tickets-and-pull-requests-8">Tickets and pull requests</a></h3>
 <ul>
 <li>Demo ticket: NextgCoreLab/nextgsim#477; program anchor NextgCoreLab/nextgsim#458</li>
 <li>Enablers: NextgCoreLab/nextgcore#1385 (smfd step 3b; built by NextgCoreLab/nextgcore#1406), NextgCoreLab/nextgcore#299 (pcfd’s UDR policy-data subscription; built by NextgCoreLab/nextgcore#311), NextgCoreLab/nextgcore#1461 and NextgCoreLab/nextgcore#1467 (pcfd reads its subscriber store, and keeps its UDR subscription), NextgCoreLab/nextgcore#1475 (upfd MBR units; fixed by NextgCoreLab/nextgcore#1476), NextgCoreLab/nextgcore#1465 (amfd relays the COMPLETE; fixed by NextgCoreLab/nextgcore#1470), NextgCoreLab/nextgcore#1479 (pcfd NRF registration race; fixed by NextgCoreLab/nextgcore#1483), NextgCoreLab/nextgsim#454 (Session-AMBR changes reported above NAS; built by NextgCoreLab/nextgsim#494, NextgCoreLab/nextgsim#496)</li>
@@ -7265,7 +7464,7 @@ upf_dataplane_dropped_packets_by_reason_total{reason="qer_gate"} 0
 </table>
 </div>
 <p>Crate-level limits of the #458 convention: the process has no <code>/metrics</code> and opens no listener, so the <code>nextg_demo_enabled</code> series is written once to stderr; the <code>WARN DEMO MODE ACTIVE</code> banner and the <code>[demo:d444c-task-vs-raw]</code> log lines go to stderr; the table goes to stdout and carries no prefix. There is no runtime switch (one-shot process). There is no nextgcore Kubernetes overlay: the sweep has no network path. Instead, a portable demo-only Kubernetes Job runs the same example on any cluster (see <a href="#run-on-kubernetes">Run on Kubernetes</a>); it shows that the shipped container reproduces the golden table, not anything about a network.</p>
-<h2 id="components-8"><a class="header" href="#components-8">Components</a></h2>
+<h2 id="components-9"><a class="header" href="#components-9">Components</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -7280,7 +7479,7 @@ upf_dataplane_dropped_packets_by_reason_total{reason="qer_gate"} 0
 </tbody>
 </table>
 </div>
-<h3 id="interfaces-and-procedures-8"><a class="header" href="#interfaces-and-procedures-8">Interfaces and procedures</a></h3>
+<h3 id="interfaces-and-procedures-9"><a class="header" href="#interfaces-and-procedures-9">Interfaces and procedures</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -7570,13 +7769,13 @@ patches:
 <li><strong>Determinism</strong> is per platform: the golden is pinned on Linux x86_64 with the platform’s <code>f64</code> <code>ln</code>/<code>cos</code>/<code>sqrt</code>. The image is amd64 and the Job is pinned to amd64 nodes. On an arm64 node the amd64 binary would not start at all (<code>exec format error</code>), which is why the Job carries the nodeSelector. A native arm64 build is untested and may differ from the x86_64 golden in the last digit; the diff would report it.</li>
 <li><strong>The Kubernetes run is a reproducibility check, not a network demo.</strong> The Job talks to nothing, and the cluster contributes only scheduling and a container runtime.</li>
 </ul>
-<h2 id="references-8"><a class="header" href="#references-8">References</a></h2>
-<h3 id="3gpp-specifications-8"><a class="header" href="#3gpp-specifications-8">3GPP specifications</a></h3>
+<h2 id="references-9"><a class="header" href="#references-9">References</a></h2>
+<h3 id="3gpp-specifications-9"><a class="header" href="#3gpp-specifications-9">3GPP specifications</a></h3>
 <ul>
 <li>TR 22.870 §9.13, <em>Use case on intelligent transmission service for user experience improvement</em>: names semantic communication. Stage-1 framing only.</li>
 <li>TR 22.870 §6.59.1, <em>Description</em> (in §6.59, <em>Use case on 6G provide communication service for AI traffic</em>): token error tolerance. Stage-1 framing only.</li>
 </ul>
-<h3 id="tickets-and-pull-requests-8"><a class="header" href="#tickets-and-pull-requests-8">Tickets and pull requests</a></h3>
+<h3 id="tickets-and-pull-requests-9"><a class="header" href="#tickets-and-pull-requests-9">Tickets and pull requests</a></h3>
 <ul>
 <li>Demo ticket: NextgCoreLab/nextgsim#479; program anchor NextgCoreLab/nextgsim#458</li>
 <li>Enablers: NextgCoreLab/nextgsim#477 (the pinned generator, the encoders and the classifier; built by NextgCoreLab/nextgsim#520)</li>
@@ -7739,7 +7938,7 @@ patches:
 </ul>
 <p>Krum needs n &gt; 2f + 2 members. With f = 1 that is 5 or more, so in the 3-member <code>t8-exclusion</code> shape every Krum round is refused and names nobody. The exclusion line there comes from T8 only.</p>
 <p>Switching: <code>nr-cli &lt;ue-005&gt; demo d445a-fl-t8 set mode=&lt;mode&gt;</code> flips poisoning from the next round (audited; <code>mode=bogus</code> is rejected and the mode stays). The AF and nefd switch by config plus restart. <code>nr-cli &lt;ue&gt; fl-status</code> shows the member, state, sessions, rounds trained and the last loss. <code>nr-cli &lt;ue&gt; fl-train</code> starts a client configured with <code>autostart: false</code>.</p>
-<h2 id="components-9"><a class="header" href="#components-9">Components</a></h2>
+<h2 id="components-10"><a class="header" href="#components-10">Components</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -7761,7 +7960,7 @@ patches:
 </tbody>
 </table>
 </div>
-<h3 id="interfaces-and-procedures-9"><a class="header" href="#interfaces-and-procedures-9">Interfaces and procedures</a></h3>
+<h3 id="interfaces-and-procedures-10"><a class="header" href="#interfaces-and-procedures-10">Interfaces and procedures</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -7875,8 +8074,8 @@ Monitoring event subscription created: id=d248427d-..., scsAsId=d445a-fl-af, typ
 <li>The AF has no <code>/metrics</code> listener (as with D444A’s sink). Its demo state is in the startup banner and the <code>[demo:d445a-fl-t8]</code> lines.</li>
 <li>One FL client per <code>nr-ue</code> process (the first UE instance): the overlay runs one UE per pod.</li>
 </ul>
-<h2 id="references-9"><a class="header" href="#references-9">References</a></h2>
-<h3 id="3gpp-specifications-9"><a class="header" href="#3gpp-specifications-9">3GPP specifications</a></h3>
+<h2 id="references-10"><a class="header" href="#references-10">References</a></h2>
+<h3 id="3gpp-specifications-10"><a class="header" href="#3gpp-specifications-10">3GPP specifications</a></h3>
 <ul>
 <li>TS 23.501 §5.46, <em>Assistance to AI/ML Operations in the Application Layer</em> (§5.46.1, <em>General</em>): the framing of an application-layer FL server assisted by the 5GC. The FL logic itself is out of 3GPP scope.</li>
 <li>TS 23.502 §4.15.10, <em>AF specific UE ID retrieval</em>: the AF names a member by its PDU-session address and gets its External Identifier.</li>
@@ -7888,7 +8087,7 @@ Monitoring event subscription created: id=d248427d-..., scsAsId=d445a-fl-af, typ
 <li>TS 24.501 §5.5.2.2, <em>UE-initiated de-registration procedure</em>: ue3’s departure.</li>
 <li>TS 29.522 (UE ID retrieval, <code>TS29522_UEId.yaml</code>) and TS 29.122 (<code>MonitoringEventSubscription</code>): named without a clause; neither is vendored here.</li>
 </ul>
-<h3 id="tickets-and-pull-requests-9"><a class="header" href="#tickets-and-pull-requests-9">Tickets and pull requests</a></h3>
+<h3 id="tickets-and-pull-requests-10"><a class="header" href="#tickets-and-pull-requests-10">Tickets and pull requests</a></h3>
 <ul>
 <li>Demo ticket: NextgCoreLab/nextgsim#480; follow-ups NextgCoreLab/nextgsim#556 (the AF’s NRF heart-beat) and NextgCoreLab/nextgsim#552 (a d445a test flake); program anchor NextgCoreLab/nextgsim#458</li>
 <li>Enablers: NextgCoreLab/nextgcore#1455 (upfd <code>--nat-exclude</code> and per-session byte counters; built by NextgCoreLab/nextgcore#1463)</li>
@@ -7952,7 +8151,7 @@ alongside another handover-triggering demo fails with <code>HandoverDemoConflict
 At runtime, <code>nr-cli &lt;gnb-b&gt; demo d446a-agent-conflict set mode=&lt;mode&gt;</code> applies
 to the next contest and is audited as <code>PolicyChanged</code>. Read the audit with
 <code>nr-cli &lt;gnb-b&gt; agent-audit --json</code>.</p>
-<h2 id="components-10"><a class="header" href="#components-10">Components</a></h2>
+<h2 id="components-11"><a class="header" href="#components-11">Components</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -7969,7 +8168,7 @@ to the next contest and is audited as <code>PolicyChanged</code>. Read the audit
 </tbody>
 </table>
 </div>
-<h3 id="interfaces-and-procedures-10"><a class="header" href="#interfaces-and-procedures-10">Interfaces and procedures</a></h3>
+<h3 id="interfaces-and-procedures-11"><a class="header" href="#interfaces-and-procedures-11">Interfaces and procedures</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -8182,8 +8381,8 @@ nothing is Pending, so a later request is admitted without a contest.
 <code>PolicyChanged</code> is recorded at the first contest after the <code>set</code>. The <code>set</code>
 itself is audited at once by nextgsim-demo.</li>
 </ul>
-<h2 id="references-10"><a class="header" href="#references-10">References</a></h2>
-<h3 id="3gpp-specifications-10"><a class="header" href="#3gpp-specifications-10">3GPP specifications</a></h3>
+<h2 id="references-11"><a class="header" href="#references-11">References</a></h2>
+<h3 id="3gpp-specifications-11"><a class="header" href="#3gpp-specifications-11">3GPP specifications</a></h3>
 <ul>
 <li>TS 38.300 §15.5.1.3, <em>Load balancing action based on handovers</em>: the target performs admission control for a load-balancing handover, which is where the booster arbitrates.</li>
 <li>TS 38.300 §15.4.2.1, <em>Intra-system energy saving</em>: a booster may prevent incoming handovers only during the switch-off time period; refusing while the switch-off is only Pending is this demo’s non-normative policy.</li>
@@ -8194,7 +8393,7 @@ itself is audited at once by nextgsim-demo.</li>
 <li>TS 38.331 §5.3.5, <em>RRC reconfiguration</em>: the handover command and its completion at gNB-B.</li>
 <li>TS 23.502 §4.9.1.3, <em>Inter NG-RAN node N2 based handover</em>: the end-to-end procedure that amfd relays.</li>
 </ul>
-<h3 id="tickets-and-pull-requests-10"><a class="header" href="#tickets-and-pull-requests-10">Tickets and pull requests</a></h3>
+<h3 id="tickets-and-pull-requests-11"><a class="header" href="#tickets-and-pull-requests-11">Tickets and pull requests</a></h3>
 <ul>
 <li>Demo ticket: NextgCoreLab/nextgsim#483; follow-ups NextgCoreLab/nextgsim#568 (the deterministic uplink burst) and NextgCoreLab/nextgcore#1630 (the same for the EKS arm); program anchor NextgCoreLab/nextgsim#458</li>
 <li>Enablers: none beyond the base N2 handover in amfd and nextgsim-gnb, on nextgcore’s <code>docker-compose.demo-n2ho.yml</code></li>
@@ -8279,7 +8478,7 @@ The policy filters before ranking, and the token budget is a hard cap.</li>
 With <code>demo.enabled: false</code>, or no <code>demo:</code> block, NKEF answers from an empty store and no
 tee sends anything. A default build does not register the demo at all.</p>
 <p>CLI: <code>nkef-query [--as internal|external] &lt;question&gt;</code> and <code>nkef-status</code>.</p>
-<h2 id="components-11"><a class="header" href="#components-11">Components</a></h2>
+<h2 id="components-12"><a class="header" href="#components-12">Components</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -8297,7 +8496,7 @@ tee sends anything. A default build does not register the demo at all.</p>
 </tbody>
 </table>
 </div>
-<h3 id="interfaces-and-procedures-11"><a class="header" href="#interfaces-and-procedures-11">Interfaces and procedures</a></h3>
+<h3 id="interfaces-and-procedures-12"><a class="header" href="#interfaces-and-procedures-12">Interfaces and procedures</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -8561,8 +8760,8 @@ derives the NSR from NWDAF User Data Congestion analytics, so this is a departur
 <li>Freshness, staleness and expiry are project-defined.</li>
 <li>The baseline is today’s NKEF, which returns nothing live.</li>
 </ul>
-<h2 id="references-11"><a class="header" href="#references-11">References</a></h2>
-<h3 id="3gpp-specifications-11"><a class="header" href="#3gpp-specifications-11">3GPP specifications</a></h3>
+<h2 id="references-12"><a class="header" href="#references-12">References</a></h2>
+<h3 id="3gpp-specifications-12"><a class="header" href="#3gpp-specifications-12">3GPP specifications</a></h3>
 <ul>
 <li>TS 29.518 §5.3.2.2.2, <em>Creation of a subscription</em> (in §5.3.2.2, <em>Subscribe</em>), and §5.3.2.3, <em>Unsubscribe</em> (Namf_EventExposure): the per-query subscription with <code>immediateFlag</code>, whose <code>reportList</code> carries the last known location and the CM state, and its removal. A RAN node is not among the service’s known consumers (§5.3.1, <em>Service Description</em>), hence the stand-in label.</li>
 <li>TS 29.510 §5.3.2.2, <em>NFDiscover</em>: the NRF poll that the expiry rests on.</li>
@@ -8571,7 +8770,7 @@ derives the NSR from NWDAF User Data Congestion analytics, so this is a departur
 <li>TS 38.413 §8.6.1, <em>Initial UE Message</em>: the ULI that the AMF echoes back (the echo caveat).</li>
 <li>TS 23.502 §4.15.7, <em>Network status reporting</em>: the shape of the external consumer’s answer. The load rule is project-defined (honesty labels).</li>
 </ul>
-<h3 id="tickets-and-pull-requests-11"><a class="header" href="#tickets-and-pull-requests-11">Tickets and pull requests</a></h3>
+<h3 id="tickets-and-pull-requests-12"><a class="header" href="#tickets-and-pull-requests-12">Tickets and pull requests</a></h3>
 <ul>
 <li>Demo ticket: NextgCoreLab/nextgsim#488; program anchor NextgCoreLab/nextgsim#458</li>
 <li>Enablers: NextgCoreLab/nextgsim#457 (the shared h2c SBI client; built by NextgCoreLab/nextgsim#501), NextgCoreLab/nextgsim#456 (the demo check library and revert harness; built by NextgCoreLab/nextgsim#503)</li>
