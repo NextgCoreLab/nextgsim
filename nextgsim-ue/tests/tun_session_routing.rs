@@ -1,0 +1,336 @@
+//! #650: the kernel delivers a PDU session's downlink to a socket bound to the
+//! session's interface, whatever the reverse-path filter, because the UE
+//! programs the interface's default route and source rule (`tun/routing.rs`).
+//!
+//! The namespace of this test is the D443A UE's: the session interface
+//! (10.45.0.2/24), no default route, and an answer arriving from an address the
+//! namespace has no route to (10.60.0.11, the edge server). With
+//! `rp_filter` 2 (loose, what an Ubuntu host hands its containers) or 1
+//! (strict), the kernel dropped that answer and counted it in
+//! `IPReversePathFilter`; the demo-d443a CI job lost all ten job answers that
+//! way.
+//!
+//! The test drives the real `TunTask` against the real kernel, so it needs
+//! `CAP_NET_ADMIN`, `/dev/net/tun`, a writable `/proc/sys/net` and iproute2's
+//! `ip` (an independent view of what was programmed). It sets `rp_filter`, so it
+//! refuses to run in a namespace that has an IPv4 route: somebody's working
+//! network. Ignored by default; run it in a network namespace of its own:
+//!
+//! ```text
+//! cargo test -p nextgsim-ue --test tun_session_routing --no-run   # prints the binary
+//! sudo unshare --net <binary> --ignored
+//! # or, in a container: docker run --privileged --network none ... <binary> --ignored
+//! ```
+#![cfg(target_os = "linux")]
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::process::Command;
+use std::time::Duration;
+
+use nextgsim_common::OctetString;
+use nextgsim_ue::tun::routing::RULE_PRIORITY;
+use nextgsim_ue::tun::{TunAppMessage, TunMessage, TunTask, TunTaskConfig};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+const UE: Ipv4Addr = Ipv4Addr::new(10, 45, 0, 2);
+const NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+/// The edge server: outside every subnet of this namespace.
+const EAS: Ipv4Addr = Ipv4Addr::new(10, 60, 0, 11);
+const EAS_PORT: u16 = 9471;
+const PSI: i32 = 1;
+
+fn set_rp_filter(mode: u8) {
+    for conf in ["all", "default"] {
+        let path = format!("/proc/sys/net/ipv4/conf/{conf}/rp_filter");
+        std::fs::write(&path, format!("{mode}\n")).unwrap_or_else(|e| {
+            panic!("cannot write {path} ({e}): needs a writable /proc/sys/net")
+        });
+    }
+}
+
+/// The IPv4 routes of this thread's network namespace, `local` table aside:
+/// none in a namespace nobody has configured (a fresh one may still hold the
+/// kernel's fallback tunnel devices, down and without an address).
+fn routes() -> Vec<String> {
+    std::fs::read_to_string("/proc/thread-self/net/route")
+        .expect("/proc/thread-self/net/route")
+        .lines()
+        .skip(1)
+        .map(|line| line.trim_end().to_string())
+        .collect()
+}
+
+/// Packets this namespace's kernel dropped on the reverse-path check.
+fn reverse_path_drops() -> u64 {
+    let text = std::fs::read_to_string("/proc/thread-self/net/netstat").expect("netstat");
+    let mut lines = text.lines();
+    while let (Some(names), Some(values)) = (lines.next(), lines.next()) {
+        if !names.starts_with("TcpExt:") {
+            continue;
+        }
+        let at = names
+            .split_whitespace()
+            .position(|n| n == "IPReversePathFilter")
+            .expect("TcpExt has IPReversePathFilter");
+        return values
+            .split_whitespace()
+            .nth(at)
+            .and_then(|v| v.parse().ok())
+            .expect("a counter value");
+    }
+    panic!("no TcpExt line in /proc/thread-self/net/netstat");
+}
+
+fn ip(args: &[&str]) -> String {
+    let out = Command::new("ip")
+        .args(args)
+        .output()
+        .expect("this test needs iproute2's `ip` as an independent view of the rules and routes");
+    assert!(
+        out.status.success(),
+        "ip {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The rule of the session address at the UE's priority, as `ip` prints it
+/// (`<pref>: from 10.45.0.2 lookup <table>`), and its table.
+fn session_rule() -> Option<(String, String)> {
+    let prefix = format!("{RULE_PRIORITY}:");
+    ip(&["-4", "rule", "show"]).lines().find_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        (words.first() == Some(&prefix.as_str()) && words.get(1..3) == Some(&["from", "10.45.0.2"]))
+            .then(|| {
+                let table = words.last().expect("a table").to_string();
+                (line.trim().to_string(), table)
+            })
+    })
+}
+
+fn ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum: u32 = header
+        .chunks(2)
+        .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+        .sum();
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// The UDP ports of an IPv4 packet from the UE to the edge server's job port.
+fn job_ports(packet: &[u8]) -> Option<(u16, u16)> {
+    if packet.len() < 28 || packet[0] >> 4 != 4 || packet[9] != 17 {
+        return None;
+    }
+    let ihl = usize::from(packet[0] & 0x0F) * 4;
+    if packet[12..16] != UE.octets() || packet[16..20] != EAS.octets() || packet.len() < ihl + 8 {
+        return None;
+    }
+    let source = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
+    let destination = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
+    (destination == EAS_PORT).then_some((source, destination))
+}
+
+/// The edge server's answer: IPv4/UDP from `EAS:EAS_PORT` to `UE:ue_port`. No
+/// UDP checksum (zero: not computed, RFC 768).
+fn answer_packet(ue_port: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let total = 20 + udp_len;
+    let mut p = vec![0x45, 0, 0, 0, 0, 1, 0, 0, 64, 17, 0, 0];
+    p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    p.extend_from_slice(&EAS.octets());
+    p.extend_from_slice(&UE.octets());
+    let checksum = ipv4_checksum(&p);
+    p[10..12].copy_from_slice(&checksum.to_be_bytes());
+    p.extend_from_slice(&EAS_PORT.to_be_bytes());
+    p.extend_from_slice(&ue_port.to_be_bytes());
+    p.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    p.extend_from_slice(&[0, 0]);
+    p.extend_from_slice(payload);
+    p
+}
+
+/// One PDU session on a fresh `TunTask`, and one job exchange over it.
+struct Session {
+    tun_tx: mpsc::Sender<TunMessage>,
+    app_rx: mpsc::Receiver<TunAppMessage>,
+    name: String,
+}
+
+impl Session {
+    async fn establish(configure_routing: bool) -> Self {
+        let (tun_tx, tun_rx) = mpsc::channel(16);
+        let (app_tx, mut app_rx) = mpsc::channel(64);
+        let config = TunTaskConfig {
+            configure_routing,
+            ..TunTaskConfig::default()
+        };
+        tokio::spawn(async move {
+            TunTask::new(config, app_tx).run(tun_rx).await;
+        });
+        tun_tx
+            .send(TunMessage::CreateInterface {
+                psi: PSI,
+                address: UE,
+                netmask: NETMASK,
+            })
+            .await
+            .expect("TUN task");
+        let name = loop {
+            match tokio::time::timeout(Duration::from_secs(5), app_rx.recv()).await {
+                Ok(Some(TunAppMessage::InterfaceCreated { psi: PSI, name })) => break name,
+                Ok(Some(TunAppMessage::Error { message })) => {
+                    panic!("no TUN interface ({message}): needs CAP_NET_ADMIN and /dev/net/tun")
+                }
+                Ok(Some(_)) => {}
+                other => panic!("the TUN task did not create the interface: {other:?}"),
+            }
+        };
+        Self {
+            tun_tx,
+            app_rx,
+            name,
+        }
+    }
+
+    /// The demo's job exchange (`nextgsim-she`'s `job::client_socket`): a UDP
+    /// socket bound to the session interface and connected to the edge server
+    /// sends a job; the answer comes back down the session. Whether the socket
+    /// received the answer.
+    async fn job_is_answered(&mut self) -> bool {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .expect("bind");
+        socket
+            .bind_device(Some(self.name.as_bytes()))
+            .expect("SO_BINDTODEVICE");
+        socket
+            .connect(SocketAddr::from((EAS, EAS_PORT)))
+            .await
+            .expect("connect: a socket bound to a device needs no route");
+        socket.send(b"job").await.expect("send");
+
+        // The uplink: the job leaves through the session interface.
+        let ue_port = loop {
+            match tokio::time::timeout(Duration::from_secs(5), self.app_rx.recv()).await {
+                Ok(Some(TunAppMessage::UplinkData { psi: PSI, data })) => {
+                    if let Some((source, _)) = job_ports(data.as_ref()) {
+                        break source;
+                    }
+                }
+                Ok(Some(_)) => {}
+                other => panic!("the job never left through {}: {other:?}", self.name),
+            }
+        };
+
+        // The downlink: the answer, written to the interface as the UE writes
+        // every downlink packet.
+        self.tun_tx
+            .send(TunMessage::WriteData {
+                psi: PSI,
+                data: OctetString::from(answer_packet(ue_port, b"done")),
+            })
+            .await
+            .expect("TUN task");
+        let mut buf = [0u8; 64];
+        match tokio::time::timeout(Duration::from_millis(500), socket.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                assert_eq!(&buf[..n], b"done");
+                true
+            }
+            Ok(Err(e)) => panic!("receive: {e}"),
+            Err(_) => false,
+        }
+    }
+
+    /// Releases the session and waits until its interface is gone.
+    async fn release(mut self) {
+        self.tun_tx
+            .send(TunMessage::DestroyInterface { psi: PSI })
+            .await
+            .expect("TUN task");
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), self.app_rx.recv()).await {
+                Ok(Some(TunAppMessage::InterfaceDestroyed { psi: PSI })) => return,
+                Ok(Some(_)) => {}
+                other => panic!("the TUN task did not destroy the interface: {other:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "needs CAP_NET_ADMIN, /dev/net/tun and a network namespace of its own (module doc)"]
+async fn a_session_answer_from_off_link_is_delivered_under_the_reverse_path_filter() {
+    let present = routes();
+    assert!(
+        present.is_empty(),
+        "this test sets rp_filter, so it runs only in a network namespace of its own \
+         (`unshare --net`, or a container with `--network none`); this one has routes: {present:?}"
+    );
+
+    // 1. The UE before #650: no route, no rule. The loose filter drops the answer.
+    set_rp_filter(2);
+    let mut session = Session::establish(false).await;
+    assert_eq!(session_rule(), None, "routing off: no rule");
+    let drops = reverse_path_drops();
+    assert!(
+        !session.job_is_answered().await,
+        "with no route to 10.60.0.11 the loose reverse-path filter drops the answer: if it \
+         arrived, this namespace does not filter and the test proves nothing"
+    );
+    assert_eq!(
+        reverse_path_drops(),
+        drops + 1,
+        "the kernel counts the dropped answer in IPReversePathFilter"
+    );
+    session.release().await;
+
+    // 2. The UE as shipped, loose filter: the answer arrives, nothing is dropped.
+    let mut session = Session::establish(true).await;
+    let (rule, table) = session_rule().expect("a rule from the session address");
+    assert!(
+        rule.ends_with(&format!("from {UE} lookup {table}")),
+        "{rule}"
+    );
+    let routes = ip(&["-4", "route", "show", "table", &table]);
+    assert_eq!(
+        routes.split_whitespace().take(3).collect::<Vec<_>>(),
+        ["default", "dev", session.name.as_str()],
+        "the table holds the session's default route: {routes:?}"
+    );
+    let drops = reverse_path_drops();
+    assert!(
+        session.job_is_answered().await,
+        "rp_filter=2 with the route and rule"
+    );
+    assert_eq!(reverse_path_drops(), drops, "nothing dropped");
+
+    // 3. Released: the rule goes with the session, and the route with the interface.
+    session.release().await;
+    assert_eq!(session_rule(), None, "the rule is removed with the session");
+    assert_eq!(
+        ip(&["-4", "route", "show", "table", "all"])
+            .lines()
+            .filter(|l| l.contains(&format!("table {table}")))
+            .count(),
+        0,
+        "no route left in table {table}"
+    );
+
+    // 4. The strict filter: the same, because the rule makes the session
+    //    interface the path back for the session's address.
+    set_rp_filter(1);
+    let mut session = Session::establish(true).await;
+    let drops = reverse_path_drops();
+    assert!(
+        session.job_is_answered().await,
+        "rp_filter=1 with the route and rule"
+    );
+    assert_eq!(reverse_path_drops(), drops, "nothing dropped");
+    session.release().await;
+    assert_eq!(session_rule(), None);
+}

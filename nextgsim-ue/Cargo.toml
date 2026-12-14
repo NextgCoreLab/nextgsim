@@ -148,3 +148,9 @@ tun-rs.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
 serde_json.workspace = true
+
+# rtnetlink for each PDU session interface's default route and source rule
+# (#650, tun/routing.rs): a raw AF_NETLINK socket through socket2's safe API, so
+# the UE needs no `ip` binary in its image.
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true

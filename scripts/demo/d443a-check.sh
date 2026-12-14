@@ -28,8 +28,9 @@
 #   load      SIGUSR1 to eas-local (--load 5): EAS-KPI-PATCH svcKpi.avlComp=5
 #             (200), then 2 jobs: EES-SEL selected=[eas-regional] result=201 and
 #             the jobs ok on eas-regional.
-# On any exit, `main` captures every service's log and tears the stack down;
-# `preflight`, pass or fail, tears down what its `compose run` created.
+# On any exit, `main` captures every service's log and the UE's kernel state
+# (ue-netstate.log, #650) and tears the stack down; `preflight`, pass or fail,
+# tears down what its `compose run` created.
 #
 # Images: nextgcore-rust/<nf>:$NEXTGCORE_TAG (the 6G profile's features, eesd and
 # smfd with demo-d443a-edge-budget), nextgsim-gnb:$NEXTGSIM_TAG and
@@ -102,12 +103,36 @@ if [ "$mode" = preflight ]; then
     exit "$rc"
 fi
 
+# The kernel's side of the UE's user plane (#650), which no service logs: the
+# reverse-path filter of the UE's namespace (inherited from the host: 2 on
+# Ubuntu, 0 on Docker Desktop), the rule and route the UE holds for its PDU
+# session, and how many packets the filter has dropped there. A job answer the
+# filter drops is, in every service's log, an answer that never came.
+ue_netstate() {
+    local f="$DEMO_ARTEFACTS/ue-netstate.log" dropped
+    # shellcheck disable=SC2016  # expanded by the UE container's sh, on purpose
+    demo_compose exec -T ue sh -c '
+        for c in all default uesimtun0; do
+            echo "rp_filter $c=$(cat /proc/sys/net/ipv4/conf/$c/rp_filter 2>/dev/null || echo absent)"
+        done
+        echo "IPReversePathFilter=$(nstat -az TcpExtIPReversePathFilter | sed -n "s/^TcpExtIPReversePathFilter  *\([0-9][0-9]*\).*/\1/p")"
+        echo "--- ip -4 rule"
+        ip -4 rule
+        echo "--- ip -4 route show table all (but local)"
+        ip -4 route show table all | grep -v "table local"
+    ' > "$f" 2>&1 || true
+    dropped="$(sed -n 's/^IPReversePathFilter=\([0-9][0-9]*\)$/\1/p' "$f")"
+    if [ "${dropped:-0}" -gt 0 ]; then
+        demo_info "ue: the kernel dropped $dropped downlink packet(s) on the reverse-path filter ($(grep '^rp_filter ' "$f" | tr '\n' ' ')); see ue-netstate.log"
+    fi
+}
 # Every service's log, the one-shots (sbi-tls) and the 5GC's included.
 capture() {
     local s
     while read -r s; do
         demo_logs "$s" "$DEMO_ARTEFACTS/$s.log"
     done < <(demo_compose config --services)
+    ue_netstate
 }
 teardown() {
     capture

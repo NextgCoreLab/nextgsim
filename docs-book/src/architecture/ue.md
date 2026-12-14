@@ -315,7 +315,10 @@ The lifecycle and packet paths (`main.rs`, `tun/task.rs`, `rls/task.rs`):
 `process_sm_outputs` sends `TunMessage::CreateInterface`, and `SessionReleased`
 sends `TunMessage::DestroyInterface`. `TunTask` (`tun/task.rs`) creates a
 `TunInterface` (a `tun-rs` `AsyncDevice`) named from `TunTaskConfig::default()`
-(prefix `uesimtun`, MTU 1400), keyed by PSI.
+(prefix `uesimtun`, MTU 1400), keyed by PSI. Unless the UE runs with
+`-r/--no-routing-config`, it then programs the interface's default route and
+source rule (`tun/routing.rs`, nextgsim#650) and removes them with the
+interface; see [PDU session user plane](../concepts/pdu-session-userplane.md).
 
 **Uplink (TUN → gNB):**
 

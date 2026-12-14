@@ -1,0 +1,535 @@
+//! Policy routing for a PDU session's TUN interface (#650).
+//!
+//! A PDU session reaches its whole data network, but the interface the UE
+//! creates for it carries only the connected route of its own prefix. An
+//! application sends through the session by binding its socket to the
+//! interface, and that needs no route. The answer does: before the kernel
+//! delivers a packet it checks the route back to the packet's source (reverse
+//! path filtering, `net.ipv4.conf.*.rp_filter`, RFC 3704). In the loose mode
+//! (2) it drops the packet when the namespace has no route to the source at
+//! all: a UE on a network with no default route lost every downlink packet
+//! from an address outside its own subnets. In the strict mode (1) it also
+//! drops the packet when that route leaves through another interface: a UE
+//! whose default route is its `eth0` (a Kubernetes pod) lost the same
+//! packets. One mode or the other is the default of several distributions,
+//! and so of their containers.
+//!
+//! So the UE programs, for each session interface, what a UE's IP stack holds
+//! for a PDN connection:
+//!
+//! ```text
+//! ip route add default dev <tun> table <T>
+//! ip rule  add from <UE address>/32 lookup <T> pref <RULE_PRIORITY>
+//! ```
+//!
+//! with `T = ROUTE_TABLE_BASE + ifindex`. Packets from the session's address
+//! leave through the session, and the reverse-path check of a packet to that
+//! address finds the session interface, in either mode. Nothing else in the
+//! namespace is routed differently: the rule matches only that source address,
+//! and the table holds only that default route.
+//!
+//! The messages are rtnetlink (`NETLINK_ROUTE`), built here octet by octet so
+//! the UE needs no `ip` binary in its image. Linux only; elsewhere
+//! [`install`] reports that it is unsupported.
+
+use std::io;
+use std::net::Ipv4Addr;
+
+/// The routing table of the interface with index `i` is `ROUTE_TABLE_BASE + i`.
+/// An interface index is unique in its network namespace, so the table is too.
+/// The base ("NG" in ASCII, shifted) keeps clear of the small table numbers
+/// administrators and CNI plugins use.
+pub const ROUTE_TABLE_BASE: u32 = 0x4E47_0000;
+
+/// The priority of every rule the UE adds: after the `local` table (0), before
+/// `main` (32766). Given explicitly so that a rule can be removed exactly, and
+/// so that adding the same rule twice is refused by the kernel rather than
+/// stacked.
+pub const RULE_PRIORITY: u32 = 0x4E47;
+
+/// What the UE programs for one PDU session's interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRoute {
+    /// The interface index of the session's TUN device.
+    pub if_index: u32,
+    /// The session's IPv4 address.
+    pub address: Ipv4Addr,
+}
+
+impl SessionRoute {
+    /// The routing table holding this session's default route.
+    #[must_use]
+    pub const fn table(&self) -> u32 {
+        ROUTE_TABLE_BASE.wrapping_add(self.if_index)
+    }
+}
+
+/// The rtnetlink messages, built and read as octets. Compiled where they are
+/// sent (Linux) and for the tests, which check the octets on any host.
+#[cfg(any(target_os = "linux", test))]
+mod wire {
+    use std::io;
+
+    use super::{SessionRoute, RULE_PRIORITY};
+
+    pub(super) const AF_INET: u8 = 2;
+
+    pub(super) const NLMSG_ERROR: u16 = 2;
+    pub(super) const RTM_NEWROUTE: u16 = 24;
+    pub(super) const RTM_DELROUTE: u16 = 25;
+    pub(super) const RTM_NEWRULE: u16 = 32;
+    pub(super) const RTM_DELRULE: u16 = 33;
+
+    pub(super) const NLM_F_REQUEST: u16 = 0x001;
+    pub(super) const NLM_F_ACK: u16 = 0x004;
+    pub(super) const NLM_F_REPLACE: u16 = 0x100;
+    pub(super) const NLM_F_EXCL: u16 = 0x200;
+    pub(super) const NLM_F_CREATE: u16 = 0x400;
+
+    pub(super) const RT_TABLE_UNSPEC: u8 = 0;
+    pub(super) const RTPROT_STATIC: u8 = 4;
+    pub(super) const RT_SCOPE_LINK: u8 = 253;
+    pub(super) const RTN_UNICAST: u8 = 1;
+    pub(super) const RTA_OIF: u16 = 4;
+    pub(super) const RTA_TABLE: u16 = 15;
+
+    pub(super) const FR_ACT_TO_TBL: u8 = 1;
+    pub(super) const FRA_SRC: u16 = 2;
+    pub(super) const FRA_PRIORITY: u16 = 6;
+    pub(super) const FRA_TABLE: u16 = 15;
+
+    /// `struct nlmsghdr`.
+    pub(super) const NLMSG_HDRLEN: usize = 16;
+
+    /// Whether a message adds or removes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Op {
+        Add,
+        Remove,
+    }
+
+    /// A netlink header and a 12-octet family header (`struct rtmsg` and
+    /// `struct fib_rule_hdr` have the same size), length not yet set.
+    pub(super) fn header(kind: u16, flags: u16, seq: u32, family_header: [u8; 12]) -> Vec<u8> {
+        let mut m = Vec::with_capacity(64);
+        m.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_len, set by `finish`
+        m.extend_from_slice(&kind.to_ne_bytes());
+        m.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK | flags).to_ne_bytes());
+        m.extend_from_slice(&seq.to_ne_bytes());
+        m.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid: the kernel fills it
+        m.extend_from_slice(&family_header);
+        m
+    }
+
+    /// Appends one attribute (`struct rtattr`). Every payload here is four octets,
+    /// so no padding follows.
+    pub(super) fn attribute(m: &mut Vec<u8>, kind: u16, payload: [u8; 4]) {
+        m.extend_from_slice(&8u16.to_ne_bytes());
+        m.extend_from_slice(&kind.to_ne_bytes());
+        m.extend_from_slice(&payload);
+    }
+
+    pub(super) fn finish(mut m: Vec<u8>) -> Vec<u8> {
+        let len = u32::try_from(m.len()).unwrap_or(u32::MAX);
+        m[0..4].copy_from_slice(&len.to_ne_bytes());
+        m
+    }
+
+    /// `ip route add|del default dev <if_index> table <table>`: a unicast,
+    /// link-scope IPv4 default route. Adding replaces a route already there.
+    pub(super) fn route_message(op: Op, seq: u32, route: &SessionRoute) -> Vec<u8> {
+        let (kind, flags) = match op {
+            Op::Add => (RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE),
+            Op::Remove => (RTM_DELROUTE, 0),
+        };
+        // family, dst_len, src_len, tos, table, protocol, scope, type, flags (u32)
+        let rtmsg = [
+            AF_INET,
+            0,
+            0,
+            0,
+            RT_TABLE_UNSPEC,
+            RTPROT_STATIC,
+            RT_SCOPE_LINK,
+            RTN_UNICAST,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut m = header(kind, flags, seq, rtmsg);
+        attribute(&mut m, RTA_OIF, route.if_index.to_ne_bytes());
+        attribute(&mut m, RTA_TABLE, route.table().to_ne_bytes());
+        finish(m)
+    }
+
+    /// `ip rule add|del from <address>/32 lookup <table> pref RULE_PRIORITY`.
+    /// Adding is exclusive: the kernel answers `EEXIST` for a rule already there.
+    pub(super) fn rule_message(op: Op, seq: u32, route: &SessionRoute) -> Vec<u8> {
+        let (kind, flags) = match op {
+            Op::Add => (RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL),
+            Op::Remove => (RTM_DELRULE, 0),
+        };
+        // family, dst_len, src_len, tos, table, res1, res2, action, flags (u32)
+        let frh = [
+            AF_INET,
+            0,
+            32,
+            0,
+            RT_TABLE_UNSPEC,
+            0,
+            0,
+            FR_ACT_TO_TBL,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut m = header(kind, flags, seq, frh);
+        attribute(&mut m, FRA_SRC, route.address.octets());
+        attribute(&mut m, FRA_TABLE, route.table().to_ne_bytes());
+        attribute(&mut m, FRA_PRIORITY, RULE_PRIORITY.to_ne_bytes());
+        finish(m)
+    }
+
+    /// The kernel's verdict on request `seq`, read from one datagram: `Ok` for an
+    /// acknowledgement, the kernel's errno otherwise. A datagram without the
+    /// acknowledgement of `seq` is an error too.
+    pub(super) fn parse_ack(mut datagram: &[u8], seq: u32) -> io::Result<()> {
+        while datagram.len() >= NLMSG_HDRLEN {
+            let len =
+                u32::from_ne_bytes([datagram[0], datagram[1], datagram[2], datagram[3]]) as usize;
+            if len < NLMSG_HDRLEN || len > datagram.len() {
+                break;
+            }
+            let kind = u16::from_ne_bytes([datagram[4], datagram[5]]);
+            let msg_seq =
+                u32::from_ne_bytes([datagram[8], datagram[9], datagram[10], datagram[11]]);
+            if kind == NLMSG_ERROR && msg_seq == seq && len >= NLMSG_HDRLEN + 4 {
+                let code =
+                    i32::from_ne_bytes([datagram[16], datagram[17], datagram[18], datagram[19]]);
+                return match code {
+                    0 => Ok(()),
+                    e => Err(io::Error::from_raw_os_error(e.saturating_neg())),
+                };
+            }
+            // Messages are aligned to four octets.
+            let next = (len + 3) & !3;
+            if next >= datagram.len() {
+                break;
+            }
+            datagram = &datagram[next..];
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no netlink acknowledgement in the kernel's answer",
+        ))
+    }
+}
+
+/// Programs `route`: the default route in the session's table, then the rule
+/// sending the session address's packets to it. Both are idempotent: the route
+/// replaces one already there, and a rule already there is success.
+///
+/// # Errors
+///
+/// The kernel's error (`EPERM` without `CAP_NET_ADMIN`, `ENETDOWN` while the
+/// interface is down), or a socket error.
+#[cfg(target_os = "linux")]
+pub fn install(route: &SessionRoute) -> io::Result<()> {
+    use wire::{route_message, rule_message, Op};
+
+    let mut link = linux::RouteSocket::open()?;
+    link.request(|seq| route_message(Op::Add, seq, route))?;
+    match link.request(|seq| rule_message(Op::Add, seq, route)) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
+}
+
+/// Removes what [`install`] programmed for `route`. A rule or route already
+/// gone is success: the kernel drops the route itself when the interface goes.
+///
+/// # Errors
+///
+/// The kernel's error, or a socket error.
+#[cfg(target_os = "linux")]
+pub fn remove(route: &SessionRoute) -> io::Result<()> {
+    use wire::{route_message, rule_message, Op};
+
+    let mut link = linux::RouteSocket::open()?;
+    let rule = gone_is_ok(link.request(|seq| rule_message(Op::Remove, seq, route)));
+    let default = gone_is_ok(link.request(|seq| route_message(Op::Remove, seq, route)));
+    rule.and(default)
+}
+
+/// `ENOENT` (no such rule) and `ESRCH` (no such route) mean it is already gone.
+#[cfg(target_os = "linux")]
+fn gone_is_ok(result: io::Result<()>) -> io::Result<()> {
+    const ESRCH: i32 = 3;
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH) => Ok(()),
+        other => other,
+    }
+}
+
+/// Policy routing is programmed over rtnetlink, which only Linux has.
+///
+/// # Errors
+///
+/// Always [`io::ErrorKind::Unsupported`].
+#[cfg(not(target_os = "linux"))]
+pub fn install(_route: &SessionRoute) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// Policy routing is programmed over rtnetlink, which only Linux has.
+///
+/// # Errors
+///
+/// Always [`io::ErrorKind::Unsupported`].
+#[cfg(not(target_os = "linux"))]
+pub fn remove(_route: &SessionRoute) -> io::Result<()> {
+    Err(unsupported())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "policy routing for a PDU session's interface needs rtnetlink (Linux)",
+    )
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io::{self, Read};
+    use std::time::Duration;
+
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    use super::wire::parse_ack;
+
+    const AF_NETLINK: i32 = 16;
+    const NETLINK_ROUTE: i32 = 0;
+    /// The kernel acknowledges a request before `send` returns; the timeout
+    /// only bounds a kernel that never answers.
+    const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// An rtnetlink socket: one request, one acknowledgement.
+    pub(super) struct RouteSocket {
+        socket: Socket,
+        seq: u32,
+    }
+
+    impl RouteSocket {
+        pub(super) fn open() -> io::Result<Self> {
+            // Netlink does not tell datagram sockets from raw ones (netlink(7)).
+            let socket = Socket::new(
+                Domain::from(AF_NETLINK),
+                Type::DGRAM,
+                Some(Protocol::from(NETLINK_ROUTE)),
+            )?;
+            socket.set_read_timeout(Some(ACK_TIMEOUT))?;
+            Ok(Self { socket, seq: 0 })
+        }
+
+        /// Sends the message `build` makes for the next sequence number and
+        /// reads the kernel's verdict on it.
+        pub(super) fn request(&mut self, build: impl FnOnce(u32) -> Vec<u8>) -> io::Result<()> {
+            self.seq = self.seq.wrapping_add(1);
+            let message = build(self.seq);
+            let sent = self.socket.send(&message)?;
+            if sent != message.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write on the rtnetlink socket",
+                ));
+            }
+            let mut answer = [0u8; 1024];
+            let n = (&self.socket).read(&mut answer)?;
+            parse_ack(&answer[..n], self.seq)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wire::*;
+    use super::*;
+
+    const ROUTE: SessionRoute = SessionRoute {
+        if_index: 7,
+        address: Ipv4Addr::new(10, 45, 0, 2),
+    };
+
+    fn u16_at(m: &[u8], at: usize) -> u16 {
+        u16::from_ne_bytes([m[at], m[at + 1]])
+    }
+
+    fn u32_at(m: &[u8], at: usize) -> u32 {
+        u32::from_ne_bytes([m[at], m[at + 1], m[at + 2], m[at + 3]])
+    }
+
+    /// The attributes after the netlink and family headers, as (type, payload).
+    fn attributes(m: &[u8]) -> Vec<(u16, [u8; 4])> {
+        let mut out = Vec::new();
+        let mut at = NLMSG_HDRLEN + 12;
+        while at + 8 <= m.len() {
+            assert_eq!(u16_at(m, at), 8, "every attribute here is 8 octets");
+            out.push((
+                u16_at(m, at + 2),
+                [m[at + 4], m[at + 5], m[at + 6], m[at + 7]],
+            ));
+            at += 8;
+        }
+        assert_eq!(at, m.len(), "no trailing octets");
+        out
+    }
+
+    #[test]
+    fn the_table_is_the_base_plus_the_interface_index() {
+        assert_eq!(ROUTE.table(), 0x4E47_0007);
+        assert_ne!(
+            ROUTE.table(),
+            SessionRoute {
+                if_index: 8,
+                ..ROUTE
+            }
+            .table(),
+            "two interfaces never share a table"
+        );
+    }
+
+    /// `ip route add default dev <7> table <T>`: RTM_NEWROUTE, create or
+    /// replace, an IPv4 /0 unicast link-scope route with the output interface
+    /// and the table as attributes.
+    #[test]
+    fn the_route_message_is_a_default_route_through_the_interface_in_its_table() {
+        let m = route_message(Op::Add, 3, &ROUTE);
+        assert_eq!(u32_at(&m, 0) as usize, m.len(), "nlmsg_len");
+        assert_eq!(u16_at(&m, 4), RTM_NEWROUTE);
+        assert_eq!(
+            u16_at(&m, 6),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+        );
+        assert_eq!(u32_at(&m, 8), 3, "nlmsg_seq");
+        assert_eq!(
+            &m[16..28],
+            &[
+                AF_INET,
+                0,
+                0,
+                0,
+                RT_TABLE_UNSPEC,
+                RTPROT_STATIC,
+                RT_SCOPE_LINK,
+                RTN_UNICAST,
+                0,
+                0,
+                0,
+                0
+            ],
+            "rtmsg: an IPv4 default route, dst_len 0"
+        );
+        assert_eq!(
+            attributes(&m),
+            vec![
+                (RTA_OIF, 7u32.to_ne_bytes()),
+                (RTA_TABLE, 0x4E47_0007u32.to_ne_bytes()),
+            ]
+        );
+    }
+
+    /// `ip rule add from 10.45.0.2/32 lookup <T> pref <P>`: RTM_NEWRULE,
+    /// exclusive, src_len 32, action "to table".
+    #[test]
+    fn the_rule_message_sends_the_session_address_to_its_table() {
+        let m = rule_message(Op::Add, 4, &ROUTE);
+        assert_eq!(u32_at(&m, 0) as usize, m.len(), "nlmsg_len");
+        assert_eq!(u16_at(&m, 4), RTM_NEWRULE);
+        assert_eq!(
+            u16_at(&m, 6),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
+        );
+        assert_eq!(u32_at(&m, 8), 4, "nlmsg_seq");
+        assert_eq!(
+            &m[16..28],
+            &[
+                AF_INET,
+                0,
+                32,
+                0,
+                RT_TABLE_UNSPEC,
+                0,
+                0,
+                FR_ACT_TO_TBL,
+                0,
+                0,
+                0,
+                0
+            ],
+            "fib_rule_hdr: from a /32, to a table"
+        );
+        assert_eq!(
+            attributes(&m),
+            vec![
+                (FRA_SRC, [10, 45, 0, 2]),
+                (FRA_TABLE, 0x4E47_0007u32.to_ne_bytes()),
+                (FRA_PRIORITY, RULE_PRIORITY.to_ne_bytes()),
+            ]
+        );
+    }
+
+    /// Removal names exactly what was added, with no create flag.
+    #[test]
+    fn the_remove_messages_name_the_same_route_and_rule() {
+        let add = route_message(Op::Add, 1, &ROUTE);
+        let del = route_message(Op::Remove, 1, &ROUTE);
+        assert_eq!(u16_at(&del, 4), RTM_DELROUTE);
+        assert_eq!(u16_at(&del, 6), NLM_F_REQUEST | NLM_F_ACK);
+        assert_eq!(&del[8..], &add[8..], "the same route");
+
+        let add = rule_message(Op::Add, 1, &ROUTE);
+        let del = rule_message(Op::Remove, 1, &ROUTE);
+        assert_eq!(u16_at(&del, 4), RTM_DELRULE);
+        assert_eq!(u16_at(&del, 6), NLM_F_REQUEST | NLM_F_ACK);
+        assert_eq!(&del[8..], &add[8..], "the same rule");
+    }
+
+    /// An NLMSG_ERROR answer for `seq` carrying `code`.
+    fn ack(seq: u32, code: i32) -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(&36u32.to_ne_bytes());
+        m.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        m.extend_from_slice(&0u16.to_ne_bytes());
+        m.extend_from_slice(&seq.to_ne_bytes());
+        m.extend_from_slice(&0u32.to_ne_bytes());
+        m.extend_from_slice(&code.to_ne_bytes());
+        m.extend_from_slice(&[0u8; 16]); // the request's header, echoed
+        m
+    }
+
+    #[test]
+    fn an_acknowledgement_is_success_and_an_errno_is_that_error() {
+        assert!(parse_ack(&ack(5, 0), 5).is_ok());
+        // EEXIST 17, ENOENT 2, EPERM 1, as the kernel sends them: negated.
+        let exists = parse_ack(&ack(5, -17), 5).unwrap_err();
+        assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+        let gone = parse_ack(&ack(5, -2), 5).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        let denied = parse_ack(&ack(5, -1), 5).unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn an_answer_without_the_acknowledgement_is_an_error() {
+        assert!(parse_ack(&[], 5).is_err(), "empty");
+        assert!(parse_ack(&ack(4, 0), 5).is_err(), "another request's");
+        assert!(parse_ack(&ack(5, 0)[..18], 5).is_err(), "cut short");
+        // The acknowledgement after another message in the same datagram.
+        let mut two = ack(4, -1);
+        two.extend_from_slice(&ack(5, 0));
+        assert!(parse_ack(&two, 5).is_ok());
+    }
+}

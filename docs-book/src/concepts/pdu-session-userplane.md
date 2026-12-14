@@ -20,8 +20,7 @@ matched simulator that drives it over N2 (NGAP/SCTP) and N3 (GTP-U).
 > (in a default build the UE acknowledges the DRB `RRCReconfiguration`
 > without installing a per-DRB user-plane path — the `drb-pdcp`, `up-security`
 > and `sdap-dataplane` features add one; the simulated radio is UDP + an RLC
-> segmentation layer keyed by PDU-session ID; the `--no-routing-config` flag is
-> currently inert). 6G GTP-U extension headers (TSN, in-network compute) are non-normative
+> segmentation layer keyed by PDU-session ID). 6G GTP-U extension headers (TSN, in-network compute) are non-normative
 > research prototypes with no frozen Rel-20 Stage-3 to conform to. 3GPP TS
 > numbers below are quoted only where they appear in this repo's source
 > comments, phrased "per code comments".
@@ -188,8 +187,10 @@ UE(nas/sm)      UE(rrc/rls)      gNB(rls/rrc)      gNB(ngap)      AMF/SMF       
     `TunInterface::create_and_configure` (`src/tun/interface.rs`), which uses the
     `tun-rs` crate to create an L3 device named `uesimtun<N>` (default prefix
     `uesimtun`, MTU 1400 from `TunTaskConfig::default`), assigns the address and
-    netmask, brings it up, and spawns a reader task. Logs `TUN interface created
-    … for PSI …`. The session is now usable end to end.
+    netmask, brings it up, programs the interface's default route and source
+    rule (`src/tun/routing.rs`; see "Session routing" under *Simplifications &
+    known gaps*), and spawns a reader task. Logs `TUN interface created … for
+    PSI …`. The session is now usable end to end.
 
 ## User-plane: the data path
 
@@ -327,12 +328,26 @@ Grounded in the code, these are the honest deviations from a textbook TS
   (`nextgsim-gtp/src/tunnel.rs`) extracts the DL QFI/RQI; without
   `sdap-dataplane` they only reach the log (the `amfg-09` comment in the gNB's
   `handle_downlink_gpdu`).
-- **The `--no-routing-config` (`-r`) flag is currently inert.** The CLI option
-  and the `TunConfig::configure_routing` field exist
-  (`nextgsim-ue/src/main.rs`, `src/tun/config.rs`), but the option is only logged
-  (`TUN routing configuration: disabled`) and never threaded into TUN setup — no
-  `ip route` is ever programmed. It is a UERANSIM-parity stub. In practice you
-  route to a UE by binding to its `uesimtun<N>` address/interface.
+- **Session routing is by source address only.** For each `uesimtun<N>` the UE
+  programs, over rtnetlink (`nextgsim-ue/src/tun/routing.rs`), a default route
+  through the interface in a table of its own (`0x4E470000` + the interface
+  index) and a rule `from <session address> lookup <that table>` at priority
+  20039; both are removed when the session is released. Packets *from the
+  session's address* therefore leave through the session, and the kernel's
+  reverse-path check (`net.ipv4.conf.*.rp_filter`, loose or strict) accepts the
+  session's downlink from any source. Before nextgsim#650 nothing was
+  programmed, and a UE in a namespace with no default route lost every downlink
+  packet from outside its own subnets wherever the filter was on (the D443A
+  compose stack on an Ubuntu host). The `main` table is not touched: an
+  application still selects the session by binding to the `uesimtun<N>` address
+  or interface. IPv4 only, as the TUN is. `-r/--no-routing-config` turns the
+  programming off. A UE that stops without releasing its sessions (killed,
+  SIGTERM (nextgsim#652), possibly Ctrl-C: the TUN task's cleanup can lose the
+  race with the runtime's shutdown) leaves its rules behind; the routes go with
+  the interfaces. A leftover rule is harmless to routing: its table is empty,
+  so the lookup falls through to the next rule. In a namespace that outlives
+  the UE they add up, one per run. The LTE UE's `tun.configure_routing` setting
+  is separate and still programs nothing.
 - **TEID allocation is not a real F-TEID pool.** The gNB DL TEID is a plain
   incrementing counter (`next_downlink_teid`), and the auto-create fallback
   bit-packs `ue_id`/`psi` into the TEID (`gtp/task.rs`).

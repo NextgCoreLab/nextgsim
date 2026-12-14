@@ -10,6 +10,8 @@
 //! - `TunTask`: Task that manages TUN interface lifecycle and packet handling
 //! - IP packets read from TUN are sent to the App task for GTP encapsulation
 //! - Downlink IP packets from GTP are written to the TUN interface
+//! - `routing`: the default route and source rule the UE programs for each
+//!   session interface, so the kernel has a path back to the data network
 //!
 //! # Reference
 //!
@@ -18,11 +20,13 @@
 pub mod config;
 pub mod interface;
 pub mod packet;
+pub mod routing;
 pub mod task;
 pub mod uplink_buffer;
 
 pub use config::TunConfig;
 pub use interface::{TunError, TunInterface, TunReader, TunWriter};
 pub use packet::{is_valid_ip_packet, IpPacket, IpVersion};
+pub use routing::SessionRoute;
 pub use task::{spawn_tun_reader, TunAppMessage, TunMessage, TunTask, TunTaskConfig};
 pub use uplink_buffer::{psi_bit, UplinkBuffer, DEFAULT_UPLINK_BUFFER_PACKETS};
