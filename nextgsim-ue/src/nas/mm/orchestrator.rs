@@ -10101,6 +10101,117 @@ mod tests {
         assert!(!sm.has_pending_retry());
     }
 
+    /// #629 at the handler: a protected REGISTRATION ACCEPT (mobility
+    /// registration update), SERVICE ACCEPT and SERVICE REJECT, each with a PDU
+    /// session status IE that omits a session in every 5GSM state the UE holds
+    /// one in (TS 24.501 §5.5.1.3.4 a), §5.6.1.4.1 a), §5.6.1.5 a)). PDU SESSION
+    /// ACTIVE, MODIFICATION PENDING and INACTIVE PENDING are released locally;
+    /// ACTIVE PENDING is kept, its establishment still in flight.
+    #[test]
+    fn a_status_ie_omitting_a_session_in_each_5gsm_state_keeps_the_pending_one_629() {
+        use crate::nas::sm::{PsState, SmOrchestrator, SmOutput, SmSessionParams};
+        use nextgsim_nas::messages::sm::{PduSessionTypeValue, SscModeValue};
+
+        // PSI 5 is listed and has no session on the UE, so the bitmap is not
+        // empty; PSIs 1-4 are omitted.
+        const STATUS: u16 = 1 << 5;
+        // (message, deliver it and return the outputs)
+        type Delivery = (&'static str, fn() -> Vec<MmOutput>);
+        let deliveries: [Delivery; 3] = [
+            ("REGISTRATION ACCEPT", || {
+                let mut orch = establish_security_context();
+                let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+                orch.handle_downlink(&acc);
+                orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+                orch.state_mut().switch_cm_state(CmState::Connected);
+                let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
+                    SmsOverNasAllowed::NotAllowed,
+                    RegistrationResultValue::ThreeGppAccess,
+                ));
+                acc.tai_list = Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]);
+                acc.pdu_session_status = Some(STATUS);
+                let mut plain = Vec::new();
+                acc.encode(&mut plain);
+                orch.handle_downlink(&protect_downlink(&orch, &plain, 2))
+            }),
+            ("SERVICE ACCEPT", || {
+                let mut orch = establish_security_context();
+                let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+                orch.handle_downlink(&acc);
+                orch.on_nas_signalling_connection_released();
+                orch.start_service_request(ServiceType::Data, uplink_data_status(&[1]));
+                let mut accept = ServiceAccept::new();
+                accept.pdu_session_status = Some(STATUS);
+                let mut plain = Vec::new();
+                accept.encode(&mut plain);
+                orch.handle_downlink(&protect_downlink(&orch, &plain, 2))
+            }),
+            ("SERVICE REJECT", || {
+                let mut orch = connected_without_user_plane_with_sr_in_flight();
+                reject_service_request_with(&mut orch, MmCause::ProtocolErrorUnspecified, 2, |r| {
+                    r.pdu_session_status = Some(STATUS);
+                })
+            }),
+        ];
+
+        for (message, deliver) in deliveries {
+            let params = SmSessionParams {
+                session_type: PduSessionTypeValue::Ipv4,
+                ssc_mode: SscModeValue::SscMode1,
+                dnn: Some("internet".to_string()),
+                s_nssai: Some(vec![0x01]),
+                emergency: false,
+                requested_5qi: None,
+                subscription_index: 0,
+            };
+            let mut sm = SmOrchestrator::new();
+            for _ in 0..3 {
+                assert!(!sm.start_establishment(params.clone()).is_empty());
+            }
+            assert_eq!(sm.activate_pending_sessions_for_test(), vec![1, 2, 3]);
+            assert!(!sm.start_modification(2).is_empty());
+            assert!(!sm.start_release(3).is_empty());
+            assert!(!sm.start_establishment(params).is_empty());
+            let states =
+                |sm: &SmOrchestrator| [1, 2, 3, 4].map(|psi| sm.session(psi).map(|s| s.state));
+            assert_eq!(
+                states(&sm),
+                [
+                    Some(PsState::Active),
+                    Some(PsState::ModificationPending),
+                    Some(PsState::InactivePending),
+                    Some(PsState::ActivePending),
+                ],
+                "precondition"
+            );
+
+            let outs = deliver();
+            let status = outs
+                .iter()
+                .find_map(|o| match o {
+                    MmOutput::NetworkPduSessionStatus(s) => Some(*s),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{message}: the PDU session status IE: {outs:?}"));
+            assert_eq!(status, STATUS, "{message}");
+
+            assert_eq!(
+                sm.reconcile_pdu_session_status(status),
+                vec![
+                    SmOutput::SessionReleased { psi: 1 },
+                    SmOutput::SessionReleased { psi: 2 },
+                    SmOutput::SessionReleased { psi: 3 },
+                ],
+                "{message}"
+            );
+            assert_eq!(
+                states(&sm),
+                [None, None, None, Some(PsState::ActivePending)],
+                "{message}"
+            );
+        }
+    }
+
     /// #426 review: during a registration or deregistration procedure
     /// (5GMM-REGISTERED-INITIATED / -DEREGISTERED-INITIATED) a 5GSM
     /// retransmission is held, though connected; once 5GMM-REGISTERED it goes.
