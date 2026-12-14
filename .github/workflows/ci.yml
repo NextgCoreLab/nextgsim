@@ -189,6 +189,30 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
 
+  book:
+    # #618: pages.yml builds the book from docs-book/ when it deploys, with
+    # the same pinned mdBook and the same script, so a change that breaks the
+    # book, or a page the book leaves out, is caught here on its PR.
+    name: Book
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: docs/book is not committed
+        run: |
+          if [ -n "$(git ls-files -- docs/book)" ]; then
+            echo "::error::docs/book is built by pages.yml from docs-book/; do not commit it (#618)"; exit 1
+          fi
+      - name: shellcheck
+        run: shellcheck scripts/check_book.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install mdBook 0.5.4
+        run: cargo install mdbook --version 0.5.4 --locked
+      - name: The book checks catch each planted fault (self-test)
+        run: scripts/check_book.sh --self-test
+      - name: Build docs-book and check it
+        run: scripts/check_book.sh
+
   sbi-client:
     # nextgsim-sbi-client (#457): its h2c stub tests, strict clippy, and the
     # default-build check. A default gNB / UE build (with or without 6g) must

@@ -1,17 +1,27 @@
 name: Deploy to GitHub Pages
 
 on:
-  # Deploy the docs site only when a release is published (versioned docs),
-  # not on every docs push. workflow_dispatch allows a manual re-deploy.
+  # Built when a release is published or on a manual run, not on every docs
+  # push. A run publishes the commit it checks out, if the github-pages
+  # environment allows its ref: main, or a tag matching [0-9]*.[0-9]*.[0-9]*
+  # (Settings > Environments > github-pages > Deployment branches and tags;
+  # the tag rule was added in December 2026). A release a person publishes
+  # starts this on its tag. A release that release.yml creates starts nothing
+  # (it is made with GITHUB_TOKEN), so run this by hand: from the release tag
+  # in "Use workflow from" for exactly that release's docs, or from main. A
+  # run from a tag made before #618, such as 0.1.0, uploads docs/ as committed
+  # at that tag; 0.0.1 and 0.1.0 have no book, so it takes /book/ off the site.
+  # See docs/ci-and-release.md, pages.yml.
   release:
     types: [published]
 
   workflow_dispatch:
 
+# #618: the build job compiles mdBook and its dependencies (third-party
+# crates, with their build scripts), so the write permissions go to the deploy
+# job alone.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
@@ -20,9 +30,30 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # actions/configure-pages reads the repository's Pages settings
+      # (GET /repos/{owner}/{repo}/pages).
+      pages: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # #618: the book is built here from docs-book/ rather than committed, so
+      # the published book cannot drift from its sources. The committed copy
+      # went six weeks without a rebuild, and the 0.2.0 demo pages were missing
+      # from it until it was rebuilt by hand. mdBook is pinned to the version
+      # nextgcore's pages.yml uses; `--locked` takes its dependency versions
+      # from the crate's own lockfile, checked against crates.io's checksums.
+      # The CI Book job builds with the same version on every push and PR.
+      - name: Install mdBook 0.5.4
+        run: cargo install mdbook --version 0.5.4 --locked
+
+      # The same build and checks as the CI Book job, so a deploy does not
+      # rely on CI having gated main: an mdBook error or ERROR line, no
+      # docs/book/index.html, or a page that SUMMARY.md leaves out fails it.
+      - name: Build the book and check it
+        run: scripts/check_book.sh
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -38,6 +69,11 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     needs: build
+    # actions/deploy-pages needs at least these two: pages: write to create
+    # the deployment, id-token: write for the OIDC token naming the ref.
+    permissions:
+      pages: write
+      id-token: write
     steps:
       - name: Deploy to GitHub Pages
         id: deployment

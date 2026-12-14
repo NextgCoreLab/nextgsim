@@ -373,7 +373,7 @@ new library crate needs no Dockerfile change.
 - [docs/cli-usage.md](docs/cli-usage.md) — the binaries, their flags, and `nr-cli`
 - [docs/ci-and-release.md](docs/ci-and-release.md) — CI pipeline and release process
 - [docs/architecture.md](docs/architecture.md) · [docs/nextgcore-integration.md](docs/nextgcore-integration.md) — design and the matched-sim E2E with nextgcore
-- `docs-book/` — the mdBook (`mdbook build docs-book` writes `docs/book/`), published with the rest of `docs/` on GitHub Pages at each release
+- `docs-book/` — the mdBook. `pages.yml` builds it (`mdbook build docs-book`, which writes `docs/book/`, not committed) and publishes it with the rest of `docs/` on GitHub Pages, from a release's tag or from `main`; see [docs/ci-and-release.md](docs/ci-and-release.md#pagesyml) for how a release's docs are published
 
 ## Contributing
 

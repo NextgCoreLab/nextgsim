@@ -6,6 +6,9 @@
 # Build artifacts — regenerate via Dockerfile.builder
 /binaries/
 
+# The mdBook output: pages.yml builds it from docs-book/ at publish time (#618).
+/docs/book/
+
 # Exit-gate packet captures — diagnostic artifacts, regenerate by running the gate
 /docker/exit-gate/captures/
 
