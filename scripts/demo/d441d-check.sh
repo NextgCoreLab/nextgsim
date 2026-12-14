@@ -39,6 +39,18 @@
 #               the a3 arm's replica slack): a chain that fired after A3 is
 #               scored and shown but does not pass (nextgsim#467 plan §5, the
 #               lead gate).
+#   onnx        also, on every seed, each gNB verified the pinned model: it
+#               logged `NWDAF: model verified`, and each such line carries
+#               `sha256=` the digest in the committed manifest the arm stages
+#               (tools/d440b-model/), then `golden=ok`. A failure names the
+#               gNB and the expected and the reported digest (nextgsim#628).
+#               gnb-west: its predictor decides the handover, so its model is
+#               the one the episode's claim rests on. gnb-east: it predicts
+#               for the UE after the handover, and it is staged like gnb-west
+#               (the same model and manifest, d440b in verify, nwdaf_enabled),
+#               so its NWDAF task verifies the model when it starts
+#               (nextgsim-gnb nwdaf/task.rs, NwdafTask::with_demo) and a
+#               healthy run always has its line too.
 #   a3          the chain on all K: measurement-triggered N2 handover to PCI 32
 #               -> Sent Handover Required -> HandoverNotify, no predictor line,
 #               and the UE's real report inside the replica's range
@@ -144,8 +156,18 @@ if [ "$min_chains" -lt 1 ] || [ "$min_chains" -gt "$k" ]; then
 fi
 # A dry run stages an empty stand-in for the library and needs no nr-cli.
 if [ "${D441D_DRY_RUN:-0}" = 1 ]; then D441D_ORT_LIB="${D441D_ORT_LIB:-/dev/null}"; nr_cli=/bin/true; fi
+# The d440b reference model and its manifest (#463): what the onnx arm stages.
+model_src="$sim/tools/d440b-model"
+model_pin=""
 if [ "$arm" = onnx ]; then
     { [ -f "${D441D_ORT_LIB:-}" ] || [ "${D441D_DRY_RUN:-0}" = 1 ]; } || { echo "the onnx arm needs D441D_ORT_LIB (libonnxruntime.so.1.23.2)" >&2; exit 2; }
+    # The pin (#628): the sha256 in the committed manifest, read from where the
+    # model is staged from, so a re-pin is one edit there. model_is_pinned
+    # holds gnb-west's `NWDAF: model verified` lines to it.
+    model_pin="$(jq -r '.sha256 | strings' "$model_src/nwdaf-trajectory-cv.manifest.json")" || model_pin=""
+    if [ "${#model_pin}" -ne 64 ] || [ -n "${model_pin//[0123456789abcdef]/}" ]; then
+        demo_fail "tools/d440b-model/nwdaf-trajectory-cv.manifest.json: no sha256 of 64 lowercase hex digits to pin the model to (read '$model_pin')" || exit 1
+    fi
 fi
 case "$arm" in off|runtime-switch)
     [ -x "$nr_cli" ] || { echo "the $arm arm needs nr-cli at $nr_cli (NR_CLI)" >&2; exit 2; } ;;
@@ -182,8 +204,8 @@ stage_configs() {
         # d441d onnx needs d440b-model-verify in verify on the same gNB, the
         # model (tools/d440b-model, #463) and ONNX Runtime (the d440b precedent).
         mkdir -p "$dir/config/models" "$dir/config/ort"
-        cp "$sim/tools/d440b-model/nwdaf-trajectory-cv.onnx" \
-           "$sim/tools/d440b-model/nwdaf-trajectory-cv.manifest.json" "$dir/config/models/"
+        cp "$model_src/nwdaf-trajectory-cv.onnx" \
+           "$model_src/nwdaf-trajectory-cv.manifest.json" "$dir/config/models/"
         cp "$D441D_ORT_LIB" "$dir/config/ort/libonnxruntime.so.1.23.2"
         for f in "$dir/config/gnb.yaml" "$dir/config/gnb-n2ho-target.yaml"; do
             printf '  d440b-model-verify:\n    enabled: true\n    mode: verify\nnwdaf_model_path: /etc/nextgsim/models/nwdaf-trajectory-cv.onnx\n' >> "$f"
@@ -285,6 +307,36 @@ shadowing_agrees() {
     case "$w" in *" seed=$seed "*) ;; *) demo_fail "the shadowing line names another seed: '$w'"; return 1 ;; esac
 }
 
+# The onnx arm's model check (#628), for the gNB service SVC (gnb-west, then
+# gnb-east: the header says why both): it verified a model, and it is the
+# pinned one. The gNB checks the file against the manifest it finds beside it,
+# so `NWDAF: model verified` alone is also what a gNB that read another model
+# with its own manifest logs (another mount, a model in the image). The line's
+# sha256 is what ties the episode to the committed model. Every such line must
+# carry the pin, then golden=ok: a second line (a restarted gNB) with another
+# digest is another model serving part of the episode.
+model_is_pinned() {
+    local svc="$1" seed="$2" lines line said after reported n=0
+    lines="$(grep -aF 'NWDAF: model verified' "$DEMO_ARTEFACTS/$svc.log" || true)"
+    [ -n "$lines" ] || { demo_fail "[$svc] onnx arm without 'NWDAF: model verified' (expected sha256=$model_pin)"; return 1; }
+    while IFS= read -r line; do
+        # The line's fields: " id=.. version=.. sha256=<hex> opset=.. golden=ok (..) path=..".
+        said="${line#*NWDAF: model verified}"
+        after=""; reported=""
+        case "$said" in *" sha256="*) after="${said#* sha256=}"; reported="${after%% *}" ;; esac
+        [ -n "$reported" ] \
+            || { demo_fail "[$svc] 'NWDAF: model verified' reports no sha256 (expected sha256=$model_pin):$said"; return 1; }
+        [ "$reported" = "$model_pin" ] \
+            || { demo_fail "[$svc] the verified model is not the pinned one: expected sha256=$model_pin, reported sha256=$reported"; return 1; }
+        case "$after" in
+            *" golden=ok"*) ;;
+            *) demo_fail "[$svc] 'NWDAF: model verified' with the pinned sha256=$model_pin but no golden=ok after it:$said"; return 1 ;;
+        esac
+        n=$((n + 1))
+    done <<< "$lines"
+    demo_info "seed $seed: $svc verified the pinned model (sha256=$model_pin, golden=ok, $n line(s))"
+}
+
 # A startup refusal: gnb-west logs RE and is not running (restart: on-failure
 # retries it, so "not running" is read as "has exited at least once").
 refused_at_startup() {
@@ -321,6 +373,7 @@ if [ "${D441D_DRY_RUN:-0}" = 1 ]; then
         printf '[dry-run] seed %s: %s\n' "$seed" "$(grep -hE '^  seed: |^    mode: |^  enabled: ' "$d/config/gnb.yaml" | tr -s ' ' | tr '\n' ' ')"
     done
     rm -rf "$root_artefacts"/seed-*/config/ort
+    [ "$arm" != onnx ] || demo_info "D441D onnx dry run: gnb-west and gnb-east must report the pinned model, sha256=$model_pin"
     demo_info "D441D $arm dry run: ${#seeds[@]} seed(s) staged, pass needs $min_chains $pass_rule (no docker)"
     trap - EXIT
     exit 0
@@ -407,8 +460,8 @@ for seed in "${seeds[@]}"; do
     fi
     shadowing_agrees "$seed"
     if [ "$mode" = onnx ]; then
-        grep -q 'NWDAF: model verified' "$DEMO_ARTEFACTS/gnb-west.log" \
-            || demo_fail "[gnb-west] onnx arm without 'NWDAF: model verified'"
+        model_is_pinned gnb-west "$seed"
+        model_is_pinned gnb-east "$seed"
     fi
 
     score_arm="$arm"
