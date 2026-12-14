@@ -58,7 +58,7 @@ nr-ue [OPTIONS] --config <FILE>
 | `-n, --num-of-UE <NUM>` | Run NUM UEs (1..512, default 1), the IMSI incremented for each |
 | `-t, --tempo <TEMPO>` | Delay in ms between UE starts (default 0) |
 | `-l, --disable-cmd` | Do not open the `nr-cli` command interface |
-| `-r, --no-routing-config` | Do not configure routing for the UE TUN interface. Currently only logged |
+| `-r, --no-routing-config` | Do not program the default route and source rule of each PDU session's TUN interface. Without them, where reverse-path filtering (`rp_filter`) is on, the kernel drops the session's downlink from an address the namespace has no other route to (loose mode), and also from an address whose route back leaves through another interface, such as a pod's `eth0` (strict mode) |
 | `-h, --help` | Print help |
 | `-V, --version` | Print version |
 

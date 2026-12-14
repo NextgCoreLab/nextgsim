@@ -67,7 +67,9 @@ struct Args {
     #[arg(short = 'l', long = "disable-cmd")]
     disable_cmd: bool,
 
-    /// Do not auto configure routing for UE TUN interface
+    /// Do not program the default route and source rule of each PDU session's
+    /// TUN interface (packets from the session's address leave through it, and
+    /// the kernel's reverse-path check of its downlink passes)
     #[arg(short = 'r', long = "no-routing-config")]
     no_routing_config: bool,
 }
@@ -87,6 +89,14 @@ pub struct UeOptions {
     pub disable_cmd: bool,
     /// Whether to skip routing configuration
     pub no_routing_config: bool,
+}
+
+impl UeOptions {
+    /// Whether each PDU session's TUN interface gets its default route and
+    /// source rule (#650): yes, unless the UE runs with `--no-routing-config`.
+    const fn configure_routing(&self) -> bool {
+        !self.no_routing_config
+    }
 }
 
 impl TryFrom<Args> for UeOptions {
@@ -220,6 +230,21 @@ fn load_and_validate_ue_config(path: &str) -> Result<UeConfig> {
     Ok(config)
 }
 
+/// The TUN task's configuration. `tun_name` is the interface name prefix:
+/// `<tun_name><N>` (#427 review). `configure_routing` is off under
+/// `--no-routing-config`: a session interface then gets no default route and no
+/// source rule (#650).
+fn tun_task_config(tun_name: Option<&str>, configure_routing: bool) -> TunTaskConfig {
+    let mut tun_config = TunTaskConfig {
+        configure_routing,
+        ..TunTaskConfig::default()
+    };
+    if let Some(prefix) = tun_name {
+        tun_config.name_prefix = prefix.to_string();
+    }
+    tun_config
+}
+
 /// Application state for a single UE instance
 struct UeApp {
     /// UE instance ID (0-based index for multi-UE)
@@ -233,7 +258,12 @@ struct UeApp {
 
 impl UeApp {
     /// Creates a new UE application with the given configuration
-    async fn new(config: UeConfig, instance_id: u32, disable_cmd: bool) -> Result<Self> {
+    async fn new(
+        config: UeConfig,
+        instance_id: u32,
+        disable_cmd: bool,
+        configure_routing: bool,
+    ) -> Result<Self> {
         // Log configuration summary
         if let Some(ref supi) = config.supi {
             info!("UE {}: SUPI={}", instance_id, supi);
@@ -256,7 +286,7 @@ impl UeApp {
         let (task_manager, nas_rx) = wiring.spawn((!disable_cmd).then_some(node_name));
 
         // The NAS task and the TUN forwarding are binary code.
-        Self::spawn_binary_tasks(task_base, nas_rx);
+        Self::spawn_binary_tasks(task_base, nas_rx, configure_routing);
 
         Ok(Self {
             instance_id,
@@ -271,6 +301,7 @@ impl UeApp {
     fn spawn_binary_tasks(
         task_base: UeTaskBase,
         nas_rx: tokio::sync::mpsc::Receiver<TaskMessage<NasMessage>>,
+        configure_routing: bool,
     ) {
         // Create TUN task channel
         let (tun_tx, tun_rx) = tokio::sync::mpsc::channel::<TunMessage>(64);
@@ -283,11 +314,7 @@ impl UeApp {
         let (up_ready_tx, mut up_ready_rx) = watch::channel(0u16);
 
         // Spawn TUN task (handles TUN interface for user plane data)
-        // `tun_name` is the interface name prefix: `<tun_name><N>` (#427 review)
-        let mut tun_config = TunTaskConfig::default();
-        if let Some(prefix) = task_base.config.tun_name.as_ref() {
-            tun_config.name_prefix = prefix.clone();
-        }
+        let tun_config = tun_task_config(task_base.config.tun_name.as_deref(), configure_routing);
         tokio::spawn(async move {
             let mut tun_task = TunTask::new(tun_config, tun_app_tx);
             tun_task.run(tun_rx).await;
@@ -2195,8 +2222,11 @@ async fn run_ue(options: UeOptions) -> Result<()> {
     if options.disable_cmd {
         info!("CLI command interface: disabled");
     }
-    if options.no_routing_config {
-        info!("TUN routing configuration: disabled");
+    if !options.configure_routing() {
+        info!(
+            "TUN routing configuration: disabled (no default route and no source rule for a \
+             PDU session's interface)"
+        );
     }
 
     // Create and run UE instances
@@ -2223,7 +2253,13 @@ async fn run_ue(options: UeOptions) -> Result<()> {
                 "Starting UE instance {instance} (subscription {})...",
                 sub_config.subscription_index()
             );
-            let ue_app = UeApp::new(sub_config, instance, options.disable_cmd).await?;
+            let ue_app = UeApp::new(
+                sub_config,
+                instance,
+                options.disable_cmd,
+                options.configure_routing(),
+            )
+            .await?;
             ue_apps.push(ue_app);
         }
     }
@@ -2503,6 +2539,25 @@ mod tests {
     fn test_no_routing_config() {
         let args = Args::parse_from(["nr-ue", "-c", "config.yaml", "-r"]);
         assert!(args.no_routing_config);
+    }
+
+    /// #650: the flag reaches the TUN task. Before, it was only logged, and no
+    /// route was programmed with or without it.
+    #[test]
+    fn routing_is_configured_unless_the_flag_says_not_to() {
+        let options = |argv: &[&str]| UeOptions::try_from(Args::parse_from(argv)).unwrap();
+
+        let default = options(&["nr-ue", "-c", "config.yaml"]);
+        assert!(default.configure_routing());
+        let config = tun_task_config(None, default.configure_routing());
+        assert!(config.configure_routing);
+        assert_eq!(config.name_prefix, "uesimtun");
+
+        let off = options(&["nr-ue", "-c", "config.yaml", "--no-routing-config"]);
+        assert!(!off.configure_routing());
+        let config = tun_task_config(Some("uetun"), off.configure_routing());
+        assert!(!config.configure_routing);
+        assert_eq!(config.name_prefix, "uetun", "tun_name is still the prefix");
     }
 
     #[test]

@@ -226,6 +226,17 @@ impl TunInterface {
         &self.name
     }
 
+    /// Returns the interface's index in its network namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel does not know the interface.
+    pub fn if_index(&self) -> Result<u32, TunError> {
+        self.device
+            .if_index()
+            .map_err(|e| TunError::Device(format!("no interface index for {}: {e}", self.name)))
+    }
+
     /// Returns the configuration used to create this interface.
     #[must_use]
     pub fn config(&self) -> &TunConfig {

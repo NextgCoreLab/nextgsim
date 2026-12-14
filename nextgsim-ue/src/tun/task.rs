@@ -13,6 +13,7 @@ use nextgsim_common::OctetString;
 use super::config::TunConfig;
 use super::interface::{TunInterface, TunWriter};
 use super::packet::{is_valid_ip_packet, IpPacket};
+use super::routing::{self, SessionRoute};
 
 /// The `<prefix><N>` interface indices in use in this process, across every UE
 /// instance's TUN task (#419): a MINT subscription, like each `--num-ue` UE,
@@ -54,6 +55,9 @@ pub struct TunTaskConfig {
     pub name_prefix: String,
     /// Default MTU
     pub mtu: u16,
+    /// Whether each session interface gets its default route and source rule
+    /// ([`routing`], #650). On unless the UE runs with `--no-routing-config`.
+    pub configure_routing: bool,
 }
 
 impl Default for TunTaskConfig {
@@ -61,6 +65,7 @@ impl Default for TunTaskConfig {
         Self {
             name_prefix: "uesimtun".to_string(),
             mtu: 1400,
+            configure_routing: true,
         }
     }
 }
@@ -140,6 +145,8 @@ pub struct TunTask {
     readers: HashMap<i32, tokio::task::JoinHandle<()>>,
     /// Each interface's index in its `<prefix><N>` name (#419).
     indices: HashMap<i32, u32>,
+    /// The route and rule programmed for each interface (#650), removed with it.
+    routes: HashMap<i32, SessionRoute>,
 }
 
 impl TunTask {
@@ -151,6 +158,7 @@ impl TunTask {
             interfaces: HashMap::new(),
             readers: HashMap::new(),
             indices: HashMap::new(),
+            routes: HashMap::new(),
         }
     }
 
@@ -230,6 +238,11 @@ impl TunTask {
                     "Created TUN interface {} for PSI {} with address {}/{}",
                     name, psi, address, netmask
                 );
+                if self.config.configure_routing {
+                    if let Some(route) = program_session_route(&interface, psi, address) {
+                        self.routes.insert(psi, route);
+                    }
+                }
 
                 // Split interface into reader and writer
                 let (reader, writer) = interface.into_split();
@@ -315,6 +328,19 @@ impl TunTask {
         if let Some(index) = self.indices.remove(&psi) {
             release_tun_index(index);
         }
+        // The rule first, while the interface still exists: the kernel drops the
+        // route with the interface, but a rule stays until it is removed.
+        if let Some(route) = self.routes.remove(&psi) {
+            if let Err(e) = routing::remove(&route) {
+                warn!(
+                    "PSI {}: could not remove the rule from {} to table {}: {}",
+                    psi,
+                    route.address,
+                    route.table(),
+                    e
+                );
+            }
+        }
         if let Some(interface) = self.interfaces.remove(&psi) {
             // Stop the reader and wait for it, so its half of the device is
             // dropped and the device is closed before this returns.
@@ -375,6 +401,50 @@ impl TunTask {
         let psis: Vec<i32> = self.interfaces.keys().copied().collect();
         for psi in psis {
             self.destroy_interface(psi).await;
+        }
+    }
+}
+
+/// Programs the session interface's default route and source rule
+/// ([`routing`], #650) and returns what was programmed. A failure is logged with
+/// its consequence and the session stays up: the interface still carries every
+/// packet in a namespace that does not filter on the reverse path.
+fn program_session_route(
+    interface: &TunInterface,
+    psi: i32,
+    address: Ipv4Addr,
+) -> Option<SessionRoute> {
+    let name = interface.name();
+    let programmed = interface
+        .if_index()
+        .map_err(|e| e.to_string())
+        .and_then(|if_index| {
+            let route = SessionRoute { if_index, address };
+            routing::install(&route)
+                .map(|()| route)
+                .map_err(|e| e.to_string())
+        });
+    match programmed {
+        Ok(route) => {
+            info!(
+                "PSI {}: packets from {} are routed through {} (rule to table {}, default route \
+                 dev {})",
+                psi,
+                address,
+                name,
+                route.table(),
+                name
+            );
+            Some(route)
+        }
+        Err(e) => {
+            warn!(
+                "PSI {}: no default route and source rule for {} ({}): {}. Where reverse-path \
+                 filtering is on (net.ipv4.conf.*.rp_filter), the kernel drops downlink packets \
+                 whose source this namespace has no other route to",
+                psi, name, address, e
+            );
+            None
         }
     }
 }
@@ -452,6 +522,10 @@ mod tests {
         let config = TunTaskConfig::default();
         assert_eq!(config.name_prefix, "uesimtun");
         assert_eq!(config.mtu, 1400);
+        assert!(
+            config.configure_routing,
+            "a session interface gets its route and rule unless the UE is told not to (#650)"
+        );
     }
 
     /// #432: `tun_name` is a prefix, so the first interface is `<tun_name>0`.
