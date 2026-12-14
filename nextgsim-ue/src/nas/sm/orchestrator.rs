@@ -111,6 +111,41 @@ pub enum PsState {
     InactivePending,
 }
 
+/// The 5GMM message that carried a PDU session status IE. Each has its own
+/// clause for the UE's local release (#645), which
+/// [`SmOrchestrator::reconcile_pdu_session_status`] names in its log lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PduSessionStatusMessage {
+    /// REGISTRATION ACCEPT: TS 24.501 §5.5.1.3.4 a)
+    RegistrationAccept,
+    /// SERVICE ACCEPT: TS 24.501 §5.6.1.4.1 a). §5.6.1.4.2 is the answer to a
+    /// CONTROL PLANE SERVICE REQUEST, which this UE does not send.
+    ServiceAccept,
+    /// An integrity-protected SERVICE REJECT: TS 24.501 §5.6.1.5 a)
+    ServiceReject,
+}
+
+impl PduSessionStatusMessage {
+    /// The TS 24.501 clause that rules the local release for this message.
+    pub fn clause(self) -> &'static str {
+        match self {
+            Self::RegistrationAccept => "§5.5.1.3.4 a)",
+            Self::ServiceAccept => "§5.6.1.4.1 a)",
+            Self::ServiceReject => "§5.6.1.5 a)",
+        }
+    }
+}
+
+impl std::fmt::Display for PduSessionStatusMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RegistrationAccept => "REGISTRATION ACCEPT",
+            Self::ServiceAccept => "SERVICE ACCEPT",
+            Self::ServiceReject => "SERVICE REJECT",
+        })
+    }
+}
+
 /// Session parameters derived from the UE configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmSessionParams {
@@ -861,9 +896,11 @@ impl SmOrchestrator {
     ///
     /// The wait is bounded so a network that keeps releasing the session is not
     /// asked in a loop. A session that was up for [`SM_REESTABLISH_STABLE_SECS`]
-    /// counts as a first failure (2 s). One released sooner, or one still
-    /// being established (its establishment abandoned), counts as one more
+    /// counts as a first failure (2 s). One released sooner counts as one more
     /// consecutive failure, so the wait doubles up to [`SM_RETRY_MAX_SECS`]. A
+    /// session still being established is never released this way (#629): its
+    /// establishment procedure decides it, and a failure there is re-attempted
+    /// by the #379 rules. A
     /// session the UE released itself is no longer configured
     /// (`send_release_request`), so `queue_retry` drops it.
     fn reestablish_after_network_release(&mut self, session: Option<PduSession>) {
@@ -1209,46 +1246,70 @@ impl SmOrchestrator {
     }
 
     /// Reconcile UE session state against the network's PDU session status IE
-    /// (TS 24.501 §5.5.1.3.4 on REGISTRATION ACCEPT, §5.6.1.4.2 a) on SERVICE
-    /// ACCEPT): locally release every session that is active on the UE but
-    /// indicated as **inactive** by the network.
+    /// (TS 24.501 §5.5.1.3.4 a) on REGISTRATION ACCEPT, §5.6.1.4.1 a) on
+    /// SERVICE ACCEPT, §5.6.1.5 a) on SERVICE REJECT): locally release every
+    /// session that is in neither PDU SESSION INACTIVE nor PDU SESSION ACTIVE
+    /// PENDING on the UE but is indicated as **inactive** by the network.
     ///
     /// `status` is the little-endian IE value, where bit *n* set means PSI *n*
-    /// is active in the network (TS 24.501 §9.11.2.2).
+    /// is active in the network (TS 24.501 §9.11.2.2). `message` is the 5GMM
+    /// message that carried it; the log lines name its clause.
     ///
     /// Releases are LOCAL: no PDU SESSION RELEASE REQUEST is sent, because the
     /// network has already released these sessions — that is what the IE is
     /// telling us — so signalling a release for them would ask it to release a
-    /// session it does not have.
+    /// session it does not have. A session in PDU SESSION ACTIVE, MODIFICATION
+    /// PENDING or INACTIVE PENDING is released, and the procedure in flight for
+    /// it aborted.
     ///
-    /// Sessions in a *pending* state are reconciled too. A session the UE is
-    /// still establishing (`ActivePending`) that the network reports inactive is
-    /// one whose establishment the network has abandoned, and leaving it pending
-    /// would pin the PSI and its PTI until a timer the peer will never answer.
-    pub fn reconcile_pdu_session_status(&mut self, status: u16) -> Vec<SmOutput> {
+    /// A session in PDU SESSION ACTIVE PENDING is kept (#629): all three
+    /// clauses exclude it. Its PDU SESSION ESTABLISHMENT REQUEST may simply not
+    /// have reached the SMF when the AMF built the IE, so its own procedure
+    /// decides it: the network's ESTABLISHMENT ACCEPT or REJECT, or T3580's last
+    /// expiry (§6.4.1.6 a)). Releasing it would abort the PTI the network's
+    /// answer carries, and the UE would meet that answer with a 5GSM STATUS.
+    pub fn reconcile_pdu_session_status(
+        &mut self,
+        status: u16,
+        message: PduSessionStatusMessage,
+    ) -> Vec<SmOutput> {
+        let clause = message.clause();
         let mut outs = Vec::new();
         for psi in 1..=PSI_MAX {
-            let active_on_ue = self
-                .session(psi)
-                .is_some_and(|s| s.state != PsState::Inactive);
+            let Some(state) = self.session(psi).map(|s| s.state) else {
+                continue;
+            };
             let active_in_network = status & (1u16 << psi) != 0;
-            if active_on_ue && !active_in_network {
-                warn!(
-                    "PDU session status IE marks PSI {psi} inactive while it is active on \
-                     the UE: releasing locally (TS 24.501 §5.6.1.4.2)"
-                );
-                let session = self.take_session(psi);
-                // Abort any in-flight procedure for this PSI so its PTI is
-                // returned and its timer stopped, rather than left retransmitting
-                // against a session that no longer exists.
-                for (pti, _) in self.pt.abort_by_psi(psi) {
-                    self.pending.remove(&pti);
-                    self.held_retransmissions.remove(&pti);
-                }
-                outs.push(SmOutput::SessionReleased { psi });
-                // A configured session is asked for again (#608)
-                self.reestablish_after_network_release(session);
+            if active_in_network {
+                continue;
             }
+            match state {
+                PsState::Inactive => continue,
+                PsState::ActivePending => {
+                    info!(
+                        "{message} PDU session status IE marks PSI {psi} inactive while its \
+                         establishment is pending (PDU SESSION ACTIVE PENDING): kept, the \
+                         establishment procedure decides it (TS 24.501 {clause})"
+                    );
+                    continue;
+                }
+                PsState::Active | PsState::ModificationPending | PsState::InactivePending => {}
+            }
+            warn!(
+                "{message} PDU session status IE marks PSI {psi} inactive while it is \
+                 {state:?} on the UE: releasing locally (TS 24.501 {clause})"
+            );
+            let session = self.take_session(psi);
+            // Abort any in-flight procedure for this PSI so its PTI is
+            // returned and its timer stopped, rather than left retransmitting
+            // against a session that no longer exists.
+            for (pti, _) in self.pt.abort_by_psi(psi) {
+                self.pending.remove(&pti);
+                self.held_retransmissions.remove(&pti);
+            }
+            outs.push(SmOutput::SessionReleased { psi });
+            // A configured session is asked for again (#608)
+            self.reestablish_after_network_release(session);
         }
         outs
     }
@@ -2360,6 +2421,10 @@ mod tests {
     fn new_orch() -> SmOrchestrator {
         SmOrchestrator::new()
     }
+
+    /// The message the status-IE tests deliver the IE in. It only changes the
+    /// clause the log lines name (#645).
+    const SERVICE_ACCEPT: PduSessionStatusMessage = PduSessionStatusMessage::ServiceAccept;
 
     /// Extract the single sent NAS PDU from the outputs
     fn first_sent_pdu(outs: &[SmOutput]) -> &[u8] {
@@ -3753,7 +3818,8 @@ mod tests {
     }
 
     /// #51: a session the network reports INACTIVE in the PDU session status IE
-    /// is released locally and its slot cleared (TS 24.501 §5.6.1.4.2 a).
+    /// of a SERVICE ACCEPT is released locally and its slot cleared (TS 24.501
+    /// §5.6.1.4.1 a)).
     ///
     /// The bitmap deliberately has OTHER bits set (PSI 2 and 13): the release
     /// must follow from this PSI's own bit being clear, not from the bitmap being
@@ -3769,7 +3835,7 @@ mod tests {
             "the fixture must leave THIS psi's bit clear"
         );
 
-        let outs = orch.reconcile_pdu_session_status(elsewhere);
+        let outs = orch.reconcile_pdu_session_status(elsewhere, SERVICE_ACCEPT);
 
         assert_eq!(outs, vec![SmOutput::SessionReleased { psi }]);
         assert!(
@@ -3790,33 +3856,218 @@ mod tests {
     #[test]
     fn a_session_the_network_reports_active_survives() {
         let (mut orch, psi) = established();
-        let outs = orch.reconcile_pdu_session_status(1u16 << psi);
+        let outs = orch.reconcile_pdu_session_status(1u16 << psi, SERVICE_ACCEPT);
         assert!(outs.is_empty(), "nothing to release, got {outs:?}");
         assert!(orch.session(psi).is_some());
     }
 
-    /// #51: an establishment still in flight is reconciled too.
+    /// #629: an establishment still in flight survives the status IE
+    /// (TS 24.501 §5.5.1.3.4 a), §5.6.1.4.1 a), §5.6.1.5 a) all exclude PDU
+    /// SESSION ACTIVE PENDING), and the network's PDU SESSION ESTABLISHMENT
+    /// ACCEPT that follows completes it.
     ///
-    /// A session in `ActivePending` that the network reports inactive is one whose
-    /// establishment the network abandoned. Leaving it pending would pin the PSI
-    /// and keep its T3580 retransmitting at a peer that has no such session.
+    /// Before #629 the UE released it and aborted its PTI, so that accept met an
+    /// unknown PTI and the UE answered it with a 5GSM STATUS.
     #[test]
-    fn a_pending_establishment_the_network_does_not_know_is_released() {
-        let (mut orch, psi, _pti) = started_establishment();
+    fn a_pending_establishment_survives_the_status_ie_and_its_accept_completes_it_629() {
+        let (mut orch, psi, pti) = started_establishment();
         assert_eq!(
             orch.session(psi).map(|s| s.state),
             Some(PsState::ActivePending)
         );
-        assert!(orch.pt.has_pending(), "precondition: T3580 is running");
 
-        let outs = orch.reconcile_pdu_session_status(0);
+        let outs = orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT);
 
-        assert_eq!(outs, vec![SmOutput::SessionReleased { psi }]);
-        assert!(orch.session(psi).is_none());
-        assert!(
-            !orch.pt.has_pending(),
-            "the aborted establishment must not leave a timer running"
+        assert!(outs.is_empty(), "nothing is released: {outs:?}");
+        assert_eq!(
+            orch.session(psi).map(|s| s.state),
+            Some(PsState::ActivePending)
         );
+        assert!(
+            orch.pt
+                .get(pti)
+                .is_some_and(|t| t.is_pending() && t.psi() == psi),
+            "the establishment's PTI is still pending"
+        );
+        assert!(orch.pending.contains_key(&pti), "and its request kept");
+
+        let outs = deliver(&mut orch, conformant_accept_bytes(psi, pti), psi);
+        assert_eq!(
+            outs,
+            vec![SmOutput::SessionEstablished {
+                psi,
+                ipv4: Some([10, 45, 0, 2])
+            }],
+            "the accept completes the establishment, with no 5GSM STATUS"
+        );
+        assert_eq!(orch.session(psi).map(|s| s.state), Some(PsState::Active));
+    }
+
+    /// #629: a status IE that omits a session in every 5GSM state the UE can
+    /// hold one in. PDU SESSION ACTIVE, MODIFICATION PENDING and INACTIVE
+    /// PENDING are released locally and their procedures aborted; ACTIVE
+    /// PENDING is kept with its T3580 procedure. A session the IE lists stays.
+    /// PSI 9 is set so the release cannot come from an empty bitmap.
+    #[test]
+    fn the_status_ie_releases_every_state_but_active_pending_629() {
+        let mut orch = new_orch();
+        let establish = |orch: &mut SmOrchestrator| {
+            let outs = orch.start_establishment(test_params());
+            let (t, inner) = unwrap_ul(first_sent_pdu(&outs));
+            let (psi, pti) = (t.pdu_session_id.unwrap(), inner[2]);
+            deliver(orch, conformant_accept_bytes(psi, pti), psi);
+            psi
+        };
+        let active = establish(&mut orch);
+        let modifying = establish(&mut orch);
+        let releasing = establish(&mut orch);
+        let listed = establish(&mut orch);
+        let mod_pti = unwrap_ul(first_sent_pdu(&orch.start_modification(modifying))).1[2];
+        let rel_pti = unwrap_ul(first_sent_pdu(&orch.start_release(releasing))).1[2];
+        let (t, inner) = unwrap_ul(first_sent_pdu(&orch.start_establishment(test_params())));
+        let (pending, est_pti) = (t.pdu_session_id.unwrap(), inner[2]);
+        let state = |orch: &SmOrchestrator, psi: u8| orch.session(psi).map(|s| s.state);
+        assert_eq!(
+            [active, modifying, releasing, pending, listed].map(|psi| state(&orch, psi)),
+            [
+                Some(PsState::Active),
+                Some(PsState::ModificationPending),
+                Some(PsState::InactivePending),
+                Some(PsState::ActivePending),
+                Some(PsState::Active),
+            ],
+            "precondition: a session in each state"
+        );
+
+        let outs =
+            orch.reconcile_pdu_session_status((1u16 << listed) | (1u16 << 9), SERVICE_ACCEPT);
+
+        assert_eq!(
+            outs,
+            vec![
+                SmOutput::SessionReleased { psi: active },
+                SmOutput::SessionReleased { psi: modifying },
+                SmOutput::SessionReleased { psi: releasing },
+            ]
+        );
+        for psi in [active, modifying, releasing] {
+            assert!(orch.session(psi).is_none(), "PSI {psi} released");
+        }
+        for pti in [mod_pti, rel_pti] {
+            assert!(
+                !orch
+                    .pt
+                    .get(pti)
+                    .is_some_and(crate::nas::sm::ProcedureTransaction::is_pending),
+                "PTI {pti} aborted"
+            );
+            assert!(!orch.pending.contains_key(&pti));
+        }
+        assert_eq!(state(&orch, pending), Some(PsState::ActivePending));
+        assert!(orch
+            .pt
+            .get(est_pti)
+            .is_some_and(crate::nas::sm::ProcedureTransaction::is_pending));
+        assert_eq!(state(&orch, listed), Some(PsState::Active));
+    }
+
+    /// #645 (m2): a retransmission held for want of a NAS signalling connection
+    /// goes with the procedure the status IE aborts, so the PTI's next user
+    /// does not pick it up. A MODIFICATION REQUEST's T3581 expires while idle;
+    /// the status IE then releases its session. The next procedure gets the
+    /// same PTI (the lowest free one): a stale hold would send its request a
+    /// second time on the next connection and restart its timer.
+    #[test]
+    fn a_held_retransmission_goes_with_the_procedure_the_status_ie_aborts_645() {
+        let (mut orch, psi) = established();
+        let mod_pti = unwrap_ul(first_sent_pdu(&orch.start_modification(psi))).1[2];
+        orch.expire_procedure_timers_for_test();
+        assert!(orch.tick_with_connection(false).is_empty(), "no connection");
+        assert!(
+            orch.held_retransmissions.contains_key(&mod_pti),
+            "precondition: the T3581 retransmission is held"
+        );
+
+        assert_eq!(
+            orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT),
+            vec![SmOutput::SessionReleased { psi }]
+        );
+
+        let est_pti = unwrap_ul(first_sent_pdu(&orch.start_establishment(test_params()))).1[2];
+        assert_eq!(est_pti, mod_pti, "precondition: the PTI is used again");
+        assert_eq!(
+            orch.tick_with_connection(true),
+            vec![],
+            "on the connection the new request is not sent again"
+        );
+        assert!(orch.held_retransmissions.is_empty());
+    }
+
+    /// #645 (m3): the log lines name the message that carried the IE and its
+    /// own clause: §5.5.1.3.4 a) for a REGISTRATION ACCEPT, §5.6.1.4.1 a) for a
+    /// SERVICE ACCEPT, §5.6.1.5 a) for a SERVICE REJECT. Before, every release
+    /// cited §5.6.1.4.2, the control plane CIoT case this UE never uses.
+    ///
+    /// A line can be missing from a capture for a reason outside this code:
+    /// `tracing`'s callsite interest is process-global (test_support, hazard
+    /// 3). With the capture's dispatcher the only one alive, tracing-core
+    /// (0.1.36, `Dispatchers::rebuilder`, `has_just_one`) computes the interest
+    /// of a callsite that another test thread registers first, here the other
+    /// status-IE tests, from that thread's own default dispatcher, which is
+    /// none, and caches `Interest::never` until the next capture rebuilds every
+    /// interest. Without a second capture this failed 10 runs in 50. A
+    /// callsite is registered once, so a capture missing a line is taken
+    /// again, up to 3 times; a line with the wrong content fails at once.
+    #[test]
+    fn the_status_ie_log_lines_name_the_clause_of_their_message_645() {
+        // PSI 1 established and released, PSI 2 pending and kept
+        let capture = |message: PduSessionStatusMessage| {
+            let (mut orch, released) = established();
+            let (t, _) = unwrap_ul(first_sent_pdu(&orch.start_establishment(test_params())));
+            assert_eq!((released, t.pdu_session_id), (1, Some(2)), "precondition");
+            crate::test_support::capture_logs(|| {
+                orch.reconcile_pdu_session_status(0, message);
+            })
+        };
+        let line_for = |logs: &str, psi: u8| {
+            logs.lines()
+                .find(|l| l.contains(&format!("marks PSI {psi} inactive")))
+                .map(str::to_owned)
+        };
+        for (message, name, clause) in [
+            (
+                PduSessionStatusMessage::RegistrationAccept,
+                "REGISTRATION ACCEPT",
+                "TS 24.501 §5.5.1.3.4 a)",
+            ),
+            (
+                PduSessionStatusMessage::ServiceAccept,
+                "SERVICE ACCEPT",
+                "TS 24.501 §5.6.1.4.1 a)",
+            ),
+            (
+                PduSessionStatusMessage::ServiceReject,
+                "SERVICE REJECT",
+                "TS 24.501 §5.6.1.5 a)",
+            ),
+        ] {
+            let mut logs = String::new();
+            for _ in 0..3 {
+                logs = capture(message);
+                if line_for(&logs, 1).is_some() && line_for(&logs, 2).is_some() {
+                    break;
+                }
+            }
+            for (psi, what) in [(1, "releasing locally"), (2, "kept")] {
+                let line = line_for(&logs, psi)
+                    .unwrap_or_else(|| panic!("{name}: no line for PSI {psi} in {logs}"));
+                assert!(
+                    line.contains(name) && line.contains(what) && line.contains(clause),
+                    "{name}, PSI {psi}: {line}"
+                );
+            }
+            assert!(!logs.contains("§5.6.1.4.2"), "{logs}");
+        }
     }
 
     // ========================================================================
@@ -4756,7 +5007,7 @@ mod tests {
     fn a_configured_session_the_network_reports_inactive_is_re_established_608() {
         let (mut orch, psi) = configured_and_up_608();
 
-        let outs = orch.reconcile_pdu_session_status(0);
+        let outs = orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT);
 
         assert_eq!(outs, vec![SmOutput::SessionReleased { psi }]);
         assert!(orch.session(psi).is_none());
@@ -4782,7 +5033,7 @@ mod tests {
         let (mut orch, mut psi) = configured_and_up_608();
         for expected in [2, 4, 8, 16, 32, 64, 64] {
             assert_eq!(
-                orch.reconcile_pdu_session_status(0),
+                orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT),
                 vec![SmOutput::SessionReleased { psi }]
             );
             assert_eq!(queued_wait(&orch, &test_params()), expected);
@@ -4792,7 +5043,7 @@ mod tests {
         }
         // Up for 64 s this time: a first failure again
         orch.age_sessions_for_test(SM_REESTABLISH_STABLE_SECS);
-        let outs = orch.reconcile_pdu_session_status(0);
+        let outs = orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT);
         assert_eq!(outs, vec![SmOutput::SessionReleased { psi }]);
         assert_eq!(queued_wait(&orch, &test_params()), 2);
     }
@@ -4810,7 +5061,7 @@ mod tests {
         deliver(&mut orch, rej, psi);
         assert!(orch.is_backed_off(Some(&[0x01]), Some("internet")));
 
-        orch.reconcile_pdu_session_status(0);
+        orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT);
 
         assert!(orch.has_pending_retry());
         elapse_retry_waits(&mut orch);
@@ -4844,22 +5095,31 @@ mod tests {
         re_establishment_608(&mut orch);
     }
 
-    /// An establishment the network abandoned (still pending when the status IE
-    /// marks it inactive) is a failed attempt: asked for again after the wait
-    /// for one more failure.
+    /// #629: a configured session whose establishment is still pending when
+    /// the status IE marks it inactive is not released, so it is not asked for
+    /// a second time either: no re-attempt is queued, and the network's accept
+    /// for the request in flight brings it up.
     #[test]
-    fn an_abandoned_configured_establishment_is_asked_for_again_608() {
+    fn a_pending_configured_establishment_is_not_asked_for_twice_629() {
         let (mut orch, ids) = configured(&[test_params()]);
-        let psi = ids[0].0;
+        let (psi, pti) = ids[0];
 
-        assert_eq!(
-            orch.reconcile_pdu_session_status(0),
-            vec![SmOutput::SessionReleased { psi }]
+        assert!(orch
+            .reconcile_pdu_session_status(0, SERVICE_ACCEPT)
+            .is_empty());
+
+        assert!(!orch.has_pending_retry(), "no second request queued");
+        elapse_retry_waits(&mut orch);
+        assert!(orch.retry_wanted_sessions().is_empty());
+        let outs = deliver(&mut orch, conformant_accept_bytes(psi, pti), psi);
+        assert!(
+            outs.contains(&SmOutput::SessionEstablished {
+                psi,
+                ipv4: Some([10, 45, 0, 2])
+            }),
+            "{outs:?}"
         );
-
-        assert!(!orch.pt.has_pending(), "T3580 stopped");
-        assert_eq!(queued_wait(&orch, &test_params()), 2);
-        re_establishment_608(&mut orch);
+        assert!(!orch.has_pending_retry());
     }
 
     /// Only configured sessions the UE still holds come back: not a one-off
@@ -4870,7 +5130,7 @@ mod tests {
         // One-off
         let (mut orch, psi) = established();
         assert_eq!(
-            orch.reconcile_pdu_session_status(0),
+            orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT),
             vec![SmOutput::SessionReleased { psi }]
         );
         assert!(!orch.has_pending_retry(), "a one-off session");
@@ -4879,7 +5139,7 @@ mod tests {
         let (mut orch, psi) = configured_and_up_608();
         assert!(!orch.start_release(psi).is_empty());
         assert_eq!(
-            orch.reconcile_pdu_session_status(0),
+            orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT),
             vec![SmOutput::SessionReleased { psi }]
         );
         assert!(!orch.has_pending_retry(), "released by the UE");
@@ -4888,7 +5148,7 @@ mod tests {
         let (mut orch, psi) = configured_and_up_608();
         orch.set_reestablish_released_sessions(false);
         assert_eq!(
-            orch.reconcile_pdu_session_status(0),
+            orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT),
             vec![SmOutput::SessionReleased { psi }]
         );
         assert!(!orch.has_pending_retry(), "option off");

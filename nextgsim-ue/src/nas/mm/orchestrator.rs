@@ -67,6 +67,7 @@ use super::state::{CmState, MmStateMachine, MmSubState, UpdateStatus};
 use super::uuaa::{UuaaProcedure, UuaaReaction, UuaaState};
 use crate::nas::lpp::{LppEndpoint, LppUplink, ServingCellMeasurements};
 use crate::nas::slpp::{SlRttMeasurement, SlppEndpoint, SlppUplink};
+use crate::nas::sm::PduSessionStatusMessage;
 use crate::uav::{UavAuthorizationState, UavContext, UavIdentity};
 
 /// Maximum registration attempts before falling back to T3502
@@ -168,16 +169,22 @@ pub enum MmOutput {
     /// governs what RRC applies with it.
     AsSecurityKgnb([u8; 32]),
     /// The network signalled its view of PDU session state in a PDU session
-    /// status IE on REGISTRATION ACCEPT or SERVICE ACCEPT (TS 24.501
-    /// §5.5.1.3.4, §5.6.1.4.2 a): bit *n* set means PSI *n* is active in the
-    /// network.
+    /// status IE on a REGISTRATION ACCEPT, a SERVICE ACCEPT or an
+    /// integrity-protected SERVICE REJECT (TS 24.501 §5.5.1.3.4 a),
+    /// §5.6.1.4.1 a), §5.6.1.5 a)).
     ///
     /// The UE must locally release every session that is active on the UE and
-    /// **not** set here. The diff is not computed in this orchestrator because
-    /// session state lives in the SM orchestrator; the caller hands the bitmap
-    /// to [`crate::nas::sm::SmOrchestrator::reconcile_pdu_session_status`],
-    /// which owns both the state and the teardown.
-    NetworkPduSessionStatus(u16),
+    /// **not** set in `status`. The diff is not computed in this orchestrator
+    /// because session state lives in the SM orchestrator; the caller hands
+    /// both fields to
+    /// [`crate::nas::sm::SmOrchestrator::reconcile_pdu_session_status`], which
+    /// owns both the state and the teardown.
+    NetworkPduSessionStatus {
+        /// Bit *n* set means PSI *n* is active in the network (§9.11.2.2)
+        status: u16,
+        /// The message that carried the IE, whose clause rules the release
+        message: PduSessionStatusMessage,
+    },
     /// The UE is de-registered over 3GPP access by the network, so it releases
     /// all its PDU sessions locally (TS 24.501 §5.5.2.1, §5.5.2.3.2). Session
     /// state lives in the SM orchestrator, so the caller does the release
@@ -2695,16 +2702,19 @@ impl MmOrchestrator {
                 self.equivalent_plmns.clone(),
             ));
         }
-        // TS 24.501 §5.5.1.3.4: on a Registration Accept carrying a PDU session
-        // status IE the UE locally releases the sessions that are active on the
-        // UE but indicated as inactive by the network. Emitted BEFORE
+        // TS 24.501 §5.5.1.3.4 a): on a Registration Accept carrying a PDU
+        // session status IE the UE locally releases the sessions that are
+        // active on the UE but indicated as inactive by the network. Emitted BEFORE
         // RegistrationSucceeded so the caller reconciles away the stale sessions
         // before that arm establishes the configured default ones -- otherwise
         // the establish gate (`active_sessions().is_empty()`) still sees the
         // sessions the network just told us are gone, and the UE would neither
         // release them nor re-establish anything.
         if let Some(status) = acc.pdu_session_status {
-            outs.push(MmOutput::NetworkPduSessionStatus(status));
+            outs.push(MmOutput::NetworkPduSessionStatus {
+                status,
+                message: PduSessionStatusMessage::RegistrationAccept,
+            });
         }
         // TS 24.501 §5.5.2.2.6 f) 1): the de-registration a TAI change aborted
         // is re-initiated once a registration for mobility completes. It goes
@@ -4161,7 +4171,7 @@ impl MmOrchestrator {
             .switch_mm_state(MmSubState::RegisteredNormalService);
         self.state.switch_cm_state(CmState::Connected);
 
-        // TS 24.501 §5.6.1.4.2 a): the UE shall locally release every PDU
+        // TS 24.501 §5.6.1.4.1 a): the UE shall locally release every PDU
         // session that is active on the UE but indicated as inactive in the
         // PDU session status IE. Before this the handler took no message bytes
         // at all, so the decoded IE was discarded and a session the network had
@@ -4176,12 +4186,15 @@ impl MmOrchestrator {
         match accept {
             Ok(acc) => {
                 if let Some(status) = acc.pdu_session_status {
-                    outs.push(MmOutput::NetworkPduSessionStatus(status));
+                    outs.push(MmOutput::NetworkPduSessionStatus {
+                        status,
+                        message: PduSessionStatusMessage::ServiceAccept,
+                    });
                 }
                 // The reactivation result says which of the sessions the UE
                 // ASKED to reactivate the network actually brought up. A
                 // session the network refused is still active on the UE per
-                // §5.6.1.4.2, so it is asked for again after its backoff (#601);
+                // §5.6.1.4.1, so it is asked for again after its backoff (#601);
                 // the PDU session status IE above is the member that decides
                 // releases.
                 if let Some(result) = acc.pdu_session_reactivation_result {
@@ -4238,7 +4251,10 @@ impl MmOrchestrator {
         // From an unprotected one it is ignored.
         if let Some(status) = rej.pdu_session_status {
             if protected {
-                outs.push(MmOutput::NetworkPduSessionStatus(status));
+                outs.push(MmOutput::NetworkPduSessionStatus {
+                    status,
+                    message: PduSessionStatusMessage::ServiceReject,
+                });
             } else {
                 warn!("Service Reject PDU session status ignored: not integrity protected");
             }
@@ -9476,14 +9492,6 @@ mod tests {
         );
     }
 
-    /// #51: a SERVICE ACCEPT carrying a PDU session status IE surfaces it, so the
-    /// caller can locally release the sessions the network reports inactive
-    /// (TS 24.501 §5.6.1.4.2 a).
-    ///
-    /// Before this the handler took no message bytes at all, so the decoded IE
-    /// was unreachable — which is why the assertion is on the emitted output and
-    /// not on a flag: the output is the only thing that can reach the SM
-    /// orchestrator.
     /// Issue #267: the user plane is not ready from the moment uplink data
     /// triggers a SERVICE REQUEST from CM-IDLE -- through the RRC connection
     /// coming up -- until the Service Accept; then it is.
@@ -10075,15 +10083,16 @@ mod tests {
         let mut plain = Vec::new();
         accept.encode(&mut plain);
         let outs = orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
-        let status = outs
+        let (status, message) = outs
             .iter()
             .find_map(|o| match o {
-                MmOutput::NetworkPduSessionStatus(s) => Some(*s),
+                MmOutput::NetworkPduSessionStatus { status, message } => Some((*status, *message)),
                 _ => None,
             })
             .expect("the PDU session status IE");
+        assert_eq!(message, PduSessionStatusMessage::ServiceAccept);
         assert_eq!(
-            sm.reconcile_pdu_session_status(status),
+            sm.reconcile_pdu_session_status(status, message),
             vec![SmOutput::SessionReleased { psi: 1 }]
         );
 
@@ -10099,6 +10108,116 @@ mod tests {
         assert!(mm_outs.is_empty(), "{mm_outs:?}");
         assert!(carries_establishment_request(&sm_outs), "{sm_outs:?}");
         assert!(!sm.has_pending_retry());
+    }
+
+    /// #629 at the handler: a protected REGISTRATION ACCEPT (mobility
+    /// registration update), SERVICE ACCEPT and SERVICE REJECT, each with a PDU
+    /// session status IE that omits a session in every 5GSM state the UE holds
+    /// one in (TS 24.501 §5.5.1.3.4 a), §5.6.1.4.1 a), §5.6.1.5 a)). PDU SESSION
+    /// ACTIVE, MODIFICATION PENDING and INACTIVE PENDING are released locally;
+    /// ACTIVE PENDING is kept, its establishment still in flight.
+    #[test]
+    fn a_status_ie_omitting_a_session_in_each_5gsm_state_keeps_the_pending_one_629() {
+        use crate::nas::sm::{PsState, SmOrchestrator, SmOutput, SmSessionParams};
+        use nextgsim_nas::messages::sm::{PduSessionTypeValue, SscModeValue};
+
+        // PSI 5 is listed and has no session on the UE, so the bitmap is not
+        // empty; PSIs 1-4 are omitted.
+        const STATUS: u16 = 1 << 5;
+        // (the message, a fn that delivers it and returns the outputs)
+        type Delivery = (PduSessionStatusMessage, fn() -> Vec<MmOutput>);
+        let deliveries: [Delivery; 3] = [
+            (PduSessionStatusMessage::RegistrationAccept, || {
+                let mut orch = establish_security_context();
+                let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+                orch.handle_downlink(&acc);
+                orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+                orch.state_mut().switch_cm_state(CmState::Connected);
+                let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
+                    SmsOverNasAllowed::NotAllowed,
+                    RegistrationResultValue::ThreeGppAccess,
+                ));
+                acc.tai_list = Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]);
+                acc.pdu_session_status = Some(STATUS);
+                let mut plain = Vec::new();
+                acc.encode(&mut plain);
+                orch.handle_downlink(&protect_downlink(&orch, &plain, 2))
+            }),
+            (PduSessionStatusMessage::ServiceAccept, || {
+                let mut orch = establish_security_context();
+                let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+                orch.handle_downlink(&acc);
+                orch.on_nas_signalling_connection_released();
+                orch.start_service_request(ServiceType::Data, uplink_data_status(&[1]));
+                let mut accept = ServiceAccept::new();
+                accept.pdu_session_status = Some(STATUS);
+                let mut plain = Vec::new();
+                accept.encode(&mut plain);
+                orch.handle_downlink(&protect_downlink(&orch, &plain, 2))
+            }),
+            (PduSessionStatusMessage::ServiceReject, || {
+                let mut orch = connected_without_user_plane_with_sr_in_flight();
+                reject_service_request_with(&mut orch, MmCause::ProtocolErrorUnspecified, 2, |r| {
+                    r.pdu_session_status = Some(STATUS);
+                })
+            }),
+        ];
+
+        for (message, deliver) in deliveries {
+            let params = SmSessionParams {
+                session_type: PduSessionTypeValue::Ipv4,
+                ssc_mode: SscModeValue::SscMode1,
+                dnn: Some("internet".to_string()),
+                s_nssai: Some(vec![0x01]),
+                emergency: false,
+                requested_5qi: None,
+                subscription_index: 0,
+            };
+            let mut sm = SmOrchestrator::new();
+            for _ in 0..3 {
+                assert!(!sm.start_establishment(params.clone()).is_empty());
+            }
+            assert_eq!(sm.activate_pending_sessions_for_test(), vec![1, 2, 3]);
+            assert!(!sm.start_modification(2).is_empty());
+            assert!(!sm.start_release(3).is_empty());
+            assert!(!sm.start_establishment(params).is_empty());
+            let states =
+                |sm: &SmOrchestrator| [1, 2, 3, 4].map(|psi| sm.session(psi).map(|s| s.state));
+            assert_eq!(
+                states(&sm),
+                [
+                    Some(PsState::Active),
+                    Some(PsState::ModificationPending),
+                    Some(PsState::InactivePending),
+                    Some(PsState::ActivePending),
+                ],
+                "precondition"
+            );
+
+            let outs = deliver();
+            assert!(
+                outs.contains(&MmOutput::NetworkPduSessionStatus {
+                    status: STATUS,
+                    message
+                }),
+                "{message}: {outs:?}"
+            );
+
+            assert_eq!(
+                sm.reconcile_pdu_session_status(STATUS, message),
+                vec![
+                    SmOutput::SessionReleased { psi: 1 },
+                    SmOutput::SessionReleased { psi: 2 },
+                    SmOutput::SessionReleased { psi: 3 },
+                ],
+                "{message}"
+            );
+            assert_eq!(
+                states(&sm),
+                [None, None, None, Some(PsState::ActivePending)],
+                "{message}"
+            );
+        }
     }
 
     /// #426 review: during a registration or deregistration procedure
@@ -11253,7 +11372,10 @@ mod tests {
                 r.pdu_session_status = Some(0x0002);
             });
         assert!(
-            outs.contains(&MmOutput::NetworkPduSessionStatus(0x0002)),
+            outs.contains(&MmOutput::NetworkPduSessionStatus {
+                status: 0x0002,
+                message: PduSessionStatusMessage::ServiceReject,
+            }),
             "{outs:?}"
         );
 
@@ -11270,7 +11392,7 @@ mod tests {
         assert!(
             !outs
                 .iter()
-                .any(|o| matches!(o, MmOutput::NetworkPduSessionStatus(_))),
+                .any(|o| matches!(o, MmOutput::NetworkPduSessionStatus { .. })),
             "{outs:?}"
         );
     }
@@ -11345,6 +11467,14 @@ mod tests {
         );
     }
 
+    /// #51: a SERVICE ACCEPT carrying a PDU session status IE surfaces it, so the
+    /// caller can locally release the sessions the network reports inactive
+    /// (TS 24.501 §5.6.1.4.1 a)).
+    ///
+    /// Before this the handler took no message bytes at all, so the decoded IE
+    /// was unreachable — which is why the assertion is on the emitted output and
+    /// not on a flag: the output is the only thing that can reach the SM
+    /// orchestrator.
     #[test]
     fn a_service_accept_surfaces_the_network_pdu_session_status() {
         let mut orch = establish_security_context();
@@ -11361,7 +11491,10 @@ mod tests {
         let outs = orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
 
         assert!(
-            outs.contains(&MmOutput::NetworkPduSessionStatus(0x0002)),
+            outs.contains(&MmOutput::NetworkPduSessionStatus {
+                status: 0x0002,
+                message: PduSessionStatusMessage::ServiceAccept,
+            }),
             "the PDU session status IE must reach the caller, got {outs:?}"
         );
         // The procedure itself still completed.
@@ -11392,7 +11525,7 @@ mod tests {
         assert!(
             !outs
                 .iter()
-                .any(|o| matches!(o, MmOutput::NetworkPduSessionStatus(_))),
+                .any(|o| matches!(o, MmOutput::NetworkPduSessionStatus { .. })),
             "an absent IE must produce no reconciliation, got {outs:?}"
         );
         assert_eq!(
@@ -11426,7 +11559,15 @@ mod tests {
 
         let status_at = outs
             .iter()
-            .position(|o| matches!(o, MmOutput::NetworkPduSessionStatus(0x0002)))
+            .position(|o| {
+                matches!(
+                    o,
+                    MmOutput::NetworkPduSessionStatus {
+                        status: 0x0002,
+                        message: PduSessionStatusMessage::RegistrationAccept,
+                    }
+                )
+            })
             .expect("the PDU session status IE must reach the caller");
         let success_at = outs
             .iter()

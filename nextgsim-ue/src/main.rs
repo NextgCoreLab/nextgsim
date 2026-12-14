@@ -1508,13 +1508,14 @@ async fn process_mm_outputs(
                     })
                     .await;
             }
-            MmOutput::NetworkPduSessionStatus(status) => {
-                // TS 24.501 §5.5.1.3.4 / §5.6.1.4.2 a): the network's PDU session
-                // status IE decides which UE-active sessions must be released
-                // locally. The SM orchestrator owns the session state, so it
-                // computes the diff and returns a SessionReleased per casualty,
-                // which the normal SM output path turns into a TUN teardown.
-                let sm_outs = sm_orch.reconcile_pdu_session_status(status);
+            MmOutput::NetworkPduSessionStatus { status, message } => {
+                // TS 24.501 §5.5.1.3.4 a) / §5.6.1.4.1 a) / §5.6.1.5 a): the
+                // network's PDU session status IE decides which UE-active
+                // sessions must be released locally. The SM orchestrator owns
+                // the session state, so it computes the diff and returns a
+                // SessionReleased per casualty, which the normal SM output path
+                // turns into a TUN teardown.
+                let sm_outs = sm_orch.reconcile_pdu_session_status(status, message);
                 if !sm_outs.is_empty() {
                     process_sm_outputs(sm_outs, orch, task_base, tun_tx, pdu_counter).await;
                 }
