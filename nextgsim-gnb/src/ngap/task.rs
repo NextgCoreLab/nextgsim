@@ -7742,6 +7742,129 @@ pub(crate) mod tests {
         );
     }
 
+    /// The RRCReconfiguration `establish_drb` hands the RRC task for PDU session 1,
+    /// decoded with the RRC crate's own codec: the bytes the UE receives.
+    async fn drb_setup_on_the_wire(
+        config: GnbConfig,
+        accepted_flows: &[(u8, Option<u16>)],
+        integrity_protection: DrbIntegrityProtection,
+    ) -> nextgsim_rrc::procedures::rrc_reconfiguration::RrcReconfigurationData {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        task.establish_drb(1, 1, accepted_flows, integrity_protection)
+            .await;
+        let pdu = loop {
+            match rrc_rx.try_recv() {
+                Ok(TaskMessage::Message(RrcMessage::RrcReconfiguration { pdu, .. })) => break pdu,
+                Ok(_) => continue,
+                Err(_) => panic!("establish_drb must hand an RRCReconfiguration to the RRC task"),
+            }
+        };
+        decode_rrc_reconfiguration(pdu.data()).expect("a decodable reconfiguration")
+    }
+
+    /// Issue #615: the gNB's DRB-setup RRCReconfiguration states every
+    /// `PDCP-Config` field TS 38.331 makes mandatory at DRB setup, with the values
+    /// the PDCP entity in a `drb-pdcp` build is created with (without `drb-pdcp`,
+    /// the default build runs no PDCP entity and RLC carries IP packets directly).
+    ///
+    /// `drb` is `Cond DRB`, `discardTimer` is `Cond Setup`, `pdcp-SN-SizeUL` and
+    /// `pdcp-SN-SizeDL` are `Cond Setup1` and `Cond Setup2` (TS 38.331 §6.3.2): all
+    /// mandatory "in case of DRB setup". The message used to carry `drb` only when
+    /// integrity protection was on, and then without any of the three. Asserted for
+    /// both integrity settings, and for every DRB: one without `sdap-dataplane`, two
+    /// with it (the GBR flow gets its own).
+    #[tokio::test]
+    async fn establish_drb_states_the_pdcp_config_of_the_gnbs_entity_615() {
+        use nextgsim_pdcp::{PdcpConfig, PdcpSnSize};
+        use nextgsim_rrc::codec::decode_rrc;
+        use nextgsim_rrc::codec::generated::{
+            PDCP_ConfigDrbDiscardTimer, PDCP_ConfigDrbHeaderCompression,
+            PDCP_ConfigDrbPdcp_SN_SizeDL, PDCP_ConfigDrbPdcp_SN_SizeUL, PDCP_ConfigT_Reordering,
+            RadioBearerConfig,
+        };
+
+        // The configuration the RLS task creates each DRB's PDCP entity with in a
+        // `drb-pdcp` build (`pdcp_entity_for`). The wire values asserted below are
+        // these three.
+        let entity = PdcpConfig::default();
+        assert_eq!(
+            (
+                entity.sn_size,
+                entity.discard_timer_ms,
+                entity.t_reordering_ms
+            ),
+            (PdcpSnSize::Sn12, Some(500), Some(1000)),
+            "the entity this test was written against"
+        );
+
+        for integrity in [
+            DrbIntegrityProtection::Disabled,
+            DrbIntegrityProtection::Enabled,
+        ] {
+            let data =
+                drb_setup_on_the_wire(test_config(), &[(1, None), (2, Some(1))], integrity).await;
+            let rbc: RadioBearerConfig =
+                decode_rrc(&data.radio_bearer_config.expect("a radioBearerConfig"))
+                    .expect("a decodable RadioBearerConfig");
+            let drbs = rbc.drb_to_add_mod_list.expect("a drb-ToAddModList").0;
+            assert_eq!(
+                drbs.len(),
+                if cfg!(feature = "sdap-dataplane") {
+                    2
+                } else {
+                    1
+                }
+            );
+            for drb in &drbs {
+                let id = drb.drb_identity.0;
+                let pdcp = drb
+                    .pdcp_config
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{integrity:?} DRB {id}: a pdcp-Config"));
+                let fields = pdcp.drb.as_ref().unwrap_or_else(|| {
+                    panic!("{integrity:?} DRB {id}: PDCP-Config.drb, mandatory at DRB setup")
+                });
+                assert_eq!(
+                    fields.discard_timer.as_ref().map(|t| t.0),
+                    Some(PDCP_ConfigDrbDiscardTimer::MS500),
+                    "{integrity:?} DRB {id}: discardTimer, the entity's 500 ms"
+                );
+                assert_eq!(
+                    fields.pdcp_sn_size_ul.as_ref().map(|s| s.0),
+                    Some(PDCP_ConfigDrbPdcp_SN_SizeUL::LEN12BITS),
+                    "{integrity:?} DRB {id}: pdcp-SN-SizeUL, the entity's 12-bit SN"
+                );
+                assert_eq!(
+                    fields.pdcp_sn_size_dl.as_ref().map(|s| s.0),
+                    Some(PDCP_ConfigDrbPdcp_SN_SizeDL::LEN12BITS),
+                    "{integrity:?} DRB {id}: pdcp-SN-SizeDL, the entity's 12-bit SN"
+                );
+                assert!(
+                    matches!(
+                        fields.header_compression,
+                        PDCP_ConfigDrbHeaderCompression::NotUsed(_)
+                    ),
+                    "{integrity:?} DRB {id}: no ROHC"
+                );
+                assert_eq!(
+                    pdcp.t_reordering.as_ref().map(|t| t.0),
+                    Some(PDCP_ConfigT_Reordering::MS1000),
+                    "{integrity:?} DRB {id}: t-Reordering, the entity's 1000 ms (absent \
+                     would tell the UE infinity)"
+                );
+                assert_eq!(
+                    fields.integrity_protection.is_some(),
+                    integrity == DrbIntegrityProtection::Enabled,
+                    "{integrity:?} DRB {id}: integrityProtection as decided"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_ngap_task_creation() {
         let config = test_config();

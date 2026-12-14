@@ -10,6 +10,9 @@
 
 use crate::codec::generated::*;
 use crate::codec::{decode_rrc, encode_rrc, RrcCodecError};
+// The layer-2 configuration a DRB setup states, read from the entity configuration
+// rather than chosen here (issue #615).
+use crate::procedures::drb_l2_config::drb_pdcp_config;
 use crate::procedures::meas_config::{build_a3_meas_config, A3MeasConfigParams, MeasConfigError};
 // The connected-mode NTN update path (issue #56): `ntn-Config` reaches a
 // connected UE in a `SystemInformation` carried by
@@ -645,28 +648,33 @@ fn read_l2_relay_configs_from_chain(ies: &RRCReconfiguration_IEs) -> L2RelayConf
 /// error propagated from — and a receiver built to skip three octets would read two
 /// octets of payload as header, which is the exact interop failure the criterion
 /// was filed about. The layout lives in `nextgsim_pdcp::sdap`.
+///
+/// # Errors
+///
+/// Fails when the PDCP entity configuration holds a value `PDCP-Config` has no
+/// code point for (issue #615; see [`drb_pdcp_config`]).
 pub fn build_drb_radio_bearer_config(
     pdu_session_id: u8,
     drb_id: u8,
     qfis: &[u8],
     default_drb: bool,
     integrity_protection: DrbIntegrityProtection,
-) -> RadioBearerConfig {
+) -> Result<RadioBearerConfig, RrcReconfigurationError> {
     let drb = build_drb_to_add_mod(
         pdu_session_id,
         drb_id,
         qfis,
         default_drb,
         integrity_protection,
-    );
-    RadioBearerConfig {
+    )?;
+    Ok(RadioBearerConfig {
         extensions: Default::default(),
         srb_to_add_mod_list: None,
         srb3_to_release: None,
         drb_to_add_mod_list: Some(DRB_ToAddModList(vec![drb])),
         drb_to_release_list: None,
         security_config: None,
-    }
+    })
 }
 
 /// One `DRB-ToAddMod` with its `SDAP-Config` and `PDCP-Config`.
@@ -682,7 +690,7 @@ fn build_drb_to_add_mod(
     qfis: &[u8],
     default_drb: bool,
     integrity_protection: DrbIntegrityProtection,
-) -> DRB_ToAddMod {
+) -> Result<DRB_ToAddMod, RrcReconfigurationError> {
     let mapped_qo_s_flows_to_add = if qfis.is_empty() {
         None
     } else {
@@ -700,44 +708,25 @@ fn build_drb_to_add_mod(
         mapped_qo_s_flows_to_release: None,
     };
 
-    // `PDCP-Config.drb` is present only when there is something to say in it.
-    // Integrity protection is the one thing this simulator configures there
-    // (issue #32), so an unprotected DRB still gets the minimal config it had
-    // before -- which is what keeps the golden bytes below unchanged when the
-    // user plane is not protected.
-    let drb = match integrity_protection {
-        DrbIntegrityProtection::Disabled => None,
-        DrbIntegrityProtection::Enabled => Some(PDCP_ConfigDrb {
-            discard_timer: None,
-            pdcp_sn_size_ul: None,
-            pdcp_sn_size_dl: None,
-            // Mandatory in the SEQUENCE, and `notUsed` is the truth: every ROHC
-            // profile is advertised unsupported by this crate's UE capabilities.
-            header_compression: PDCP_ConfigDrbHeaderCompression::NotUsed(
-                PDCP_ConfigDrbHeaderCompression_notUsed,
-            ),
-            integrity_protection: Some(PDCP_ConfigDrbIntegrityProtection(
-                PDCP_ConfigDrbIntegrityProtection::ENABLED,
-            )),
-            status_report_required: None,
-            out_of_order_delivery: None,
-        }),
-    };
-    let pdcp_config = PDCP_Config {
-        extensions: Default::default(),
-        drb,
-        more_than_one_rlc: None,
-        t_reordering: None,
-    };
+    // `PDCP-Config.drb` and the fields TS 38.331 makes mandatory in it at DRB
+    // setup (discardTimer, pdcp-SN-SizeUL/DL), stating the configuration a
+    // `drb-pdcp` build creates the gNB's and the UE's PDCP entities with (issue
+    // #615). Without `drb-pdcp` (the default build and the release image),
+    // neither end runs PDCP and RLC carries IP packets directly, so only a
+    // `drb-pdcp` build matches what the message states. This used to send
+    // `drb` only when integrity protection was on, and then with nothing but
+    // `headerCompression` and `integrityProtection` in it: a UE built to the
+    // specification had no SN length or discard timer to establish its entity with.
+    let pdcp_config = drb_pdcp_config(&nextgsim_pdcp::PdcpConfig::default(), integrity_protection)?;
 
-    DRB_ToAddMod {
+    Ok(DRB_ToAddMod {
         extensions: Default::default(),
         cn_association: Some(DRB_ToAddModCnAssociation::Sdap_Config(sdap_config)),
         drb_identity: DRB_Identity(drb_id),
         reestablish_pdcp: None,
         recover_pdcp: None,
         pdcp_config: Some(pdcp_config),
-    }
+    })
 }
 
 /// One DRB of a PDU session, as the network configures it (issue #44).
@@ -825,7 +814,7 @@ pub fn build_multi_drb_radio_bearer_config(
                 spec.integrity_protection,
             )
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     Ok(RadioBearerConfig {
         extensions: Default::default(),
@@ -981,7 +970,7 @@ pub fn build_drb_reconfiguration_params(
         qfis,
         default_drb,
         integrity_protection,
-    );
+    )?;
     let cgc = build_cell_group_config(drb_id, lcid);
 
     let radio_bearer_config = encode_rrc(&rbc)?;
@@ -1463,7 +1452,7 @@ mod tests {
             DrbIntegrityProtection::Disabled,
             DrbIntegrityProtection::Enabled,
         ] {
-            let single = build_drb_radio_bearer_config(1, 1, &[9], true, integrity);
+            let single = build_drb_radio_bearer_config(1, 1, &[9], true, integrity).expect("build");
             let multi = build_multi_drb_radio_bearer_config(
                 1,
                 &[DrbSpec {
@@ -2023,7 +2012,7 @@ mod tests {
                 DrbIntegrityProtection::Enabled,
             ),
         ] {
-            let rbc = build_drb_radio_bearer_config(2, 1, &[9], true, configured);
+            let rbc = build_drb_radio_bearer_config(2, 1, &[9], true, configured).expect("build");
             let bytes = encode_rrc(&rbc).expect("encode");
             let decoded: RadioBearerConfig = decode_rrc(&bytes).expect("decode");
             assert_eq!(
@@ -2034,35 +2023,51 @@ mod tests {
         }
         // And the two encodings differ, or the IE is not actually on the wire.
         assert_ne!(
-            encode_rrc(&build_drb_radio_bearer_config(
-                2,
-                1,
-                &[9],
-                true,
-                DrbIntegrityProtection::Enabled
-            ))
+            encode_rrc(
+                &build_drb_radio_bearer_config(2, 1, &[9], true, DrbIntegrityProtection::Enabled)
+                    .unwrap()
+            )
             .unwrap(),
-            encode_rrc(&build_drb_radio_bearer_config(
-                2,
-                1,
-                &[9],
-                true,
-                DrbIntegrityProtection::Disabled
-            ))
+            encode_rrc(
+                &build_drb_radio_bearer_config(2, 1, &[9], true, DrbIntegrityProtection::Disabled)
+                    .unwrap()
+            )
             .unwrap(),
             "an `integrityProtection` that changed no bytes would be signalled nowhere"
         );
     }
 
-    /// An unprotected DRB's encoding is unchanged by issue #32, which is what keeps
-    /// the goldens below meaningful and the default build byte-identical.
+    /// An unprotected DRB still gets its `PDCP-Config.drb` (issue #615), and only
+    /// `integrityProtection` is absent from it.
+    ///
+    /// This test used to assert the opposite -- that `drb` stayed absent when the DRB
+    /// was unprotected, to keep the golden bytes unchanged by issue #32. That was the
+    /// defect: `drb` is `Cond DRB`, mandatory at DRB setup, and its discardTimer and
+    /// SN lengths are mandatory in it. And `drb_integrity_protection` must still read
+    /// such a DRB as unprotected, since the IE, not the SEQUENCE around it, is what
+    /// says so.
     #[test]
-    fn an_unprotected_drb_omits_the_pdcp_drb_config_entirely() {
-        let rbc = build_drb_radio_bearer_config(2, 1, &[9], true, DrbIntegrityProtection::Disabled);
+    fn an_unprotected_drb_omits_only_integrity_protection_615() {
+        let rbc = build_drb_radio_bearer_config(2, 1, &[9], true, DrbIntegrityProtection::Disabled)
+            .expect("build");
         let drb = &rbc.drb_to_add_mod_list.as_ref().unwrap().0[0];
-        assert!(
-            drb.pdcp_config.as_ref().unwrap().drb.is_none(),
-            "PDCP-Config.drb must stay absent when there is nothing to configure in it"
+        let pdcp_drb = drb
+            .pdcp_config
+            .as_ref()
+            .expect("pdcp-Config")
+            .drb
+            .as_ref()
+            .expect("PDCP-Config.drb is mandatory at DRB setup, protected or not");
+        assert!(pdcp_drb.discard_timer.is_some());
+        assert!(pdcp_drb.pdcp_sn_size_ul.is_some());
+        assert!(pdcp_drb.pdcp_sn_size_dl.is_some());
+        assert!(pdcp_drb.integrity_protection.is_none());
+        let decoded: RadioBearerConfig =
+            decode_rrc(&encode_rrc(&rbc).expect("encode")).expect("decode");
+        assert_eq!(
+            drb_integrity_protection(&decoded, 1),
+            DrbIntegrityProtection::Disabled,
+            "a present PDCP-Config.drb without integrityProtection is an unprotected DRB"
         );
     }
 
@@ -2073,9 +2078,11 @@ mod tests {
     #[test]
     fn drb_integrity_protection_is_read_per_drb_and_not_from_the_first() {
         let protected =
-            build_drb_radio_bearer_config(1, 1, &[1], true, DrbIntegrityProtection::Enabled);
+            build_drb_radio_bearer_config(1, 1, &[1], true, DrbIntegrityProtection::Enabled)
+                .expect("build");
         let plain =
-            build_drb_radio_bearer_config(2, 2, &[2], false, DrbIntegrityProtection::Disabled);
+            build_drb_radio_bearer_config(2, 2, &[2], false, DrbIntegrityProtection::Disabled)
+                .expect("build");
         let mut merged = protected.clone();
         merged.drb_to_add_mod_list = Some(DRB_ToAddModList(vec![
             protected.drb_to_add_mod_list.unwrap().0[0].clone(),
@@ -2100,7 +2107,8 @@ mod tests {
     fn test_build_drb_radio_bearer_config_maps_all_qfis() {
         let qfis = [1u8, 5, 9];
         let rbc =
-            build_drb_radio_bearer_config(2, 1, &qfis, true, DrbIntegrityProtection::Disabled);
+            build_drb_radio_bearer_config(2, 1, &qfis, true, DrbIntegrityProtection::Disabled)
+                .expect("build");
 
         let drb_list = rbc
             .drb_to_add_mod_list
@@ -2126,7 +2134,8 @@ mod tests {
 
     #[test]
     fn test_build_drb_radio_bearer_config_empty_qfis_omits_mapping() {
-        let rbc = build_drb_radio_bearer_config(1, 1, &[], false, DrbIntegrityProtection::Disabled);
+        let rbc = build_drb_radio_bearer_config(1, 1, &[], false, DrbIntegrityProtection::Disabled)
+            .expect("build");
         let drb = &rbc.drb_to_add_mod_list.as_ref().unwrap().0[0];
         let sdap = match drb.cn_association.as_ref().unwrap() {
             DRB_ToAddModCnAssociation::Sdap_Config(s) => s,
@@ -2139,7 +2148,8 @@ mod tests {
     fn test_radio_bearer_config_uper_roundtrip() {
         let qfis = [1u8, 2, 3];
         let rbc =
-            build_drb_radio_bearer_config(4, 2, &qfis, true, DrbIntegrityProtection::Disabled);
+            build_drb_radio_bearer_config(4, 2, &qfis, true, DrbIntegrityProtection::Disabled)
+                .expect("build");
         let bytes = encode_rrc(&rbc).expect("encode RadioBearerConfig");
         let decoded: RadioBearerConfig = decode_rrc(&bytes).expect("decode RadioBearerConfig");
         assert_eq!(decoded, rbc);
@@ -2538,9 +2548,28 @@ mod tests {
             w.cint(q, 0, 63); // QFI (0..maxQFI=63)
         }
         w.cint(drb_id, 1, 32); // drb-Identity (mandatory, after the OPTIONAL cnAssociation)
-                               // pdcp-Config ::= SEQUENCE {3 OPTIONAL, ...} (extensible)
+        bderive_drb_pdcp_config(w);
+    }
+
+    /// Derivation B — the `PDCP-Config` of a DRB being set up, unprotected, with the
+    /// default entity's values (issue #615): discardTimer ms500, 12-bit SNs,
+    /// headerCompression notUsed, t-Reordering ms1000.
+    fn bderive_drb_pdcp_config(w: &mut BitW) {
+        // PDCP-Config ::= SEQUENCE {drb OPT, moreThanOneRLC OPT, t-Reordering OPT, ...}
         w.bit(0); // extension bit
-        w.nbits(0b000, 3); // presence: drb / moreThanOneRLC / t-Reordering all absent
+        w.nbits(0b101, 3); // presence: drb, t-Reordering
+                           // drb SEQUENCE {6 OPTIONAL} (NOT extensible)
+                           // discardTimer, SN-UL, SN-DL | integrity, statusReport, outOfOrder
+        w.nbits(0b111_000, 6);
+        // discardTimer ENUMERATED {ms10..ms1500, infinity} (16, not extensible): ms500
+        w.cint(12, 0, 15);
+        w.cint(0, 0, 1); // pdcp-SN-SizeUL {len12bits, len18bits}: len12bits
+        w.cint(0, 0, 1); // pdcp-SN-SizeDL {len12bits, len18bits}: len12bits
+                         // headerCompression CHOICE {notUsed, rohc, uplinkOnlyROHC, ...}
+        w.bit(0); // extension bit: a root alternative
+        w.cint(0, 0, 2); // notUsed (NULL: no content bits)
+                         // t-Reordering ENUMERATED (64, not extensible): ms1000 = index 27
+        w.cint(27, 0, 63);
     }
 
     /// Derivation B — CellGroupConfig with one RLC bearer, inline body.
@@ -2607,7 +2636,7 @@ mod tests {
     }
 
     /// DRB RadioBearerConfig standalone (the live `params.radio_bearer_config`),
-    /// UPER, 52 bits (psi=1, drb_id=1, one QFI=1):
+    /// UPER, 73 bits (psi=1, drb_id=1, one QFI=1):
     ///
     /// ```text
     /// RadioBearerConfig ::= SEQUENCE {5 OPT, ...}   ext=0, presence 0 0100
@@ -2622,11 +2651,24 @@ mod tests {
     ///     mappedQoS-FlowsToAdd SIZE(1..64) — 6-bit len, count 1 000000
     ///       QFI INTEGER(0..63) — 6 bits, value 1              000001
     ///   drb-Identity INTEGER(1..32) — 5 bits, value 1 -> off 0  0 0000
-    ///   PDCP-Config ::= SEQUENCE {3 OPT, ...}       ext=0, presence 000
+    ///   PDCP-Config ::= SEQUENCE {3 OPT, ...}       ext=0, presence 1 0 1
+    ///     (drb, moreThanOneRLC absent, t-Reordering -- issue #615)
+    ///     drb SEQUENCE {6 OPT} (not ext) — discardTimer, SN-UL, SN-DL
+    ///       present; integrity, statusReport, outOfOrder absent      111 000
+    ///     discardTimer ENUMERATED(16) — 4 bits, ms500 = 12         1100
+    ///     pdcp-SN-SizeUL {len12bits,len18bits} — 1 bit, len12bits    0
+    ///     pdcp-SN-SizeDL {len12bits,len18bits} — 1 bit, len12bits    0
+    ///     headerCompression CHOICE (3 alts, ext) — ext 0, notUsed  0 00
+    ///   t-Reordering ENUMERATED(64) — 6 bits, ms1000 = 27        011011
     /// = 0001 0000 0000 1001 1010 0000 0001 0010 0000 0000 0010 0000
-    ///   + 4 pad -> 10 09 A0 12 00 20 00
+    ///   0101 1110 0011 0000 0000 1101 1 + 7 pad
+    ///   -> 10 09 A0 12 00 20 5E 30 0D 80
     /// ```
-    const GOLDEN_DRB_RADIO_BEARER_CONFIG_PSI1: [u8; 7] = [0x10, 0x09, 0xA0, 0x12, 0x00, 0x20, 0x00];
+    ///
+    /// Before issue #615 the PDCP-Config was `ext=0, presence 000` and this vector was
+    /// 52 bits (`10 09 A0 12 00 20 00`): a DRB set up with no PDCP configuration.
+    const GOLDEN_DRB_RADIO_BEARER_CONFIG_PSI1: [u8; 10] =
+        [0x10, 0x09, 0xA0, 0x12, 0x00, 0x20, 0x5E, 0x30, 0x0D, 0x80];
 
     /// DRB CellGroupConfig standalone (the live masterCellGroup octet-string
     /// contents), UPER, 31 bits (drb_id=1, lcid=4):
@@ -2643,7 +2685,7 @@ mod tests {
     /// ```
     const GOLDEN_DRB_CELL_GROUP_CONFIG_PSI1: [u8; 4] = [0x40, 0x00, 0x81, 0xC0];
 
-    /// Full DL-DCCH RRCReconfiguration establishing one DRB, tid 0, 113 bits —
+    /// Full DL-DCCH RRCReconfiguration establishing one DRB, tid 0, 134 bits —
     /// the exact `establish_drb(psi=1)` shape (drb_id 1, lcid 4, QFI 1):
     ///
     /// ```text
@@ -2653,20 +2695,25 @@ mod tests {
     /// criticalExtensions CHOICE {rrcReconfiguration, future} — 1 bit      0
     /// RRCReconfiguration-IEs ::= SEQUENCE {5 OPT} (NOT ext)
     ///   presence (radioBearer|secondaryCG|meas|lateNC|nonCrit)     1 0001
-    /// radioBearerConfig (inline) = the 52 GOLDEN_DRB_RADIO_BEARER_CONFIG_PSI1
+    /// radioBearerConfig (inline) = the 73 GOLDEN_DRB_RADIO_BEARER_CONFIG_PSI1
     ///   bits, UNPADDED:              0 00100 00000 0 1001 1 0 10 00000001
-    ///                                0 0 1 000000 000001 00000 0 000
+    ///                                0 0 1 000000 000001 00000
+    ///                                0 101 111000 1100 0 0 0 00 011011
     /// nonCriticalExtension = RRCReconfiguration-v1530-IEs {8 OPT} (NOT ext)
     ///   presence (mcg|full|nas|mku|sib1|sysinfo|other|nonCrit)  1 0000000
     /// masterCellGroup OCTET STRING (CONTAINING CellGroupConfig):
     ///   length determinant, 1 octet (<128), value 4          0000 0100
     ///   contents = GOLDEN_DRB_CELL_GROUP_CONFIG_PSI1 (4 octets, unaligned)
     ///                          0100 0000 0000 0000 1000 0001 1100 0000
-    /// = 113 bits + 7 pad ->
-    ///   00 88 80 4D 00 90 01 00 40 02 20 00 40 E0 00
+    /// = 134 bits + 2 pad ->
+    ///   00 88 80 4D 00 90 01 02 F1 80 6E 00 11 00 02 07 00
     /// ```
-    const GOLDEN_RECONFIG_DRB_PSI1: [u8; 15] = [
-        0x00, 0x88, 0x80, 0x4D, 0x00, 0x90, 0x01, 0x00, 0x40, 0x02, 0x20, 0x00, 0x40, 0xE0, 0x00,
+    ///
+    /// 113 bits before issue #615 (`00 88 80 4D 00 90 01 00 40 02 20 00 40 E0 00`):
+    /// the 21 PDCP-Config bits above are the whole difference.
+    const GOLDEN_RECONFIG_DRB_PSI1: [u8; 17] = [
+        0x00, 0x88, 0x80, 0x4D, 0x00, 0x90, 0x01, 0x02, 0xF1, 0x80, 0x6E, 0x00, 0x11, 0x00, 0x02,
+        0x07, 0x00,
     ];
 
     /// Derivation B reproduces every H6 frozen vector (independent of both the
@@ -2707,13 +2754,10 @@ mod tests {
     /// standalone DRB RadioBearerConfig must equal the frozen bytes.
     #[test]
     fn golden_drb_radio_bearer_config_bytes() {
-        let bytes = encode_rrc(&build_drb_radio_bearer_config(
-            1,
-            1,
-            &[1],
-            true,
-            DrbIntegrityProtection::Disabled,
-        ))
+        let bytes = encode_rrc(
+            &build_drb_radio_bearer_config(1, 1, &[1], true, DrbIntegrityProtection::Disabled)
+                .expect("build"),
+        )
         .expect("encode");
         assert_eq!(
             bytes,
@@ -2731,6 +2775,7 @@ mod tests {
         assert_eq!(
             decoded,
             build_drb_radio_bearer_config(1, 1, &[1], true, DrbIntegrityProtection::Disabled)
+                .expect("build")
         );
     }
 
@@ -2808,6 +2853,25 @@ mod tests {
             decode_rrc(&data.radio_bearer_config.expect("radioBearerConfig")).expect("RBC");
         let drb = &rbc.drb_to_add_mod_list.expect("DRB list").0[0];
         assert_eq!(drb.drb_identity.0, 1);
+        // Issue #615: the frozen bytes carry the PDCP-Config a DRB setup requires.
+        let pdcp = drb.pdcp_config.as_ref().expect("pdcp-Config");
+        let pdcp_drb = pdcp.drb.as_ref().expect("PDCP-Config.drb (Cond DRB)");
+        assert_eq!(
+            pdcp_drb.discard_timer.as_ref().map(|t| t.0),
+            Some(PDCP_ConfigDrbDiscardTimer::MS500)
+        );
+        assert_eq!(
+            pdcp_drb.pdcp_sn_size_ul.as_ref().map(|t| t.0),
+            Some(PDCP_ConfigDrbPdcp_SN_SizeUL::LEN12BITS)
+        );
+        assert_eq!(
+            pdcp_drb.pdcp_sn_size_dl.as_ref().map(|t| t.0),
+            Some(PDCP_ConfigDrbPdcp_SN_SizeDL::LEN12BITS)
+        );
+        assert_eq!(
+            pdcp.t_reordering.as_ref().map(|t| t.0),
+            Some(PDCP_ConfigT_Reordering::MS1000)
+        );
         let sdap = match drb.cn_association.as_ref().expect("cn-Association") {
             DRB_ToAddModCnAssociation::Sdap_Config(s) => s,
             _ => panic!("expected SDAP-Config"),

@@ -117,6 +117,7 @@ mod tests {
 
     fn add(psi: u8, drb_id: u8) -> RadioBearerConfig {
         build_drb_radio_bearer_config(psi, drb_id, &[1], true, DrbIntegrityProtection::Disabled)
+            .expect("a signallable DRB")
     }
 
     fn release(drb_ids: &[u8]) -> RadioBearerConfig {
