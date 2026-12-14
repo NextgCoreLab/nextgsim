@@ -9,8 +9,8 @@
 # revert-run.sh exit path (arm holds, arm broken, --expect mismatch, stale patch,
 # dirty tree, a TERM in the middle of the check), D441D's episode scorer and the
 # staging of every d441d-check.sh arm (dry run), its check that both gNBs run
-# the same shadowing seed, and that every committed patch under reverts/ still
-# applies to this tree.
+# the same shadowing seed, its check that the onnx arm's model is the pinned one,
+# and that every committed patch under reverts/ still applies to this tree.
 # `cond && ok ... || not_ok ...` throughout: ok only prints and cannot fail.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -246,7 +246,9 @@ rc=0; wait "$cpid" || rc=$?
 # carries the seed it read from its own staged config, and FAKE_EAST_SEED makes
 # gnb-east log another one (a stale image, or a config it did not read). The
 # check must fail on the mismatch by name, and pass it when the seeds agree
-# (the seed then reaches the scorer).
+# (the seed then reaches the scorer). For another arm's episode, FAKE_BANNER
+# is what gnb-west's banner lists, and FAKE_WEST_LINES and FAKE_EAST_LINES are
+# files of further lines for that gNB's log (the onnx cases below).
 mkdir -p "$work/fakebin-shadow"
 cat > "$work/fakebin-shadow/docker" <<'FAKE'
 #!/bin/sh
@@ -260,14 +262,17 @@ for svc; do :; done   # the last argument (POSIX; "${*##* }" is dash-only)
 seed_of() { sed -n 's/^  seed: \([0-9][0-9]*\)$/\1/p' "$NEXTGSIM_DIR/config/$1"; }
 t="2026-12-08T10:00:00.000000000Z"
 shadow() { echo "$1-1  | $t INFO RLS: seeded log-normal shadowing on: sigma=4 dB seed=$2 decorrelation=20 m (non-normative simulator model)"; }
+extra() { [ -z "$2" ] || while IFS= read -r l; do printf '%s\n' "$1-1  | $t $l"; done < "$2"; }
 case "$svc" in
     gnb-west)
         echo "gnb-west-1  | $t INFO Received NG Setup Response"
-        echo "gnb-west-1  | $t WARN DEMO MODE ACTIVE: d441d-predictive-ho=a3"
-        shadow gnb-west "$(seed_of gnb.yaml)" ;;
+        echo "gnb-west-1  | $t WARN DEMO MODE ACTIVE: ${FAKE_BANNER:-d441d-predictive-ho=a3}"
+        shadow gnb-west "$(seed_of gnb.yaml)"
+        extra gnb-west "${FAKE_WEST_LINES:-}" ;;
     gnb-east)
         echo "gnb-east-1  | $t INFO Received NG Setup Response"
-        shadow gnb-east "${FAKE_EAST_SEED:-$(seed_of gnb-n2ho-target.yaml)}" ;;
+        shadow gnb-east "${FAKE_EAST_SEED:-$(seed_of gnb-n2ho-target.yaml)}"
+        extra gnb-east "${FAKE_EAST_LINES:-}" ;;
     ue)
         echo "ue-1  | $t INFO Received Registration Accept"
         echo "ue-1  | $t INFO PDU session 1 is now ACTIVE"
@@ -303,6 +308,132 @@ env D441D_A3_SLACK_MS=400 PATH="$work/fakebin-shadow:$PATH" FAKE_DOCKER_LOG="$wo
 grep -qF '| lead lower bound > 400 ms |' "$work/d441d-slack.out" \
     && ok "d441d-check.sh: D441D_A3_SLACK_MS=400 is also the scorer's lead gate (the table reads > 400 ms)" \
     || not_ok "the lead gate did not follow D441D_A3_SLACK_MS: $(cat "$work/d441d-slack.out")"
+
+# The onnx arm's model is the pinned one (nextgsim#628). The gNB checks the
+# model against the manifest it finds beside it, so `NWDAF: model verified`
+# alone is what any model with its own manifest gets; the check holds the
+# line's sha256 to the committed manifest's. The pin here is the digest of the
+# committed .onnx itself, not read the way the check reads it.
+pin="$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' \
+    "$repo/tools/d440b-model/nwdaf-trajectory-cv.onnx")"
+other=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855   # the sha256 of no bytes
+onnx_dry() { # CHECK: the onnx dry run of that copy of the check, one seed
+    D441D_DRY_RUN=1 NEXTGCORE_DIR="$work" DEMO_ARTEFACTS="$work/d441d-pin-out" D441D_SEEDS=1 "$1" onnx >"$work/d441d-dry.out" 2>&1
+}
+onnx_dry "$here/d441d-check.sh" \
+    && grep -qxF "[demo] D441D onnx dry run: gnb-west and gnb-east must report the pinned model, sha256=$pin" "$work/d441d-dry.out" \
+    && ok "d441d-check.sh onnx: the pin is the committed manifest's sha256, and that is the committed model's digest" \
+    || not_ok "onnx pin: $(cat "$work/d441d-dry.out")"
+# A re-pin is the manifest's edit alone; a manifest without a well-formed
+# sha256 is refused before anything is staged.
+mkdir -p "$work/d441d-pin/scripts/demo" "$work/d441d-pin/config" "$work/d441d-pin/tools"
+cp "$here"/d441d-check.sh "$here"/lib.sh "$work/d441d-pin/scripts/demo/"
+cp -r "$repo/config/demo-predictive-ho" "$work/d441d-pin/config/"
+cp -r "$repo/tools/d440b-model" "$work/d441d-pin/tools/"
+manifest="$work/d441d-pin/tools/d440b-model/nwdaf-trajectory-cv.manifest.json"
+sed -i "s/\"$pin\"/\"$other\"/" "$manifest"
+onnx_dry "$work/d441d-pin/scripts/demo/d441d-check.sh" \
+    && grep -qxF "[demo] D441D onnx dry run: gnb-west and gnb-east must report the pinned model, sha256=$other" "$work/d441d-dry.out" \
+    || not_ok "the pin did not follow the manifest: $(cat "$work/d441d-dry.out")"
+for bad in "${pin%????}" "$(printf '%s' "$pin" | tr 'abcdef' 'ABCDEF')" "sha256:$pin"; do
+    sed -i "s/\"sha256\": \"[^\"]*\"/\"sha256\": \"$bad\"/" "$manifest"
+    grep -qF "\"sha256\": \"$bad\"" "$manifest" || not_ok "the planted sha256 '$bad' did not land"
+    if onnx_dry "$work/d441d-pin/scripts/demo/d441d-check.sh"; then not_ok "a manifest with the sha256 '$bad' staged"; fi
+    grep -qF "DEMO CHECK FAILED: tools/d440b-model/nwdaf-trajectory-cv.manifest.json: no sha256 of 64 lowercase hex digits to pin the model to (read '$bad')" \
+        "$work/d441d-dry.out" || not_ok "manifest sha256 '$bad': $(cat "$work/d441d-dry.out")"
+done
+ok "d441d-check.sh onnx: the pin follows the manifest; a short, an uppercase or a prefixed sha256 there is refused"
+
+# One onnx episode from the fake docker above. Its chain holds (the lines are
+# test_d441d_score.py's), so gnb-west's model lines alone decide the arm: the
+# pinned digest passes it, exit 0, and any other line fails the seed by name
+# before it is scored. GITHUB_STEP_SUMMARY is emptied: a canned PASS table has
+# no place in a job summary.
+t0=1796724000000   # the fake's timestamp, 2026-12-08T10:00:00Z, in Unix ms
+tick="INFO nextgsim_gnb::nwdaf::task: [demo:d441d-predictive-ho]"
+printf '%s\n' \
+    "$tick NWDAF: handover prediction ue=1 predictor=onnx target=32 conf=0.98 attempt=1/3" \
+    'INFO nextgsim_gnb::rrc::task: RRC: NWDAF-recommended handover for UE 1 to cell 32 (confidence 0.98)' \
+    'INFO nextgsim_gnb::ngap::task: Sent Handover Required: amf_ue_ngap_id=1, ran_ue_ngap_id=1' \
+    "$tick A3 would trigger t=$((t0 + 2400))..$((t0 + 5000)) ue=1 target=32 serving=-80 dBm neighbour=-75 dBm (the UE's A3 on its 2.5 s cycle, at an unknown phase)" \
+    "$tick lead time ue=1 target=32 predictive_t=$t0 a3_t=$((t0 + 2400))..$((t0 + 5000)) lead_ms=2400..5000" \
+    > "$work/onnx-chain.log"
+printf '%s\n' 'INFO nextgsim_gnb::ngap::task: Sent Handover Notify: amf_ue_ngap_id=1, ran_ue_ngap_id=1' > "$work/onnx-east.log"
+: > "$work/ort.so"
+# gnb-west's line as nextgsim-nwdaf logs it (VerifiedModel::summary), with
+# SHA256 as its `sha256=<hex> ` field and GOLDEN as its `golden=ok ` field.
+verified() { # SHA256 GOLDEN
+    printf '%s\n' "INFO nextgsim_nwdaf: NWDAF: model verified id=nwdaf-trajectory-cv version=1.0.0 ${1}opset=13 inputs=[positions:float32[1, -1, 3]] outputs=[next_position:float32[1, 1, 3]] ${2}(3 vectors, tolerance 0.00001) path=/etc/nextgsim/models/nwdaf-trajectory-cv.onnx; trajectory predictions use the model"
+}
+good="$(verified "sha256=$pin " 'golden=ok ')"
+# gnb-east's model lines in onnx_run: a healthy gnb-east verified the pinned model
+# too. east_fails replaces them for one run.
+east_model="$good"
+onnx_run() { # [LINE...]: one fake onnx episode on seed 3; gnb-west logs each LINE, then the chain
+    : > "$work/fake-docker-shadow.log"
+    { [ $# -eq 0 ] || printf '%s\n' "$@"; cat "$work/onnx-chain.log"; } > "$work/onnx-west.log"
+    { [ -z "$east_model" ] || printf '%s\n' "$east_model"; cat "$work/onnx-east.log"; } > "$work/onnx-east-run.log"
+    env GITHUB_STEP_SUMMARY='' PATH="$work/fakebin-shadow:$PATH" FAKE_DOCKER_LOG="$work/fake-docker-shadow.log" \
+        FAKE_BANNER='d440b-model-verify=verify,d441d-predictive-ho=onnx' \
+        FAKE_WEST_LINES="$work/onnx-west.log" FAKE_EAST_LINES="$work/onnx-east-run.log" \
+        NEXTGCORE_DIR="$work/core" DEMO_ARTEFACTS="$work/d441d-onnx" NR_CLI=/nonexistent D441D_ORT_LIB="$work/ort.so" \
+        D441D_SEEDS=3 D441D_SETTLE_S=0 "$here/d441d-check.sh" onnx >"$work/d441d-onnx.out" 2>&1
+}
+onnx_fails() { # WHAT WANT [LINE...]: the seed fails with WANT, unscored, and the stack comes down
+    local what="$1" want="$2" rc=0
+    shift 2
+    onnx_run "$@" || rc=$?
+    [ "$rc" -eq 1 ] && grep -qF "DEMO CHECK FAILED: [gnb-west] $want" "$work/d441d-onnx.out" \
+        && ! grep -q 'outcome=' "$work/d441d-onnx.out" && grep -q ' down -v --remove-orphans' "$work/fake-docker-shadow.log" \
+        && ok "d441d-check.sh onnx: $what" || not_ok "onnx, $what (rc $rc): $(cat "$work/d441d-onnx.out")"
+}
+east_fails() { # WHAT WANT [LINE...]: gnb-west reports the pin and gnb-east logs the LINEs: the seed fails on gnb-east
+    local what="$1" want="$2" rc=0
+    shift 2
+    east_model="$([ $# -eq 0 ] || printf '%s\n' "$@")"
+    onnx_run "$good" || rc=$?
+    east_model="$good"
+    [ "$rc" -eq 1 ] && grep -qF "DEMO CHECK FAILED: [gnb-east] $want" "$work/d441d-onnx.out" \
+        && grep -qxF "[demo] seed 3: gnb-west verified the pinned model (sha256=$pin, golden=ok, 1 line(s))" "$work/d441d-onnx.out" \
+        && ! grep -q 'outcome=' "$work/d441d-onnx.out" && grep -q ' down -v --remove-orphans' "$work/fake-docker-shadow.log" \
+        && ok "d441d-check.sh onnx: $what" || not_ok "onnx, $what (rc $rc): $(cat "$work/d441d-onnx.out")"
+}
+rc=0; onnx_run "$good" || rc=$?
+[ "$rc" -eq 0 ] \
+    && grep -qxF "[demo] seed 3: gnb-west verified the pinned model (sha256=$pin, golden=ok, 1 line(s))" "$work/d441d-onnx.out" \
+    && grep -qxF "[demo] seed 3: gnb-east verified the pinned model (sha256=$pin, golden=ok, 1 line(s))" "$work/d441d-onnx.out" \
+    && grep -qx '\[demo\] seed 3: outcome=predictive chain=ok' "$work/d441d-onnx.out" \
+    && grep -qF '[demo] D441D onnx: 1 seed(s) scored, the arm passes' "$work/d441d-onnx.out" \
+    && ok "d441d-check.sh onnx: the pinned model's digest passes the seed and the arm (exit 0)" \
+    || not_ok "onnx, the pinned digest (rc $rc): $(cat "$work/d441d-onnx.out")"
+onnx_fails "another model's digest fails the seed, naming the expected and the reported digest" \
+    "the verified model is not the pinned one: expected sha256=$pin, reported sha256=$other" \
+    "$(verified "sha256=$other " 'golden=ok ')"
+onnx_fails "a digest that only starts with the pin fails the seed" \
+    "the verified model is not the pinned one: expected sha256=$pin, reported sha256=${pin}0" \
+    "$(verified "sha256=${pin}0 " 'golden=ok ')"
+onnx_fails "a 'model verified' line without a sha256 fails the seed" \
+    "'NWDAF: model verified' reports no sha256 (expected sha256=$pin): id=nwdaf-trajectory-cv version=1.0.0 opset=13 " \
+    "$(verified '' 'golden=ok ')"
+onnx_fails "the pinned digest without golden=ok fails the seed" \
+    "'NWDAF: model verified' with the pinned sha256=$pin but no golden=ok after it: id=nwdaf-trajectory-cv " \
+    "$(verified "sha256=$pin " '')"
+onnx_fails "a second 'model verified' line with another digest fails the seed (a restarted gNB)" \
+    "the verified model is not the pinned one: expected sha256=$pin, reported sha256=$other" \
+    "$(verified "sha256=$pin " 'golden=ok ')" "$(verified "sha256=$other " 'golden=ok ')"
+onnx_fails "another digest first and the pin second fails the seed: every line counts, not the last" \
+    "the verified model is not the pinned one: expected sha256=$pin, reported sha256=$other" \
+    "$(verified "sha256=$other " 'golden=ok ')" "$good"
+onnx_fails "a second 'model verified' line without golden=ok fails the seed" \
+    "'NWDAF: model verified' with the pinned sha256=$pin but no golden=ok after it: id=nwdaf-trajectory-cv " \
+    "$(verified "sha256=$pin " 'golden=ok ')" "$(verified "sha256=$pin " '')"
+onnx_fails "no 'model verified' line fails the seed, as before, and names the pin" \
+    "onnx arm without 'NWDAF: model verified' (expected sha256=$pin)"
+east_fails "gnb-east with another model's digest fails the seed, naming gnb-east and both digests" \
+    "the verified model is not the pinned one: expected sha256=$pin, reported sha256=$other" \
+    "$(verified "sha256=$other " 'golden=ok ')"
+east_fails "gnb-east without a 'model verified' line fails the seed, naming gnb-east and the pin" \
+    "onnx arm without 'NWDAF: model verified' (expected sha256=$pin)"
 
 # --- the committed revert patches still apply --------------------------------
 n=0
