@@ -55,7 +55,11 @@ network-triggered re-registration) and the EPC stage (LTE attach and ping). See
 ### `pages.yml`
 
 Deploys `docs/` to GitHub Pages **only when a release is published**
-(`on: release: [published]`, plus `workflow_dispatch` for a manual re-deploy).
+(`on: release: [published]`, plus `workflow_dispatch` for a manual deploy). A
+release that `release.yml` creates does not start it: that release is made with
+the workflow's `GITHUB_TOKEN`, and what that token does starts no other
+workflow (a GitHub Actions rule). So after a release, run `pages.yml` by hand
+from the Actions tab.
 The mdBook under `docs-book/` builds into `docs/book/`, which is committed, so
 rebuild it (`mdbook build docs-book`) in the same change as any edit under
 `docs-book/src/`.
@@ -73,11 +77,33 @@ pair that nextgcore's cross-repo E2E validated:
 | `paired_version` | The nextgcore version released alongside, recorded in the tag message |
 | `dry_run` | Validate and print everything without committing, tagging or publishing (default `true`) |
 
-It fetches the manifest from that nextgcore run, refuses a sha that is no
-longer on the branch or a tag that already exists, generates the release notes
-from `git log <previous tag>..<sha>` grouped by commit prefix, bumps
-`[workspace.package] version` in `Cargo.toml` and asserts the bump, then
-commits, tags, pushes and runs `gh release create`.
+It refuses a tag that already exists, fetches the manifest from that nextgcore
+run, generates the release notes from `git log <previous tag>..<sha>`
+grouped by commit prefix, bumps `[workspace.package] version` in `Cargo.toml`
+and asserts the bump, then commits, tags, pushes and runs `gh release create`.
+
+**It releases the validated commit and nothing after it (nextgcore #2350).**
+The bump is committed on the commit the run checks out: the one the dispatched
+branch was at when the run was triggered. A re-run from the Actions page keeps
+that commit; a new dispatch takes the branch's tip again. That commit must be
+exactly the nextgsim commit the manifest names. Otherwise the run fails in
+`Validate the manifest and resolve the pair`, dry run or not. When the branch
+has moved past the validated commit, the log lists the commits the E2E never
+ran. The tag is therefore the validated commit plus the version bump. To
+release a `main` that has moved, dispatch nextgcore's `ci.yml` again and use
+the new run's id. There is one exception: when the only commit past the
+validated one is the bump an earlier release run pushed before it failed, the
+step says so, and a new CI run is not the way out; see
+[If a release run fails after its push](#if-a-release-run-fails-after-its-push).
+A commit that lands on the branch while the release runs makes its push fail
+(it is no longer a fast-forward), before the tag is pushed.
+
+The same step checks the manifest's fields before it uses them: each sha must
+be 40 lowercase hex characters, so a branch name, `HEAD` or an abbreviated sha
+is refused, and `run_url` must be the URL of a nextgcore run, as nextgcore's
+`ci.yml` writes it. `ci.yml`'s `Release image list` job runs the step against
+throwaway repositories on every push and PR
+(`.github/test-release-validated-commit.sh`).
 
 ### Docker Hub images
 
@@ -123,9 +149,8 @@ fails, the step fails with the command's own exit status.
 | `publish-latest`: `imagetools create` | **no** | It is a registry write |
 
 A deterministic build error in the warm step is still retried, so it costs about five builds
-plus 75 s before the leg fails. That is accepted: a release usually builds code the nightly
-has already built, though nothing guarantees it (a hand-pushed tag, or commits merged after the
-validated sha).
+plus 75 s before the leg fails. That is accepted: a dispatched release builds the commit the
+nightly has already built, plus the version bump. Only a hand-pushed tag has no such guarantee.
 
 **Trigger: a version tag only.** Publishing runs for:
 - a pushed tag `X.Y.Z` or `X.Y.Z-<pre>`;
@@ -187,15 +212,88 @@ from the nextgcore repo: `cd ../nextgcore/docker/rust && ./e2e.sh`.
 
 ## Cutting a release
 
-1. A green nightly in nextgcore whose `validated-pair.json` names the nextgsim
-   commit to release.
-2. Promote `## [Unreleased]` in `CHANGELOG.md` to a dated `## [X.Y.Z]` section
-   and merge that. `release.yml` does not edit the CHANGELOG.
-3. Run `release.yml` with `dry_run: true`, read the output, then again with
-   `dry_run: false`. It bumps the version, tags `X.Y.Z` and publishes the GitHub
-   release, which triggers `pages.yml`.
+1. Promote `## [Unreleased]` in `CHANGELOG.md` to a dated `## [X.Y.Z]` section
+   and merge that. `release.yml` does not edit the CHANGELOG. This comes first:
+   `release.yml` releases only the commit nextgcore's CI validated, so
+   everything the release contains must be on `main` before that run.
+2. A green nightly (or `ci.yml` dispatch) in nextgcore whose
+   `validated-pair.json` names the tip of this repo's `main` as `nextgsim_sha`.
+   Merge nothing here until the release is cut: if `main` moves, `release.yml`
+   refuses and you need a new nextgcore run.
+3. Run `release.yml` with `dry_run: true`, read the output, then dispatch it
+   again with `dry_run: false` (a new dispatch, not **Re-run** on the dry run,
+   which would repeat the dry run). It bumps the version, tags `X.Y.Z` and
+   publishes the GitHub release.
    With the Docker Hub secrets set, the same run then pushes the images
    ([Docker Hub images](#docker-hub-images)).
+4. Run `pages.yml` by hand to publish the docs site for the release. The
+   release does not start it: `release.yml` creates it with the workflow's
+   `GITHUB_TOKEN`, and that starts no other workflow.
+
+### If a release run fails after its push
+
+A dry run writes nothing, and so does a run that fails before the last step. The last step,
+`Commit, tag and publish`, writes in this order: the bump commit to the branch, the tag, the
+GitHub release. The image jobs start only after it has succeeded. Where it stopped decides what
+to do. Below, `X.Y.Z` is the version; the commands run in a clone of this repository.
+
+| The step failed | What exists | A new dispatch of `release.yml` says |
+|-----------------|-------------|--------------------------------------|
+| in the branch push (`main` moved during the run) | nothing | what any dispatch says: it releases if `main` is still at the validated commit |
+| after the branch push, in the tag push | the bump commit on `main` | `Validate the manifest and resolve the pair` refuses: `main` is at "the version-bump commit an earlier run of this workflow pushed" |
+| after the tag push, in `gh release create` | the bump commit and the tag | `Refuse to re-release an existing tag`: "tag X.Y.Z already exists" |
+
+In the last two cases no dispatch finishes the release, and neither does **Re-run** on the
+failed run: a re-run starts again from the commit the run was dispatched on, so it stops at the
+existing tag, or makes a second bump commit that the branch push rejects. A new `ci.yml` run in
+nextgcore does not help either: it would validate the bump commit, and a release of the same
+version from it has nothing left to commit.
+
+**The bump commit is on `main` and has no tag.** There are two ways out, and which one to take
+is the maintainers' decision:
+
+- *Finish the release by hand.* Check that `main` is still at the bump commit, tag it as the
+  workflow would have, and push the tag:
+
+  ```bash
+  git fetch origin
+  git log -1 --format='%H %s' origin/main      # chore(release): nextgsim X.Y.Z
+  git diff --stat origin/main~1 origin/main    # Cargo.toml only
+  git tag -a X.Y.Z -m "nextgsim X.Y.Z (paired with nextgcore <paired_version>)" origin/main
+  git push origin refs/tags/X.Y.Z
+  ```
+
+  A tag pushed by a person starts `release.yml` on that tag, and that run publishes the images
+  ([Docker Hub images](#docker-hub-images)). Its gate accepts the tag
+  because the commit is on `main`. Then create the GitHub release as below.
+- *Undo the bump and start again.* Revert the bump commit on `main` through a pull request, get
+  a green `ci.yml` run in nextgcore on the new tip, and release with that run's id. Nothing is
+  tagged by hand; the price is one more CI run, and a bump and its revert in the history and
+  in the release notes.
+
+**The tag is there, the GitHub release is not.** Create the release with the notes the failed
+run generated. Its `Generate release notes` step printed them in its log, after the line
+`generated N lines of notes`; save them as `notes.md`, then:
+
+```bash
+gh release create X.Y.Z --title "nextgsim X.Y.Z" --notes-file notes.md
+```
+
+A release published by a person starts `pages.yml`, unlike one published by the workflow; look
+in the Actions tab, and run `pages.yml` by hand if it did not start.
+
+When the workflow itself pushed the tag, the images are still missing: the image jobs of the
+failed run were skipped, and a tag pushed with the workflow's token starts no run. `release.yml`
+publishes the images of an existing tag only when a push of that tag starts it, so the tag has
+to be pushed again by a person. This is the "delete the tag deliberately" of the workflow's
+message; the tag object is the same one, so the tag itself does not change. Do it before
+`gh release create`, so that the release is made on the tag that stays:
+
+```bash
+git fetch origin tag X.Y.Z
+git push origin :refs/tags/X.Y.Z
+git push origin refs/tags/X.Y.Z
+```
 
 > Keep the honest framing: matched-sim validated (not real-peer, not
 > certified); the 6G crates are research prototypes, disabled by default.
