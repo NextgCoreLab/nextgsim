@@ -21,12 +21,13 @@ use nextgsim_common::config::GnbConfig;
 use nextgsim_common::OctetString;
 #[cfg(feature = "drb-pdcp")]
 use nextgsim_pdcp::{Pdcp, PdcpConfig};
-use nextgsim_rlc::{RlcEntity, RlcMode, SnSize};
+use nextgsim_rlc::{RlcEntity, RlcMode};
 use nextgsim_rls::{
     codec, DistanceModel, GnbCellTracker, GnbTrackerEvent, PduType, RlsHeartbeatAck,
     RlsMessage as RlsProtocolMessage, RlsPduTransmission, RlsPduTransmissionAck, RrcChannel,
     ShadowedModel, Shadowing, SimCoord,
 };
+use nextgsim_rrc::procedures::drb_l2_config::{DrbRlcMode, DRB_RLC_SN_SIZE};
 
 /// Default RLS port for gNB
 pub const DEFAULT_RLS_PORT: u16 = 4997;
@@ -152,6 +153,20 @@ pub struct RlsTask {
     /// measurement window. `None` unless that demo is active.
     #[cfg(feature = "demo-d441a-congestion-loop")]
     congestion: Option<crate::congestion::CellState>,
+}
+
+/// The RLC mode of PDU session `psi`'s DRBs: AM when the session is listed in
+/// `rlc_am_psis`, UM otherwise (issue #15).
+///
+/// One function for the RLC entity this task creates and for the `rlc-Config` the
+/// NGAP task's DRB-setup RRCReconfiguration states (issue #616), so the message
+/// cannot tell the UE one mode while the gNB's entity runs the other.
+pub(crate) fn drb_rlc_mode(config: &GnbConfig, psi: u8) -> DrbRlcMode {
+    if config.rlc_am_psis.contains(&psi) {
+        DrbRlcMode::Acknowledged
+    } else {
+        DrbRlcMode::Unacknowledged
+    }
 }
 
 /// The cell tracker for this gNB: the default distance model, with seeded
@@ -343,15 +358,13 @@ impl RlsTask {
     /// way back to a GTP-U tunnel, which is per session, so [`Self::drb_to_psi`] is
     /// recorded here — the one place every bearer passes through.
     fn rlc_entity_for(&mut self, ue_id: i32, drb_id: i32, psi: i32) -> &mut RlcEntity {
-        let mode = if self.task_base.config.rlc_am_psis.contains(&(psi as u8)) {
-            RlcMode::AcknowledgedMode
-        } else {
-            RlcMode::UnacknowledgedMode
-        };
+        // The mode and SN length the DRB-setup RRCReconfiguration states for this
+        // bearer (issue #616): both come from the same place as the message's.
+        let mode = RlcMode::from(drb_rlc_mode(&self.task_base.config, psi as u8));
         self.drb_to_psi.insert((ue_id, drb_id), psi);
         self.rlc_entities
             .entry((ue_id, drb_id))
-            .or_insert_with(|| RlcEntity::new(mode, SnSize::Sn12))
+            .or_insert_with(|| RlcEntity::new(mode, DRB_RLC_SN_SIZE))
     }
 
     /// The PDU session a `(ue_id, drb_id)` bearer belongs to (issue #44).
@@ -1659,6 +1672,7 @@ impl Task for RlsTask {
 mod tests {
     use super::*;
     use nextgsim_common::Plmn;
+    use nextgsim_rlc::SnSize;
 
     fn test_config() -> GnbConfig {
         GnbConfig {

@@ -437,9 +437,10 @@ pub struct GnbConfig {
     /// feedback traffic and head-of-line blocking (AM delivers in order).
     ///
     /// Empty (the default) leaves every bearer on UM SN12, byte-for-byte as
-    /// before. **Both ends must list the same PSIs**: this simulator does not
-    /// signal the RLC mode over RRC, so a one-sided setting has the peers
-    /// parsing each other's PDUs with the wrong header shape.
+    /// before. **Both ends must list the same PSIs**: the gNB states the mode
+    /// in each DRB's `rlc-Config` (issue #616), but the UE takes its mode from
+    /// its own `rlc_am_psis`, not from the message, so a one-sided setting has
+    /// the peers parsing each other's PDUs with the wrong header shape.
     #[serde(default)]
     pub rlc_am_psis: Vec<u8>,
     /// File holding the GTP-U restart counter across restarts (TS 23.007).
@@ -2628,8 +2629,9 @@ pub struct UeConfig {
     /// feedback traffic and head-of-line blocking (AM delivers in order).
     ///
     /// Empty (the default) leaves every bearer on UM SN12, byte-for-byte as
-    /// before. **Both ends must list the same PSIs**: this simulator does not
-    /// signal the RLC mode over RRC, so a one-sided setting has the peers
+    /// before. **Both ends must list the same PSIs**: the gNB states the mode
+    /// in each DRB's `rlc-Config` (issue #616), but this UE takes its mode from
+    /// this list, not from the message, so a one-sided setting has the peers
     /// parsing each other's PDUs with the wrong header shape.
     #[serde(default)]
     pub rlc_am_psis: Vec<u8>,

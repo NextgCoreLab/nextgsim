@@ -7429,6 +7429,7 @@ mod tests {
     fn a_reconfiguration_is_not_dispatched_as_a_release() {
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
             build_drb_reconfiguration_params, encode_rrc_reconfiguration, DrbIntegrityProtection,
+            DrbRlcMode,
         };
         // tid 2, deliberately: for a real UPER reconfiguration `bytes[1]` is IE
         // content, so an echo read from there cannot be the tid (issue #151).
@@ -7441,6 +7442,7 @@ mod tests {
                 &[9],
                 true,
                 DrbIntegrityProtection::Disabled,
+                DrbRlcMode::Unacknowledged,
                 None,
             )
             .expect("build"),
@@ -7480,6 +7482,81 @@ mod tests {
                  bytes[1] would echo an IE content byte instead"
             );
         });
+    }
+
+    /// Issues #615 and #616: the DRB setup the gNB now sends is accepted. Every DRB
+    /// carries its full `PDCP-Config`, and every RLC bearer its `rlc-Config` and
+    /// `mac-LogicalChannelConfig`. The UE stays connected, acknowledges with the
+    /// tid the message carried, and tells the NAS the session's user plane is up.
+    /// Checked in both RLC modes, with two protected DRBs: the shape `establish_drb`
+    /// sends under `sdap-dataplane` with `up-security`.
+    ///
+    /// The UE does not read these fields. It creates its PDCP and RLC entities from
+    /// its own defaults and `rlc_am_psis`, so this pins only that adding them broke
+    /// nothing the UE does read.
+    #[test]
+    fn a_drb_setup_carrying_its_layer_2_configuration_is_accepted_615_616() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_multi_drb_reconfiguration_params, encode_rrc_reconfiguration,
+            DrbIntegrityProtection, DrbRlcMode, DrbSpec,
+        };
+
+        for rlc_mode in [DrbRlcMode::Unacknowledged, DrbRlcMode::Acknowledged] {
+            let spec = |drb_id, lcid, qfi, default_drb| DrbSpec {
+                drb_id,
+                lcid,
+                qfis: vec![qfi],
+                default_drb,
+                integrity_protection: DrbIntegrityProtection::Enabled,
+            };
+            let reconfig = encode_rrc_reconfiguration(
+                &build_multi_drb_reconfiguration_params(
+                    1,
+                    7,
+                    &[spec(3, 6, 9, true), spec(17, 20, 1, false)],
+                    rlc_mode,
+                    None,
+                )
+                .expect("build"),
+            )
+            .expect("encode");
+
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                while rls_rx.try_recv().is_ok() {}
+                while nas_rx.try_recv().is_ok() {}
+                task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&reconfig))
+                    .await;
+                assert_eq!(
+                    task.state_machine.state(),
+                    RrcState::Connected,
+                    "{rlc_mode:?}: the UE must stay connected"
+                );
+                let (_, complete) = next_uplink_rrc(&mut rls_rx);
+                assert_eq!(
+                    complete.data(),
+                    &reconfiguration_complete_pdu(1)[..],
+                    "{rlc_mode:?}: acknowledged, with the message's tid"
+                );
+                let indications: Vec<(u8, bool)> = std::iter::from_fn(|| nas_rx.try_recv().ok())
+                    .filter_map(|m| match m {
+                        TaskMessage::Message(NasMessage::UserPlaneIndication {
+                            psi,
+                            established,
+                        }) => Some((psi, established)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    indications,
+                    vec![(7, true)],
+                    "{rlc_mode:?}: PSI 7's user plane is up"
+                );
+            });
+        }
     }
 
     /// The positive control for the crossing test: a UE **inside** its area does not
@@ -7525,6 +7602,7 @@ mod tests {
     fn a_reconfiguration_signalling_integrity_keys_the_ues_drb() {
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
             build_drb_reconfiguration_params, encode_rrc_reconfiguration, DrbIntegrityProtection,
+            DrbRlcMode,
         };
 
         // The keys the UE derives are the ones the gNB derives, so a mismatch here
@@ -7555,8 +7633,18 @@ mod tests {
             // them in production) a UE that read the DRB identity as the PSI would be
             // indistinguishable from one that read the SDAP config -- a revert round
             // proved exactly that when this test used 7 for both.
-            let params = build_drb_reconfiguration_params(0, 7, 3, 10, &[9], true, signalled, None)
-                .expect("build the reconfiguration");
+            let params = build_drb_reconfiguration_params(
+                0,
+                7,
+                3,
+                10,
+                &[9],
+                true,
+                signalled,
+                DrbRlcMode::Unacknowledged,
+                None,
+            )
+            .expect("build the reconfiguration");
             let pdu = OctetString::from_slice(
                 &encode_rrc_reconfiguration(&params).expect("encode the reconfiguration"),
             );
@@ -8357,7 +8445,7 @@ mod tests {
     fn a_reconfiguration_tells_the_nas_a_sessions_user_plane_is_up_or_gone_605() {
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
             build_drb_reconfiguration_params, build_drb_release_reconfiguration_params,
-            encode_rrc_reconfiguration, DrbIntegrityProtection,
+            encode_rrc_reconfiguration, DrbIntegrityProtection, DrbRlcMode,
         };
 
         let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
@@ -8385,6 +8473,7 @@ mod tests {
                     &[9],
                     true,
                     DrbIntegrityProtection::Disabled,
+                    DrbRlcMode::Unacknowledged,
                     None,
                 )
                 .expect("build"),
