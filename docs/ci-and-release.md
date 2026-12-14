@@ -78,9 +78,14 @@ pair that nextgcore's cross-repo E2E validated:
 | `dry_run` | Validate and print everything without committing, tagging or publishing (default `true`) |
 
 It refuses a tag that already exists, fetches the manifest from that nextgcore
-run, generates the release notes from `git log <previous tag>..<sha>`
+run, generates the release notes from `git log <previous release>..<sha>`
 grouped by commit prefix, bumps `[workspace.package] version` in `Cargo.toml`
 and asserts the bump, then commits, tags, pushes and runs `gh release create`.
+
+The previous release is the highest `X.Y.Z` tag in the history of the
+validated commit (nextgcore #2364). A pre-release tag such as `0.2.0-rc.1` is
+not one, and neither is a tag on another branch that the validated commit does
+not contain. With no `X.Y.Z` tag in its history the run stops.
 
 **It releases the validated commit and nothing after it (nextgcore #2350).**
 The bump is committed on the commit the run checks out: the one the dispatched
@@ -103,7 +108,8 @@ be 40 lowercase hex characters, so a branch name, `HEAD` or an abbreviated sha
 is refused, and `run_url` must be the URL of a nextgcore run, as nextgcore's
 `ci.yml` writes it. `ci.yml`'s `Release image list` job runs the step against
 throwaway repositories on every push and PR
-(`.github/test-release-validated-commit.sh`).
+(`.github/test-release-validated-commit.sh`), and the steps after it the same
+way (`.github/test-release-steps.sh`).
 
 ### Docker Hub images
 
@@ -184,7 +190,8 @@ the tagged commit. After every versioned push has succeeded,
 **First publish.** A pushed image name is public and cannot be cleanly
 withdrawn, so prove the setup first. Point `DOCKERHUB_NAMESPACE` at a private
 namespace and push a pre-release tag such as `0.2.0-rc.1`. Check the images,
-then set the variable to the public organisation.
+then set the variable to the public organisation. The rehearsal tag does not
+shorten the release notes: they start at the previous `X.Y.Z` tag.
 
 **The list cannot silently go stale.** `ci.yml`'s `Release image list` job runs
 `docker/check-release-images.sh` on every push and PR. It fails when any of

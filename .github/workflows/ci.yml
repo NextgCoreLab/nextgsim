@@ -244,6 +244,11 @@ jobs:
       # repositories.
       - name: release.yml releases only the validated commit
         run: .github/test-release-validated-commit.sh
+      # nextgcore #2364: the release notes start at the previous X.Y.Z tag in
+      # the validated commit's history, not at a pre-release tag. The steps
+      # after the manifest step, run the same way.
+      - name: release.yml's steps after the manifest step
+        run: .github/test-release-steps.sh
 
   demo-guard:
     # The demo toggle convention (#458, #461): shipped k8s manifests, compose
