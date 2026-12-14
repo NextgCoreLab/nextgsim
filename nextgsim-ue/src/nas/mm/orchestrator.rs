@@ -632,13 +632,12 @@ pub struct MmOrchestrator {
     /// re-establishes it (§4.4.2.5): with a downlink message that is integrity
     /// protected AND ciphered under the current context and passes the integrity
     /// check (a)), or with a security mode control procedure (b)). Until then:
-    /// - an unprotected downlink message is processed only if it is on the
-    ///   §4.4.4.2 allow-list, which is what lets a new AMF incarnation that
-    ///   knows nothing of the UE reject it with an unprotected SERVICE REJECT #9
+    /// - a downlink message is processed only if it is on the §4.4.4.2
+    ///   allow-list, whether it came unprotected or integrity protected and not
+    ///   ciphered (#633). That is what lets a new AMF incarnation that knows
+    ///   nothing of the UE reject it with an unprotected SERVICE REJECT #9
     ///   (§5.6.1.5). Treating the stored context as an established exchange made
     ///   the UE discard that reject and sit out T3517 instead of re-registering.
-    ///   (An integrity-protected, unciphered message that passes its check is
-    ///   not gated by the allow-list.)
     /// - uplink messages are integrity protected but not ciphered: §4.4.5
     ///   starts ciphering when the secure exchange is established on the
     ///   connection (#603).
@@ -4214,7 +4213,7 @@ impl MmOrchestrator {
         let raw_cause = plain.get(3).copied().unwrap_or(0);
         // TS 24.501 §5.6.1.5: a SERVICE REJECT with #76 or #78 that is not
         // integrity protected is discarded, before anything else acts on it.
-        // Defence in depth: the §4.4.4.2 allow-list (`allowed_when_plain`)
+        // Defence in depth: the §4.4.4.2 allow-list (`allowed_before_secure_exchange`)
         // already drops such a reject before it reaches here (#361 review).
         if !protected && matches!(raw_cause, 76 | 78) {
             warn!("Service Reject with cause #{raw_cause} without integrity protection: discarded");
@@ -4705,8 +4704,9 @@ impl MmOrchestrator {
     /// de-registration type indicates re-registration is required the UE locally
     /// releases its resources and initiates a fresh registration. `plain` is the
     /// deciphered 5GMM PDU (`plain[0..3]` = header, `plain[3..]` = the message
-    /// body). The message reaches this arm only when integrity protected — a
-    /// plain `0x47` is rejected earlier by the TS 24.501 §4.4.4.2 allow-list.
+    /// body). The message reaches this arm only once the secure exchange is
+    /// established on the connection: before it, a `0x47` is discarded earlier
+    /// by the TS 24.501 §4.4.4.2 allow-list, plain or integrity protected (#633).
     fn handle_network_deregistration(&mut self, plain: &[u8]) -> Vec<MmOutput> {
         let mut body = &plain[3..];
         let msg = match DeregistrationRequestUeTerminated::decode(&mut body) {
@@ -5120,13 +5120,27 @@ impl MmOrchestrator {
         };
         debug!("5GMM message {:?} (protected={protected})", msg_type);
 
-        // TS 24.501 4.4.4.2: before a secure exchange is established, only a
-        // closed allow-list of messages may be processed without integrity
-        // protection. Anything else (e.g. REGISTRATION ACCEPT, SERVICE ACCEPT,
-        // CONFIGURATION UPDATE COMMAND) is discarded when received in the clear.
-        if !protected && !self.allowed_when_plain(msg_type, &plain) {
+        // TS 24.501 §4.4.4.2: "Except the messages listed below, no NAS
+        // signalling messages shall be processed by the receiving 5GMM entity in
+        // the UE or forwarded to the 5GSM entity, unless the network has
+        // established secure exchange of 5GS NAS messages for the NAS signalling
+        // connection". The condition is the exchange, not the security header. A
+        // message that is integrity protected and not ciphered (security header
+        // type 1) passed its check here but did not establish the exchange
+        // (§4.4.2.5 a), #603), so it is held to the list like a plain one (#633).
+        // Before, only plain messages were: a REGISTRATION ACCEPT, a network
+        // DEREGISTRATION REQUEST or a DL NAS TRANSPORT with header type 1 was
+        // processed on a connection the AMF had not secured.
+        let secure_exchange = protected && self.secure_exchange;
+        if !secure_exchange && !self.allowed_before_secure_exchange(msg_type, &plain) {
+            let received = if protected {
+                "integrity protected"
+            } else {
+                "plain (unprotected)"
+            };
             warn!(
-                "Plain (unprotected) {msg_type:?} not on the TS 24.501 4.4.4.2 allow-list: discarded"
+                "{msg_type:?} received {received} before the secure exchange, not on the \
+                 TS 24.501 §4.4.4.2 allow-list: discarded"
             );
             return Vec::new();
         }
@@ -5207,13 +5221,14 @@ impl MmOrchestrator {
         vec![MmOutput::SendNasPdu(pdu)]
     }
 
-    /// TS 24.501 4.4.4.2 allow-list: messages the UE may process when received
-    /// without integrity protection (before a secure exchange is established).
+    /// TS 24.501 §4.4.4.2 allow-list: the messages the UE may process before
+    /// the network has established the secure exchange of NAS messages on the
+    /// connection, whether they arrive plain or integrity protected (#633).
     ///
     /// `plain` is the inner 5GMM message (`plain[2]` = message type, `plain[3]`
     /// = the first mandatory IE octet — the 5GMM cause for reject messages, or
     /// the 5GS identity type for IDENTITY REQUEST).
-    fn allowed_when_plain(&self, msg_type: MmMessageType, plain: &[u8]) -> bool {
+    fn allowed_before_secure_exchange(&self, msg_type: MmMessageType, plain: &[u8]) -> bool {
         match msg_type {
             // Authentication exchange runs before security is established.
             MmMessageType::AuthenticationRequest
@@ -12000,9 +12015,10 @@ mod tests {
     /// the secure exchange "by replying with a NAS message that is integrity
     /// protected and ciphered". A downlink message that is integrity protected
     /// but not ciphered does not establish it, so the uplink stays unciphered
-    /// until one that is ciphered arrives. (Whether the UE should process such a
-    /// message before the exchange at all is §4.4.4.2's question; this test
-    /// does not assert it.)
+    /// until one that is ciphered arrives. (Whether the UE processes such a
+    /// message before the exchange is §4.4.4.2's question, #633: only if it is
+    /// on the allow-list, which a 5GMM STATUS is not. This test does not assert
+    /// it.)
     ///
     /// REVERT-VERIFIED: with every integrity-checked downlink establishing the
     /// exchange, this fails at "after an integrity-only downlink".
@@ -12212,6 +12228,262 @@ mod tests {
             status_uplink_603(&mut orch).0,
             ciphered,
             "an RRC re-establishment keeps the connection and its exchange"
+        );
+    }
+
+    // ========================================================================
+    // Integrity protected downlinks before the secure exchange (#633)
+    // ========================================================================
+
+    /// A registered UE with a context in use that has opened a new NAS
+    /// signalling connection with a mobility registration update (an initial
+    /// NAS message: security header type 1). The AMF has not established the
+    /// secure exchange on it yet (§4.4.2.5) (#633).
+    fn ue_on_an_unsecured_connection_633() -> MmOrchestrator {
+        let mut orch = registered_ue_after_release_603();
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        assert_eq!(
+            first_sent_pdu(&outs)[1],
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "precondition: the REGISTRATION REQUEST is an initial NAS message"
+        );
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        assert!(!orch.secure_exchange, "precondition: no secure exchange");
+        orch
+    }
+
+    /// `plain` as an AMF sends it integrity protected and not ciphered
+    /// (security header type 1) under `orch`'s context in use at downlink SQN
+    /// `sqn`, with its NAS-MAC corrupted when `bad_mac` (#633).
+    fn integrity_only_downlink_633(
+        orch: &MmOrchestrator,
+        plain: &[u8],
+        sqn: u8,
+        bad_mac: bool,
+    ) -> Vec<u8> {
+        let sec = orch.security_context();
+        let mut mac = compute_nas_mac(
+            sec.integrity_algorithm(),
+            sec.keys().knas_int().expect("KNASint"),
+            &sec.estimate_downlink_count(sqn),
+            NasDirection::Downlink,
+            sqn,
+            plain,
+        );
+        if bad_mac {
+            mac[0] ^= 0xFF;
+        }
+        let mut out = vec![0x7E, u8::from(SecurityHeaderType::IntegrityProtected)];
+        out.extend_from_slice(&mac);
+        out.push(sqn);
+        out.extend_from_slice(plain);
+        out
+    }
+
+    /// IDENTITY REQUEST for `identity` (TS 24.501 §8.2.21). It is on the
+    /// §4.4.4.2 allow-list for the SUCI only (a)).
+    fn identity_request_633(identity: nextgsim_nas::ies::ie1::IdentityType) -> Vec<u8> {
+        let mut pdu = Vec::new();
+        IdentityRequest::new(identity).encode(&mut pdu);
+        pdu
+    }
+
+    /// A DL NAS TRANSPORT carrying a PDU SESSION RELEASE COMMAND (#36) for
+    /// PDU session 1: a message the UE forwards to the 5GSM entity, and not on
+    /// the §4.4.4.2 allow-list.
+    fn dl_nas_transport_633() -> Vec<u8> {
+        let mut sm = Vec::new();
+        nextgsim_nas::messages::sm::PduSessionReleaseCommand::new(
+            1,
+            0,
+            nextgsim_nas::ies::ie3::SmCause::RegularDeactivation,
+        )
+        .encode(&mut sm);
+        let mut dl = DlNasTransport::new(
+            nextgsim_nas::ies::ie1::PayloadContainerType::N1SmInformation,
+            sm,
+        );
+        dl.pdu_session_id = Some(1);
+        let mut pdu = Vec::new();
+        dl.encode(&mut pdu);
+        pdu
+    }
+
+    /// **#633**, TS 24.501 §4.4.4.2: "Except the messages listed below, no NAS
+    /// signalling messages shall be processed by the receiving 5GMM entity in
+    /// the UE or forwarded to the 5GSM entity, unless the network has
+    /// established secure exchange of 5GS NAS messages for the NAS signalling
+    /// connection". A message that is integrity protected and not ciphered
+    /// passes its check but does not establish the exchange (§4.4.2.5 a)), so
+    /// it is held to the list like a plain one. An IDENTITY REQUEST for the
+    /// SUCI (a)) is handed on to be answered; an IDENTITY REQUEST for the IMEI
+    /// and a DL NAS TRANSPORT carrying a 5GSM message are discarded. Each of
+    /// those is processed when it comes ciphered, which establishes the
+    /// exchange, so the test is not vacuous. Before, every integrity protected
+    /// message that passed its check was processed.
+    ///
+    /// REVERT-VERIFIED: with the allow-list applied to plain messages only,
+    /// this fails at "IDENTITY REQUEST (IMEI): discarded".
+    #[test]
+    fn an_integrity_protected_message_off_the_allow_list_waits_for_the_secure_exchange_633() {
+        use nextgsim_nas::ies::ie1::IdentityType;
+        let cases = [
+            (
+                "IDENTITY REQUEST (SUCI)",
+                identity_request_633(IdentityType::Suci),
+                true,
+            ),
+            (
+                "IDENTITY REQUEST (IMEI)",
+                identity_request_633(IdentityType::Imei),
+                false,
+            ),
+            ("DL NAS TRANSPORT", dl_nas_transport_633(), false),
+        ];
+        for (name, plain, allowed) in cases {
+            let mut orch = ue_on_an_unsecured_connection_633();
+            let pdu = integrity_only_downlink_633(&orch, &plain, 2, false);
+            let outs = orch.handle_downlink(&pdu);
+            if allowed {
+                assert_eq!(
+                    outs,
+                    vec![MmOutput::NotHandled(plain.clone())],
+                    "{name}: processed"
+                );
+                assert!(!orch.secure_exchange, "{name}: no exchange from it");
+                continue;
+            }
+            assert!(outs.is_empty(), "{name}: discarded: {outs:?}");
+            assert!(!orch.secure_exchange, "{name}: no exchange from it");
+            let ciphered = protect_downlink(&orch, &plain, 3);
+            assert_eq!(
+                orch.handle_downlink(&ciphered),
+                vec![MmOutput::NotHandled(plain.clone())],
+                "{name}: processed once ciphered"
+            );
+            assert!(orch.secure_exchange, "{name}: ciphered, it established it");
+        }
+    }
+
+    /// **#633**, with a bad MAC. Before the secure exchange §4.4.4.2 lets the
+    /// UE process the listed messages "without integrity protection", and says
+    /// nothing of an integrity protected one whose check fails. The AMF side
+    /// (§4.4.4.3) has a paragraph processing its listed messages "even if the
+    /// MAC included in the message fails the integrity check"; the UE side has
+    /// none. So the UE goes on discarding a message whose MAC fails, listed or
+    /// not, and its downlink COUNT does not move: the same IDENTITY REQUEST
+    /// with the right MAC at the same SQN is then processed.
+    ///
+    /// REVERT-VERIFIED: with a message whose MAC fails handed to the allow-list
+    /// like a plain one, this fails at "IDENTITY REQUEST (SUCI), bad MAC".
+    #[test]
+    fn an_integrity_protected_message_with_a_bad_mac_is_discarded_before_the_secure_exchange_633() {
+        use nextgsim_nas::ies::ie1::IdentityType;
+        for (name, plain) in [
+            (
+                "IDENTITY REQUEST (SUCI)",
+                identity_request_633(IdentityType::Suci),
+            ),
+            ("DL NAS TRANSPORT", dl_nas_transport_633()),
+        ] {
+            let mut orch = ue_on_an_unsecured_connection_633();
+            let forged = integrity_only_downlink_633(&orch, &plain, 2, true);
+            let outs = orch.handle_downlink(&forged);
+            assert!(outs.is_empty(), "{name}, bad MAC: {outs:?}");
+            assert!(!orch.secure_exchange, "{name}, bad MAC");
+        }
+
+        let mut orch = ue_on_an_unsecured_connection_633();
+        let plain = identity_request_633(IdentityType::Suci);
+        let forged = integrity_only_downlink_633(&orch, &plain, 2, true);
+        orch.handle_downlink(&forged);
+        let good = integrity_only_downlink_633(&orch, &plain, 2, false);
+        assert_eq!(
+            orch.handle_downlink(&good),
+            vec![MmOutput::NotHandled(plain)],
+            "the right MAC at the same SQN"
+        );
+    }
+
+    /// **#633**, the REGISTRATION ACCEPT of a mobility registration update from
+    /// 5GMM-IDLE. The AMF re-establishes the secure exchange "by replying with
+    /// a NAS message that is integrity protected and ciphered" (§4.4.2.5 a)).
+    /// An accept that is integrity protected only does not, and REGISTRATION
+    /// ACCEPT is not on the §4.4.4.2 list: it is discarded, nothing is sent and
+    /// T3510 runs on. The same accept ciphered completes the update. Before,
+    /// the integrity protected accept completed it on a connection the AMF had
+    /// not secured.
+    ///
+    /// REVERT-VERIFIED: with the allow-list applied to plain messages only,
+    /// this fails at "an integrity protected accept".
+    #[test]
+    fn an_integrity_protected_registration_accept_waits_for_the_secure_exchange_633() {
+        let mut orch = ue_on_an_unsecured_connection_633();
+        let accept = build_registration_accept_pdu(true);
+        let substate = orch.state().mm_substate();
+
+        let pdu = integrity_only_downlink_633(&orch, &accept, 2, false);
+        let outs = orch.handle_downlink(&pdu);
+        assert!(outs.is_empty(), "an integrity protected accept: {outs:?}");
+        assert!(orch.timers().t3510.is_running(), "the update still waits");
+        assert_eq!(orch.state().mm_substate(), substate);
+
+        let outs = orch.handle_downlink(&protect_downlink(&orch, &accept, 3));
+        assert!(!orch.timers().t3510.is_running(), "the ciphered accept");
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredNormalService
+        );
+        let complete = first_sent_pdu(&outs);
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered),
+            "the REGISTRATION COMPLETE goes ciphered: {complete:02x?}"
+        );
+    }
+
+    /// **#633** with **#619**: a SECURITY MODE COMMAND whose MAC fails on such
+    /// a connection is rejected (§5.4.2.5) and establishes nothing. The
+    /// SECURITY MODE REJECT goes integrity protected under the context in use
+    /// and not ciphered (§4.4.5), and the allow-list stays in force: a DL NAS
+    /// TRANSPORT under the context in use is discarded, an IDENTITY REQUEST for
+    /// the SUCI is processed.
+    ///
+    /// REVERT-VERIFIED: with the allow-list applied to plain messages only,
+    /// this fails at "the DL NAS TRANSPORT after the reject"; with the secure
+    /// exchange set before the command's MAC check, at "the SECURITY MODE
+    /// REJECT".
+    #[test]
+    fn a_rejected_security_mode_command_leaves_the_allow_list_in_force_633() {
+        let mut orch = ue_on_an_unsecured_connection_633();
+        let smc = build_protected_smc(&orch, 2, 2, Some([0xDE, 0xAD, 0xBE, 0xEF]));
+        let outs = orch.handle_downlink(&smc);
+        let reject = first_sent_pdu(&outs);
+        assert_eq!(
+            reject[1],
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "the SECURITY MODE REJECT: {reject:02x?}"
+        );
+        assert_eq!(
+            reject[9],
+            u8::from(MmMessageType::SecurityModeReject),
+            "in clear"
+        );
+        assert!(!orch.secure_exchange);
+
+        let dl = dl_nas_transport_633();
+        let pdu = integrity_only_downlink_633(&orch, &dl, 2, false);
+        let outs = orch.handle_downlink(&pdu);
+        assert!(
+            outs.is_empty(),
+            "the DL NAS TRANSPORT after the reject: {outs:?}"
+        );
+        let id = identity_request_633(nextgsim_nas::ies::ie1::IdentityType::Suci);
+        let pdu = integrity_only_downlink_633(&orch, &id, 3, false);
+        assert_eq!(
+            orch.handle_downlink(&pdu),
+            vec![MmOutput::NotHandled(id)],
+            "the IDENTITY REQUEST after the reject"
         );
     }
 
