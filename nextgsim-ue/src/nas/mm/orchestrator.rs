@@ -675,7 +675,10 @@ pub struct MmOrchestrator {
     /// session, and RRC does when a reconfiguration gives a session its first
     /// DRB or takes its last (nextgsim #605, [`Self::on_user_plane_indication`]):
     /// - a release of a registered UE's connection (RRC release or radio link
-    ///   failure) sets every active session;
+    ///   failure) sets every active session, and so does an RRC suspend
+    ///   (`NasMessage::RrcConnectionSuspended`, #603), which
+    ///   [`Self::on_rrc_connection_suspended`] handles as a release that keeps
+    ///   the secure exchange;
     /// - RRC's indication clears a session ("established") or sets an active one
     ///   ("released");
     /// - a SERVICE ACCEPT or REGISTRATION ACCEPT clears the sessions the
@@ -1974,6 +1977,22 @@ impl MmOrchestrator {
         self.inferred_up_until = Some(self.up_now() + INFERRED_USER_PLANE_DRB_WAIT);
     }
 
+    /// What a REGISTRATION ACCEPT that reports every requested session
+    /// re-established did for the sessions in `requested` (#644): those whose
+    /// user plane is up, of which those still waiting for their DRB (#643), and
+    /// those still down because RRC released them on this connection and has
+    /// not set them up again (#605). The log used to say "re-established the
+    /// user plane for held uplink" whatever RRC had said.
+    fn registration_accept_user_plane_report(&self, requested: u16) -> String {
+        let still_down = requested & self.up_down;
+        format!(
+            "re-established the user plane of {:#06x} for held uplink ({:#06x} awaiting its \
+             DRB); still down, released by RRC on this connection: {still_down:#06x}",
+            requested & !still_down,
+            requested & self.inferred_up,
+        )
+    }
+
     /// The network did not re-establish the user plane of the sessions in
     /// `failed` (#601): each backs off before it starts another SERVICE REQUEST,
     /// 1 s doubled per consecutive failure, at most 60 s.
@@ -2619,7 +2638,10 @@ impl MmOrchestrator {
             self.note_user_plane_inferred(requested & !failed & !self.lower_layer_reported);
             self.trim_held_uplink();
             if failed == 0 {
-                info!("Registration Accept re-established the user plane for held uplink");
+                info!(
+                    "Registration Accept {}",
+                    self.registration_accept_user_plane_report(requested)
+                );
                 self.sr_abort_retries = 0;
                 self.sr_abort_retry_at = None;
                 self.stop_t3525("user-plane resources established");
@@ -5013,9 +5035,11 @@ impl MmOrchestrator {
     }
 
     /// The NAS signalling connection was released (RRC release or radio link
-    /// failure): the UE is CM-IDLE. Starts the initial registration a
-    /// network-initiated de-registration deferred to this point
-    /// (TS 24.501 §5.5.2.3.2), unless one has already been started.
+    /// failure; an RRC suspend comes here through
+    /// [`Self::on_rrc_connection_suspended`], #603): the UE is CM-IDLE. Starts
+    /// the initial registration a network-initiated de-registration deferred
+    /// to this point (TS 24.501 §5.5.2.3.2), unless one has already been
+    /// started.
     pub fn on_nas_signalling_connection_released(&mut self) -> Vec<MmOutput> {
         self.state.switch_cm_state(CmState::Idle);
         // TS 24.501 §5.5.2.2.6 a): so does a de-registration (#606).
@@ -15177,5 +15201,99 @@ mod tests {
         assert!(orch.up_backoff[2].until.is_none(), "no backoff");
         assert!(!orch.user_plane_reactivation_needed());
         assert!(orch.uplink_user_plane_ready());
+    }
+
+    // ------------------------------------------------------------------
+    // #644: the REGISTRATION ACCEPT log names what came back
+    // ------------------------------------------------------------------
+
+    /// A registration for mobility from CM-CONNECTED that named PSI 1 in its
+    /// Uplink data status, answered with a REGISTRATION ACCEPT reporting it
+    /// re-established (reactivation result 0). With `released_by_rrc`, RRC
+    /// released PSI 1's DRB on this connection first and none came back, so the
+    /// Accept leaves it down (#605); otherwise PSI 1 went down with the last
+    /// connection and the Accept brings it back.
+    fn registration_accepted_644(released_by_rrc: bool) -> MmOrchestrator {
+        let psi1 = psi_bits_601(&[1]);
+        let mut orch = if released_by_rrc {
+            let mut orch = connected_with_session_up_605();
+            lower_layer_605(&mut orch, &[], &[1]);
+            orch
+        } else {
+            connected_with_sessions_down_601(&[1])
+        };
+        orch.held_uplink_data_status = Some(psi1);
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        let (_outer, full) = open_registration_request(&orch, first_sent_pdu(&outs));
+        assert_eq!(full.uplink_data_status, Some(psi1), "precondition");
+        let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
+            SmsOverNasAllowed::NotAllowed,
+            RegistrationResultValue::ThreeGppAccess,
+        ));
+        acc.tai_list = Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]);
+        acc.pdu_session_reactivation_result = Some(0);
+        let mut plain = Vec::new();
+        acc.encode(&mut plain);
+        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        assert_eq!(
+            orch.uplink_ready_psis() & psi1,
+            if released_by_rrc { 0 } else { psi1 },
+            "precondition: the behaviour, which #644 does not change"
+        );
+        orch
+    }
+
+    /// **#644** (#605 review n2): what the REGISTRATION ACCEPT logs names the
+    /// sessions it brought back, and those still down. A session RRC released
+    /// on this connection stays down when the Accept reports it re-established
+    /// (#605), and the log said "re-established the user plane for held uplink"
+    /// regardless. The handler logs `registration_accept_user_plane_report`;
+    /// the test reads it from the state the real REGISTRATION ACCEPT left.
+    /// Capturing the log itself flaked under the parallel test runner: 5 of 6
+    /// runs lost the line, and 7 of 20 even after an uncaptured warm-up run
+    /// (`tracing`'s process-global interest cache, `test_support` hazard 3).
+    ///
+    /// REVERT-VERIFIED (specs/evidence-643): with the old wording, this fails
+    /// at "RRC released PSI 1".
+    #[test]
+    fn the_registration_accept_log_names_the_sessions_still_down_644() {
+        let psi1 = psi_bits_601(&[1]);
+        let orch = registration_accepted_644(true);
+        assert_eq!(
+            orch.registration_accept_user_plane_report(psi1),
+            "re-established the user plane of 0x0000 for held uplink (0x0000 awaiting its \
+             DRB); still down, released by RRC on this connection: 0x0002",
+            "RRC released PSI 1"
+        );
+        let orch = registration_accepted_644(false);
+        assert_eq!(
+            orch.registration_accept_user_plane_report(psi1),
+            "re-established the user plane of 0x0002 for held uplink (0x0000 awaiting its \
+             DRB); still down, released by RRC on this connection: 0x0000",
+            "PSI 1 brought back"
+        );
+
+        // On a connection RRC set up (#643): PSI 1's DRB came, PSI 2's is due.
+        let (psi1, psi2) = (psi_bits_601(&[1]), psi_bits_601(&[2]));
+        let mut orch = idle_with_sessions_643(&[1, 2]);
+        orch.held_uplink_data_status = Some(psi1 | psi2);
+        orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        orch.on_rrc_connection_setup();
+        let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
+            SmsOverNasAllowed::NotAllowed,
+            RegistrationResultValue::ThreeGppAccess,
+        ));
+        acc.tai_list = Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]);
+        acc.pdu_session_reactivation_result = Some(0);
+        let mut plain = Vec::new();
+        acc.encode(&mut plain);
+        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        orch.on_user_plane_indication(1, true);
+        assert_eq!(
+            orch.registration_accept_user_plane_report(psi1 | psi2),
+            "re-established the user plane of 0x0006 for held uplink (0x0004 awaiting its \
+             DRB); still down, released by RRC on this connection: 0x0000",
+            "PSI 2's DRB is due"
+        );
     }
 }
