@@ -7849,6 +7849,12 @@ mod tests {
         .expect("SMC Complete MAC must verify");
     }
 
+    /// A first SMC (no context in use) whose NAS-MAC fails is rejected, and
+    /// neither activates the keys nor establishes the secure exchange (#648 n2:
+    /// the exchange is set only after the MAC check, TS 24.501 §4.4.2.5 b)).
+    ///
+    /// REVERT-VERIFIED: with `secure_exchange = true` moved before the MAC
+    /// check, this fails at "no secure exchange from a rejected SMC".
     #[test]
     fn test_smc_with_bad_mac_is_rejected_and_keys_not_activated() {
         let mut orch = new_orch();
@@ -7869,6 +7875,54 @@ mod tests {
             !orch.security_context().is_active(),
             "keys must NOT be activated on MAC failure"
         );
+        assert!(
+            !orch.secure_exchange,
+            "no secure exchange from a rejected SMC"
+        );
+    }
+
+    /// The first SMC after authentication (no context in use): a bad MAC leaves
+    /// no derived NAS keys and a valid retransmission is then accepted from a
+    /// clean state.
+    ///
+    /// #648 n3, from the review of #619 (PR #636), adopted as written, with
+    /// #648 n2's assertion added after the reject.
+    ///
+    /// REVERT-VERIFIED: with the staged context committed on a MAC failure too
+    /// (the context in use changed before the check, as before #619), this
+    /// fails at "no NAS keys left from the rejected SMC"; with
+    /// `secure_exchange = true` moved before the MAC check, at "no secure
+    /// exchange from the rejected SMC".
+    #[test]
+    fn first_smc_bad_mac_then_valid_smc_619() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let auth = build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]);
+        orch.handle_downlink(&auth);
+        let before = format!("{:?}", orch.security_context());
+        let bad = build_protected_smc(&orch, 2, 2, Some([0xDE, 0xAD, 0xBE, 0xEF]));
+        let outs = orch.handle_downlink(&bad);
+        let reject = first_sent_pdu(&outs);
+        assert_eq!(reject[1], 0, "no context in use: the REJECT goes plain");
+        assert!(
+            orch.security_context().keys().knas_int().is_none(),
+            "no NAS keys left from the rejected SMC"
+        );
+        assert_eq!(
+            format!("{:?}", orch.security_context()),
+            before,
+            "inactive context unchanged"
+        );
+        assert!(
+            !orch.secure_exchange,
+            "no secure exchange from the rejected SMC"
+        );
+        let good = build_protected_smc(&orch, 2, 2, None);
+        let outs = orch.handle_downlink(&good);
+        let complete = first_sent_pdu(&outs);
+        assert_eq!(complete[1], 0x04);
+        assert_eq!(complete[6], 0);
+        assert!(orch.security_context().is_active());
     }
 
     #[test]
