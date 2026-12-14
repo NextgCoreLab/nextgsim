@@ -4956,9 +4956,8 @@ impl MmOrchestrator {
         // Drive the TS 24.501 §5.5.2.3.2 receive-side procedure with the current
         // registration state.
         let rm_state = self.state.rm_state();
-        let mm_state = self.state.mm_state();
         let mut proc = DeregistrationProcedure::new();
-        let result = match proc.receive_deregistration_request(&msg, rm_state, mm_state) {
+        let result = match proc.receive_deregistration_request(&msg, rm_state) {
             Ok(r) => r,
             Err(e) => {
                 warn!("Network de-registration not processed: {e}");
@@ -5431,6 +5430,15 @@ impl MmOrchestrator {
             // switch-off ignores them all: see `handle_downlink`.) Before #610
             // the command was applied, and its "registration requested" started
             // a registration for mobility that abandoned the de-registration.
+            //
+            // A "Multiple payloads" DL NAS TRANSPORT is handled entry by entry,
+            // each "the same as the content of the Payload container IE"
+            // (§5.4.5.3.3 n) 3)), so e) applies per entry: a Service-level-AA
+            // entry is ignored, the others are handled. It is not ignored as a
+            // whole, and so it is handed on. The UE decodes no "Multiple
+            // payloads" yet: main.rs passes it to the SM orchestrator, which acts
+            // on N1 SM information only, so none of its entries is applied, the
+            // Service-level-AA one included (#621).
             MmMessageType::ConfigurationUpdateCommand if self.deregistration_in_progress() => {
                 info!(
                     "Configuration Update Command during de-registration: ignored \
@@ -14203,6 +14211,99 @@ mod tests {
             orch.start_registration(RegistrationType::InitialRegistration)
                 .is_empty(),
             "USIM removal: no REGISTRATION REQUEST"
+        );
+    }
+
+    /// One entry of a "Multiple payloads" payload container (TS 24.501
+    /// §9.11.3.39, figures 9.11.3.39.3 and 9.11.3.39.4): its length, the
+    /// number of optional IEs with the entry's payload container type, the
+    /// optional IEs (type, length, value) and the entry contents.
+    fn payload_container_entry_621(
+        kind: nextgsim_nas::ies::ie1::PayloadContainerType,
+        options: &[(u8, &[u8])],
+        contents: &[u8],
+    ) -> Vec<u8> {
+        let mut entry = vec![((options.len() as u8) << 4) | u8::from(kind)];
+        for (iei, value) in options {
+            entry.push(*iei);
+            entry.push(value.len() as u8);
+            entry.extend_from_slice(value);
+        }
+        entry.extend_from_slice(contents);
+        let mut out = (entry.len() as u16).to_be_bytes().to_vec();
+        out.extend(entry);
+        out
+    }
+
+    /// **#621**, TS 24.501 §5.5.2.2.6 e) with §5.4.5.3.3 n): a DL NAS
+    /// TRANSPORT with payload container type "Multiple payloads" is handled
+    /// entry by entry, each like a single container (n) 3)). e) therefore
+    /// applies per entry: during a normal de-registration a Service-level-AA
+    /// entry is ignored and the others are handled. The message is not
+    /// ignored as a whole: the MM layer hands it on, and the de-registration
+    /// continues to its Accept. Here it carries a Service-level-AA entry (a
+    /// UUAA result the UE would apply on its own) and an N1 SM information
+    /// entry with its PDU session ID. Downstream nothing is applied yet: the
+    /// UE decodes no "Multiple payloads", and the SM orchestrator acts on N1 SM
+    /// information only.
+    ///
+    /// REVERT-VERIFIED: with the Service-level-AA arm ignoring a "Multiple
+    /// payloads" message as a whole, this fails at "handed on".
+    #[test]
+    fn a_multiple_payloads_dl_nas_transport_during_deregistration_is_handed_on_621() {
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        let slaa = ServiceLevelAaContainer {
+            response: Some(ServiceLevelAaResponse {
+                slar: ServiceLevelAaResult::Successful,
+                c2ar: ServiceLevelAaResult::Successful,
+            }),
+            ..Default::default()
+        }
+        .encode();
+        // 5GSM STATUS for PSI 5, PTI 0, cause #111 "protocol error, unspecified".
+        let status = [0x2E, 0x05, 0x00, 0xD6, 0x6F];
+        // Figure 9.11.3.39.2: the number of entries, then the entries.
+        let container = [
+            vec![2],
+            payload_container_entry_621(PayloadContainerType::ServiceLevelAa, &[], &slaa),
+            payload_container_entry_621(
+                PayloadContainerType::N1SmInformation,
+                &[(0x12, &[0x05])],
+                &status,
+            ),
+        ]
+        .concat();
+        let mut plain = Vec::new();
+        DlNasTransport::new(PayloadContainerType::MultiplePayloads, container.clone())
+            .encode(&mut plain);
+
+        let mut orch = deregistering_ue_606(
+            CmState::Connected,
+            DeregistrationCause::ExplicitDeregistration,
+        );
+        let uuaa = orch.uuaa_state();
+        let outs = orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        let [MmOutput::NotHandled(handed)] = &outs[..] else {
+            panic!("handed on: {outs:?}");
+        };
+        let dl = DlNasTransport::decode(&mut &handed[3..]).expect("a DL NAS TRANSPORT");
+        assert_eq!(
+            (dl.payload_container_type, dl.payload_container),
+            (PayloadContainerType::MultiplePayloads, container),
+            "handed on as received"
+        );
+        assert_eq!(orch.uuaa_state(), uuaa, "no UUAA result applied here");
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredInitiated,
+            "the de-registration continues"
+        );
+        assert!(orch.timers().t3521.is_running());
+        deregistration_accept_606(&mut orch, 3);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNormalService,
+            "and the Accept ends it"
         );
     }
 
