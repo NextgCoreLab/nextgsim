@@ -593,6 +593,17 @@ pub const UP_REESTABLISH_BACKOFF_BASE: std::time::Duration = std::time::Duration
 /// Ceiling of the user-plane re-establishment backoff (#601).
 pub const UP_REESTABLISH_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a session that a SERVICE ACCEPT or REGISTRATION ACCEPT reported
+/// re-established, on a connection RRC set up, waits for the DRB that confirms
+/// it (#643, [`MmOrchestrator::on_rrc_connection_setup`]). The Accept does not
+/// imply the radio resources (TS 23.502 §4.2.3.2 step 13 NOTE 9): the gNB
+/// forwards the Initial Context Setup's NAS PDU whatever becomes of each
+/// session (TS 38.413 §8.3.1.2), and reports a session it fails to the AMF
+/// only, in the PDU Session Resource Failed to Setup List. The DRBs follow the
+/// NAS PDU within milliseconds; a DRB later than this still brings the session
+/// up.
+pub const INFERRED_USER_PLANE_DRB_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// One PDU session's user-plane re-establishment backoff (#601).
 #[derive(Debug, Clone, Copy, Default)]
 struct UpBackoff {
@@ -672,7 +683,9 @@ pub struct MmOrchestrator {
     ///   reactivation result does not report failed, unless RRC reported on
     ///   the session on this connection ([`Self::lower_layer_reported`]): the
     ///   fallback for a session whose DRB RRC never released, which the
-    ///   network answers as already up;
+    ///   network answers as already up. On a connection RRC set up that is
+    ///   provisional ([`Self::inferred_up`]): a session no DRB follows sets it
+    ///   again;
     /// - a session established on the connection, or released, leaves it;
     /// - a SERVICE REJECT whose cause releases the PDU sessions (#3/#6/#7,
     ///   #9/#10) clears it; any other reject leaves it (#313).
@@ -691,6 +704,25 @@ pub struct MmOrchestrator {
     /// Accept that came with no DRB for a session RRC had released marked the
     /// session up, and its uplink went to a DRB that was gone (#605 review).
     lower_layer_reported: u16,
+    /// Whether RRC indicates every DRB of the current connection (#643): it set
+    /// the connection up from RRC_IDLE, which carries no DRB (TS 38.331
+    /// §5.3.3.4), so a session with a user plane on it is one RRC indicated
+    /// established (§5.3.5.6.5). False on a resumed connection: its DRBs came
+    /// back with the resume and none was indicated (§5.3.13.4). A
+    /// re-establishment keeps the connection, and this with it.
+    drbs_indicated: bool,
+    /// The sessions an Accept took out of [`Self::up_down`] on a connection
+    /// whose DRBs RRC indicates ([`Self::drbs_indicated`]) before RRC
+    /// indicated a DRB for them (#643). The Accept comes first: the Initial
+    /// Context Setup's NAS PDU precedes its DRBs. But the Accept does not
+    /// imply them (TS 23.502 §4.2.3.2 step 13 NOTE 9): the gNB can fail a
+    /// session's setup and still forward it. RRC's indication confirms the
+    /// session; at [`Self::inferred_up_until`] a session still here goes back
+    /// down, with the backoff of a failed one. Before, it stayed up with no DRB
+    /// until the next connection, its uplink sent nowhere and never asked for.
+    inferred_up: u16,
+    /// When the sessions in [`Self::inferred_up`] stop waiting for their DRB.
+    inferred_up_until: Option<std::time::Instant>,
     /// The user-plane re-establishment backoff of each PSI (#601), indexed by PSI.
     up_backoff: [UpBackoff; 16],
     /// The Uplink data status the last SERVICE REQUEST carried, if any (#601):
@@ -913,6 +945,9 @@ impl MmOrchestrator {
             suspended_secure_exchange: false,
             up_down: 0,
             lower_layer_reported: 0,
+            drbs_indicated: false,
+            inferred_up: 0,
+            inferred_up_until: None,
             up_backoff: [UpBackoff::default(); 16],
             sr_uplink_data_status: None,
             #[cfg(test)]
@@ -1812,10 +1847,26 @@ impl MmOrchestrator {
                 self.retry_held_uplink_service_request("retry after an aborted Service Request"),
             );
         }
+        // #643: no DRB came for a session an Accept reported re-established on a
+        // connection RRC set up: the gNB failed it. It is down again, and is
+        // asked for after the backoff of a session the network did not
+        // re-establish (a gNB that keeps failing it is not asked every packet).
+        let now = self.up_now();
+        if self.inferred_up_until.is_some_and(|until| now >= until) {
+            self.inferred_up_until = None;
+            let no_drb = std::mem::take(&mut self.inferred_up) & self.active_pdu_sessions;
+            if no_drb != 0 {
+                warn!(
+                    "No DRB followed the Accept for {no_drb:#06x} (TS 23.502 §4.2.3.2 NOTE 9): \
+                     its user plane is down"
+                );
+                self.up_down |= no_drb;
+                self.note_user_plane_failed(no_drb);
+            }
+        }
         // #601: a session's user-plane re-establishment backoff is over, noticed
         // once (the failure count, which sets the next wait, stays): its held
         // uplink asks again.
-        let now = self.up_now();
         let mut backoff_over = false;
         for b in self.up_backoff.iter_mut() {
             if b.until.is_some_and(|until| now >= until) {
@@ -1900,6 +1951,27 @@ impl MmOrchestrator {
                 self.up_backoff[psi] = UpBackoff::default();
             }
         }
+    }
+
+    /// A SERVICE ACCEPT or REGISTRATION ACCEPT reported the user plane of the
+    /// sessions in `inferred` re-established, and RRC has said nothing about
+    /// them on this connection (#601, #605). On a connection RRC set up
+    /// ([`Self::drbs_indicated`]) each still needs its DRB (#643): it leaves
+    /// [`Self::up_down`] now, because the Accept comes before the DRBs, but
+    /// only RRC's indication confirms it and resets its backoff; one with no DRB
+    /// by [`INFERRED_USER_PLANE_DRB_WAIT`] goes back down (`tick`). On a resumed
+    /// connection the Accept decides: a kept DRB is never indicated.
+    fn note_user_plane_inferred(&mut self, inferred: u16) {
+        if !self.drbs_indicated {
+            self.note_user_plane_restored(inferred);
+            return;
+        }
+        if inferred == 0 {
+            return;
+        }
+        self.up_down &= !inferred;
+        self.inferred_up |= inferred;
+        self.inferred_up_until = Some(self.up_now() + INFERRED_USER_PLANE_DRB_WAIT);
     }
 
     /// The network did not re-establish the user plane of the sessions in
@@ -2542,8 +2614,9 @@ impl MmOrchestrator {
             // report failed have their user plane back. A failed one is asked for
             // by the Service Request below at once; its backoff starts only if
             // that request fails too (`handle_service_accept`). #605: not one RRC
-            // reported on this connection; RRC's report decides it.
-            self.note_user_plane_restored(requested & !failed & !self.lower_layer_reported);
+            // reported on this connection; RRC's report decides it. #643: on a
+            // connection RRC set up, only until its DRB is due.
+            self.note_user_plane_inferred(requested & !failed & !self.lower_layer_reported);
             self.trim_held_uplink();
             if failed == 0 {
                 info!("Registration Accept re-established the user plane for held uplink");
@@ -2763,6 +2836,8 @@ impl MmOrchestrator {
     pub fn on_user_plane_indication(&mut self, psi: u8, established: bool) {
         let bit = uplink_data_status_bit(psi);
         self.lower_layer_reported |= bit;
+        // #643: RRC's report settles a session an Accept inferred up.
+        self.inferred_up &= !bit;
         if established {
             self.note_user_plane_restored(bit);
             self.trim_held_uplink();
@@ -4138,8 +4213,11 @@ impl MmOrchestrator {
         // RAN's outcome, TS 23.502 §4.2.3.2 step 12, and the gNB can fail the
         // setup yet deliver it), so it backs off like a failed one rather than
         // asking again on its next packet. A DRB after the Accept brings it up and resets the
-        // backoff (an Initial Context Setup delivers its NAS PDU before its DRBs,
-        // but on a new connection, where nothing is reported yet).
+        // backoff. An Initial Context Setup delivers its NAS PDU before its DRBs,
+        // on a new connection where nothing is reported yet, and still forwards
+        // it when it fails a session (TS 38.413 §8.3.1.2): on a connection RRC
+        // set up the inference waits for each session's DRB (#643,
+        // `note_user_plane_inferred`).
         let requested = self.sr_uplink_data_status.take().unwrap_or(0);
         let failed = accept
             .as_ref()
@@ -4147,7 +4225,7 @@ impl MmOrchestrator {
             .and_then(|acc| acc.pdu_session_reactivation_result)
             .map_or(0, |result| result & requested);
         let reported = self.lower_layer_reported;
-        self.note_user_plane_restored(requested & !failed & !reported);
+        self.note_user_plane_inferred(requested & !failed & !reported);
         self.note_user_plane_failed(failed | (requested & reported & self.up_down));
         self.trim_held_uplink();
         self.sr_reject_count = 0;
@@ -4901,6 +4979,8 @@ impl MmOrchestrator {
     /// secure exchange it had before the suspend (#603 review M1).
     pub fn on_rrc_connection_resumed(&mut self) {
         self.state.switch_cm_state(CmState::Connected);
+        // #643: the DRBs came back with the resume, and RRC indicated none.
+        self.drbs_indicated = false;
         if std::mem::take(&mut self.suspended_secure_exchange) {
             self.secure_exchange = true;
         }
@@ -4919,7 +4999,15 @@ impl MmOrchestrator {
     /// suspended exchange does not carry over to it (a resume that fell back to
     /// a setup, §5.3.13.5); a re-establishment keeps the connection, and its
     /// exchange, as it is.
+    ///
+    /// A setup, from CM-IDLE, starts with no DRB (§5.3.3.4), so RRC indicates
+    /// every session's user plane on the connection, and an Accept's inference
+    /// waits for it ([`Self::drbs_indicated`], #643). A re-establishment, from
+    /// CM-CONNECTED, keeps the DRBs the connection had, indicated or not.
     pub fn on_rrc_connection_setup(&mut self) {
+        if self.state.is_idle() {
+            self.drbs_indicated = true;
+        }
         self.state.switch_cm_state(CmState::Connected);
         self.suspended_secure_exchange = false;
     }
@@ -4949,6 +5037,8 @@ impl MmOrchestrator {
             self.up_down = self.active_pdu_sessions;
         }
         self.lower_layer_reported = 0;
+        // #643: no DRB is due on a connection that is gone.
+        self.inferred_up = 0;
         if std::mem::take(&mut self.mobility_registration_on_release) && self.state.is_registered()
         {
             info!(
@@ -14812,5 +14902,280 @@ mod tests {
             Some(psi_bits_601(&[2])),
             "only PSI 2 is still held"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // #643: on a connection RRC set up, an Accept's inference waits for the DRB
+    // ------------------------------------------------------------------
+    //
+    // These drive the handlers main.rs calls, in its order: `NasMessage::
+    // RrcConnectionSetup` and `RrcConnectionResumed` (`on_rrc_connection_setup`,
+    // `on_rrc_connection_resumed`), the NAS PDU (`handle_downlink`), RRC's
+    // `UserPlaneIndication` (`on_user_plane_indication`), and the 1 s timer tick
+    // (`tick`).
+
+    /// Registered with PDU sessions `psis`, whose user plane was up, then
+    /// released: 5GMM-IDLE, every session down. The next downlink COUNT is 2.
+    fn idle_with_sessions_643(psis: &[u8]) -> MmOrchestrator {
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        for &psi in psis {
+            orch.on_pdu_session_established(psi);
+        }
+        orch.on_nas_signalling_connection_released();
+        assert!(orch.state().is_idle(), "precondition: 5GMM-IDLE");
+        orch
+    }
+
+    /// From 5GMM-IDLE, uplink held on `psis`: the SERVICE REQUEST names them,
+    /// and RRC sets a new connection up for it.
+    fn service_request_on_a_new_connection_643(orch: &mut MmOrchestrator, psis: &[u8]) {
+        let bits = psi_bits_601(psis);
+        orch.held_uplink_data_status = Some(bits);
+        let outs = orch.uplink_pending(Some(psis[0]));
+        assert_eq!(
+            sent_service_request_601(orch, &outs),
+            Some((true, Some(bits))),
+            "a SERVICE REQUEST from 5GMM-IDLE naming {psis:?}"
+        );
+        orch.on_rrc_connection_setup();
+    }
+
+    /// **#643**, the issue's case. PDU sessions 1 and 2, 5GMM-IDLE, uplink held on
+    /// both: the SERVICE REQUEST names both, and RRC sets a new connection up.
+    /// The AMF's Initial Context Setup carries the SERVICE ACCEPT, reporting
+    /// both re-established (reactivation result 0, TS 24.501 §9.11.3.42). The gNB
+    /// forwards it (TS 38.413 §8.3.1.2) but sets up only PSI 1's DRB; PSI 2 goes
+    /// in the PDU Session Resource Failed to Setup List, to the AMF only. The
+    /// Accept comes before the DRBs, so both send at once, and PSI 1's DRB
+    /// confirms PSI 1. PSI 2 has no DRB by the wait (TS 23.502 §4.2.3.2 NOTE 9:
+    /// the Accept does not imply one), so it is down again: its uplink is held
+    /// and asks with a SERVICE REQUEST from CM-CONNECTED after the 1 s backoff
+    /// of a failed session. A gNB that fails it again doubles the wait; a DRB
+    /// ends it. Before #643 PSI 2 stayed up with no DRB until the next
+    /// connection, and nothing asked for it.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-643): with the inference not waiting
+    /// for the DRB, this fails at "no DRB for PSI 2: down again"; with RRC's
+    /// indication not settling a session, at "PSI 1's DRB came"; with no
+    /// backoff when the wait ends, at "PSI 2 is held, inside the backoff";
+    /// with the inference resetting the backoff, at "1.5 s of a 2 s backoff".
+    #[test]
+    fn a_session_with_no_drb_after_the_accept_goes_down_again_643() {
+        let (psi1, psi2) = (psi_bits_601(&[1]), psi_bits_601(&[2]));
+        let both = psi1 | psi2;
+        let ms = std::time::Duration::from_millis;
+        let mut orch = idle_with_sessions_643(&[1, 2]);
+        service_request_on_a_new_connection_643(&mut orch, &[1, 2]);
+
+        // The Initial Context Setup: its NAS PDU, then PSI 1's DRB only.
+        let outs = accept_service_request_601(&mut orch, Some(0), 2);
+        assert_eq!(sent_service_request_601(&orch, &outs), None, "{outs:?}");
+        assert_eq!(
+            orch.uplink_ready_psis() & both,
+            both,
+            "the Accept comes before the DRBs"
+        );
+        orch.on_user_plane_indication(1, true);
+        orch.up_clock_advance += INFERRED_USER_PLANE_DRB_WAIT - ms(100);
+        assert!(orch.tick().is_empty(), "inside the wait");
+        assert_eq!(orch.uplink_ready_psis() & both, both, "inside the wait");
+
+        orch.up_clock_advance += ms(150);
+        assert!(orch.tick().is_empty(), "no request at once");
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1, "PSI 1's DRB came");
+        assert_eq!(
+            orch.uplink_ready_psis() & psi2,
+            0,
+            "no DRB for PSI 2: down again"
+        );
+        assert!(!orch.uplink_user_plane_ready());
+        assert!(orch.uplink_pending(Some(1)).is_empty(), "PSI 1 sends");
+        assert!(
+            orch.uplink_pending(Some(2)).is_empty(),
+            "PSI 2 is held, inside the backoff"
+        );
+        assert_eq!(orch.held_uplink_data_status, Some(psi2));
+        orch.up_clock_advance += ms(1050);
+        let outs = orch.tick();
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi2))),
+            "asked for again from CM-CONNECTED after 1 s"
+        );
+
+        // The gNB fails it again: no DRB, and the backoff doubles.
+        accept_service_request_601(&mut orch, Some(0), 3);
+        assert_eq!(orch.uplink_ready_psis() & psi2, psi2, "inferred up again");
+        orch.up_clock_advance += INFERRED_USER_PLANE_DRB_WAIT + ms(50);
+        assert!(orch.tick().is_empty());
+        assert_eq!(orch.uplink_ready_psis() & psi2, 0, "no DRB again");
+        assert!(
+            orch.uplink_pending(Some(2)).is_empty(),
+            "inside the backoff"
+        );
+        orch.up_clock_advance += ms(1500);
+        assert!(orch.tick().is_empty(), "1.5 s of a 2 s backoff");
+        orch.up_clock_advance += ms(600);
+        let outs = orch.tick();
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi2))),
+            "2 s over: asked for again"
+        );
+
+        // This time its DRB follows the Accept: up for good, the backoff reset.
+        accept_service_request_601(&mut orch, Some(0), 4);
+        orch.on_user_plane_indication(2, true);
+        orch.up_clock_advance += INFERRED_USER_PLANE_DRB_WAIT * 2;
+        assert!(orch.tick().is_empty());
+        assert_eq!(orch.uplink_ready_psis() & both, both);
+        assert!(orch.uplink_user_plane_ready());
+        assert_eq!(orch.up_backoff[2].failures, 0, "backoff reset");
+        assert!(orch.uplink_pending(Some(2)).is_empty(), "sent, no request");
+    }
+
+    /// **#643**, the REGISTRATION ACCEPT. A registration for mobility from
+    /// 5GMM-IDLE names PSIs 1 and 2 in its Uplink data status, and RRC sets a
+    /// new connection up. The Initial Context Setup carries the REGISTRATION
+    /// ACCEPT, reporting both re-established (TS 24.501 §5.5.1.3.4), and sets up
+    /// only PSI 1's DRB. PSI 2 is down again once its DRB is overdue.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-643): with the REGISTRATION ACCEPT
+    /// inference not waiting for the DRB, this fails at "no DRB for PSI 2".
+    #[test]
+    fn a_registration_accept_on_a_new_connection_waits_for_the_drbs_too_643() {
+        let (psi1, psi2) = (psi_bits_601(&[1]), psi_bits_601(&[2]));
+        let both = psi1 | psi2;
+        let mut orch = idle_with_sessions_643(&[1, 2]);
+        orch.held_uplink_data_status = Some(both);
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        let (_outer, full) = open_registration_request(&orch, first_sent_pdu(&outs));
+        assert_eq!(full.uplink_data_status, Some(both), "precondition");
+        orch.on_rrc_connection_setup();
+
+        let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
+            SmsOverNasAllowed::NotAllowed,
+            RegistrationResultValue::ThreeGppAccess,
+        ));
+        acc.tai_list = Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]);
+        acc.pdu_session_reactivation_result = Some(0);
+        let mut plain = Vec::new();
+        acc.encode(&mut plain);
+        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        assert_eq!(
+            orch.uplink_ready_psis() & both,
+            both,
+            "the Accept comes before the DRBs"
+        );
+        orch.on_user_plane_indication(1, true);
+        orch.up_clock_advance +=
+            INFERRED_USER_PLANE_DRB_WAIT + std::time::Duration::from_millis(50);
+        orch.tick();
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1, "PSI 1's DRB came");
+        assert_eq!(orch.uplink_ready_psis() & psi2, 0, "no DRB for PSI 2");
+    }
+
+    /// **#643**: on a resumed connection the Accept still decides. The suspend
+    /// kept the DRBs and the resume indicates none (TS 38.331 §5.3.13.4), so
+    /// no indication follows the Accept for a session the resume brought back:
+    /// waiting for one would take its user plane down after the wait, and loop
+    /// it through SERVICE REQUESTs. A re-establishment after the resume (RRC
+    /// reports it as a setup, from CM-CONNECTED, §5.3.7) keeps the connection
+    /// and its DRBs, so it does not start the wait either.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-643): with the resume not ending the
+    /// wait for DRBs, this fails at "re-established: false"; with a
+    /// re-establishment starting it, at "re-established: true".
+    #[test]
+    fn on_a_resumed_connection_the_accept_still_decides_643() {
+        let psi1 = psi_bits_601(&[1]);
+        for reestablished in [false, true] {
+            let mut orch = idle_with_sessions_643(&[1]);
+            service_request_on_a_new_connection_643(&mut orch, &[1]);
+            accept_service_request_601(&mut orch, Some(0), 2);
+            orch.on_user_plane_indication(1, true);
+            assert_eq!(orch.uplink_ready_psis() & psi1, psi1, "precondition: up");
+
+            // RRC suspends the connection, and resumes it for the next uplink.
+            orch.on_rrc_connection_suspended();
+            let outs = orch.uplink_pending(Some(1));
+            assert_eq!(
+                sent_service_request_601(&orch, &outs),
+                Some((true, Some(psi1)))
+            );
+            orch.on_rrc_connection_resumed();
+            if reestablished {
+                orch.on_rrc_connection_setup();
+            }
+            let outs = accept_service_request_601(&mut orch, Some(0), 3);
+            assert_eq!(sent_service_request_601(&orch, &outs), None, "{outs:?}");
+            orch.up_clock_advance += INFERRED_USER_PLANE_DRB_WAIT * 2;
+            assert!(orch.tick().is_empty(), "re-established: {reestablished}");
+            assert_eq!(
+                orch.uplink_ready_psis() & psi1,
+                psi1,
+                "re-established: {reestablished}: the resumed DRB is never indicated, and is \
+                 not waited for"
+            );
+            assert!(orch.uplink_pending(Some(1)).is_empty());
+        }
+    }
+
+    /// **#643**: the wait ends with the connection. PSI 2's DRB has not come
+    /// when the connection is released (a release sets every session down
+    /// anyway). On the next connection the UE asks for PSI 1 only; PSI 2 was
+    /// never refused, so its first uplink asks at once, with no backoff.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-643): with the release not ending the
+    /// wait, this fails at "no backoff".
+    #[test]
+    fn the_wait_for_a_drb_ends_with_the_connection_643() {
+        let psi2 = psi_bits_601(&[2]);
+        let mut orch = idle_with_sessions_643(&[1, 2]);
+        service_request_on_a_new_connection_643(&mut orch, &[1, 2]);
+        accept_service_request_601(&mut orch, Some(0), 2);
+        orch.on_user_plane_indication(1, true);
+        orch.on_nas_signalling_connection_released();
+
+        service_request_on_a_new_connection_643(&mut orch, &[1]);
+        accept_service_request_601(&mut orch, Some(0), 3);
+        orch.on_user_plane_indication(1, true);
+        orch.up_clock_advance +=
+            INFERRED_USER_PLANE_DRB_WAIT + std::time::Duration::from_millis(50);
+        assert!(orch.tick().is_empty());
+        assert_eq!(orch.uplink_ready_psis() & psi2, 0, "down since the release");
+        let outs = orch.uplink_pending(Some(2));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi2))),
+            "no backoff: PSI 2 was never refused: {outs:?}"
+        );
+    }
+
+    /// **#643**: a session released while it waits for its DRB is not waited
+    /// for. When the wait ends it does not join the sessions whose user plane
+    /// is down, and does not back off.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-643): with the sessions still active
+    /// not singled out when the wait ends, this fails at "no user plane to
+    /// wait for".
+    #[test]
+    fn a_session_released_during_the_wait_is_not_waited_for_643() {
+        let psi2 = psi_bits_601(&[2]);
+        let mut orch = idle_with_sessions_643(&[1, 2]);
+        service_request_on_a_new_connection_643(&mut orch, &[1, 2]);
+        accept_service_request_601(&mut orch, Some(0), 2);
+        orch.on_user_plane_indication(1, true);
+        orch.on_pdu_session_released(2);
+        orch.up_clock_advance +=
+            INFERRED_USER_PLANE_DRB_WAIT + std::time::Duration::from_millis(50);
+        assert!(orch.tick().is_empty());
+        assert_eq!(orch.up_down & psi2, 0, "no user plane to wait for");
+        assert!(orch.up_backoff[2].until.is_none(), "no backoff");
+        assert!(!orch.user_plane_reactivation_needed());
+        assert!(orch.uplink_user_plane_ready());
     }
 }
