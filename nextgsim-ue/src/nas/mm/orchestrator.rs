@@ -894,9 +894,12 @@ pub struct MmOrchestrator {
     /// §5.5.2.2.3 a)) or aborted (§5.5.2.2.6 a) 1), c) 1)) (#606). A TAI change
     /// re-initiates it for the same cause (§5.5.2.2.6 f) 1), #610).
     dereg_cause: Option<DeregistrationCause>,
-    /// A de-registration a TAI change aborted, re-initiated once a registration
-    /// for mobility completes (TS 24.501 §5.5.2.2.6 f) 1), #610).
-    deregistration_after_update: Option<DeregistrationCause>,
+    /// A de-registration re-initiated once the registration update it waits
+    /// for (the type beside it) completes: one a TAI change aborted, after a
+    /// registration for mobility (TS 24.501 §5.5.2.2.6 f) 1), #610), or one
+    /// started during a mobility or periodic update, after that update
+    /// (§5.5.1.3.7 l), #695).
+    deregistration_after_update: Option<(DeregistrationCause, RegistrationType)>,
     /// A network-initiated de-registration said "re-registration required"
     /// while the NAS signalling connection was up: the initial registration
     /// waits for that connection's release (TS 24.501 §5.5.2.3.2, issue #265).
@@ -1641,7 +1644,8 @@ impl MmOrchestrator {
         self.timers.stop(TIMER_T3521, true);
         self.dereg_pdu = None;
         self.dereg_cause = None;
-        self.deregistration_after_update = Some(cause);
+        self.deregistration_after_update =
+            Some((cause, RegistrationType::MobilityRegistrationUpdating));
         self.state
             .switch_mm_state(MmSubState::RegisteredNormalService);
         info!(
@@ -2094,6 +2098,18 @@ impl MmOrchestrator {
     pub fn handle_timer_expiry(&mut self, ev: TimerExpiryEvent) -> Vec<MmOutput> {
         match ev.timer_code {
             TIMER_T3510 => {
+                // T3510 runs in 5GMM-REGISTERED-INITIATED only (TS 24.501 Table
+                // 10.2.1). An expiry anywhere else is stale: a de-registration
+                // aborted the registration (§5.5.1.2.7 f), §5.5.1.3.7 l)), and
+                // the abnormal case would move the UE out of the state it left
+                // (#695).
+                if self.state.mm_substate() != MmSubState::RegisteredInitiated {
+                    debug!(
+                        "T3510 expired outside 5GMM-REGISTERED-INITIATED ({}): ignored",
+                        self.state.mm_substate()
+                    );
+                    return Vec::new();
+                }
                 // TS 24.501 5.5.1.2.7 case c: T3510 expiry -> abort the
                 // procedure, abnormal case handling
                 warn!("T3510 expired: registration procedure timed out");
@@ -2142,7 +2158,15 @@ impl MmOrchestrator {
                 let update_waiting = self.state.mm_substate()
                     == MmSubState::RegisteredAttemptingRegistrationUpdate
                     && self.pending_is_registration_update();
-                if (!self.state.is_registered() || update_waiting) && !self.usim_invalid {
+                // An initial registration waits for T3346 in
+                // 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION (§5.5.1.2.5 #22, a
+                // deferred start). Anywhere else it is no longer "required"
+                // (Table 10.2.1): a de-registration since then left 5GMM-NULL,
+                // NO-SUPI or NORMAL-SERVICE, from which T3346 expiry registered
+                // the UE again (#695).
+                let registration_waiting =
+                    self.state.mm_substate() == MmSubState::DeregisteredAttemptingRegistration;
+                if (registration_waiting || update_waiting) && !self.usim_invalid {
                     info!("T3346 expired: congestion backoff over, retrying registration");
                     self.registration_attempt_counter = 0;
                     self.build_and_send_registration(self.pending_reg_type)
@@ -2906,23 +2930,25 @@ impl MmOrchestrator {
             });
         }
         // TS 24.501 §5.5.2.2.6 f) 1): the de-registration a TAI change aborted
-        // is re-initiated once a registration for mobility completes. It goes
-        // out in place of `RegistrationSucceeded`, on which the caller would
-        // establish the default PDU sessions the de-registration released
-        // (#610). Any other registration completing drops it.
-        if let Some(cause) = self.deregistration_after_update.take() {
-            if self.pending_reg_type == RegistrationType::MobilityRegistrationUpdating {
+        // is re-initiated once a registration for mobility completes (#610);
+        // §5.5.1.3.7 l): one started during a mobility or periodic update, once
+        // that update completes (#695). It goes out in place of
+        // `RegistrationSucceeded`, on which the caller would establish the
+        // default PDU sessions the de-registration released. Any other
+        // registration completing drops it.
+        if let Some((cause, after)) = self.deregistration_after_update.take() {
+            if self.pending_reg_type == after {
                 info!(
-                    "Registration for mobility completed: re-initiating the de-registration \
-                     ({cause}) (TS 24.501 §5.5.2.2.6 f) 1))"
+                    "{after:?} completed: re-initiating the de-registration ({cause}) (TS 24.501 \
+                     §5.5.2.2.6 f) 1), §5.5.1.3.7 l))"
                 );
                 outs.extend(self.start_deregistration_for(cause));
                 return outs;
             }
             // The user's de-registration is lost here: say so above INFO.
             warn!(
-                "De-registration ({cause}) not re-initiated: a {:?} completed, not a \
-                 registration for mobility (TS 24.501 §5.5.2.2.6 f) 1))",
+                "De-registration ({cause}) not re-initiated: a {:?} completed, not the \
+                 {after:?} it waited for (TS 24.501 §5.5.2.2.6 f) 1), §5.5.1.3.7 l))",
                 self.pending_reg_type
             );
         }
@@ -5038,6 +5064,37 @@ impl MmOrchestrator {
             cause,
             DeregistrationCause::SwitchOff | DeregistrationCause::UsimRemoval
         );
+        // A registration in progress (T3510 running) meets the de-registration
+        // (#695):
+        // - an initial registration is aborted, and the de-registration is
+        //   performed (TS 24.501 §5.5.1.2.7 f));
+        // - a mobility or periodic update is aborted for a switch-off or a USIM
+        //   removal (§5.5.1.3.7 l)); for any other cause "the UE initiated
+        //   de-registration procedure shall be initiated after successful
+        //   completion of the registration procedure for mobility and periodic
+        //   registration update", as a TAI change does it (#610).
+        // Both clauses have the request carry the REGISTRATION REQUEST's
+        // identity: the 5G-GUTI, else the SUCI, chosen below by the same rule.
+        // Before, T3510 ran on: its expiry moved the UE out of 5GMM-NULL,
+        // NO-SUPI or DEREGISTERED-INITIATED, into 5GMM-REGISTERED for an update,
+        // and the retry it scheduled registered the switched-off UE again.
+        if self.timers.t3510.is_running() {
+            if self.pending_is_registration_update() && !switch_off {
+                self.deregistration_after_update = Some((cause, self.pending_reg_type));
+                info!(
+                    "De-registration ({cause}) deferred until the {:?} in progress completes \
+                     (TS 24.501 §5.5.1.3.7 l))",
+                    self.pending_reg_type
+                );
+                return Vec::new();
+            }
+            self.timers.stop(TIMER_T3510, true);
+            info!(
+                "{:?} in progress aborted for the de-registration ({cause}) (TS 24.501 \
+                 §5.5.1.2.7 f), §5.5.1.3.7 l))",
+                self.pending_reg_type
+            );
+        }
         self.dereg_cause = Some(cause);
         // It replaces one a TAI change left to re-initiate (#610).
         self.deregistration_after_update = None;
@@ -5158,6 +5215,14 @@ impl MmOrchestrator {
         self.clear_user_plane_state();
         self.timers.stop(TIMER_T3521, true);
         self.timers.stop(TIMER_T3512, true);
+        // The de-registration leaves no registration to retry: T3511 and T3502
+        // restart it only "if still required" (TS 24.501 Table 10.2.1). Left
+        // running after a failed registration or update, their expiry sent a
+        // REGISTRATION REQUEST from the state the de-registration left (#695).
+        // T3346 keeps running (a switched-off UE restarts it with the time left
+        // when switched on, §5.3.9), but registers only where it deferred one.
+        self.timers.stop(TIMER_T3511, true);
+        self.timers.stop(TIMER_T3502, true);
         self.dereg_pdu = None;
         // §4.4.2.1.1 g): leaving 5GMM-REGISTERED deletes any partial native
         // context (#637). The context in use stays for the next registration.
@@ -16283,6 +16348,234 @@ mod tests {
             orch.state().mm_substate(),
             MmSubState::RegisteredNormalService
         );
+    }
+
+    /// The NAS PDUs `outs` sends (#695).
+    fn sent_pdus_695(outs: &[MmOutput]) -> Vec<&Vec<u8>> {
+        outs.iter()
+            .filter_map(|o| match o {
+                MmOutput::SendNasPdu(p) => Some(p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// **#695**, TS 24.501 §5.5.1.2.7 f), §5.5.1.3.7 l): a switch-off or a USIM
+    /// removal aborts a registration in progress, initial or update: T3510
+    /// stops, and no T3510 expiry moves the UE out of 5GMM-NULL or NO-SUPI or
+    /// schedules a retry. Before, T3510 ran on, and its expiry moved the UE to
+    /// DEREGISTERED.ATTEMPTING-REGISTRATION, or for an update to
+    /// 5GMM-REGISTERED, with T3511 running.
+    ///
+    /// REVERT-VERIFIED: without the abort in `start_deregistration_for`, or
+    /// without only its T3510 stop, this fails at "T3510 stopped"; without the
+    /// guard on a T3510 expiry outside 5GMM-REGISTERED-INITIATED, at "a stale
+    /// T3510 expiry".
+    #[test]
+    fn a_switch_off_or_usim_removal_aborts_the_registration_in_progress_695() {
+        for reg_type in [
+            RegistrationType::InitialRegistration,
+            RegistrationType::MobilityRegistrationUpdating,
+            RegistrationType::PeriodicRegistrationUpdating,
+        ] {
+            for (cause, end) in [
+                (DeregistrationCause::SwitchOff, MmSubState::Null),
+                (
+                    DeregistrationCause::UsimRemoval,
+                    MmSubState::DeregisteredNoSupi,
+                ),
+            ] {
+                let what = format!("{reg_type:?}, {cause}");
+                let mut orch = if reg_type == RegistrationType::InitialRegistration {
+                    establish_security_context()
+                } else {
+                    registered_with_update_in_flight(reg_type, TAI_NOT_IN_LIST)
+                };
+                assert!(orch.timers().t3510.is_running(), "{what}: precondition");
+                let outs = orch.start_deregistration_for(cause);
+                assert_eq!(
+                    sent_pdus_695(&outs).len(),
+                    1,
+                    "{what}: the DEREGISTRATION REQUEST goes out: {outs:?}"
+                );
+                assert_eq!(orch.state().mm_substate(), end, "{what}");
+                assert!(!orch.timers().t3510.is_running(), "{what}: T3510 stopped");
+
+                let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3510, true, 1));
+                assert!(outs.is_empty(), "{what}: a stale T3510 expiry: {outs:?}");
+                assert_eq!(orch.state().mm_substate(), end, "{what}: still in");
+                assert!(
+                    !orch.timers().t3511.is_running(),
+                    "{what}: no retry scheduled"
+                );
+            }
+        }
+    }
+
+    /// **#695**, TS 24.501 §5.5.1.2.7 f): a normal de-registration aborts an
+    /// initial registration in progress and is performed: T3510 stops, the UE
+    /// waits in 5GMM-DEREGISTERED-INITIATED, and the DEREGISTRATION ACCEPT
+    /// completes it. Before, T3510 expiry moved the UE to
+    /// DEREGISTERED.ATTEMPTING-REGISTRATION, so the Accept was ignored, T3521
+    /// expiries too, and T3511 registered the UE again.
+    ///
+    /// REVERT-VERIFIED: without the abort in `start_deregistration_for`, this
+    /// fails at "T3510 stopped"; without the guard on a T3510 expiry outside
+    /// 5GMM-REGISTERED-INITIATED, at "still waiting for the Accept".
+    #[test]
+    fn a_normal_deregistration_aborts_an_initial_registration_in_progress_695() {
+        let mut orch = establish_security_context();
+        assert!(orch.timers().t3510.is_running(), "precondition");
+        let outs = orch.start_deregistration_for(DeregistrationCause::ExplicitDeregistration);
+        assert_eq!(sent_pdus_695(&outs).len(), 1, "{outs:?}");
+        assert!(!orch.timers().t3510.is_running(), "T3510 stopped");
+        assert!(orch.timers().t3521.is_running());
+
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3510, true, 1));
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredInitiated,
+            "still waiting for the Accept"
+        );
+        deregistration_accept_606(&mut orch, 1);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNormalService
+        );
+        assert!(!orch.timers().t3511.is_running());
+    }
+
+    /// **#695**, TS 24.501 §5.5.1.3.7 l), "Otherwise": a normal de-registration
+    /// started during a mobility or periodic update waits for it, and "shall be
+    /// initiated after successful completion" of the update: nothing is sent
+    /// at once, the update's REGISTRATION ACCEPT sends the DEREGISTRATION
+    /// REQUEST in place of `RegistrationSucceeded`, and its Accept ends it.
+    /// Before, the request went out at once with T3510 running, and T3510
+    /// expiry moved the UE back to 5GMM-REGISTERED.
+    ///
+    /// REVERT-VERIFIED: without the deferral, this fails at "nothing sent
+    /// yet"; re-initiating only after a registration for mobility (as #610's
+    /// TAI change does), at "after the update" for the periodic one.
+    #[test]
+    fn a_normal_deregistration_during_an_update_follows_it_695() {
+        for reg_type in [
+            RegistrationType::MobilityRegistrationUpdating,
+            RegistrationType::PeriodicRegistrationUpdating,
+        ] {
+            let mut orch = registered_with_update_in_flight(reg_type, TAI_NOT_IN_LIST);
+            let outs = orch.start_deregistration_for(DeregistrationCause::ExplicitDeregistration);
+            assert!(outs.is_empty(), "{reg_type:?}: nothing sent yet: {outs:?}");
+            assert!(orch.timers().t3510.is_running(), "{reg_type:?}");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredInitiated,
+                "{reg_type:?}: the update goes on"
+            );
+
+            let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 2);
+            let outs = orch.handle_downlink(&acc);
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::DeregisteredInitiated,
+                "{reg_type:?}: after the update: {outs:?}"
+            );
+            assert!(
+                !outs.contains(&MmOutput::RegistrationSucceeded),
+                "{reg_type:?}: {outs:?}"
+            );
+            let last = *sent_pdus_695(&outs).last().expect("a request sent");
+            let count = NasCount::new(
+                0,
+                orch.security_context().uplink_count().sqn.wrapping_sub(1),
+            );
+            let (_, plain) = opened_uplink(&orch, last, count);
+            assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER, "{reg_type:?}");
+
+            deregistration_accept_606(&mut orch, 3);
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::DeregisteredNormalService,
+                "{reg_type:?}"
+            );
+        }
+    }
+
+    /// **#695**, TS 24.501 Table 10.2.1: a registration is retried on T3511 or
+    /// T3502 expiry, and started on T3346 expiry, only "if still required". A
+    /// UE-initiated de-registration ends that: it stops T3511 and T3502, and
+    /// T3346, which runs on (§5.3.9), registers on expiry only in the state
+    /// that waited for it. Here a
+    /// failed initial registration (T3511, then T3502) and a mobility update
+    /// rejected with #22 (T3346) are followed by a switch-off and a normal
+    /// de-registration. Before, each expiry sent a REGISTRATION REQUEST (only
+    /// 5GMM-NULL refused it, since #620).
+    ///
+    /// REVERT-VERIFIED: without stopping T3511 and T3502 in
+    /// `end_deregistration`, this fails at "stopped"; without the T3346 state
+    /// check, at "no REGISTRATION REQUEST" for T3346 after the normal
+    /// de-registration.
+    #[test]
+    fn a_deregistration_ends_the_registration_retries_695() {
+        for cause in [
+            DeregistrationCause::SwitchOff,
+            DeregistrationCause::ExplicitDeregistration,
+        ] {
+            for timer in [TIMER_T3511, TIMER_T3502, TIMER_T3346] {
+                let what = format!("{cause}, timer {timer}");
+                let mut orch = if timer == TIMER_T3346 {
+                    let mut orch = registered_with_update_in_flight(
+                        RegistrationType::MobilityRegistrationUpdating,
+                        TAI_NOT_IN_LIST,
+                    );
+                    let rej = protect_downlink(
+                        &orch,
+                        &build_registration_reject_pdu(MmCause::Congestion, Some(0x22)),
+                        2,
+                    );
+                    orch.handle_downlink(&rej);
+                    assert!(orch.timers().t3346.is_running(), "{what}: precondition");
+                    orch
+                } else {
+                    let mut orch = establish_security_context();
+                    orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3510, true, 1));
+                    assert!(orch.timers().t3511.is_running(), "{what}: precondition");
+                    if timer == TIMER_T3502 {
+                        orch.timers.stop(TIMER_T3511, true);
+                        orch.timers.start(TIMER_T3502, true);
+                    }
+                    orch
+                };
+                orch.start_deregistration_for(cause);
+                if cause == DeregistrationCause::ExplicitDeregistration {
+                    let dl = if timer == TIMER_T3346 { 3 } else { 1 };
+                    deregistration_accept_606(&mut orch, dl);
+                }
+                let end = orch.state().mm_substate();
+                assert!(
+                    matches!(
+                        end,
+                        MmSubState::Null | MmSubState::DeregisteredNormalService
+                    ),
+                    "{what}: de-registered: {end}"
+                );
+                assert!(
+                    !orch.timers().t3511.is_running() && !orch.timers().t3502.is_running(),
+                    "{what}: T3511 and T3502 stopped"
+                );
+                if timer != TIMER_T3346 {
+                    // Stopped, they do not expire.
+                    continue;
+                }
+
+                assert!(orch.timers().t3346.is_running(), "{what}: T3346 runs on");
+                let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(timer, true, 1));
+                assert!(
+                    sent_pdus_695(&outs).is_empty(),
+                    "{what}: no REGISTRATION REQUEST: {outs:?}"
+                );
+                assert_eq!(orch.state().mm_substate(), end, "{what}");
+            }
+        }
     }
 
     // TS 24.501 §5.4.3.3: the UE reuses a stored SUCI while T3519 runs and only
