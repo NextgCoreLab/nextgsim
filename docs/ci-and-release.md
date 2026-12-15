@@ -105,9 +105,9 @@ pair that nextgcore's cross-repo E2E validated:
 
 | Input | Meaning |
 |-------|---------|
-| `version` | Version to release this repo as, for example `0.2.0`. Independent of nextgcore's |
-| `validated_run_id` | The nextgcore CI run whose `validated-pair.json` authorises the release |
-| `paired_version` | The nextgcore version released alongside, recorded in the tag message |
+| `version` | Version to release this repo as: `X.Y.Z`, for example `0.2.0` (no `v`, no pre-release suffix, no leading zeros). Independent of nextgcore's |
+| `validated_run_id` | The id of a green nextgcore `ci.yml` run on `main` whose `validated-pair.json` authorises the release: the nightly, or a run dispatched on `main` |
+| `paired_version` | The nextgcore version released alongside, `X.Y.Z`, recorded in the tag message |
 | `dry_run` | Validate and print everything without committing, tagging or publishing (default `true`) |
 | `publish_only` | Release nothing, and publish the Docker Hub images of the existing tag `version` (default `false`; nextgcore #2367). `validated_run_id` and `paired_version` are not read; the form still asks for them. See [If a release run fails after its push](#if-a-release-run-fails-after-its-push) |
 
@@ -116,15 +116,43 @@ run, generates the release notes from `git log <previous release>..<sha>`
 grouped by commit prefix, bumps `[workspace.package] version` in `Cargo.toml`
 and asserts the bump, then commits, tags, pushes and runs `gh release create`.
 
+**Releases are cut from `main` only (nextgcore #2365).** Dispatch `release.yml`
+on `main` (`gh workflow run release.yml --ref main ...`, or "Use workflow from:
+main" on the Actions page); on any other branch or tag the first step refuses,
+for a release and for `publish_only` alike. The pair must come from a
+nextgcore `ci.yml` run on `main`: the scheduled nightly, or a run dispatched on
+`main`. The workflow asks GitHub, not the manifest, about that run, before it
+fetches the manifest: it must be a run of `ci.yml`, of event `schedule` or
+`workflow_dispatch`, on nextgcore's `main`, finished with conclusion `success`.
+A run dispatched on another branch also writes a manifest, and is refused.
+The manifest records the branch each repository's commit was taken from
+(`nextgcore_ref`, `nextgsim_ref`); each repository's `release.yml` checks its
+own is `main`, and the manifest's `nextgcore_sha` must be the commit the run
+ran on. A manifest written before this rule has no `nextgsim_ref`: release
+from a newer run. Only `validated-pair.json` is taken out of the artifact. A
+release from a maintenance branch is not supported.
+
+**The inputs are checked before anything else (nextgcore #2400)**, dry run or
+not: `version` and `paired_version` must be `X.Y.Z` (each number without a
+leading zero, as Cargo requires of the version the bump writes), and
+`validated_run_id` digits. A refusal does not print the value. The inputs
+reach the scripts as environment variables, never pasted into the script
+text, so a value with a quote or a `$( )` in it is refused rather than run.
+
+One run per version at a time: runs of `release.yml` for the same version (a
+release, a `publish_only` dispatch, a tag push) wait for each other rather
+than overlap. GitHub keeps one waiting run per version; a later dispatch
+replaces a waiting one.
+
 The previous release is the highest `X.Y.Z` tag in the history of the
 validated commit (nextgcore #2364). A pre-release tag such as `0.2.0-rc.1` is
 not one, and neither is a tag on another branch that the validated commit does
 not contain. With no `X.Y.Z` tag in its history the run stops.
 
 **It releases the validated commit and nothing after it (nextgcore #2350).**
-The bump is committed on the commit the run checks out: the one the dispatched
-branch was at when the run was triggered. A re-run from the Actions page keeps
-that commit; a new dispatch takes the branch's tip again. That commit must be
+The bump is committed on the commit the run checks out: the one `main` was at
+when the run was triggered. A re-run from the Actions page keeps that commit; a
+new dispatch takes `main`'s tip again. That commit must be
 exactly the nextgsim commit the manifest names. Otherwise the run fails in
 `Validate the manifest and resolve the pair`, dry run or not. When the branch
 has moved past the validated commit, the log lists the commits the E2E never
@@ -147,8 +175,10 @@ be 40 lowercase hex characters, so a branch name, `HEAD` or an abbreviated sha
 is refused, and `run_url` must be the URL of a nextgcore run, as nextgcore's
 `ci.yml` writes it. `ci.yml`'s `Release image list` job runs the step against
 throwaway repositories on every push and PR
-(`.github/test-release-validated-commit.sh`), and the steps after it the same
-way (`.github/test-release-steps.sh`).
+(`.github/test-release-validated-commit.sh`), and the other steps the same
+way (`.github/test-release-steps.sh`): the dispatch and input checks, the
+validating-run check, the manifest fetch, the release notes, the publish gate
+and `latest`.
 
 ### Docker Hub images
 
@@ -203,14 +233,20 @@ nightly has already built, plus the version bump. Only a hand-pushed tag has no 
   created. That tag is pushed with `GITHUB_TOKEN`, which starts no workflow, so
   the same run publishes it;
 - an existing tag, named as `version` in a dispatch with `publish_only`
-  (nextgcore #2367). With `dry_run: true` as well, `publish-gate` makes all its
-  checks, writes what it would publish to the summary, and the publish jobs are
-  skipped. With `dry_run: false` it publishes, exactly as a push of that tag
-  would. A tag that does not exist fails the gate's checkout.
+  (nextgcore #2367), on `main` (nextgcore #2365). With `dry_run: true` as well,
+  `publish-gate` makes all its checks, writes what it would publish to the
+  summary, and the publish jobs are skipped. With `dry_run: false` it
+  publishes, after the same checks as a push of that tag. The jobs that run
+  are `main`'s copy of `release.yml`, where a pushed tag runs its own copy. A
+  tag that does not exist fails the gate's checkout.
 
 Nothing is pushed from a PR, a branch, the nightly or a dry run. The tagged commit must also be on
 `main` (`publish-gate` checks its ancestry and fails otherwise), so only reviewed code is
-published. Recommended: a tag ruleset (Settings, Rules, Rulesets) that restricts who may create
+published. A release tag (`X.Y.Z`) must be on the version-bump commit `release.yml` creates
+for that version (#679): its subject is `chore(release): nextgsim X.Y.Z`, and its message
+names the paired nextgcore commit. A hand-pushed release tag on any other commit, another
+version's bump commit included, fails the gate. A pre-release tag may be hand-pushed, as a
+rehearsal. Recommended: a tag ruleset (Settings, Rules, Rulesets) that restricts who may create
 or move `[0-9]*` tags, since any writer can otherwise push one.
 
 **Setup.** Repository settings, Secrets and variables, Actions:
@@ -231,7 +267,15 @@ instead.
 
 **What is pushed.** Each image is `<namespace>/<image>:<version>`, built from
 the tagged commit. After every versioned push has succeeded,
-`<namespace>/<image>:latest` is moved to it. A pre-release never moves `latest`.
+`<namespace>/<image>:latest` is moved to it, when the version is the highest
+`X.Y.Z` tag on `main` (nextgcore #2399, by version order: `0.10.0` is above
+`0.9.0`). Publishing an older release again pushes its versioned images and
+leaves `latest` where it is; the gate says so in a notice. A pre-release never
+moves `latest`.
+
+If moving `latest` fails part-way, the job names the images already moved,
+marks `latest` as PARTIAL in the summary, and fails (#679). Re-running the job
+completes it; the versioned tags are already pushed.
 
 **First publish.** A pushed image name is public and cannot be cleanly
 withdrawn, so prove the setup first. Point `DOCKERHUB_NAMESPACE` at a private
@@ -269,13 +313,21 @@ from the nextgcore repo: `cd ../nextgcore/docker/rust && ./e2e.sh`.
    and merge that. `release.yml` does not edit the CHANGELOG. This comes first:
    `release.yml` releases only the commit nextgcore's CI validated, so
    everything the release contains must be on `main` before that run.
-2. A green nightly (or `ci.yml` dispatch) in nextgcore whose
+2. A green nightly (or a `ci.yml` dispatch on `main`) in nextgcore whose
    `validated-pair.json` names the tip of this repo's `main` as `nextgsim_sha`.
+   A run on any other nextgcore branch cannot authorise a release (nextgcore
+   #2365).
    Merge nothing here until the release is cut: if `main` moves, `release.yml`
    refuses and you need a new nextgcore run.
-3. Run `release.yml` with `dry_run: true`, read the output, then dispatch it
-   again with `dry_run: false` (a new dispatch, not **Re-run** on the dry run,
-   which would repeat the dry run). It bumps the version, tags `X.Y.Z` and
+3. Run `release.yml` on `main` with `dry_run: true` and read the output:
+
+   ```bash
+   gh workflow run release.yml --ref main -f version=X.Y.Z -f validated_run_id=<run id> \
+     -f paired_version=<nextgcore X.Y.Z> -f dry_run=true
+   ```
+
+   Then dispatch it again with `-f dry_run=false` (a new dispatch, not
+   **Re-run** on the dry run, which would repeat the dry run). It bumps the version, tags `X.Y.Z` and
    publishes the GitHub release.
    With the Docker Hub secrets set, the same run then pushes the images
    ([Docker Hub images](#docker-hub-images)).
@@ -323,7 +375,8 @@ is the maintainers' decision:
 
   A tag pushed by a person starts `release.yml` on that tag, and that run publishes the images
   ([Docker Hub images](#docker-hub-images)). Its gate accepts the tag
-  because the commit is on `main`. Then create the GitHub release as below.
+  because the commit is on `main` and is the bump commit for that version. Then create the
+  GitHub release as below.
 - *Undo the bump and start again.* Revert the bump commit on `main` through a pull request, get
   a green `ci.yml` run in nextgcore on the new tip, and release with that run's id. Nothing is
   tagged by hand; the price is one more CI run, and a bump and its revert in the history and
@@ -348,20 +401,23 @@ in the Actions tab, and run `pages.yml` by hand if it did not start.
 When the workflow itself pushed the tag, the images are still missing: the image jobs of the
 failed run were skipped, and a tag pushed with the workflow's token starts no run. Publish them
 with a dispatch of `release.yml` that names the tag and sets `publish_only` (nextgcore #2367).
-The tag is not deleted or pushed again. Do it first with `dry_run=true`: `publish-gate` then
-makes all its checks and writes to the job summary what it would publish. Then do it with
-`dry_run=false`:
+The tag is not deleted or pushed again. First a dry run: with `dry_run=true`, `publish-gate`
+makes all its checks and writes to the job summary what it would publish.
 
 ```bash
-gh workflow run release.yml -f version=X.Y.Z -f publish_only=true -f dry_run=true \
+gh workflow run release.yml --ref main -f version=X.Y.Z -f publish_only=true -f dry_run=true \
   -f validated_run_id=<the failed run's> -f paired_version=<the failed run's>
 ```
 
-The gate checks the tag as it checks a pushed one: its commit must be on `main`. A
+Read the summary, then run the same command again with `-f dry_run=false` in place of
+`-f dry_run=true`: that run publishes. Dispatch it on `main` (`--ref main`): on any other branch
+the gate refuses (nextgcore #2365).
+
+The gate checks the tag as it checks a pushed one: its commit must be on `main`, and a release
+tag's commit must be its own bump commit, whose message names the paired nextgcore commit. A
 `publish_only` run does not read `validated_run_id` or `paired_version`; the form asks for them
 all the same, so give the failed run's values. Publishing a version again pushes its images
-again, and for an `X.Y.Z` tag moves `latest` to it, so name only the release that is missing
-its images.
+again, and moves `latest` to it only if it is the highest release on `main` (nextgcore #2399).
 
 > Keep the honest framing: matched-sim validated (not real-peer, not
 > certified); the 6G crates are research prototypes, disabled by default.
