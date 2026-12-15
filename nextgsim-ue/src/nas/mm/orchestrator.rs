@@ -5505,7 +5505,7 @@ impl MmOrchestrator {
         // Drive the TS 24.501 §5.5.2.3.2 receive-side procedure with the current
         // registration state.
         let rm_state = self.state.rm_state();
-        let mut proc = DeregistrationProcedure::new();
+        let proc = DeregistrationProcedure::new();
         let result = match proc.receive_deregistration_request(&msg, rm_state) {
             Ok(r) => r,
             Err(e) => {
@@ -5594,7 +5594,6 @@ impl MmOrchestrator {
                  the UE's own: no initial registration (TS 24.501 §5.5.2.2.6 d))"
             );
         } else if result.re_registration_required {
-            let _ = proc.perform_local_deregistration();
             self.delete_registration_context();
             self.state
                 .switch_mm_state(MmSubState::DeregisteredNormalService);

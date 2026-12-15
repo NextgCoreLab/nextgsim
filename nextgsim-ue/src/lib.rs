@@ -83,7 +83,6 @@ pub use nas::mm::{
     MmState,
     MmSubState,
     NetworkDeregistrationResult,
-    ProcedureResult,
     RmState,
     // Service request
     ServiceAcceptResult,
@@ -95,9 +94,6 @@ pub use nas::mm::{
     T3517_CODE,
     T3517_DEFAULT_INTERVAL_SECS,
     T3517_MAX_RETRANSMISSION,
-    T3521_CODE,
-    T3521_DEFAULT_INTERVAL_SECS,
-    T3521_MAX_RETRANSMISSION,
 };
 
 // Re-export SM types
