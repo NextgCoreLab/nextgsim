@@ -23,6 +23,15 @@ nextgsim-crypto.workspace = true
 # keeping a `u8` that could drift apart. `nextgsim-rlc` depends only on
 # `nextgsim-common`, so there is no cycle.
 nextgsim-rlc.workspace = true
+# For the PDCP entity configuration a DRB-setup RRCReconfiguration states (issue
+# #615). The `PDCP-Config` this crate encodes is read from `PdcpConfig`, the
+# configuration a `drb-pdcp` build creates the gNB's and the UE's PDCP entities
+# with (without `drb-pdcp`, the default build runs no PDCP entity), so in a
+# `drb-pdcp` build the message cannot state one configuration while the entities
+# run another.
+# Of the nextgsim crates, `nextgsim-pdcp` depends only on `nextgsim-crypto`, so
+# there is no cycle.
+nextgsim-pdcp.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

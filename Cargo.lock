@@ -1950,6 +1950,7 @@ dependencies = [
  "log",
  "nextgsim-common",
  "nextgsim-crypto",
+ "nextgsim-pdcp",
  "nextgsim-rlc",
  "proptest",
  "thiserror 1.0.69",

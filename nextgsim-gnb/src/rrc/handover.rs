@@ -1118,6 +1118,7 @@ mod tests {
             &[9],
             true,
             nextgsim_rrc::procedures::rrc_reconfiguration::DrbIntegrityProtection::Disabled,
+            nextgsim_rrc::procedures::rrc_reconfiguration::DrbRlcMode::Unacknowledged,
             // With a measConfig, which is what the live `establish_drb` now sends
             // (issue #170): the distinguishing feature is `reconfigurationWithSync`,
             // and a measConfig must not be mistaken for one.

@@ -220,6 +220,7 @@ async fn the_gnbs_configured_margin_governs_the_ues_a3_reporting() {
     use nextgsim_gnb::rrc::meas::a3_meas_config_params;
     use nextgsim_rrc::procedures::rrc_reconfiguration::{
         build_drb_reconfiguration_params, encode_rrc_reconfiguration, DrbIntegrityProtection,
+        DrbRlcMode,
     };
 
     let mut config = gnb_config();
@@ -246,6 +247,8 @@ async fn the_gnbs_configured_margin_governs_the_ues_a3_reporting() {
         &[1],
         true,
         DrbIntegrityProtection::Disabled,
+        // `rlc_am_psis` is empty in this configuration, so the bearer is UM.
+        DrbRlcMode::Unacknowledged,
         a3_meas_config_params(&config),
     )
     .expect("the gNB's DRB reconfiguration must build");

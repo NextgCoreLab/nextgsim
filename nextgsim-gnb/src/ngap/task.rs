@@ -34,6 +34,8 @@ use crate::mbs_ngap::{GnbMbsSession, MbsJoinRefusal, NgapMbsManager};
 use crate::rrc::meas::a3_meas_config_params;
 use crate::rrc::system_info::sib19_params;
 use crate::rrc::transaction::RrcProcedure;
+// The RLS task's RLC mode decision, which `establish_drb` states (issue #616).
+use crate::rls::task::drb_rlc_mode;
 use nextgsim_ngap::procedures::mbs::{
     encode_multicast_session_activation_response, encode_multicast_session_deactivation_response,
     parse_multicast_group_paging, parse_multicast_session_activation_request,
@@ -1783,10 +1785,14 @@ impl NgapTask {
         // decides it (issue #44); without, it is the single bearer keyed by PSI that
         // the pre-SDAP path has always sent, byte for byte.
         let specs = self.drb_specs_for(psi, accepted_flows, drb_id, lcid, integrity_protection);
+        // The RLC mode the RLS task's entities for this session run, which the
+        // message's `rlc-Config` must state (issue #616).
+        let rlc_mode = drb_rlc_mode(&self.task_base.config, psi);
         let params = match build_multi_drb_reconfiguration_params(
             rrc_transaction_id,
             psi,
             &specs,
+            rlc_mode,
             meas_config,
         ) {
             Ok(p) => p,
@@ -7628,7 +7634,7 @@ pub(crate) mod tests {
         use nextgsim_rrc::codec::decode_rrc;
         use nextgsim_rrc::codec::generated::DL_DCCH_Message;
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
-            build_drb_reconfiguration_params, is_rrc_reconfiguration,
+            build_drb_reconfiguration_params, is_rrc_reconfiguration, DrbRlcMode,
         };
 
         // The single-DRB shape `establish_drb` used before issue #44 and still produces
@@ -7643,6 +7649,7 @@ pub(crate) mod tests {
             &[1, 9],
             true,
             DrbIntegrityProtection::Disabled,
+            DrbRlcMode::Unacknowledged,
             a3_meas_config_params(&test_config()),
         )
         .unwrap();
@@ -7740,6 +7747,285 @@ pub(crate) mod tests {
             data.radio_bearer_config.is_some(),
             "and the DRB half must survive"
         );
+    }
+
+    /// The RRCReconfiguration `establish_drb` hands the RRC task for PDU session 1,
+    /// decoded with the RRC crate's own codec: the bytes the UE receives.
+    async fn drb_setup_on_the_wire(
+        config: GnbConfig,
+        accepted_flows: &[(u8, Option<u16>)],
+        integrity_protection: DrbIntegrityProtection,
+    ) -> nextgsim_rrc::procedures::rrc_reconfiguration::RrcReconfigurationData {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        task.establish_drb(1, 1, accepted_flows, integrity_protection)
+            .await;
+        let pdu = loop {
+            match rrc_rx.try_recv() {
+                Ok(TaskMessage::Message(RrcMessage::RrcReconfiguration { pdu, .. })) => break pdu,
+                Ok(_) => continue,
+                Err(_) => panic!("establish_drb must hand an RRCReconfiguration to the RRC task"),
+            }
+        };
+        decode_rrc_reconfiguration(pdu.data()).expect("a decodable reconfiguration")
+    }
+
+    /// Issue #615: the gNB's DRB-setup RRCReconfiguration states every
+    /// `PDCP-Config` field TS 38.331 makes mandatory at DRB setup, with the values
+    /// the PDCP entity in a `drb-pdcp` build is created with (without `drb-pdcp`,
+    /// the default build runs no PDCP entity and RLC carries IP packets directly).
+    ///
+    /// `drb` is `Cond DRB`, `discardTimer` is `Cond Setup`, `pdcp-SN-SizeUL` and
+    /// `pdcp-SN-SizeDL` are `Cond Setup1` and `Cond Setup2` (TS 38.331 §6.3.2): all
+    /// mandatory "in case of DRB setup". The message used to carry `drb` only when
+    /// integrity protection was on, and then without any of the three. Asserted for
+    /// both integrity settings, and for every DRB: one without `sdap-dataplane`, two
+    /// with it (the GBR flow gets its own).
+    #[tokio::test]
+    async fn establish_drb_states_the_pdcp_config_of_the_gnbs_entity_615() {
+        use nextgsim_pdcp::{PdcpConfig, PdcpSnSize};
+        use nextgsim_rrc::codec::decode_rrc;
+        use nextgsim_rrc::codec::generated::{
+            PDCP_ConfigDrbDiscardTimer, PDCP_ConfigDrbHeaderCompression,
+            PDCP_ConfigDrbPdcp_SN_SizeDL, PDCP_ConfigDrbPdcp_SN_SizeUL, PDCP_ConfigT_Reordering,
+            RadioBearerConfig,
+        };
+
+        // The configuration the RLS task creates each DRB's PDCP entity with in a
+        // `drb-pdcp` build (`pdcp_entity_for`). The wire values asserted below are
+        // these three.
+        let entity = PdcpConfig::default();
+        assert_eq!(
+            (
+                entity.sn_size,
+                entity.discard_timer_ms,
+                entity.t_reordering_ms
+            ),
+            (PdcpSnSize::Sn12, Some(500), Some(1000)),
+            "the entity this test was written against"
+        );
+
+        for integrity in [
+            DrbIntegrityProtection::Disabled,
+            DrbIntegrityProtection::Enabled,
+        ] {
+            let data =
+                drb_setup_on_the_wire(test_config(), &[(1, None), (2, Some(1))], integrity).await;
+            let rbc: RadioBearerConfig =
+                decode_rrc(&data.radio_bearer_config.expect("a radioBearerConfig"))
+                    .expect("a decodable RadioBearerConfig");
+            let drbs = rbc.drb_to_add_mod_list.expect("a drb-ToAddModList").0;
+            assert_eq!(
+                drbs.len(),
+                if cfg!(feature = "sdap-dataplane") {
+                    2
+                } else {
+                    1
+                }
+            );
+            for drb in &drbs {
+                let id = drb.drb_identity.0;
+                let pdcp = drb
+                    .pdcp_config
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{integrity:?} DRB {id}: a pdcp-Config"));
+                let fields = pdcp.drb.as_ref().unwrap_or_else(|| {
+                    panic!("{integrity:?} DRB {id}: PDCP-Config.drb, mandatory at DRB setup")
+                });
+                assert_eq!(
+                    fields.discard_timer.as_ref().map(|t| t.0),
+                    Some(PDCP_ConfigDrbDiscardTimer::MS500),
+                    "{integrity:?} DRB {id}: discardTimer, the entity's 500 ms"
+                );
+                assert_eq!(
+                    fields.pdcp_sn_size_ul.as_ref().map(|s| s.0),
+                    Some(PDCP_ConfigDrbPdcp_SN_SizeUL::LEN12BITS),
+                    "{integrity:?} DRB {id}: pdcp-SN-SizeUL, the entity's 12-bit SN"
+                );
+                assert_eq!(
+                    fields.pdcp_sn_size_dl.as_ref().map(|s| s.0),
+                    Some(PDCP_ConfigDrbPdcp_SN_SizeDL::LEN12BITS),
+                    "{integrity:?} DRB {id}: pdcp-SN-SizeDL, the entity's 12-bit SN"
+                );
+                assert!(
+                    matches!(
+                        fields.header_compression,
+                        PDCP_ConfigDrbHeaderCompression::NotUsed(_)
+                    ),
+                    "{integrity:?} DRB {id}: no ROHC"
+                );
+                assert_eq!(
+                    pdcp.t_reordering.as_ref().map(|t| t.0),
+                    Some(PDCP_ConfigT_Reordering::MS1000),
+                    "{integrity:?} DRB {id}: t-Reordering, the entity's 1000 ms (absent \
+                     would tell the UE infinity)"
+                );
+                assert_eq!(
+                    fields.integrity_protection.is_some(),
+                    integrity == DrbIntegrityProtection::Enabled,
+                    "{integrity:?} DRB {id}: integrityProtection as decided"
+                );
+            }
+        }
+    }
+
+    /// Issue #616: every RLC bearer of the gNB's DRB-setup RRCReconfiguration is a
+    /// new DRB logical channel, so it carries `rlc-Config` and
+    /// `mac-LogicalChannelConfig` (both `Cond LCH-Setup`, TS 38.331 §6.3.2), and the
+    /// `rlc-Config` states the RLC entity the gNB's RLS task creates for that
+    /// session: UM by default, AM for a session in `rlc_am_psis`, with the SN length
+    /// and timers of `nextgsim_rlc`.
+    ///
+    /// Decoded from the bytes `establish_drb` hands the RRC task. The message used
+    /// to name only each bearer's LCID and DRB.
+    #[tokio::test]
+    async fn establish_drb_states_the_rlc_entity_and_logical_channel_616() {
+        use std::time::Duration;
+
+        use nextgsim_rlc::{
+            RlcMode, SnSize, DEFAULT_T_POLL_RETRANSMIT, DEFAULT_T_REASSEMBLY,
+            DEFAULT_T_STATUS_PROHIBIT,
+        };
+        use nextgsim_rrc::codec::decode_rrc;
+        use nextgsim_rrc::codec::generated::{
+            CellGroupConfig, LogicalChannelConfigUl_SpecificParametersBucketSizeDuration,
+            LogicalChannelConfigUl_SpecificParametersPrioritisedBitRate, PollByte, PollPDU,
+            RLC_Config, SN_FieldLengthAM, SN_FieldLengthUM, T_PollRetransmit, T_Reassembly,
+            T_StatusProhibit, UL_AM_RLCMaxRetxThreshold,
+        };
+        use nextgsim_rrc::procedures::drb_l2_config::DRB_RLC_SN_SIZE;
+
+        // The RLC entity this test was written against: the SN length the RLS task
+        // creates DRB entities with, and the `nextgsim_rlc` timer defaults.
+        assert_eq!(DRB_RLC_SN_SIZE, SnSize::Sn12);
+        assert_eq!(DEFAULT_T_REASSEMBLY, Duration::from_millis(50));
+        assert_eq!(DEFAULT_T_POLL_RETRANSMIT, Duration::from_millis(45));
+        assert_eq!(DEFAULT_T_STATUS_PROHIBIT, Duration::from_millis(10));
+
+        for (rlc_am_psis, mode) in [
+            (vec![], RlcMode::UnacknowledgedMode),
+            (vec![1], RlcMode::AcknowledgedMode),
+        ] {
+            let config = GnbConfig {
+                rlc_am_psis,
+                ..test_config()
+            };
+            // The mode the RLS task's entity for PDU session 1 runs under `config`.
+            assert_eq!(
+                RlcMode::from(drb_rlc_mode(&config, 1)),
+                mode,
+                "the RLS task's decision"
+            );
+            let data = drb_setup_on_the_wire(
+                config,
+                &[(1, None), (2, Some(1))],
+                DrbIntegrityProtection::Disabled,
+            )
+            .await;
+            let cgc: CellGroupConfig =
+                decode_rrc(&data.master_cell_group.expect("a masterCellGroup"))
+                    .expect("a decodable CellGroupConfig");
+            let bearers = cgc
+                .rlc_bearer_to_add_mod_list
+                .expect("an rlc-BearerToAddModList")
+                .0;
+            assert_eq!(
+                bearers.len(),
+                if cfg!(feature = "sdap-dataplane") {
+                    2
+                } else {
+                    1
+                }
+            );
+            for bearer in &bearers {
+                let lcid = bearer.logical_channel_identity.0;
+                match (bearer.rlc_config.as_ref(), mode) {
+                    (Some(RLC_Config::Um_Bi_Directional(um)), RlcMode::UnacknowledgedMode) => {
+                        assert_eq!(
+                            um.ul_um_rlc.sn_field_length.as_ref().map(|l| l.0),
+                            Some(SN_FieldLengthUM::SIZE12),
+                            "LCID {lcid}: UL sn-FieldLength, the entity's 12 bits"
+                        );
+                        assert_eq!(
+                            um.dl_um_rlc.sn_field_length.as_ref().map(|l| l.0),
+                            Some(SN_FieldLengthUM::SIZE12),
+                            "LCID {lcid}: DL sn-FieldLength"
+                        );
+                        assert_eq!(
+                            um.dl_um_rlc.t_reassembly.0,
+                            T_Reassembly::MS50,
+                            "LCID {lcid}: t-Reassembly, the entity's 50 ms"
+                        );
+                    }
+                    (Some(RLC_Config::Am(am)), RlcMode::AcknowledgedMode) => {
+                        let (ul, dl) = (&am.ul_am_rlc, &am.dl_am_rlc);
+                        assert_eq!(
+                            ul.sn_field_length.as_ref().map(|l| l.0),
+                            Some(SN_FieldLengthAM::SIZE12),
+                            "LCID {lcid}: UL sn-FieldLength"
+                        );
+                        assert_eq!(
+                            ul.t_poll_retransmit.0,
+                            T_PollRetransmit::MS45,
+                            "LCID {lcid}: t-PollRetransmit, the entity's 45 ms"
+                        );
+                        assert_eq!(ul.poll_pdu.0, PollPDU::P4, "LCID {lcid}: pollPDU");
+                        assert_eq!(ul.poll_byte.0, PollByte::K_B1, "LCID {lcid}: pollByte");
+                        assert_eq!(
+                            ul.max_retx_threshold.0,
+                            UL_AM_RLCMaxRetxThreshold::T32,
+                            "LCID {lcid}: maxRetxThreshold"
+                        );
+                        assert_eq!(
+                            dl.sn_field_length.as_ref().map(|l| l.0),
+                            Some(SN_FieldLengthAM::SIZE12),
+                            "LCID {lcid}: DL sn-FieldLength"
+                        );
+                        assert_eq!(
+                            dl.t_reassembly.0,
+                            T_Reassembly::MS50,
+                            "LCID {lcid}: t-Reassembly"
+                        );
+                        assert_eq!(
+                            dl.t_status_prohibit.0,
+                            T_StatusProhibit::MS10,
+                            "LCID {lcid}: t-StatusProhibit, the entity's 10 ms"
+                        );
+                    }
+                    (other, mode) => panic!(
+                        "LCID {lcid}: a {mode:?} entity must be stated as such, not {other:?}"
+                    ),
+                }
+                let ul = bearer
+                    .mac_logical_channel_config
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("LCID {lcid}: a mac-LogicalChannelConfig"))
+                    .ul_specific_parameters
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("LCID {lcid}: ul-SpecificParameters (Cond UL)"));
+                assert_eq!(ul.priority.0, 13, "LCID {lcid}: priority");
+                assert_eq!(
+                    ul.prioritised_bit_rate.0,
+                    LogicalChannelConfigUl_SpecificParametersPrioritisedBitRate::K_BPS8,
+                    "LCID {lcid}: prioritisedBitRate"
+                );
+                assert_eq!(
+                    ul.bucket_size_duration.0,
+                    LogicalChannelConfigUl_SpecificParametersBucketSizeDuration::MS100,
+                    "LCID {lcid}: bucketSizeDuration"
+                );
+                assert_eq!(
+                    ul.logical_channel_group.as_ref().map(|g| g.0),
+                    Some(3),
+                    "LCID {lcid}: logicalChannelGroup"
+                );
+                assert!(!ul.logical_channel_sr_mask.0, "LCID {lcid}");
+                assert!(!ul.logical_channel_sr_delay_timer_applied.0, "LCID {lcid}");
+            }
+        }
     }
 
     #[test]
