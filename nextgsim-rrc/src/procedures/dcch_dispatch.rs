@@ -587,6 +587,7 @@ mod tests {
             sl_config: None,
             sl_l2_relay_ue_config: None,
             sl_l2_remote_ue_config: None,
+            dedicated_nas_message_list: Vec::new(),
         })
         .expect("encode RRCReconfiguration");
         let resume = encode_rrc_resume(&fresh_rrc_resume_params(2, None).expect("resume params"))
