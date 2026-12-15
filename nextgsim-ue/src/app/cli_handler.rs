@@ -246,8 +246,8 @@ impl CliHandler {
             UeCliCommandType::Info => self.handle_info(),
             UeCliCommandType::Status => self.handle_status(rm_state, mm_state, mm_sub_state),
             UeCliCommandType::Timers => self.handle_timers(),
-            UeCliCommandType::Deregister { switch_off } => {
-                self.handle_deregister(*switch_off, rm_state, mm_state)
+            UeCliCommandType::Deregister { cause } => {
+                self.handle_deregister(*cause, rm_state, mm_state)
             }
             UeCliCommandType::PsEstablish {
                 session_type,
@@ -346,14 +346,29 @@ impl CliHandler {
     }
 
     /// Handles the `deregister` command.
+    ///
+    /// `normal` and `switch-off` need a registration to end. `disable-5g` and
+    /// `remove-sim` do not: from 5GMM-DEREGISTERED the NAS task applies them
+    /// locally, as no DEREGISTRATION REQUEST is due (#686). `disable-5g` in
+    /// 5GMM-NULL has nothing to disable.
     fn handle_deregister(
         &mut self,
-        switch_off: bool,
+        cause: DeregistrationCause,
         rm_state: RmState,
         mm_state: MmState,
     ) -> (CliCommandResult, NasAction) {
+        let local_ok = matches!(
+            cause,
+            DeregistrationCause::Disable5g | DeregistrationCause::UsimRemoval
+        );
+        if cause == DeregistrationCause::Disable5g && mm_state == MmState::Null {
+            return (
+                CliCommandResult::error("5GS services are already disabled"),
+                NasAction::None,
+            );
+        }
         // Check if UE is registered
-        if rm_state != RmState::Registered {
+        if rm_state != RmState::Registered && !local_ok {
             return (
                 CliCommandResult::error(format!(
                     "Cannot deregister: UE is not registered (current state: {rm_state})"
@@ -369,12 +384,6 @@ impl CliHandler {
                 NasAction::None,
             );
         }
-
-        let cause = if switch_off {
-            DeregistrationCause::SwitchOff
-        } else {
-            DeregistrationCause::ExplicitDeregistration
-        };
 
         (
             CliCommandResult::ok(format!("Initiating deregistration (cause: {cause})")),
@@ -794,7 +803,9 @@ mod tests {
     fn test_cli_handler_deregister_not_registered() {
         let mut handler = CliHandler::new();
         let cmd = UeCliCommand {
-            command: UeCliCommandType::Deregister { switch_off: false },
+            command: UeCliCommandType::Deregister {
+                cause: DeregistrationCause::ExplicitDeregistration,
+            },
             response_addr: None,
         };
         let (result, action) = handler.handle_command(
@@ -812,7 +823,9 @@ mod tests {
     fn test_cli_handler_deregister_success() {
         let mut handler = CliHandler::new();
         let cmd = UeCliCommand {
-            command: UeCliCommandType::Deregister { switch_off: false },
+            command: UeCliCommandType::Deregister {
+                cause: DeregistrationCause::ExplicitDeregistration,
+            },
             response_addr: None,
         };
         let (result, action) = handler.handle_command(
@@ -830,11 +843,70 @@ mod tests {
         ));
     }
 
+    /// #686 self-review: `disable-5g` and `remove-sim` reach the NAS task
+    /// from 5GMM-DEREGISTERED too (applied locally there), `normal` does not,
+    /// and `disable-5g` in 5GMM-NULL is refused.
+    ///
+    /// REVERT-VERIFIED: with every type needing a registration again this
+    /// fails at "UsimRemoval, de-registered".
+    #[test]
+    fn disable_5g_and_remove_sim_need_no_registration_686() {
+        let deregister = |cause, rm, mm| {
+            let cmd = UeCliCommand {
+                command: UeCliCommandType::Deregister { cause },
+                response_addr: None,
+            };
+            let mut handler = CliHandler::new();
+            let (result, action) =
+                handler.handle_command(&cmd, rm, mm, MmSubState::DeregisteredNormalService);
+            (result.success, action)
+        };
+        for cause in [
+            DeregistrationCause::UsimRemoval,
+            DeregistrationCause::Disable5g,
+        ] {
+            let (ok, action) = deregister(cause, RmState::Deregistered, MmState::Deregistered);
+            assert!(ok, "{cause:?}, de-registered");
+            assert!(
+                matches!(action, NasAction::Deregister { cause: c } if c == cause),
+                "{cause:?}, de-registered: {action:?}"
+            );
+            let (ok, _) = deregister(cause, RmState::Registered, MmState::Registered);
+            assert!(ok, "{cause:?}, registered");
+        }
+        let (ok, action) = deregister(
+            DeregistrationCause::UsimRemoval,
+            RmState::Deregistered,
+            MmState::Null,
+        );
+        assert!(
+            ok && matches!(action, NasAction::Deregister { .. }),
+            "remove-sim in NULL"
+        );
+        let (ok, action) = deregister(
+            DeregistrationCause::Disable5g,
+            RmState::Deregistered,
+            MmState::Null,
+        );
+        assert!(
+            !ok && matches!(action, NasAction::None),
+            "disable-5g in NULL"
+        );
+        let (ok, _) = deregister(
+            DeregistrationCause::ExplicitDeregistration,
+            RmState::Deregistered,
+            MmState::Deregistered,
+        );
+        assert!(!ok, "normal, de-registered: refused");
+    }
+
     #[test]
     fn test_cli_handler_deregister_switch_off() {
         let mut handler = CliHandler::new();
         let cmd = UeCliCommand {
-            command: UeCliCommandType::Deregister { switch_off: true },
+            command: UeCliCommandType::Deregister {
+                cause: DeregistrationCause::SwitchOff,
+            },
             response_addr: None,
         };
         let (result, action) = handler.handle_command(

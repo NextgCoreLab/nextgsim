@@ -5,7 +5,7 @@
 # Run INSIDE the nr-ue container (docker exec). Needs nr-cli in the container
 # (the images ship it when binaries/nr-cli is present at build time; otherwise
 # copy it in, as nextgcore's ue-flow-check.sh does):
-#   nr-ue-deregister [NODE] [normal|switch-off]
+#   nr-ue-deregister [NODE] [normal|switch-off|disable-5g|remove-sim]
 # NODE defaults to the first UE `nr-cli --dump` lists; the type to "normal",
 # which the AMF answers with DEREGISTRATION ACCEPT.
 #

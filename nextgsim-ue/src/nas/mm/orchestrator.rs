@@ -5195,6 +5195,36 @@ impl MmOrchestrator {
             cause,
             DeregistrationCause::SwitchOff | DeregistrationCause::UsimRemoval
         );
+        // Not registered and no registration in progress: there is no
+        // registration to end, so no DEREGISTRATION REQUEST is due (§5.5.2.2.1
+        // starts the procedure for a UE registered over the access). The cause
+        // still applies locally (#686): `disable-5g` enters 5GMM-NULL,
+        // `remove-sim` NO-SUPI and drops the USIM's data, a switch-off
+        // 5GMM-NULL. Reachable since the CLI accepts `disable-5g` and
+        // `remove-sim` from 5GMM-DEREGISTERED; before, a request went out from
+        // any state.
+        if !self.state.is_registered() && !self.timers.t3510.is_running() {
+            info!(
+                "De-registration ({cause}) from {}: no registration to end, applied locally",
+                self.state.mm_substate()
+            );
+            if cause == DeregistrationCause::ExplicitDeregistration {
+                return Vec::new();
+            }
+            // 5GS services disabled stay disabled: a USIM removed in 5GMM-NULL
+            // leaves the UE there, with the USIM unavailable.
+            let was_null = self.state.mm_substate() == MmSubState::Null;
+            self.dereg_cause = Some(cause);
+            self.end_deregistration();
+            if was_null {
+                self.state.switch_mm_state(MmSubState::Null);
+            }
+            return if cause == DeregistrationCause::UsimRemoval {
+                self.forget_removed_usim().into_iter().collect()
+            } else {
+                Vec::new()
+            };
+        }
         // A registration in progress (T3510 running) meets the de-registration
         // (#695):
         // - an initial registration is aborted, and the de-registration is
@@ -16171,6 +16201,67 @@ mod tests {
                 assert!(!orch.timers.t3519.is_running(), "{what}: T3519 not started");
             }
         }
+    }
+
+    /// #686 self-review: with no registration to end and none in progress, a
+    /// de-registration sends nothing and applies its cause locally:
+    /// `disable-5g` and a switch-off enter 5GMM-NULL, `remove-sim` NO-SUPI and
+    /// drops the USIM's 5GMM data, a normal one does nothing. 5GMM-NULL stays
+    /// 5GMM-NULL. The CLI accepts `disable-5g` and `remove-sim` from
+    /// 5GMM-DEREGISTERED; before, a DEREGISTRATION REQUEST went out from any
+    /// state.
+    ///
+    /// REVERT-VERIFIED: without the local path this fails at "Disable5g: nothing
+    /// sent"; without keeping 5GMM-NULL, at "in 5GMM-NULL: still NULL".
+    #[test]
+    fn a_deregistration_with_no_registration_applies_its_cause_locally_686() {
+        use DeregistrationCause::{Disable5g, ExplicitDeregistration, SwitchOff, UsimRemoval};
+        for (cause, end) in [
+            (Disable5g, MmSubState::Null),
+            (SwitchOff, MmSubState::Null),
+            (UsimRemoval, MmSubState::DeregisteredNoSupi),
+            (
+                ExplicitDeregistration,
+                MmSubState::DeregisteredNormalService,
+            ),
+        ] {
+            // De-registered, but still holding the 5G-GUTI and the context
+            // a normal de-registration leaves.
+            let mut orch = registered_idle_updated();
+            orch.state_mut()
+                .switch_mm_state(MmSubState::DeregisteredNormalService);
+            let outs = orch.start_deregistration_for(cause);
+            assert!(
+                !outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+                "{cause:?}: nothing sent: {outs:?}"
+            );
+            assert_eq!(orch.state().mm_substate(), end, "{cause:?}");
+            assert!(!orch.timers().t3521.is_running(), "{cause:?}: no T3521");
+            assert_eq!(orch.is_usim_invalid(), cause == UsimRemoval, "{cause:?}");
+            assert_eq!(
+                orch.stored_guti().is_none(),
+                cause == UsimRemoval,
+                "{cause:?}: the 5G-GUTI goes with the USIM only"
+            );
+        }
+
+        let mut orch = registered_idle_updated();
+        orch.start_deregistration_for(SwitchOff);
+        assert_eq!(orch.state().mm_substate(), MmSubState::Null);
+        let outs = orch.start_deregistration_for(UsimRemoval);
+        assert!(!outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))));
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::Null,
+            "in 5GMM-NULL: still NULL"
+        );
+        assert!(orch.is_usim_invalid() && orch.stored_guti().is_none());
+        orch.enable_5gs_services();
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNoSupi,
+            "enabled without a USIM: NO-SUPI"
+        );
     }
 
     /// TS 24.501 §5.5.1.2.2 (the registration sibling of #687): a REGISTRATION

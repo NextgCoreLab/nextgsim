@@ -135,7 +135,7 @@ nr-cli gnb                # interactive
 The `nr-ue` image includes `nr-cli` when `binaries/nr-cli` is present at build
 time; otherwise copy it into the container and run it there (nextgcore's
 `docker/rust/ue-flow-check.sh` does exactly this). The image also ships
-`nr-ue-deregister [NODE] [normal|switch-off]`, which runs `deregister` and waits
+`nr-ue-deregister [NODE] [normal|switch-off|disable-5g|remove-sim]`, which runs `deregister` and waits
 until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 
 ### UE commands
@@ -146,7 +146,7 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | `status` | RM, CM and MM state and the PDU sessions, as YAML |
 | `ps-list` | Same as `status` |
 | `timers` | Running NAS session-management timers |
-| `deregister [normal\|switch-off]` | UE-originated de-registration. `normal` (the default) waits for DEREGISTRATION ACCEPT; `switch-off` (also `--switch-off`, `-s`) does not. `disable-5g` and `remove-sim` are refused |
+| `deregister [normal\|switch-off\|disable-5g\|remove-sim]` | UE-originated de-registration. `normal` (the default) waits for DEREGISTRATION ACCEPT; `switch-off` (also `--switch-off`, `-s`) does not. `disable-5g` is a normal one that ends in 5GMM-NULL (`enable-5gs` leaves it); `remove-sim` is a "switch off" one that drops the USIM's 5G-GUTI, keys and stored state. Both also work when not registered, applied locally with nothing sent |
 | `ps-establish [--type\|-t <type>] [--apn\|-a <apn>] [--sst\|-s <sst>]` | Establish a PDU session (default type IPv4) |
 | `ps-release <psi>` | Release the PDU session with this PSI (1..15) |
 | `ps-release-all` | Release every PDU session |

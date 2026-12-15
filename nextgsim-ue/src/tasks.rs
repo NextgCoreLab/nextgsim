@@ -299,8 +299,9 @@ pub enum UeCliCommandType {
     Timers,
     /// Deregister from network
     Deregister {
-        /// Switch off flag
-        switch_off: bool,
+        /// The de-registration's cause: `normal`, `switch-off`,
+        /// `disable-5g` or `remove-sim` (nr-cli's types)
+        cause: crate::nas::mm::DeregistrationCause,
     },
     /// Establish PDU session
     PsEstablish {

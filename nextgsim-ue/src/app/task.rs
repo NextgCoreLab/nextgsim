@@ -456,7 +456,7 @@ impl AppTask {
 /// - `info` - Show UE information
 /// - `status` - Show UE status
 /// - `timers` - Show active timers
-/// - `deregister [normal|switch-off]` - Deregister from network (`--switch-off`/`-s` also accepted)
+/// - `deregister [normal|switch-off|disable-5g|remove-sim]` - Deregister from network (`--switch-off`/`-s` also accepted)
 /// - `ps-establish [--type <type>] [--apn <apn>] [--sst <sst>]` - Establish PDU session
 /// - `ps-release <psi>` - Release PDU session
 /// - `ps-release-all` - Release all PDU sessions
@@ -480,32 +480,34 @@ pub fn parse_ue_cli_command(input: &str) -> Result<UeCliCommandType, String> {
         "timers" => Ok(UeCliCommandType::Timers),
         "deregister" => {
             // UERANSIM's nr-cli form `deregister <type>`, plus the older flag
-            // spelling. The type is the TS 24.501 §9.11.3.20 switch-off bit:
-            // "normal" sends a de-registration the AMF answers with a
-            // DEREGISTRATION ACCEPT, "switch-off" one it does not answer.
-            let mut switch_off = None;
+            // spelling for switch-off. "normal" sends a de-registration the AMF
+            // answers with a DEREGISTRATION ACCEPT, "switch-off" one it does
+            // not answer (the TS 24.501 §9.11.3.20 switch-off bit). "disable-5g"
+            // is a normal one that ends in 5GMM-NULL (§5.5.2.2.3 a)), and
+            // "remove-sim" a "switch off" one for USIM removal (§5.5.2.1), which
+            // drops the USIM's 5GMM data (#686). Before, both were refused.
+            use crate::nas::mm::DeregistrationCause as Cause;
+            let mut cause = None;
             for &t in &tokens[1..] {
                 let this = match t.to_lowercase().as_str() {
-                    "normal" => false,
-                    "switch-off" | "--switch-off" | "-s" => true,
-                    "disable-5g" | "remove-sim" => {
-                        return Err(format!(
-                            "deregister {t} is not supported (supported: normal, switch-off)"
-                        ))
-                    }
+                    "normal" => Cause::ExplicitDeregistration,
+                    "switch-off" | "--switch-off" | "-s" => Cause::SwitchOff,
+                    "disable-5g" => Cause::Disable5g,
+                    "remove-sim" => Cause::UsimRemoval,
                     other => {
                         return Err(format!(
-                            "Unknown de-registration type: {other} (expected normal or switch-off)"
+                            "Unknown de-registration type: {other} (expected normal, \
+                             switch-off, disable-5g or remove-sim)"
                         ))
                     }
                 };
-                if switch_off.is_some_and(|s| s != this) {
+                if cause.is_some_and(|c| c != this) {
                     return Err("Conflicting de-registration types".to_string());
                 }
-                switch_off = Some(this);
+                cause = Some(this);
             }
             Ok(UeCliCommandType::Deregister {
-                switch_off: switch_off.unwrap_or(false),
+                cause: cause.unwrap_or(Cause::ExplicitDeregistration),
             })
         }
         "ps-establish" => {
@@ -674,19 +676,25 @@ mod tests {
         let cmd = parse_ue_cli_command("deregister").unwrap();
         assert!(matches!(
             cmd,
-            UeCliCommandType::Deregister { switch_off: false }
+            UeCliCommandType::Deregister {
+                cause: DeregistrationCause::ExplicitDeregistration
+            }
         ));
 
         let cmd = parse_ue_cli_command("deregister --switch-off").unwrap();
         assert!(matches!(
             cmd,
-            UeCliCommandType::Deregister { switch_off: true }
+            UeCliCommandType::Deregister {
+                cause: DeregistrationCause::SwitchOff
+            }
         ));
 
         let cmd = parse_ue_cli_command("deregister -s").unwrap();
         assert!(matches!(
             cmd,
-            UeCliCommandType::Deregister { switch_off: true }
+            UeCliCommandType::Deregister {
+                cause: DeregistrationCause::SwitchOff
+            }
         ));
     }
 
@@ -1019,14 +1027,30 @@ mod tests {
     fn deregister_takes_the_nr_cli_type_argument() {
         assert!(matches!(
             parse_ue_cli_command("deregister normal").unwrap(),
-            UeCliCommandType::Deregister { switch_off: false }
+            UeCliCommandType::Deregister {
+                cause: DeregistrationCause::ExplicitDeregistration
+            }
         ));
         assert!(matches!(
             parse_ue_cli_command("deregister switch-off").unwrap(),
-            UeCliCommandType::Deregister { switch_off: true }
+            UeCliCommandType::Deregister {
+                cause: DeregistrationCause::SwitchOff
+            }
         ));
-        assert!(parse_ue_cli_command("deregister disable-5g").is_err());
-        assert!(parse_ue_cli_command("deregister remove-sim").is_err());
+        // #686: the two nr-cli types that were refused.
+        assert!(matches!(
+            parse_ue_cli_command("deregister disable-5g").unwrap(),
+            UeCliCommandType::Deregister {
+                cause: DeregistrationCause::Disable5g
+            }
+        ));
+        assert!(matches!(
+            parse_ue_cli_command("deregister remove-sim").unwrap(),
+            UeCliCommandType::Deregister {
+                cause: DeregistrationCause::UsimRemoval
+            }
+        ));
+        assert!(parse_ue_cli_command("deregister remove-sim switch-off").is_err());
         assert!(parse_ue_cli_command("deregister bogus").is_err());
         assert!(parse_ue_cli_command("deregister normal switch-off").is_err());
     }
