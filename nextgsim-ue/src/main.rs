@@ -1442,9 +1442,17 @@ async fn process_mm_outputs(
             }
             MmOutput::RegistrationFailed(cause) => {
                 warn!("Registration failed: {:?} (#{})", cause, cause as u8);
-                plmn_selector.set_registered_plmn(None);
-                sync_registered_plmns(plmn_selector, task_base).await;
-                notify_rel18_registration(task_base, false).await;
+                // Only a reject that leaves the UE de-registered ends its
+                // registration on the PLMN. A mobility or periodic update
+                // rejected with #15, #22 or #62 keeps it in 5GMM-REGISTERED
+                // (TS 24.501 §5.5.1.3.5, #277, #667), still registered on the
+                // PLMN (#685). Before, every reject cleared the registered PLMN
+                // and told the MINT task the UE was not registered.
+                if !orch.state().is_registered() {
+                    plmn_selector.set_registered_plmn(None);
+                    sync_registered_plmns(plmn_selector, task_base).await;
+                    notify_rel18_registration(task_base, false).await;
+                }
             }
             MmOutput::AuthenticationRejected => {
                 warn!("Network rejected authentication: USIM considered invalid");
@@ -2455,6 +2463,59 @@ mod tests {
             all_ue_instance_configs(&base, 1).is_ok(),
             "one UE: no overlap"
         );
+    }
+
+    /// **#685**: a REGISTRATION REJECT that leaves the UE in 5GMM-REGISTERED (a
+    /// mobility or periodic update rejected with #15, #22 or #62, TS 24.501
+    /// §5.5.1.3.5) keeps the registered PLMN; one that leaves it
+    /// de-registered clears it. Before, every `RegistrationFailed` cleared it.
+    ///
+    /// REVERT-VERIFIED: clearing it on every `RegistrationFailed` again fails
+    /// at "still registered".
+    #[tokio::test]
+    async fn a_reject_that_keeps_the_ue_registered_keeps_the_registered_plmn_685() {
+        use nextgsim_nas::messages::mm::MmCause;
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmOutput, MmSubState, MmUeIdentity};
+        use nextgsim_ue::nas::sm::SmOrchestrator;
+        use nextgsim_ue::rrc::cell_selection::{Plmn, PlmnSelector};
+        use nextgsim_ue::TaskManager;
+
+        let config = UeConfig::default();
+        let (task_manager, _app_rx, _nas_rx, _rrc_rx, _rls_rx) =
+            TaskManager::new(config.clone(), 16);
+        let task_base = task_manager.task_base();
+        let suci = build_suci_from_config(&config).unwrap_or_default();
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config, suci));
+        let mut sm_orch = SmOrchestrator::new();
+        let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+        let mut pdu_counter = 0;
+        let plmn = Plmn::new(999, 70, false);
+        let mut plmn_selector = PlmnSelector::new(plmn);
+
+        for (state, kept) in [
+            (MmSubState::RegisteredAttemptingRegistrationUpdate, true),
+            (MmSubState::RegisteredLimitedService, true),
+            (MmSubState::DeregisteredLimitedService, false),
+        ] {
+            plmn_selector.set_registered_plmn(Some(plmn));
+            orch.state_mut().switch_mm_state(state);
+            process_mm_outputs(
+                vec![MmOutput::RegistrationFailed(MmCause::Congestion)],
+                &mut orch,
+                &mut sm_orch,
+                &[],
+                &mut plmn_selector,
+                &task_base,
+                &tun_tx,
+                &mut pdu_counter,
+            )
+            .await;
+            assert_eq!(
+                plmn_selector.registered_plmn().is_some(),
+                kept,
+                "{state}: still registered on the PLMN only while 5GMM-REGISTERED"
+            );
+        }
     }
 
     use clap::CommandFactory;
