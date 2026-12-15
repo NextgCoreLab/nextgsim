@@ -123,8 +123,7 @@ use nextgsim_ngap::procedures::handover::{
     UserLocationInfoNr as HandoverUserLocationInfoNr,
 };
 use nextgsim_ngap::procedures::initial_context_setup::{
-    decode_initial_context_setup_request, encode_initial_context_setup_failure,
-    encode_initial_context_setup_response, InitialContextSetupFailureParams,
+    decode_initial_context_setup_request, encode_initial_context_setup_response,
     InitialContextSetupResponseParams,
 };
 use nextgsim_ngap::procedures::initial_ue_message::{FiveGSTmsi, NrCgi, Tai, UserLocationInfoNr};
@@ -1487,7 +1486,6 @@ impl NgapTask {
         // the first PDU session this way during registration+PDU, so the N3
         // tunnel must be established here, not only on the dedicated PDU Session
         // Resource Setup procedure.
-        let carried_sessions = ics_req.pdu_session_setup_list.len();
         let gnb_ip = self
             .task_base
             .config
@@ -1502,28 +1500,22 @@ impl NgapTask {
             }
         }
 
-        // If the ICS Request carried PDU sessions but none could be set up,
-        // answer with InitialContextSetupFailure (TS 38.413 §8.3.1.4) instead of
-        // a bare success.
-        if carried_sessions > 0 && cxt_res_items.is_empty() {
+        // The NG UE context is established (above: state, AS security, the
+        // NAS-PDU passed to the UE), so this is a successful operation even when
+        // none of the carried PDU sessions could be set up: TS 38.413 §8.3.1.2,
+        // an INITIAL CONTEXT SETUP RESPONSE that reports each failed session, with
+        // its cause, in the PDU Session Resource Failed to Setup List (#670).
+        // INITIAL CONTEXT SETUP FAILURE is for an NG-RAN node "not able to
+        // establish an NG UE context" (§8.3.1.3); on it the AMF "may consider that
+        // the NAS PDU ... was not delivered", which here it was. This used to
+        // answer FAILURE whenever every session failed, citing §8.3.1.4 (the
+        // abnormal conditions).
+        if !cxt_failed_items.is_empty() && cxt_res_items.is_empty() {
             warn!(
-                "ICS carried {} PDU session(s) but none set up; sending InitialContextSetupFailure",
-                carried_sessions
+                "ICS carried {} PDU session(s) and none could be set up; reported as \
+                 failed in the Initial Context Setup Response",
+                cxt_failed_items.len()
             );
-            let fail_params = InitialContextSetupFailureParams {
-                amf_ue_ngap_id: ics_req.amf_ue_ngap_id,
-                ran_ue_ngap_id: ics_req.ran_ue_ngap_id,
-                cause: NgSetupFailureCause::RadioNetwork(
-                    RadioNetworkCause::RadioResourcesNotAvailable,
-                ),
-            };
-            match encode_initial_context_setup_failure(&fail_params) {
-                Ok(bytes) => {
-                    let _ = self.send_ngap_ue_associated(amf_id, stream, bytes).await;
-                }
-                Err(e) => error!("Failed to encode InitialContextSetupFailure: {}", e),
-            }
-            return;
         }
 
         // Send Initial Context Setup Response (with the CxtRes / FailedToSetup
@@ -16186,6 +16178,90 @@ pub(crate) mod tests {
 
     async fn ran_id(task: &NgapTask, ue_id: i32) -> u32 {
         task.find_ue_context(ue_id).expect("ue").ran_ue_ngap_id as u32
+    }
+
+    /// **#670**, TS 38.413 §8.3.1.2: an INITIAL CONTEXT SETUP REQUEST whose PDU
+    /// sessions all fail still establishes the NG UE context, so the answer is an
+    /// INITIAL CONTEXT SETUP RESPONSE with every session, and its unsuccessful
+    /// transfer, in the PDU Session Resource Failed to Setup List -- not an
+    /// INITIAL CONTEXT SETUP FAILURE (§8.3.1.3, for a context that cannot be
+    /// established, on which the AMF "may consider that the NAS PDU ... was not
+    /// delivered"). The NAS-PDU did go to the UE.
+    #[tokio::test]
+    async fn an_ics_whose_sessions_all_fail_is_answered_with_a_response_670() {
+        use nextgsim_ngap::codec::generated::*;
+        use nextgsim_ngap::procedures::transfer::decode_setup_unsuccessful_transfer;
+        let (mut task, mut rrc_rx, _gtp, mut sctp_rx) = task_with_sctp(1).await;
+        let ran = ran_id(&task, 1).await;
+        let nas = vec![0x7E, 0x02, 0x11, 0x22, 0x33, 0x44, 0x01, 0x7E, 0x00, 0x42];
+        let mut ics = racs_ics(ran, Some(vec![1]), None);
+        ics.nas_pdu = Some(nas.clone());
+        // Two sessions whose transfer does not decode: both fail
+        // (transfer-syntax-error).
+        ics.pdu_session_setup_list = [3, 4]
+            .into_iter()
+            .map(|psi| {
+                let mut item = setup_item_with_policy(psi, None);
+                item.transfer = vec![0xFF];
+                item
+            })
+            .collect();
+        task.handle_initial_context_setup_request(1, 1, ics).await;
+
+        let mut nas_sent = Vec::new();
+        while let Ok(TaskMessage::Message(m)) = rrc_rx.try_recv() {
+            if let RrcMessage::NasDelivery { pdu, .. } = m {
+                nas_sent.push(pdu.data().to_vec());
+            }
+        }
+        assert_eq!(nas_sent, vec![nas], "the NAS-PDU went to the UE");
+
+        let answers: Vec<NGAP_PDU> = drain_sctp(&mut sctp_rx)
+            .iter()
+            .filter_map(|b| decode_ngap_pdu(b).ok())
+            .filter(|p| {
+                matches!(
+                    p,
+                    NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+                        value: SuccessfulOutcomeValue::Id_InitialContextSetup(_),
+                        ..
+                    }) | NGAP_PDU::UnsuccessfulOutcome(UnsuccessfulOutcome {
+                        value: UnsuccessfulOutcomeValue::Id_InitialContextSetup(_),
+                        ..
+                    })
+                )
+            })
+            .collect();
+        assert_eq!(answers.len(), 1, "one answer to the ICS");
+        let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+            value: SuccessfulOutcomeValue::Id_InitialContextSetup(response),
+            ..
+        }) = &answers[0]
+        else {
+            panic!(
+                "an INITIAL CONTEXT SETUP RESPONSE, not a FAILURE: {:?}",
+                answers[0]
+            );
+        };
+        let mut failed = Vec::new();
+        let mut set_up = false;
+        for ie in &response.protocol_i_es.0 {
+            match &ie.value {
+                InitialContextSetupResponseProtocolIEs_EntryValue::Id_PDUSessionResourceFailedToSetupListCxtRes(list) => {
+                    for item in &list.0 {
+                        assert!(decode_setup_unsuccessful_transfer(
+                            &item.pdu_session_resource_setup_unsuccessful_transfer.0
+                        )
+                        .is_ok());
+                        failed.push(item.pdu_session_id.0);
+                    }
+                }
+                InitialContextSetupResponseProtocolIEs_EntryValue::Id_PDUSessionResourceSetupListCxtRes(_) => set_up = true,
+                _ => {}
+            }
+        }
+        assert_eq!(failed, vec![3, 4], "every session in the failed list");
+        assert!(!set_up, "no Setup List: nothing was set up");
     }
 
     /// TS 38.413 §8.3.1.2 + §8.14.3: an ICS carrying only an ID the gNB has never
