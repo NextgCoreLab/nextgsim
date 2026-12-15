@@ -1086,10 +1086,9 @@ impl MmOrchestrator {
             // from (#686).
             Ok(Some(snapshot)) if snapshot.supi.as_deref() != Some(orch.identity.supi.as_str()) => {
                 warn!(
-                    "stored 5GMM state at {} belongs to another USIM (SUPI {:?}): deleted, \
+                    "stored 5GMM state at {} belongs to another USIM, or names none: deleted, \
                      registering with SUCI (TS 24.501 Annex C.1)",
-                    path.display(),
-                    snapshot.supi
+                    path.display()
                 );
                 if let Err(e) = UeStateSnapshot::remove(path) {
                     warn!("could not delete {}: {e}", path.display());
@@ -7041,6 +7040,30 @@ mod tests {
             orch.state().mm_substate(),
             MmSubState::RegisteredInitiated,
             "and the REGISTRATION REQUEST goes"
+        );
+
+        // §5.3.9: a T3346 that survived the switch-off holds the
+        // registration back, and its expiry sends it.
+        let mut orch = switched_off();
+        orch.set_serving_tai(TAI_IN_LIST);
+        orch.timers.start(TIMER_T3346, true);
+        orch.enable_5gs_services();
+        assert!(
+            orch.start_registration(RegistrationType::InitialRegistration)
+                .is_empty(),
+            "T3346 running: deferred"
+        );
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredAttemptingRegistration
+        );
+        orch.timers.stop(TIMER_T3346, true);
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3346, true, 1));
+        first_sent_pdu(&outs);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredInitiated,
+            "T3346 expiry: the REGISTRATION REQUEST goes"
         );
 
         let mut registered = registered_idle_updated();

@@ -2345,7 +2345,35 @@ fn all_ue_instance_configs(base: &UeConfig, num_ue: u32) -> Result<Vec<Vec<UeCon
             );
         }
     }
-    Ok(all)
+    Ok(per_instance_state_files(all))
+}
+
+/// Give each UE instance its own `state_file` when one configuration runs
+/// several (`--num-ue`, or MINT secondaries): `<stem>-<supi>.<ext>` beside the
+/// configured path. TS 24.501 Annex C.1 binds the stored parameters to the
+/// SUPI, and since #686 a UE deletes a file stored for another SUPI. With one
+/// shared path, the instances wrote over each other's 5G-GUTI and keys on
+/// shutdown, restored one subscriber's into all of them before #686, and
+/// deleted each other's file on start after it. A single instance keeps the
+/// configured path, so an existing file is still found.
+fn per_instance_state_files(mut all: Vec<Vec<UeConfig>>) -> Vec<Vec<UeConfig>> {
+    if all.iter().map(Vec::len).sum::<usize>() < 2 {
+        return all;
+    }
+    for config in all.iter_mut().flatten() {
+        let (Some(path), Some(supi)) = (config.state_file.as_ref(), config.supi.as_ref()) else {
+            continue;
+        };
+        let stem = path
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        let name = match path.extension() {
+            Some(ext) => format!("{stem}-{supi}.{}", ext.to_string_lossy()),
+            None => format!("{stem}-{supi}"),
+        };
+        config.state_file = Some(path.with_file_name(name));
+    }
+    all
 }
 
 fn increment_imsi(imsi: &str, offset: u64) -> Result<String> {
@@ -2508,6 +2536,56 @@ mod tests {
         assert!(
             all_ue_instance_configs(&base, 1).is_ok(),
             "one UE: no overlap"
+        );
+    }
+
+    /// #686 self-review: one configuration running several UE instances gives
+    /// each its own state file, named for its SUPI; one instance keeps the
+    /// configured path. A shared file was written by every instance, and since
+    /// #686 deleted by every instance whose SUPI it did not carry.
+    ///
+    /// REVERT-VERIFIED: returning `all` unchanged fails at "one file per
+    /// SUPI".
+    #[test]
+    fn several_ue_instances_get_a_state_file_each_686() {
+        let mut base = UeConfig {
+            supi: Some(nextgsim_common::Supi::imsi("999700000000001".to_string())),
+            state_file: Some(std::path::PathBuf::from("/var/lib/nr-ue/state.json")),
+            ..UeConfig::default()
+        };
+        let files = |all: Vec<Vec<UeConfig>>| -> Vec<std::path::PathBuf> {
+            all.into_iter()
+                .flatten()
+                .map(|c| c.state_file.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            files(all_ue_instance_configs(&base, 1).unwrap()),
+            [std::path::PathBuf::from("/var/lib/nr-ue/state.json")],
+            "one instance: the configured path"
+        );
+        assert_eq!(
+            files(all_ue_instance_configs(&base, 2).unwrap()),
+            [
+                std::path::PathBuf::from("/var/lib/nr-ue/state-imsi-999700000000001.json"),
+                std::path::PathBuf::from("/var/lib/nr-ue/state-imsi-999700000000002.json"),
+            ],
+            "one file per SUPI"
+        );
+        base.state_file = Some(std::path::PathBuf::from("ue-state"));
+        assert_eq!(
+            files(all_ue_instance_configs(&base, 2).unwrap())[1],
+            std::path::PathBuf::from("ue-state-imsi-999700000000002"),
+            "no extension"
+        );
+        base.state_file = None;
+        assert!(
+            all_ue_instance_configs(&base, 2)
+                .unwrap()
+                .iter()
+                .flatten()
+                .all(|c| c.state_file.is_none()),
+            "no state file: none made up"
         );
     }
 
