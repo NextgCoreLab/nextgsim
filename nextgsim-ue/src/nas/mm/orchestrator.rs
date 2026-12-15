@@ -5199,7 +5199,8 @@ impl MmOrchestrator {
         //   completion of the registration procedure for mobility and periodic
         //   registration update", as a TAI change does it (#610).
         // Both clauses have the request carry the REGISTRATION REQUEST's
-        // identity: the 5G-GUTI, else the SUCI, chosen below by the same rule.
+        // identity: the 5G-GUTI, else the SUCI, which §5.5.2.2.1 b) reuses
+        // while T3519 runs ([`Self::deregistration_identity`], #687).
         // Before, T3510 ran on: its expiry moved the UE out of 5GMM-NULL,
         // NO-SUPI or DEREGISTERED-INITIATED, into 5GMM-REGISTERED for an update,
         // and the retry it scheduled registered the switched-off UE again.
@@ -5232,14 +5233,7 @@ impl MmOrchestrator {
                 NasSwitchOff::NormalDeRegistration
             },
         );
-        let mobile_identity = if let Some(ref guti) = self.stored_guti {
-            guti.clone()
-        } else {
-            // §5.5.2.2.2: store the SUCI and arm T3519 under the same rule.
-            let suci = self.identity.suci.clone();
-            self.store_suci_and_arm_t3519(suci.clone());
-            Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci)
-        };
+        let mobile_identity = self.deregistration_identity(cause);
         let req = DeregistrationRequestUeOriginating::new(
             dereg_type,
             self.sec.nas_ksi(),
@@ -5282,6 +5276,33 @@ impl MmOrchestrator {
             outs.extend(self.forget_removed_usim());
         }
         outs
+    }
+
+    /// The 5GS mobile identity of a DEREGISTRATION REQUEST for `cause`, by
+    /// TS 24.501 §5.5.2.2.1 (#687): the valid 5G-GUTI; without one, the SUCI:
+    /// - a) T3519 not running and the de-registration not due to USIM
+    ///   removal: a fresh SUCI, stored, with T3519 started;
+    /// - b) T3519 running: the stored SUCI, with T3519 left running;
+    ///
+    /// and with neither a 5G-GUTI nor a valid SUCI, the PEI (here the
+    /// IMEISV, TS 23.003 §6.4): a USIM removal with T3519 not running, or a
+    /// UE without a valid USIM, such as one registered for emergency services
+    /// with the PEI (NOTE 2). Before, every cause sent `identity.suci`, stored
+    /// it and restarted T3519, whether or not T3519 ran (and the comment
+    /// cited §5.5.2.2.2).
+    fn deregistration_identity(&mut self, cause: DeregistrationCause) -> Ie5gsMobileIdentity {
+        if let Some(ref guti) = self.stored_guti {
+            return guti.clone();
+        }
+        if let Some(suci) = self.stored_suci_while_t3519_running() {
+            return Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci);
+        }
+        if cause != DeregistrationCause::UsimRemoval && !self.usim_invalid {
+            let suci = self.identity.suci.clone();
+            self.store_suci_and_arm_t3519(suci.clone());
+            return Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci);
+        }
+        build_imeisv_identity(&self.identity.imei_sv)
     }
 
     /// Protect a DEREGISTRATION REQUEST (UE originating) for sending now (#600).
@@ -15983,6 +16004,144 @@ mod tests {
         )
         .encode(&mut req);
         req
+    }
+
+    /// **#687**, TS 24.501 §5.5.2.2.1: a DEREGISTRATION REQUEST from a UE
+    /// without a valid 5G-GUTI carries, decoded off the PDU sent:
+    /// - a) T3519 not running, not a USIM removal: a fresh SUCI, stored, with
+    ///   T3519 started;
+    /// - b) T3519 running: the stored SUCI, for a USIM removal too, with
+    ///   T3519 not restarted and the stored SUCI kept;
+    /// - a USIM removal with T3519 not running, or a UE without a valid USIM:
+    ///   the PEI, with no SUCI stored and T3519 not started.
+    ///
+    /// Before, every case sent `identity.suci`, stored it and restarted T3519.
+    ///
+    /// REVERT-VERIFIED: with the stored SUCI not reused this fails at
+    /// "ExplicitDeregistration, T3519 running: the identity"; reused but with
+    /// T3519 restarted, at "ExplicitDeregistration, T3519 running: T3519 not
+    /// restarted"; with the PEI
+    /// fallback off, at "UsimRemoval, T3519 not running: the identity"; with a
+    /// fresh SUCI for a USIM removal, at the same; with `usim_invalid` not
+    /// checked, at "ExplicitDeregistration, no valid USIM: the identity".
+    #[test]
+    fn a_deregistration_without_a_guti_follows_the_t3519_suci_rules_687() {
+        use DeregistrationCause::{ExplicitDeregistration, SwitchOff, UsimRemoval};
+        const STORED: [u8; 12] = [
+            0x01, 0x09, 0xF9, 0x07, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99,
+        ];
+        // DEFAULT_IMEISV "4370816125816151": type IMEISV (0b101), even.
+        const PEI: [u8; 9] = [0x45, 0x73, 0x80, 0x61, 0x21, 0x85, 0x61, 0x51, 0xF1];
+        let suci = test_identity().suci;
+        // (cause, T3519 running with STORED, USIM valid, identity, stored after)
+        type Case<'a> = (
+            DeregistrationCause,
+            bool,
+            bool,
+            MobileIdentityType,
+            Option<&'a [u8]>,
+        );
+        let cases: [Case; 7] = [
+            (
+                ExplicitDeregistration,
+                false,
+                true,
+                MobileIdentityType::Suci,
+                Some(&suci),
+            ),
+            (
+                SwitchOff,
+                false,
+                true,
+                MobileIdentityType::Suci,
+                Some(&suci),
+            ),
+            (
+                ExplicitDeregistration,
+                true,
+                true,
+                MobileIdentityType::Suci,
+                Some(&STORED),
+            ),
+            (UsimRemoval, true, true, MobileIdentityType::Suci, None),
+            (UsimRemoval, false, true, MobileIdentityType::ImeiSv, None),
+            (
+                ExplicitDeregistration,
+                false,
+                false,
+                MobileIdentityType::ImeiSv,
+                None,
+            ),
+            (
+                ExplicitDeregistration,
+                true,
+                false,
+                MobileIdentityType::Suci,
+                Some(&STORED),
+            ),
+        ];
+        for (cause, t3519, usim, identity_type, stored_after) in cases {
+            let what = format!(
+                "{cause:?}, {}",
+                match (t3519, usim) {
+                    (false, false) => "no valid USIM",
+                    (true, false) => "no valid USIM, T3519 running",
+                    (true, true) => "T3519 running",
+                    (false, true) => "T3519 not running",
+                }
+            );
+            let mut orch = establish_security_context();
+            let acc = protect_downlink(&orch, &build_registration_accept_pdu(false), 1);
+            orch.handle_downlink(&acc);
+            assert!(
+                orch.stored_guti().is_none(),
+                "{what}: precondition: no 5G-GUTI"
+            );
+            orch.timers.stop(TIMER_T3519, true);
+            orch.stored_suci = None;
+            if t3519 {
+                orch.store_suci_and_arm_t3519(STORED.to_vec());
+                // Its interval spent: a restart would show in `remaining`.
+                orch.timers.t3519.run_out_for_test();
+            }
+            orch.usim_invalid = !usim;
+            let count = *orch.security_context().uplink_count();
+            let sec = orch.security_context().clone();
+
+            let outs = orch.start_deregistration_for(cause);
+
+            let (_, plain) = opened_uplink_under(&sec, first_sent_pdu(&outs), count);
+            let req = DeregistrationRequestUeOriginating::decode(&mut &plain[3..])
+                .expect("a DEREGISTRATION REQUEST");
+            let expected: &[u8] = match identity_type {
+                MobileIdentityType::ImeiSv => &PEI,
+                _ if t3519 => &STORED,
+                _ => &suci,
+            };
+            assert_eq!(
+                (
+                    req.mobile_identity.identity_type,
+                    req.mobile_identity.data.as_slice()
+                ),
+                (identity_type, expected),
+                "{what}: the identity"
+            );
+            assert_eq!(
+                orch.stored_suci.as_deref(),
+                stored_after,
+                "{what}: the stored SUCI"
+            );
+            if t3519 && cause != UsimRemoval {
+                assert_eq!(
+                    orch.timers.t3519.remaining(),
+                    0,
+                    "{what}: T3519 not restarted"
+                );
+            }
+            if !t3519 && identity_type == MobileIdentityType::ImeiSv {
+                assert!(!orch.timers.t3519.is_running(), "{what}: T3519 not started");
+            }
+        }
     }
 
     /// **#610**, TS 24.501 §5.5.2.2.2: on the DEREGISTRATION ACCEPT the UE stops
