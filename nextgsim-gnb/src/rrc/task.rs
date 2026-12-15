@@ -31,7 +31,8 @@ use nextgsim_rrc::procedures::paging_occasion::{
     self, paging_occasion, ue_id_from_s_tmsi, PagingCycleConfig,
 };
 use nextgsim_rrc::procedures::rrc_reconfiguration::{
-    decode_rrc_reconfiguration, encode_rrc_reconfiguration, RrcReconfigurationParams,
+    encode_rrc_reconfiguration, read_dedicated_nas_message_list, RrcReconfigurationError,
+    RrcReconfigurationParams,
 };
 use nextgsim_rrc::procedures::rrc_reestablishment::{
     decode_rrc_reestablishment_request, phys_cell_id_from_nci, RrcReestablishmentRequestData,
@@ -2285,6 +2286,35 @@ impl RrcTask {
     // `dedicatedNAS-Message`, so the slice -- which would have mangled any
     // conformant peer's NAS -- is gone (issue #151).
 
+    /// Passes on the NAS PDUs of an RRCReconfiguration refused before AS security
+    /// (nextgsim #627), each in a DLInformationTransfer, in the order listed, as
+    /// they went before they rode the reconfiguration: TS 38.413 §8.2.2.2 has the
+    /// NG-RAN node "pass it to the UE" whatever happens to the bearers.
+    ///
+    /// Only the `dedicatedNAS-MessageList` is read, so what can be delivered is
+    /// not lost to the parse of some other field. When the list cannot be read
+    /// at all (the bytes do not decode), nothing can be passed on: that is
+    /// logged, with the UE and the codec error and no key material, and
+    /// returned. Returns how many NAS PDUs were passed on.
+    async fn pass_on_refused_reconfigurations_nas_pdus(
+        &mut self,
+        ue_id: i32,
+        pdu: &[u8],
+    ) -> Result<usize, RrcReconfigurationError> {
+        let nas_pdus = read_dedicated_nas_message_list(pdu).inspect_err(|e| {
+            warn!(
+                "UE {ue_id}: the refused RRCReconfiguration does not decode, so \
+                 the NAS PDUs it may carry cannot be passed to the UE: {e}"
+            );
+        })?;
+        let passed = nas_pdus.len();
+        for nas in nas_pdus {
+            self.handle_nas_delivery(ue_id, OctetString::from(nas))
+                .await;
+        }
+        Ok(passed)
+    }
+
     /// Deliver a NAS PDU to the UE in a DLInformationTransfer.
     ///
     /// Public because it is a real message-handler entry point the in-process
@@ -3942,17 +3972,14 @@ impl Task for RrcTask {
                                          security is not activated, so user data would \
                                          cross the radio unprotected (TS 33.501 §6.6.1)"
                                     );
-                                    // The NAS-PDUs it carried still go, each in a
-                                    // DLInformationTransfer, as they did before
-                                    // they rode the reconfiguration (#627): TS
-                                    // 38.413 §8.2.2.2 "shall pass it to the UE".
-                                    for nas in decode_rrc_reconfiguration(pdu.data())
-                                        .map(|r| r.dedicated_nas_message_list)
-                                        .unwrap_or_default()
-                                    {
-                                        self.handle_nas_delivery(ue_id, OctetString::from(nas))
-                                            .await;
-                                    }
+                                    // The NAS-PDUs it carried still go (#627).
+                                    // An unreadable list is logged inside.
+                                    let _ = self
+                                        .pass_on_refused_reconfigurations_nas_pdus(
+                                            ue_id,
+                                            pdu.data(),
+                                        )
+                                        .await;
                                     continue;
                                 }
                                 // TS 38.331 §5.3.5.6: deliver the RRCReconfiguration
@@ -6949,6 +6976,42 @@ mod tests {
             })
             .collect();
         assert_eq!(nas, vec![nas_a, nas_b], "each NAS PDU, in order");
+    }
+
+    /// #627 round 2: a refused reconfiguration whose NAS-PDU list cannot be read
+    /// is not taken as one with no NAS PDUs: the gate says so (an error, logged as
+    /// a warning) and sends nothing in their place. A readable one passes on each
+    /// of its PDUs. Before, a decode error gave an empty list, silently.
+    #[test]
+    fn a_refused_reconfiguration_that_does_not_decode_is_reported_627() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::build_drb_release_reconfiguration_params;
+
+        let mut params = build_drb_release_reconfiguration_params(0, &[(1, 4)]).expect("build");
+        params.dedicated_nas_message_list = vec![vec![0x2E, 0x01, 0x01, 0xD3, 0x24]];
+        let good = encode_rrc_reconfiguration(&params).expect("encode");
+        let truncated = &good[..2];
+
+        let (mut task, _ngap_rx, mut rls_rx) = rrc_task_with_connected_ue(as_security_config(), 7);
+        run_async(async {
+            assert!(
+                task.pass_on_refused_reconfigurations_nas_pdus(7, truncated)
+                    .await
+                    .is_err(),
+                "an unreadable list is reported, not taken as empty"
+            );
+            assert!(
+                try_take_downlink_rrc(&mut rls_rx, 7).is_none(),
+                "nothing goes in its place"
+            );
+            assert_eq!(
+                task.pass_on_refused_reconfigurations_nas_pdus(7, &good)
+                    .await
+                    .expect("readable"),
+                1,
+                "control: a readable list's PDU is passed on"
+            );
+            assert!(try_take_downlink_rrc(&mut rls_rx, 7).is_some());
+        });
     }
 
     // ========================================================================

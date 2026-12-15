@@ -4166,6 +4166,16 @@ impl RrcTask {
         // layers in the same order as listed" (#627), after the radio bearer
         // configuration above. A PDU SESSION RELEASE COMMAND that rides a DRB
         // release so reaches the NAS behind the release's user-plane indication.
+        //
+        // That order opens a short window in the NAS, mandated by §5.3.5.3 and not
+        // a defect: between `UserPlaneIndication(psi, false)` and the release
+        // command, `on_user_plane_indication` marks the still-active session's
+        // user plane down (`up_down`), so uplink for that PSI arriving in the gap
+        // makes `uplink_pending` start a connected-mode SERVICE REQUEST naming a
+        // session that is being released. The release command clears the bit
+        // right after (`on_pdu_session_released`). Any UE that follows §5.3.5.3
+        // has the same window; a stray SERVICE REQUEST after a release in a log is
+        // this, not a regression (#627).
         for nas in &reconfiguration.dedicated_nas_message_list {
             self.forward_nas_to_nas_task(OctetString::from_slice(nas))
                 .await;
