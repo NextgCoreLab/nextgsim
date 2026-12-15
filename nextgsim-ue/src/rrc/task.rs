@@ -7527,6 +7527,7 @@ mod tests {
                 lcid,
                 qfis: vec![qfi],
                 default_drb,
+                sdap_header: true,
                 integrity_protection: DrbIntegrityProtection::Enabled,
             };
             let reconfig = encode_rrc_reconfiguration(

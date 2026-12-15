@@ -175,6 +175,7 @@ mod tests {
                 lcid: 4,
                 qfis: vec![1],
                 default_drb: true,
+                sdap_header: true,
                 integrity_protection: DrbIntegrityProtection::Disabled,
             },
             DrbSpec {
@@ -182,6 +183,7 @@ mod tests {
                 lcid: 20,
                 qfis: vec![2],
                 default_drb: false,
+                sdap_header: true,
                 integrity_protection: DrbIntegrityProtection::Disabled,
             },
         ];

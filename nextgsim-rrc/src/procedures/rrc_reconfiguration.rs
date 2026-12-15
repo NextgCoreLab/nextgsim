@@ -733,6 +733,7 @@ pub fn build_drb_radio_bearer_config(
         drb_id,
         qfis,
         default_drb,
+        true,
         integrity_protection,
     )?;
     Ok(RadioBearerConfig {
@@ -757,8 +758,18 @@ fn build_drb_to_add_mod(
     drb_id: u8,
     qfis: &[u8],
     default_drb: bool,
+    sdap_header: bool,
     integrity_protection: DrbIntegrityProtection,
 ) -> Result<DRB_ToAddMod, RrcReconfigurationError> {
+    // TS 38.331 §6.3.2 SDAP-Config, sdap-HeaderUL: "The network sets this field to
+    // present if the field defaultDRB is set to true" (TS 37.324 §5.2.1 NOTE 2:
+    // "Default DRB is always configured with UL SDAP header"). Nextgsim #696.
+    if default_drb && !sdap_header {
+        return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+            "DRB {drb_id} is the default DRB, so its sdap-HeaderUL must be present \
+             (TS 38.331 SDAP-Config)"
+        )));
+    }
     let mapped_qo_s_flows_to_add = if qfis.is_empty() {
         None
     } else {
@@ -769,8 +780,18 @@ fn build_drb_to_add_mod(
 
     let sdap_config = SDAP_Config {
         pdu_session: PDU_SessionID(pdu_session_id),
-        sdap_header_dl: SDAP_ConfigSdap_HeaderDL(SDAP_ConfigSdap_HeaderDL::PRESENT),
-        sdap_header_ul: SDAP_ConfigSdap_HeaderUL(SDAP_ConfigSdap_HeaderUL::PRESENT),
+        // Present exactly when the SDAP sublayer of both ends puts the one-octet
+        // header on the wire (TS 37.324 §5.2.1, §5.2.2, §6.2.2; nextgsim #696).
+        sdap_header_dl: SDAP_ConfigSdap_HeaderDL(if sdap_header {
+            SDAP_ConfigSdap_HeaderDL::PRESENT
+        } else {
+            SDAP_ConfigSdap_HeaderDL::ABSENT
+        }),
+        sdap_header_ul: SDAP_ConfigSdap_HeaderUL(if sdap_header {
+            SDAP_ConfigSdap_HeaderUL::PRESENT
+        } else {
+            SDAP_ConfigSdap_HeaderUL::ABSENT
+        }),
         default_drb: SDAP_ConfigDefaultDRB(default_drb),
         mapped_qo_s_flows_to_add,
         mapped_qo_s_flows_to_release: None,
@@ -814,14 +835,23 @@ pub struct DrbSpec {
     /// Every QFI mapped to this DRB (`mappedQoS-FlowsToAdd`). When empty the field
     /// is omitted, because the ASN.1 SEQUENCE-OF has a lower bound of 1.
     pub qfis: Vec<u8>,
-    /// `defaultDRB`: the bearer an unmapped flow falls to (§5.3.1).
+    /// `defaultDRB`: the bearer an unmapped flow falls to (TS 37.324 §5.2.1).
     ///
-    /// Exactly one DRB of a session should set it. Not enforced here — the builder
-    /// states what it is given — but
-    /// [`build_multi_drb_radio_bearer_config`] refuses a list with none or several,
-    /// because a session with two default DRBs has no defined behaviour for an
-    /// unmapped flow.
+    /// At most one DRB of a session sets it (TS 38.331 SDAP-Config: "shall be set
+    /// to true in at most one instance"); [`build_multi_drb_radio_bearer_config`]
+    /// refuses several. A session may have none (TS 37.324 §5.3.1 "and a default
+    /// DRB is configured"), and must when its DRBs carry no SDAP header, because
+    /// a default DRB always has the UL header ([`Self::sdap_header`]).
     pub default_drb: bool,
+    /// Whether the DRB carries the one-octet SDAP header, downlink and uplink:
+    /// `sdap-HeaderDL` and `sdap-HeaderUL` (TS 38.331 §6.3.2 SDAP-Config, TS 37.324
+    /// §6.2.2; nextgsim #696).
+    ///
+    /// It states what the network's user plane does, so it is set by the side
+    /// that knows: the gNB, which puts the header on only in an `sdap-dataplane`
+    /// build. A DRB without it cannot be the default DRB (sdap-HeaderUL "present if
+    /// the field defaultDRB is set to true"); the builder refuses that.
+    pub sdap_header: bool,
     /// Whether this DRB's PDCP entity integrity-protects user data.
     pub integrity_protection: DrbIntegrityProtection,
 }
@@ -833,11 +863,13 @@ pub struct DrbSpec {
 /// remains as the single-DRB path so the golden byte vectors below keep testing the
 /// exact message the pre-SDAP data path sends.
 ///
-/// Refuses a `specs` list that is empty, or that does not name **exactly one**
-/// default DRB: an unmapped QoS flow goes to the default DRB (TS 37.324 §5.3.1), so
-/// a session with none has nowhere to put one and a session with two has a choice
-/// nothing resolves. Reported rather than defaulted, because picking one silently
-/// is how the two ends come to disagree about which bearer that is.
+/// Refuses a `specs` list that is empty, or that names more than one default DRB:
+/// TS 38.331 SDAP-Config has `defaultDRB` "set to true in at most one instance",
+/// and a session with two has a choice nothing resolves. A session with none is
+/// legal (TS 37.324 §5.3.1, "and a default DRB is configured") and is what a DRB
+/// set without the SDAP header must be (#696): its flows go by their mapping
+/// rules. Reported rather than defaulted, because picking one silently is how the
+/// two ends come to disagree about which bearer that is.
 pub fn build_multi_drb_radio_bearer_config(
     pdu_session_id: u8,
     specs: &[DrbSpec],
@@ -848,10 +880,10 @@ pub fn build_multi_drb_radio_bearer_config(
         ));
     }
     let defaults = specs.iter().filter(|s| s.default_drb).count();
-    if defaults != 1 {
+    if defaults > 1 {
         return Err(RrcReconfigurationError::InvalidFieldValue(format!(
-            "a PDU session must have exactly one default DRB, not {defaults}: an \
-             unmapped QoS flow has nowhere else to go (TS 37.324 §5.3.1)"
+            "a PDU session has at most one default DRB, not {defaults} (TS 38.331 \
+             SDAP-Config defaultDRB)"
         )));
     }
     // Two DRBs with one identity would share an RLC entity and interleave two
@@ -879,6 +911,7 @@ pub fn build_multi_drb_radio_bearer_config(
                 spec.drb_id,
                 &spec.qfis,
                 spec.default_drb,
+                spec.sdap_header,
                 spec.integrity_protection,
             )
         })
@@ -1004,6 +1037,9 @@ pub fn read_drb_specs(rbc: &RadioBearerConfig, pdu_session_id: u8) -> Vec<DrbSpe
                     .map(|m| m.0.iter().map(|q| q.0).collect())
                     .unwrap_or_default(),
                 default_drb: sdap.default_drb.0,
+                // Both directions: this simulator states one value for the two.
+                sdap_header: sdap.sdap_header_dl.0 == SDAP_ConfigSdap_HeaderDL::PRESENT
+                    && sdap.sdap_header_ul.0 == SDAP_ConfigSdap_HeaderUL::PRESENT,
                 integrity_protection: drb_integrity_protection(rbc, drb.drb_identity.0),
             })
         })
@@ -1545,6 +1581,7 @@ mod tests {
             lcid,
             qfis,
             default_drb: true,
+            sdap_header: true,
             integrity_protection: DrbIntegrityProtection::Disabled,
         }
     }
@@ -1556,6 +1593,7 @@ mod tests {
             lcid,
             qfis,
             default_drb: false,
+            sdap_header: true,
             integrity_protection: DrbIntegrityProtection::Disabled,
         }
     }
@@ -1743,6 +1781,7 @@ mod tests {
                     lcid: 4,
                     qfis: vec![9],
                     default_drb: true,
+                    sdap_header: true,
                     integrity_protection: integrity,
                 }],
             )
@@ -1856,16 +1895,17 @@ mod tests {
         }
     }
 
-    /// A session with no default DRB, or two, is REFUSED: an unmapped QoS flow goes
-    /// to the default DRB (§5.3.1), so neither shape has defined behaviour.
+    /// A session with two default DRBs is REFUSED (TS 38.331 SDAP-Config:
+    /// `defaultDRB` true "in at most one instance"). One with none is legal (TS
+    /// 37.324 §5.3.1 "and a default DRB is configured"; #696).
     #[test]
-    fn a_session_without_exactly_one_default_drb_is_refused() {
-        // None.
+    fn a_session_with_more_than_one_default_drb_is_refused() {
+        // None: legal, its flows go by their mapping rules.
         assert!(build_multi_drb_radio_bearer_config(
             1,
             &[gbr_spec(1, 4, vec![1]), gbr_spec(17, 20, vec![2])]
         )
-        .is_err());
+        .is_ok());
         // Two.
         assert!(build_multi_drb_radio_bearer_config(
             1,
@@ -1881,6 +1921,72 @@ mod tests {
             &[default_spec(1, 4, vec![9]), gbr_spec(17, 20, vec![1])]
         )
         .is_ok());
+    }
+
+    /// #696: `sdap-HeaderDL` and `sdap-HeaderUL` state what the DRB's
+    /// [`DrbSpec::sdap_header`] says (TS 38.331 §6.3.2 SDAP-Config, TS 37.324
+    /// §6.2.2), and read back; a default DRB without the header is refused
+    /// (sdap-HeaderUL "present if the field defaultDRB is set to true").
+    #[test]
+    fn the_sdap_header_fields_state_the_drbs_sdap_header_696() {
+        let header_of = |rbc: &RadioBearerConfig| {
+            let DRB_ToAddModCnAssociation::Sdap_Config(sdap) =
+                rbc.drb_to_add_mod_list.as_ref().expect("a DRB").0[0]
+                    .cn_association
+                    .clone()
+                    .expect("an SDAP-Config")
+            else {
+                panic!("an SDAP-Config")
+            };
+            (
+                sdap.sdap_header_dl.0,
+                sdap.sdap_header_ul.0,
+                sdap.default_drb.0,
+            )
+        };
+        let without = DrbSpec {
+            sdap_header: false,
+            ..gbr_spec(1, 4, vec![1, 2])
+        };
+        let rbc = build_multi_drb_radio_bearer_config(1, std::slice::from_ref(&without))
+            .expect("no default DRB, no header");
+        let decoded: RadioBearerConfig =
+            decode_rrc(&encode_rrc(&rbc).expect("encode")).expect("decode");
+        assert_eq!(
+            header_of(&decoded),
+            (
+                SDAP_ConfigSdap_HeaderDL::ABSENT,
+                SDAP_ConfigSdap_HeaderUL::ABSENT,
+                false
+            )
+        );
+        assert!(!read_drb_specs(&decoded, 1)[0].sdap_header);
+
+        let with = build_multi_drb_radio_bearer_config(1, &[default_spec(1, 4, vec![1])])
+            .expect("the default DRB with the header");
+        assert_eq!(
+            header_of(&with),
+            (
+                SDAP_ConfigSdap_HeaderDL::PRESENT,
+                SDAP_ConfigSdap_HeaderUL::PRESENT,
+                true
+            )
+        );
+        assert!(read_drb_specs(&with, 1)[0].sdap_header);
+
+        assert!(
+            matches!(
+                build_multi_drb_radio_bearer_config(
+                    1,
+                    &[DrbSpec {
+                        sdap_header: false,
+                        ..default_spec(1, 4, vec![1])
+                    }]
+                ),
+                Err(RrcReconfigurationError::InvalidFieldValue(_))
+            ),
+            "a default DRB without the UL header is refused"
+        );
     }
 
     /// A repeated DRB identity or LCID is refused. Two bearers sharing an identity

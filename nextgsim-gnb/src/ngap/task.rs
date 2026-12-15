@@ -1935,12 +1935,17 @@ impl NgapTask {
 
     /// The DRB set one PDU session gets, and which QFIs ride each (issue #44).
     ///
-    /// Without `sdap-dataplane`: exactly the single bearer the pre-SDAP path sent —
-    /// all QFIs on one default DRB with the PSI-derived identity and LCID. The
-    /// `build_multi_drb_*` builders are byte-identical to the single-DRB ones for a
-    /// lone bearer (pinned by
-    /// `the_multi_drb_builder_matches_the_single_drb_one_for_a_lone_bearer`), so the
-    /// message is unchanged and the frozen golden vectors still describe it.
+    /// Without `sdap-dataplane`: the single bearer the pre-SDAP path sent, all QFIs
+    /// on it, with the PSI-derived identity and LCID, and **no SDAP header** (#696):
+    /// this build puts no header on the wire in either direction, so the message
+    /// says `sdap-HeaderDL/UL absent` (TS 38.331 §6.3.2 SDAP-Config, TS 37.324
+    /// §6.2.2.1). It said `present`, so a UE built to the specification dropped the
+    /// first octet of every downlink packet and put a header on every uplink one.
+    /// A DRB without the UL header cannot be the default DRB (sdap-HeaderUL is
+    /// "present if the field defaultDRB is set to true"), so the bearer is not
+    /// the default DRB either: every admitted QFI is mapped to it in
+    /// `mappedQoS-FlowsToAdd`, which is the mapping rule the UE sends them by (TS
+    /// 37.324 §5.2.1).
     ///
     /// With the feature: two bearers, split by the 5QI's resource type, and the
     /// GBR one is **omitted when no admitted flow maps to it** — a DRB with no QoS
@@ -1961,7 +1966,8 @@ impl NgapTask {
                 drb_id,
                 lcid,
                 qfis: accepted_flows.iter().map(|(qfi, _)| *qfi).collect(),
-                default_drb: true,
+                default_drb: false,
+                sdap_header: false,
                 integrity_protection,
             }]
         }
@@ -1986,6 +1992,8 @@ impl NgapTask {
                 lcid: alloc.default_lcid,
                 qfis: map.qfis_for(DrbChoice::Default),
                 default_drb: true,
+                // The SDAP entity of this build puts the header on both ways.
+                sdap_header: true,
                 integrity_protection,
             }];
             let gbr_qfis = map.qfis_for(DrbChoice::Gbr);
@@ -1995,6 +2003,7 @@ impl NgapTask {
                     lcid: alloc.gbr_lcid,
                     qfis: gbr_qfis,
                     default_drb: false,
+                    sdap_header: true,
                     integrity_protection,
                 });
             }
@@ -11117,6 +11126,83 @@ pub(crate) mod tests {
             )),
             "no DRB to release for a session the UE does not have"
         );
+    }
+
+    /// **#696**: the DRB setup's SDAP-Config states what this build's user plane
+    /// does (TS 38.331 §6.3.2 SDAP-Config, TS 37.324 §6.2.2). Without
+    /// `sdap-dataplane` no SDAP header goes on the wire, so `sdap-HeaderDL` and
+    /// `sdap-HeaderUL` are absent, and the bearer is not the default DRB (a default
+    /// DRB has the UL header); both QFIs are mapped to it. With the feature, the
+    /// header is present and the default DRB is marked. Before #696 every build
+    /// said `present`.
+    #[tokio::test]
+    async fn the_drb_setup_states_the_builds_sdap_header_696() {
+        use nextgsim_rrc::codec::generated::{
+            DRB_ToAddModCnAssociation, SDAP_ConfigSdap_HeaderDL, SDAP_ConfigSdap_HeaderUL,
+        };
+        use nextgsim_rrc::codec::{decode_rrc, RadioBearerConfig};
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(40).await;
+        assert!(
+            task.establish_drb(
+                40,
+                5,
+                &[(5, Some(9)), (6, Some(8))],
+                DrbIntegrityProtection::Disabled,
+                None
+            )
+            .await
+        );
+        let pdu = loop {
+            match rrc_rx.try_recv() {
+                Ok(TaskMessage::Message(RrcMessage::RrcReconfiguration { pdu, .. })) => break pdu,
+                Ok(_) => continue,
+                Err(e) => panic!("no RRCReconfiguration: {e}"),
+            }
+        };
+        let data = decode_rrc_reconfiguration(pdu.data()).expect("decode");
+        let rbc: RadioBearerConfig =
+            decode_rrc(&data.radio_bearer_config.expect("a RadioBearerConfig")).expect("decode");
+        let sdap: Vec<_> = rbc
+            .drb_to_add_mod_list
+            .expect("DRBs")
+            .0
+            .into_iter()
+            .map(|d| match d.cn_association {
+                Some(DRB_ToAddModCnAssociation::Sdap_Config(sdap)) => (
+                    sdap.sdap_header_dl.0,
+                    sdap.sdap_header_ul.0,
+                    sdap.default_drb.0,
+                    sdap.mapped_qo_s_flows_to_add
+                        .map(|m| m.0.iter().map(|q| q.0).collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                ),
+                other => panic!("an SDAP-Config, not {other:?}"),
+            })
+            .collect();
+        #[cfg(not(feature = "sdap-dataplane"))]
+        assert_eq!(
+            sdap,
+            vec![(
+                SDAP_ConfigSdap_HeaderDL::ABSENT,
+                SDAP_ConfigSdap_HeaderUL::ABSENT,
+                false,
+                vec![5, 6]
+            )],
+            "no header either way, not the default DRB, both flows mapped"
+        );
+        #[cfg(feature = "sdap-dataplane")]
+        {
+            assert!(sdap
+                .iter()
+                .all(|(dl, ul, _, _)| *dl == SDAP_ConfigSdap_HeaderDL::PRESENT
+                    && *ul == SDAP_ConfigSdap_HeaderUL::PRESENT));
+            assert_eq!(
+                sdap.iter().filter(|(_, _, default, _)| *default).count(),
+                1,
+                "one default DRB"
+            );
+        }
     }
 
     /// **#690**: a PDU SESSION RESOURCE SETUP item's NAS-PDU (the PDU SESSION
