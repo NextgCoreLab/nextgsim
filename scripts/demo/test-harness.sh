@@ -89,6 +89,15 @@ if (demo_compose_init "$work/base.yml" "$work/absent.yml" >/dev/null 2>&1); then
 fi
 ok "demo_compose_init: refuses a missing override"
 
+# demo_n2ho_addr_re: the n2ho stack's address of a host, DEMO_N2HO_NET's /24.
+re="$(unset DEMO_N2HO_NET; demo_n2ho_addr_re 100)"
+[ "$re" = '172\.23\.0\.100' ] || not_ok "demo_n2ho_addr_re 100, unset: '$re'"
+re="$(DEMO_N2HO_NET=10.77.3 demo_n2ho_addr_re 102)"
+printf 'gNB=10.77.3.102:2152\n' | grep -qE "gNB=$re:2152" \
+    && ! printf 'gNB=10x77x3x102:2152\ngNB=172.23.0.102:2152\n' | grep -qE "gNB=$re:2152" \
+    || not_ok "demo_n2ho_addr_re 102 on 10.77.3: '$re'"
+ok "demo_n2ho_addr_re: <net>.<host> on DEMO_N2HO_NET (default 172.23.0), dots literal"
+
 # demo_assert_private reads `docker compose config --format json`; a stub stands in.
 fake_config() { cat "$work/model.json"; }
 DEMO_COMPOSE=(fake_config)

@@ -18,7 +18,7 @@
 #   gnb-east  Handover Request received -> Sent Handover Request Acknowledge
 #             -> Sent Handover Notify
 # then that the request went to a different association than the command, that
-# the UPF moved the downlink to gnb-east (172.23.0.102), and that a ping from the
+# the UPF moved the downlink to gnb-east (<net>.102), and that a ping from the
 # UE crosses the target after the handover.
 #
 # Environment:
@@ -26,6 +26,9 @@
 #   DEMO_ARTEFACTS   where logs are captured (default /tmp/demo-artefacts/n2ho)
 #   N2HO_TIMEOUT     seconds to wait for the handover after the PDU session (150)
 #   N2HO_KEEP=1      leave the stack running afterwards
+#   DEMO_N2HO_NET    the stack's /24 as a.b.c (default 172.23.0): with
+#                    DEMO_PROJECT, runs it beside another stack on this host
+#                    (NextgCoreLab/nextgcore#2337; an older nextgcore ignores it)
 # Exit status: 0 when every assertion holds, 1 otherwise (DEMO CHECK FAILED: ...).
 set -euo pipefail
 
@@ -88,8 +91,8 @@ demo_info "[amf] source association ${source}, target association ${target}"
 
 # The user plane followed: the UPF's downlink moved to gnb-east at COMPLETED.
 assert_log_order "$DEMO_ARTEFACTS/upf.log" upf \
-    'Updated data plane session: .*gNB=172\.23\.0\.100:2152' \
-    'Updated data plane session: .*gNB=172\.23\.0\.102:2152'
+    "Updated data plane session: .*gNB=$(demo_n2ho_addr_re 100):2152" \
+    "Updated data plane session: .*gNB=$(demo_n2ho_addr_re 102):2152"
 
 # No core NF restarted to get here (compose's restart: on-failure would hide a crash).
 for s in amf smf upf; do
