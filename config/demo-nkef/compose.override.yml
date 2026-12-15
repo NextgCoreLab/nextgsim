@@ -16,3 +16,9 @@ services:
     profiles: ["n2ho"]
   ue:
     command: ["-c", "/etc/nextgsim/ue.yaml"]
+    # gnb-east is parked: the n2ho file's dependency on it must not be required,
+    # or compose refuses the project ("depends on undefined service gnb-east").
+    depends_on:
+      gnb-east:
+        condition: service_healthy
+        required: false

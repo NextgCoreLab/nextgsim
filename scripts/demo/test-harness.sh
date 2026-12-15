@@ -97,6 +97,12 @@ printf 'gNB=10.77.3.102:2152\n' | grep -qE "gNB=$re:2152" \
     && ! printf 'gNB=10x77x3x102:2152\ngNB=172.23.0.102:2152\n' | grep -qE "gNB=$re:2152" \
     || not_ok "demo_n2ho_addr_re 102 on 10.77.3: '$re'"
 ok "demo_n2ho_addr_re: <net>.<host> on DEMO_N2HO_NET (default 172.23.0), dots literal"
+# demo_addr_re: any /24's address of a host (d443a's dn: DEMO_D443A_DN_NET).
+re="$(demo_addr_re 10.232.21 11)"
+printf 'n6=[10.232.21.11=3ms\n' | grep -qE "n6=\\[$re=" \
+    && ! printf 'n6=[10.60.0.11=3ms\nn6=[10x232x21x11=3ms\nn6=[10.232.21.115=3ms\n' | grep -qE "n6=\\[$re=" \
+    || not_ok "demo_addr_re 10.232.21 11: '$re'"
+ok "demo_addr_re: NET.HOST, dots literal"
 
 # demo_assert_private reads `docker compose config --format json`; a stub stands in.
 fake_config() { cat "$work/model.json"; }

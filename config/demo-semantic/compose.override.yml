@@ -16,21 +16,31 @@
 #   cargo build --release -p nextgsim-semantic --features demo-d444a-ambr-adapt --bin semantic-sink
 #
 # The throttle comes from the core (a PCF Session-AMBR change; see README.md).
+# semantic-sink reads its config from the stack's configs-nextgsim volume
+# (nextgsim's config/ on the stack's /24, NextgCoreLab/nextgcore#2337), and has
+# no fixed container name, so two stacks (`-p`) can each run one.
 services:
   gnb-east:
     profiles: ["n2ho"]
   ue:
     command: ["-c", "/etc/nextgsim/demo-semantic/ue.yaml"]
+    # gnb-east is parked: the n2ho file's dependency on it must not be required,
+    # or compose refuses the project ("depends on undefined service gnb-east").
+    depends_on:
+      gnb-east:
+        condition: service_healthy
+        required: false
   semantic-sink:
-    image: nextgsim-ue:latest
-    container_name: nextgsim-semantic-sink
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue:${NEXTGSIM_TAG:-latest}
     entrypoint: ["semantic-sink"]
     command: ["-c", "/etc/nextgsim/demo-semantic/sink.yaml"]
     network_mode: "service:upf"
     environment:
       RUST_LOG: info
     volumes:
-      - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/etc/nextgsim:ro
+      - configs-nextgsim:/etc/nextgsim:ro
     depends_on:
+      configs:
+        condition: service_completed_successfully
       upf:
         condition: service_healthy

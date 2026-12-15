@@ -83,7 +83,11 @@ ask() { # <file> <args...>: one nkef-query, saved to <file>
     cat "$out"
 }
 leak_check() { # <file>
-    if grep -nE 'imsi-|ncgi|nrCellId|tac|nci|ngap_id|172\.23\.|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' "$1"; then
+    # An address on the stack's /24 (DEMO_N2HO_NET, NextgCoreLab/nextgcore#2337)
+    # or on the default one is a location too.
+    local net_re
+    net_re="$(demo_n2ho_addr_re '')"
+    if grep -nE "imsi-|ncgi|nrCellId|tac|nci|ngap_id|172\\.23\\.|$net_re|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" "$1"; then
         demo_fail "[external] $1 leaks an identity or location (lines above)"
         return 1
     fi
@@ -144,7 +148,7 @@ assert_log_order "$DEMO_ARTEFACTS/gnb-west.log" gnb-west \
 bundle_nf="$(printf '%s\n' "$header" | grep -oE 'amf_nf_instance=[0-9a-f-]+' | cut -d= -f2)"
 net="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$(demo_compose ps -q nrf)" | awk '{print $1}')"
 docker run --rm --network "$net" curlimages/curl:8.11.1 -s --http2-prior-knowledge \
-    'http://172.23.0.10:7777/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=NEF' \
+    "http://${DEMO_N2HO_NET:-172.23.0}.10:7777/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=NEF" \
     > "$DEMO_ARTEFACTS/nrf-amf.json"
 nrf_nf="$(jq -r '.nfInstances[0].nfInstanceId' "$DEMO_ARTEFACTS/nrf-amf.json")"
 [ -n "$bundle_nf" ] && [ "$bundle_nf" = "$nrf_nf" ] \
@@ -182,7 +186,7 @@ bsf_line="$(grep -E 'nfType=BSF' "$DEMO_ARTEFACTS/before-stop.txt" | head -1)"
 printf '%s\n' "$bsf_line" | grep -q 'expired_at' && demo_fail "[expiry] BSF expired before the stop"
 bsf_id="$(printf '%s\n' "$bsf_line" | grep -oE 'nfInstanceId=[0-9a-f-]+' | cut -d= -f2)"
 docker run --rm --network "$net" curlimages/curl:8.11.1 -s --http2-prior-knowledge \
-    "http://172.23.0.10:7777/nnrf-nfm/v1/nf-instances/$bsf_id" > "$DEMO_ARTEFACTS/nrf-bsf.json"
+    "http://${DEMO_N2HO_NET:-172.23.0}.10:7777/nnrf-nfm/v1/nf-instances/$bsf_id" > "$DEMO_ARTEFACTS/nrf-bsf.json"
 hb="$(jq -r '.heartBeatTimer // empty' "$DEMO_ARTEFACTS/nrf-bsf.json")"
 [ -n "$hb" ] || demo_fail "[expiry] the NRF profile of $bsf_id has no heartBeatTimer"
 poll=5

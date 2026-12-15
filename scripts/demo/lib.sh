@@ -8,10 +8,14 @@
 #   demo_seed [SEED]           seeded runs: export DEMO_SEED (given, $DEMO_SEED, or
 #                              fresh) and record it to the artefacts. A demo that
 #                              randomises passes it on; n2ho-check.sh only records it.
+#   demo_addr_re NET HOST      an ERE for NET.HOST, the address of HOST on the /24
+#                              NET (a.b.c), its dots escaped.
 #   demo_n2ho_addr_re HOST     an ERE for <net>.HOST, the address of HOST on the
 #                              n2ho stack's network: <net> is DEMO_N2HO_NET (default
 #                              172.23.0), the /24 nextgcore's demo-n2ho stack runs
-#                              on (NextgCoreLab/nextgcore#2337).
+#                              on (NextgCoreLab/nextgcore#2337). The d443a and d445a
+#                              stacks take theirs from DEMO_D443A_NET / _DN_NET and
+#                              DEMO_D445A_NET / _FL_NET: demo_addr_re with those.
 #   demo_compose_init FILE [OVERRIDE...]
 #                              run every compose call below against FILE (merged
 #                              with each OVERRIDE, in order), under project
@@ -66,8 +70,12 @@ demo_artefacts() {
     mkdir -p "$DEMO_ARTEFACTS"
 }
 
+demo_addr_re() {
+    printf '%s.%s' "$1" "$2" | sed 's/\./\\./g'
+}
+
 demo_n2ho_addr_re() {
-    printf '%s.%s' "${DEMO_N2HO_NET:-172.23.0}" "$1" | sed 's/\./\\./g'
+    demo_addr_re "${DEMO_N2HO_NET:-172.23.0}" "$1"
 }
 
 demo_compose_init() {

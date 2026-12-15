@@ -184,7 +184,9 @@ EAS_LOCAL_ARGS="--load 5" demo_compose up -d >/dev/null
 for eas in eas-local eas-regional eas-cloud; do
     demo_wait_log "$eas" "EAS-REG eas=$eas registrationId=" 180
 done
-demo_wait_log ees 'QOS_MON rt=[0-9]+ ms n6=\[10\.60\.0\.11=' 180
+# eas-local on dn: DEMO_D443A_DN_NET (default 10.60.0), NextgCoreLab/nextgcore#2337.
+eas_local_re="$(demo_addr_re "${DEMO_D443A_DN_NET:-10.60.0}" 11)"
+demo_wait_log ees "QOS_MON rt=[0-9]+ ms n6=\\[$eas_local_re=" 180
 demo_wait_log ue 'EEC eec-d443a-ue1 -> EES' 180
 
 # Act 1.
@@ -206,7 +208,7 @@ t2="$(now)"
 act_cmd "Act 2: eas-local netem 20 ms" exec -T eas-local tc qdisc change dev eth0 root netem delay 20ms
 # eesd ranks on the QOS_MON it was last notified (every 2 s), not on smfd's
 # measurement: wait for a notify carrying the new delay.
-wait_since "$t2" ees 'QOS_MON rt=[0-9]+ ms n6=\[10\.60\.0\.11=(9|[1-9][0-9])ms' 60
+wait_since "$t2" ees "QOS_MON rt=[0-9]+ ms n6=\\[$eas_local_re=(9|[1-9][0-9])ms" 60
 run_jobs 3
 wait_job 13
 since "$t2" act2-ees.log ees
@@ -221,7 +223,7 @@ touched="$(count 'EAS-REG|EAS-KPI-PATCH' "$DEMO_ARTEFACTS/act2-eas-local.log")"
 demo_info "Act 2: eas-regional selected, eas-local's registration untouched"
 t2r="$(now)"
 act_cmd "Act 2 revert: eas-local netem 4 ms" exec -T eas-local tc qdisc change dev eth0 root netem delay 4ms
-wait_since "$t2r" ees 'QOS_MON rt=[0-9]+ ms n6=\[10\.60\.0\.11=[1-5]ms' 60
+wait_since "$t2r" ees "QOS_MON rt=[0-9]+ ms n6=\\[$eas_local_re=[1-5]ms" 60
 
 # Act 3.
 demo_info "Act 3: 20 ms on the gNB's egress"

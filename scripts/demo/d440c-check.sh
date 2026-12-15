@@ -117,7 +117,7 @@ q = lambda v: u.quote(json.dumps(v, separators=(",", ":")), safe="")
 print("event-id=UE_MOBILITY&tgt-ue=%s&ana-req=%s" % (q({"supis": [sys.argv[1]]}), q({"startTs": sys.argv[2], "endTs": sys.argv[3]})))' \
     imsi-999700000000001 "$now" "$later")"
 demo_compose exec -T nwdaf sh -c \
-    "curl -s --http2-prior-knowledge --max-time 10 -o /tmp/body -w '%{http_code}\n' 'http://172.23.0.30:7777/nnwdaf-analyticsinfo/v1/analytics?$q'; cat /tmp/body 2>/dev/null" \
+    "curl -s --http2-prior-knowledge --max-time 10 -o /tmp/body -w '%{http_code}\n' 'http://${DEMO_N2HO_NET:-172.23.0}.30:7777/nnwdaf-analyticsinfo/v1/analytics?$q'; cat /tmp/body 2>/dev/null" \
     > "$S/ue-mobility.http" 2>&1 || true
 demo_info "UE_MOBILITY GET: $(head -1 "$S/ue-mobility.http")"
 if [ "$variant" = nwdaf-down ]; then

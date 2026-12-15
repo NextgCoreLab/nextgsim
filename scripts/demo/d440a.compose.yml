@@ -22,8 +22,13 @@
 #                       under `amf:` in a copy of its config: recommended-first,
 #                       or registration-area for the revert arm.
 #
-# Images (built by the check's caller): nextgsim-gnb:latest built with
+# Images (built by the check's caller): nextgsim-gnb:${NEXTGSIM_TAG} built with
 # --features demo-d440a-ai-paging; everything else from the n2ho stack.
+#
+# The network (NextgCoreLab/nextgcore#2337): every address above is on the n2ho
+# stack's /24, DEMO_N2HO_NET (default 172.23.0), and the extra gNBs read their
+# configs from the stack's configs-nextgsim volume, nextgsim's config/ rendered
+# onto that /24 by its configs service.
 x-gnb-start: &gnb-start |
   set -eu
   sed '/^demo:/,$$d' "/etc/nextgsim/demo-ai-paging/$$GNB_CONFIG" > /tmp/gnb.yaml
@@ -33,12 +38,12 @@ x-gnb-start: &gnb-start |
   exec nr-gnb -c /tmp/gnb.yaml
 
 x-gnb-extra: &gnb-extra
-  image: nextgsim-gnb:latest
+  image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-gnb:${NEXTGSIM_TAG:-latest}
   restart: on-failure:5
   entrypoint: ["/bin/sh", "-c"]
   command: [*gnb-start]
   volumes:
-    - ${NEXTGSIM_DIR:-../../../nextgsim}/config:/etc/nextgsim:ro
+    - configs-nextgsim:/etc/nextgsim:ro
   healthcheck:
     test: ["CMD-SHELL", "kill -0 1"]
     interval: 10s
@@ -46,6 +51,8 @@ x-gnb-extra: &gnb-extra
     retries: 3
     start_period: 10s
   depends_on:
+    configs:
+      condition: service_completed_successfully
     amf:
       condition: service_healthy
     upf:
@@ -87,7 +94,7 @@ services:
       GNB_CONFIG: gnb-3.yaml
     networks:
       core:
-        ipv4_address: 172.23.0.103
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.103
 
   gnb-4:
     <<: *gnb-extra
@@ -97,7 +104,7 @@ services:
       GNB_CONFIG: gnb-4.yaml
     networks:
       core:
-        ipv4_address: 172.23.0.104
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.104
 
   gnb-5:
     <<: *gnb-extra
@@ -107,7 +114,7 @@ services:
       GNB_CONFIG: gnb-5.yaml
     networks:
       core:
-        ipv4_address: 172.23.0.105
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.105
 
   gnb-6:
     <<: *gnb-extra
@@ -117,7 +124,7 @@ services:
       GNB_CONFIG: gnb-6.yaml
     networks:
       core:
-        ipv4_address: 172.23.0.106
+        ipv4_address: ${DEMO_N2HO_NET:-172.23.0}.106
 
   ue:
     command: ["-c", "/etc/nextgsim/demo-ai-paging/ue-seed-${D440A_SEED:-1}.yaml"]
