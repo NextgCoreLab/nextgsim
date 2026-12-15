@@ -296,10 +296,15 @@ impl DeregistrationProcedure {
 
     /// Handles reception of Deregistration Request (UE terminated / network-initiated).
     ///
+    /// The collision with a de-registration of the UE's own (TS 24.501
+    /// §5.5.2.2.6 d)) is not decided here: the MM orchestrator owns it, as it
+    /// knows whether its own procedure is in progress and whether that one was
+    /// "switch off". It builds a procedure per message, so this one holds no
+    /// request of its own to compare with (#621).
+    ///
     /// # Arguments
     /// * `msg` - The received Deregistration Request message
     /// * `rm_state` - Current RM state
-    /// * `mm_state` - Current MM state
     ///
     /// # Returns
     /// * `Ok(result)` - The result containing response and state changes
@@ -308,7 +313,6 @@ impl DeregistrationProcedure {
         &mut self,
         msg: &DeregistrationRequestUeTerminated,
         rm_state: RmState,
-        mm_state: MmState,
     ) -> Result<NetworkDeregistrationResult, DeregistrationProcedureError> {
         // Check if UE is registered
         if rm_state != RmState::Registered {
@@ -327,25 +331,6 @@ impl DeregistrationProcedure {
                 new_update_status: None,
                 re_registration_required: false,
             });
-        }
-
-        // Handle collision cases (5.5.2.2.6)
-        if mm_state == MmState::DeregisteredInitiated {
-            if let Some(ref last_req) = self.last_request {
-                // If UE-initiated deregistration is switch-off, ignore network request
-                if last_req.deregistration_type.switch_off == SwitchOff::SwitchOff {
-                    return Ok(NetworkDeregistrationResult {
-                        accept: None,
-                        new_sub_state: None,
-                        clear_guti: false,
-                        clear_tai_list: false,
-                        clear_equivalent_plmn: false,
-                        invalidate_usim: false,
-                        new_update_status: None,
-                        re_registration_required: false,
-                    });
-                }
-            }
         }
 
         let re_registration_required =
@@ -716,8 +701,7 @@ mod tests {
         let mut msg = DeregistrationRequestUeTerminated::new(dereg_type);
         msg.mm_cause = Some(Ie5gMmCause::new(MmCause::ImplicitlyDeregistered));
 
-        let result =
-            proc.receive_deregistration_request(&msg, RmState::Registered, MmState::Registered);
+        let result = proc.receive_deregistration_request(&msg, RmState::Registered);
 
         assert!(result.is_ok());
         let result = result.unwrap();
@@ -740,13 +724,48 @@ mod tests {
         );
         let msg = DeregistrationRequestUeTerminated::new(dereg_type);
 
-        let result =
-            proc.receive_deregistration_request(&msg, RmState::Registered, MmState::Registered);
+        let result = proc.receive_deregistration_request(&msg, RmState::Registered);
 
         assert!(result.is_ok());
         let result = result.unwrap();
         assert!(result.accept.is_some());
         assert!(result.re_registration_required);
+    }
+
+    /// **#621**: the procedure holds no §5.5.2.2.6 d) collision rule. A
+    /// procedure that sent a "switch off" DEREGISTRATION REQUEST itself still
+    /// processes the network's: the MM orchestrator decides the collision
+    /// (`a_switched_off_ue_ignores_the_network_610`,
+    /// `a_network_deregistration_during_the_ues_own_ends_it_610`). Before, a
+    /// branch here ignored it, reachable only for a procedure kept across
+    /// messages, which the orchestrator never did: dead code.
+    ///
+    /// REVERT-VERIFIED: with the branch back (keyed on the procedure's own
+    /// request), this fails at "processed".
+    #[test]
+    fn the_collision_rule_is_the_orchestrators_621() {
+        let mut proc = DeregistrationProcedure::new();
+        let (own, _) = proc
+            .initiate_deregistration(
+                DeregistrationCause::SwitchOff,
+                RmState::Registered,
+                MmState::Registered,
+                MmSubState::RegisteredNormalService,
+                None,
+                Ie5gsMobileIdentity::no_identity(),
+            )
+            .expect("a switch-off");
+        assert_eq!(own.deregistration_type.switch_off, SwitchOff::SwitchOff);
+
+        let msg = DeregistrationRequestUeTerminated::new(IeDeRegistrationType::new(
+            DeRegistrationAccessType::ThreeGppAccess,
+            ReRegistrationRequired::NotRequired,
+            SwitchOff::NormalDeRegistration,
+        ));
+        let result = proc
+            .receive_deregistration_request(&msg, RmState::Registered)
+            .expect("a result");
+        assert!(result.accept.is_some(), "processed: {result:?}");
     }
 
     #[test]

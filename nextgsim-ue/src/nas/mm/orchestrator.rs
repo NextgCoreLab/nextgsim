@@ -883,11 +883,12 @@ pub struct MmOrchestrator {
     // -- deregistration state --
     /// The DEREGISTRATION REQUEST of the UE-initiated de-registration in
     /// progress, kept for the T3521 retransmissions. `None` when none is in
-    /// progress, or for a switch-off, which waits for no answer.
+    /// progress: a "switch off" one (a switch-off or a USIM removal, #624)
+    /// waits for no answer and is over once sent.
     dereg_pdu: Option<Vec<u8>>,
     /// Why the de-registration in progress was started; `None` when none is
-    /// in progress, or for a switch-off. One for disabling 5GS services ends in
-    /// 5GMM-NULL, not 5GMM-DEREGISTERED, however it ends: completed (TS 24.501
+    /// in progress. One for disabling 5GS services ends in 5GMM-NULL, not
+    /// 5GMM-DEREGISTERED, however it ends: completed (TS 24.501
     /// §5.5.2.2.3 a)) or aborted (§5.5.2.2.6 a) 1), c) 1)) (#606). A TAI change
     /// re-initiates it for the same cause (§5.5.2.2.6 f) 1), #610).
     dereg_cause: Option<DeregistrationCause>,
@@ -1618,32 +1619,23 @@ impl MmOrchestrator {
         }
     }
 
-    /// TS 24.501 §5.5.2.2.6 f): the current TAI is not in the TAI list before
-    /// the de-registration completes. T3521 stops, and:
-    /// - not due to USIM removal (item 1; a switch-off has none in progress):
-    ///   the UE is back in 5GMM-REGISTERED. The cell change then starts a
-    ///   registration for mobility
-    ///   ([`Self::registration_update_on_cell_change`]), and the
-    ///   de-registration is re-initiated once that registration completes;
-    /// - due to USIM removal (item 2): the UE de-registers locally and enters
-    ///   5GMM-DEREGISTERED, in NO-SUPI: with the USIM marked unavailable, the
-    ///   cell change that got here registers nothing
-    ///   ([`Self::own_deregistration_end_state`]).
+    /// TS 24.501 §5.5.2.2.6 f) 1): the current TAI is not in the TAI list
+    /// before the de-registration completes. T3521 stops and the UE is back in
+    /// 5GMM-REGISTERED. The cell change then starts a registration for mobility
+    /// ([`Self::registration_update_on_cell_change`]), and the de-registration
+    /// is re-initiated once that registration completes.
+    ///
+    /// Item 2 (USIM removal, switch-off: abort and de-register locally) cannot
+    /// arise: both send "switch off" and are over as soon as the request is
+    /// sent ([`Self::start_deregistration_for`], #624), so none is in progress.
+    /// (It covers the up to 5 s a UE may spend trying to send a switch-off
+    /// request, §5.5.2.2.1; here the request goes to the lower layers at once.)
     ///
     /// Before #610 the update started and the de-registration was dropped.
     fn abort_deregistration_on_tai_change(&mut self) {
         let Some(cause) = self.dereg_cause else {
             return;
         };
-        if cause == DeregistrationCause::UsimRemoval {
-            self.end_deregistration();
-            warn!(
-                "TAI not in the TAI list before the Deregistration Accept: de-registration \
-                 aborted, local de-registration, UE now {} (TS 24.501 §5.5.2.2.6 f) 2))",
-                self.state.mm_substate()
-            );
-            return;
-        }
         self.timers.stop(TIMER_T3521, true);
         self.dereg_pdu = None;
         self.dereg_cause = None;
@@ -4726,18 +4718,30 @@ impl MmOrchestrator {
         })
     }
 
-    /// Start a UE-originating deregistration for `cause`. A switch-off sends
-    /// de-registration type "switch off"; every other cause a normal
-    /// de-registration, which [`DeregistrationCause::Disable5g`] ends in
-    /// 5GMM-NULL (#606).
+    /// Start a UE-originating deregistration for `cause`. A switch-off and a
+    /// USIM removal send de-registration type "switch off": TS 24.501 §5.5.2.1,
+    /// "If the de-registration procedure is triggered due to USIM removal, the
+    /// UE shall indicate "switch off" in the De-registration type IE" (#624).
+    /// Every other cause sends a normal de-registration, which
+    /// [`DeregistrationCause::Disable5g`] ends in 5GMM-NULL (#606).
+    ///
+    /// A "switch off" de-registration is over once the request is sent: the UE
+    /// starts no T3521 (§5.5.2.2.1) and the AMF sends no DEREGISTRATION ACCEPT
+    /// (§5.5.2.2.2). [`Self::end_deregistration`] ends it at once, in the state
+    /// its cause gives: 5GMM-NULL for a switch-off, 5GMM-DEREGISTERED.NO-SUPI
+    /// for a USIM removal. Before #624 a USIM removal went as a normal
+    /// de-registration, with T3521 and a wait for the Accept.
     pub fn start_deregistration_for(&mut self, cause: DeregistrationCause) -> Vec<MmOutput> {
         use nextgsim_nas::ies::ie1::{
             DeRegistrationAccessType, IeDeRegistrationType, ReRegistrationRequired,
             SwitchOff as NasSwitchOff,
         };
 
-        let switch_off = cause == DeregistrationCause::SwitchOff;
-        self.dereg_cause = (!switch_off).then_some(cause);
+        let switch_off = matches!(
+            cause,
+            DeregistrationCause::SwitchOff | DeregistrationCause::UsimRemoval
+        );
+        self.dereg_cause = Some(cause);
         // It replaces one a TAI change left to re-initiate (#610).
         self.deregistration_after_update = None;
         let dereg_type = IeDeRegistrationType::new(
@@ -4768,7 +4772,7 @@ impl MmOrchestrator {
         self.state
             .switch_mm_state(MmSubState::DeregisteredInitiated);
         if switch_off {
-            // No response expected on switch-off (5.5.2.2.4)
+            // No response expected on "switch off" (§5.5.2.2.2).
             self.dereg_pdu = None;
         } else {
             self.dereg_pdu = Some(plain.clone());
@@ -4777,20 +4781,20 @@ impl MmOrchestrator {
         info!("Sending Deregistration Request (switch_off={switch_off}, cause={cause})");
         let pdu = self.protect_deregistration_request(plain);
         if switch_off {
-            // TS 24.501 §5.5.2.2.1: a switched-off UE may power down as soon as
-            // the request is sent, and the AMF answers a switch-off with no
-            // DEREGISTRATION ACCEPT (§5.5.2.2.2), so nothing would ever move the
-            // UE out of 5GMM-DEREGISTERED-INITIATED. 5GS services are now
-            // disabled: 5GMM-NULL (§5.1.3.2.1.1). Switched after protecting, so
-            // the request still goes out under the active context. T3512 is
-            // stopped as the DEREGISTRATION ACCEPT path stops it: left running,
-            // a switched-off UE started a periodic registration update 9
-            // minutes later against an AMF that had deleted its context.
-            self.timers.stop(TIMER_T3512, true);
-            // §4.4.2.1.1 g): leaving 5GMM-REGISTERED deletes any partial native
-            // context (#637).
-            self.partial_native = None;
-            self.state.switch_mm_state(MmSubState::Null);
+            // The AMF answers "switch off" with no DEREGISTRATION ACCEPT
+            // (§5.5.2.2.2) and no T3521 runs (§5.5.2.2.1), so nothing would ever
+            // move the UE out of 5GMM-DEREGISTERED-INITIATED: the procedure
+            // ends now, in the state its cause gives
+            // ([`Self::apply_own_deregistration_end`]). A switched-off UE may
+            // power down as soon as the request is sent (§5.5.2.2.1): 5GMM-NULL.
+            // A USIM removal leaves the UE in NO-SUPI (#624). Ended after
+            // protecting, so the request still goes out under the active
+            // context. T3512 stops (`end_deregistration`) as on the Accept:
+            // left running, a switched-off UE started a periodic registration
+            // update 9 minutes later against an AMF that had deleted its
+            // context. Any partial native context goes with it (§4.4.2.1.1 g),
+            // #637).
+            self.end_deregistration();
         }
         vec![MmOutput::SendNasPdu(pdu)]
     }
@@ -4820,8 +4824,9 @@ impl MmOrchestrator {
 
     fn handle_deregistration_accept(&mut self) -> Vec<MmOutput> {
         if !self.deregistration_in_progress() {
-            // Nothing to complete: an aborted de-registration (#606) or a
-            // switch-off already left the UE in its final state.
+            // Nothing to complete: an aborted de-registration (#606), or a
+            // "switch off" one (a switch-off or a USIM removal, #624), already
+            // left the UE in its final state.
             info!(
                 "Deregistration Accept received with no de-registration in progress ({}): ignored",
                 self.state.mm_substate()
@@ -4839,16 +4844,18 @@ impl MmOrchestrator {
     }
 
     /// A UE-initiated de-registration is in progress: 5GMM-DEREGISTERED-INITIATED
-    /// and waiting for the DEREGISTRATION ACCEPT (not a switch-off).
+    /// and waiting for the DEREGISTRATION ACCEPT. Never for a "switch off" one
+    /// (a switch-off or a USIM removal), which is over once sent (#624).
     fn deregistration_in_progress(&self) -> bool {
         self.state.mm_substate() == MmSubState::DeregisteredInitiated && self.dereg_pdu.is_some()
     }
 
-    /// End the UE-initiated de-registration, completed or aborted: T3521 and
-    /// T3512 stopped, no uplink held, no partial native context (§4.4.2.1.1
-    /// g), #637), and the state its cause leaves the UE in
-    /// ([`Self::own_deregistration_end_state`]), 5GMM-DEREGISTERED.NORMAL-SERVICE
-    /// otherwise (TS 24.501 §5.5.2.2.3, §5.5.2.2.6 a), c), f) 2)).
+    /// End the UE-initiated de-registration: completed, aborted, or, for a
+    /// "switch off" one, sent (#624). T3521 and T3512 stopped, no uplink held,
+    /// no partial native context (§4.4.2.1.1 g), #637), and what its cause
+    /// leaves behind ([`Self::apply_own_deregistration_end`]): its state,
+    /// 5GMM-DEREGISTERED.NORMAL-SERVICE otherwise (TS 24.501 §5.5.2.2.3,
+    /// §5.5.2.2.6 a), c)).
     fn end_deregistration(&mut self) {
         self.held_uplink_data_status = None;
         self.clear_user_plane_state();
@@ -4860,14 +4867,20 @@ impl MmOrchestrator {
         self.partial_native = None;
         let cause = self.dereg_cause.take();
         let next = self
-            .own_deregistration_end_state(cause)
+            .apply_own_deregistration_end(cause)
             .unwrap_or(MmSubState::DeregisteredNormalService);
         self.state.switch_mm_state(next);
     }
 
-    /// The state a UE-initiated de-registration for `cause` leaves the UE in,
-    /// however it ends (completed, aborted, or ended by the network's
-    /// DEREGISTRATION REQUEST, §5.5.2.2.6 d)), where the cause decides it:
+    /// Apply what a UE-initiated de-registration for `cause` leaves behind,
+    /// however it ends (completed, aborted, ended by the network's
+    /// DEREGISTRATION REQUEST, §5.5.2.2.6 d), or sent, for "switch off"): for a
+    /// USIM removal, mark the USIM unavailable. Returns the state the UE ends
+    /// in where the cause decides it (named `apply_` for that side effect,
+    /// #647; it was `own_deregistration_end_state`):
+    /// - switch-off: 5GMM-NULL. A switched-off UE may power down as soon as
+    ///   the request is sent (§5.5.2.2.1), and 5GS services are disabled
+    ///   (§5.1.3.2.1.1);
     /// - disabling 5GS services: 5GMM-NULL, the state where "5GS services are
     ///   disabled in the UE" (§5.1.3.2.1.2.1; §5.5.2.2.3 a)). Before the #610
     ///   review a collision left it in the network's substate, such as
@@ -4876,16 +4889,17 @@ impl MmOrchestrator {
     ///   5GMM-DEREGISTERED.NO-SUPI (§5.1.3.2.1.3.6, "USIM not available"),
     ///   where only an emergency registration may follow (§5.2.2.3.5). Before
     ///   the #610 review it entered NORMAL-SERVICE, and main.rs's cell-change
-    ///   handler sent a normal REGISTRATION REQUEST about 1 s later, on the
-    ///   same cell change that ended the de-registration (§5.5.2.2.6 f) 2)).
+    ///   handler went on to send a normal REGISTRATION REQUEST.
     ///
     /// `None` for any other cause: the caller's state applies.
-    fn own_deregistration_end_state(
+    fn apply_own_deregistration_end(
         &mut self,
         cause: Option<DeregistrationCause>,
     ) -> Option<MmSubState> {
         match cause? {
-            DeregistrationCause::Disable5g => Some(MmSubState::Null),
+            DeregistrationCause::SwitchOff | DeregistrationCause::Disable5g => {
+                Some(MmSubState::Null)
+            }
             DeregistrationCause::UsimRemoval => {
                 self.usim_invalid = true;
                 Some(MmSubState::DeregisteredNoSupi)
@@ -4933,16 +4947,17 @@ impl MmOrchestrator {
         };
 
         // TS 24.501 §5.5.2.2.6 d): it collides with a normal de-registration of
-        // the UE's own. (A switch-off has none in progress: it left the UE in
-        // 5GMM-NULL, where this message is ignored, see `handle_downlink`.)
+        // the UE's own. (A "switch off" one has none in progress. A switch-off
+        // left the UE in 5GMM-NULL, where this message is ignored, see
+        // `handle_downlink`. A USIM removal left it in NO-SUPI, RM-DEREGISTERED,
+        // where the procedure below does not process it, #624.)
         let colliding = self.deregistration_in_progress();
 
         // Drive the TS 24.501 §5.5.2.3.2 receive-side procedure with the current
         // registration state.
         let rm_state = self.state.rm_state();
-        let mm_state = self.state.mm_state();
         let mut proc = DeregistrationProcedure::new();
-        let result = match proc.receive_deregistration_request(&msg, rm_state, mm_state) {
+        let result = match proc.receive_deregistration_request(&msg, rm_state) {
             Ok(r) => r,
             Err(e) => {
                 warn!("Network de-registration not processed: {e}");
@@ -4995,10 +5010,11 @@ impl MmOrchestrator {
                 // #606 but it outlived the procedure (#610).
                 self.timers.stop(TIMER_T3521, true);
                 // §5.5.2.3.2 handles the network's message; it re-enables
-                // nothing the UE's own de-registration disabled. A Disable5g
-                // one still ends in 5GMM-NULL, a USIM removal in NO-SUPI.
+                // nothing the UE's own de-registration disabled: a Disable5g
+                // one still ends in 5GMM-NULL. (A USIM removal never collides:
+                // it is over once sent, #624.)
                 let cause = self.dereg_cause.take();
-                if let Some(end) = self.own_deregistration_end_state(cause) {
+                if let Some(end) = self.apply_own_deregistration_end(cause) {
                     self.state.switch_mm_state(end);
                 }
             }
@@ -5414,6 +5430,15 @@ impl MmOrchestrator {
             // switch-off ignores them all: see `handle_downlink`.) Before #610
             // the command was applied, and its "registration requested" started
             // a registration for mobility that abandoned the de-registration.
+            //
+            // A "Multiple payloads" DL NAS TRANSPORT is handled entry by entry,
+            // each "the same as the content of the Payload container IE"
+            // (§5.4.5.3.3 n) 3)), so e) applies per entry: a Service-level-AA
+            // entry is ignored, the others are handled. It is not ignored as a
+            // whole, and so it is handed on. The UE decodes no "Multiple
+            // payloads" yet: main.rs passes it to the SM orchestrator, which acts
+            // on N1 SM information only, so none of its entries is applied, the
+            // Service-level-AA one included (#621).
             MmMessageType::ConfigurationUpdateCommand if self.deregistration_in_progress() => {
                 info!(
                     "Configuration Update Command during de-registration: ignored \
@@ -9239,7 +9264,7 @@ mod tests {
     /// de-registration, which leaves the UE in 5GMM-NULL as soon as the
     /// request is sent (§5.5.2.2.1), deletes the partial context too.
     ///
-    /// REVERT-VERIFIED: without the deletion on the switch-off branch, this
+    /// REVERT-VERIFIED: without the deletion in `end_deregistration`, this
     /// fails at "a switch-off deletes the partial context".
     #[test]
     fn a_switch_off_deletes_the_partial_context_637() {
@@ -14044,18 +14069,25 @@ mod tests {
     /// no initial registration, at once or on the release. One for non-3GPP
     /// access only leaves the UE's own de-registration running. The UE's own
     /// cause still decides where a Disable5g one ends (5GMM-NULL,
-    /// §5.1.3.2.1.2.1) and a USIM removal (NO-SUPI, §5.1.3.2.1.3.6), whatever
-    /// substate the network's request gives (#610 review m2).
+    /// §5.1.3.2.1.2.1), whatever substate the network's request gives (#610
+    /// review m2). A USIM removal cannot collide: it sends "switch off" and is
+    /// over once sent (#624), so the network's request finds the UE
+    /// RM-DEREGISTERED and is ignored, as d) asks for a "switch off" one. The
+    /// UE stays in NO-SUPI with the USIM unavailable and registers nothing
+    /// (#647 n4: before #624 this row checked the substate only).
     ///
     /// REVERT-VERIFIED: without the T3521 stop, this fails at "T3521 stopped";
     /// without the collision check on re-registration, at "need not
     /// re-register"; with `dereg_pdu` cleared for every request again, at "and
     /// the Accept ends it"; without the UE's own end state on a collision, at
-    /// "the UE's own cause decides".
+    /// "the UE's own cause decides"; with the network's request processed in
+    /// RM-DEREGISTERED, at "USIM removal: the network's request ignored";
+    /// without the USIM marked unavailable, at "USIM removal: the USIM stays
+    /// unavailable".
     #[test]
     fn a_network_deregistration_during_the_ues_own_ends_it_610() {
         use nextgsim_nas::ies::ie1::{DeRegistrationAccessType as Access, ReRegistrationRequired};
-        use DeregistrationCause::{Disable5g, ExplicitDeregistration, UsimRemoval};
+        use DeregistrationCause::{Disable5g, ExplicitDeregistration};
         for (cause, rereg, access, end) in [
             (
                 ExplicitDeregistration,
@@ -14086,12 +14118,6 @@ mod tests {
                 ReRegistrationRequired::Required,
                 Access::ThreeGppAccess,
                 Some(MmSubState::Null),
-            ),
-            (
-                UsimRemoval,
-                ReRegistrationRequired::NotRequired,
-                Access::ThreeGppAccess,
-                Some(MmSubState::DeregisteredNoSupi),
             ),
         ] {
             let what = format!("{cause}, {rereg:?}, {access:?}");
@@ -14154,6 +14180,130 @@ mod tests {
             orch.state().mm_substate(),
             MmSubState::DeregisteredNormalService,
             "non-3GPP access only: and the Accept ends it"
+        );
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
+        let req = protect_downlink(
+            &orch,
+            &network_deregistration_610(Access::ThreeGppAccess, ReRegistrationRequired::Required),
+            2,
+        );
+        let outs = orch.handle_downlink(&req);
+        assert!(
+            outs.is_empty(),
+            "USIM removal: the network's request ignored: {outs:?}"
+        );
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNoSupi,
+            "USIM removal"
+        );
+        assert!(
+            orch.is_usim_invalid(),
+            "USIM removal: the USIM stays unavailable"
+        );
+        assert!(
+            orch.on_nas_signalling_connection_released().is_empty(),
+            "USIM removal: need not re-register"
+        );
+        assert!(
+            orch.start_registration(RegistrationType::InitialRegistration)
+                .is_empty(),
+            "USIM removal: no REGISTRATION REQUEST"
+        );
+    }
+
+    /// One entry of a "Multiple payloads" payload container (TS 24.501
+    /// §9.11.3.39, figures 9.11.3.39.3 and 9.11.3.39.4): its length, the
+    /// number of optional IEs with the entry's payload container type, the
+    /// optional IEs (type, length, value) and the entry contents.
+    fn payload_container_entry_621(
+        kind: nextgsim_nas::ies::ie1::PayloadContainerType,
+        options: &[(u8, &[u8])],
+        contents: &[u8],
+    ) -> Vec<u8> {
+        let mut entry = vec![((options.len() as u8) << 4) | u8::from(kind)];
+        for (iei, value) in options {
+            entry.push(*iei);
+            entry.push(value.len() as u8);
+            entry.extend_from_slice(value);
+        }
+        entry.extend_from_slice(contents);
+        let mut out = (entry.len() as u16).to_be_bytes().to_vec();
+        out.extend(entry);
+        out
+    }
+
+    /// **#621**, TS 24.501 §5.5.2.2.6 e) with §5.4.5.3.3 n): a DL NAS
+    /// TRANSPORT with payload container type "Multiple payloads" is handled
+    /// entry by entry, each like a single container (n) 3)). e) therefore
+    /// applies per entry: during a normal de-registration a Service-level-AA
+    /// entry is ignored and the others are handled. The message is not
+    /// ignored as a whole: the MM layer hands it on, and the de-registration
+    /// continues to its Accept. Here it carries a Service-level-AA entry (a
+    /// UUAA result the UE would apply on its own) and an N1 SM information
+    /// entry with its PDU session ID. Downstream nothing is applied yet: the
+    /// UE decodes no "Multiple payloads", and the SM orchestrator acts on N1 SM
+    /// information only.
+    ///
+    /// REVERT-VERIFIED: with the Service-level-AA arm ignoring a "Multiple
+    /// payloads" message as a whole, this fails at "handed on".
+    #[test]
+    fn a_multiple_payloads_dl_nas_transport_during_deregistration_is_handed_on_621() {
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        let slaa = ServiceLevelAaContainer {
+            response: Some(ServiceLevelAaResponse {
+                slar: ServiceLevelAaResult::Successful,
+                c2ar: ServiceLevelAaResult::Successful,
+            }),
+            ..Default::default()
+        }
+        .encode();
+        // 5GSM STATUS for PSI 5, PTI 0, cause #111 "protocol error, unspecified".
+        let status = [0x2E, 0x05, 0x00, 0xD6, 0x6F];
+        // Figure 9.11.3.39.2: the number of entries, then the entries.
+        let container = [
+            vec![2],
+            payload_container_entry_621(PayloadContainerType::ServiceLevelAa, &[], &slaa),
+            payload_container_entry_621(
+                PayloadContainerType::N1SmInformation,
+                &[(0x12, &[0x05])],
+                &status,
+            ),
+        ]
+        .concat();
+        let mut plain = Vec::new();
+        DlNasTransport::new(PayloadContainerType::MultiplePayloads, container.clone())
+            .encode(&mut plain);
+
+        let mut orch = deregistering_ue_606(
+            CmState::Connected,
+            DeregistrationCause::ExplicitDeregistration,
+        );
+        let uuaa = orch.uuaa_state();
+        let outs = orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        let [MmOutput::NotHandled(handed)] = &outs[..] else {
+            panic!("handed on: {outs:?}");
+        };
+        let dl = DlNasTransport::decode(&mut &handed[3..]).expect("a DL NAS TRANSPORT");
+        assert_eq!(
+            (dl.payload_container_type, dl.payload_container),
+            (PayloadContainerType::MultiplePayloads, container),
+            "handed on as received"
+        );
+        assert_eq!(orch.uuaa_state(), uuaa, "no UUAA result applied here");
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredInitiated,
+            "the de-registration continues"
+        );
+        assert!(orch.timers().t3521.is_running());
+        deregistration_accept_606(&mut orch, 3);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNormalService,
+            "and the Accept ends it"
         );
     }
 
@@ -14282,9 +14432,9 @@ mod tests {
     /// REVERT-VERIFIED: without the abort on the TAI change, this fails at
     /// "aborted, T3521 stopped"; without the re-initiation on the Accept, at
     /// "re-initiated"; without the de-registration check in
-    /// `registration_update_on_cell_change`, at "inside the TAI list"; with a
-    /// USIM removal re-initiated like the rest, at "USIM removal: local
-    /// de-registration".
+    /// `registration_update_on_cell_change`, at "inside the TAI list". Item f)
+    /// 2), a USIM removal, has nothing to abort since #624 (see
+    /// `a_usim_removal_leaves_the_ue_without_a_supi_and_registers_nothing_610`).
     #[test]
     fn a_tai_change_during_deregistration_reinitiates_it_after_the_update_610() {
         for (cause, end) in [
@@ -14363,21 +14513,6 @@ mod tests {
                 "{cause}: for the same cause"
             );
         }
-
-        let mut orch = registered_idle_updated();
-        orch.set_serving_tai(TAI_IN_LIST);
-        orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
-        orch.set_serving_tai(TAI_NOT_IN_LIST);
-        assert_eq!(
-            orch.state().mm_substate(),
-            MmSubState::DeregisteredNoSupi,
-            "USIM removal: local de-registration"
-        );
-        assert!(!orch.timers().t3521.is_running());
-        assert!(
-            !orch.registration_update_on_cell_change(),
-            "USIM removal: no update"
-        );
     }
 
     /// main.rs's `ActiveCellChanged` handler after `set_serving_tai`: a
@@ -14401,56 +14536,119 @@ mod tests {
     }
 
     /// **#610 review m1**, TS 24.501 §5.1.3.2.1.3.6 and §5.2.2.3.5: a
-    /// de-registration for USIM removal, however it ends, leaves the UE in
+    /// de-registration for USIM removal leaves the UE in
     /// 5GMM-DEREGISTERED.NO-SUPI with the USIM marked unavailable, so no normal
-    /// REGISTRATION REQUEST follows. Ends: §5.5.2.2.6 f) 2) (a TAI outside the
-    /// list, through main.rs's cell-change path), the DEREGISTRATION ACCEPT
-    /// (§5.5.2.2.3), and a) (a release before the Accept). Before, each left
-    /// NORMAL-SERVICE, and f) 2)'s cell change itself sent a REGISTRATION
-    /// REQUEST about 1 s later.
+    /// REGISTRATION REQUEST follows: not on a cell change through main.rs's
+    /// path, to a TAI outside the list or inside it, and not on a release.
+    /// Before #610 it left NORMAL-SERVICE, and the cell change sent a
+    /// REGISTRATION REQUEST about 1 s later. Since #624 it is over once the
+    /// request is sent ("switch off", §5.5.2.1), so §5.5.2.2.6 a) and f) 2) (a
+    /// release or a TAI change before the Accept) have nothing left to abort;
+    /// a stray DEREGISTRATION ACCEPT changes nothing.
     ///
     /// REVERT-VERIFIED: with a USIM removal ending in NORMAL-SERVICE again, this
-    /// fails at "f) 2): no REGISTRATION REQUEST".
+    /// fails at "at once"; in NO-SUPI but with the USIM not marked unavailable
+    /// (#647 n4), at "no REGISTRATION REQUEST".
     #[test]
     fn a_usim_removal_leaves_the_ue_without_a_supi_and_registers_nothing_610() {
-        let mut orch = registered_idle_updated();
-        orch.set_serving_tai(TAI_IN_LIST);
-        orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
-        let outs = main_cell_change_610(&mut orch, TAI_NOT_IN_LIST);
-        assert!(
-            !outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))),
-            "f) 2): no REGISTRATION REQUEST: {outs:?}, now {}",
-            orch.state().mm_substate()
-        );
-        assert_eq!(
-            orch.state().mm_substate(),
-            MmSubState::DeregisteredNoSupi,
-            "f) 2)"
-        );
-
-        for released in [false, true] {
-            let what = if released {
-                "a release before the Accept"
-            } else {
-                "the Accept"
-            };
-            let mut orch =
-                deregistering_ue_606(CmState::Connected, DeregistrationCause::UsimRemoval);
-            if released {
-                orch.on_nas_signalling_connection_released();
-            } else {
-                deregistration_accept_606(&mut orch, 2);
-            }
+        for (cm, tai) in [
+            (CmState::Idle, TAI_NOT_IN_LIST),
+            (CmState::Idle, TAI_IN_LIST),
+            (CmState::Connected, TAI_NOT_IN_LIST),
+        ] {
+            let what = format!("{cm:?}, TAI {tai:02x?}");
+            let mut orch = registered_idle_updated();
+            orch.set_serving_tai(TAI_IN_LIST);
+            orch.state_mut().switch_cm_state(cm);
+            orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::DeregisteredNoSupi,
+                "{what}: at once"
+            );
+            assert!(
+                orch.on_nas_signalling_connection_released().is_empty(),
+                "{what}: a release"
+            );
+            let outs = deregistration_accept_606(&mut orch, 2);
+            assert!(outs.is_empty(), "{what}: a stray Accept: {outs:?}");
+            let outs = main_cell_change_610(&mut orch, tai);
+            assert!(
+                !outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+                "{what}: no REGISTRATION REQUEST: {outs:?}, now {}",
+                orch.state().mm_substate()
+            );
             assert_eq!(
                 orch.state().mm_substate(),
                 MmSubState::DeregisteredNoSupi,
                 "{what}"
             );
-            assert!(
-                orch.start_registration(RegistrationType::InitialRegistration)
-                    .is_empty(),
-                "{what}: no REGISTRATION REQUEST"
-            );
+            assert!(orch.is_usim_invalid(), "{what}: the USIM is unavailable");
+        }
+    }
+
+    /// **#624**, TS 24.501 §5.5.2.1: "If the de-registration procedure is
+    /// triggered due to USIM removal, the UE shall indicate "switch off" in the
+    /// De-registration type IE". The DEREGISTRATION REQUEST is decoded from the
+    /// PDU the UE sends, from 5GMM-IDLE (integrity protected) and on a
+    /// connection (ciphered). A "switch off" one starts no T3521 (§5.5.2.2.1)
+    /// and expects no DEREGISTRATION ACCEPT (§5.5.2.2.2), so it is over once
+    /// sent: a switch-off in 5GMM-NULL, a USIM removal in
+    /// 5GMM-DEREGISTERED.NO-SUPI with the USIM unavailable. Before, a USIM
+    /// removal went as "normal de-registration", started T3521 and waited in
+    /// 5GMM-DEREGISTERED-INITIATED for an Accept, retransmitting the request.
+    /// The other causes still send a normal de-registration and wait.
+    ///
+    /// REVERT-VERIFIED: with "switch off" for `SwitchOff` only, this fails at
+    /// "UsimRemoval, Idle: the de-registration type"; with the type fixed but
+    /// the procedure left waiting, at "UsimRemoval, Idle: over once sent".
+    #[test]
+    fn a_usim_removal_deregistration_indicates_switch_off_624() {
+        use nextgsim_nas::ies::ie1::SwitchOff as NasSwitchOff;
+        use DeregistrationCause::{Disable5g, ExplicitDeregistration, SwitchOff, UsimRemoval};
+        for cm in [CmState::Idle, CmState::Connected] {
+            for (cause, switch_off, end) in [
+                (SwitchOff, NasSwitchOff::SwitchOff, MmSubState::Null),
+                (
+                    UsimRemoval,
+                    NasSwitchOff::SwitchOff,
+                    MmSubState::DeregisteredNoSupi,
+                ),
+                (
+                    ExplicitDeregistration,
+                    NasSwitchOff::NormalDeRegistration,
+                    MmSubState::DeregisteredInitiated,
+                ),
+                (
+                    Disable5g,
+                    NasSwitchOff::NormalDeRegistration,
+                    MmSubState::DeregisteredInitiated,
+                ),
+            ] {
+                let what = format!("{cause:?}, {cm:?}");
+                let mut orch = registered_ue_in(cm);
+                let count = *orch.security_context().uplink_count();
+                let outs = orch.start_deregistration_for(cause);
+                let (_, plain) = opened_uplink(&orch, first_sent_pdu(&outs), count);
+                assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER, "{what}");
+                let req = DeregistrationRequestUeOriginating::decode(&mut &plain[3..])
+                    .expect("a DEREGISTRATION REQUEST");
+                assert_eq!(
+                    req.deregistration_type.switch_off, switch_off,
+                    "{what}: the de-registration type"
+                );
+                let waits = switch_off == NasSwitchOff::NormalDeRegistration;
+                assert_eq!(
+                    (orch.timers().t3521.is_running(), orch.state().mm_substate()),
+                    (waits, end),
+                    "{what}: over once sent, unless it waits for the Accept"
+                );
+                assert_eq!(
+                    orch.is_usim_invalid(),
+                    cause == UsimRemoval,
+                    "{what}: the USIM"
+                );
+            }
         }
     }
 
