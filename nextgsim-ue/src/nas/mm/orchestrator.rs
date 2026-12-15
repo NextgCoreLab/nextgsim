@@ -1466,6 +1466,31 @@ impl MmOrchestrator {
         }
     }
 
+    /// TS 24.501 §5.5.1.2.5 and §5.5.1.3.5 #62, sub-case 2): every S-NSSAI of
+    /// the allowed NSSAI and the configured NSSAI is in the rejected NSSAI, and
+    /// at least one is rejected as "S-NSSAI not available in the current
+    /// registration area". False when the UE has no S-NSSAI at all.
+    fn every_s_nssai_rejected_one_for_the_area(&self) -> bool {
+        let mut own = Vec::new();
+        for nssai in [&self.allowed_nssai, &self.identity.requested_nssai]
+            .into_iter()
+            .flatten()
+        {
+            own.extend(parse_nssai_entries(nssai));
+        }
+        let rejected_as = |entry: &NssaiEntry| {
+            self.rejected_nssai
+                .iter()
+                .find(|r| r.sst == entry.sst && r.sd == entry.sd)
+                .map(|r| r.cause)
+        };
+        !own.is_empty()
+            && own.iter().all(|e| rejected_as(e).is_some())
+            && own.iter().any(|e| {
+                rejected_as(e) == Some(RejectedSNssaiCause::NotAvailableInRegistrationArea)
+            })
+    }
+
     /// The Requested NSSAI to send in the next REGISTRATION REQUEST: the
     /// configured requested NSSAI minus every S-NSSAI in the rejected NSSAI
     /// (TS 24.501 §4.6.2.2).
@@ -3080,7 +3105,7 @@ impl MmOrchestrator {
 
     /// Registration Reject handling with the full cause table of
     /// TS 24.501 Sections 5.5.1.2.5 and 5.5.1.3.5.
-    fn handle_registration_reject(&mut self, plain: &[u8]) -> Vec<MmOutput> {
+    fn handle_registration_reject(&mut self, plain: &[u8], protected: bool) -> Vec<MmOutput> {
         let rej = match RegistrationReject::decode(&mut &plain[3..]) {
             Ok(rej) => rej,
             Err(e) => {
@@ -3265,9 +3290,34 @@ impl MmOrchestrator {
             // it not rejected, the UE may start a new update requesting it. The
             // rejected NSSAI was stored above. Before, the UE deleted its allowed
             // NSSAI and entered 5GMM-DEREGISTERED.LIMITED-SERVICE.
+            //
+            // Sub-case 2) i): with every S-NSSAI of the allowed and the
+            // configured NSSAI rejected, one of them for the current
+            // registration area, an integrity protected reject forbids the
+            // registration area's TAIs for roaming (the current TAI alone when
+            // the reject came from outside it) and the UE enters
+            // 5GMM-REGISTERED.LIMITED-SERVICE to look for a cell in another TA.
+            // An unprotected reject does not: it forbids nothing (§5.3.20.2).
             MmCause::NoNetworkSlicesAvailable if self.pending_is_registration_update() => {
                 self.state.switch_update_status(UpdateStatus::NotUpdated);
                 self.registration_attempt_counter = 0;
+                if protected && self.every_s_nssai_rejected_one_for_the_area() {
+                    let ra = self.tai_list.as_deref().map(tai_list_entries);
+                    let forbid = match (self.current_tai_for_reject(), ra) {
+                        (Some(current), Some(ra)) if ra.contains(&current) => ra,
+                        (Some(current), _) => vec![current],
+                        (None, ra) => ra.unwrap_or_default(),
+                    };
+                    for tai in forbid {
+                        Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    }
+                    self.state
+                        .switch_mm_state(MmSubState::RegisteredLimitedService);
+                    return vec![
+                        self.forbidden_tais_output(),
+                        MmOutput::RegistrationFailed(cause),
+                    ];
+                }
                 self.state
                     .switch_mm_state(MmSubState::RegisteredAttemptingRegistrationUpdate);
                 vec![MmOutput::RegistrationFailed(cause)]
@@ -3280,9 +3330,28 @@ impl MmOrchestrator {
             // rejected NSSAI was stored above (#685). Before, the UE deleted its
             // allowed NSSAI and entered 5GMM-DEREGISTERED.LIMITED-SERVICE with
             // its update status unchanged.
+            //
+            // Sub-case 2) i) (and its "neither allowed nor configured NSSAI"
+            // twin, the configured NSSAI here being the configured one): with
+            // every S-NSSAI rejected, one of them for the current registration
+            // area, an integrity protected reject forbids the current TAI for
+            // roaming and the UE enters 5GMM-DEREGISTERED.LIMITED-SERVICE to
+            // look for a cell in another TA. An unprotected reject does not
+            // (§5.3.20.2).
             MmCause::NoNetworkSlicesAvailable => {
                 self.state.switch_update_status(UpdateStatus::NotUpdated);
                 self.registration_attempt_counter = 0;
+                if protected && self.every_s_nssai_rejected_one_for_the_area() {
+                    if let Some(tai) = self.current_tai_for_reject() {
+                        Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    }
+                    self.state
+                        .switch_mm_state(MmSubState::DeregisteredLimitedService);
+                    return vec![
+                        self.forbidden_tais_output(),
+                        MmOutput::RegistrationFailed(cause),
+                    ];
+                }
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredAttemptingRegistration);
                 vec![MmOutput::RegistrationFailed(cause)]
@@ -6000,7 +6069,7 @@ impl MmOrchestrator {
             MmMessageType::AuthenticationReject => self.handle_authentication_reject(),
             MmMessageType::AuthenticationResult => self.handle_authentication_result(&plain),
             MmMessageType::RegistrationAccept => self.handle_registration_accept(&plain),
-            MmMessageType::RegistrationReject => self.handle_registration_reject(&plain),
+            MmMessageType::RegistrationReject => self.handle_registration_reject(&plain, protected),
             MmMessageType::ServiceAccept => self.handle_service_accept(&plain),
             MmMessageType::ServiceReject => self.handle_service_reject(&plain, protected),
             MmMessageType::DeregistrationAcceptUeOriginating => self.handle_deregistration_accept(),
@@ -8890,6 +8959,202 @@ mod tests {
             crate::nas::mm::state::MmState::Deregistered,
             "initial: 5GMM-DEREGISTERED"
         );
+    }
+
+    /// A REGISTRATION REJECT #62 carrying `rejected` as its Rejected NSSAI IE.
+    fn reject_62_with(rejected: &[u8]) -> Vec<u8> {
+        let mut rej = RegistrationReject::new(Ie5gMmCause::new(MmCause::NoNetworkSlicesAvailable));
+        rej.rejected_nssai = Some(rejected.to_vec());
+        let mut pdu = Vec::new();
+        rej.encode(&mut pdu);
+        pdu
+    }
+
+    /// SST 1 rejected "not available in the current registration area".
+    const SST1_REJECTED_FOR_THE_AREA: [u8; 2] = [0x11, 0x01];
+    /// SST 1 rejected "not available in the current PLMN".
+    const SST1_REJECTED_FOR_THE_PLMN: [u8; 2] = [0x10, 0x01];
+
+    /// #685 self-review, TS 24.501 §5.5.1.2.5 #62 sub-case 2) i): an initial
+    /// registration rejected, under integrity protection, with every S-NSSAI of
+    /// the allowed and the configured NSSAI rejected and one of them for the
+    /// current registration area: the current TAI forbidden for roaming and
+    /// 5GMM-DEREGISTERED.LIMITED-SERVICE. Any other case keeps
+    /// ATTEMPTING-REGISTRATION and forbids nothing: an S-NSSAI left, every one
+    /// rejected for the PLMN, and the abuse case, the same reject without
+    /// integrity protection (§5.3.20.2: a spoofed reject must not bar a TA).
+    ///
+    /// REVERT-VERIFIED: without the sub-case this fails at "all rejected, one
+    /// for the area"; without the protection check, at "unprotected"; with
+    /// `all` turned to `any`, at "one S-NSSAI left"; without the registration
+    /// area condition, at "all rejected for the PLMN".
+    #[test]
+    fn a_62_reject_of_every_s_nssai_for_the_area_forbids_the_ta_685() {
+        type Setup = fn(&mut MmOrchestrator);
+        let nothing: Setup = |_| {};
+        let second_slice: Setup = |o| o.allowed_nssai = Some(vec![0x01, 0x01, 0x01, 0x02]);
+        for (what, setup, rejected, protected, limited) in [
+            (
+                "all rejected, one for the area",
+                nothing,
+                &SST1_REJECTED_FOR_THE_AREA,
+                true,
+                true,
+            ),
+            (
+                "one S-NSSAI left",
+                second_slice,
+                &SST1_REJECTED_FOR_THE_AREA,
+                true,
+                false,
+            ),
+            (
+                "all rejected for the PLMN",
+                nothing,
+                &SST1_REJECTED_FOR_THE_PLMN,
+                true,
+                false,
+            ),
+            (
+                "unprotected",
+                nothing,
+                &SST1_REJECTED_FOR_THE_AREA,
+                false,
+                false,
+            ),
+        ] {
+            // A plain reject is processed only before security is activated
+            // (§4.4.4.2), so that case runs without a security context.
+            let mut orch = if protected {
+                establish_security_context()
+            } else {
+                let mut orch = new_orch();
+                orch.start_registration(RegistrationType::InitialRegistration);
+                orch
+            };
+            orch.allowed_nssai = Some(vec![0x01, 0x01]);
+            setup(&mut orch);
+            orch.set_serving_tai(TAI_NOT_IN_LIST);
+            let plain = reject_62_with(rejected);
+            let pdu = if protected {
+                protect_downlink(&orch, &plain, 1)
+            } else {
+                plain
+            };
+            let outs = orch.handle_downlink(&pdu);
+            assert!(
+                outs.contains(&MmOutput::RegistrationFailed(
+                    MmCause::NoNetworkSlicesAvailable
+                )),
+                "{what}: the reject was processed: {outs:?}"
+            );
+            let (substate, forbidden): (_, &[[u8; 6]]) = if limited {
+                (MmSubState::DeregisteredLimitedService, &[TAI_NOT_IN_LIST])
+            } else {
+                (MmSubState::DeregisteredAttemptingRegistration, &[])
+            };
+            assert_eq!(orch.state().mm_substate(), substate, "{what}");
+            assert_eq!(orch.forbidden_tais_roaming(), forbidden, "{what}");
+            assert_eq!(
+                orch.state().update_status(),
+                UpdateStatus::NotUpdated,
+                "{what}"
+            );
+            assert_eq!(orch.registration_attempt_counter(), 0, "{what}");
+        }
+
+        // The abuse case once security is active: a plain reject is discarded
+        // whole (§4.4.4.2), so nothing changes.
+        let mut orch = establish_security_context();
+        orch.allowed_nssai = Some(vec![0x01, 0x01]);
+        orch.set_serving_tai(TAI_NOT_IN_LIST);
+        let outs = orch.handle_downlink(&reject_62_with(&SST1_REJECTED_FOR_THE_AREA));
+        assert!(outs.is_empty(), "plain, after the SMC: {outs:?}");
+        assert_eq!(orch.state().mm_substate(), MmSubState::RegisteredInitiated);
+        assert!(orch.forbidden_tais_roaming().is_empty());
+        assert!(orch.rejected_nssai().is_empty(), "nothing stored either");
+    }
+
+    /// #667 self-review, TS 24.501 §5.5.1.3.5 #62 sub-case 2) i): an update
+    /// rejected so forbids for roaming the TAIs of the registration area when
+    /// the reject came from one of them, the current TAI alone when it came
+    /// from outside, and enters 5GMM-REGISTERED.LIMITED-SERVICE. The 5G-GUTI and
+    /// the security context stay. An S-NSSAI left keeps
+    /// ATTEMPTING-REGISTRATION-UPDATE, and so does the abuse case: the reject
+    /// in the clear on a new connection, before the secure exchange (§4.4.4.2
+    /// lets it through, §5.3.20.2).
+    ///
+    /// REVERT-VERIFIED: without the sub-case this fails at "from the area";
+    /// without the protection check, at "unprotected";
+    /// forbidding the current TAI alone, at "from the area: the area's TAIs";
+    /// forbidding the area from outside it, at "from outside: the current TAI".
+    #[test]
+    fn a_62_reject_of_an_update_for_every_s_nssai_forbids_the_area_667() {
+        const TAI_3: [u8; 6] = [0x99, 0xF9, 0x07, 0x00, 0x00, 0x03];
+        for (what, serving, left, expected) in [
+            (
+                "from the area",
+                TAI_IN_LIST,
+                false,
+                vec![TAI_IN_LIST, TAI_3],
+            ),
+            (
+                "from outside",
+                TAI_NOT_IN_LIST,
+                false,
+                vec![TAI_NOT_IN_LIST],
+            ),
+            ("one S-NSSAI left", TAI_IN_LIST, true, vec![]),
+            ("unprotected", TAI_IN_LIST, false, vec![]),
+        ] {
+            let mut orch = registered_with_update_in_flight(
+                RegistrationType::MobilityRegistrationUpdating,
+                serving,
+            );
+            // A two-TAI registration area: TAC 1 and TAC 3.
+            orch.tai_list = Some(vec![
+                0x01, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03,
+            ]);
+            if left {
+                orch.allowed_nssai = Some(vec![0x01, 0x01, 0x01, 0x02]);
+            }
+            let plain = reject_62_with(&SST1_REJECTED_FOR_THE_AREA);
+            let rej = if what == "unprotected" {
+                // A new NAS signalling connection: no secure exchange on it yet.
+                orch.secure_exchange = false;
+                plain
+            } else {
+                protect_downlink(&orch, &plain, 2)
+            };
+            let outs = orch.handle_downlink(&rej);
+            assert!(
+                outs.contains(&MmOutput::RegistrationFailed(
+                    MmCause::NoNetworkSlicesAvailable
+                )),
+                "{what}: the reject was processed: {outs:?}"
+            );
+            let substate = if left || expected.is_empty() {
+                MmSubState::RegisteredAttemptingRegistrationUpdate
+            } else {
+                MmSubState::RegisteredLimitedService
+            };
+            assert_eq!(orch.state().mm_substate(), substate, "{what}");
+            assert_eq!(
+                orch.forbidden_tais_roaming(),
+                expected.as_slice(),
+                "{what}: {}",
+                if serving == TAI_IN_LIST {
+                    "the area's TAIs"
+                } else {
+                    "the current TAI"
+                }
+            );
+            assert!(orch.stored_guti().is_some(), "{what}: the 5G-GUTI stays");
+            assert!(
+                orch.security_context().is_active(),
+                "{what}: the context stays"
+            );
+        }
     }
 
     /// #277, §5.2.3.2.3: in ATTEMPTING-REGISTRATION-UPDATE no data Service Request
