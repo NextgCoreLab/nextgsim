@@ -398,6 +398,10 @@ async fn nea2_up_to_the_reestablishment(gnb_ncc: u8) -> Nea2Pair {
 /// handed to the UE. The gNB's AS context holds NCC `gnb_ncc` and `gnb_kgnb`
 /// (default [`KGNB`]); the UE is given `KAMF`, the root of its NH chain (#325).
 /// Returns the pair and the command's channel and PDU.
+///
+/// Callers `Box::pin` it: the future holds both RRC tasks, and nested inside
+/// its callers' futures it overflowed a test thread's 2 MiB stack in the
+/// `sdap-dataplane` build.
 async fn nea2_command_sent(
     gnb_ncc: u8,
     gnb_kgnb: Option<[u8; 32]>,
@@ -511,7 +515,7 @@ async fn nea2_secured(gnb_ncc: u8, gnb_kgnb: Option<[u8; 32]>) -> Nea2Pair {
         },
         smc_ch,
         protected_smc,
-    ) = nea2_command_sent(gnb_ncc, gnb_kgnb).await;
+    ) = Box::pin(nea2_command_sent(gnb_ncc, gnb_kgnb)).await;
 
     // A downlink NAS PDU right behind the command, before the UE has answered --
     // the Registration Accept the AMF sends after the SMC. It must already be
@@ -1047,7 +1051,7 @@ async fn a_drb_setup_behind_the_security_mode_command_reaches_the_ue_700() {
         },
         smc_ch,
         protected_smc,
-    ) = nea2_command_sent(0, None).await;
+    ) = Box::pin(nea2_command_sent(0, None)).await;
 
     // The session's PDU SESSION ESTABLISHMENT ACCEPT rides its DRB setup (#690).
     let accept = vec![0x2E, 0x05, 0x01, 0xC2, 0x11, 0x00];
