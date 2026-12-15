@@ -5473,6 +5473,24 @@ impl MmOrchestrator {
             );
             return Vec::new();
         }
+        // TS 24.501 §4.4.5: "Once the encryption of NAS messages has been
+        // started between the AMF and the UE, the receiver shall discard the
+        // unciphered NAS messages which shall have been ciphered". From the
+        // secure exchange on, the AMF ciphers every message but the SECURITY
+        // MODE COMMAND, which is routed above. So a downlink that is integrity
+        // protected only (security header type 1) is discarded (#662). Before,
+        // it was processed. The check comes before the MAC and COUNT: the
+        // security header type is outside the NAS-MAC (§4.4.3.3, octets 7 to
+        // n), so a ciphered message rewritten to type 1 still verifies. It
+        // used up the COUNT of the genuine message, which was then discarded as
+        // a replay.
+        if self.secure_exchange && !sht.is_ciphered() {
+            warn!(
+                "Unciphered NAS message (SHT 0x{sht_byte:02x}) received after the secure exchange: \
+                 discarded (TS 24.501 §4.4.5)"
+            );
+            return Vec::new();
+        }
 
         // Estimate the downlink count and verify the MAC over SQN||payload
         // (the payload is still ciphered at this point, matching the
@@ -5588,9 +5606,17 @@ impl MmOrchestrator {
                 self.handle_network_deregistration(&plain)
             }
             MmMessageType::SecurityModeCommand => {
-                // TS 24.501 4.4.4.2: an SMC must arrive integrity protected
-                // with a new-context security header; a plain SMC is discarded
-                warn!("Security Mode Command without integrity protection: discarded");
+                // TS 24.501 §5.4.2.2: the AMF sends a SECURITY MODE COMMAND
+                // under security header type "integrity protected with new 5G
+                // NAS security context", and `handle_downlink` routes that one
+                // to `handle_security_mode_command`. One in the clear never gets
+                // here (the §4.4.4.2 allow-list above). So this one came
+                // protected under another security header type, and it is
+                // discarded. The log said "without integrity protection" (#662).
+                warn!(
+                    "Security Mode Command under a security header type other than \
+                     \"new 5G NAS security context\": discarded (TS 24.501 §5.4.2.2)"
+                );
                 Vec::new()
             }
             // Owned by the caller, but their mandatory IEs are checked here so an
@@ -14236,6 +14262,147 @@ mod tests {
             "after the security mode control procedure: ciphered"
         );
         assert_eq!(plain, status);
+    }
+
+    /// `plain` protected under `orch`'s context at downlink SQN `sqn` the way
+    /// the network protects a message it does not cipher: integrity
+    /// protected only, security header type 1 (#662).
+    fn integrity_protected_662(orch: &MmOrchestrator, plain: &[u8], sqn: u8) -> Vec<u8> {
+        let sec = orch.security_context();
+        let count = sec.estimate_downlink_count(sqn);
+        let mac = compute_nas_mac(
+            sec.integrity_algorithm(),
+            sec.keys().knas_int().expect("KNASint"),
+            &count,
+            NasDirection::Downlink,
+            sqn,
+            plain,
+        );
+        let mut out = vec![0x7E, u8::from(SecurityHeaderType::IntegrityProtected)];
+        out.extend_from_slice(&mac);
+        out.push(sqn);
+        out.extend_from_slice(plain);
+        out
+    }
+
+    /// **#662**, TS 24.501 §4.4.5: "Once the encryption of NAS messages has
+    /// been started between the AMF and the UE, the receiver shall discard the
+    /// unciphered NAS messages which shall have been ciphered". After the
+    /// secure exchange, a downlink that is integrity protected but not
+    /// ciphered (security header type 1) is discarded, and leaves the downlink
+    /// COUNT. A 5GMM STATUS is not handed on, and a REGISTRATION ACCEPT does
+    /// not complete a mobility registration update; the same messages ciphered
+    /// are processed. Before the secure exchange of a new connection, type 1
+    /// is still processed (§4.4.2.5 a)): an IDENTITY REQUEST for the SUCI,
+    /// which is on the §4.4.4.2 list. Before, type 1 was processed after the
+    /// exchange too.
+    ///
+    /// REVERT-VERIFIED: without the discard, this fails at "after the secure
+    /// exchange: a type 1 5GMM STATUS is discarded".
+    #[test]
+    fn an_unciphered_downlink_after_the_secure_exchange_is_discarded_662() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        assert!(orch.secure_exchange, "precondition: the secure exchange");
+        let mut status = Vec::new();
+        FiveGMmStatus::new(MmCause::MessageTypeNonExistent).encode(&mut status);
+        let dl = *orch.security_context().downlink_count();
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let outs = orch.handle_downlink(&integrity_protected_662(&orch, &status, sqn));
+        assert!(
+            outs.is_empty(),
+            "after the secure exchange: a type 1 5GMM STATUS is discarded: {outs:?}"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count().to_u32(),
+            dl.to_u32(),
+            "after the secure exchange: the downlink COUNT is left"
+        );
+        let outs = orch.handle_downlink(&protect_downlink(&orch, &status, sqn));
+        assert_eq!(
+            outs,
+            vec![MmOutput::NotHandled(status.clone())],
+            "after the secure exchange: the same 5GMM STATUS, ciphered, is handed on"
+        );
+
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        assert!(!outs.is_empty(), "precondition: a REGISTRATION REQUEST");
+        assert_eq!(
+            orch.state().mm_state(),
+            crate::nas::mm::state::MmState::RegisteredInitiated,
+            "precondition"
+        );
+        let accept = build_registration_accept_pdu(true);
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let outs = orch.handle_downlink(&integrity_protected_662(&orch, &accept, sqn));
+        assert!(
+            outs.is_empty(),
+            "after the secure exchange: a type 1 REGISTRATION ACCEPT is discarded: {outs:?}"
+        );
+        assert_eq!(
+            orch.state().mm_state(),
+            crate::nas::mm::state::MmState::RegisteredInitiated,
+            "after the secure exchange: a type 1 REGISTRATION ACCEPT completes nothing"
+        );
+        orch.handle_downlink(&protect_downlink(&orch, &accept, sqn));
+        assert_eq!(
+            orch.state().mm_state(),
+            crate::nas::mm::state::MmState::Registered,
+            "after the secure exchange: the same REGISTRATION ACCEPT, ciphered, completes it"
+        );
+
+        let mut orch = registered_ue_after_release_603();
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        assert!(!orch.secure_exchange, "precondition: a new connection");
+        let mut req = Vec::new();
+        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let outs = orch.handle_downlink(&integrity_protected_662(&orch, &req, sqn));
+        assert_eq!(
+            outs,
+            vec![MmOutput::NotHandled(req)],
+            "before the secure exchange: a type 1 IDENTITY REQUEST is handed on"
+        );
+    }
+
+    /// **#662**, TS 24.501 §4.4.3.3, §4.4.5: the security header type is
+    /// outside the NAS-MAC, which covers the sequence number and the message
+    /// (octets 7 to n). A ciphered downlink (type 2) rewritten on the way to
+    /// type 1 still verifies. After the secure exchange it is discarded
+    /// before its COUNT is taken, so the genuine message, which comes next
+    /// at the same COUNT, is processed. Before, the rewritten message used up
+    /// the COUNT and its ciphertext was read as a 5GMM message, and the
+    /// genuine message was then discarded as a replay.
+    ///
+    /// REVERT-VERIFIED: without the discard, and with the discard after the
+    /// COUNT is taken, this fails at "the rewritten message leaves the
+    /// downlink COUNT".
+    #[test]
+    fn a_ciphered_downlink_rewritten_to_type_1_does_not_use_up_its_count_662() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let mut status = Vec::new();
+        FiveGMmStatus::new(MmCause::MessageTypeNonExistent).encode(&mut status);
+        let dl = *orch.security_context().downlink_count();
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let genuine = protect_downlink(&orch, &status, sqn);
+        let mut rewritten = genuine.clone();
+        rewritten[1] = u8::from(SecurityHeaderType::IntegrityProtected);
+
+        let outs = orch.handle_downlink(&rewritten);
+        assert!(
+            outs.is_empty(),
+            "the rewritten message is discarded: {outs:?}"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count().to_u32(),
+            dl.to_u32(),
+            "the rewritten message leaves the downlink COUNT"
+        );
+        let outs = orch.handle_downlink(&genuine);
+        assert_eq!(
+            outs,
+            vec![MmOutput::NotHandled(status)],
+            "the genuine message is then processed"
+        );
     }
 
     /// **#603** (review m2), TS 24.501 §4.4.2.5 a), §4.4.4.2: only a ciphered
