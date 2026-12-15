@@ -15,6 +15,7 @@ dispatch.
 | **Format** | `cargo fmt --all -- --check` | any rustfmt diff |
 | **Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` | any warning, in any workspace crate and its tests (#506) |
 | **Test** | `cargo test --workspace` | any failing test. The job adds swap first, because the generated RRC codecs need the memory |
+| **Book** | `scripts/check_book.sh --self-test`, then `scripts/check_book.sh` (`mdbook build docs-book`, mdBook 0.5.4) | a book that does not build or logs an ERROR, no `docs/book/index.html`, a page under `docs-book/src/` that `SUMMARY.md` leaves out, or a committed `docs/book/` (#618) |
 
 **Feature-gated jobs** (every push and PR). A default build compiles none of
 these surfaces, so each has its own job that turns the feature on and runs its
@@ -54,15 +55,47 @@ network-triggered re-registration) and the EPC stage (LTE attach and ping). See
 
 ### `pages.yml`
 
-Deploys `docs/` to GitHub Pages **only when a release is published**
-(`on: release: [published]`, plus `workflow_dispatch` for a manual deploy). A
-release that `release.yml` creates does not start it: that release is made with
-the workflow's `GITHUB_TOKEN`, and what that token does starts no other
-workflow (a GitHub Actions rule). So after a release, run `pages.yml` by hand
-from the Actions tab.
-The mdBook under `docs-book/` builds into `docs/book/`, which is committed, so
-rebuild it (`mdbook build docs-book`) in the same change as any edit under
-`docs-book/src/`.
+Builds the docs site and deploys it to GitHub Pages. It runs when a release is
+published (`on: release: [published]`) and by hand (`workflow_dispatch`), not
+on every docs push. A run builds and publishes the commit it checks out: the
+release's tag when a release starts it, and the branch or tag picked in **Use
+workflow from** when it is run by hand.
+
+The `github-pages` environment decides which runs may deploy (**Settings >
+Environments > github-pages > Deployment branches and tags**). It allows the
+`main` branch and tags matching `[0-9]*.[0-9]*.[0-9]*`. That covers every
+version `release.yml` accepts, such as `0.2.0`, `1.10.3` and `0.2.0-rc1`; a tag
+such as `v0.2.0` does not match. A run from any other branch or tag builds,
+and then the environment refuses its `deploy` job. The tag rule was added in
+December 2026; before it, a run on a tag was refused too, as the 0.1.0
+release's run was.
+
+How a release's docs reach the site:
+- **A release a person publishes** (on the Releases page, or with `gh release
+  create` and their own token) starts `pages.yml` on the release's tag, which
+  deploys the docs of exactly the tagged commit.
+- **A release that `release.yml` creates does not start it:** that release is
+  made with the workflow's `GITHUB_TOKEN`, and what that token does starts no
+  other workflow (a GitHub Actions rule). So after a release, run `pages.yml`
+  by hand from the Actions tab. Pick the release tag in **Use workflow from**
+  to publish exactly that release's docs, whatever has merged since; `main`,
+  the default, publishes `main`.
+
+A run by hand from a tag made before #618 runs that tag's own `pages.yml`, which
+builds nothing and uploads `docs/` as it was committed at the tag. `0.0.1` and
+`0.1.0` predate the mdBook, so a run from either publishes a site with no
+`/book/` at all, until `pages.yml` runs again from `main` or a later release tag.
+
+The build installs mdBook **0.5.4**
+(`cargo install mdbook --version 0.5.4 --locked`, the version nextgcore's
+`pages.yml` pins) and runs `scripts/check_book.sh`, the same checks as the
+**Book** job: it builds the book into `docs/book/`, and fails on an mdBook
+error or ERROR line, a missing `docs/book/index.html`, or a page that
+`SUMMARY.md` leaves out. The site is everything committed under `docs/` plus
+that book, served under `/book/`, from the commit the run checks out.
+`docs/book/` is a build output and is not committed (#618): the committed copy
+was published as it was, and went stale between rebuilds by hand. To preview
+the book locally, install the same version and run `mdbook serve docs-book`.
 
 ### `release.yml`
 

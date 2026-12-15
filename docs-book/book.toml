@@ -5,7 +5,11 @@ language = "en"
 src = "src"
 
 [build]
+# Not committed: pages.yml builds the book here at publish time (#618).
 build-dir = "../docs/book"
+# As in nextgcore's book.toml: a SUMMARY.md entry whose file is missing fails
+# the build, rather than mdBook creating an empty page for it.
+create-missing = false
 
 [output.html]
 default-theme = "navy"
