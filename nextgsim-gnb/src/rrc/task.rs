@@ -970,7 +970,8 @@ impl RrcTask {
                 true
             }
             Ok(UlDcchMessage::SecurityModeFailure { rrc_transaction_id }) => {
-                self.handle_security_mode_failure(ue_id, rrc_transaction_id);
+                self.handle_security_mode_failure(ue_id, rrc_transaction_id)
+                    .await;
                 true
             }
             Ok(UlDcchMessage::SidelinkUeInformation(request)) => {
@@ -1232,7 +1233,7 @@ impl RrcTask {
     /// Before issue #151 a `SecurityModeFailure` could not reach here at all — its
     /// leading byte's low nibble was read as an unhandled type and it was dropped
     /// at debug level, so a refusing UE looked identical to a silent one.
-    fn handle_security_mode_failure(&mut self, ue_id: i32, echoed_tid: u8) {
+    async fn handle_security_mode_failure(&mut self, ue_id: i32, echoed_tid: u8) {
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
             match ctx
                 .transactions
@@ -1251,10 +1252,28 @@ impl RrcTask {
         }
         // The UE keeps its previous configuration (§5.3.4.4), so the downlink the
         // SecurityModeCommand turned on goes back off (#285).
+        let mut unread = Vec::new();
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
             if !ctx.as_security_active() {
                 ctx.dl_protection_active = false;
+                unread = std::mem::take(&mut ctx.reconfigurations_before_smc_answer);
             }
+        }
+        // The reconfigurations sent behind the command went protected with keys
+        // the UE refused, so it could not read them (#700): the radio bearer
+        // establishment failed (TS 38.331 §5.3.1.2). Their NAS PDUs are passed on
+        // in the clear, as for a reconfiguration refused outright (#627). The
+        // connection is kept, as for every SecurityModeFailure here (see above);
+        // §5.3.1.2's "should release the RRC connection" is not taken up.
+        for pdu in unread {
+            warn!(
+                "UE[{ue_id}]: a DRB reconfiguration sent behind the refused \
+                 SecurityModeCommand was not readable by the UE; passing its NAS \
+                 PDUs on (TS 38.331 §5.3.1.2)"
+            );
+            let _ = self
+                .pass_on_refused_reconfigurations_nas_pdus(ue_id, pdu.data())
+                .await;
         }
         warn!(
             "SecurityModeFailure from UE[{}], tid={}: the UE refused AS security and \
@@ -2285,6 +2304,76 @@ impl RrcTask {
     // UE now sends a real ULInformationTransfer and the typed dispatch reads its
     // `dedicatedNAS-Message`, so the slice -- which would have mangled any
     // conformant peer's NAS -- is gone (issue #151).
+
+    /// Deliver an RRCReconfiguration from the NGAP plane (a DRB setup, modify or
+    /// release) on SRB1 (TS 38.331 §5.3.5.6).
+    ///
+    /// TS 33.501 §6.5 / §6.6.1: a DRB carries user data, and user data must not
+    /// flow unprotected. Gated here rather than at the NGAP plane, because this
+    /// is the point where the configuration reaches the air (issue #31,
+    /// criterion 5). The gate opens when the initial AS security activation has
+    /// been INITIATED, not when it is confirmed (#700): TS 38.331 §5.3.1.2,
+    /// "the network may do this prior to receiving the confirmation of the
+    /// initial AS security activation from the UE. In any case, the network will
+    /// apply both ciphering and integrity protection for the RRC reconfiguration
+    /// messages used to establish SRB2, DRBs". The reconfiguration goes protected
+    /// with the new keys,
+    /// behind the SecurityModeCommand on the same FIFO, and the UE processes it
+    /// after the command (§5.3.4, §5.3.5). Gating on the SecurityModeComplete
+    /// instead refused the DRB of every session an Initial Context Setup carried,
+    /// since that DRB setup goes right behind the command (#700).
+    ///
+    /// Still refused when no protected SecurityModeCommand went out: its NAS
+    /// PDUs are passed on (#627). Only gated when the switch is on: with it off
+    /// no UE ever activates AS security, so gating would block every DRB and
+    /// take the data plane down.
+    ///
+    /// Public because it is a real message-handler entry point the in-process
+    /// cross-end test drives (`tests/src/rrc_handshake.rs`).
+    pub async fn handle_rrc_reconfiguration(&mut self, ue_id: i32, pdu: OctetString) {
+        if self.task_base.config.as_security_enabled {
+            let Some(ctx) = self
+                .ue_manager
+                .try_find_ue_mut(ue_id)
+                .filter(|c| c.as_security_activation_initiated())
+            else {
+                warn!(
+                    "Refusing to establish a DRB for UE {ue_id}: AS security activation \
+                     has not been initiated, so user data would cross the radio \
+                     unprotected (TS 33.501 §6.6.1, TS 38.331 §5.3.1.2)"
+                );
+                // The NAS-PDUs it carried still go (#627). An unreadable list is
+                // logged inside.
+                let _ = self
+                    .pass_on_refused_reconfigurations_nas_pdus(ue_id, pdu.data())
+                    .await;
+                return;
+            };
+            if !ctx.as_security_active() {
+                // Kept until the SecurityModeCommand is answered: on a
+                // SecurityModeFailure the UE could not read it (#700).
+                ctx.reconfigurations_before_smc_answer.push(pdu.clone());
+                info!(
+                    "UE {ue_id}: configuring a DRB after the SecurityModeCommand, before \
+                     its Complete, protected with the new keys (TS 38.331 §5.3.1.2)"
+                );
+            }
+        }
+        info!(
+            "Sending RRC Reconfiguration to UE {} ({} bytes)",
+            ue_id,
+            pdu.len()
+        );
+        self.send_rrc_message(ue_id, RrcChannel::DlDcch, pdu).await;
+        // §5.3.5.5.9: a secondary cell is added by a reconfiguration too, and only
+        // makes sense once the UE has a DRB-bearing configuration to add it to.
+        // No-op unless one is configured.
+        self.send_scell_configuration(ue_id).await;
+        // §5.3.5.13: candidates are configured by a reconfiguration too, and the
+        // UE needs a serving configuration to compare them against. No-op unless
+        // armed (issue #160).
+        self.send_conditional_handover_configuration(ue_id).await;
+    }
 
     /// Passes on the NAS PDUs of an RRCReconfiguration refused before AS security
     /// (nextgsim #627), each in a DLInformationTransfer, in the order listed, as
@@ -3951,56 +4040,7 @@ impl Task for RrcTask {
                                 );
                             }
                             RrcMessage::RrcReconfiguration { ue_id, pdu } => {
-                                // TS 33.501 §6.5 / §6.6.1: a DRB carries user data,
-                                // and user data must not flow before AS security is
-                                // activated. Gated here rather than at the NGAP
-                                // plane, because this is the point where the
-                                // configuration reaches the air (issue #31,
-                                // criterion 5).
-                                //
-                                // Only gated when the switch is on: with it off no
-                                // UE ever activates AS security, so gating would
-                                // block every DRB and take the data plane down.
-                                if self.task_base.config.as_security_enabled
-                                    && !self
-                                        .ue_manager
-                                        .try_find_ue(ue_id)
-                                        .is_some_and(super::ue_context::RrcUeContext::as_security_active)
-                                {
-                                    warn!(
-                                        "Refusing to establish a DRB for UE {ue_id}: AS \
-                                         security is not activated, so user data would \
-                                         cross the radio unprotected (TS 33.501 §6.6.1)"
-                                    );
-                                    // The NAS-PDUs it carried still go (#627).
-                                    // An unreadable list is logged inside.
-                                    let _ = self
-                                        .pass_on_refused_reconfigurations_nas_pdus(
-                                            ue_id,
-                                            pdu.data(),
-                                        )
-                                        .await;
-                                    continue;
-                                }
-                                // TS 38.331 §5.3.5.6: deliver the RRCReconfiguration
-                                // (DRB setup) on SRB1 (DL-DCCH).
-                                info!(
-                                    "Sending RRC Reconfiguration to UE {} ({} bytes)",
-                                    ue_id,
-                                    pdu.len()
-                                );
-                                self.send_rrc_message(ue_id, RrcChannel::DlDcch, pdu).await;
-                                // §5.3.5.5.9: a secondary cell is added by a
-                                // reconfiguration too, and only makes sense once
-                                // the UE has a DRB-bearing configuration to add
-                                // it to. No-op unless one is configured.
-                                self.send_scell_configuration(ue_id).await;
-                                // §5.3.5.13: candidates are configured by a
-                                // reconfiguration too, and the UE needs a serving
-                                // configuration to compare them against. No-op
-                                // unless armed (issue #160).
-                                self.send_conditional_handover_configuration(ue_id)
-                                    .await;
+                                self.handle_rrc_reconfiguration(ue_id, pdu).await;
                             }
                             RrcMessage::ExpectHandoverArrival { ue_id, c_rnti, security } => {
                                 self.handle_expect_secured_handover_arrival(
@@ -6813,7 +6853,7 @@ mod tests {
                 plain,
                 "protected at DL COUNT 1 before the SecurityModeComplete"
             );
-            task.handle_security_mode_failure(7, 0);
+            task.handle_security_mode_failure(7, 0).await;
             let after = task
                 .protect_dl_dcch(7, RrcChannel::DlDcch, OctetString::from_slice(&plain))
                 .expect("sent");
@@ -6900,8 +6940,9 @@ mod tests {
     }
 
     /// #31, criterion 5: a DRB-establishing RRCReconfiguration is refused while AS
-    /// security is not activated, because a DRB carries user data
-    /// (TS 33.501 §6.6.1).
+    /// security activation has not even been initiated (no protected
+    /// SecurityModeCommand went out), because a DRB carries user data
+    /// (TS 33.501 §6.6.1). Once the command is out it goes, protected (#700).
     #[test]
     fn a_drb_reconfiguration_is_refused_before_as_security_is_activated() {
         let (task_base, _app_rx, _ngap_rx, rrc_tx_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
@@ -7012,6 +7053,177 @@ mod tests {
             );
             assert!(try_take_downlink_rrc(&mut rls_rx, 7).is_some());
         });
+    }
+
+    /// #700: a connected UE keyed by the NGAP plane, with a protected SecurityModeCommand
+    /// sent and not yet answered -- where an Initial Context Setup leaves it
+    /// when it hands over the DRB setup of the sessions it carries. Returns the
+    /// SecurityModeCommand's DL-DCCH PDU.
+    async fn awaiting_security_mode_answer_700(
+        task: &mut RrcTask,
+        rls_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<RlsMessage>>,
+        ue_id: i32,
+    ) -> OctetString {
+        use nextgsim_rrc::procedures::rrc_reestablishment::{
+            phys_cell_id_from_nci, SIMULATED_C_RNTI,
+        };
+        use nextgsim_rrc::procedures::security_mode::{
+            encode_security_mode_command, CipheringAlgorithmType, IntegrityAlgorithmType,
+            SecurityAlgorithms, SecurityModeCommandParams,
+        };
+        task.handle_as_security_for_reestablishment(
+            ue_id,
+            ReestablishmentSecurity {
+                k_rrc_int: AS_K_INT,
+                k_rrc_enc: AS_K_ENC,
+                integrity_alg_id: 2,
+                ciphering_alg_id: 2,
+                c_rnti: SIMULATED_C_RNTI,
+                phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
+                next_hop_chaining_count: 0,
+                kgnb: [0x11; 32],
+            },
+        );
+        while try_take_downlink_rrc(rls_rx, ue_id).is_some() {}
+        let smc = encode_security_mode_command(&SecurityModeCommandParams {
+            rrc_transaction_id: 0,
+            security_algorithms: SecurityAlgorithms {
+                ciphering_algorithm: CipheringAlgorithmType::Nea2,
+                integrity_algorithm: Some(IntegrityAlgorithmType::Nia2),
+            },
+        })
+        .expect("encode SecurityModeCommand");
+        task.handle_security_mode_command(ue_id, OctetString::from_slice(&smc))
+            .await;
+        try_take_downlink_rrc(rls_rx, ue_id)
+            .expect("the SecurityModeCommand")
+            .1
+    }
+
+    /// #700: a DRB setup carrying a NAS PDU, as #690 builds it for a session.
+    fn drb_setup_with_nas_700(nas: &[u8]) -> Vec<u8> {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_reconfiguration_params, DrbIntegrityProtection, DrbRlcMode,
+        };
+        let mut params = build_drb_reconfiguration_params(
+            0,
+            5,
+            1,
+            4,
+            &[9],
+            true,
+            DrbIntegrityProtection::Disabled,
+            DrbRlcMode::Unacknowledged,
+            None,
+        )
+        .expect("build");
+        params.dedicated_nas_message_list = vec![nas.to_vec()];
+        encode_rrc_reconfiguration(&params).expect("encode")
+    }
+
+    /// #700: the DRB setup an Initial Context Setup hands over right behind the
+    /// SecurityModeCommand goes to the UE, protected with the new keys at the
+    /// next DL COUNT, instead of being refused for want of the Complete.
+    /// TS 38.331 §5.3.1.2: the network may establish DRBs "prior to receiving
+    /// the confirmation of the initial AS security activation from the UE", and
+    /// "will apply both ciphering and integrity protection" to that
+    /// reconfiguration.
+    #[test]
+    fn a_drb_setup_behind_the_security_mode_command_goes_protected_700() {
+        let nas = vec![0x2E, 0x05, 0x01, 0xC2, 0x11, 0x00];
+        let setup = drb_setup_with_nas_700(&nas);
+        let (mut task, _ngap_rx, mut rls_rx) = rrc_task_with_connected_ue(as_security_config(), 7);
+        run_async(async {
+            awaiting_security_mode_answer_700(&mut task, &mut rls_rx, 7).await;
+            task.handle_rrc_reconfiguration(7, OctetString::from_slice(&setup))
+                .await;
+        });
+        let (_, sent) = try_take_downlink_rrc(&mut rls_rx, 7)
+            .expect("the DRB setup goes, not refused for want of the Complete");
+        assert_eq!(
+            ue_side_security()
+                .unprotect(1, 0, 1, sent.data())
+                .expect("protected with the new keys"),
+            setup,
+            "the DRB setup itself, at DL COUNT 1 behind the command"
+        );
+        assert!(
+            try_take_downlink_rrc(&mut rls_rx, 7).is_none(),
+            "nothing else: its NAS PDU rides it, it is not also passed on"
+        );
+        assert_eq!(
+            task.ue_manager
+                .try_find_ue(7)
+                .unwrap()
+                .reconfigurations_before_smc_answer
+                .len(),
+            1,
+            "kept until the command is answered"
+        );
+    }
+
+    /// #700: when the UE answers the SecurityModeCommand with a
+    /// SecurityModeFailure it could not read the DRB setup sent behind it, which
+    /// went protected with the keys it refused: the radio bearer establishment
+    /// failed (TS 38.331 §5.3.1.2). The NAS PDU it carried is passed on in the
+    /// clear, as for a reconfiguration refused outright (#627).
+    #[test]
+    fn a_security_mode_failure_passes_on_the_unread_drb_setups_nas_700() {
+        use nextgsim_rrc::procedures::dcch_dispatch::{dispatch_dl_dcch, DlDcchMessage};
+        let nas = vec![0x2E, 0x05, 0x01, 0xC2, 0x11, 0x00];
+        let setup = drb_setup_with_nas_700(&nas);
+        let (mut task, _ngap_rx, mut rls_rx) = rrc_task_with_connected_ue(as_security_config(), 7);
+        run_async(async {
+            awaiting_security_mode_answer_700(&mut task, &mut rls_rx, 7).await;
+            task.handle_rrc_reconfiguration(7, OctetString::from_slice(&setup))
+                .await;
+            while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+            task.handle_security_mode_failure(7, 0).await;
+        });
+        let (_, sent) = try_take_downlink_rrc(&mut rls_rx, 7).expect("the NAS PDU is passed on");
+        match dispatch_dl_dcch(sent.data()).expect("in the clear: a DL-DCCH-Message") {
+            DlDcchMessage::DlInformationTransfer(t) => {
+                assert_eq!(t.dedicated_nas_message, Some(nas));
+            }
+            other => panic!("a DLInformationTransfer, not {other:?}"),
+        }
+        assert!(try_take_downlink_rrc(&mut rls_rx, 7).is_none());
+        assert!(task
+            .ue_manager
+            .try_find_ue(7)
+            .unwrap()
+            .reconfigurations_before_smc_answer
+            .is_empty());
+    }
+
+    /// #700: a SecurityModeComplete that activates AS security means the UE
+    /// read what followed the command, so nothing is kept: a SecurityModeFailure
+    /// arriving after it passes nothing on a second time.
+    #[test]
+    fn a_verified_security_mode_complete_settles_the_drb_setup_700() {
+        let nas = vec![0x2E, 0x05, 0x01, 0xC2, 0x11, 0x00];
+        let setup = drb_setup_with_nas_700(&nas);
+        let (mut task, _ngap_rx, mut rls_rx) = rrc_task_with_connected_ue(as_security_config(), 7);
+        run_async(async {
+            awaiting_security_mode_answer_700(&mut task, &mut rls_rx, 7).await;
+            task.handle_rrc_reconfiguration(7, OctetString::from_slice(&setup))
+                .await;
+            while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+            // As a Complete whose MAC-I verified (the UL-DCCH path sets this).
+            task.ue_manager
+                .try_find_ue_mut(7)
+                .unwrap()
+                .smc_complete_verified = true;
+            task.handle_security_mode_complete(7, 0);
+            let ctx = task.ue_manager.try_find_ue(7).unwrap();
+            assert!(ctx.as_security_active());
+            assert!(ctx.reconfigurations_before_smc_answer.is_empty());
+            task.handle_security_mode_failure(7, 0).await;
+        });
+        assert!(
+            try_take_downlink_rrc(&mut rls_rx, 7).is_none(),
+            "a late failure does not pass the NAS PDU on again"
+        );
     }
 
     // ========================================================================
