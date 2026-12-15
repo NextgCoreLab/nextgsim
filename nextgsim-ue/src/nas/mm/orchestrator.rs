@@ -3770,6 +3770,26 @@ impl MmOrchestrator {
             && !emergency_null
             && self.sec.is_active()
             && smc.ng_ksi == self.sec.nas_ksi();
+        // TS 33.501 §6.7.2 protects the command with "the K_AMF indicated by
+        // the ngKSI". A command naming neither the partial native context nor
+        // the context in `sec` names no KAMF the UE holds: it is not accepted
+        // (TS 24.501 §5.4.2.5), and the context in use stays as it is (#664).
+        // Before, it was staged from the context in `sec`, which then took the
+        // ngKSI it named. The exception is the emergency command of §5.4.2.2
+        // and §5.4.2.3 (`emergency_null` above), for which the UE takes a
+        // context of its own into use; with null algorithms, the one in `sec`
+        // serves.
+        if !takes_partial && smc.ng_ksi != self.sec.nas_ksi() && !emergency_null {
+            warn!(
+                "SMC names ngKSI {} ({:?}), which the UE does not hold (in `sec`: {}, partial \
+                 native: {:?}): rejecting",
+                smc.ng_ksi.ksi,
+                smc.ng_ksi.tsc,
+                self.sec.ng_ksi(),
+                self.partial_native.as_ref().map(NasSecurityContext::ng_ksi)
+            );
+            return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
+        }
         let (mut staged, mut staged_abba) = match from_partial {
             Some(p) => (p.clone(), p.keys().abba.clone()),
             None => (self.sec.clone(), self.abba.clone()),
@@ -8432,13 +8452,15 @@ mod tests {
         (pdu[1], payload)
     }
 
-    /// A Security Mode Command selecting NEA2/NIA2 and signalling `abba`,
-    /// with its NAS-MAC computed under the KAMF that ABBA gives, or `bad_mac`
-    /// (#619).
+    /// A Security Mode Command about the context in use, selecting NEA2/NIA2
+    /// and signalling `abba`, with its NAS-MAC computed under the KAMF that
+    /// ABBA gives at the network's next downlink COUNT, or `bad_mac` (#619).
+    /// It names the ngKSI in use: it named ngKSI 1, which the UE does not
+    /// hold, and is rejected for that since #664.
     fn smc_with_abba_619(orch: &MmOrchestrator, abba: &[u8], bad_mac: Option<[u8; 4]>) -> Vec<u8> {
         let mut smc = SecurityModeCommand::new(
             IeNasSecurityAlgorithms::new(2, 2),
-            NasKeySetIdentifier::new(nextgsim_nas::security::SecurityContextType::Native, 1),
+            orch.security_context().nas_ksi(),
             replayed_caps(orch),
         );
         smc.abba = Some(abba.to_vec());
@@ -8447,19 +8469,20 @@ mod tests {
         let kseaf = *orch.security_context().keys().kseaf().expect("KSEAF");
         let kamf = derive_kamf(&kseaf, orch.identity.supi.as_bytes(), abba);
         let knas_int = nextgsim_crypto::kdf::derive_knas_int(&kamf, 2);
+        let count = next_downlink_count_663(orch);
         let mac = bad_mac.unwrap_or_else(|| {
             compute_nas_mac(
                 IntegrityAlgorithm::Nia2,
                 &knas_int,
-                &NasCount::new(0, 0),
+                &count,
                 NasDirection::Downlink,
-                0,
+                count.sqn,
                 &inner,
             )
         });
         let mut pdu = vec![0x7E, 0x03];
         pdu.extend_from_slice(&mac);
-        pdu.push(0);
+        pdu.push(count.sqn);
         pdu.extend_from_slice(&inner);
         pdu
     }
@@ -8549,9 +8572,12 @@ mod tests {
 
     /// **#619**, the positive control: a Security Mode Command whose NAS-MAC
     /// verifies still takes effect on a UE with an active context, and all of
-    /// it does: the new ABBA (in the orchestrator and in the context's keys),
-    /// the KAMF it gives, the ngKSI, and the COUNTs reset (the SECURITY MODE
-    /// COMPLETE goes out at uplink COUNT 0).
+    /// it does: the new ABBA (in the orchestrator and in the context's keys)
+    /// and the KAMF it gives. The command is about the context in use, so the
+    /// ngKSI stays and the COUNTs carry on (#663): the SECURITY MODE COMPLETE
+    /// goes out at the context's next uplink COUNT. (It named ngKSI 1, which
+    /// the UE does not hold, and the UE took that ngKSI and reset the COUNTs,
+    /// #664.)
     ///
     /// REVERT-VERIFIED: committing the staged context without its ABBA fails
     /// at "the new ABBA". Not committing the staged context at all fails every
@@ -8559,6 +8585,7 @@ mod tests {
     #[test]
     fn a_security_mode_command_that_verifies_commits_the_whole_staged_context_619() {
         let mut orch = registered_ue_in(CmState::Connected);
+        let ul = *orch.security_context().uplink_count();
         let new_abba = vec![0x00, 0x01];
         let kseaf = *orch.security_context().keys().kseaf().expect("KSEAF");
         let kamf_new = derive_kamf(&kseaf, orch.identity.supi.as_bytes(), &new_abba);
@@ -8571,18 +8598,18 @@ mod tests {
             u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext)
         );
         assert_eq!(
-            complete[6], 0,
-            "the SECURITY MODE COMPLETE is sent at uplink COUNT 0"
+            complete[6], ul.sqn,
+            "the SECURITY MODE COMPLETE is sent at the context's next uplink COUNT"
         );
         let sec = orch.security_context();
         assert_eq!(sec.keys().kamf(), Some(&kamf_new), "the new KAMF");
         assert_eq!(orch.abba, new_abba, "the new ABBA");
         assert_eq!(sec.keys().abba, new_abba, "the new ABBA, in the keys");
-        assert_eq!(sec.ng_ksi(), 1, "the new ngKSI");
+        assert_eq!(sec.ng_ksi(), 0, "the ngKSI in use");
         assert_eq!(
             sec.uplink_count().to_u32(),
-            1,
-            "COUNTs reset, then the COMPLETE"
+            ul.to_u32() + 1,
+            "COUNTs carried on, then the COMPLETE"
         );
         assert!(sec.is_active());
     }
@@ -8829,6 +8856,151 @@ mod tests {
             1,
             "UL COUNT restarted at 0 for COMPLETE, now 1"
         );
+    }
+
+    /// A SECURITY MODE COMMAND naming native ngKSI `ksi`, selecting NEA2/NIA2,
+    /// under security header type 3, with its NAS-MAC computed under `kamf` at
+    /// downlink COUNT `count` (#664).
+    fn smc_naming_664(orch: &MmOrchestrator, ksi: u8, kamf: &[u8; 32], count: NasCount) -> Vec<u8> {
+        let smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(2, 2),
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            replayed_caps(orch),
+        );
+        let mut inner = Vec::new();
+        smc.encode(&mut inner);
+        let knas_int = nextgsim_crypto::kdf::derive_knas_int(kamf, 2);
+        let mac = compute_nas_mac(
+            IntegrityAlgorithm::Nia2,
+            &knas_int,
+            &count,
+            NasDirection::Downlink,
+            count.sqn,
+            &inner,
+        );
+        let mut pdu = vec![0x7E, 0x03];
+        pdu.extend_from_slice(&mac);
+        pdu.push(count.sqn);
+        pdu.extend_from_slice(&inner);
+        pdu
+    }
+
+    /// Asserts that `pdu` is a SECURITY MODE REJECT #24 protected under `sec`,
+    /// the context in use: integrity protected and ciphered (#664).
+    fn assert_security_mode_reject_664(sec: &NasSecurityContext, pdu: &[u8], what: &str) {
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered),
+            "{what}: rejected under the context in use: {pdu:02x?}"
+        );
+        let (_, plain) = opened_637(sec, pdu);
+        assert_eq!(
+            plain[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "{what}: a SECURITY MODE REJECT"
+        );
+        assert_eq!(
+            plain[3],
+            MmCause::SecurityModeRejectedUnspecified as u8,
+            "{what}: cause 24"
+        );
+    }
+
+    /// **#664**, TS 33.501 §6.7.2 ("the K_AMF indicated by the ngKSI"), TS
+    /// 24.501 §5.4.2.5: a SECURITY MODE COMMAND naming an ngKSI the UE holds
+    /// neither in use nor as a partial native context is rejected, even with
+    /// a NAS-MAC under the KAMF in use, and the context in use stays as it
+    /// was, its ngKSI and COUNTs included. A partial context waiting beside
+    /// it stays too, and a later command naming it still takes it into use.
+    /// Before, the command was staged from the context in use, which took the
+    /// ngKSI it named and reset its COUNTs.
+    ///
+    /// REVERT-VERIFIED: without the ngKSI check, this fails at "ngKSI 3, with
+    /// ngKSI 0 in use: rejected under the context in use".
+    #[test]
+    fn a_security_mode_command_naming_an_ngksi_the_ue_does_not_hold_is_rejected_664() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let mut old = orch.security_context().clone();
+        let kamf = *old.keys().kamf().expect("KAMF");
+        let next = next_downlink_count_663(&orch);
+        let outs = orch.handle_downlink(&smc_naming_664(&orch, 3, &kamf, next));
+        let what = "ngKSI 3, with ngKSI 0 in use";
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), what);
+        old.increment_uplink_count().expect("COUNT");
+        let sec = orch.security_context();
+        assert_eq!(sec.ng_ksi(), 0, "{what}: the ngKSI in use");
+        assert_eq!(sec.keys().kamf(), Some(&kamf), "{what}: the KAMF in use");
+        assert_eq!(
+            sec.downlink_count().to_u32(),
+            old.downlink_count().to_u32(),
+            "{what}: the downlink COUNT"
+        );
+        assert_eq!(
+            sec.uplink_count().to_u32(),
+            old.uplink_count().to_u32(),
+            "{what}: the uplink COUNT, past the reject"
+        );
+
+        let (mut orch, mut old, _) = reauthenticated_637();
+        old.increment_uplink_count().expect("COUNT");
+        let new = network_context_637(&orch, REAUTH_SQN_637, &REAUTH_ABBA_637);
+        let kamf = *old.keys().kamf().expect("KAMF");
+        let outs = orch.handle_downlink(&smc_naming_664(&orch, 2, &kamf, NasCount::new(0, 0)));
+        let what = "ngKSI 2, with ngKSI 0 in use and ngKSI 1 partial";
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), what);
+        old.increment_uplink_count().expect("COUNT");
+        assert_old_context_in_use_637(&orch, &old, what);
+        assert_eq!(
+            orch.partial_native.as_ref().map(NasSecurityContext::ng_ksi),
+            Some(1),
+            "{what}: the partial context stays"
+        );
+        let outs = orch.handle_downlink(&smc_637(&orch, 1, &new, None, None));
+        let complete = first_sent_pdu(&outs).to_vec();
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the partial context is still there to take into use: {complete:02x?}"
+        );
+        assert_eq!(orch.security_context().ng_ksi(), 1);
+    }
+
+    /// **#664**, TS 24.501 §5.4.2.2, §5.4.2.3: the exception. During an
+    /// emergency registration, a SECURITY MODE COMMAND with ngKSI "000" and
+    /// 5G-IA0 / 5G-EA0 is accepted, though the UE holds no context under
+    /// ngKSI 0 (the authentication named ngKSI 2): for it the UE takes a
+    /// context of its own into use.
+    ///
+    /// REVERT-VERIFIED: without the exception, this fails at "accepted".
+    #[test]
+    fn an_emergency_security_mode_command_with_ngksi_000_and_null_algorithms_is_accepted_664() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        let mut auth = Vec::new();
+        AuthenticationRequest::for_5g_aka(
+            NasKeySetIdentifier::new(SecurityContextType::Native, 2),
+            Abba::new(vec![0x00, 0x00]),
+            TEST_RAND,
+            build_autn([0, 0, 0, 0, 0, 1], [0x80, 0x00]),
+        )
+        .encode(&mut auth);
+        let outs = orch.handle_downlink(&auth);
+        assert_eq!(
+            first_sent_pdu(&outs)[2],
+            u8::from(MmMessageType::AuthenticationResponse),
+            "precondition"
+        );
+        assert_eq!(orch.security_context().ng_ksi(), 2, "precondition");
+
+        let smc = build_protected_smc(&orch, 0, 0, None); // ngKSI 0, NEA0 / NIA0
+        let outs = orch.handle_downlink(&smc);
+        let resp = first_sent_pdu(&outs);
+        assert_eq!(
+            resp[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "accepted: {resp:02x?}"
+        );
+        assert!(orch.security_context().is_active());
     }
 
     // ------------------------------------------------------------------------
