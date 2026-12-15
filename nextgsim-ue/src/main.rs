@@ -573,6 +573,9 @@ impl UeApp {
         }
 
         let mut pdu_counter: u32 = 0;
+        // The category of the cell the UE last camped on, for the registration
+        // `enable-5gs` starts there (#686). `None` until the first camp.
+        let mut camped_cell_category = None;
 
         // UAV tracking-report cadence (Rel-18, TS 23.256). `uav_report_ticks`
         // counts NAS timer ticks once the aerial UE is registered; the report
@@ -918,6 +921,7 @@ impl UeApp {
                                 previous_tai, serving_tai
                             );
                             orch.set_serving_tai(serving_tai.encode());
+                            camped_cell_category = Some(cell_category);
                             // Refresh the selector's available-PLMN candidate set
                             // from the radio report (TS 23.122 §4.4.3); an empty
                             // report leaves the last-known set in place.
@@ -1253,6 +1257,27 @@ impl UeApp {
                             )
                             .await;
                         }
+                        NasMessage::Enable5gsServices => {
+                            // #686: the way out of 5GMM-NULL. On a cell, the UE
+                            // registers there as on a cell change; with none
+                            // yet, the next ActiveCellChanged does it.
+                            if let Some(registration_type) =
+                                enable_5gs_services(&mut orch, camped_cell_category)
+                            {
+                                let outs = orch.start_registration(registration_type);
+                                process_mm_outputs(
+                                    outs,
+                                    &mut orch,
+                                    &mut sm_orch,
+                                    &sm_session_params,
+                                    &mut plmn_selector,
+                                    &task_base,
+                                    &tun_tx,
+                                    &mut pdu_counter,
+                                )
+                                .await;
+                            }
+                        }
                         NasMessage::DownlinkDataDelivery { psi, data } => {
                             // Forward downlink data to TUN interface
                             debug!("Downlink data delivery: psi={}, len={}", psi, data.len());
@@ -1331,6 +1356,27 @@ impl UeApp {
             }
         }
     }
+}
+
+/// Enable 5GS services again (`enable-5gs`, #686) and return the registration
+/// to start on the cell the UE is camped on: the one a cell change would start
+/// there ([`MmOrchestrator::initial_registration_on_cell_change`], and
+/// [`registration_type_for_cell_category`] for its type). `None` when 5GS
+/// services were not disabled, when the UE has camped on no cell yet (the next
+/// cell change registers), or when that rule holds it back (no valid USIM, a
+/// retry timer running).
+///
+/// [`MmOrchestrator::initial_registration_on_cell_change`]: nextgsim_ue::nas::mm::MmOrchestrator::initial_registration_on_cell_change
+fn enable_5gs_services(
+    orch: &mut nextgsim_ue::nas::mm::MmOrchestrator,
+    camped_cell_category: Option<nextgsim_ue::rrc::cell_selection::CellCategory>,
+) -> Option<nextgsim_nas::ies::RegistrationType> {
+    if !orch.enable_5gs_services() {
+        return None;
+    }
+    let category = camped_cell_category?;
+    orch.initial_registration_on_cell_change()
+        .then(|| registration_type_for_cell_category(category))
 }
 
 /// Deliver MM orchestrator outputs: transmit NAS PDUs, react to procedure
@@ -2516,6 +2562,61 @@ mod tests {
                 "{state}: still registered on the PLMN only while 5GMM-REGISTERED"
             );
         }
+    }
+
+    /// #686: `enable-5gs` leaves 5GMM-NULL and, camped on a cell, starts the
+    /// registration a cell change would start there: an initial registration
+    /// on a suitable cell, an emergency one on an acceptable-only cell. With
+    /// no cell yet, it waits for the next cell change. Outside 5GMM-NULL it
+    /// starts nothing.
+    ///
+    /// REVERT-VERIFIED: with the registration type fixed at initial
+    /// registration this fails at "acceptable-only".
+    #[test]
+    fn enable_5gs_starts_the_registration_a_cell_change_would_686() {
+        use nextgsim_nas::ies::RegistrationType;
+        use nextgsim_ue::nas::mm::{DeregistrationCause, MmOrchestrator, MmSubState, MmUeIdentity};
+        use nextgsim_ue::rrc::cell_selection::CellCategory;
+
+        let config = UeConfig::default();
+        let suci = build_suci_from_config(&config).unwrap_or_default();
+        let switched_off = || {
+            let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config, suci.clone()));
+            orch.set_serving_tai([0x99, 0xF9, 0x07, 0, 0, 1]);
+            orch.start_deregistration_for(DeregistrationCause::SwitchOff);
+            assert_eq!(orch.state().mm_substate(), MmSubState::Null, "precondition");
+            orch
+        };
+
+        for (what, camped, expected) in [
+            (
+                "suitable",
+                Some(CellCategory::SuitableCell),
+                Some(RegistrationType::InitialRegistration),
+            ),
+            (
+                "acceptable-only",
+                Some(CellCategory::AcceptableCell),
+                Some(RegistrationType::EmergencyRegistration),
+            ),
+            ("no cell yet", None, None),
+        ] {
+            let mut orch = switched_off();
+            assert_eq!(enable_5gs_services(&mut orch, camped), expected, "{what}");
+            assert_ne!(
+                orch.state().mm_substate(),
+                MmSubState::Null,
+                "{what}: enabled"
+            );
+        }
+
+        let mut orch = switched_off();
+        enable_5gs_services(&mut orch, Some(CellCategory::SuitableCell));
+        assert_eq!(
+            enable_5gs_services(&mut orch, Some(CellCategory::SuitableCell)),
+            None,
+            "5GS services already enabled"
+        );
     }
 
     use clap::CommandFactory;

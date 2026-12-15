@@ -210,6 +210,14 @@ pub struct UeStateSnapshot {
     pub update_status: StoredUpdateStatus,
     /// The native 5G NAS security context, when one was active.
     pub security: Option<SecurityContextSnapshot>,
+    /// The SUPI of the USIM these parameters belong to. Annex C.1 stores them
+    /// in the ME "together with the SUPI from the USIM", and they "can only be
+    /// used if the SUPI from the USIM matches the SUPI stored in the
+    /// non-volatile memory; else the UE shall delete the 5GMM parameters"
+    /// (#686). `None` in a file written before #686, which therefore matches
+    /// no SUPI.
+    #[serde(default)]
+    pub supi: Option<String>,
 }
 
 /// 5GS update status as stored. A separate enum from [`UpdateStatus`] so the
@@ -387,6 +395,7 @@ mod tests {
             last_visited_tai: Some([0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]),
             update_status: StoredUpdateStatus::Updated,
             security: Some(sample_security()),
+            supi: Some("999700000000001".to_string()),
         }
     }
 
@@ -530,6 +539,17 @@ mod tests {
             UpdateStatus::from(StoredUpdateStatus::RoamingNotAllowed),
             UpdateStatus::RoamingNotAllowed
         );
+    }
+
+    /// #686: a file written before the SUPI was stored still parses, with no
+    /// SUPI, so the orchestrator deletes it rather than failing on it.
+    #[test]
+    fn a_file_without_a_supi_parses_with_none_686() {
+        let mut json = serde_json::to_value(sample_snapshot()).unwrap();
+        json.as_object_mut().unwrap().remove("supi");
+        let snap: UeStateSnapshot = serde_json::from_value(json).expect("parses");
+        assert_eq!(snap.supi, None);
+        assert_eq!(snap.guti, sample_snapshot().guti);
     }
 
     /// A snapshot with nothing to restore is not written: the next start would

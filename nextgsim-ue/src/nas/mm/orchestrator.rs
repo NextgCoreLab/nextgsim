@@ -1079,6 +1079,22 @@ impl MmOrchestrator {
         };
         orch.state_file = Some(path.clone());
         match UeStateSnapshot::load(path) {
+            // TS 24.501 Annex C.1: parameters stored in the ME "can only be used
+            // if the SUPI from the USIM matches the SUPI stored in the
+            // non-volatile memory; else the UE shall delete the 5GMM
+            // parameters". Before, a file was restored whatever USIM it came
+            // from (#686).
+            Ok(Some(snapshot)) if snapshot.supi.as_deref() != Some(orch.identity.supi.as_str()) => {
+                warn!(
+                    "stored 5GMM state at {} belongs to another USIM (SUPI {:?}): deleted, \
+                     registering with SUCI (TS 24.501 Annex C.1)",
+                    path.display(),
+                    snapshot.supi
+                );
+                if let Err(e) = UeStateSnapshot::remove(path) {
+                    warn!("could not delete {}: {e}", path.display());
+                }
+            }
             Ok(Some(snapshot)) => orch.restore_stored_state(snapshot),
             Ok(None) => info!(
                 "no stored 5GMM state at {} yet; registering with SUCI",
@@ -1286,6 +1302,7 @@ impl MmOrchestrator {
             last_visited_tai: self.current_tai,
             update_status: self.state.update_status().into(),
             security: SecurityContextSnapshot::capture(&self.sec),
+            supi: Some(self.identity.supi.clone()),
         }
     }
 
@@ -1738,6 +1755,41 @@ impl MmOrchestrator {
             && !self.usim_invalid
             && !self.timers.t3511.is_running()
             && !self.timers.t3502.is_running()
+    }
+
+    /// Enable 5GS services again (#686). In 5GMM-NULL "5GS services are
+    /// disabled in the UE" (TS 24.501 §5.1.3.2.1.2.1), after a switch-off or a
+    /// de-registration that disabled them, and before #686 nothing left it: the
+    /// UE stayed there until restarted. Enabling enters 5GMM-DEREGISTERED in
+    /// the substate §5.1.3.2.1.3 chooses: NO-SUPI without a valid USIM,
+    /// LIMITED-SERVICE on a cell in a forbidden tracking area,
+    /// NORMAL-SERVICE on any other cell, PLMN-SEARCH with no cell yet. From
+    /// there the UE registers as on a cell change
+    /// ([`Self::initial_registration_on_cell_change`]); a T3346 still running
+    /// holds it back as before (§5.3.9).
+    ///
+    /// Returns whether 5GS services were disabled; in any other state this
+    /// does nothing.
+    pub fn enable_5gs_services(&mut self) -> bool {
+        if self.state.mm_substate() != MmSubState::Null {
+            info!(
+                "5GS services already enabled ({}): nothing to do",
+                self.state.mm_substate()
+            );
+            return false;
+        }
+        let next = if self.usim_invalid {
+            MmSubState::DeregisteredNoSupi
+        } else if self.serving_tai.is_none() {
+            MmSubState::DeregisteredPlmnSearch
+        } else if self.serving_tai_forbidden() {
+            MmSubState::DeregisteredLimitedService
+        } else {
+            MmSubState::DeregisteredNormalService
+        };
+        info!("5GS services enabled: 5GMM-NULL -> {next} (TS 24.501 §5.1.3.2.1.3)");
+        self.state.switch_mm_state(next);
+        true
     }
 
     /// The lower layers reported a radio link failure (#372). The NAS
@@ -5223,7 +5275,13 @@ impl MmOrchestrator {
             // #637).
             self.end_deregistration();
         }
-        vec![MmOutput::SendNasPdu(pdu)]
+        let mut outs = vec![MmOutput::SendNasPdu(pdu)];
+        if cause == DeregistrationCause::UsimRemoval {
+            // After the request: it identifies the UE with the removed USIM's
+            // 5G-GUTI, under its security context (#686).
+            outs.extend(self.forget_removed_usim());
+        }
+        outs
     }
 
     /// Protect a DEREGISTRATION REQUEST (UE originating) for sending now (#600).
@@ -5341,6 +5399,41 @@ impl MmOrchestrator {
             }
             _ => None,
         }
+    }
+
+    /// The USIM is gone (#686), and what belongs to it goes with it:
+    /// - the 5GMM parameters TS 24.501 Annex C.1 keeps on the USIM, or in the
+    ///   ME "together with the SUPI from the USIM": the 5G-GUTI, the last
+    ///   visited registered TAI (and the TAI list it came from), the 5G NAS
+    ///   security contexts with KAUSF and KSEAF (the partial native one too).
+    ///   They are written to the state file first, when one is configured,
+    ///   with the SUPI that binds them, so the same USIM finds them again and
+    ///   another one deletes them ([`Self::from_config`]);
+    /// - the SUCI stored with T3519 (§5.4.3.3), concealed from its SUPI;
+    /// - the equivalent PLMNs (§5.3.14, "delete the stored list if the USIM is
+    ///   removed") and the 5GS forbidden tracking areas (§5.3.13 a)).
+    ///
+    /// With no GUTI and no security context left, a later `persist_state`
+    /// writes nothing over the stored copy. Before, all of it stayed in memory,
+    /// and the shutdown `persist_state` wrote the GUTI and keys to a file any
+    /// USIM would restore; only the emergency registration of #625 avoided
+    /// using them.
+    fn forget_removed_usim(&mut self) -> Option<MmOutput> {
+        self.persist_state();
+        self.stored_guti = None;
+        self.tai_list = None;
+        self.current_tai = None;
+        self.sec.reset();
+        self.partial_native = None;
+        self.timers.stop(TIMER_T3519, true);
+        self.stored_suci = None;
+        self.forbidden_tais_roaming.clear();
+        self.forbidden_tais_service.clear();
+        info!(
+            "USIM removed: its 5G-GUTI, TAI list and 5G NAS security context dropped \
+             (TS 24.501 Annex C.1)"
+        );
+        self.delete_equivalent_plmns()
     }
 
     /// TS 24.501 §5.5.2.2.6 a): a lower-layer failure or a release of the N1
@@ -6727,6 +6820,220 @@ mod tests {
         UeStateSnapshot::remove(&path).unwrap();
     }
 
+    /// The same subscriber with another USIM's SUPI (#686).
+    fn other_usim_identity() -> MmUeIdentity {
+        MmUeIdentity {
+            supi: "999700000000002".to_string(),
+            ..test_identity()
+        }
+    }
+
+    /// #686, TS 24.501 Annex C.1: a USIM removal takes what belongs to the
+    /// USIM with it. The UE keeps no 5G-GUTI, TAI, NAS security context,
+    /// stored SUCI, equivalent PLMNs or forbidden TAs, and main.rs is told the
+    /// equivalent PLMNs are gone. The parameters are stored once, bound to the
+    /// removed USIM's SUPI, and nothing later writes over them: the same USIM
+    /// finds them again, another one does not.
+    ///
+    /// REVERT-VERIFIED: without `forget_removed_usim` this fails at "no
+    /// 5G-GUTI left"; without the SUPI check in `from_config`, at "another
+    /// USIM restores nothing".
+    #[test]
+    fn a_usim_removal_leaves_nothing_of_the_usim_to_use_or_persist_686() {
+        let (config, path) = state_file_config("usim-removal");
+        let mut orch = registered_idle_updated();
+        orch.state_file = Some(path.clone());
+        orch.equivalent_plmns = vec![[0x99, 0xF9, 0x08]];
+        orch.forbidden_tais_roaming.push(TAI_NOT_IN_LIST);
+        orch.forbidden_tais_service.push(TAI_NOT_IN_LIST);
+        orch.store_suci_and_arm_t3519(orch.identity.suci.clone());
+        let guti = orch
+            .stored_guti()
+            .cloned()
+            .expect("the Accept assigned a 5G-GUTI");
+
+        let outs = orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
+
+        let pdu = first_sent_pdu(&outs);
+        assert_ne!(pdu[1], 0x00, "the request still goes protected");
+        assert_eq!(orch.state().mm_substate(), MmSubState::DeregisteredNoSupi);
+        assert!(orch.stored_guti().is_none(), "no 5G-GUTI left");
+        assert!(
+            outs.iter()
+                .any(|o| matches!(o, MmOutput::EquivalentPlmnsUpdated(l) if l.is_empty())),
+            "main.rs is told the equivalent PLMNs are gone: {outs:?}"
+        );
+        assert!(
+            orch.tai_list.is_none() && orch.current_tai.is_none(),
+            "no TAI left"
+        );
+        assert!(
+            !orch.security_context().is_active(),
+            "no security context left"
+        );
+        assert_eq!(
+            orch.security_context().ng_ksi(),
+            NasKeySetIdentifier::NO_KEY_AVAILABLE,
+            "no ngKSI left"
+        );
+        assert!(orch.stored_suci.is_none(), "no stored SUCI left");
+        assert_eq!(
+            orch.timers.is_running(TIMER_T3519),
+            Some(false),
+            "T3519 stopped"
+        );
+        assert!(
+            orch.equivalent_plmns().is_empty(),
+            "no equivalent PLMNs left"
+        );
+        assert!(
+            orch.forbidden_tais_roaming.is_empty() && orch.forbidden_tais_service.is_empty(),
+            "no forbidden TAs left"
+        );
+        assert!(orch.state_snapshot().is_empty(), "nothing left to persist");
+
+        // Stored once, with the SUPI that binds it; the shutdown
+        // `persist_state` writes nothing over it.
+        let stored = UeStateSnapshot::load(&path)
+            .unwrap()
+            .expect("stored on removal");
+        assert_eq!(stored.supi.as_deref(), Some(test_identity().supi.as_str()));
+        assert_eq!(stored.guti.as_deref(), Some(guti.data.as_slice()));
+        orch.persist_state();
+        assert_eq!(UeStateSnapshot::load(&path).unwrap(), Some(stored));
+
+        // Another USIM finds nothing, and the file is deleted.
+        let other = MmOrchestrator::from_config(other_usim_identity(), &config);
+        assert!(
+            other.stored_guti().is_none(),
+            "another USIM restores nothing"
+        );
+        assert!(!other.security_context().is_active());
+        assert!(!path.exists(), "and the parameters are deleted (Annex C.1)");
+    }
+
+    /// #686, TS 24.501 Annex C.1: stored parameters are used only with the
+    /// USIM whose SUPI they were stored with. A file written before #686 has
+    /// no SUPI, and matches none.
+    ///
+    /// REVERT-VERIFIED: without the SUPI check in `from_config` this fails at
+    /// "another USIM".
+    #[test]
+    fn stored_parameters_are_restored_only_for_their_usim_686() {
+        let (config, path) = state_file_config("supi-bound");
+        let mut orch = registered_idle_updated();
+        orch.state_file = Some(path.clone());
+        orch.persist_state();
+        let stored = UeStateSnapshot::load(&path).unwrap().unwrap();
+        assert_eq!(stored.supi.as_deref(), Some(test_identity().supi.as_str()));
+
+        let same = MmOrchestrator::from_config(test_identity(), &config);
+        assert!(same.stored_guti().is_some(), "the same USIM restores them");
+        assert!(same.security_context().is_active());
+
+        for (what, snapshot, identity) in [
+            ("another USIM", stored.clone(), other_usim_identity()),
+            (
+                "a file with no SUPI",
+                UeStateSnapshot {
+                    supi: None,
+                    ..stored.clone()
+                },
+                test_identity(),
+            ),
+        ] {
+            snapshot.store(&path).unwrap();
+            let restarted = MmOrchestrator::from_config(identity, &config);
+            assert!(restarted.stored_guti().is_none(), "{what}: no 5G-GUTI");
+            assert!(!restarted.security_context().is_active(), "{what}: no keys");
+            assert!(!path.exists(), "{what}: deleted");
+        }
+    }
+
+    /// #686, TS 24.501 §5.1.3.2.1.2.1: `enable_5gs_services` leaves 5GMM-NULL
+    /// for the 5GMM-DEREGISTERED substate §5.1.3.2.1.3 chooses, from where a
+    /// cell change registers. Before, nothing left 5GMM-NULL. Outside it,
+    /// it does nothing.
+    ///
+    /// REVERT-VERIFIED: with `enable_5gs_services` returning before the state
+    /// change this fails at "a cell: NORMAL-SERVICE"; with the substate fixed
+    /// at NORMAL-SERVICE, at "no cell yet".
+    #[test]
+    fn enabling_5gs_services_leaves_5gmm_null_686() {
+        let switched_off = || {
+            let mut orch = registered_idle_updated();
+            orch.start_deregistration_for(DeregistrationCause::SwitchOff);
+            assert_eq!(orch.state().mm_substate(), MmSubState::Null);
+            assert!(!orch.initial_registration_on_cell_change(), "precondition");
+            orch
+        };
+        type Setup = fn(&mut MmOrchestrator);
+        let cases: [(&str, Setup, MmSubState); 4] = [
+            (
+                "a cell: NORMAL-SERVICE",
+                |o| o.set_serving_tai(TAI_IN_LIST),
+                MmSubState::DeregisteredNormalService,
+            ),
+            (
+                "no cell yet: PLMN-SEARCH",
+                |o| o.serving_tai = None,
+                MmSubState::DeregisteredPlmnSearch,
+            ),
+            (
+                "a forbidden TA: LIMITED-SERVICE",
+                |o| {
+                    o.set_serving_tai(TAI_NOT_IN_LIST);
+                    o.forbidden_tais_roaming.push(TAI_NOT_IN_LIST);
+                },
+                MmSubState::DeregisteredLimitedService,
+            ),
+            (
+                "no valid USIM: NO-SUPI",
+                |o| {
+                    o.set_serving_tai(TAI_IN_LIST);
+                    o.usim_invalid = true;
+                },
+                MmSubState::DeregisteredNoSupi,
+            ),
+        ];
+        for (what, setup, expected) in cases {
+            let mut orch = switched_off();
+            setup(&mut orch);
+            assert!(orch.enable_5gs_services(), "{what}: enabled");
+            assert_eq!(orch.state().mm_substate(), expected, "{what}");
+            assert!(
+                !orch.enable_5gs_services(),
+                "{what}: a second call does nothing"
+            );
+            assert_eq!(orch.state().mm_substate(), expected, "{what}: unchanged");
+        }
+
+        let mut orch = switched_off();
+        orch.set_serving_tai(TAI_IN_LIST);
+        orch.enable_5gs_services();
+        assert!(
+            orch.initial_registration_on_cell_change(),
+            "a cell change registers again"
+        );
+        let outs = orch.start_registration(RegistrationType::InitialRegistration);
+        first_sent_pdu(&outs);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredInitiated,
+            "and the REGISTRATION REQUEST goes"
+        );
+
+        let mut registered = registered_idle_updated();
+        assert!(
+            !registered.enable_5gs_services(),
+            "registered: nothing to do"
+        );
+        assert_eq!(
+            registered.state().mm_substate(),
+            MmSubState::RegisteredNormalService
+        );
+    }
+
     /// Build a valid AUTN for the test credentials with the given SQN and AMF
     fn build_autn(sqn: [u8; 6], amf: [u8; 2]) -> Vec<u8> {
         let m = Milenage::new(&TEST_K, &compute_opc(&TEST_K, &TEST_OP));
@@ -6946,7 +7253,12 @@ mod tests {
     /// Protect a downlink plain message the way the core does
     /// (cipher, then MAC over SQN || ciphered payload).
     fn protect_downlink(orch: &MmOrchestrator, plain: &[u8], sqn: u8) -> Vec<u8> {
-        let sec = orch.security_context();
+        protect_downlink_under(orch.security_context(), plain, sqn)
+    }
+
+    /// [`protect_downlink`] under `sec`: a context the UE no longer holds, as
+    /// after a USIM removal (#686), the network still does.
+    fn protect_downlink_under(sec: &NasSecurityContext, plain: &[u8], sqn: u8) -> Vec<u8> {
         let count = sec.estimate_downlink_count(sqn);
         let mut payload = plain.to_vec();
         nas_cipher(
@@ -14585,7 +14897,12 @@ mod tests {
     /// return its security header type and its payload deciphered (as is when the
     /// header says it is not ciphered).
     fn opened_uplink(orch: &MmOrchestrator, pdu: &[u8], count: NasCount) -> (u8, Vec<u8>) {
-        let sec = orch.security_context();
+        opened_uplink_under(orch.security_context(), pdu, count)
+    }
+
+    /// [`opened_uplink`] under `sec`: the context a request went out under,
+    /// which a USIM removal then deletes (#686).
+    fn opened_uplink_under(sec: &NasSecurityContext, pdu: &[u8], count: NasCount) -> (u8, Vec<u8>) {
         let mac = compute_nas_mac(
             sec.integrity_algorithm(),
             sec.keys().knas_int().expect("KNASint"),
@@ -15824,9 +16141,11 @@ mod tests {
         );
 
         let mut orch = registered_ue_in(CmState::Connected);
+        // The network still holds the context a USIM removal deletes (#686).
+        let sec = orch.security_context().clone();
         orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
-        let req = protect_downlink(
-            &orch,
+        let req = protect_downlink_under(
+            &sec,
             &network_deregistration_610(Access::ThreeGppAccess, ReRegistrationRequired::Required),
             2,
         );
@@ -16204,6 +16523,8 @@ mod tests {
             let mut orch = registered_idle_updated();
             orch.set_serving_tai(TAI_IN_LIST);
             orch.state_mut().switch_cm_state(cm);
+            // The network still holds the context a USIM removal deletes (#686).
+            let sec = orch.security_context().clone();
             orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
             assert_eq!(
                 orch.state().mm_substate(),
@@ -16214,7 +16535,10 @@ mod tests {
                 orch.on_nas_signalling_connection_released().is_empty(),
                 "{what}: a release"
             );
-            let outs = deregistration_accept_606(&mut orch, 2);
+            let mut accept = Vec::new();
+            nextgsim_nas::messages::mm::DeregistrationAcceptUeOriginating::new()
+                .encode(&mut accept);
+            let outs = orch.handle_downlink(&protect_downlink_under(&sec, &accept, 2));
             assert!(outs.is_empty(), "{what}: a stray Accept: {outs:?}");
             let outs = main_cell_change_610(&mut orch, tai);
             assert!(
@@ -16265,16 +16589,16 @@ mod tests {
     /// still refused, and an emergency one is sent: with the PEI as identity
     /// (§5.5.1.2.2 f), the IMEISV, TS 23.003 §6.4), ngKSI "no key is
     /// available", and unprotected, since the 5G-GUTI and 5G NAS security
-    /// context are the USIM's (Annex C.1). After a USIM removal the UE still
-    /// holds both, and neither is used. T3510 runs, no SUCI is stored, and the
-    /// uplink NAS COUNT is not used. Before, every registration type was
-    /// refused without a valid USIM.
+    /// context are the USIM's (Annex C.1). A USIM removal deletes both since
+    /// #686; a UE that still holds them with the USIM unavailable uses
+    /// neither. T3510 runs, no SUCI is stored, and the uplink NAS COUNT is not
+    /// used. Before, every registration type was refused without a valid USIM.
     ///
     /// REVERT-VERIFIED: refusing every type again fails at "USIM removal, Idle:
-    /// one REGISTRATION REQUEST sent"; with the 5G-GUTI and ngKSI of a USIM
-    /// still used, and the request protected, at "USIM removal, Idle:
-    /// unprotected"; with only the ngKSI in use kept, at "USIM removal, Idle:
-    /// the whole request: no ngKSI, the PEI".
+    /// one REGISTRATION REQUEST sent"; with the USIM's identity, ngKSI and
+    /// protection all used again (`no_usim` false), at "USIM removal, Idle:
+    /// the PEI"; with only the ngKSI in use kept, at "USIM unavailable, 5G-GUTI
+    /// held, Idle: the whole request: no ngKSI, the PEI".
     #[test]
     fn an_emergency_registration_without_a_valid_usim_carries_the_pei_625() {
         // DEFAULT_IMEISV "4370816125816151": type IMEISV (0b101), even.
@@ -16283,8 +16607,17 @@ mod tests {
         for cm in [CmState::Idle, CmState::Connected] {
             let mut orch = registered_ue_in(cm);
             orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
-            assert!(orch.stored_guti.is_some() && orch.security_context().is_active());
+            // Deleted with the USIM since #686.
+            assert!(orch.stored_guti.is_none() && !orch.security_context().is_active());
             cases.push((format!("USIM removal, {cm:?}"), orch));
+            // The #625 guard, kept as defence in depth: a USIM marked
+            // unavailable while its 5G-GUTI and context are still held.
+            let mut orch = registered_ue_in(cm);
+            orch.usim_invalid = true;
+            orch.state_mut()
+                .switch_mm_state(MmSubState::DeregisteredNoSupi);
+            assert!(orch.stored_guti.is_some() && orch.security_context().is_active());
+            cases.push((format!("USIM unavailable, 5G-GUTI held, {cm:?}"), orch));
         }
         let mut orch = new_orch();
         orch.start_registration(RegistrationType::InitialRegistration);
@@ -16568,8 +16901,10 @@ mod tests {
                 let what = format!("{cause:?}, {cm:?}");
                 let mut orch = registered_ue_in(cm);
                 let count = *orch.security_context().uplink_count();
+                // A USIM removal deletes the context after sending (#686).
+                let sec = orch.security_context().clone();
                 let outs = orch.start_deregistration_for(cause);
-                let (_, plain) = opened_uplink(&orch, first_sent_pdu(&outs), count);
+                let (_, plain) = opened_uplink_under(&sec, first_sent_pdu(&outs), count);
                 assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER, "{what}");
                 let req = DeregistrationRequestUeOriginating::decode(&mut &plain[3..])
                     .expect("a DEREGISTRATION REQUEST");

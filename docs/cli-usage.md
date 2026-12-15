@@ -140,6 +140,7 @@ exactly this).
 | `ps-release <psi>` | Release the PDU session with this PSI (1..15) |
 | `ps-release-all` | Release every PDU session |
 | `emergency-register` | Emergency registration (only from DEREGISTERED) |
+| `enable-5gs` | Enable 5GS services again after `deregister switch-off` (only from 5GMM-NULL); the UE then registers on its cell |
 
 ### gNB commands
 

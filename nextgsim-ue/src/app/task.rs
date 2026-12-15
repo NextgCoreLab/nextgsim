@@ -287,6 +287,17 @@ impl AppTask {
                     error!("Failed to send emergency registration request: {}", e);
                 }
             }
+            NasAction::Enable5gs => {
+                info!("CLI: enabling 5GS services");
+                if let Err(e) = self
+                    .task_base
+                    .nas_tx
+                    .send(NasMessage::Enable5gsServices)
+                    .await
+                {
+                    error!("Failed to send the enable-5GS request: {}", e);
+                }
+            }
         }
     }
 
@@ -450,6 +461,7 @@ impl AppTask {
 /// - `ps-release <psi>` - Release PDU session
 /// - `ps-release-all` - Release all PDU sessions
 /// - `emergency-register` - Initiate emergency registration (from DEREGISTERED state)
+/// - `enable-5gs` - Enable 5GS services again (from 5GMM-NULL, after a switch-off)
 ///
 /// # Returns
 ///
@@ -538,6 +550,7 @@ pub fn parse_ue_cli_command(input: &str) -> Result<UeCliCommandType, String> {
         }
         "ps-release-all" => Ok(UeCliCommandType::PsReleaseAll),
         "emergency-register" => Ok(UeCliCommandType::EmergencyRegister),
+        "enable-5gs" => Ok(UeCliCommandType::Enable5gs),
         "ps-list" => {
             // Alias for status (shows PDU sessions)
             Ok(UeCliCommandType::Status)
@@ -965,6 +978,41 @@ mod tests {
                 cause: DeregistrationCause::SwitchOff
             }))
         ));
+    }
+
+    /// #686: `enable-5gs` reaches the NAS task from 5GMM-NULL, the state a
+    /// switch-off leaves (TS 24.501 §5.1.3.2.1.2.1), and only from there.
+    ///
+    /// REVERT-VERIFIED: with the 5GMM-NULL check in `handle_enable_5gs` off
+    /// this fails at "registered: nothing sent".
+    #[tokio::test]
+    async fn enable_5gs_reaches_the_nas_task_only_from_5gmm_null_686() {
+        assert!(matches!(
+            parse_ue_cli_command("enable-5gs").unwrap(),
+            UeCliCommandType::Enable5gs
+        ));
+        let (base, mut nas_rx) = create_task_base_with_nas_rx();
+        let mut task = AppTask::new_without_cli(base);
+        let mut state = MmStateMachine::new();
+        let mut publisher = MmStatePublisher::new();
+
+        state.switch_mm_state(MmSubState::RegisteredNormalService);
+        let update = publisher.poll(&state).unwrap();
+        task.handle_message(AppMessage::StatusUpdate(update)).await;
+        task.handle_message(cli(UeCliCommandType::Enable5gs)).await;
+        assert!(nas_rx.try_recv().is_err(), "registered: nothing sent");
+
+        state.switch_mm_state(MmSubState::Null);
+        let update = publisher.poll(&state).unwrap();
+        task.handle_message(AppMessage::StatusUpdate(update)).await;
+        task.handle_message(cli(UeCliCommandType::Enable5gs)).await;
+        assert!(
+            matches!(
+                nas_rx.try_recv(),
+                Ok(TaskMessage::Message(NasMessage::Enable5gsServices))
+            ),
+            "5GMM-NULL: sent"
+        );
     }
 
     #[test]

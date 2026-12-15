@@ -13,6 +13,7 @@
 //! - `ps-establish` - Establish a PDU session
 //! - `ps-release` - Release a PDU session
 //! - `ps-release-all` - Release all PDU sessions
+//! - `enable-5gs` - Enable 5GS services again after a switch-off
 //!
 //! # Reference
 //!
@@ -177,6 +178,8 @@ pub enum NasAction {
     },
     /// Initiate emergency registration
     EmergencyRegister,
+    /// Enable 5GS services again (#686)
+    Enable5gs,
 }
 
 /// CLI command handler for the UE.
@@ -260,6 +263,7 @@ impl CliHandler {
             UeCliCommandType::PsRelease { psi } => self.handle_ps_release(*psi, rm_state, mm_state),
             UeCliCommandType::PsReleaseAll => self.handle_ps_release_all(rm_state, mm_state),
             UeCliCommandType::EmergencyRegister => self.handle_emergency_register(mm_state),
+            UeCliCommandType::Enable5gs => Self::handle_enable_5gs(mm_state),
         }
     }
 
@@ -624,6 +628,26 @@ impl CliHandler {
         (
             CliCommandResult::ok("Initiating emergency registration".to_string()),
             NasAction::EmergencyRegister,
+        )
+    }
+
+    /// Handles the `enable-5gs` CLI command (#686).
+    ///
+    /// Only valid in 5GMM-NULL, where 5GS services are disabled (TS 24.501
+    /// §5.1.3.2.1.2.1): after `deregister switch-off`, the UE stayed there
+    /// until restarted.
+    fn handle_enable_5gs(mm_state: MmState) -> (CliCommandResult, NasAction) {
+        if mm_state != MmState::Null {
+            return (
+                CliCommandResult::error(format!(
+                    "5GS services are not disabled (current: {mm_state:?})"
+                )),
+                NasAction::None,
+            );
+        }
+        (
+            CliCommandResult::ok("Enabling 5GS services".to_string()),
+            NasAction::Enable5gs,
         )
     }
 
