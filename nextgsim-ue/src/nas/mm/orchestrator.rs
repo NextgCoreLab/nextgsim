@@ -41,7 +41,7 @@ use nextgsim_nas::messages::mm::ue_policy::{
     UPDP_MSG_MANAGE_UE_POLICY_COMMAND,
 };
 use nextgsim_nas::messages::mm::{
-    AuthenticationFailure, AuthenticationRequest, AuthenticationResponse,
+    AuthenticationFailure, AuthenticationRequest, AuthenticationResponse, AuthenticationResult,
     DeregistrationRequestUeOriginating, DeregistrationRequestUeTerminated, DlNasTransport,
     FiveGMmStatus, IdentityRequest, Ie5gsMobileIdentity, MmCause, MobileIdentityType,
     RegistrationAccept, RegistrationComplete, RegistrationReject, RegistrationRequest,
@@ -647,7 +647,9 @@ pub struct MmOrchestrator {
     /// NAS COUNTs at zero. It is non-current: `sec` protects every NAS message
     /// until a SECURITY MODE COMMAND that names this ngKSI verifies with it and
     /// takes it into use (§5.4.2.3, TS 33.501 §6.7.2). Until then the KAUSF
-    /// and KSEAF in use stay the valid ones (§5.4.1.3.1 NOTE 1, §5.4.2.1).
+    /// and KSEAF in use stay the valid ones (§5.4.1.3.1 NOTE 1, §5.4.2.1),
+    /// unless the EAP-success of an AUTHENTICATION RESULT makes this context's
+    /// the valid ones first (§5.4.1.2.2.8 c), #665).
     /// A new authentication replaces it (§4.4.2.1.1, limit a)). It is deleted
     /// with the registration context, by a SERVICE REJECT #10 (§5.6.1.5), and
     /// whenever the UE leaves 5GMM-REGISTERED for 5GMM-DEREGISTERED or
@@ -3639,6 +3641,120 @@ impl MmOrchestrator {
         vec![MmOutput::AuthenticationRejected]
     }
 
+    /// AUTHENTICATION RESULT, the EAP result message transport procedure (TS
+    /// 24.501 §5.4.1.2.5): the network's EAP-success or EAP-failure for an
+    /// EAP-based primary authentication, the ngKSI it selected for it, and,
+    /// optionally, the ABBA (#665). Before, the message was handed on to
+    /// `main.rs`, which did not handle it.
+    ///
+    /// The EAP-AKA' challenge has already created the partial native context
+    /// with the new KAUSF, KSEAF and KAMF (§5.4.1.2.2.3,
+    /// [`Self::keep_new_native_context`]): beside the context in use, or in
+    /// `sec` when there is none. The message's ngKSI names it.
+    /// - EAP-success (§5.4.1.2.2.8): the new KAUSF and KSEAF become the valid
+    ///   ones (a), c)). With a context in use they replace its KAUSF and KSEAF
+    ///   now; its KAMF stays in use until a SECURITY MODE COMMAND takes the new
+    ///   context into use. An ABBA other than the one the new KAMF was derived
+    ///   with re-derives it (§5.4.1.2.5.2, TS 33.501 Annex A.7).
+    /// - EAP-failure (§5.4.1.2.2.11): the partial native context, with the new
+    ///   KAUSF and KSEAF, is deleted.
+    ///
+    /// Either way the procedure is complete. A message whose ngKSI names no
+    /// partial native context, or whose EAP message is neither, is ignored.
+    fn handle_authentication_result(&mut self, plain: &[u8]) -> Vec<MmOutput> {
+        use nextgsim_nas::{decode_eap, EapCode};
+
+        let msg = match AuthenticationResult::decode(&mut &plain[3..]) {
+            Ok(msg) => msg,
+            Err(e) => {
+                // TS 24.501 §7.5.1: a mandatory-IE error is answered with 5GMM
+                // STATUS #96, as for the other 5GMM messages.
+                warn!("Failed to decode Authentication Result: {e:?}");
+                return self.send_invalid_mandatory_information_status();
+            }
+        };
+        let success = match decode_eap(&mut msg.eap_message.data.as_slice()).map(|e| e.code()) {
+            Ok(EapCode::Success) => true,
+            Ok(EapCode::Failure) => false,
+            other => {
+                warn!(
+                    "Authentication Result carrying neither EAP-success nor EAP-failure \
+                     ({other:?}): ignored"
+                );
+                return Vec::new();
+            }
+        };
+        let ksi = msg.ng_ksi;
+        let in_partial = self
+            .partial_native
+            .as_ref()
+            .is_some_and(|p| p.nas_ksi() == ksi);
+        let in_sec = !in_partial
+            && !self.sec.is_active()
+            && self.sec.keys().has_kamf()
+            && self.sec.nas_ksi() == ksi;
+        if !in_partial && !in_sec {
+            warn!(
+                "Authentication Result (EAP-{}) for ngKSI {}, which names no partial native \
+                 context: ignored",
+                if success { "success" } else { "failure" },
+                ksi.ksi
+            );
+            return Vec::new();
+        }
+
+        if !success {
+            if in_partial {
+                self.partial_native = None;
+            } else {
+                self.sec.reset();
+            }
+            info!(
+                "EAP-failure: partial native 5G NAS security context (ngKSI {}) deleted, \
+                 EAP-based primary authentication complete (TS 24.501 §5.4.1.2.2.11)",
+                ksi.ksi
+            );
+            return Vec::new();
+        }
+
+        let ctx = if in_partial {
+            self.partial_native.as_mut().expect("checked above")
+        } else {
+            &mut self.sec
+        };
+        if let Some(abba) = msg.abba.map(|a| a.value) {
+            if abba != ctx.keys().abba {
+                let Some(kseaf) = ctx.keys().kseaf().copied() else {
+                    warn!("Authentication Result carries a new ABBA, but no KSEAF is stored");
+                    return Vec::new();
+                };
+                info!("Authentication Result carries ABBA {abba:02x?}: re-deriving the new KAMF");
+                let kamf = derive_kamf(&kseaf, self.identity.supi.as_bytes(), &abba);
+                ctx.keys_mut().set_kamf(&kamf);
+                ctx.keys_mut().abba = abba.clone();
+                if in_sec {
+                    self.abba = abba;
+                }
+            }
+        }
+        if in_partial {
+            let new = self.partial_native.as_ref().expect("checked above").keys();
+            let (kausf, kseaf) = (new.kausf().copied(), new.kseaf().copied());
+            if let Some(kausf) = kausf {
+                self.sec.keys_mut().set_kausf(&kausf);
+            }
+            if let Some(kseaf) = kseaf {
+                self.sec.keys_mut().set_kseaf(&kseaf);
+            }
+        }
+        info!(
+            "EAP-success: EAP-based primary authentication complete, the new KAUSF and KSEAF \
+             (ngKSI {}) are the valid ones (TS 24.501 §5.4.1.2.2.8)",
+            ksi.ksi
+        );
+        Vec::new()
+    }
+
     // ========================================================================
     // Security mode control (TS 24.501 Section 5.4.2, TS 33.501 6.7.2)
     // ========================================================================
@@ -5462,6 +5578,7 @@ impl MmOrchestrator {
         match msg_type {
             MmMessageType::AuthenticationRequest => self.handle_authentication_request(&plain),
             MmMessageType::AuthenticationReject => self.handle_authentication_reject(),
+            MmMessageType::AuthenticationResult => self.handle_authentication_result(&plain),
             MmMessageType::RegistrationAccept => self.handle_registration_accept(&plain),
             MmMessageType::RegistrationReject => self.handle_registration_reject(&plain),
             MmMessageType::ServiceAccept => self.handle_service_accept(&plain),
@@ -9652,6 +9769,249 @@ mod tests {
         );
         assert_eq!(orch.security_context().keys().kamf(), new.keys().kamf());
         assert_eq!(orch.security_context().keys().kausf(), Some(&kausf));
+    }
+
+    /// An AUTHENTICATION RESULT naming native ngKSI `ksi`, with an EAP
+    /// message of `code` (EAP-success or EAP-failure, RFC 3748 §4.2) and, when
+    /// given, `abba` (#665).
+    fn authentication_result_665(
+        ksi: u8,
+        code: nextgsim_nas::EapCode,
+        abba: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let eap = nextgsim_nas::encode_eap_to_vec(&nextgsim_nas::Eap::Simple { code, id: 42 });
+        let mut msg = nextgsim_nas::messages::mm::AuthenticationResult::with_eap_data(
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            eap,
+        );
+        msg.abba = abba.map(|a| Abba::new(a.to_vec()));
+        let mut pdu = Vec::new();
+        msg.encode(&mut pdu);
+        pdu
+    }
+
+    /// The KAUSF and KSEAF an EAP-AKA' challenge built with
+    /// [`build_eap_aka_challenge`] at `sqn` gives `orch` (RFC 9048, TS 33.501
+    /// Annex F) (#665).
+    fn eap_aka_prime_keys_665(orch: &MmOrchestrator, sqn: [u8; 6]) -> ([u8; 32], [u8; 32]) {
+        use nextgsim_crypto::eap_aka_prime::run_eap_aka_prime;
+        let net_name = orch.identity.sn_name.clone();
+        let m = Milenage::new(&TEST_K, &compute_opc(&TEST_K, &TEST_OP));
+        let (ck, ik, ak) = (m.f3(&TEST_RAND), m.f4(&TEST_RAND), m.f5(&TEST_RAND));
+        let mut sqn_xor_ak = [0u8; 6];
+        for i in 0..6 {
+            sqn_xor_ak[i] = sqn[i] ^ ak[i];
+        }
+        let (_, kausf) = run_eap_aka_prime(
+            &ck,
+            &ik,
+            net_name.as_bytes(),
+            &sqn_xor_ak,
+            orch.identity.supi.as_bytes(),
+        );
+        let kseaf = derive_kseaf(&kausf, net_name.as_bytes());
+        (kausf, kseaf)
+    }
+
+    /// An AUTHENTICATION REQUEST for EAP-AKA' naming native ngKSI `ksi` with
+    /// `abba`, its EAP-Request/AKA'-Challenge at `sqn` (#665).
+    fn eap_auth_request_665(orch: &MmOrchestrator, ksi: u8, abba: &[u8], sqn: [u8; 6]) -> Vec<u8> {
+        let mut req = Vec::new();
+        AuthenticationRequest::for_eap_aka(
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            Abba::new(abba.to_vec()),
+            build_eap_aka_challenge(sqn, [0x80, 0x00], orch.identity.sn_name.as_bytes()),
+        )
+        .encode(&mut req);
+        req
+    }
+
+    /// A registered UE in 5GMM-CONNECTED (ngKSI 0 in use) re-authenticated
+    /// with EAP-AKA' (ngKSI 1, [`REAUTH_ABBA_637`]), the request protected
+    /// under the context in use at downlink SQN 2. Returns the UE, the
+    /// network's copy of the context in use past the AUTHENTICATION RESPONSE,
+    /// the network's copy of the new context, and the new KAUSF and KSEAF
+    /// (#665).
+    fn eap_reauthenticated_665() -> (
+        MmOrchestrator,
+        NasSecurityContext,
+        NasSecurityContext,
+        [u8; 32],
+        [u8; 32],
+    ) {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let mut old = orch.security_context().clone();
+        let req = eap_auth_request_665(&orch, 1, &REAUTH_ABBA_637, REAUTH_SQN_637);
+        let outs = orch.handle_downlink(&protected_with_637(&old, &req, 2));
+        let (_, plain) = opened_637(&old, first_sent_pdu(&outs));
+        assert_eq!(
+            plain[2],
+            u8::from(MmMessageType::AuthenticationResponse),
+            "precondition"
+        );
+        old.increment_uplink_count().expect("COUNT");
+        let (kausf, kseaf) = eap_aka_prime_keys_665(&orch, REAUTH_SQN_637);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &REAUTH_ABBA_637);
+        (orch, old, new, kausf, kseaf)
+    }
+
+    /// **#665**, TS 24.501 §5.4.1.2.5, §5.4.1.2.2.8: an AUTHENTICATION RESULT
+    /// with EAP-success, after an EAP-AKA' re-authentication on a secured
+    /// connection, completes the authentication. It is handled here, not
+    /// handed on. The new KAUSF and KSEAF become the valid ones (c)), while
+    /// the KAMF and ngKSI in use stay, and the partial context waits for the
+    /// SECURITY MODE COMMAND that takes it into use. One naming an ngKSI that
+    /// names no partial context is ignored. Before, the message was handed on
+    /// to `main.rs`, which did not handle it.
+    ///
+    /// REVERT-VERIFIED: without the handler, this fails at "ngKSI 5: handled
+    /// here"; without making the new KAUSF and KSEAF the valid ones, at "the
+    /// new KAUSF is the valid one".
+    #[test]
+    fn an_eap_success_in_an_authentication_result_completes_the_authentication_665() {
+        use nextgsim_nas::EapCode;
+        let (mut orch, old, new, kausf, kseaf) = eap_reauthenticated_665();
+
+        let res = authentication_result_665(5, EapCode::Success, None);
+        let outs = orch.handle_downlink(&protected_with_637(&old, &res, 3));
+        assert!(outs.is_empty(), "ngKSI 5: handled here: {outs:?}");
+        assert_eq!(
+            orch.security_context().keys().kausf(),
+            old.keys().kausf(),
+            "ngKSI 5 names no partial context: ignored"
+        );
+
+        let res = authentication_result_665(1, EapCode::Success, None);
+        let outs = orch.handle_downlink(&protected_with_637(&old, &res, 4));
+        assert!(outs.is_empty(), "handled here: {outs:?}");
+        let sec = orch.security_context();
+        assert_eq!(
+            sec.keys().kausf(),
+            Some(&kausf),
+            "the new KAUSF is the valid one"
+        );
+        assert_eq!(
+            sec.keys().kseaf(),
+            Some(&kseaf),
+            "the new KSEAF is the valid one"
+        );
+        assert_eq!(sec.keys().kamf(), old.keys().kamf(), "the KAMF in use");
+        assert_eq!(sec.ng_ksi(), 0, "the ngKSI in use");
+        assert!(sec.is_active());
+        assert_eq!(
+            orch.partial_native.as_ref().map(NasSecurityContext::ng_ksi),
+            Some(1),
+            "the partial context waits for the SECURITY MODE COMMAND"
+        );
+
+        let outs = orch.handle_downlink(&smc_637(&orch, 1, &new, None, None));
+        let complete = first_sent_pdu(&outs).to_vec();
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the SECURITY MODE COMMAND takes the new context into use: {complete:02x?}"
+        );
+        assert_eq!(orch.security_context().keys().kamf(), new.keys().kamf());
+    }
+
+    /// **#665**, TS 24.501 §5.4.1.2.5.2 ("the UE handles ... the ABBA if
+    /// received"), TS 33.501 Annex A.7: after a first EAP-AKA' authentication
+    /// (no context in use, ABBA 0000), an AUTHENTICATION RESULT with
+    /// EAP-success and ABBA 0001 re-derives the new KAMF with it. The SECURITY
+    /// MODE COMMAND protected under that KAMF is then accepted.
+    ///
+    /// REVERT-VERIFIED: without the handler, this fails at "handled here";
+    /// with the ABBA ignored, at "the ABBA in use".
+    #[test]
+    fn an_eap_success_with_another_abba_rederives_the_new_kamf_665() {
+        use nextgsim_nas::EapCode;
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let req = eap_auth_request_665(&orch, 0, &[0x00, 0x00], [0, 0, 0, 0, 0, 1]);
+        let outs = orch.handle_downlink(&req);
+        assert_eq!(
+            first_sent_pdu(&outs)[2],
+            u8::from(MmMessageType::AuthenticationResponse),
+            "precondition"
+        );
+
+        let abba = [0x00, 0x01];
+        let res = authentication_result_665(0, EapCode::Success, Some(&abba));
+        let outs = orch.handle_downlink(&res);
+        assert!(outs.is_empty(), "handled here: {outs:?}");
+        assert_eq!(orch.abba, abba.to_vec(), "the ABBA in use");
+
+        let (kausf, kseaf) = eap_aka_prime_keys_665(&orch, [0, 0, 0, 0, 0, 1]);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &abba);
+        let outs = orch.handle_downlink(&smc_637(&orch, 0, &new, None, None));
+        let complete = first_sent_pdu(&outs).to_vec();
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the SECURITY MODE COMMAND under the KAMF of ABBA 0001 is accepted: {complete:02x?}"
+        );
+        assert_eq!(orch.security_context().keys().kamf(), new.keys().kamf());
+    }
+
+    /// **#665**, TS 24.501 §5.4.1.2.2.11: an AUTHENTICATION RESULT with
+    /// EAP-failure deletes the partial native context, with the new KAUSF and
+    /// KSEAF. After a re-authentication on a secured connection, the context
+    /// in use stays as it was, and a SECURITY MODE COMMAND naming the deleted
+    /// context's ngKSI is rejected (#664). After a first authentication, no
+    /// context is left, and the command is rejected too.
+    ///
+    /// REVERT-VERIFIED: without the handler, this fails at "re-authentication:
+    /// handled here"; with an EAP-failure that deletes nothing, at
+    /// "re-authentication: the partial context is deleted".
+    #[test]
+    fn an_eap_failure_in_an_authentication_result_deletes_the_partial_context_665() {
+        use nextgsim_nas::EapCode;
+        let (mut orch, mut old, new, _, _) = eap_reauthenticated_665();
+        let res = authentication_result_665(1, EapCode::Failure, None);
+        let outs = orch.handle_downlink(&protected_with_637(&old, &res, 3));
+        assert!(outs.is_empty(), "re-authentication: handled here: {outs:?}");
+        assert!(
+            orch.partial_native.is_none(),
+            "re-authentication: the partial context is deleted"
+        );
+        assert_old_context_in_use_637(&orch, &old, "re-authentication, after the EAP-failure");
+        let outs = orch.handle_downlink(&smc_637(&orch, 1, &new, None, None));
+        assert_security_mode_reject_664(
+            &old,
+            first_sent_pdu(&outs),
+            "re-authentication: the deleted context's ngKSI",
+        );
+        old.increment_uplink_count().expect("COUNT");
+        assert_old_context_in_use_637(&orch, &old, "re-authentication, after the command");
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let req = eap_auth_request_665(&orch, 0, &[0x00, 0x00], [0, 0, 0, 0, 0, 1]);
+        orch.handle_downlink(&req);
+        let (kausf, kseaf) = eap_aka_prime_keys_665(&orch, [0, 0, 0, 0, 0, 1]);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &[0x00, 0x00]);
+        assert_eq!(
+            orch.security_context().keys().kamf(),
+            new.keys().kamf(),
+            "precondition: the new context, in `sec`"
+        );
+        let outs = orch.handle_downlink(&authentication_result_665(0, EapCode::Failure, None));
+        assert!(
+            outs.is_empty(),
+            "first authentication: handled here: {outs:?}"
+        );
+        assert!(
+            !orch.security_context().keys().has_kamf(),
+            "first authentication: the new context is deleted"
+        );
+        let outs = orch.handle_downlink(&smc_637(&orch, 0, &new, None, None));
+        let reject = first_sent_pdu(&outs);
+        assert_eq!(
+            reject[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "first authentication: the command is rejected: {reject:02x?}"
+        );
+        assert!(!orch.security_context().is_active());
     }
 
     /// **#637 review M1**, TS 24.501 §4.4.2.1.1 g): when the UE moves from
