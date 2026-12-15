@@ -3074,6 +3074,32 @@ impl MmOrchestrator {
                     MmOutput::RegistrationFailed(cause),
                 ]
             }
+            // TS 24.501 §5.5.1.3.5 #15: a mobility or periodic registration
+            // update rejected so leaves the UE registered (#667): 5U3, the
+            // attempt counter reset, the current TAI on the "5GS forbidden
+            // tracking areas for roaming" list and out of the stored TAI list,
+            // and 5GMM-REGISTERED.LIMITED-SERVICE, from which the UE looks for a
+            // suitable cell in another TA. The REGISTRATION REJECT's forbidden
+            // TAI IE is not decoded, so the current TAI is always stored. It is
+            // the serving cell's, as for a SERVICE REJECT #15. The 5G-GUTI and
+            // the security contexts stay: the UE does not leave
+            // 5GMM-REGISTERED (§4.4.2.1.1 g)). Before, it entered
+            // 5GMM-DEREGISTERED.LIMITED-SERVICE, as for an initial registration.
+            MmCause::NoSuitableCellsInTa if self.pending_is_registration_update() => {
+                self.state
+                    .switch_update_status(UpdateStatus::RoamingNotAllowed);
+                if let Some(tai) = self.current_tai_for_reject() {
+                    Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    self.remove_tai_from_tai_list(&tai);
+                }
+                self.registration_attempt_counter = 0;
+                self.state
+                    .switch_mm_state(MmSubState::RegisteredLimitedService);
+                vec![
+                    self.forbidden_tais_output(),
+                    MmOutput::RegistrationFailed(cause),
+                ]
+            }
             MmCause::NoSuitableCellsInTa => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
@@ -3118,6 +3144,19 @@ impl MmOrchestrator {
                 self.delete_registration_context();
                 self.n1_mode_disabled = true;
                 self.state.switch_mm_state(MmSubState::Deregistered);
+                vec![MmOutput::RegistrationFailed(cause)]
+            }
+            // §5.5.1.3.5 #62: the update is aborted, 5U2 NOT UPDATED,
+            // 5GMM-REGISTERED.ATTEMPTING-REGISTRATION-UPDATE, the attempt
+            // counter reset (#667). The allowed NSSAI stays: with an S-NSSAI of
+            // it not rejected, the UE may start a new update requesting it. The
+            // rejected NSSAI was stored above. Before, the UE deleted its allowed
+            // NSSAI and entered 5GMM-DEREGISTERED.LIMITED-SERVICE.
+            MmCause::NoNetworkSlicesAvailable if self.pending_is_registration_update() => {
+                self.state.switch_update_status(UpdateStatus::NotUpdated);
+                self.registration_attempt_counter = 0;
+                self.state
+                    .switch_mm_state(MmSubState::RegisteredAttemptingRegistrationUpdate);
                 vec![MmOutput::RegistrationFailed(cause)]
             }
             MmCause::NoNetworkSlicesAvailable => {
@@ -7925,6 +7964,184 @@ mod tests {
         assert_eq!(
             full.registration_type.registration_type,
             RegistrationType::MobilityRegistrationUpdating
+        );
+    }
+
+    /// **#667**, TS 24.501 §5.5.1.3.5 #15: a mobility or periodic registration
+    /// update rejected with "no suitable cells in tracking area" leaves the UE
+    /// registered: 5U3 ROAMING NOT ALLOWED, the attempt counter reset, the
+    /// current (serving) TAI on the "5GS forbidden tracking areas for roaming"
+    /// list and out of the stored TAI list, RRC told, and
+    /// 5GMM-REGISTERED.LIMITED-SERVICE. The 5G-GUTI and the NAS security
+    /// context stay. An initial registration (§5.5.1.2.5) still ends in
+    /// 5GMM-DEREGISTERED.LIMITED-SERVICE. Before, the update case did too.
+    ///
+    /// REVERT-VERIFIED: without the update arm, this fails at
+    /// "MobilityRegistrationUpdating: still registered"; with it but without
+    /// the TAI handling, at "MobilityRegistrationUpdating: the current TAI is
+    /// forbidden for roaming".
+    #[test]
+    fn a_cause_15_reject_of_an_update_keeps_the_ue_registered_in_limited_service_667() {
+        for (reg_type, tai) in [
+            (
+                RegistrationType::MobilityRegistrationUpdating,
+                TAI_NOT_IN_LIST,
+            ),
+            (RegistrationType::PeriodicRegistrationUpdating, TAI_IN_LIST),
+        ] {
+            let what = format!("{reg_type:?}");
+            let mut orch = registered_with_update_in_flight(reg_type, tai);
+            orch.registration_attempt_counter = 2;
+            let kept = (
+                orch.stored_guti.clone(),
+                true,
+                orch.security_context().nas_ksi(),
+            );
+            let rej = protect_downlink(
+                &orch,
+                &build_registration_reject_pdu(MmCause::NoSuitableCellsInTa, None),
+                2,
+            );
+            let outs = orch.handle_downlink(&rej);
+            assert!(orch.state().is_registered(), "{what}: still registered");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredLimitedService,
+                "{what}"
+            );
+            assert_eq!(
+                orch.state().update_status(),
+                UpdateStatus::RoamingNotAllowed,
+                "{what}: 5U3"
+            );
+            assert_eq!(
+                orch.registration_attempt_counter(),
+                0,
+                "{what}: the attempt counter reset"
+            );
+            assert_eq!(
+                orch.forbidden_tais_roaming,
+                vec![tai],
+                "{what}: the current TAI is forbidden for roaming"
+            );
+            assert!(
+                !orch
+                    .tai_list
+                    .as_deref()
+                    .is_some_and(|l| tai_list_contains(l, &tai)),
+                "{what}: and out of the TAI list"
+            );
+            assert!(
+                outs.contains(&orch.forbidden_tais_output()),
+                "{what}: RRC told: {outs:?}"
+            );
+            assert_eq!(
+                (
+                    orch.stored_guti.clone(),
+                    orch.security_context().is_active(),
+                    orch.security_context().nas_ksi()
+                ),
+                kept,
+                "{what}: the 5G-GUTI and the context stay"
+            );
+        }
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_registration_reject_pdu(
+            MmCause::NoSuitableCellsInTa,
+            None,
+        ));
+        assert!(!orch.state().is_registered(), "initial: de-registered");
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredLimitedService,
+            "initial"
+        );
+    }
+
+    /// **#667**, TS 24.501 §5.5.1.3.5 #62: a mobility or periodic registration
+    /// update rejected with "no network slices available" leaves the UE
+    /// registered: the update aborted, 5U2 NOT UPDATED,
+    /// 5GMM-REGISTERED.ATTEMPTING-REGISTRATION-UPDATE, the attempt counter
+    /// reset. The allowed NSSAI, the 5G-GUTI and the NAS security context stay,
+    /// and a cell change runs the update again (5U2, §5.2.3.2.3). An initial
+    /// registration (§5.5.1.2.5) still ends in 5GMM-DEREGISTERED. Before, the
+    /// update case entered 5GMM-DEREGISTERED.LIMITED-SERVICE and deleted the
+    /// allowed NSSAI.
+    ///
+    /// REVERT-VERIFIED: without the update arm, this fails at
+    /// "MobilityRegistrationUpdating: still registered"; deleting the allowed
+    /// NSSAI in it, at "MobilityRegistrationUpdating: the allowed NSSAI stays";
+    /// without 5U2, at "MobilityRegistrationUpdating: 5U2".
+    #[test]
+    fn a_cause_62_reject_of_an_update_keeps_the_ue_registered_attempting_the_update_667() {
+        for (reg_type, tai) in [
+            (
+                RegistrationType::MobilityRegistrationUpdating,
+                TAI_NOT_IN_LIST,
+            ),
+            (RegistrationType::PeriodicRegistrationUpdating, TAI_IN_LIST),
+        ] {
+            let what = format!("{reg_type:?}");
+            let mut orch = registered_with_update_in_flight(reg_type, tai);
+            orch.registration_attempt_counter = 2;
+            let nssai = orch.allowed_nssai.clone();
+            assert!(nssai.is_some(), "{what}: precondition");
+            let kept = (
+                orch.stored_guti.clone(),
+                true,
+                orch.security_context().nas_ksi(),
+            );
+            let rej = protect_downlink(
+                &orch,
+                &build_registration_reject_pdu(MmCause::NoNetworkSlicesAvailable, None),
+                2,
+            );
+            orch.handle_downlink(&rej);
+            assert!(orch.state().is_registered(), "{what}: still registered");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredAttemptingRegistrationUpdate,
+                "{what}"
+            );
+            assert_eq!(
+                orch.state().update_status(),
+                UpdateStatus::NotUpdated,
+                "{what}: 5U2"
+            );
+            assert_eq!(
+                orch.registration_attempt_counter(),
+                0,
+                "{what}: the attempt counter reset"
+            );
+            assert_eq!(orch.allowed_nssai, nssai, "{what}: the allowed NSSAI stays");
+            assert_eq!(
+                (
+                    orch.stored_guti.clone(),
+                    orch.security_context().is_active(),
+                    orch.security_context().nas_ksi()
+                ),
+                kept,
+                "{what}: the 5G-GUTI and the context stay"
+            );
+            assert!(
+                orch.registration_update_on_cell_change(),
+                "{what}: a cell change runs the update again"
+            );
+        }
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_registration_reject_pdu(
+            MmCause::NoNetworkSlicesAvailable,
+            None,
+        ));
+        assert!(!orch.state().is_registered(), "initial: de-registered");
+        assert_eq!(
+            orch.state().mm_state(),
+            crate::nas::mm::state::MmState::Deregistered,
+            "initial: 5GMM-DEREGISTERED"
         );
     }
 
