@@ -4327,6 +4327,15 @@ impl RrcTask {
             };
             for drb in &drbs.0 {
                 let drb_id = drb.drb_identity.0;
+                // No `pdcp-Config`: a DRB the UE already has, reconfigured in some
+                // other respect -- its QoS flow mapping, say (#701). The field is
+                // Need M there (TS 38.331 §6.3.2, Cond PDCP), so the PDCP entity
+                // keeps its configuration and its keys; reading the absent IE as
+                // "no integrity protection" would re-key it without (§5.3.5.6.5
+                // re-keys an existing DRB only on reestablishPDCP).
+                if drb.pdcp_config.is_none() {
+                    continue;
+                }
                 // The PSI keys the UE's PDCP and RLC entities. It comes from the
                 // DRB's own SDAP config rather than from the DRB identity, because
                 // the two are only equal by this simulator's one-DRB-per-session
@@ -8623,6 +8632,156 @@ mod tests {
                 "acknowledged, with the message's tid"
             );
             assert_eq!(task.state_machine.state(), RrcState::Connected);
+        });
+    }
+
+    /// #701: a DRB setup (QFI 9, integrity protected) and the QoS flow mapping
+    /// update a gNB sends for a modify that adds QFI 10 to it, carrying `nas`.
+    fn setup_and_mapping_update_701(nas: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_mapping_update_params, build_drb_reconfiguration_params,
+            encode_rrc_reconfiguration, DrbIntegrityProtection, DrbMappingUpdate, DrbRlcMode,
+            DrbSpec,
+        };
+        let setup = encode_rrc_reconfiguration(
+            &build_drb_reconfiguration_params(
+                0,
+                7,
+                3,
+                6,
+                &[9],
+                true,
+                DrbIntegrityProtection::Enabled,
+                DrbRlcMode::Unacknowledged,
+                None,
+            )
+            .expect("build"),
+        )
+        .expect("encode");
+        let mut update = build_drb_mapping_update_params(
+            1,
+            7,
+            &[DrbMappingUpdate {
+                spec: DrbSpec {
+                    drb_id: 3,
+                    lcid: 6,
+                    qfis: vec![9, 10],
+                    default_drb: true,
+                    sdap_header: true,
+                    integrity_protection: DrbIntegrityProtection::Enabled,
+                },
+                released_qfis: vec![],
+            }],
+        )
+        .expect("build");
+        update.dedicated_nas_message_list = vec![nas.to_vec()];
+        (setup, encode_rrc_reconfiguration(&update).expect("encode"))
+    }
+
+    /// #701, TS 38.331 §5.3.5.3 / §5.3.5.6.5: a QoS flow mapping update for a
+    /// DRB the UE has passes its NAS PDU up and is acknowledged with its tid. The
+    /// session's user plane is not indicated again: the DRB was already there.
+    #[test]
+    fn a_mapping_updates_nas_pdu_reaches_the_nas_701() {
+        let nas = vec![0x2E, 0x07, 0x01, 0xCB];
+        let (setup, update) = setup_and_mapping_update_701(&nas);
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            while rls_rx.try_recv().is_ok() {}
+            while nas_rx.try_recv().is_ok() {}
+
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&update))
+                .await;
+            let mut seen = Vec::new();
+            while let Ok(TaskMessage::Message(m)) = nas_rx.try_recv() {
+                match m {
+                    NasMessage::UserPlaneIndication { psi, established } => {
+                        panic!("no user-plane indication, got PSI {psi} {established}")
+                    }
+                    NasMessage::NasDelivery { pdu } => seen.push(pdu.data().to_vec()),
+                    _ => {}
+                }
+            }
+            assert_eq!(seen, vec![nas]);
+            let (_, complete) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(complete.data(), &reconfiguration_complete_pdu(1)[..]);
+            assert_eq!(task.drb_sessions.sessions(), 1 << 7, "PSI 7 keeps its DRB");
+        });
+    }
+
+    /// #701: the SDAP half of a QoS flow mapping update. The DRB's whole mapping
+    /// is restated, so the rule set the UE installs for it is the DRB's after the
+    /// modify ([9, 10]), not only the flow it added.
+    #[cfg(feature = "sdap-dataplane")]
+    #[test]
+    fn a_mapping_update_installs_the_drbs_whole_mapping_701() {
+        let (setup, update) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&update))
+                .await;
+            let mut installed = Vec::new();
+            while let Ok(msg) = rls_rx.try_recv() {
+                if let TaskMessage::Message(RlsMessage::InstallSdapMapping {
+                    psi,
+                    drb_id,
+                    qfis,
+                    default_drb,
+                }) = msg
+                {
+                    installed.push((psi, drb_id, qfis, default_drb));
+                }
+            }
+            assert_eq!(installed, vec![(7, 3, vec![9, 10], true)]);
+        });
+    }
+
+    /// #701: a reconfiguration naming a DRB the UE has without a `pdcp-Config`
+    /// (a QoS flow mapping update) leaves its PDCP entity and keys alone (Need M,
+    /// TS 38.331 §6.3.2). Read as "no integrity protection", the absent IE used to
+    /// re-key the DRB without it. The setup's keying is the control.
+    #[cfg(feature = "up-security")]
+    #[test]
+    fn a_mapping_update_leaves_the_drbs_keys_alone_701() {
+        let (setup, update) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        let keyed = |rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>| {
+            let mut keyed = Vec::new();
+            while let Ok(msg) = rls_rx.try_recv() {
+                if let TaskMessage::Message(RlsMessage::InstallDrbSecurity { drb_id, .. }) = msg {
+                    keyed.push(drb_id);
+                }
+            }
+            keyed
+        };
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            assert_eq!(keyed(&mut rls_rx), vec![3], "control: the setup keys DRB 3");
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&update))
+                .await;
+            assert!(
+                keyed(&mut rls_rx).is_empty(),
+                "the update does not re-key it"
+            );
+            assert_eq!(
+                task.keyed_drbs,
+                vec![(7, 3, true)],
+                "still integrity protected"
+            );
         });
     }
 

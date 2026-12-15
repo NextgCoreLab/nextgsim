@@ -761,41 +761,8 @@ fn build_drb_to_add_mod(
     sdap_header: bool,
     integrity_protection: DrbIntegrityProtection,
 ) -> Result<DRB_ToAddMod, RrcReconfigurationError> {
-    // TS 38.331 §6.3.2 SDAP-Config, sdap-HeaderUL: "The network sets this field to
-    // present if the field defaultDRB is set to true" (TS 37.324 §5.2.1 NOTE 2:
-    // "Default DRB is always configured with UL SDAP header"). Nextgsim #696.
-    if default_drb && !sdap_header {
-        return Err(RrcReconfigurationError::InvalidFieldValue(format!(
-            "DRB {drb_id} is the default DRB, so its sdap-HeaderUL must be present \
-             (TS 38.331 SDAP-Config)"
-        )));
-    }
-    let mapped_qo_s_flows_to_add = if qfis.is_empty() {
-        None
-    } else {
-        Some(SDAP_ConfigMappedQoS_FlowsToAdd(
-            qfis.iter().map(|q| QFI(*q)).collect(),
-        ))
-    };
-
-    let sdap_config = SDAP_Config {
-        pdu_session: PDU_SessionID(pdu_session_id),
-        // Present exactly when the SDAP sublayer of both ends puts the one-octet
-        // header on the wire (TS 37.324 §5.2.1, §5.2.2, §6.2.2; nextgsim #696).
-        sdap_header_dl: SDAP_ConfigSdap_HeaderDL(if sdap_header {
-            SDAP_ConfigSdap_HeaderDL::PRESENT
-        } else {
-            SDAP_ConfigSdap_HeaderDL::ABSENT
-        }),
-        sdap_header_ul: SDAP_ConfigSdap_HeaderUL(if sdap_header {
-            SDAP_ConfigSdap_HeaderUL::PRESENT
-        } else {
-            SDAP_ConfigSdap_HeaderUL::ABSENT
-        }),
-        default_drb: SDAP_ConfigDefaultDRB(default_drb),
-        mapped_qo_s_flows_to_add,
-        mapped_qo_s_flows_to_release: None,
-    };
+    let sdap_config =
+        build_sdap_config(pdu_session_id, drb_id, qfis, &[], default_drb, sdap_header)?;
 
     // `PDCP-Config.drb` and the fields TS 38.331 makes mandatory in it at DRB
     // setup (discardTimer, pdcp-SN-SizeUL/DL), stating the configuration a
@@ -815,6 +782,60 @@ fn build_drb_to_add_mod(
         reestablish_pdcp: None,
         recover_pdcp: None,
         pdcp_config: Some(pdcp_config),
+    })
+}
+
+/// One DRB's `SDAP-Config` (TS 38.331 §6.3.2): `qfis` in
+/// `mappedQoS-FlowsToAdd` and `released_qfis` in `mappedQoS-FlowsToRelease`, each
+/// omitted when empty (the SEQUENCE-OF has a lower bound of 1).
+fn build_sdap_config(
+    pdu_session_id: u8,
+    drb_id: u8,
+    qfis: &[u8],
+    released_qfis: &[u8],
+    default_drb: bool,
+    sdap_header: bool,
+) -> Result<SDAP_Config, RrcReconfigurationError> {
+    // TS 38.331 §6.3.2 SDAP-Config, sdap-HeaderUL: "The network sets this field to
+    // present if the field defaultDRB is set to true" (TS 37.324 §5.2.1 NOTE 2:
+    // "Default DRB is always configured with UL SDAP header"). Nextgsim #696.
+    if default_drb && !sdap_header {
+        return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+            "DRB {drb_id} is the default DRB, so its sdap-HeaderUL must be present \
+             (TS 38.331 SDAP-Config)"
+        )));
+    }
+    let mapped_qo_s_flows_to_add = if qfis.is_empty() {
+        None
+    } else {
+        Some(SDAP_ConfigMappedQoS_FlowsToAdd(
+            qfis.iter().map(|q| QFI(*q)).collect(),
+        ))
+    };
+    let mapped_qo_s_flows_to_release = if released_qfis.is_empty() {
+        None
+    } else {
+        Some(SDAP_ConfigMappedQoS_FlowsToRelease(
+            released_qfis.iter().map(|q| QFI(*q)).collect(),
+        ))
+    };
+    Ok(SDAP_Config {
+        pdu_session: PDU_SessionID(pdu_session_id),
+        // Present exactly when the SDAP sublayer of both ends puts the one-octet
+        // header on the wire (TS 37.324 §5.2.1, §5.2.2, §6.2.2; nextgsim #696).
+        sdap_header_dl: SDAP_ConfigSdap_HeaderDL(if sdap_header {
+            SDAP_ConfigSdap_HeaderDL::PRESENT
+        } else {
+            SDAP_ConfigSdap_HeaderDL::ABSENT
+        }),
+        sdap_header_ul: SDAP_ConfigSdap_HeaderUL(if sdap_header {
+            SDAP_ConfigSdap_HeaderUL::PRESENT
+        } else {
+            SDAP_ConfigSdap_HeaderUL::ABSENT
+        }),
+        default_drb: SDAP_ConfigDefaultDRB(default_drb),
+        mapped_qo_s_flows_to_add,
+        mapped_qo_s_flows_to_release,
     })
 }
 
@@ -1232,6 +1253,147 @@ pub fn build_drb_release_reconfiguration_params(
         sl_l2_remote_ue_config: None,
         dedicated_nas_message_list: Vec::new(),
     })
+}
+
+/// A change to the QoS flow to DRB mapping of one established DRB (TS 38.331
+/// §5.3.5.6.5, SDAP-Config; nextgsim #701).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrbMappingUpdate {
+    /// The DRB as it stands after the change. `qfis` is every QFI mapped to it
+    /// then, restated in `mappedQoS-FlowsToAdd`: a QFI already mapped to the same
+    /// DRB stores the same rule again, which TS 37.324 §5.3.1 makes a no-op (no
+    /// end-marker, "store the configured UL QoS flow to DRB mapping rule"), and a
+    /// receiver that rebuilds the DRB's rule set from the message gets the whole
+    /// of it. `default_drb` and `sdap_header` are restated as the DRB was set up:
+    /// SDAP-Config states them in every instance, and "the field cannot be
+    /// changed after a DRB is established". `lcid` and `integrity_protection` are
+    /// not used: no RLC bearer and no `pdcp-Config` is sent, so both are kept
+    /// (Need M).
+    pub spec: DrbSpec,
+    /// The QFIs whose mapping rule this DRB releases (`mappedQoS-FlowsToRelease`).
+    /// A QFI moved to another DRB is not listed here: TS 38.331 SDAP-Config, "the
+    /// QFI value of the remapped QoS flow is only included in
+    /// mappedQoS-FlowsToAdd in sdap-Config corresponding to the new DRB".
+    pub released_qfis: Vec<u8>,
+}
+
+/// Build an RRCReconfiguration that changes the QoS flow to DRB mapping of
+/// established DRBs of one PDU session (TS 38.331 §5.3.5.6.5, SDAP-Config), as
+/// a gNB does when the AMF adds or releases a session's QoS flows (TS 38.413
+/// §8.2.3.2; TS 23.502 §4.3.3.2 step 5; nextgsim #701).
+///
+/// Each DRB is named by its `drb-Identity` with its `sdap-Config` and nothing
+/// else: no `pdcp-Config` and no RLC bearer, both Need M for a DRB that is
+/// already part of the UE configuration, so the UE keeps them.
+///
+/// Refuses: no update, more than maxDRB (29), a DRB named twice, a QFI both
+/// mapped to and released from one DRB, a QFI mapped to two DRBs ("A QFI value
+/// can be included at most once in all configured instances of SDAP-Config with
+/// the same value of pdu-Session"), and a default DRB without the SDAP header.
+pub fn build_drb_mapping_update_params(
+    rrc_transaction_id: u8,
+    pdu_session_id: u8,
+    updates: &[DrbMappingUpdate],
+) -> Result<RrcReconfigurationParams, RrcReconfigurationError> {
+    if updates.is_empty() || updates.len() > 29 {
+        return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+            "a DRB mapping update names 1 to 29 DRBs, not {}",
+            updates.len()
+        )));
+    }
+    for (index, update) in updates.iter().enumerate() {
+        let drb_id = update.spec.drb_id;
+        if updates[..index].iter().any(|u| u.spec.drb_id == drb_id) {
+            return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+                "DRB identity {drb_id} is named twice in one mapping update"
+            )));
+        }
+        if let Some(qfi) = update
+            .spec
+            .qfis
+            .iter()
+            .find(|q| update.released_qfis.contains(q))
+        {
+            return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+                "QFI {qfi} is both mapped to and released from DRB {drb_id}"
+            )));
+        }
+        if let Some(qfi) = update
+            .spec
+            .qfis
+            .iter()
+            .find(|q| updates[..index].iter().any(|u| u.spec.qfis.contains(q)))
+        {
+            return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+                "QFI {qfi} is mapped to two DRBs of PDU session {pdu_session_id} \
+                 (TS 38.331 SDAP-Config mappedQoS-FlowsToAdd)"
+            )));
+        }
+    }
+    let drbs: Vec<DRB_ToAddMod> = updates
+        .iter()
+        .map(|update| {
+            Ok(DRB_ToAddMod {
+                extensions: Default::default(),
+                cn_association: Some(DRB_ToAddModCnAssociation::Sdap_Config(build_sdap_config(
+                    pdu_session_id,
+                    update.spec.drb_id,
+                    &update.spec.qfis,
+                    &update.released_qfis,
+                    update.spec.default_drb,
+                    update.spec.sdap_header,
+                )?)),
+                drb_identity: DRB_Identity(update.spec.drb_id),
+                reestablish_pdcp: None,
+                recover_pdcp: None,
+                pdcp_config: None,
+            })
+        })
+        .collect::<Result<_, RrcReconfigurationError>>()?;
+    let rbc = RadioBearerConfig {
+        extensions: Default::default(),
+        srb_to_add_mod_list: None,
+        srb3_to_release: None,
+        drb_to_add_mod_list: Some(DRB_ToAddModList(drbs)),
+        drb_to_release_list: None,
+        security_config: None,
+    };
+    Ok(RrcReconfigurationParams {
+        rrc_transaction_id,
+        radio_bearer_config: Some(encode_rrc(&rbc)?),
+        secondary_cell_group: None,
+        master_cell_group: None,
+        full_config: false,
+        master_key_update: None,
+        meas_config: None,
+        ntn_config: None,
+        sl_config: None,
+        sl_l2_relay_ue_config: None,
+        sl_l2_remote_ue_config: None,
+        dedicated_nas_message_list: Vec::new(),
+    })
+}
+
+/// The QFIs each DRB of a `RadioBearerConfig` releases from its mapping
+/// (`mappedQoS-FlowsToRelease`) for `pdu_session_id`, as `(drb-Identity,
+/// QFIs)`; DRBs that release none are left out (nextgsim #701).
+pub fn read_drb_released_qfis(rbc: &RadioBearerConfig, pdu_session_id: u8) -> Vec<(u8, Vec<u8>)> {
+    let Some(list) = rbc.drb_to_add_mod_list.as_ref() else {
+        return Vec::new();
+    };
+    list.0
+        .iter()
+        .filter_map(|drb| {
+            let DRB_ToAddModCnAssociation::Sdap_Config(sdap) = drb.cn_association.as_ref()? else {
+                return None;
+            };
+            if sdap.pdu_session.0 != pdu_session_id {
+                return None;
+            }
+            let released = sdap.mapped_qo_s_flows_to_release.as_ref()?;
+            Some((drb.drb_identity.0, released.0.iter().map(|q| q.0).collect()))
+        })
+        .collect()
 }
 
 /// Whether a DRB's PDCP entity integrity-protects user data
@@ -1986,6 +2148,116 @@ mod tests {
                 Err(RrcReconfigurationError::InvalidFieldValue(_))
             ),
             "a default DRB without the UL header is refused"
+        );
+    }
+
+    /// #701: a QoS flow mapping update names each changed DRB by its identity
+    /// with its SDAP-Config alone -- the whole mapping restated in
+    /// mappedQoS-FlowsToAdd, the released flows in mappedQoS-FlowsToRelease, the
+    /// header and defaultDRB as set up -- and no pdcp-Config or RLC bearer (both
+    /// Need M for an established DRB, TS 38.331 §5.3.5.6.5). Its NAS PDU rides
+    /// it.
+    #[test]
+    fn a_drb_mapping_update_states_only_the_sdap_config_701() {
+        let nas = vec![0x2E, 0x03, 0x01, 0xCB];
+        let mut params = build_drb_mapping_update_params(
+            2,
+            3,
+            &[DrbMappingUpdate {
+                spec: DrbSpec {
+                    sdap_header: false,
+                    ..gbr_spec(3, 6, vec![1, 2])
+                },
+                released_qfis: vec![7],
+            }],
+        )
+        .expect("build");
+        assert!(params.master_cell_group.is_none(), "no RLC bearer change");
+        params.dedicated_nas_message_list = vec![nas.clone()];
+        let bytes = encode_rrc_reconfiguration(&params).expect("encode");
+
+        let data = decode_rrc_reconfiguration(&bytes).expect("decode");
+        assert_eq!(data.rrc_transaction_id, 2);
+        assert_eq!(data.dedicated_nas_message_list, vec![nas]);
+        let rbc: RadioBearerConfig =
+            decode_rrc(&data.radio_bearer_config.expect("a RadioBearerConfig")).expect("decode");
+        let drbs = &rbc.drb_to_add_mod_list.as_ref().expect("a DRB").0;
+        assert_eq!(drbs.len(), 1);
+        assert_eq!(drbs[0].drb_identity.0, 3);
+        assert!(drbs[0].pdcp_config.is_none(), "PDCP kept (Need M)");
+        assert!(drbs[0].reestablish_pdcp.is_none());
+        let specs = read_drb_specs(&rbc, 3);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].qfis, vec![1, 2]);
+        assert!(!specs[0].default_drb);
+        assert!(!specs[0].sdap_header);
+        assert_eq!(read_drb_released_qfis(&rbc, 3), vec![(3, vec![7])]);
+        assert!(
+            read_drb_released_qfis(&rbc, 4).is_empty(),
+            "another session's"
+        );
+
+        // A DRB left with no flow: mappedQoS-FlowsToAdd absent, not empty.
+        let emptied = build_drb_mapping_update_params(
+            0,
+            3,
+            &[DrbMappingUpdate {
+                spec: gbr_spec(4, 7, vec![]),
+                released_qfis: vec![5],
+            }],
+        )
+        .expect("build");
+        let rbc: RadioBearerConfig = decode_rrc(
+            &decode_rrc_reconfiguration(&encode_rrc_reconfiguration(&emptied).expect("encode"))
+                .expect("decode")
+                .radio_bearer_config
+                .expect("a RadioBearerConfig"),
+        )
+        .expect("decode");
+        assert!(read_drb_specs(&rbc, 3)[0].qfis.is_empty());
+        assert_eq!(read_drb_released_qfis(&rbc, 3), vec![(4, vec![5])]);
+    }
+
+    /// #701: a mapping update that could not mean one thing is refused: no DRB,
+    /// a DRB named twice, a QFI both mapped to and released from one DRB, a QFI
+    /// mapped to two DRBs (SDAP-Config: "at most once in all configured instances
+    /// of SDAP-Config with the same value of pdu-Session"), and a default DRB
+    /// without the UL header.
+    #[test]
+    fn an_inconsistent_drb_mapping_update_is_refused_701() {
+        let update = |spec: DrbSpec, released: Vec<u8>| DrbMappingUpdate {
+            spec,
+            released_qfis: released,
+        };
+        let refused = |updates: &[DrbMappingUpdate]| {
+            matches!(
+                build_drb_mapping_update_params(0, 1, updates),
+                Err(RrcReconfigurationError::InvalidFieldValue(_))
+            )
+        };
+        assert!(refused(&[]), "no DRB");
+        assert!(refused(&[
+            update(gbr_spec(1, 4, vec![1]), vec![]),
+            update(gbr_spec(1, 4, vec![2]), vec![]),
+        ]));
+        assert!(refused(&[update(gbr_spec(1, 4, vec![1, 2]), vec![2])]));
+        assert!(refused(&[
+            update(default_spec(1, 4, vec![1, 2]), vec![]),
+            update(gbr_spec(2, 5, vec![2]), vec![]),
+        ]));
+        assert!(refused(&[update(
+            DrbSpec {
+                sdap_header: false,
+                ..default_spec(1, 4, vec![1])
+            },
+            vec![]
+        )]));
+        assert!(
+            !refused(&[
+                update(default_spec(1, 4, vec![1, 2]), vec![]),
+                update(gbr_spec(2, 5, vec![]), vec![2]),
+            ]),
+            "control: a remap stated once, and a release from another DRB"
         );
     }
 
