@@ -118,8 +118,13 @@ and asserts the bump, then commits, tags, pushes and runs `gh release create`.
 
 **Releases are cut from `main` only (nextgcore #2365).** Dispatch `release.yml`
 on `main` (`gh workflow run release.yml --ref main ...`, or "Use workflow from:
-main" on the Actions page); on any other branch or tag the first step refuses,
-for a release and for `publish_only` alike. The pair must come from a
+main" on the Actions page); on any other branch or tag the release job's first
+step refuses a release, and the publish gate refuses a `publish_only` dispatch.
+Both checks are in the copy of `release.yml` that the dispatched ref carries,
+so a branch cut before this rule, or one whose copy was edited, is not
+refused: the rule guards against a mistake, it is not access control. What
+does hold is who may dispatch workflows and push, and a tag ruleset (see
+[Docker Hub images](#docker-hub-images)). The pair must come from a
 nextgcore `ci.yml` run on `main`: the scheduled nightly, or a run dispatched on
 `main`. The workflow asks GitHub, not the manifest, about that run, before it
 fetches the manifest: it must be a run of `ci.yml`, of event `schedule` or
@@ -266,7 +271,8 @@ that run can no longer be re-run, dispatch `release.yml` with `publish_only`
 instead.
 
 **What is pushed.** Each image is `<namespace>/<image>:<version>`, built from
-the tagged commit. After every versioned push has succeeded,
+the tagged commit: the commit the gate checked, by its sha, so a tag moved
+while the run builds is not followed. After every versioned push has succeeded,
 `<namespace>/<image>:latest` is moved to it, when the version is the highest
 `X.Y.Z` tag on `main` (nextgcore #2399, by version order: `0.10.0` is above
 `0.9.0`). Publishing an older release again pushes its versioned images and
@@ -275,7 +281,11 @@ moves `latest`.
 
 If moving `latest` fails part-way, the job names the images already moved,
 marks `latest` as PARTIAL in the summary, and fails (#679). Re-running the job
-completes it; the versioned tags are already pushed.
+completes it; the versioned tags are already pushed. The job decides again,
+when it runs, whether the version is still the highest release on `main`
+(nextgcore #2399): a re-run after a higher release, or a run that finishes
+after a higher release's, leaves `latest` alone and says so. One move of
+`latest` runs at a time.
 
 **First publish.** A pushed image name is public and cannot be cleanly
 withdrawn, so prove the setup first. Point `DOCKERHUB_NAMESPACE` at a private

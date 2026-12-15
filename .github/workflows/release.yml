@@ -61,8 +61,9 @@ on:
       - "[0-9]+.[0-9]+.[0-9]+"
       - "[0-9]+.[0-9]+.[0-9]+-*"
 
-permissions:
-  contents: write
+# Nothing by default (#2365 review): every job below asks for what it uses,
+# and a job added later without a permissions list gets nothing.
+permissions: {}
 
 # One run per version at a time (nextgcore #2365). A publish_only dispatch
 # made while another run is still publishing the same tag waits for it,
@@ -206,7 +207,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          url=$(gh api "repos/NextgCoreLab/nextgcore/actions/runs/${RUN_ID}/artifacts" \
+          url=$(gh api --paginate "repos/NextgCoreLab/nextgcore/actions/runs/${RUN_ID}/artifacts" \
             --jq '.artifacts[] | select(.name == "validated-pair") | .archive_download_url')
           if [ -z "$url" ]; then
             echo "::error::nextgcore run ${RUN_ID} carries no validated-pair artifact."
@@ -700,7 +701,7 @@ jobs:
       - name: Checkout the version tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: refs/tags/${{ needs.publish-gate.outputs.version }}
+          ref: ${{ needs.publish-gate.outputs.revision }}
 
       # In Debian bookworm, the images' runtime base (a binary linked on the
       # Ubuntu runner needs a newer glibc than bookworm has), with the features
@@ -761,7 +762,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: refs/tags/${{ needs.publish-gate.outputs.version }}
+          ref: ${{ needs.publish-gate.outputs.revision }}
       - name: Download the binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -826,12 +827,27 @@ jobs:
     needs: [publish-gate, publish-images]
     if: ${{ !cancelled() && needs.publish-gate.outputs.latest == 'true' && needs.publish-images.result == 'success' }}
     runs-on: ubuntu-latest
-    permissions: {}
+    # contents: read for the checkout below, which the step needs for the tags.
+    permissions:
+      contents: read
+    # nextgcore #2399 review: one move of latest at a time, whatever the version. The
+    # step decides again, at the moment of the move, whether this version is
+    # still the highest release: the gate decided it about an hour earlier,
+    # and a re-run of this job reuses that decision. Of several moves waiting
+    # here GitHub keeps only the newest; a cancelled one can be re-run, and
+    # decides again.
+    concurrency:
+      group: release-latest
+      cancel-in-progress: false
     env:
       NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}
       VERSION: ${{ needs.publish-gate.outputs.version }}
       IMAGES: ${{ needs.publish-gate.outputs.images }}
     steps:
+      # Every tag and main's history, for the check in the step below.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
@@ -844,6 +860,17 @@ jobs:
           # some images on the new latest and some on the old: say which,
           # loudly. The versioned tags are all pushed already; re-running this
           # job completes latest.
+          # nextgcore #2399: latest is the highest release on main, decided now,
+          # not by the gate's output: since the gate ran (or since the run
+          # this job re-runs), a higher release may have moved latest.
+          git fetch --quiet origin main
+          highest=$(git tag --list --merged FETCH_HEAD --sort=-v:refname \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+          if [ "$VERSION" != "$highest" ]; then
+            echo "::notice title=latest not moved::${VERSION} is no longer the highest release on main (${highest}); latest stays where it is. The images are published as ${VERSION}."
+            echo "### latest not moved: ${highest} is the highest release on main" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           done_list=""
           for image in $IMAGES; do
             if ! docker buildx imagetools create \
