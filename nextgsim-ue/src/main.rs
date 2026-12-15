@@ -1501,7 +1501,7 @@ async fn process_mm_outputs(
                 }
             }
             MmOutput::AuthenticationRejected => {
-                warn!("Network rejected authentication: USIM considered invalid");
+                warn!("Network rejected authentication (AUTHENTICATION REJECT)");
                 notify_rel18_registration(task_base, false).await;
             }
             MmOutput::PlmnSearchNeeded => {

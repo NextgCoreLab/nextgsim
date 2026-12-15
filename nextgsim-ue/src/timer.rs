@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 // NAS Timer Constants (3GPP TS 24.501)
 // ============================================================================
 
+/// Timer code for T3247 (after a reject without integrity protection)
+pub const TIMER_T3247: u16 = 3247;
 /// Timer code for T3346 (Backoff timer for congestion control)
 pub const TIMER_T3346: u16 = 3346;
 /// Timer code for T3502 (PLMN selection retry)
@@ -75,6 +77,9 @@ pub const TIMER_T3582: u16 = 3582;
 
 // Default timer values in seconds (3GPP TS 24.501 Table 10.2.1 and 10.3.1)
 
+/// Default T3247 interval: 30 minutes, the lower end of its range. TS 24.501
+/// §5.3.20.2 starts it with a value drawn uniformly from 30 to 60 minutes.
+pub const DEFAULT_T3247_INTERVAL: u32 = 30 * 60;
 /// Default T3346 interval: 12 minutes (network controlled, this is max)
 pub const DEFAULT_T3346_INTERVAL: u32 = 12 * 60;
 /// Default T3502 interval: 12 minutes
@@ -488,6 +493,9 @@ impl TimerExpiryEvent {
 /// ```
 pub struct NasTimerManager {
     // Mobility Management timers
+    /// T3247: started by a reject without integrity protection (TS 24.501
+    /// §5.3.20.2)
+    pub t3247: UeTimer,
     /// T3346: Backoff timer for congestion control
     pub t3346: UeTimer,
     /// T3502: PLMN selection retry timer
@@ -527,6 +535,7 @@ impl NasTimerManager {
     pub fn new() -> Self {
         Self {
             // MM timers
+            t3247: UeTimer::new(TIMER_T3247, true, DEFAULT_T3247_INTERVAL),
             t3346: UeTimer::new(TIMER_T3346, true, DEFAULT_T3346_INTERVAL),
             t3502: UeTimer::new(TIMER_T3502, true, DEFAULT_T3502_INTERVAL),
             t3510: UeTimer::new(TIMER_T3510, true, DEFAULT_T3510_INTERVAL),
@@ -551,6 +560,7 @@ impl NasTimerManager {
     /// Returns `None` if the timer code is not recognized.
     pub fn get_timer_mut(&mut self, code: u16) -> Option<&mut UeTimer> {
         match code {
+            TIMER_T3247 => Some(&mut self.t3247),
             TIMER_T3346 => Some(&mut self.t3346),
             TIMER_T3502 => Some(&mut self.t3502),
             TIMER_T3510 => Some(&mut self.t3510),
@@ -575,6 +585,7 @@ impl NasTimerManager {
     /// Returns `None` if the timer code is not recognized.
     pub fn get_timer(&self, code: u16) -> Option<&UeTimer> {
         match code {
+            TIMER_T3247 => Some(&self.t3247),
             TIMER_T3346 => Some(&self.t3346),
             TIMER_T3502 => Some(&self.t3502),
             TIMER_T3510 => Some(&self.t3510),
@@ -717,6 +728,7 @@ impl NasTimerManager {
 
         // Check all MM timers
         let mm_timers = [
+            &mut self.t3247,
             &mut self.t3346,
             &mut self.t3502,
             &mut self.t3510,
@@ -762,6 +774,7 @@ impl NasTimerManager {
     /// # Arguments
     /// * `clear_expiry_counts` - Whether to reset all expiry counts
     pub fn stop_all(&mut self, clear_expiry_counts: bool) {
+        self.t3247.stop(clear_expiry_counts);
         self.t3346.stop(clear_expiry_counts);
         self.t3502.stop(clear_expiry_counts);
         self.t3510.stop(clear_expiry_counts);
@@ -785,7 +798,8 @@ impl NasTimerManager {
     pub fn running_timers(&self) -> Vec<u16> {
         let mut running = Vec::new();
 
-        let all_timers: [&UeTimer; 15] = [
+        let all_timers: [&UeTimer; 16] = [
+            &self.t3247,
             &self.t3346,
             &self.t3502,
             &self.t3510,
@@ -816,7 +830,8 @@ impl NasTimerManager {
     ///
     /// Returns a vector of (code, `is_running`, `remaining_secs`) tuples.
     pub fn status(&self) -> Vec<(u16, bool, u32)> {
-        let all_timers: [&UeTimer; 15] = [
+        let all_timers: [&UeTimer; 16] = [
+            &self.t3247,
             &self.t3346,
             &self.t3502,
             &self.t3510,
@@ -1127,7 +1142,7 @@ mod tests {
         manager.start(TIMER_T3510, true);
 
         let status = manager.status();
-        assert_eq!(status.len(), 15); // All 15 timers
+        assert_eq!(status.len(), 16); // All 16 timers
 
         // Find T3510 in status
         let t3510_status = status.iter().find(|(code, _, _)| *code == TIMER_T3510);

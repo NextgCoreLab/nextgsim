@@ -218,6 +218,11 @@ pub struct UeStateSnapshot {
     /// no SUPI.
     #[serde(default)]
     pub supi: Option<String>,
+    /// The TS 24.501 §5.3.20.2 e) counter for "SIM/USIM considered invalid for
+    /// GPRS services" events, which the UE keeps "in its non-volatile memory".
+    /// 0 in a file written before it was kept.
+    #[serde(default)]
+    pub usim_invalid_events: u8,
 }
 
 /// 5GS update status as stored. A separate enum from [`UpdateStatus`] so the
@@ -284,7 +289,7 @@ impl UeStateSnapshot {
     /// whose only effect on the next start is a SUCI registration — which is
     /// what happens with no file at all — so it is not written.
     pub fn is_empty(&self) -> bool {
-        self.guti.is_none() && self.security.is_none()
+        self.guti.is_none() && self.security.is_none() && self.usim_invalid_events == 0
     }
 
     /// Read a snapshot from `path`.
@@ -396,7 +401,27 @@ mod tests {
             update_status: StoredUpdateStatus::Updated,
             security: Some(sample_security()),
             supi: Some("999700000000001".to_string()),
+            usim_invalid_events: 2,
         }
+    }
+
+    /// TS 24.501 §5.3.20.2: the event counter is kept in non-volatile memory.
+    /// A file without it parses with 0, and one holding only it is not empty.
+    ///
+    /// REVERT-VERIFIED: without the counter in `is_empty`, this fails at "a
+    /// counter alone is kept".
+    #[test]
+    fn the_usim_invalid_event_counter_is_kept_in_the_file() {
+        let json = r#"{"guti":null,"tai_list":null,"last_visited_tai":null,
+            "update_status":"U1","security":null,"supi":"999700000000001"}"#;
+        let snapshot: UeStateSnapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(snapshot.usim_invalid_events, 0);
+        assert!(snapshot.is_empty());
+        let counted = UeStateSnapshot {
+            usim_invalid_events: 1,
+            ..snapshot
+        };
+        assert!(!counted.is_empty(), "a counter alone is kept");
     }
 
     #[test]

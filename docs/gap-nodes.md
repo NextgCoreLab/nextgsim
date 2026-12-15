@@ -85,7 +85,7 @@ The five node/infrastructure crates provide a solid 5G NR simulation baseline wi
 | NAS MM state machine | `src/nas/mm/state.rs` | `MmStateMachine`, `RmState`, `CmState`, `MmState`, `MmSubState`, `UpdateStatus` | Fully implemented per TS 24.501 |
 | NAS deregistration | `src/nas/mm/orchestrator.rs`, `src/nas/mm/deregistration.rs` | UE-initiated procedure and collision handling in `MmOrchestrator`; `DeregistrationProcedure` maps a network-initiated request | Fully implemented per TS 24.501 5.5.2 |
 | NAS SM procedures | `src/nas/sm/procedure.rs` | `ProcedureTransactionManager`, PTI 1-254, timer management | Fully implemented |
-| NAS timer management | `src/timer.rs` | `NasTimerManager`, T3346-T3582, GPRS Timer 2/3 support | Fully implemented |
+| NAS timer management | `src/timer.rs` | `NasTimerManager`, T3247, T3346-T3582, GPRS Timer 2/3 support | Fully implemented |
 | RRC state machine | `src/rrc/state.rs` | `RrcStateMachine`, Idle/Connected/Inactive, transition validation | Fully implemented |
 | RRC task | `src/rrc/task.rs` | `RrcTask`, cell selection, measurement, handover, RRC setup/release | Implemented (simplified encoding) |
 | RRC cell selection | `src/rrc/cell_selection.rs` | `CellSelector`, suitable/acceptable categories, MIB/SIB1 | Fully implemented per TS 38.304 |
