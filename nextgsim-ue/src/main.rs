@@ -1231,58 +1231,27 @@ impl UeApp {
                             .await;
                         }
                         NasMessage::InitiateEmergencyRegistration => {
+                            // The orchestrator builds it (#625), with T3510, the
+                            // pending registration type and the identity of
+                            // TS 24.501 §5.5.1.2.2: the 5G-GUTI, the SUCI, or,
+                            // without a valid USIM, the PEI (§5.2.2.3.5). Before,
+                            // this arm built its own unprotected request with a
+                            // SUCI from the config, outside the orchestrator,
+                            // even with the USIM removed.
                             info!("Initiating emergency registration");
-
-                            use nextgsim_nas::messages::mm::{
-                                Ie5gsMobileIdentity, MobileIdentityType,
-                            };
-                            use nextgsim_ue::nas::mm::{
-                                EmergencyRegistrationProcedure, MmState, MmSubState,
-                            };
-
-                            let mut emerg_proc = EmergencyRegistrationProcedure::new();
-
-                            // Use IMEI as identity if SUCI is not available (no USIM).
-                            // Here we always build a SUCI — a full implementation would
-                            // fall back to IMEI when no USIM is present.
-                            let suci_data = match build_suci_from_config(&task_base.config) {
-                                Ok(suci_data) => suci_data,
-                                Err(e) => {
-                                    warn!("Emergency registration aborted: cannot build SUCI: {e}");
-                                    continue;
-                                }
-                            };
-                            let mobile_identity =
-                                Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci_data);
-
-                            match emerg_proc.initiate(
-                                MmState::Deregistered,
-                                MmSubState::DeregisteredNormalService,
-                                None,
-                                mobile_identity,
-                                false,
-                            ) {
-                                Ok((req, new_sub_state)) => {
-                                    let mut nas_pdu = Vec::new();
-                                    req.encode(&mut nas_pdu);
-                                    info!(
-                                        "Sending Emergency Registration Request, len={}, new_sub_state={:?}",
-                                        nas_pdu.len(), new_sub_state
-                                    );
-                                    orch.state_mut().switch_mm_state(new_sub_state);
-                                    pdu_counter += 1;
-                                    let _ = task_base
-                                        .rrc_tx
-                                        .send(RrcMessage::UplinkNasDelivery {
-                                            pdu_id: pdu_counter,
-                                            pdu: nas_pdu.into(),
-                                        })
-                                        .await;
-                                }
-                                Err(e) => {
-                                    warn!("Emergency registration initiation failed: {}", e);
-                                }
-                            }
+                            let outs =
+                                orch.start_registration(RegistrationType::EmergencyRegistration);
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
                         }
                         NasMessage::DownlinkDataDelivery { psi, data } => {
                             // Forward downlink data to TUN interface

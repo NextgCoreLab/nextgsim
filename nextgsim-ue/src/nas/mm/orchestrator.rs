@@ -2326,8 +2326,12 @@ impl MmOrchestrator {
             );
             return Vec::new();
         }
-        if self.usim_invalid {
-            warn!("Registration not started: USIM considered invalid");
+        // TS 24.501 §5.2.2.3.5: without a valid USIM (5GMM-DEREGISTERED.NO-SUPI,
+        // §5.1.3.2.1.3.6) "the UE may initiate the registration procedure for
+        // initial registration for emergency services", and no other (#625).
+        // Before, every type was refused.
+        if self.usim_invalid && reg_type != RegistrationType::EmergencyRegistration {
+            warn!("Registration ({reg_type:?}) not started: USIM considered invalid");
             return Vec::new();
         }
         if self.n1_mode_disabled {
@@ -2384,7 +2388,15 @@ impl MmOrchestrator {
         ) {
             self.update_attempt_tai = self.serving_tai;
         }
-        let ng_ksi = if self.sec.is_active() {
+        // Without a valid USIM (5GMM-DEREGISTERED.NO-SUPI, §5.1.3.2.1.3.6) the
+        // UE has no valid subscriber data. Its 5G-GUTI and 5G NAS security
+        // context are the USIM's, or usable only with the USIM's SUPI (Annex
+        // C.1), so neither is used: ngKSI "no key is available", the PEI as
+        // identity (§5.5.1.2.2 f)), and the request unprotected. Only an
+        // initial registration for emergency services gets here so
+        // (`start_registration`, §5.2.2.3.5, #625).
+        let no_usim = self.usim_invalid;
+        let ng_ksi = if self.sec.is_active() && !no_usim {
             self.sec.nas_ksi()
         } else {
             NasKeySetIdentifier::no_key()
@@ -2392,8 +2404,11 @@ impl MmOrchestrator {
 
         // TS 24.501 5.5.1.2.2: use the valid 5G-GUTI when available,
         // otherwise the SUCI. A SUCI sent here is stored and T3519 armed so the
-        // identity/registration paths reuse it until the timer expires.
-        let mobile_identity = if let Some(ref guti) = self.stored_guti {
+        // identity/registration paths reuse it until the timer expires. With
+        // neither, the PEI (f)): here the IMEISV, a PEI form (TS 23.003 §6.4).
+        let mobile_identity = if no_usim {
+            build_imeisv_identity(&self.identity.imei_sv)
+        } else if let Some(ref guti) = self.stored_guti {
             guti.clone()
         } else {
             let suci = self.identity.suci.clone();
@@ -2591,17 +2606,23 @@ impl MmOrchestrator {
             }
             ct
         };
-        let initial_protected = self.sec.is_active() && self.state.is_idle();
+        let initial_protected = self.sec.is_active() && self.state.is_idle() && !no_usim;
 
         info!(
             "Sending Registration Request ({:?}), len={}, cleartext_only={}, initial_protected={}, T3510 started",
             reg_type,
             plain.len(),
-            !self.sec.is_active(),
+            !self.sec.is_active() || no_usim,
             initial_protected
         );
 
-        let pdu = if !self.sec.is_active() {
+        let pdu = if no_usim {
+            // No NAS security context without the USIM: the cleartext IEs,
+            // unprotected (§4.4.6), as with no context at all.
+            let mut ct_bytes = Vec::new();
+            cleartext_request(NasKeySetIdentifier::no_key()).encode(&mut ct_bytes);
+            ct_bytes
+        } else if !self.sec.is_active() {
             let mut ct_bytes = Vec::new();
             cleartext_request(NasKeySetIdentifier::no_key()).encode(&mut ct_bytes);
             self.protect_if_active(ct_bytes)
@@ -15635,6 +15656,166 @@ mod tests {
             );
             assert!(orch.is_usim_invalid(), "{what}: the USIM is unavailable");
         }
+    }
+
+    /// The emergency REGISTRATION REQUEST `outs` carries, sent without any
+    /// NAS security (security header type 0), decoded (#625).
+    fn unprotected_emergency_request_625(outs: &[MmOutput], what: &str) -> RegistrationRequest {
+        let sent: Vec<&Vec<u8>> = outs
+            .iter()
+            .filter_map(|o| match o {
+                MmOutput::SendNasPdu(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent.len(),
+            1,
+            "{what}: one REGISTRATION REQUEST sent: {outs:?}"
+        );
+        let pdu = sent[0];
+        assert_eq!(&pdu[..3], &[0x7E, 0x00, 0x41], "{what}: unprotected");
+        let req = RegistrationRequest::decode(&mut &pdu[3..]).expect("a REGISTRATION REQUEST");
+        assert_eq!(
+            req.registration_type.registration_type,
+            RegistrationType::EmergencyRegistration,
+            "{what}"
+        );
+        req
+    }
+
+    /// **#625**, TS 24.501 §5.2.2.3.5: in 5GMM-DEREGISTERED.NO-SUPI "the UE may
+    /// initiate the registration procedure for initial registration for
+    /// emergency services". The USIM unavailable three ways: removed (#610,
+    /// #624), after an AUTHENTICATION REJECT (§5.4.1.3.5), after a REGISTRATION
+    /// REJECT cause 3 (§5.5.1.2.5). In each, a normal initial registration is
+    /// still refused, and an emergency one is sent: with the PEI as identity
+    /// (§5.5.1.2.2 f), the IMEISV, TS 23.003 §6.4), ngKSI "no key is
+    /// available", and unprotected, since the 5G-GUTI and 5G NAS security
+    /// context are the USIM's (Annex C.1). After a USIM removal the UE still
+    /// holds both, and neither is used. T3510 runs, no SUCI is stored, and the
+    /// uplink NAS COUNT is not used. Before, every registration type was
+    /// refused without a valid USIM.
+    ///
+    /// REVERT-VERIFIED: refusing every type again fails at "USIM removal, Idle:
+    /// one REGISTRATION REQUEST sent"; with the 5G-GUTI and ngKSI of a USIM
+    /// still used, and the request protected, at "USIM removal, Idle:
+    /// unprotected"; with only the ngKSI in use kept, at "USIM removal, Idle:
+    /// the whole request: no ngKSI, the PEI".
+    #[test]
+    fn an_emergency_registration_without_a_valid_usim_carries_the_pei_625() {
+        // DEFAULT_IMEISV "4370816125816151": type IMEISV (0b101), even.
+        const PEI: [u8; 9] = [0x45, 0x73, 0x80, 0x61, 0x21, 0x85, 0x61, 0x51, 0xF1];
+        let mut cases: Vec<(String, MmOrchestrator)> = Vec::new();
+        for cm in [CmState::Idle, CmState::Connected] {
+            let mut orch = registered_ue_in(cm);
+            orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
+            assert!(orch.stored_guti.is_some() && orch.security_context().is_active());
+            cases.push((format!("USIM removal, {cm:?}"), orch));
+        }
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]));
+        let mut reject = Vec::new();
+        nextgsim_nas::messages::mm::AuthenticationReject::new().encode(&mut reject);
+        orch.handle_downlink(&reject);
+        cases.push(("AUTHENTICATION REJECT".to_string(), orch));
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::IllegalUe, None));
+        cases.push(("REGISTRATION REJECT cause 3".to_string(), orch));
+
+        for (what, mut orch) in cases {
+            assert!(orch.is_usim_invalid(), "{what}: precondition");
+            orch.timers.stop(TIMER_T3510, true);
+            orch.timers.stop(TIMER_T3519, true);
+            orch.stored_suci = None;
+            let count = *orch.security_context().uplink_count();
+            assert!(
+                orch.start_registration(RegistrationType::InitialRegistration)
+                    .is_empty(),
+                "{what}: a normal registration is still refused"
+            );
+
+            let outs = orch.start_registration(RegistrationType::EmergencyRegistration);
+            let req = unprotected_emergency_request_625(&outs, &what);
+            assert_eq!(
+                (
+                    req.mobile_identity.identity_type,
+                    req.mobile_identity.data.as_slice()
+                ),
+                (MobileIdentityType::ImeiSv, PEI.as_slice()),
+                "{what}: the PEI"
+            );
+            assert!(req.ng_ksi.is_no_key(), "{what}: no ngKSI");
+            // The whole request, kept for the SECURITY MODE COMPLETE's NAS
+            // message container (§4.4.6), names the same.
+            let full = orch
+                .last_registration_request
+                .as_ref()
+                .map(|p| RegistrationRequest::decode(&mut &p[3..]).expect("decodes"))
+                .expect("the whole request kept");
+            assert_eq!(
+                (full.ng_ksi.is_no_key(), &full.mobile_identity),
+                (true, &req.mobile_identity),
+                "{what}: the whole request: no ngKSI, the PEI"
+            );
+            assert!(orch.timers().t3510.is_running(), "{what}: T3510");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredInitiated,
+                "{what}"
+            );
+            assert!(
+                orch.stored_suci.is_none() && !orch.timers().t3519.is_running(),
+                "{what}: no SUCI sent"
+            );
+            assert_eq!(
+                *orch.security_context().uplink_count(),
+                count,
+                "{what}: the uplink NAS COUNT is not used"
+            );
+        }
+    }
+
+    /// **#625**, the control: with a valid USIM an emergency registration
+    /// still identifies the UE as before (§5.5.1.2.2): with the SUCI and no
+    /// ngKSI when it holds neither a 5G-GUTI nor a context, and with its
+    /// 5G-GUTI and ngKSI, protected, after a normal de-registration (an
+    /// initial NAS message from 5GMM-IDLE, type 1, §4.4.6).
+    ///
+    /// REVERT-VERIFIED: with the PEI for every emergency registration, this
+    /// fails at "no 5G-GUTI: the SUCI".
+    #[test]
+    fn an_emergency_registration_with_a_valid_usim_keeps_its_identity_625() {
+        let mut orch = new_orch();
+        let outs = orch.start_registration(RegistrationType::EmergencyRegistration);
+        let req = unprotected_emergency_request_625(&outs, "no 5G-GUTI");
+        assert_eq!(
+            req.mobile_identity,
+            Ie5gsMobileIdentity::new(MobileIdentityType::Suci, orch.identity.suci.clone()),
+            "no 5G-GUTI: the SUCI"
+        );
+        assert!(req.ng_ksi.is_no_key());
+
+        let mut orch = registered_ue_in(CmState::Idle);
+        let guti = orch.stored_guti.clone().expect("a 5G-GUTI");
+        orch.start_deregistration_for(DeregistrationCause::ExplicitDeregistration);
+        deregistration_accept_606(&mut orch, 2);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNormalService
+        );
+        let outs = orch.start_registration(RegistrationType::EmergencyRegistration);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(pdu[1], 0x01, "with a 5G-GUTI: integrity protected");
+        let (outer, full) = open_registration_request(&orch, pdu);
+        assert_eq!(
+            full.registration_type.registration_type,
+            RegistrationType::EmergencyRegistration
+        );
+        assert_eq!(outer.mobile_identity, guti, "with a 5G-GUTI: the 5G-GUTI");
+        assert_eq!(outer.ng_ksi, orch.security_context().nas_ksi());
     }
 
     /// **#620**, TS 24.501 §5.1.3.2.1.2.1: "5GS services are disabled in the
