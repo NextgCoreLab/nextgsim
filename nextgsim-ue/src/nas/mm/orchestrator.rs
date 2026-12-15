@@ -1704,6 +1704,38 @@ impl MmOrchestrator {
             || self.state.update_status() == UpdateStatus::NotUpdated
     }
 
+    /// Whether a cell change (RRC's `ActiveCellChanged`, the serving TAI already
+    /// recorded) starts an initial registration. main.rs asks when
+    /// [`Self::registration_update_on_cell_change`] says no; it is the only
+    /// initial-registration trigger on camping (#30).
+    ///
+    /// - RM-DEREGISTERED, with no registration in flight: 5GMM-REGISTERED-INITIATED
+    ///   still reports RM-DEREGISTERED, and a re-entrant cell change mid-attach
+    ///   must not start another.
+    /// - No retry scheduled: re-camping after the local release on T3510 expiry
+    ///   must not bypass T3511 or T3502 (TS 24.501 §5.5.1.2.7, #275).
+    /// - Not in 5GMM-NULL: "5GS services are disabled in the UE. No 5GS mobility
+    ///   management function shall be performed in this state"
+    ///   (§5.1.3.2.1.2.1). A switch-off (#624) and disabling 5GS services (#606)
+    ///   leave the UE there.
+    /// - Not without a valid USIM (5GMM-DEREGISTERED.NO-SUPI, §5.1.3.2.1.3.6),
+    ///   where only an initial registration for emergency services may be
+    ///   started (§5.2.2.3.5), not one for a cell change. A USIM removal leaves
+    ///   the UE there (#610 review).
+    ///
+    /// Before #620 the first two were main.rs's own conditions, and
+    /// [`Self::start_registration`] refused a UE without a valid USIM but not
+    /// one in 5GMM-NULL: a switched-off UE, or one that had disabled 5GS
+    /// services, sent a REGISTRATION REQUEST on its next cell change.
+    pub fn initial_registration_on_cell_change(&self) -> bool {
+        self.state.is_deregistered()
+            && self.state.mm_substate() != MmSubState::RegisteredInitiated
+            && self.state.mm_substate() != MmSubState::Null
+            && !self.usim_invalid
+            && !self.timers.t3511.is_running()
+            && !self.timers.t3502.is_running()
+    }
+
     /// The lower layers reported a radio link failure (#372). The NAS
     /// signalling connection is gone, and §5.5.1.3.2 f) recovers it with a
     /// mobility registration update once the UE camps again, in the same TA or
@@ -2283,6 +2315,17 @@ impl MmOrchestrator {
 
     /// Start a registration procedure of the given type.
     pub fn start_registration(&mut self, reg_type: RegistrationType) -> Vec<MmOutput> {
+        // TS 24.501 §5.1.3.2.1.2.1: in 5GMM-NULL "no 5GS mobility management
+        // function shall be performed", a registration of any type included
+        // (#620). Checked first: with T3346 running, the deferral below would
+        // move the UE out of 5GMM-NULL.
+        if self.state.mm_substate() == MmSubState::Null {
+            warn!(
+                "Registration ({reg_type:?}) not started: 5GMM-NULL, 5GS services are \
+                 disabled (TS 24.501 §5.1.3.2.1.2.1)"
+            );
+            return Vec::new();
+        }
         if self.usim_invalid {
             warn!("Registration not started: USIM considered invalid");
             return Vec::new();
@@ -2320,6 +2363,18 @@ impl MmOrchestrator {
 
     /// Build, record and emit a Registration Request; arms T3510.
     fn build_and_send_registration(&mut self, reg_type: RegistrationType) -> Vec<MmOutput> {
+        // TS 24.501 §5.1.3.2.1.2.1: none from 5GMM-NULL, whatever triggers it: a
+        // T3511, T3502 or T3346 expiry, or a re-registration deferred to a
+        // release, as well as `start_registration` (#620). T3346 keeps running
+        // through a switch-off, and its expiry retried the registration of an
+        // RM-DEREGISTERED UE.
+        if self.state.mm_substate() == MmSubState::Null {
+            info!(
+                "Registration ({reg_type:?}) not sent: 5GMM-NULL, 5GS services are disabled \
+                 (TS 24.501 §5.1.3.2.1.2.1)"
+            );
+            return Vec::new();
+        }
         // Any registration recovers the connection (§5.5.1.3.2 f), #372)
         self.connection_recovery_pending = false;
         if matches!(
@@ -15509,22 +15564,25 @@ mod tests {
 
     /// main.rs's `ActiveCellChanged` handler after `set_serving_tai`: a
     /// registration for mobility when [`MmOrchestrator::registration_update_on_cell_change`]
-    /// says so, else an initial registration for a de-registered UE that has
-    /// none in flight and no retry scheduled (#610 review; main.rs's 1 s sleep
-    /// and cell-category check left out).
+    /// says so, else an initial registration when
+    /// [`main_starts_initial_registration_620`] does (#610 review, #620;
+    /// main.rs's 1 s sleep and cell-category check left out).
     fn main_cell_change_610(orch: &mut MmOrchestrator, tai: [u8; 6]) -> Vec<MmOutput> {
         orch.set_serving_tai(tai);
         if orch.registration_update_on_cell_change() {
             orch.start_registration(RegistrationType::MobilityRegistrationUpdating)
-        } else if orch.state().is_deregistered()
-            && orch.state().mm_substate() != MmSubState::RegisteredInitiated
-            && !orch.timers().t3511.is_running()
-            && !orch.timers().t3502.is_running()
-        {
+        } else if main_starts_initial_registration_620(orch) {
             orch.start_registration(RegistrationType::InitialRegistration)
         } else {
             Vec::new()
         }
+    }
+
+    /// main.rs's decision, on a cell change that starts no update, to start an
+    /// initial registration: [`MmOrchestrator::initial_registration_on_cell_change`]
+    /// (#620).
+    fn main_starts_initial_registration_620(orch: &MmOrchestrator) -> bool {
+        orch.initial_registration_on_cell_change()
     }
 
     /// **#610 review m1**, TS 24.501 §5.1.3.2.1.3.6 and §5.2.2.3.5: a
@@ -15576,6 +15634,142 @@ mod tests {
                 "{what}"
             );
             assert!(orch.is_usim_invalid(), "{what}: the USIM is unavailable");
+        }
+    }
+
+    /// **#620**, TS 24.501 §5.1.3.2.1.2.1: "5GS services are disabled in the
+    /// UE. No 5GS mobility management function shall be performed" in
+    /// 5GMM-NULL. A switch-off (#624) and disabling 5GS services (#606) leave
+    /// the UE there; a USIM removal leaves it in 5GMM-DEREGISTERED.NO-SUPI
+    /// (§5.1.3.2.1.3.6), where only an emergency registration may follow
+    /// (§5.2.2.3.5). After each, from 5GMM-IDLE or 5GMM-CONNECTED, a cell
+    /// change through main.rs's path, to a TAI outside the TAI list or in it,
+    /// starts no registration: main.rs does not try one, nothing is sent, and
+    /// the state stays. Before, main.rs started an initial registration for
+    /// any RM-DEREGISTERED UE, and from 5GMM-NULL the REGISTRATION REQUEST went
+    /// out. The control, a normal de-registration completed by its
+    /// DEREGISTRATION ACCEPT, still registers again on the cell change.
+    ///
+    /// REVERT-VERIFIED: with main.rs's old conditions and no 5GMM-NULL check
+    /// in `start_registration`, this fails at "SwitchOff, Idle, TAI [99, f9,
+    /// 07, 00, 00, 02]: main.rs starts no registration"; with the conditions
+    /// but without the 5GMM-NULL term, at the same place; without the USIM
+    /// term, at "UsimRemoval, Idle, TAI [99, f9, 07, 00, 00, 02]: main.rs
+    /// starts no registration".
+    #[test]
+    fn a_cell_change_after_switch_off_disable_5gs_or_usim_removal_registers_nothing_620() {
+        use DeregistrationCause::{Disable5g, ExplicitDeregistration, SwitchOff, UsimRemoval};
+        for cm in [CmState::Idle, CmState::Connected] {
+            for (cause, end) in [
+                (SwitchOff, MmSubState::Null),
+                (Disable5g, MmSubState::Null),
+                (UsimRemoval, MmSubState::DeregisteredNoSupi),
+                (
+                    ExplicitDeregistration,
+                    MmSubState::DeregisteredNormalService,
+                ),
+            ] {
+                for tai in [TAI_NOT_IN_LIST, TAI_IN_LIST] {
+                    let what = format!("{cause:?}, {cm:?}, TAI {tai:02x?}");
+                    let mut orch = registered_ue_in(cm);
+                    orch.set_serving_tai(TAI_IN_LIST);
+                    orch.start_deregistration_for(cause);
+                    if orch.state().mm_substate() == MmSubState::DeregisteredInitiated {
+                        // A normal de-registration waits for its Accept.
+                        deregistration_accept_606(&mut orch, 2);
+                    }
+                    assert_eq!(orch.state().mm_substate(), end, "{what}: de-registered");
+
+                    let registers = cause == ExplicitDeregistration;
+                    orch.set_serving_tai(tai);
+                    assert_eq!(
+                        main_starts_initial_registration_620(&orch),
+                        registers,
+                        "{what}: main.rs starts no registration (true for the control)"
+                    );
+                    let outs = main_cell_change_610(&mut orch, tai);
+                    let sent: Vec<&Vec<u8>> = outs
+                        .iter()
+                        .filter_map(|o| match o {
+                            MmOutput::SendNasPdu(p) => Some(p),
+                            _ => None,
+                        })
+                        .collect();
+                    if registers {
+                        assert_eq!(sent.len(), 1, "{what}: one PDU: {outs:?}");
+                        let (_, req) = open_registration_request(&orch, sent[0]);
+                        assert_eq!(
+                            req.registration_type.registration_type,
+                            RegistrationType::InitialRegistration,
+                            "{what}: the control registers again"
+                        );
+                        assert_eq!(
+                            orch.state().mm_substate(),
+                            MmSubState::RegisteredInitiated,
+                            "{what}"
+                        );
+                    } else {
+                        assert!(sent.is_empty(), "{what}: nothing sent: {outs:?}");
+                        assert_eq!(orch.state().mm_substate(), end, "{what}: the state stays");
+                    }
+                }
+            }
+        }
+    }
+
+    /// **#620**, TS 24.501 §5.1.3.2.1.2.1: in 5GMM-NULL no registration is
+    /// started by any other trigger either. With T3346 running from a SERVICE
+    /// REJECT #22 (§5.6.1.5) when the UE is switched off or disables 5GS
+    /// services:
+    /// - `start_registration`, of every type, sends nothing and leaves the UE
+    ///   in 5GMM-NULL. Before, with T3346 running, it deferred a normal one and
+    ///   moved the UE to 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION, out of
+    ///   5GMM-NULL, and it sent an emergency one;
+    /// - T3346 keeps running, and its expiry sends no REGISTRATION REQUEST.
+    ///   Before, it retried the registration of an RM-DEREGISTERED UE.
+    ///
+    /// REVERT-VERIFIED: without the 5GMM-NULL check in `start_registration`,
+    /// this fails at "SwitchOff: InitialRegistration: still in 5GMM-NULL";
+    /// without the one in `build_and_send_registration`, at "SwitchOff: T3346
+    /// expiry: nothing sent".
+    #[test]
+    fn no_registration_starts_in_5gmm_null_620() {
+        for cause in [
+            DeregistrationCause::SwitchOff,
+            DeregistrationCause::Disable5g,
+        ] {
+            let mut orch = connected_without_user_plane_with_sr_in_flight();
+            reject_service_request(&mut orch, MmCause::Congestion, Some(0x05), 2);
+            assert!(orch.state().is_registered(), "{cause:?}: precondition");
+            assert!(orch.timers().t3346.is_running(), "{cause:?}: precondition");
+            orch.start_deregistration_for(cause);
+            if orch.state().mm_substate() == MmSubState::DeregisteredInitiated {
+                deregistration_accept_606(&mut orch, 3);
+            }
+            assert_eq!(orch.state().mm_substate(), MmSubState::Null, "{cause:?}");
+            assert!(orch.timers().t3346.is_running(), "{cause:?}: T3346 runs on");
+
+            for reg_type in [
+                RegistrationType::InitialRegistration,
+                RegistrationType::EmergencyRegistration,
+                RegistrationType::MobilityRegistrationUpdating,
+                RegistrationType::PeriodicRegistrationUpdating,
+            ] {
+                let outs = orch.start_registration(reg_type);
+                assert_eq!(
+                    (outs, orch.state().mm_substate()),
+                    (Vec::new(), MmSubState::Null),
+                    "{cause:?}: {reg_type:?}: still in 5GMM-NULL, nothing sent"
+                );
+            }
+
+            orch.timers.stop(TIMER_T3346, true);
+            let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3346, true, 1));
+            assert!(
+                !outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+                "{cause:?}: T3346 expiry: nothing sent: {outs:?}"
+            );
+            assert_eq!(orch.state().mm_substate(), MmSubState::Null, "{cause:?}");
         }
     }
 

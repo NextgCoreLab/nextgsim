@@ -951,16 +951,7 @@ impl UeApp {
                                     &mut pdu_counter,
                                 )
                                 .await;
-                            } else if orch.state().is_deregistered()
-                                && orch.state().mm_substate()
-                                    != nextgsim_ue::nas::mm::MmSubState::RegisteredInitiated
-                                // A retry is already scheduled (TS 24.501
-                                // §5.5.1.2.7): re-camping after the local release
-                                // on T3510 expiry must not bypass T3511/T3502
-                                // (nextgsim #275).
-                                && !orch.timers().t3511.is_running()
-                                && !orch.timers().t3502.is_running()
-                            {
+                            } else if orch.initial_registration_on_cell_change() {
                                 // Initial registration on first camp, and the ONLY
                                 // initial-attach trigger: the library RrcTask emits
                                 // ActiveCellChanged when it camps on a cell, and
@@ -968,8 +959,12 @@ impl UeApp {
                                 // drive the attach from a NasMessage::PerformMmCycle
                                 // self-message (that variant and its handler were
                                 // subsequently deleted as unreachable — nothing ever
-                                // sent it again). The mm_substate guard makes this
-                                // one-shot: while a registration is in flight
+                                // sent it again). The method decides (#620): no
+                                // registration from 5GMM-NULL (a switch-off, or 5GS
+                                // services disabled) or without a valid USIM, and
+                                // none while a retry is scheduled (T3511/T3502,
+                                // nextgsim #275). Its 5GMM-REGISTERED-INITIATED term
+                                // makes this one-shot: while a registration is in flight
                                 // (5GMM-REGISTERED-INITIATED still reports rm_state
                                 // DEREGISTERED) a re-entrant ActiveCellChanged from a
                                 // mid-attach cell reselection is dropped here rather
