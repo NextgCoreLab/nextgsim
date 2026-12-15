@@ -2478,13 +2478,20 @@ impl MmOrchestrator {
         };
 
         // TS 24.501 5.5.1.2.2: use the valid 5G-GUTI when available,
-        // otherwise the SUCI. A SUCI sent here is stored and T3519 armed so the
-        // identity/registration paths reuse it until the timer expires. With
-        // neither, the PEI (f)): here the IMEISV, a PEI form (TS 23.003 §6.4).
+        // otherwise the SUCI. "If the SUCI is included ... and the timer T3519
+        // is not running, the UE shall start timer T3519 and store the value of
+        // the SUCI ... The UE shall include the stored SUCI ... while timer
+        // T3519 is running": a REGISTRATION REQUEST sent while T3519 runs
+        // carries the stored SUCI and leaves T3519 alone. Before, every one
+        // stored `identity.suci` over it and restarted T3519 (the sibling of
+        // #687). With neither, the PEI (f)): here the IMEISV, a PEI form (TS
+        // 23.003 §6.4).
         let mobile_identity = if no_usim {
             build_imeisv_identity(&self.identity.imei_sv)
         } else if let Some(ref guti) = self.stored_guti {
             guti.clone()
+        } else if let Some(suci) = self.stored_suci_while_t3519_running() {
+            Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci)
         } else {
             let suci = self.identity.suci.clone();
             self.store_suci_and_arm_t3519(suci.clone());
@@ -16164,6 +16171,48 @@ mod tests {
                 assert!(!orch.timers.t3519.is_running(), "{what}: T3519 not started");
             }
         }
+    }
+
+    /// TS 24.501 §5.5.1.2.2 (the registration sibling of #687): a REGISTRATION
+    /// REQUEST from a UE without a valid 5G-GUTI carries the stored SUCI while
+    /// T3519 runs, leaving the SUCI and T3519 as they are; with T3519 not
+    /// running, a fresh SUCI, stored, with T3519 started.
+    ///
+    /// REVERT-VERIFIED: with the stored SUCI not reused this fails at "T3519
+    /// running: the stored SUCI".
+    #[test]
+    fn a_registration_without_a_guti_reuses_the_suci_while_t3519_runs_687() {
+        const STORED: [u8; 12] = [
+            0x01, 0x09, 0xF9, 0x07, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99,
+        ];
+        let mut orch = new_orch();
+        orch.store_suci_and_arm_t3519(STORED.to_vec());
+        orch.timers.t3519.run_out_for_test();
+        let outs = orch.start_registration(RegistrationType::InitialRegistration);
+        let pdu = first_sent_pdu(&outs).to_vec();
+        let (_, req) = open_registration_request(&orch, &pdu);
+        assert_eq!(
+            (
+                req.mobile_identity.identity_type,
+                req.mobile_identity.data.as_slice()
+            ),
+            (MobileIdentityType::Suci, STORED.as_slice()),
+            "T3519 running: the stored SUCI"
+        );
+        assert_eq!(orch.stored_suci.as_deref(), Some(STORED.as_slice()));
+        assert_eq!(orch.timers.t3519.remaining(), 0, "T3519 not restarted");
+
+        let mut orch = new_orch();
+        let outs = orch.start_registration(RegistrationType::InitialRegistration);
+        let pdu = first_sent_pdu(&outs).to_vec();
+        let (_, req) = open_registration_request(&orch, &pdu);
+        let suci = test_identity().suci;
+        assert_eq!(
+            req.mobile_identity.data, suci,
+            "T3519 not running: a fresh SUCI"
+        );
+        assert_eq!(orch.stored_suci.as_deref(), Some(suci.as_slice()), "stored");
+        assert!(orch.timers.t3519.remaining() > 0, "T3519 started");
     }
 
     /// **#610**, TS 24.501 §5.5.2.2.2: on the DEREGISTRATION ACCEPT the UE stops
