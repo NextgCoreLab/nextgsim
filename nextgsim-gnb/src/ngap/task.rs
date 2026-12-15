@@ -1859,16 +1859,32 @@ impl NgapTask {
     }
 
     /// Send the UE an RRCReconfiguration releasing `bearers`, each `(DRB
-    /// identity, LCID)` (TS 38.331 §5.3.5.6.4, §5.3.5.5.3; nextgsim #605).
-    async fn send_drb_release(&mut self, ue_id: i32, bearers: &[(u8, u8)]) {
+    /// identity, LCID)` (TS 38.331 §5.3.5.6.4, §5.3.5.5.3; nextgsim #605), with
+    /// `nas_pdu`, if any, in its `dedicatedNAS-MessageList` (#627).
+    ///
+    /// Returns whether the message, and with it `nas_pdu`, was handed to the RRC
+    /// task. `false` when it could not be built or the hand-off failed (the RRC
+    /// task has gone): the caller must then not count `nas_pdu` as passed to the
+    /// UE, and tries it alone in a DLInformationTransfer.
+    async fn send_drb_release(
+        &mut self,
+        ue_id: i32,
+        bearers: &[(u8, u8)],
+        nas_pdu: Option<&[u8]>,
+    ) -> bool {
         let rrc_transaction_id = self
             .ue_contexts
             .values_mut()
             .find(|c| c.ue_id == ue_id)
             .map(|c| c.transactions.allocate(RrcProcedure::Reconfiguration))
             .unwrap_or(0);
-        let pdu = build_drb_release_reconfiguration_params(rrc_transaction_id, bearers)
-            .and_then(|params| encode_rrc_reconfiguration(&params));
+        let pdu = build_drb_release_reconfiguration_params(rrc_transaction_id, bearers).and_then(
+            |mut params| {
+                params.dedicated_nas_message_list =
+                    nas_pdu.into_iter().map(<[u8]>::to_vec).collect();
+                encode_rrc_reconfiguration(&params)
+            },
+        );
         match pdu {
             Ok(pdu) => {
                 let msg = RrcMessage::RrcReconfiguration {
@@ -1877,11 +1893,22 @@ impl NgapTask {
                 };
                 if let Err(e) = self.task_base.rrc_tx.send(msg).await {
                     error!("Failed to hand the DRB release to RRC task: {e}");
-                } else {
-                    info!("Sent RRCReconfiguration releasing DRB(s) {bearers:?} of UE {ue_id}");
+                    return false;
                 }
+                info!(
+                    "Sent RRCReconfiguration releasing DRB(s) {bearers:?} of UE {ue_id}{}",
+                    if nas_pdu.is_some() {
+                        ", with the NAS-PDU"
+                    } else {
+                        ""
+                    }
+                );
+                true
             }
-            Err(e) => error!("Failed to build the DRB release for UE {ue_id}: {e}"),
+            Err(e) => {
+                error!("Failed to build the DRB release for UE {ue_id}: {e}");
+                false
+            }
         }
     }
 
@@ -2751,15 +2778,8 @@ impl NgapTask {
             }
         };
 
-        // Forward NAS PDU if present
-        if let Some(ref nas_pdu) = release_cmd.nas_pdu {
-            let msg = RrcMessage::NasDelivery {
-                ue_id,
-                pdu: OctetString::from_slice(nas_pdu),
-            };
-            let _ = self.task_base.rrc_tx.send(msg).await;
-        }
-
+        // The NAS-PDU (a PDU SESSION RELEASE COMMAND) is passed to the UE below,
+        // once it is known whether there are DRBs to release with it (#627).
         let mut released_items = Vec::new();
         // The released sessions' DRBs, released at the UE too (#605).
         let mut released_drbs: Vec<(u8, u8)> = Vec::new();
@@ -2822,8 +2842,35 @@ impl NgapTask {
         // #605 only the GTP tunnel went: after a release without a NAS message
         // (the SMF deactivating the user plane, TS 23.502 §4.3.7) the UE kept
         // sending uplink to a DRB the gNB no longer forwarded.
-        if !released_drbs.is_empty() {
-            self.send_drb_release(ue_id, &released_drbs).await;
+        //
+        // §8.2.2.2: "If a NAS-PDU IE is contained in the PDU SESSION RESOURCE
+        // RELEASE COMMAND message, the NG-RAN node shall pass it to the UE." It
+        // rides the same RRCReconfiguration, in `dedicatedNAS-MessageList` (TS
+        // 23.502 §4.3.4.2 step 5: the NAS message "is sent to the UE in an RRC
+        // message which may take place with the UE releasing the NG-RAN resources
+        // related to the PDU Session"), and the UE applies the DRB release before
+        // it forwards the NAS message (TS 38.331 §5.3.5.3). Before #627 the NAS-PDU
+        // went first, in a DLInformationTransfer, so the UE's NAS could act on the
+        // PDU SESSION RELEASE COMMAND while the DRBs were still configured.
+        let nas_pdu = release_cmd.nas_pdu.as_deref();
+        let nas_carried = !released_drbs.is_empty()
+            && self.send_drb_release(ue_id, &released_drbs, nas_pdu).await;
+        // No DRB to release (no released session has one here), no message built,
+        // or the message not handed to the RRC task: the NAS-PDU goes alone, in a
+        // DLInformationTransfer. After a failed hand-off this goes to the same
+        // channel and most likely fails the same way; it is then logged as not
+        // passed to the UE rather than counted as carried.
+        if let Some(nas_pdu) = nas_pdu.filter(|_| !nas_carried) {
+            let msg = RrcMessage::NasDelivery {
+                ue_id,
+                pdu: OctetString::from_slice(nas_pdu),
+            };
+            if let Err(e) = self.task_base.rrc_tx.send(msg).await {
+                error!(
+                    "The release's NAS-PDU for UE {ue_id} is not passed to the UE: \
+                     failed to hand it to RRC task: {e}"
+                );
+            }
         }
 
         let response_params = PduSessionResourceReleaseResponseParams {
@@ -10983,6 +11030,189 @@ pub(crate) mod tests {
                 TaskMessage::Message(RrcMessage::RrcReconfiguration { .. })
             )),
             "no DRB to release for a session the UE does not have"
+        );
+    }
+
+    /// **#627**: a PDU SESSION RESOURCE RELEASE COMMAND's NAS-PDU (TS 38.413
+    /// §8.2.2.2 "shall pass it to the UE") rides the RRCReconfiguration that
+    /// releases the session's DRBs, in its `dedicatedNAS-MessageList` (TS 23.502
+    /// §4.3.4.2 step 5; TS 38.331 §5.3.5.3), and is not sent on its own as well.
+    /// With no DRB to release it goes alone, in a DLInformationTransfer. Before
+    /// #627 it always went alone, ahead of the DRB release.
+    #[tokio::test]
+    async fn a_release_commands_nas_pdu_rides_the_drb_release_627() {
+        use nextgsim_ngap::procedures::pdu_session_resource::{
+            PduSessionResourceReleaseCommandData, PduSessionResourceSetupRequestData,
+            PduSessionResourceToReleaseItem,
+        };
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(34).await;
+        key_ue(&mut task, 34, 2, 2);
+        let ran = task.find_ue_context(34).unwrap().ran_ue_ngap_id as u32;
+        task.handle_pdu_session_resource_setup(
+            1,
+            1,
+            PduSessionResourceSetupRequestData {
+                amf_ue_ngap_id: 4243,
+                ran_ue_ngap_id: ran,
+                nas_pdu: None,
+                pdu_session_resource_setup_list: vec![
+                    setup_item_with_policy(1, None),
+                    setup_item_with_policy(2, None),
+                ],
+            },
+        )
+        .await;
+        while rrc_rx.try_recv().is_ok() {}
+        let psi2_drbs = task.find_ue_context(34).unwrap().pdu_sessions[&2]
+            .drbs
+            .clone();
+        assert!(!psi2_drbs.is_empty(), "precondition: PSI 2 has DRBs");
+
+        // A 5GSM PDU SESSION RELEASE COMMAND (TS 24.501 §8.3.14), cause #36.
+        let release_command = |psi: u8| vec![0x2E, psi, 0x01, 0xD3, 0x24];
+        let release = |psi: u8| PduSessionResourceReleaseCommandData {
+            amf_ue_ngap_id: 4243,
+            ran_ue_ngap_id: ran,
+            nas_pdu: Some(release_command(psi)),
+            pdu_session_resource_to_release_list: vec![PduSessionResourceToReleaseItem {
+                pdu_session_id: psi,
+                transfer: vec![0x00],
+            }],
+        };
+        let drain = |rrc_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<RrcMessage>>| {
+            let (mut reconfigurations, mut nas) = (Vec::new(), Vec::new());
+            while let Ok(TaskMessage::Message(m)) = rrc_rx.try_recv() {
+                match m {
+                    RrcMessage::RrcReconfiguration { pdu, .. } => reconfigurations.push(pdu),
+                    RrcMessage::NasDelivery { pdu, .. } => nas.push(pdu.data().to_vec()),
+                    _ => {}
+                }
+            }
+            (reconfigurations, nas)
+        };
+
+        task.handle_pdu_session_resource_release(1, 1, release(2))
+            .await;
+        let (reconfigurations, nas) = drain(&mut rrc_rx);
+        assert_eq!(reconfigurations.len(), 1, "one RRCReconfiguration");
+        assert!(
+            nas.is_empty(),
+            "the NAS-PDU is not sent on its own as well: {nas:02x?}"
+        );
+        let data = decode_rrc_reconfiguration(reconfigurations[0].data()).expect("decode");
+        assert_eq!(
+            data.dedicated_nas_message_list,
+            vec![release_command(2)],
+            "the NAS-PDU, byte for byte, in dedicatedNAS-MessageList"
+        );
+        let (added, released, released_lcids) = drb_changes_605(&reconfigurations[0]);
+        assert!(added.is_empty());
+        assert_eq!(
+            released,
+            psi2_drbs.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+            "the same message releases PSI 2's DRBs"
+        );
+        assert_eq!(
+            released_lcids,
+            psi2_drbs.iter().map(|(_, l)| *l).collect::<Vec<_>>()
+        );
+
+        // A session with no DRB here: the NAS-PDU goes alone.
+        task.handle_pdu_session_resource_release(1, 1, release(7))
+            .await;
+        let (reconfigurations, nas) = drain(&mut rrc_rx);
+        assert!(reconfigurations.is_empty(), "no DRB to release");
+        assert_eq!(
+            nas,
+            vec![release_command(7)],
+            "the NAS-PDU still reaches the UE"
+        );
+    }
+
+    /// #627 round 2: `send_drb_release` answers whether the message, and the
+    /// NAS-PDU in it, was handed to the RRC task. With the RRC task gone the
+    /// hand-off fails, and the answer is `false`, so the caller does not count the
+    /// PDU SESSION RELEASE COMMAND as passed to the UE (TS 38.413 §8.2.2.2) and
+    /// tries it in a DLInformationTransfer. Before, the answer was `true` whenever
+    /// the message was built.
+    #[tokio::test]
+    async fn a_drb_release_not_handed_to_rrc_is_not_counted_as_carried_627() {
+        let nas = [0x2E, 0x02, 0x01, 0xD3, 0x24];
+        let (mut task, rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(35).await;
+        assert!(
+            task.send_drb_release(35, &[(1, 4)], Some(&nas)).await,
+            "control: handed to a live RRC task"
+        );
+        drop(rrc_rx);
+        assert!(
+            !task.send_drb_release(35, &[(1, 4)], Some(&nas)).await,
+            "the RRC task is gone: the NAS-PDU was not handed over"
+        );
+    }
+
+    /// #627 round 2: a DRB release that cannot be built does not take the
+    /// release's NAS-PDU with it. `build_drb_release_reconfiguration_params`
+    /// refuses more than maxDRB (29) bearers; a session recorded with 30 (test-only
+    /// setup) is released with a NAS-PDU, and the NAS-PDU goes once, alone, in a
+    /// NasDelivery (DLInformationTransfer), with no RRCReconfiguration.
+    #[tokio::test]
+    async fn a_drb_release_that_fails_to_build_still_passes_the_nas_pdu_627() {
+        use nextgsim_ngap::procedures::pdu_session_resource::{
+            PduSessionResourceReleaseCommandData, PduSessionResourceSetupRequestData,
+            PduSessionResourceToReleaseItem,
+        };
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(36).await;
+        key_ue(&mut task, 36, 2, 2);
+        let ran = task.find_ue_context(36).unwrap().ran_ue_ngap_id as u32;
+        task.handle_pdu_session_resource_setup(
+            1,
+            1,
+            PduSessionResourceSetupRequestData {
+                amf_ue_ngap_id: 4243,
+                ran_ue_ngap_id: ran,
+                nas_pdu: None,
+                pdu_session_resource_setup_list: vec![setup_item_with_policy(2, None)],
+            },
+        )
+        .await;
+        while rrc_rx.try_recv().is_ok() {}
+        // More bearers than one DRB release may name: the build is refused.
+        task.find_ue_context_mut(36)
+            .unwrap()
+            .pdu_sessions
+            .get_mut(&2)
+            .expect("PSI 2 set up")
+            .drbs = (1..=30).map(|d| (d, d + 3)).collect();
+
+        let release_command = vec![0x2E, 0x02, 0x01, 0xD3, 0x24];
+        task.handle_pdu_session_resource_release(
+            1,
+            1,
+            PduSessionResourceReleaseCommandData {
+                amf_ue_ngap_id: 4243,
+                ran_ue_ngap_id: ran,
+                nas_pdu: Some(release_command.clone()),
+                pdu_session_resource_to_release_list: vec![PduSessionResourceToReleaseItem {
+                    pdu_session_id: 2,
+                    transfer: vec![0x00],
+                }],
+            },
+        )
+        .await;
+        let (mut reconfigurations, mut nas) = (0, Vec::new());
+        while let Ok(TaskMessage::Message(m)) = rrc_rx.try_recv() {
+            match m {
+                RrcMessage::RrcReconfiguration { .. } => reconfigurations += 1,
+                RrcMessage::NasDelivery { pdu, .. } => nas.push(pdu.data().to_vec()),
+                _ => {}
+            }
+        }
+        assert_eq!(reconfigurations, 0, "no DRB release was built");
+        assert_eq!(
+            nas,
+            vec![release_command],
+            "the NAS-PDU goes once, alone, in a NasDelivery"
         );
     }
 

@@ -191,6 +191,20 @@ pub struct RrcReconfigurationParams {
     /// RRCReconfiguration, RRCResume and RRCReestablishment"* — without it the remote UE
     /// has no identity to put in its own SRAP headers.
     pub sl_l2_remote_ue_config: Option<L2RemoteUeConfigParams>,
+    /// `dedicatedNAS-MessageList`: NAS PDUs the UE's RRC forwards to its NAS, in
+    /// order, after it has applied the message's `radioBearerConfig` and
+    /// `measConfig` (TS 38.331 §5.3.5.3; nextgsim #627).
+    ///
+    /// Empty means the IE is absent; the list is `SIZE(1..maxDRB)`, so more than 29
+    /// PDUs is refused at build time. TS 23.502 §4.3.4.2 step 5 has the NG-RAN send
+    /// a PDU SESSION RELEASE COMMAND "in an RRC message which may take place with
+    /// the UE releasing the NG-RAN resources related to the PDU Session", and this
+    /// is the field of that RRC message: the UE gets the bearer release and the NAS
+    /// message together, with the release applied first.
+    ///
+    /// `Cond nonHO` (§6.2.2): the field is absent from a reconfiguration with sync,
+    /// so a handover command never carries it.
+    pub dedicated_nas_message_list: Vec<Vec<u8>>,
 }
 
 /// `masterKeyUpdate` as the network sets it and the UE reads it
@@ -263,6 +277,10 @@ pub struct RrcReconfigurationData {
     pub sl_l2_remote_ue_config: Option<L2RemoteUeConfigParams>,
     /// Whether the message carried an `sl-L2RemoteUE-Config-r17` **`release`**.
     pub sl_l2_remote_ue_config_released: bool,
+    /// The `dedicatedNAS-MessageList`, in the order listed; empty when the IE was
+    /// absent (nextgsim #627). The UE forwards each element to its NAS after the
+    /// rest of the message is applied (TS 38.331 §5.3.5.3).
+    pub dedicated_nas_message_list: Vec<Vec<u8>>,
 }
 
 /// Build an RRC Reconfiguration message
@@ -313,8 +331,10 @@ pub fn build_rrc_reconfiguration(
         // again (v1700). A relay reconfiguration carries only these -- no bearers, no cell
         // group, not even an `sl-ConfigDedicatedNR` -- so omitting the chain for them
         // would drop the entire UE-to-Network relay grant.
+        // `dedicatedNAS-MessageList` (#627) is in v1530 too.
         non_critical_extension: if params.master_cell_group.is_some()
             || params.full_config
+            || !params.dedicated_nas_message_list.is_empty()
             || params.ntn_config.is_some()
             || params.sl_config.is_some()
             || params.sl_l2_relay_ue_config.is_some()
@@ -386,10 +406,47 @@ fn read_ntn_dedicated_si(bytes: &[u8]) -> Option<Sib19Data> {
     parse_system_information(&msg).ok()?.sib19
 }
 
+/// Whether the UPER `CellGroupConfig` in `bytes` carries a
+/// `reconfigurationWithSync` (TS 38.331 §6.3.2 `SpCellConfig`), which makes the
+/// message carrying it a reconfiguration with sync (§5.3.5.5.2).
+fn has_reconfiguration_with_sync(bytes: &[u8]) -> Result<bool, RrcReconfigurationError> {
+    let cgc: CellGroupConfig = decode_rrc(bytes)?;
+    Ok(cgc
+        .sp_cell_config
+        .is_some_and(|sp| sp.reconfiguration_with_sync.is_some()))
+}
+
 /// Build the v1530 extension for RRC Reconfiguration
 fn build_v1530_extension(
     params: &RrcReconfigurationParams,
 ) -> Result<RRCReconfiguration_v1530_IEs, RrcReconfigurationError> {
+    let nas = &params.dedicated_nas_message_list;
+    if nas.len() > MAX_DRB as usize {
+        return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+            "a dedicatedNAS-MessageList holds 1 to {MAX_DRB} NAS PDUs, not {}",
+            nas.len()
+        )));
+    }
+    // `Cond nonHO` (TS 38.331 §6.2.2): "The field is absent in case of
+    // reconfiguration with sync within NR or to NR". Held here, not only by the
+    // handover builder leaving the list empty, so that no caller can put NAS PDUs
+    // into a handover command (#627). A cell group that does not decode is
+    // refused too: the condition cannot be checked on it.
+    if !nas.is_empty() {
+        for (name, group) in [
+            ("masterCellGroup", &params.master_cell_group),
+            ("secondaryCellGroup", &params.secondary_cell_group),
+        ] {
+            if let Some(bytes) = group {
+                if has_reconfiguration_with_sync(bytes)? {
+                    return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+                        "a dedicatedNAS-MessageList is absent from a reconfiguration \
+                         with sync (Cond nonHO), and the {name} carries one"
+                    )));
+                }
+            }
+        }
+    }
     Ok(RRCReconfiguration_v1530_IEs {
         master_cell_group: params
             .master_cell_group
@@ -402,7 +459,14 @@ fn build_v1530_extension(
         } else {
             None
         },
-        dedicated_nas_message_list: None,
+        // Absent when empty: the list is SIZE(1..maxDRB) (#627).
+        dedicated_nas_message_list: (!nas.is_empty()).then(|| {
+            RRCReconfiguration_v1530_IEsDedicatedNAS_MessageList(
+                nas.iter()
+                    .map(|pdu| DedicatedNAS_Message(pdu.clone()))
+                    .collect(),
+            )
+        }),
         master_key_update: params.master_key_update.map(|u| MasterKeyUpdate {
             key_set_change_indicator: MasterKeyUpdateKeySetChangeIndicator(
                 u.key_set_change_indicator,
@@ -1031,6 +1095,7 @@ pub fn build_drb_reconfiguration_params(
         sl_config: None,
         sl_l2_relay_ue_config: None,
         sl_l2_remote_ue_config: None,
+        dedicated_nas_message_list: Vec::new(),
     })
 }
 
@@ -1074,6 +1139,7 @@ pub fn build_multi_drb_reconfiguration_params(
         sl_config: None,
         sl_l2_relay_ue_config: None,
         sl_l2_remote_ue_config: None,
+        dedicated_nas_message_list: Vec::new(),
     })
 }
 
@@ -1128,6 +1194,7 @@ pub fn build_drb_release_reconfiguration_params(
         sl_config: None,
         sl_l2_relay_ue_config: None,
         sl_l2_remote_ue_config: None,
+        dedicated_nas_message_list: Vec::new(),
     })
 }
 
@@ -1217,7 +1284,7 @@ pub fn parse_rrc_reconfiguration(
 
     // Extract master cell group, full_config, masterKeyUpdate and the NTN update
     // from the v1530 extension
-    let (master_cell_group, full_config, master_key_update, ntn_config) =
+    let (master_cell_group, full_config, master_key_update, ntn_config, dedicated_nas_message_list) =
         if let Some(ref ext) = ies.non_critical_extension {
             let mcg = ext.master_cell_group.as_ref().map(|m| m.0.clone());
             let fc = ext.full_config.is_some();
@@ -1234,9 +1301,15 @@ pub fn parse_rrc_reconfiguration(
                 .dedicated_system_information_delivery
                 .as_ref()
                 .and_then(|d| read_ntn_dedicated_si(&d.0));
-            (mcg, fc, mku, ntn)
+            // In the order listed, which is the order the UE forwards them (#627).
+            let nas = ext
+                .dedicated_nas_message_list
+                .as_ref()
+                .map(|list| list.0.iter().map(|m| m.0.clone()).collect())
+                .unwrap_or_default();
+            (mcg, fc, mku, ntn, nas)
         } else {
-            (None, false, None, None)
+            (None, false, None, None, Vec::new())
         };
 
     // The dedicated sidelink configuration (issue #141). Read from the whole `ies`
@@ -1276,6 +1349,7 @@ pub fn parse_rrc_reconfiguration(
         sl_l2_relay_ue_config_released,
         sl_l2_remote_ue_config,
         sl_l2_remote_ue_config_released,
+        dedicated_nas_message_list,
     })
 }
 
@@ -1387,6 +1461,43 @@ pub fn decode_rrc_reconfiguration(
     parse_rrc_reconfiguration(&msg)
 }
 
+/// Reads only the `dedicatedNAS-MessageList` of an encoded RRCReconfiguration
+/// (a DL-DCCH-Message), in the order listed; empty when the IE is absent
+/// (nextgsim #627).
+///
+/// For a caller that must pass a message's NAS PDUs on without applying the rest
+/// of it, as the gNB does for a reconfiguration it refuses: the list is read
+/// without depending on the parse of any other field. An error means the list
+/// cannot be read at all (the bytes do not decode, or are not an
+/// RRCReconfiguration), and the caller should say so.
+pub fn read_dedicated_nas_message_list(
+    bytes: &[u8],
+) -> Result<Vec<Vec<u8>>, RrcReconfigurationError> {
+    let msg: DL_DCCH_Message = decode_rrc(bytes)?;
+    let DL_DCCH_MessageType::C1(DL_DCCH_MessageType_c1::RrcReconfiguration(reconfiguration)) =
+        &msg.message
+    else {
+        return Err(RrcReconfigurationError::InvalidMessageType {
+            expected: "RRCReconfiguration".to_string(),
+            actual: "another DL-DCCH message".to_string(),
+        });
+    };
+    let RRCReconfigurationCriticalExtensions::RrcReconfiguration(ies) =
+        &reconfiguration.critical_extensions
+    else {
+        return Err(RrcReconfigurationError::InvalidMessageType {
+            expected: "rrcReconfiguration".to_string(),
+            actual: "criticalExtensionsFuture".to_string(),
+        });
+    };
+    Ok(ies
+        .non_critical_extension
+        .as_ref()
+        .and_then(|ext| ext.dedicated_nas_message_list.as_ref())
+        .map(|list| list.0.iter().map(|m| m.0.clone()).collect())
+        .unwrap_or_default())
+}
+
 /// Build and encode an RRC Reconfiguration Complete to bytes
 pub fn encode_rrc_reconfiguration_complete(
     params: &RrcReconfigurationCompleteParams,
@@ -1477,6 +1588,139 @@ mod tests {
         assert!(build_drb_release_reconfiguration_params(0, &[]).is_err());
         let thirty: Vec<(u8, u8)> = (1..=30).map(|d| (d, 3)).collect();
         assert!(build_drb_release_reconfiguration_params(0, &thirty).is_err());
+    }
+
+    /// #627: `dedicatedNAS-MessageList` (TS 38.331 §6.2.2, v1530) is encoded at
+    /// its place in the extension, decodes back in the order listed, and is absent
+    /// when empty. The golden is hand-derived (specs/evidence-627/golden627.py):
+    /// c1 `0`, rrcReconfiguration `0000`, tid 1 `01`, `0`, IEs presence `00001`,
+    /// v1530 presence `00100000`, list count-1 `00000`, length `00000001`, `AB`.
+    #[test]
+    fn a_dedicated_nas_message_list_is_encoded_in_order_627() {
+        let mut params = create_test_reconfiguration_params();
+        params.rrc_transaction_id = 1;
+        params.master_cell_group = None;
+        params.dedicated_nas_message_list = vec![vec![0xAB]];
+        assert_eq!(
+            encode_rrc_reconfiguration(&params).expect("encode"),
+            [0x02, 0x09, 0x00, 0x00, 0x6A, 0xC0],
+            "the list alone still builds the v1530 extension"
+        );
+
+        let mut release = build_drb_release_reconfiguration_params(3, &[(1, 4)]).expect("build");
+        let (a, b) = (vec![0x2E, 0x01, 0x01, 0xD3, 0x24], vec![0x7E, 0x00, 0x68]);
+        release.dedicated_nas_message_list = vec![a.clone(), b.clone()];
+        let data =
+            decode_rrc_reconfiguration(&encode_rrc_reconfiguration(&release).expect("encode"))
+                .expect("decode");
+        assert_eq!(
+            data.dedicated_nas_message_list,
+            vec![a, b],
+            "in the order listed"
+        );
+        assert!(data.radio_bearer_config.is_some(), "with the DRB release");
+
+        release.dedicated_nas_message_list = Vec::new();
+        let encoded = encode_rrc_reconfiguration(&release).expect("encode");
+        let DL_DCCH_MessageType::C1(DL_DCCH_MessageType_c1::RrcReconfiguration(msg)) =
+            decode_rrc::<DL_DCCH_Message>(&encoded)
+                .expect("decode")
+                .message
+        else {
+            panic!("an RRCReconfiguration")
+        };
+        let RRCReconfigurationCriticalExtensions::RrcReconfiguration(ies) = msg.critical_extensions
+        else {
+            panic!("rrcReconfiguration")
+        };
+        assert!(
+            ies.non_critical_extension
+                .expect("the masterCellGroup's v1530")
+                .dedicated_nas_message_list
+                .is_none(),
+            "an empty list is an absent IE, not SIZE 0"
+        );
+
+        release.dedicated_nas_message_list = vec![vec![0x7E]; 29];
+        assert!(encode_rrc_reconfiguration(&release).is_ok(), "maxDRB PDUs");
+        release.dedicated_nas_message_list.push(vec![0x7E]);
+        // Refused by the builder, with a message that says why, before the codec's
+        // own SIZE check would refuse it.
+        assert!(
+            matches!(
+                encode_rrc_reconfiguration(&release),
+                Err(RrcReconfigurationError::InvalidFieldValue(_))
+            ),
+            "more than maxDRB is refused by the builder"
+        );
+    }
+
+    /// #627 round 2, `Cond nonHO` (TS 38.331 §6.2.2): "The field is absent in case
+    /// of reconfiguration with sync within NR or to NR". The builder itself
+    /// refuses a `dedicatedNAS-MessageList` next to a cell group carrying a
+    /// `reconfigurationWithSync`, master or secondary, whoever the caller is;
+    /// without the list, the handover command still builds, and the list still
+    /// builds next to a cell group without sync.
+    #[test]
+    fn a_dedicated_nas_message_list_is_refused_in_a_reconfiguration_with_sync_627() {
+        let nas = vec![vec![0x2E, 0x01, 0x01, 0xD3, 0x24]];
+        let refused = |params: &RrcReconfigurationParams| {
+            matches!(
+                encode_rrc_reconfiguration(params),
+                Err(RrcReconfigurationError::InvalidFieldValue(ref m)) if m.contains("nonHO")
+            )
+        };
+
+        let mut handover =
+            build_handover_command_params(&golden_handover_params(0)).expect("build");
+        assert!(
+            encode_rrc_reconfiguration(&handover).is_ok(),
+            "control: a handover command without the list"
+        );
+        handover.dedicated_nas_message_list = nas.clone();
+        assert!(refused(&handover), "a handover command carrying the list");
+
+        // The same in the secondary cell group (NR-DC, a PSCell change).
+        let mut release = build_drb_release_reconfiguration_params(1, &[(1, 4)]).expect("build");
+        release.dedicated_nas_message_list = nas.clone();
+        assert!(
+            encode_rrc_reconfiguration(&release).is_ok(),
+            "control: the list next to a cell group without sync"
+        );
+        release.secondary_cell_group = handover.master_cell_group.clone();
+        assert!(refused(&release), "an SCG reconfiguration with sync");
+
+        // A cell group that does not decode cannot be checked, so it is refused.
+        release.secondary_cell_group = Some(vec![0xFF]);
+        assert!(encode_rrc_reconfiguration(&release).is_err());
+    }
+
+    /// #627 round 2: `read_dedicated_nas_message_list` reads the list in order,
+    /// gives an empty list when the IE is absent, and says so, with an error,
+    /// when the bytes are not an RRCReconfiguration it can read, rather than
+    /// answering with an empty list.
+    #[test]
+    fn the_dedicated_nas_message_list_is_read_alone_or_refused_627() {
+        let mut release = build_drb_release_reconfiguration_params(2, &[(1, 4)]).expect("build");
+        let (a, b) = (vec![0x2E, 0x01, 0x01, 0xD3, 0x24], vec![0x7E, 0x00, 0x68]);
+        release.dedicated_nas_message_list = vec![a.clone(), b.clone()];
+        let bytes = encode_rrc_reconfiguration(&release).expect("encode");
+        assert_eq!(
+            read_dedicated_nas_message_list(&bytes).expect("read"),
+            vec![a, b],
+            "in the order listed"
+        );
+
+        release.dedicated_nas_message_list = Vec::new();
+        let bytes = encode_rrc_reconfiguration(&release).expect("encode");
+        assert!(read_dedicated_nas_message_list(&bytes)
+            .expect("read")
+            .is_empty());
+
+        // Not a DL-DCCH-Message at all: an empty octet string and a truncated
+        // reconfiguration.
+        assert!(read_dedicated_nas_message_list(&[]).is_err());
+        assert!(read_dedicated_nas_message_list(&bytes[..2]).is_err());
     }
 
     /// The equivalence that lets the pre-SDAP golden byte vectors go on testing the
@@ -1884,6 +2128,7 @@ mod tests {
             sl_config: None,
             sl_l2_relay_ue_config: None,
             sl_l2_remote_ue_config: None,
+            dedicated_nas_message_list: Vec::new(),
         }
     }
 
@@ -1942,6 +2187,7 @@ mod tests {
             sl_config: None,
             sl_l2_relay_ue_config: None,
             sl_l2_remote_ue_config: None,
+            dedicated_nas_message_list: Vec::new(),
         };
 
         let msg = build_rrc_reconfiguration(&params).unwrap();
@@ -1982,6 +2228,7 @@ mod tests {
             sl_config: None,
             sl_l2_relay_ue_config: None,
             sl_l2_remote_ue_config: None,
+            dedicated_nas_message_list: Vec::new(),
         };
 
         let result = build_rrc_reconfiguration(&params);
@@ -2304,6 +2551,7 @@ mod tests {
             sl_config: None,
             sl_l2_relay_ue_config: None,
             sl_l2_remote_ue_config: None,
+            dedicated_nas_message_list: Vec::new(),
         })
         .expect("encode minimal RRCReconfiguration");
         assert_eq!(
@@ -2336,6 +2584,7 @@ mod tests {
             sl_config: None,
             sl_l2_relay_ue_config: None,
             sl_l2_remote_ue_config: None,
+            dedicated_nas_message_list: Vec::new(),
         };
         let bytes = encode_rrc_reconfiguration(&params).expect("encode with a measConfig");
         assert_ne!(
@@ -2380,6 +2629,7 @@ mod tests {
                     sl_config: None,
                     sl_l2_relay_ue_config: None,
                     sl_l2_remote_ue_config: None,
+                    dedicated_nas_message_list: Vec::new(),
                 },
             ),
             (
@@ -2398,6 +2648,7 @@ mod tests {
                     sl_config: None,
                     sl_l2_relay_ue_config: None,
                     sl_l2_remote_ue_config: None,
+                    dedicated_nas_message_list: Vec::new(),
                 },
             ),
         ] {
@@ -3200,6 +3451,7 @@ mod tests {
             sl_config: None,
             sl_l2_relay_ue_config: None,
             sl_l2_remote_ue_config: None,
+            dedicated_nas_message_list: Vec::new(),
         };
         let data = decode_rrc_reconfiguration(&encode_rrc_reconfiguration(&params).unwrap())
             .expect("decodes");
@@ -3540,6 +3792,8 @@ pub fn build_handover_command_params(
         sl_config: None,
         sl_l2_relay_ue_config: None,
         sl_l2_remote_ue_config: None,
+        // `Cond nonHO` (TS 38.331 §6.2.2): absent with a reconfigurationWithSync.
+        dedicated_nas_message_list: Vec::new(),
     })
 }
 

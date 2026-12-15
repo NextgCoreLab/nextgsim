@@ -4162,6 +4162,25 @@ impl RrcTask {
             self.apply_signalled_meas_config(signalled);
         }
 
+        // §5.3.5.3: "forward each element of the dedicatedNAS-MessageList to upper
+        // layers in the same order as listed" (#627), after the radio bearer
+        // configuration above. A PDU SESSION RELEASE COMMAND that rides a DRB
+        // release so reaches the NAS behind the release's user-plane indication.
+        //
+        // That order opens a short window in the NAS, mandated by §5.3.5.3 and not
+        // a defect: between `UserPlaneIndication(psi, false)` and the release
+        // command, `on_user_plane_indication` marks the still-active session's
+        // user plane down (`up_down`), so uplink for that PSI arriving in the gap
+        // makes `uplink_pending` start a connected-mode SERVICE REQUEST naming a
+        // session that is being released. The release command clears the bit
+        // right after (`on_pdu_session_released`). Any UE that follows §5.3.5.3
+        // has the same window; a stray SERVICE REQUEST after a release in a log is
+        // this, not a regression (#627).
+        for nas in &reconfiguration.dedicated_nas_message_list {
+            self.forward_nas_to_nas_task(OctetString::from_slice(nas))
+                .await;
+        }
+
         // §5.3.5.3: if the message carried a `dedicatedSystemInformationDelivery`,
         // "perform the action upon reception of System Information as specified in
         // 5.2.2.4" — which for a SIB19 means derive and apply the NTN uplink
@@ -6224,6 +6243,7 @@ mod tests {
                 release_remote_l2_ids: Vec::new(),
             }),
             sl_l2_remote_ue_config: None,
+            dedicated_nas_message_list: Vec::new(),
         };
 
         let bytes = encode_rrc_reconfiguration(&params).expect(
@@ -8422,6 +8442,7 @@ mod tests {
                 sl_config: None,
                 sl_l2_relay_ue_config: None,
                 sl_l2_remote_ue_config: None,
+                dedicated_nas_message_list: Vec::new(),
             })
             .expect("encode");
 
@@ -8520,6 +8541,90 @@ mod tests {
         });
     }
 
+    /// **#627**, TS 38.331 §5.3.5.3: the NAS PDUs of a DRB release's
+    /// `dedicatedNAS-MessageList` reach the NAS in the order listed, after the
+    /// release's user-plane indication, and the reconfiguration is acknowledged
+    /// with its own tid. Before #627 the UE read no such list, so a PDU SESSION
+    /// RELEASE COMMAND riding the release would have been dropped.
+    #[test]
+    fn a_drb_releases_nas_messages_reach_the_nas_after_the_release_627() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_reconfiguration_params, build_drb_release_reconfiguration_params,
+            encode_rrc_reconfiguration, DrbIntegrityProtection, DrbRlcMode,
+        };
+
+        // Two distinct PDUs, so an implementation that reversed or dropped one fails.
+        // 5GSM PDU SESSION RELEASE COMMAND for PSI 7, PTI 1, cause #36 (TS 24.501
+        // §8.3.14), then a second with PTI 2.
+        let nas_a = vec![0x2E, 0x07, 0x01, 0xD3, 0x24];
+        let nas_b = vec![0x2E, 0x07, 0x02, 0xD3, 0x24];
+        let add = encode_rrc_reconfiguration(
+            &build_drb_reconfiguration_params(
+                0,
+                7,
+                3,
+                6,
+                &[9],
+                true,
+                DrbIntegrityProtection::Disabled,
+                DrbRlcMode::Unacknowledged,
+                None,
+            )
+            .expect("build"),
+        )
+        .expect("encode");
+        let mut release = build_drb_release_reconfiguration_params(2, &[(3, 6)]).expect("build");
+        release.dedicated_nas_message_list = vec![nas_a.clone(), nas_b.clone()];
+        let release = encode_rrc_reconfiguration(&release).expect("encode");
+
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&add))
+                .await;
+            while rls_rx.try_recv().is_ok() {}
+            while nas_rx.try_recv().is_ok() {}
+
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&release))
+                .await;
+
+            #[derive(Debug, PartialEq)]
+            enum Seen {
+                UserPlane(u8, bool),
+                Nas(Vec<u8>),
+            }
+            let seen: Vec<Seen> = std::iter::from_fn(|| nas_rx.try_recv().ok())
+                .filter_map(|m| match m {
+                    TaskMessage::Message(NasMessage::UserPlaneIndication { psi, established }) => {
+                        Some(Seen::UserPlane(psi, established))
+                    }
+                    TaskMessage::Message(NasMessage::NasDelivery { pdu }) => {
+                        Some(Seen::Nas(pdu.data().to_vec()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                seen,
+                vec![
+                    Seen::UserPlane(7, false),
+                    Seen::Nas(nas_a.clone()),
+                    Seen::Nas(nas_b.clone()),
+                ],
+                "the release first, then each NAS PDU in the order listed"
+            );
+            let (_, complete) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(
+                complete.data(),
+                &reconfiguration_complete_pdu(2)[..],
+                "acknowledged, with the message's tid"
+            );
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+        });
+    }
+
     /// A reconfiguration with NO `measConfig` must leave the UE's configuration
     /// alone rather than clearing it. The negative control: without it the test
     /// above would pass for an implementation that wiped the configuration on
@@ -8551,6 +8656,7 @@ mod tests {
                 sl_config: None,
                 sl_l2_relay_ue_config: None,
                 sl_l2_remote_ue_config: None,
+                dedicated_nas_message_list: Vec::new(),
             })
             .expect("encode");
             task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
