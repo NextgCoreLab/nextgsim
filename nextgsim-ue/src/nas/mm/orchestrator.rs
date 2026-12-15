@@ -41,7 +41,7 @@ use nextgsim_nas::messages::mm::ue_policy::{
     UPDP_MSG_MANAGE_UE_POLICY_COMMAND,
 };
 use nextgsim_nas::messages::mm::{
-    AuthenticationFailure, AuthenticationRequest, AuthenticationResponse,
+    AuthenticationFailure, AuthenticationRequest, AuthenticationResponse, AuthenticationResult,
     DeregistrationRequestUeOriginating, DeregistrationRequestUeTerminated, DlNasTransport,
     FiveGMmStatus, IdentityRequest, Ie5gsMobileIdentity, MmCause, MobileIdentityType,
     RegistrationAccept, RegistrationComplete, RegistrationReject, RegistrationRequest,
@@ -647,7 +647,9 @@ pub struct MmOrchestrator {
     /// NAS COUNTs at zero. It is non-current: `sec` protects every NAS message
     /// until a SECURITY MODE COMMAND that names this ngKSI verifies with it and
     /// takes it into use (§5.4.2.3, TS 33.501 §6.7.2). Until then the KAUSF
-    /// and KSEAF in use stay the valid ones (§5.4.1.3.1 NOTE 1, §5.4.2.1).
+    /// and KSEAF in use stay the valid ones (§5.4.1.3.1 NOTE 1, §5.4.2.1),
+    /// unless the EAP-success of an AUTHENTICATION RESULT makes this context's
+    /// the valid ones first (§5.4.1.2.2.8 c), #665).
     /// A new authentication replaces it (§4.4.2.1.1, limit a)). It is deleted
     /// with the registration context, by a SERVICE REJECT #10 (§5.6.1.5), and
     /// whenever the UE leaves 5GMM-REGISTERED for 5GMM-DEREGISTERED or
@@ -3639,6 +3641,120 @@ impl MmOrchestrator {
         vec![MmOutput::AuthenticationRejected]
     }
 
+    /// AUTHENTICATION RESULT, the EAP result message transport procedure (TS
+    /// 24.501 §5.4.1.2.5): the network's EAP-success or EAP-failure for an
+    /// EAP-based primary authentication, the ngKSI it selected for it, and,
+    /// optionally, the ABBA (#665). Before, the message was handed on to
+    /// `main.rs`, which did not handle it.
+    ///
+    /// The EAP-AKA' challenge has already created the partial native context
+    /// with the new KAUSF, KSEAF and KAMF (§5.4.1.2.2.3,
+    /// [`Self::keep_new_native_context`]): beside the context in use, or in
+    /// `sec` when there is none. The message's ngKSI names it.
+    /// - EAP-success (§5.4.1.2.2.8): the new KAUSF and KSEAF become the valid
+    ///   ones (a), c)). With a context in use they replace its KAUSF and KSEAF
+    ///   now; its KAMF stays in use until a SECURITY MODE COMMAND takes the new
+    ///   context into use. An ABBA other than the one the new KAMF was derived
+    ///   with re-derives it (§5.4.1.2.5.2, TS 33.501 Annex A.7).
+    /// - EAP-failure (§5.4.1.2.2.11): the partial native context, with the new
+    ///   KAUSF and KSEAF, is deleted.
+    ///
+    /// Either way the procedure is complete. A message whose ngKSI names no
+    /// partial native context, or whose EAP message is neither, is ignored.
+    fn handle_authentication_result(&mut self, plain: &[u8]) -> Vec<MmOutput> {
+        use nextgsim_nas::{decode_eap, EapCode};
+
+        let msg = match AuthenticationResult::decode(&mut &plain[3..]) {
+            Ok(msg) => msg,
+            Err(e) => {
+                // TS 24.501 §7.5.1: a mandatory-IE error is answered with 5GMM
+                // STATUS #96, as for the other 5GMM messages.
+                warn!("Failed to decode Authentication Result: {e:?}");
+                return self.send_invalid_mandatory_information_status();
+            }
+        };
+        let success = match decode_eap(&mut msg.eap_message.data.as_slice()).map(|e| e.code()) {
+            Ok(EapCode::Success) => true,
+            Ok(EapCode::Failure) => false,
+            other => {
+                warn!(
+                    "Authentication Result carrying neither EAP-success nor EAP-failure \
+                     ({other:?}): ignored"
+                );
+                return Vec::new();
+            }
+        };
+        let ksi = msg.ng_ksi;
+        let in_partial = self
+            .partial_native
+            .as_ref()
+            .is_some_and(|p| p.nas_ksi() == ksi);
+        let in_sec = !in_partial
+            && !self.sec.is_active()
+            && self.sec.keys().has_kamf()
+            && self.sec.nas_ksi() == ksi;
+        if !in_partial && !in_sec {
+            warn!(
+                "Authentication Result (EAP-{}) for ngKSI {}, which names no partial native \
+                 context: ignored",
+                if success { "success" } else { "failure" },
+                ksi.ksi
+            );
+            return Vec::new();
+        }
+
+        if !success {
+            if in_partial {
+                self.partial_native = None;
+            } else {
+                self.sec.reset();
+            }
+            info!(
+                "EAP-failure: partial native 5G NAS security context (ngKSI {}) deleted, \
+                 EAP-based primary authentication complete (TS 24.501 §5.4.1.2.2.11)",
+                ksi.ksi
+            );
+            return Vec::new();
+        }
+
+        let ctx = if in_partial {
+            self.partial_native.as_mut().expect("checked above")
+        } else {
+            &mut self.sec
+        };
+        if let Some(abba) = msg.abba.map(|a| a.value) {
+            if abba != ctx.keys().abba {
+                let Some(kseaf) = ctx.keys().kseaf().copied() else {
+                    warn!("Authentication Result carries a new ABBA, but no KSEAF is stored");
+                    return Vec::new();
+                };
+                info!("Authentication Result carries ABBA {abba:02x?}: re-deriving the new KAMF");
+                let kamf = derive_kamf(&kseaf, self.identity.supi.as_bytes(), &abba);
+                ctx.keys_mut().set_kamf(&kamf);
+                ctx.keys_mut().abba = abba.clone();
+                if in_sec {
+                    self.abba = abba;
+                }
+            }
+        }
+        if in_partial {
+            let new = self.partial_native.as_ref().expect("checked above").keys();
+            let (kausf, kseaf) = (new.kausf().copied(), new.kseaf().copied());
+            if let Some(kausf) = kausf {
+                self.sec.keys_mut().set_kausf(&kausf);
+            }
+            if let Some(kseaf) = kseaf {
+                self.sec.keys_mut().set_kseaf(&kseaf);
+            }
+        }
+        info!(
+            "EAP-success: EAP-based primary authentication complete, the new KAUSF and KSEAF \
+             (ngKSI {}) are the valid ones (TS 24.501 §5.4.1.2.2.8)",
+            ksi.ksi
+        );
+        Vec::new()
+    }
+
     // ========================================================================
     // Security mode control (TS 24.501 Section 5.4.2, TS 33.501 6.7.2)
     // ========================================================================
@@ -3654,6 +3770,13 @@ impl MmOrchestrator {
     /// with the *new* keys before the context is activated. Until it verifies,
     /// the new keys exist only in a staged copy: a command the UE does not
     /// accept leaves the context in use unchanged (#619).
+    ///
+    /// A command taking a new context into use (the one an authentication
+    /// created) is checked at downlink COUNT 0, and both COUNTs of the new
+    /// context start at 0 (TS 24.501 §5.4.2.2 a), §5.4.2.3). A command about
+    /// the context in use (§5.4.2.1 a), b), e.g. an algorithm change) is
+    /// checked at that context's own downlink COUNT, and its COUNTs carry on
+    /// (#663).
     fn handle_security_mode_command(
         &mut self,
         payload: &[u8],
@@ -3745,6 +3868,44 @@ impl MmOrchestrator {
             .as_ref()
             .filter(|p| p.nas_ksi() == smc.ng_ksi);
         let takes_partial = from_partial.is_some();
+        // An emergency SECURITY MODE COMMAND with ngKSI "000" and 5G-IA0/5G-EA0
+        // (TS 24.501 §5.4.2.2 a)) takes a new local context into use and
+        // deletes any existing current 5G NAS security context (§5.4.2.3), and
+        // replay protection is not applicable under 5G-IA0 (§4.4.3.2), so it is
+        // never "about the context in use" even when the active context also
+        // holds ngKSI 0 (#663).
+        let emergency_null = smc.ng_ksi.ksi == 0
+            && integ_alg == IntegrityAlgorithm::Nia0
+            && cipher_alg == CipheringAlgorithm::Nea0
+            && self.in_emergency_context();
+        // A command about the context in use names its ngKSI while it is in
+        // use. Any other takes a new context into use: the partial native one
+        // of a re-authentication, the emergency null context, or the one the
+        // first authentication wrote into `sec` (§5.4.2.3 a)).
+        let about_context_in_use = !takes_partial
+            && !emergency_null
+            && self.sec.is_active()
+            && smc.ng_ksi == self.sec.nas_ksi();
+        // TS 33.501 §6.7.2 protects the command with "the K_AMF indicated by
+        // the ngKSI". A command naming neither the partial native context nor
+        // the context in `sec` names no KAMF the UE holds: it is not accepted
+        // (TS 24.501 §5.4.2.5), and the context in use stays as it is (#664).
+        // Before, it was staged from the context in `sec`, which then took the
+        // ngKSI it named. The exception is the emergency command of §5.4.2.2
+        // and §5.4.2.3 (`emergency_null` above), for which the UE takes a
+        // context of its own into use; with null algorithms, the one in `sec`
+        // serves.
+        if !takes_partial && smc.ng_ksi != self.sec.nas_ksi() && !emergency_null {
+            warn!(
+                "SMC names ngKSI {} ({:?}), which the UE does not hold (in `sec`: {}, partial \
+                 native: {:?}): rejecting",
+                smc.ng_ksi.ksi,
+                smc.ng_ksi.tsc,
+                self.sec.ng_ksi(),
+                self.partial_native.as_ref().map(NasSecurityContext::ng_ksi)
+            );
+            return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
+        }
         let (mut staged, mut staged_abba) = match from_partial {
             Some(p) => (p.clone(), p.keys().abba.clone()),
             None => (self.sec.clone(), self.abba.clone()),
@@ -3780,9 +3941,20 @@ impl MmOrchestrator {
             warn!("NAS key derivation failed: {e}");
             return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
         }
-        staged.reset_counts();
-
-        let count = NasCount::new(0, sqn);
+        // TS 24.501 §5.4.2.2: the AMF resets its downlink COUNT, and protects
+        // the command with it, only for a command taking a new context into use
+        // (a), after a primary authentication) or a mapped one (b)). §5.4.2.3:
+        // only then does the UE reset its uplink COUNT. For a command about the
+        // context in use both COUNTs carry on (#663): before, they were reset
+        // and the command checked at overflow 0, so one sent above downlink
+        // COUNT 255 failed its MAC check, and the SECURITY MODE COMPLETE went
+        // out at uplink COUNT 0 while the AMF's uplink COUNT did not restart.
+        let count = if about_context_in_use {
+            staged.estimate_downlink_count(sqn)
+        } else {
+            staged.reset_counts();
+            NasCount::new(0, sqn)
+        };
         let knas_int = *staged.keys().knas_int().expect("knas_int derived above");
         if let Err(e) = verify_nas_mac(
             integ_alg,
@@ -3794,6 +3966,16 @@ impl MmOrchestrator {
             &mac,
         ) {
             warn!("SMC NAS-MAC verification failed ({e}): rejecting, context in use unchanged");
+            return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
+        }
+        // §4.4.3.2: under the context in use, a downlink COUNT is accepted at
+        // most once, so a replayed command is not accepted either (§5.4.2.5).
+        if about_context_in_use && !staged.is_acceptable_downlink_count(&count) {
+            warn!(
+                "SMC downlink NAS COUNT {} not greater than last accepted {}: replay, rejecting",
+                count.to_u32(),
+                self.sec.downlink_count().to_u32()
+            );
             return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
         }
 
@@ -5291,6 +5473,24 @@ impl MmOrchestrator {
             );
             return Vec::new();
         }
+        // TS 24.501 §4.4.5: "Once the encryption of NAS messages has been
+        // started between the AMF and the UE, the receiver shall discard the
+        // unciphered NAS messages which shall have been ciphered". From the
+        // secure exchange on, the AMF ciphers every message but the SECURITY
+        // MODE COMMAND, which is routed above. So a downlink that is integrity
+        // protected only (security header type 1) is discarded (#662). Before,
+        // it was processed. The check comes before the MAC and COUNT: the
+        // security header type is outside the NAS-MAC (§4.4.3.3, octets 7 to
+        // n), so a ciphered message rewritten to type 1 still verifies. It
+        // used up the COUNT of the genuine message, which was then discarded as
+        // a replay.
+        if self.secure_exchange && !sht.is_ciphered() {
+            warn!(
+                "Unciphered NAS message (SHT 0x{sht_byte:02x}) received after the secure exchange: \
+                 discarded (TS 24.501 §4.4.5)"
+            );
+            return Vec::new();
+        }
 
         // Estimate the downlink count and verify the MAC over SQN||payload
         // (the payload is still ciphered at this point, matching the
@@ -5396,6 +5596,7 @@ impl MmOrchestrator {
         match msg_type {
             MmMessageType::AuthenticationRequest => self.handle_authentication_request(&plain),
             MmMessageType::AuthenticationReject => self.handle_authentication_reject(),
+            MmMessageType::AuthenticationResult => self.handle_authentication_result(&plain),
             MmMessageType::RegistrationAccept => self.handle_registration_accept(&plain),
             MmMessageType::RegistrationReject => self.handle_registration_reject(&plain),
             MmMessageType::ServiceAccept => self.handle_service_accept(&plain),
@@ -5405,9 +5606,17 @@ impl MmOrchestrator {
                 self.handle_network_deregistration(&plain)
             }
             MmMessageType::SecurityModeCommand => {
-                // TS 24.501 4.4.4.2: an SMC must arrive integrity protected
-                // with a new-context security header; a plain SMC is discarded
-                warn!("Security Mode Command without integrity protection: discarded");
+                // TS 24.501 §5.4.2.2: the AMF sends a SECURITY MODE COMMAND
+                // under security header type "integrity protected with new 5G
+                // NAS security context", and `handle_downlink` routes that one
+                // to `handle_security_mode_command`. One in the clear never gets
+                // here (the §4.4.4.2 allow-list above). So this one came
+                // protected under another security header type, and it is
+                // discarded. The log said "without integrity protection" (#662).
+                warn!(
+                    "Security Mode Command under a security header type other than \
+                     \"new 5G NAS security context\": discarded (TS 24.501 §5.4.2.2)"
+                );
                 Vec::new()
             }
             // Owned by the caller, but their mandatory IEs are checked here so an
@@ -8386,13 +8595,15 @@ mod tests {
         (pdu[1], payload)
     }
 
-    /// A Security Mode Command selecting NEA2/NIA2 and signalling `abba`,
-    /// with its NAS-MAC computed under the KAMF that ABBA gives, or `bad_mac`
-    /// (#619).
+    /// A Security Mode Command about the context in use, selecting NEA2/NIA2
+    /// and signalling `abba`, with its NAS-MAC computed under the KAMF that
+    /// ABBA gives at the network's next downlink COUNT, or `bad_mac` (#619).
+    /// It names the ngKSI in use: it named ngKSI 1, which the UE does not
+    /// hold, and is rejected for that since #664.
     fn smc_with_abba_619(orch: &MmOrchestrator, abba: &[u8], bad_mac: Option<[u8; 4]>) -> Vec<u8> {
         let mut smc = SecurityModeCommand::new(
             IeNasSecurityAlgorithms::new(2, 2),
-            NasKeySetIdentifier::new(nextgsim_nas::security::SecurityContextType::Native, 1),
+            orch.security_context().nas_ksi(),
             replayed_caps(orch),
         );
         smc.abba = Some(abba.to_vec());
@@ -8401,19 +8612,20 @@ mod tests {
         let kseaf = *orch.security_context().keys().kseaf().expect("KSEAF");
         let kamf = derive_kamf(&kseaf, orch.identity.supi.as_bytes(), abba);
         let knas_int = nextgsim_crypto::kdf::derive_knas_int(&kamf, 2);
+        let count = next_downlink_count_663(orch);
         let mac = bad_mac.unwrap_or_else(|| {
             compute_nas_mac(
                 IntegrityAlgorithm::Nia2,
                 &knas_int,
-                &NasCount::new(0, 0),
+                &count,
                 NasDirection::Downlink,
-                0,
+                count.sqn,
                 &inner,
             )
         });
         let mut pdu = vec![0x7E, 0x03];
         pdu.extend_from_slice(&mac);
-        pdu.push(0);
+        pdu.push(count.sqn);
         pdu.extend_from_slice(&inner);
         pdu
     }
@@ -8503,9 +8715,12 @@ mod tests {
 
     /// **#619**, the positive control: a Security Mode Command whose NAS-MAC
     /// verifies still takes effect on a UE with an active context, and all of
-    /// it does: the new ABBA (in the orchestrator and in the context's keys),
-    /// the KAMF it gives, the ngKSI, and the COUNTs reset (the SECURITY MODE
-    /// COMPLETE goes out at uplink COUNT 0).
+    /// it does: the new ABBA (in the orchestrator and in the context's keys)
+    /// and the KAMF it gives. The command is about the context in use, so the
+    /// ngKSI stays and the COUNTs carry on (#663): the SECURITY MODE COMPLETE
+    /// goes out at the context's next uplink COUNT. (It named ngKSI 1, which
+    /// the UE does not hold, and the UE took that ngKSI and reset the COUNTs,
+    /// #664.)
     ///
     /// REVERT-VERIFIED: committing the staged context without its ABBA fails
     /// at "the new ABBA". Not committing the staged context at all fails every
@@ -8513,6 +8728,7 @@ mod tests {
     #[test]
     fn a_security_mode_command_that_verifies_commits_the_whole_staged_context_619() {
         let mut orch = registered_ue_in(CmState::Connected);
+        let ul = *orch.security_context().uplink_count();
         let new_abba = vec![0x00, 0x01];
         let kseaf = *orch.security_context().keys().kseaf().expect("KSEAF");
         let kamf_new = derive_kamf(&kseaf, orch.identity.supi.as_bytes(), &new_abba);
@@ -8525,20 +8741,409 @@ mod tests {
             u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext)
         );
         assert_eq!(
-            complete[6], 0,
-            "the SECURITY MODE COMPLETE is sent at uplink COUNT 0"
+            complete[6], ul.sqn,
+            "the SECURITY MODE COMPLETE is sent at the context's next uplink COUNT"
         );
         let sec = orch.security_context();
         assert_eq!(sec.keys().kamf(), Some(&kamf_new), "the new KAMF");
         assert_eq!(orch.abba, new_abba, "the new ABBA");
         assert_eq!(sec.keys().abba, new_abba, "the new ABBA, in the keys");
-        assert_eq!(sec.ng_ksi(), 1, "the new ngKSI");
+        assert_eq!(sec.ng_ksi(), 0, "the ngKSI in use");
         assert_eq!(
             sec.uplink_count().to_u32(),
-            1,
-            "COUNTs reset, then the COMPLETE"
+            ul.to_u32() + 1,
+            "COUNTs carried on, then the COMPLETE"
         );
         assert!(sec.is_active());
+    }
+
+    /// The downlink COUNT the network protects its next message to `orch`
+    /// with: one past the last one `orch` accepted (#663).
+    fn next_downlink_count_663(orch: &MmOrchestrator) -> NasCount {
+        let mut count = *orch.security_context().downlink_count();
+        count.increment().expect("COUNT");
+        count
+    }
+
+    /// A SECURITY MODE COMMAND about `orch`'s context in use, the way the
+    /// network sends one to change its algorithms (TS 24.501 §5.4.2.1 a),
+    /// §5.4.2.2): naming the ngKSI in use, selecting NEA`enc` / NIA`int`, under
+    /// security header type 3, with its NAS-MAC computed under the KAMF in use
+    /// at the network's next downlink COUNT, which is not reset (#663).
+    fn smc_about_context_in_use_663(orch: &MmOrchestrator, enc: u8, int: u8) -> Vec<u8> {
+        let sec = orch.security_context();
+        let smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(enc, int),
+            sec.nas_ksi(),
+            replayed_caps(orch),
+        );
+        let mut inner = Vec::new();
+        smc.encode(&mut inner);
+        let knas_int = nextgsim_crypto::kdf::derive_knas_int(sec.keys().kamf().expect("KAMF"), int);
+        let count = next_downlink_count_663(orch);
+        let mac = compute_nas_mac(
+            IntegrityAlgorithm::try_from(int).expect("NIA"),
+            &knas_int,
+            &count,
+            NasDirection::Downlink,
+            count.sqn,
+            &inner,
+        );
+        let mut pdu = vec![0x7E, 0x03];
+        pdu.extend_from_slice(&mac);
+        pdu.push(count.sqn);
+        pdu.extend_from_slice(&inner);
+        pdu
+    }
+
+    /// A registered UE in 5GMM-CONNECTED accepts IDENTITY REQUESTs after the
+    /// REGISTRATION ACCEPT, each protected at the network's next downlink
+    /// COUNT, until that next downlink COUNT is `target`. It then receives, at
+    /// downlink COUNT `target`, a SECURITY MODE COMMAND about its context in
+    /// use that moves it from NEA2/NIA2 to NEA1/NIA1. Checks the command is
+    /// accepted at the context's own COUNTs, and that a replay of it is not
+    /// (#663).
+    fn security_mode_command_about_the_context_in_use_663(target: u32) {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let first = next_downlink_count_663(&orch).to_u32();
+        assert!(
+            first <= target,
+            "precondition: the network's next downlink COUNT {first} is at most {target}"
+        );
+        let mut req = Vec::new();
+        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        for _ in first..target {
+            let sqn = next_downlink_count_663(&orch).sqn;
+            let outs = orch.handle_downlink(&protect_downlink(&orch, &req, sqn));
+            assert_eq!(
+                outs,
+                vec![MmOutput::NotHandled(req.clone())],
+                "precondition"
+            );
+        }
+        let dl = next_downlink_count_663(&orch);
+        let ul = *orch.security_context().uplink_count();
+        assert_eq!(dl.to_u32(), target, "precondition: the downlink COUNT");
+        assert_ne!(ul.to_u32(), 0, "precondition: the uplink COUNT");
+        // The network's copy of the context, with the NAS keys for the new
+        // algorithms: the KAMF and both COUNTs carried on.
+        let mut network = orch.security_context().clone();
+        network
+            .derive_nas_keys(CipheringAlgorithm::Nea1, IntegrityAlgorithm::Nia1)
+            .expect("keys");
+
+        let smc = smc_about_context_in_use_663(&orch, 1, 1);
+        let outs = orch.handle_downlink(&smc);
+        let complete = first_sent_pdu(&outs).to_vec();
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "at downlink COUNT {target}: the command is accepted at the context's own \
+             downlink COUNT: {complete:02x?}"
+        );
+        let (_, plain) = opened_637(&network, &complete);
+        assert_eq!(
+            plain[2],
+            u8::from(MmMessageType::SecurityModeComplete),
+            "at downlink COUNT {target}: the SECURITY MODE COMPLETE goes out at the \
+             context's uplink COUNT {}, under the new algorithms",
+            ul.to_u32()
+        );
+        let sec = orch.security_context();
+        assert_eq!(
+            sec.downlink_count().to_u32(),
+            dl.to_u32(),
+            "at downlink COUNT {target}: the downlink COUNT is the command's"
+        );
+        assert_eq!(
+            sec.uplink_count().to_u32(),
+            ul.to_u32() + 1,
+            "at downlink COUNT {target}: the uplink COUNT carries on past the COMPLETE"
+        );
+        assert_eq!(sec.integrity_algorithm(), IntegrityAlgorithm::Nia1);
+        assert_eq!(sec.ciphering_algorithm(), CipheringAlgorithm::Nea1);
+
+        network.increment_uplink_count().expect("COUNT");
+        let outs = orch.handle_downlink(&smc);
+        let reject = first_sent_pdu(&outs).to_vec();
+        let (_, plain) = opened_637(&network, &reject);
+        assert_eq!(
+            plain[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "at downlink COUNT {target}: the replayed command is not accepted"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count().to_u32(),
+            dl.to_u32(),
+            "at downlink COUNT {target}: the replay leaves the downlink COUNT"
+        );
+    }
+
+    /// **#663**, TS 24.501 §5.4.2.2, §5.4.2.3: a SECURITY MODE COMMAND about the
+    /// context in use leaves both COUNTs running. The SECURITY MODE COMPLETE
+    /// goes out at the context's next uplink COUNT, where the AMF expects it,
+    /// and the downlink COUNT is the command's. A replay of the command is
+    /// rejected (§4.4.3.2, §5.4.2.5). Before, both COUNTs were reset: the
+    /// COMPLETE went out at uplink COUNT 0.
+    ///
+    /// REVERT-VERIFIED: with both COUNTs reset and the command checked at
+    /// (0, SQN), as before, this fails at "the SECURITY MODE COMPLETE goes out
+    /// at the context's uplink COUNT" (the MAC check of the COMPLETE); without
+    /// the replay check, at "the replayed command is not accepted".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_keeps_its_counts_663() {
+        security_mode_command_about_the_context_in_use_663(2);
+    }
+
+    /// **#663**: the same above downlink COUNT 255. The command is checked at
+    /// the downlink COUNT the UE estimates from its own (overflow 1), where the
+    /// network computed its NAS-MAC. Before, it was checked at overflow 0, so
+    /// its NAS-MAC failed and the command was rejected.
+    ///
+    /// REVERT-VERIFIED: with the command checked at (0, SQN), as before, this
+    /// fails at "the command is accepted at the context's own downlink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_above_downlink_count_255_663() {
+        security_mode_command_about_the_context_in_use_663(302);
+    }
+
+    /// **#663**, TS 24.501 §4.4.3.1: the same at the last downlink COUNT before
+    /// the SQN wraps (overflow 0, SQN 255).
+    ///
+    /// REVERT-VERIFIED: with both COUNTs reset and the command checked at
+    /// (0, SQN), as before, this fails at "the SECURITY MODE COMPLETE goes out
+    /// at the context's uplink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_at_downlink_count_255_663() {
+        security_mode_command_about_the_context_in_use_663(255);
+    }
+
+    /// **#663**, TS 24.501 §4.4.3.1: the same exactly at the SQN wrap: the
+    /// command carries SQN 0 after the UE accepted COUNT 255, so the UE must
+    /// estimate overflow 1 (COUNT 256) to verify its NAS-MAC.
+    ///
+    /// REVERT-VERIFIED: with the command checked at (0, SQN), as before, or at
+    /// the overflow of the last accepted downlink COUNT (no wrap), this fails at
+    /// "the command is accepted at the context's own downlink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_at_downlink_count_256_663() {
+        security_mode_command_about_the_context_in_use_663(256);
+    }
+
+    /// **#663**: the same one past the wrap (overflow 1, SQN 1).
+    ///
+    /// REVERT-VERIFIED: with the command checked at (0, SQN), as before, this
+    /// fails at "the command is accepted at the context's own downlink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_at_downlink_count_257_663() {
+        security_mode_command_about_the_context_in_use_663(257);
+    }
+
+    /// **#663**: the same at the second SQN wrap (overflow 2, SQN 0).
+    ///
+    /// REVERT-VERIFIED: with the command checked at (0, SQN), as before, or at
+    /// the overflow of the last accepted downlink COUNT (no wrap), this fails at
+    /// "the command is accepted at the context's own downlink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_at_downlink_count_512_663() {
+        security_mode_command_about_the_context_in_use_663(512);
+    }
+
+    /// **#663**, TS 24.501 §5.4.2.2 a), §5.4.2.3, §4.4.3.2: an emergency
+    /// registration whose active context has ngKSI 0 and downlink COUNT > 0
+    /// accepts a null-algorithm SECURITY MODE COMMAND (ngKSI "000", 5G-IA0 /
+    /// 5G-EA0) at COUNT 0 and restarts both COUNTs (SECURITY MODE COMPLETE goes
+    /// out at uplink COUNT 0). Before, `about_context_in_use` matched ngKSI 0,
+    /// estimated a higher downlink COUNT, and rejected the command as a replay
+    /// (cause #24).
+    #[test]
+    fn an_emergency_null_smc_with_ngksi_0_in_use_restarts_counts_663() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let mut req = Vec::new();
+        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        let sqn = next_downlink_count_663(&orch).sqn;
+        orch.handle_downlink(&protect_downlink(&orch, &req, sqn));
+        assert_eq!(orch.security_context().nas_ksi().ksi, 0, "precondition");
+        assert!(
+            orch.security_context().downlink_count().to_u32() > 0,
+            "precondition: active context has DL COUNT > 0"
+        );
+        assert!(
+            orch.security_context().uplink_count().to_u32() > 0,
+            "precondition: active context has UL COUNT > 0"
+        );
+
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        let smc = build_protected_smc(&orch, 0, 0, None); // ngKSI 0, NEA0 / NIA0, COUNT 0
+        let outs = orch.handle_downlink(&smc);
+        let resp = first_sent_pdu(&outs);
+        assert_eq!(
+            resp[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "emergency null SMC must be accepted (SHT 4): {resp:02x?}"
+        );
+        // Under NEA0, inner plain PDU starts at byte 7; SQN is byte 6.
+        assert_eq!(resp[6], 0, "SECURITY MODE COMPLETE must go out at UL SQN 0");
+        assert_eq!(
+            resp[9],
+            u8::from(MmMessageType::SecurityModeComplete),
+            "expected SecurityModeComplete, got {resp:02x?}"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count().to_u32(),
+            0,
+            "DL COUNT restarted to the emergency null SMC's 0"
+        );
+        assert_eq!(
+            orch.security_context().uplink_count().to_u32(),
+            1,
+            "UL COUNT restarted at 0 for COMPLETE, now 1"
+        );
+    }
+
+    /// A SECURITY MODE COMMAND naming native ngKSI `ksi`, selecting NEA2/NIA2,
+    /// under security header type 3, with its NAS-MAC computed under `kamf` at
+    /// downlink COUNT `count` (#664).
+    fn smc_naming_664(orch: &MmOrchestrator, ksi: u8, kamf: &[u8; 32], count: NasCount) -> Vec<u8> {
+        let smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(2, 2),
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            replayed_caps(orch),
+        );
+        let mut inner = Vec::new();
+        smc.encode(&mut inner);
+        let knas_int = nextgsim_crypto::kdf::derive_knas_int(kamf, 2);
+        let mac = compute_nas_mac(
+            IntegrityAlgorithm::Nia2,
+            &knas_int,
+            &count,
+            NasDirection::Downlink,
+            count.sqn,
+            &inner,
+        );
+        let mut pdu = vec![0x7E, 0x03];
+        pdu.extend_from_slice(&mac);
+        pdu.push(count.sqn);
+        pdu.extend_from_slice(&inner);
+        pdu
+    }
+
+    /// Asserts that `pdu` is a SECURITY MODE REJECT #24 protected under `sec`,
+    /// the context in use: integrity protected and ciphered (#664).
+    fn assert_security_mode_reject_664(sec: &NasSecurityContext, pdu: &[u8], what: &str) {
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered),
+            "{what}: rejected under the context in use: {pdu:02x?}"
+        );
+        let (_, plain) = opened_637(sec, pdu);
+        assert_eq!(
+            plain[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "{what}: a SECURITY MODE REJECT"
+        );
+        assert_eq!(
+            plain[3],
+            MmCause::SecurityModeRejectedUnspecified as u8,
+            "{what}: cause 24"
+        );
+    }
+
+    /// **#664**, TS 33.501 §6.7.2 ("the K_AMF indicated by the ngKSI"), TS
+    /// 24.501 §5.4.2.5: a SECURITY MODE COMMAND naming an ngKSI the UE holds
+    /// neither in use nor as a partial native context is rejected, even with
+    /// a NAS-MAC under the KAMF in use, and the context in use stays as it
+    /// was, its ngKSI and COUNTs included. A partial context waiting beside
+    /// it stays too, and a later command naming it still takes it into use.
+    /// Before, the command was staged from the context in use, which took the
+    /// ngKSI it named and reset its COUNTs.
+    ///
+    /// REVERT-VERIFIED: without the ngKSI check, this fails at "ngKSI 3, with
+    /// ngKSI 0 in use: rejected under the context in use".
+    #[test]
+    fn a_security_mode_command_naming_an_ngksi_the_ue_does_not_hold_is_rejected_664() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let mut old = orch.security_context().clone();
+        let kamf = *old.keys().kamf().expect("KAMF");
+        let next = next_downlink_count_663(&orch);
+        let outs = orch.handle_downlink(&smc_naming_664(&orch, 3, &kamf, next));
+        let what = "ngKSI 3, with ngKSI 0 in use";
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), what);
+        old.increment_uplink_count().expect("COUNT");
+        let sec = orch.security_context();
+        assert_eq!(sec.ng_ksi(), 0, "{what}: the ngKSI in use");
+        assert_eq!(sec.keys().kamf(), Some(&kamf), "{what}: the KAMF in use");
+        assert_eq!(
+            sec.downlink_count().to_u32(),
+            old.downlink_count().to_u32(),
+            "{what}: the downlink COUNT"
+        );
+        assert_eq!(
+            sec.uplink_count().to_u32(),
+            old.uplink_count().to_u32(),
+            "{what}: the uplink COUNT, past the reject"
+        );
+
+        let (mut orch, mut old, _) = reauthenticated_637();
+        old.increment_uplink_count().expect("COUNT");
+        let new = network_context_637(&orch, REAUTH_SQN_637, &REAUTH_ABBA_637);
+        let kamf = *old.keys().kamf().expect("KAMF");
+        let outs = orch.handle_downlink(&smc_naming_664(&orch, 2, &kamf, NasCount::new(0, 0)));
+        let what = "ngKSI 2, with ngKSI 0 in use and ngKSI 1 partial";
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), what);
+        old.increment_uplink_count().expect("COUNT");
+        assert_old_context_in_use_637(&orch, &old, what);
+        assert_eq!(
+            orch.partial_native.as_ref().map(NasSecurityContext::ng_ksi),
+            Some(1),
+            "{what}: the partial context stays"
+        );
+        let outs = orch.handle_downlink(&smc_637(&orch, 1, &new, None, None));
+        let complete = first_sent_pdu(&outs).to_vec();
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the partial context is still there to take into use: {complete:02x?}"
+        );
+        assert_eq!(orch.security_context().ng_ksi(), 1);
+    }
+
+    /// **#664**, TS 24.501 §5.4.2.2, §5.4.2.3: the exception. During an
+    /// emergency registration, a SECURITY MODE COMMAND with ngKSI "000" and
+    /// 5G-IA0 / 5G-EA0 is accepted, though the UE holds no context under
+    /// ngKSI 0 (the authentication named ngKSI 2): for it the UE takes a
+    /// context of its own into use.
+    ///
+    /// REVERT-VERIFIED: without the exception, this fails at "accepted".
+    #[test]
+    fn an_emergency_security_mode_command_with_ngksi_000_and_null_algorithms_is_accepted_664() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        let mut auth = Vec::new();
+        AuthenticationRequest::for_5g_aka(
+            NasKeySetIdentifier::new(SecurityContextType::Native, 2),
+            Abba::new(vec![0x00, 0x00]),
+            TEST_RAND,
+            build_autn([0, 0, 0, 0, 0, 1], [0x80, 0x00]),
+        )
+        .encode(&mut auth);
+        let outs = orch.handle_downlink(&auth);
+        assert_eq!(
+            first_sent_pdu(&outs)[2],
+            u8::from(MmMessageType::AuthenticationResponse),
+            "precondition"
+        );
+        assert_eq!(orch.security_context().ng_ksi(), 2, "precondition");
+
+        let smc = build_protected_smc(&orch, 0, 0, None); // ngKSI 0, NEA0 / NIA0
+        let outs = orch.handle_downlink(&smc);
+        let resp = first_sent_pdu(&outs);
+        assert_eq!(
+            resp[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "accepted: {resp:02x?}"
+        );
+        assert!(orch.security_context().is_active());
     }
 
     // ------------------------------------------------------------------------
@@ -9190,6 +9795,249 @@ mod tests {
         );
         assert_eq!(orch.security_context().keys().kamf(), new.keys().kamf());
         assert_eq!(orch.security_context().keys().kausf(), Some(&kausf));
+    }
+
+    /// An AUTHENTICATION RESULT naming native ngKSI `ksi`, with an EAP
+    /// message of `code` (EAP-success or EAP-failure, RFC 3748 §4.2) and, when
+    /// given, `abba` (#665).
+    fn authentication_result_665(
+        ksi: u8,
+        code: nextgsim_nas::EapCode,
+        abba: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let eap = nextgsim_nas::encode_eap_to_vec(&nextgsim_nas::Eap::Simple { code, id: 42 });
+        let mut msg = nextgsim_nas::messages::mm::AuthenticationResult::with_eap_data(
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            eap,
+        );
+        msg.abba = abba.map(|a| Abba::new(a.to_vec()));
+        let mut pdu = Vec::new();
+        msg.encode(&mut pdu);
+        pdu
+    }
+
+    /// The KAUSF and KSEAF an EAP-AKA' challenge built with
+    /// [`build_eap_aka_challenge`] at `sqn` gives `orch` (RFC 9048, TS 33.501
+    /// Annex F) (#665).
+    fn eap_aka_prime_keys_665(orch: &MmOrchestrator, sqn: [u8; 6]) -> ([u8; 32], [u8; 32]) {
+        use nextgsim_crypto::eap_aka_prime::run_eap_aka_prime;
+        let net_name = orch.identity.sn_name.clone();
+        let m = Milenage::new(&TEST_K, &compute_opc(&TEST_K, &TEST_OP));
+        let (ck, ik, ak) = (m.f3(&TEST_RAND), m.f4(&TEST_RAND), m.f5(&TEST_RAND));
+        let mut sqn_xor_ak = [0u8; 6];
+        for i in 0..6 {
+            sqn_xor_ak[i] = sqn[i] ^ ak[i];
+        }
+        let (_, kausf) = run_eap_aka_prime(
+            &ck,
+            &ik,
+            net_name.as_bytes(),
+            &sqn_xor_ak,
+            orch.identity.supi.as_bytes(),
+        );
+        let kseaf = derive_kseaf(&kausf, net_name.as_bytes());
+        (kausf, kseaf)
+    }
+
+    /// An AUTHENTICATION REQUEST for EAP-AKA' naming native ngKSI `ksi` with
+    /// `abba`, its EAP-Request/AKA'-Challenge at `sqn` (#665).
+    fn eap_auth_request_665(orch: &MmOrchestrator, ksi: u8, abba: &[u8], sqn: [u8; 6]) -> Vec<u8> {
+        let mut req = Vec::new();
+        AuthenticationRequest::for_eap_aka(
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            Abba::new(abba.to_vec()),
+            build_eap_aka_challenge(sqn, [0x80, 0x00], orch.identity.sn_name.as_bytes()),
+        )
+        .encode(&mut req);
+        req
+    }
+
+    /// A registered UE in 5GMM-CONNECTED (ngKSI 0 in use) re-authenticated
+    /// with EAP-AKA' (ngKSI 1, [`REAUTH_ABBA_637`]), the request protected
+    /// under the context in use at downlink SQN 2. Returns the UE, the
+    /// network's copy of the context in use past the AUTHENTICATION RESPONSE,
+    /// the network's copy of the new context, and the new KAUSF and KSEAF
+    /// (#665).
+    fn eap_reauthenticated_665() -> (
+        MmOrchestrator,
+        NasSecurityContext,
+        NasSecurityContext,
+        [u8; 32],
+        [u8; 32],
+    ) {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let mut old = orch.security_context().clone();
+        let req = eap_auth_request_665(&orch, 1, &REAUTH_ABBA_637, REAUTH_SQN_637);
+        let outs = orch.handle_downlink(&protected_with_637(&old, &req, 2));
+        let (_, plain) = opened_637(&old, first_sent_pdu(&outs));
+        assert_eq!(
+            plain[2],
+            u8::from(MmMessageType::AuthenticationResponse),
+            "precondition"
+        );
+        old.increment_uplink_count().expect("COUNT");
+        let (kausf, kseaf) = eap_aka_prime_keys_665(&orch, REAUTH_SQN_637);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &REAUTH_ABBA_637);
+        (orch, old, new, kausf, kseaf)
+    }
+
+    /// **#665**, TS 24.501 §5.4.1.2.5, §5.4.1.2.2.8: an AUTHENTICATION RESULT
+    /// with EAP-success, after an EAP-AKA' re-authentication on a secured
+    /// connection, completes the authentication. It is handled here, not
+    /// handed on. The new KAUSF and KSEAF become the valid ones (c)), while
+    /// the KAMF and ngKSI in use stay, and the partial context waits for the
+    /// SECURITY MODE COMMAND that takes it into use. One naming an ngKSI that
+    /// names no partial context is ignored. Before, the message was handed on
+    /// to `main.rs`, which did not handle it.
+    ///
+    /// REVERT-VERIFIED: without the handler, this fails at "ngKSI 5: handled
+    /// here"; without making the new KAUSF and KSEAF the valid ones, at "the
+    /// new KAUSF is the valid one".
+    #[test]
+    fn an_eap_success_in_an_authentication_result_completes_the_authentication_665() {
+        use nextgsim_nas::EapCode;
+        let (mut orch, old, new, kausf, kseaf) = eap_reauthenticated_665();
+
+        let res = authentication_result_665(5, EapCode::Success, None);
+        let outs = orch.handle_downlink(&protected_with_637(&old, &res, 3));
+        assert!(outs.is_empty(), "ngKSI 5: handled here: {outs:?}");
+        assert_eq!(
+            orch.security_context().keys().kausf(),
+            old.keys().kausf(),
+            "ngKSI 5 names no partial context: ignored"
+        );
+
+        let res = authentication_result_665(1, EapCode::Success, None);
+        let outs = orch.handle_downlink(&protected_with_637(&old, &res, 4));
+        assert!(outs.is_empty(), "handled here: {outs:?}");
+        let sec = orch.security_context();
+        assert_eq!(
+            sec.keys().kausf(),
+            Some(&kausf),
+            "the new KAUSF is the valid one"
+        );
+        assert_eq!(
+            sec.keys().kseaf(),
+            Some(&kseaf),
+            "the new KSEAF is the valid one"
+        );
+        assert_eq!(sec.keys().kamf(), old.keys().kamf(), "the KAMF in use");
+        assert_eq!(sec.ng_ksi(), 0, "the ngKSI in use");
+        assert!(sec.is_active());
+        assert_eq!(
+            orch.partial_native.as_ref().map(NasSecurityContext::ng_ksi),
+            Some(1),
+            "the partial context waits for the SECURITY MODE COMMAND"
+        );
+
+        let outs = orch.handle_downlink(&smc_637(&orch, 1, &new, None, None));
+        let complete = first_sent_pdu(&outs).to_vec();
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the SECURITY MODE COMMAND takes the new context into use: {complete:02x?}"
+        );
+        assert_eq!(orch.security_context().keys().kamf(), new.keys().kamf());
+    }
+
+    /// **#665**, TS 24.501 §5.4.1.2.5.2 ("the UE handles ... the ABBA if
+    /// received"), TS 33.501 Annex A.7: after a first EAP-AKA' authentication
+    /// (no context in use, ABBA 0000), an AUTHENTICATION RESULT with
+    /// EAP-success and ABBA 0001 re-derives the new KAMF with it. The SECURITY
+    /// MODE COMMAND protected under that KAMF is then accepted.
+    ///
+    /// REVERT-VERIFIED: without the handler, this fails at "handled here";
+    /// with the ABBA ignored, at "the ABBA in use".
+    #[test]
+    fn an_eap_success_with_another_abba_rederives_the_new_kamf_665() {
+        use nextgsim_nas::EapCode;
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let req = eap_auth_request_665(&orch, 0, &[0x00, 0x00], [0, 0, 0, 0, 0, 1]);
+        let outs = orch.handle_downlink(&req);
+        assert_eq!(
+            first_sent_pdu(&outs)[2],
+            u8::from(MmMessageType::AuthenticationResponse),
+            "precondition"
+        );
+
+        let abba = [0x00, 0x01];
+        let res = authentication_result_665(0, EapCode::Success, Some(&abba));
+        let outs = orch.handle_downlink(&res);
+        assert!(outs.is_empty(), "handled here: {outs:?}");
+        assert_eq!(orch.abba, abba.to_vec(), "the ABBA in use");
+
+        let (kausf, kseaf) = eap_aka_prime_keys_665(&orch, [0, 0, 0, 0, 0, 1]);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &abba);
+        let outs = orch.handle_downlink(&smc_637(&orch, 0, &new, None, None));
+        let complete = first_sent_pdu(&outs).to_vec();
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the SECURITY MODE COMMAND under the KAMF of ABBA 0001 is accepted: {complete:02x?}"
+        );
+        assert_eq!(orch.security_context().keys().kamf(), new.keys().kamf());
+    }
+
+    /// **#665**, TS 24.501 §5.4.1.2.2.11: an AUTHENTICATION RESULT with
+    /// EAP-failure deletes the partial native context, with the new KAUSF and
+    /// KSEAF. After a re-authentication on a secured connection, the context
+    /// in use stays as it was, and a SECURITY MODE COMMAND naming the deleted
+    /// context's ngKSI is rejected (#664). After a first authentication, no
+    /// context is left, and the command is rejected too.
+    ///
+    /// REVERT-VERIFIED: without the handler, this fails at "re-authentication:
+    /// handled here"; with an EAP-failure that deletes nothing, at
+    /// "re-authentication: the partial context is deleted".
+    #[test]
+    fn an_eap_failure_in_an_authentication_result_deletes_the_partial_context_665() {
+        use nextgsim_nas::EapCode;
+        let (mut orch, mut old, new, _, _) = eap_reauthenticated_665();
+        let res = authentication_result_665(1, EapCode::Failure, None);
+        let outs = orch.handle_downlink(&protected_with_637(&old, &res, 3));
+        assert!(outs.is_empty(), "re-authentication: handled here: {outs:?}");
+        assert!(
+            orch.partial_native.is_none(),
+            "re-authentication: the partial context is deleted"
+        );
+        assert_old_context_in_use_637(&orch, &old, "re-authentication, after the EAP-failure");
+        let outs = orch.handle_downlink(&smc_637(&orch, 1, &new, None, None));
+        assert_security_mode_reject_664(
+            &old,
+            first_sent_pdu(&outs),
+            "re-authentication: the deleted context's ngKSI",
+        );
+        old.increment_uplink_count().expect("COUNT");
+        assert_old_context_in_use_637(&orch, &old, "re-authentication, after the command");
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let req = eap_auth_request_665(&orch, 0, &[0x00, 0x00], [0, 0, 0, 0, 0, 1]);
+        orch.handle_downlink(&req);
+        let (kausf, kseaf) = eap_aka_prime_keys_665(&orch, [0, 0, 0, 0, 0, 1]);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &[0x00, 0x00]);
+        assert_eq!(
+            orch.security_context().keys().kamf(),
+            new.keys().kamf(),
+            "precondition: the new context, in `sec`"
+        );
+        let outs = orch.handle_downlink(&authentication_result_665(0, EapCode::Failure, None));
+        assert!(
+            outs.is_empty(),
+            "first authentication: handled here: {outs:?}"
+        );
+        assert!(
+            !orch.security_context().keys().has_kamf(),
+            "first authentication: the new context is deleted"
+        );
+        let outs = orch.handle_downlink(&smc_637(&orch, 0, &new, None, None));
+        let reject = first_sent_pdu(&outs);
+        assert_eq!(
+            reject[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "first authentication: the command is rejected: {reject:02x?}"
+        );
+        assert!(!orch.security_context().is_active());
     }
 
     /// **#637 review M1**, TS 24.501 §4.4.2.1.1 g): when the UE moves from
@@ -13396,7 +14244,10 @@ mod tests {
         assert_eq!(pdu[1], u8::from(SecurityHeaderType::IntegrityProtected));
         orch.state_mut().switch_cm_state(CmState::Connected);
 
-        let smc = build_protected_smc(&orch, 2, 2, None);
+        // A command about the context in use, at the network's next downlink
+        // COUNT (#663). It was built at downlink COUNT 0, which the UE accepted
+        // only because it reset the COUNTs for every command.
+        let smc = smc_about_context_in_use_663(&orch, 2, 2);
         let complete = first_sent_pdu(&orch.handle_downlink(&smc)).to_vec();
         assert_eq!(complete[1], 0x04, "SECURITY MODE COMPLETE, new context");
 
@@ -13411,6 +14262,147 @@ mod tests {
             "after the security mode control procedure: ciphered"
         );
         assert_eq!(plain, status);
+    }
+
+    /// `plain` protected under `orch`'s context at downlink SQN `sqn` the way
+    /// the network protects a message it does not cipher: integrity
+    /// protected only, security header type 1 (#662).
+    fn integrity_protected_662(orch: &MmOrchestrator, plain: &[u8], sqn: u8) -> Vec<u8> {
+        let sec = orch.security_context();
+        let count = sec.estimate_downlink_count(sqn);
+        let mac = compute_nas_mac(
+            sec.integrity_algorithm(),
+            sec.keys().knas_int().expect("KNASint"),
+            &count,
+            NasDirection::Downlink,
+            sqn,
+            plain,
+        );
+        let mut out = vec![0x7E, u8::from(SecurityHeaderType::IntegrityProtected)];
+        out.extend_from_slice(&mac);
+        out.push(sqn);
+        out.extend_from_slice(plain);
+        out
+    }
+
+    /// **#662**, TS 24.501 §4.4.5: "Once the encryption of NAS messages has
+    /// been started between the AMF and the UE, the receiver shall discard the
+    /// unciphered NAS messages which shall have been ciphered". After the
+    /// secure exchange, a downlink that is integrity protected but not
+    /// ciphered (security header type 1) is discarded, and leaves the downlink
+    /// COUNT. A 5GMM STATUS is not handed on, and a REGISTRATION ACCEPT does
+    /// not complete a mobility registration update; the same messages ciphered
+    /// are processed. Before the secure exchange of a new connection, type 1
+    /// is still processed (§4.4.2.5 a)): an IDENTITY REQUEST for the SUCI,
+    /// which is on the §4.4.4.2 list. Before, type 1 was processed after the
+    /// exchange too.
+    ///
+    /// REVERT-VERIFIED: without the discard, this fails at "after the secure
+    /// exchange: a type 1 5GMM STATUS is discarded".
+    #[test]
+    fn an_unciphered_downlink_after_the_secure_exchange_is_discarded_662() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        assert!(orch.secure_exchange, "precondition: the secure exchange");
+        let mut status = Vec::new();
+        FiveGMmStatus::new(MmCause::MessageTypeNonExistent).encode(&mut status);
+        let dl = *orch.security_context().downlink_count();
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let outs = orch.handle_downlink(&integrity_protected_662(&orch, &status, sqn));
+        assert!(
+            outs.is_empty(),
+            "after the secure exchange: a type 1 5GMM STATUS is discarded: {outs:?}"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count().to_u32(),
+            dl.to_u32(),
+            "after the secure exchange: the downlink COUNT is left"
+        );
+        let outs = orch.handle_downlink(&protect_downlink(&orch, &status, sqn));
+        assert_eq!(
+            outs,
+            vec![MmOutput::NotHandled(status.clone())],
+            "after the secure exchange: the same 5GMM STATUS, ciphered, is handed on"
+        );
+
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        assert!(!outs.is_empty(), "precondition: a REGISTRATION REQUEST");
+        assert_eq!(
+            orch.state().mm_state(),
+            crate::nas::mm::state::MmState::RegisteredInitiated,
+            "precondition"
+        );
+        let accept = build_registration_accept_pdu(true);
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let outs = orch.handle_downlink(&integrity_protected_662(&orch, &accept, sqn));
+        assert!(
+            outs.is_empty(),
+            "after the secure exchange: a type 1 REGISTRATION ACCEPT is discarded: {outs:?}"
+        );
+        assert_eq!(
+            orch.state().mm_state(),
+            crate::nas::mm::state::MmState::RegisteredInitiated,
+            "after the secure exchange: a type 1 REGISTRATION ACCEPT completes nothing"
+        );
+        orch.handle_downlink(&protect_downlink(&orch, &accept, sqn));
+        assert_eq!(
+            orch.state().mm_state(),
+            crate::nas::mm::state::MmState::Registered,
+            "after the secure exchange: the same REGISTRATION ACCEPT, ciphered, completes it"
+        );
+
+        let mut orch = registered_ue_after_release_603();
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        assert!(!orch.secure_exchange, "precondition: a new connection");
+        let mut req = Vec::new();
+        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let outs = orch.handle_downlink(&integrity_protected_662(&orch, &req, sqn));
+        assert_eq!(
+            outs,
+            vec![MmOutput::NotHandled(req)],
+            "before the secure exchange: a type 1 IDENTITY REQUEST is handed on"
+        );
+    }
+
+    /// **#662**, TS 24.501 §4.4.3.3, §4.4.5: the security header type is
+    /// outside the NAS-MAC, which covers the sequence number and the message
+    /// (octets 7 to n). A ciphered downlink (type 2) rewritten on the way to
+    /// type 1 still verifies. After the secure exchange it is discarded
+    /// before its COUNT is taken, so the genuine message, which comes next
+    /// at the same COUNT, is processed. Before, the rewritten message used up
+    /// the COUNT and its ciphertext was read as a 5GMM message, and the
+    /// genuine message was then discarded as a replay.
+    ///
+    /// REVERT-VERIFIED: without the discard, and with the discard after the
+    /// COUNT is taken, this fails at "the rewritten message leaves the
+    /// downlink COUNT".
+    #[test]
+    fn a_ciphered_downlink_rewritten_to_type_1_does_not_use_up_its_count_662() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let mut status = Vec::new();
+        FiveGMmStatus::new(MmCause::MessageTypeNonExistent).encode(&mut status);
+        let dl = *orch.security_context().downlink_count();
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let genuine = protect_downlink(&orch, &status, sqn);
+        let mut rewritten = genuine.clone();
+        rewritten[1] = u8::from(SecurityHeaderType::IntegrityProtected);
+
+        let outs = orch.handle_downlink(&rewritten);
+        assert!(
+            outs.is_empty(),
+            "the rewritten message is discarded: {outs:?}"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count().to_u32(),
+            dl.to_u32(),
+            "the rewritten message leaves the downlink COUNT"
+        );
+        let outs = orch.handle_downlink(&genuine);
+        assert_eq!(
+            outs,
+            vec![MmOutput::NotHandled(status)],
+            "the genuine message is then processed"
+        );
     }
 
     /// **#603** (review m2), TS 24.501 §4.4.2.5 a), §4.4.4.2: only a ciphered
