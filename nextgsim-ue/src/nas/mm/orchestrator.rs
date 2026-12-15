@@ -3654,6 +3654,13 @@ impl MmOrchestrator {
     /// with the *new* keys before the context is activated. Until it verifies,
     /// the new keys exist only in a staged copy: a command the UE does not
     /// accept leaves the context in use unchanged (#619).
+    ///
+    /// A command taking a new context into use (the one an authentication
+    /// created) is checked at downlink COUNT 0, and both COUNTs of the new
+    /// context start at 0 (TS 24.501 §5.4.2.2 a), §5.4.2.3). A command about
+    /// the context in use (§5.4.2.1 a), b), e.g. an algorithm change) is
+    /// checked at that context's own downlink COUNT, and its COUNTs carry on
+    /// (#663).
     fn handle_security_mode_command(
         &mut self,
         payload: &[u8],
@@ -3745,6 +3752,24 @@ impl MmOrchestrator {
             .as_ref()
             .filter(|p| p.nas_ksi() == smc.ng_ksi);
         let takes_partial = from_partial.is_some();
+        // An emergency SECURITY MODE COMMAND with ngKSI "000" and 5G-IA0/5G-EA0
+        // (TS 24.501 §5.4.2.2 a)) takes a new local context into use and
+        // deletes any existing current 5G NAS security context (§5.4.2.3), and
+        // replay protection is not applicable under 5G-IA0 (§4.4.3.2), so it is
+        // never "about the context in use" even when the active context also
+        // holds ngKSI 0 (#663).
+        let emergency_null = smc.ng_ksi.ksi == 0
+            && integ_alg == IntegrityAlgorithm::Nia0
+            && cipher_alg == CipheringAlgorithm::Nea0
+            && self.in_emergency_context();
+        // A command about the context in use names its ngKSI while it is in
+        // use. Any other takes a new context into use: the partial native one
+        // of a re-authentication, the emergency null context, or the one the
+        // first authentication wrote into `sec` (§5.4.2.3 a)).
+        let about_context_in_use = !takes_partial
+            && !emergency_null
+            && self.sec.is_active()
+            && smc.ng_ksi == self.sec.nas_ksi();
         let (mut staged, mut staged_abba) = match from_partial {
             Some(p) => (p.clone(), p.keys().abba.clone()),
             None => (self.sec.clone(), self.abba.clone()),
@@ -3780,9 +3805,20 @@ impl MmOrchestrator {
             warn!("NAS key derivation failed: {e}");
             return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
         }
-        staged.reset_counts();
-
-        let count = NasCount::new(0, sqn);
+        // TS 24.501 §5.4.2.2: the AMF resets its downlink COUNT, and protects
+        // the command with it, only for a command taking a new context into use
+        // (a), after a primary authentication) or a mapped one (b)). §5.4.2.3:
+        // only then does the UE reset its uplink COUNT. For a command about the
+        // context in use both COUNTs carry on (#663): before, they were reset
+        // and the command checked at overflow 0, so one sent above downlink
+        // COUNT 255 failed its MAC check, and the SECURITY MODE COMPLETE went
+        // out at uplink COUNT 0 while the AMF's uplink COUNT did not restart.
+        let count = if about_context_in_use {
+            staged.estimate_downlink_count(sqn)
+        } else {
+            staged.reset_counts();
+            NasCount::new(0, sqn)
+        };
         let knas_int = *staged.keys().knas_int().expect("knas_int derived above");
         if let Err(e) = verify_nas_mac(
             integ_alg,
@@ -3794,6 +3830,16 @@ impl MmOrchestrator {
             &mac,
         ) {
             warn!("SMC NAS-MAC verification failed ({e}): rejecting, context in use unchanged");
+            return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
+        }
+        // §4.4.3.2: under the context in use, a downlink COUNT is accepted at
+        // most once, so a replayed command is not accepted either (§5.4.2.5).
+        if about_context_in_use && !staged.is_acceptable_downlink_count(&count) {
+            warn!(
+                "SMC downlink NAS COUNT {} not greater than last accepted {}: replay, rejecting",
+                count.to_u32(),
+                self.sec.downlink_count().to_u32()
+            );
             return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
         }
 
@@ -8539,6 +8585,250 @@ mod tests {
             "COUNTs reset, then the COMPLETE"
         );
         assert!(sec.is_active());
+    }
+
+    /// The downlink COUNT the network protects its next message to `orch`
+    /// with: one past the last one `orch` accepted (#663).
+    fn next_downlink_count_663(orch: &MmOrchestrator) -> NasCount {
+        let mut count = *orch.security_context().downlink_count();
+        count.increment().expect("COUNT");
+        count
+    }
+
+    /// A SECURITY MODE COMMAND about `orch`'s context in use, the way the
+    /// network sends one to change its algorithms (TS 24.501 §5.4.2.1 a),
+    /// §5.4.2.2): naming the ngKSI in use, selecting NEA`enc` / NIA`int`, under
+    /// security header type 3, with its NAS-MAC computed under the KAMF in use
+    /// at the network's next downlink COUNT, which is not reset (#663).
+    fn smc_about_context_in_use_663(orch: &MmOrchestrator, enc: u8, int: u8) -> Vec<u8> {
+        let sec = orch.security_context();
+        let smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(enc, int),
+            sec.nas_ksi(),
+            replayed_caps(orch),
+        );
+        let mut inner = Vec::new();
+        smc.encode(&mut inner);
+        let knas_int = nextgsim_crypto::kdf::derive_knas_int(sec.keys().kamf().expect("KAMF"), int);
+        let count = next_downlink_count_663(orch);
+        let mac = compute_nas_mac(
+            IntegrityAlgorithm::try_from(int).expect("NIA"),
+            &knas_int,
+            &count,
+            NasDirection::Downlink,
+            count.sqn,
+            &inner,
+        );
+        let mut pdu = vec![0x7E, 0x03];
+        pdu.extend_from_slice(&mac);
+        pdu.push(count.sqn);
+        pdu.extend_from_slice(&inner);
+        pdu
+    }
+
+    /// A registered UE in 5GMM-CONNECTED accepts IDENTITY REQUESTs after the
+    /// REGISTRATION ACCEPT, each protected at the network's next downlink
+    /// COUNT, until that next downlink COUNT is `target`. It then receives, at
+    /// downlink COUNT `target`, a SECURITY MODE COMMAND about its context in
+    /// use that moves it from NEA2/NIA2 to NEA1/NIA1. Checks the command is
+    /// accepted at the context's own COUNTs, and that a replay of it is not
+    /// (#663).
+    fn security_mode_command_about_the_context_in_use_663(target: u32) {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let first = next_downlink_count_663(&orch).to_u32();
+        assert!(
+            first <= target,
+            "precondition: the network's next downlink COUNT {first} is at most {target}"
+        );
+        let mut req = Vec::new();
+        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        for _ in first..target {
+            let sqn = next_downlink_count_663(&orch).sqn;
+            let outs = orch.handle_downlink(&protect_downlink(&orch, &req, sqn));
+            assert_eq!(
+                outs,
+                vec![MmOutput::NotHandled(req.clone())],
+                "precondition"
+            );
+        }
+        let dl = next_downlink_count_663(&orch);
+        let ul = *orch.security_context().uplink_count();
+        assert_eq!(dl.to_u32(), target, "precondition: the downlink COUNT");
+        assert_ne!(ul.to_u32(), 0, "precondition: the uplink COUNT");
+        // The network's copy of the context, with the NAS keys for the new
+        // algorithms: the KAMF and both COUNTs carried on.
+        let mut network = orch.security_context().clone();
+        network
+            .derive_nas_keys(CipheringAlgorithm::Nea1, IntegrityAlgorithm::Nia1)
+            .expect("keys");
+
+        let smc = smc_about_context_in_use_663(&orch, 1, 1);
+        let outs = orch.handle_downlink(&smc);
+        let complete = first_sent_pdu(&outs).to_vec();
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "at downlink COUNT {target}: the command is accepted at the context's own \
+             downlink COUNT: {complete:02x?}"
+        );
+        let (_, plain) = opened_637(&network, &complete);
+        assert_eq!(
+            plain[2],
+            u8::from(MmMessageType::SecurityModeComplete),
+            "at downlink COUNT {target}: the SECURITY MODE COMPLETE goes out at the \
+             context's uplink COUNT {}, under the new algorithms",
+            ul.to_u32()
+        );
+        let sec = orch.security_context();
+        assert_eq!(
+            sec.downlink_count().to_u32(),
+            dl.to_u32(),
+            "at downlink COUNT {target}: the downlink COUNT is the command's"
+        );
+        assert_eq!(
+            sec.uplink_count().to_u32(),
+            ul.to_u32() + 1,
+            "at downlink COUNT {target}: the uplink COUNT carries on past the COMPLETE"
+        );
+        assert_eq!(sec.integrity_algorithm(), IntegrityAlgorithm::Nia1);
+        assert_eq!(sec.ciphering_algorithm(), CipheringAlgorithm::Nea1);
+
+        network.increment_uplink_count().expect("COUNT");
+        let outs = orch.handle_downlink(&smc);
+        let reject = first_sent_pdu(&outs).to_vec();
+        let (_, plain) = opened_637(&network, &reject);
+        assert_eq!(
+            plain[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "at downlink COUNT {target}: the replayed command is not accepted"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count().to_u32(),
+            dl.to_u32(),
+            "at downlink COUNT {target}: the replay leaves the downlink COUNT"
+        );
+    }
+
+    /// **#663**, TS 24.501 §5.4.2.2, §5.4.2.3: a SECURITY MODE COMMAND about the
+    /// context in use leaves both COUNTs running. The SECURITY MODE COMPLETE
+    /// goes out at the context's next uplink COUNT, where the AMF expects it,
+    /// and the downlink COUNT is the command's. A replay of the command is
+    /// rejected (§4.4.3.2, §5.4.2.5). Before, both COUNTs were reset: the
+    /// COMPLETE went out at uplink COUNT 0.
+    ///
+    /// REVERT-VERIFIED: with both COUNTs reset and the command checked at
+    /// (0, SQN), as before, this fails at "the SECURITY MODE COMPLETE goes out
+    /// at the context's uplink COUNT" (the MAC check of the COMPLETE); without
+    /// the replay check, at "the replayed command is not accepted".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_keeps_its_counts_663() {
+        security_mode_command_about_the_context_in_use_663(2);
+    }
+
+    /// **#663**: the same above downlink COUNT 255. The command is checked at
+    /// the downlink COUNT the UE estimates from its own (overflow 1), where the
+    /// network computed its NAS-MAC. Before, it was checked at overflow 0, so
+    /// its NAS-MAC failed and the command was rejected.
+    ///
+    /// REVERT-VERIFIED: with the command checked at (0, SQN), as before, this
+    /// fails at "the command is accepted at the context's own downlink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_above_downlink_count_255_663() {
+        security_mode_command_about_the_context_in_use_663(302);
+    }
+
+    /// **#663**, TS 24.501 §4.4.3.1: the same at the last downlink COUNT before
+    /// the SQN wraps (overflow 0, SQN 255).
+    ///
+    /// REVERT-VERIFIED: with both COUNTs reset and the command checked at
+    /// (0, SQN), as before, this fails at "the SECURITY MODE COMPLETE goes out
+    /// at the context's uplink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_at_downlink_count_255_663() {
+        security_mode_command_about_the_context_in_use_663(255);
+    }
+
+    /// **#663**, TS 24.501 §4.4.3.1: the same exactly at the SQN wrap: the
+    /// command carries SQN 0 after the UE accepted COUNT 255, so the UE must
+    /// estimate overflow 1 (COUNT 256) to verify its NAS-MAC.
+    ///
+    /// REVERT-VERIFIED: with the command checked at (0, SQN), as before, or at
+    /// the overflow of the last accepted downlink COUNT (no wrap), this fails at
+    /// "the command is accepted at the context's own downlink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_at_downlink_count_256_663() {
+        security_mode_command_about_the_context_in_use_663(256);
+    }
+
+    /// **#663**: the same one past the wrap (overflow 1, SQN 1).
+    ///
+    /// REVERT-VERIFIED: with the command checked at (0, SQN), as before, this
+    /// fails at "the command is accepted at the context's own downlink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_at_downlink_count_257_663() {
+        security_mode_command_about_the_context_in_use_663(257);
+    }
+
+    /// **#663**: the same at the second SQN wrap (overflow 2, SQN 0).
+    ///
+    /// REVERT-VERIFIED: with the command checked at (0, SQN), as before, or at
+    /// the overflow of the last accepted downlink COUNT (no wrap), this fails at
+    /// "the command is accepted at the context's own downlink COUNT".
+    #[test]
+    fn a_security_mode_command_about_the_context_in_use_at_downlink_count_512_663() {
+        security_mode_command_about_the_context_in_use_663(512);
+    }
+
+    /// **#663**, TS 24.501 §5.4.2.2 a), §5.4.2.3, §4.4.3.2: an emergency
+    /// registration whose active context has ngKSI 0 and downlink COUNT > 0
+    /// accepts a null-algorithm SECURITY MODE COMMAND (ngKSI "000", 5G-IA0 /
+    /// 5G-EA0) at COUNT 0 and restarts both COUNTs (SECURITY MODE COMPLETE goes
+    /// out at uplink COUNT 0). Before, `about_context_in_use` matched ngKSI 0,
+    /// estimated a higher downlink COUNT, and rejected the command as a replay
+    /// (cause #24).
+    #[test]
+    fn an_emergency_null_smc_with_ngksi_0_in_use_restarts_counts_663() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let mut req = Vec::new();
+        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        let sqn = next_downlink_count_663(&orch).sqn;
+        orch.handle_downlink(&protect_downlink(&orch, &req, sqn));
+        assert_eq!(orch.security_context().nas_ksi().ksi, 0, "precondition");
+        assert!(
+            orch.security_context().downlink_count().to_u32() > 0,
+            "precondition: active context has DL COUNT > 0"
+        );
+        assert!(
+            orch.security_context().uplink_count().to_u32() > 0,
+            "precondition: active context has UL COUNT > 0"
+        );
+
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        let smc = build_protected_smc(&orch, 0, 0, None); // ngKSI 0, NEA0 / NIA0, COUNT 0
+        let outs = orch.handle_downlink(&smc);
+        let resp = first_sent_pdu(&outs);
+        assert_eq!(
+            resp[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "emergency null SMC must be accepted (SHT 4): {resp:02x?}"
+        );
+        // Under NEA0, inner plain PDU starts at byte 7; SQN is byte 6.
+        assert_eq!(resp[6], 0, "SECURITY MODE COMPLETE must go out at UL SQN 0");
+        assert_eq!(
+            resp[9],
+            u8::from(MmMessageType::SecurityModeComplete),
+            "expected SecurityModeComplete, got {resp:02x?}"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count().to_u32(),
+            0,
+            "DL COUNT restarted to the emergency null SMC's 0"
+        );
+        assert_eq!(
+            orch.security_context().uplink_count().to_u32(),
+            1,
+            "UL COUNT restarted at 0 for COMPLETE, now 1"
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -13396,7 +13686,10 @@ mod tests {
         assert_eq!(pdu[1], u8::from(SecurityHeaderType::IntegrityProtected));
         orch.state_mut().switch_cm_state(CmState::Connected);
 
-        let smc = build_protected_smc(&orch, 2, 2, None);
+        // A command about the context in use, at the network's next downlink
+        // COUNT (#663). It was built at downlink COUNT 0, which the UE accepted
+        // only because it reset the COUNTs for every command.
+        let smc = smc_about_context_in_use_663(&orch, 2, 2);
         let complete = first_sent_pdu(&orch.handle_downlink(&smc)).to_vec();
         assert_eq!(complete[1], 0x04, "SECURITY MODE COMPLETE, new context");
 
