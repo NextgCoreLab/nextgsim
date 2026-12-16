@@ -31,6 +31,9 @@
 #                              names the first missing or out-of-order step.
 #   demo_artefacts DIR         where captured logs go ($DEMO_ARTEFACTS, default
 #                              /tmp/demo-artefacts).
+#   demo_sed_i [SED-OPTION...] SCRIPT FILE
+#                              sed's in-place edit with GNU and BSD (macOS) sed
+#                              alike; FILE keeps its mode.
 #
 # Logs are always captured to a file and the file is grepped. Never
 # `docker compose logs | grep -q`: under pipefail, grep -q's early exit SIGPIPEs
@@ -49,6 +52,19 @@ demo_fail() {
     printf 'DEMO CHECK FAILED: %s\n' "$*" >&2
     if [ -n "${GITHUB_ACTIONS:-}" ]; then printf '::error::%s\n' "$*" >&2; fi
     return 1
+}
+
+# demo_sed_i [SED-OPTION...] SCRIPT FILE (#654): `sed -i` takes no suffix with
+# GNU sed and requires one with BSD sed (macOS), which read the script as the
+# suffix and the file as the script. This writes the result beside FILE and
+# copies it back, so FILE keeps its inode and mode (a staged script stays
+# executable). FILE is unchanged when sed fails.
+demo_sed_i() {
+    local f="${*: -1}" tmp rc=0
+    tmp="$f.demo-sed-i.$$"
+    sed "${@:1:$#-1}" "$f" > "$tmp" && cat "$tmp" > "$f" || rc=$?
+    rm -f "$tmp"
+    return "$rc"
 }
 
 demo_seed() {

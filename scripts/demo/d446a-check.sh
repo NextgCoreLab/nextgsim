@@ -82,7 +82,7 @@ cp "$src/gnb-a.yaml" "$stage/config/gnb-n2ho-target.yaml"
 cp "$src/ue.yaml" "$stage/config/ue-n2ho.yaml"
 if [ "$mode" = off ]; then
     sed -E 's/^  enabled: true$/  enabled: false/' "$src/gnb-b.yaml" > "$stage/config/gnb.yaml"
-    sed -i -E 's/^  enabled: true$/  enabled: false/' "$stage/config/gnb-n2ho-target.yaml"
+    demo_sed_i -E 's/^  enabled: true$/  enabled: false/' "$stage/config/gnb-n2ho-target.yaml"
 elif [ "$mode" = runtime-switch ]; then
     cp "$src/gnb-b.yaml" "$stage/config/gnb.yaml"
 else

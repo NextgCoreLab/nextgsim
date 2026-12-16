@@ -20,6 +20,13 @@ set -euo pipefail
 # (dispatch 44348931667).
 while read -r v; do unset "$v"; done < <(compgen -e | grep '^D441D_' || true)
 
+# The d440a cases read the live seeds with PyYAML, as d440a-check.sh does.
+# Without it the seed loop ran over nothing and still passed (#654).
+python3 -c 'import yaml' 2>/dev/null || {
+    echo "test-harness.sh needs PyYAML for python3 ($(command -v python3)): pip3 install pyyaml" >&2
+    exit 2
+}
+
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 work="$(mktemp -d)"
@@ -131,7 +138,7 @@ git -C "$t" commit -qm init
 touch "$t/untracked.txt"          # an untracked file must survive, status unchanged
 status0="$(git -C "$t" status --porcelain)"
 
-sed -i 's/on/off/' "$t/conf.yaml"
+demo_sed_i 's/on/off/' "$t/conf.yaml"
 git -C "$t" diff > "$work/breaks.patch"
 git -C "$t" checkout -q conf.yaml
 printf 'feature: on\nother: 1\n' > "$t/conf.yaml"
@@ -209,7 +216,9 @@ grep -qx '  seed: 24' "$work/d441d/d441d/lsq/seed-24/config/gnb-n2ho-target.yaml
 mkdir -p "$work/d441d-drift/scripts/demo" "$work/d441d-drift/config"
 cp "$here"/d441d-check.sh "$here"/lib.sh "$work/d441d-drift/scripts/demo/"
 cp -r "$repo/config/demo-predictive-ho" "$work/d441d-drift/config/"
-sed -i 's/^  seed: 1$/  seed: 1\n  seed: 2/' "$work/d441d-drift/config/demo-predictive-ho/gnb-east.yaml"
+# A newline in a replacement is backslash-newline: `\n` there is GNU-only (#654).
+demo_sed_i 's/^  seed: 1$/&\
+  seed: 2/' "$work/d441d-drift/config/demo-predictive-ho/gnb-east.yaml"
 if D441D_DRY_RUN=1 NEXTGCORE_DIR="$work" DEMO_ARTEFACTS="$work/d441d-drift/out" \
     "$work/d441d-drift/scripts/demo/d441d-check.sh" lsq >"$work/d441d-dry.out" 2>&1; then
     not_ok "a config with two seed lines staged"
@@ -219,7 +228,7 @@ grep -q 'matches 2 line(s), expected 1' "$work/d441d-dry.out" \
 # Staging that changes more than the arm's keys fails the dry run's diff check.
 cp "$repo/config/demo-predictive-ho/gnb-east.yaml" "$work/d441d-drift/config/demo-predictive-ho/"
 # shellcheck disable=SC2016  # the planted line is shell text for the copied script
-sed -i 's|^    # The staged mode and seed are what the gNBs read.*|    printf "tac: 2\\n" >> "$dir/config/gnb.yaml"|' \
+demo_sed_i 's|^    # The staged mode and seed are what the gNBs read.*|    printf "tac: 2\\n" >> "$dir/config/gnb.yaml"|' \
     "$work/d441d-drift/scripts/demo/d441d-check.sh"
 grep -q '"tac: 2' "$work/d441d-drift/scripts/demo/d441d-check.sh" || not_ok "the planted staging change did not land"
 if D441D_DRY_RUN=1 NEXTGCORE_DIR="$work" DEMO_ARTEFACTS="$work/d441d-drift/out2" \
@@ -346,12 +355,12 @@ cp "$here"/d441d-check.sh "$here"/lib.sh "$work/d441d-pin/scripts/demo/"
 cp -r "$repo/config/demo-predictive-ho" "$work/d441d-pin/config/"
 cp -r "$repo/tools/d440b-model" "$work/d441d-pin/tools/"
 manifest="$work/d441d-pin/tools/d440b-model/nwdaf-trajectory-cv.manifest.json"
-sed -i "s/\"$pin\"/\"$other\"/" "$manifest"
+demo_sed_i "s/\"$pin\"/\"$other\"/" "$manifest"
 onnx_dry "$work/d441d-pin/scripts/demo/d441d-check.sh" \
     && grep -qxF "[demo] D441D onnx dry run: gnb-west and gnb-east must report the pinned model, sha256=$other" "$work/d441d-dry.out" \
     || not_ok "the pin did not follow the manifest: $(cat "$work/d441d-dry.out")"
 for bad in "${pin%????}" "$(printf '%s' "$pin" | tr 'abcdef' 'ABCDEF')" "sha256:$pin"; do
-    sed -i "s/\"sha256\": \"[^\"]*\"/\"sha256\": \"$bad\"/" "$manifest"
+    demo_sed_i "s/\"sha256\": \"[^\"]*\"/\"sha256\": \"$bad\"/" "$manifest"
     grep -qF "\"sha256\": \"$bad\"" "$manifest" || not_ok "the planted sha256 '$bad' did not land"
     if onnx_dry "$work/d441d-pin/scripts/demo/d441d-check.sh"; then not_ok "a manifest with the sha256 '$bad' staged"; fi
     grep -qF "DEMO CHECK FAILED: tools/d440b-model/nwdaf-trajectory-cv.manifest.json: no sha256 of 64 lowercase hex digits to pin the model to (read '$bad')" \
@@ -470,9 +479,13 @@ for bad in "bogus 1|usage:" "onnx 1|usage:" "ct 999|is not a live seed" \
     if err="$(d440a $args)"; then not_ok "d440a-check.sh $args passed"; fi
     case "$err" in *"$want"*) ok "d440a-check.sh $args: refused ($want)" ;; *) not_ok "d440a-check.sh $args: $err" ;; esac
 done
-# Every live seed resolves to its clock; nr-cli is the first missing thing.
-for seed in $(python3 -c "import yaml,sys; print(' '.join(str(s['seed']) for s in yaml.safe_load(open(sys.argv[1]))['seeds']))" \
-    "$repo/config/demo-ai-paging/d440a-live-seeds.yaml"); do
+# Every live seed resolves to its clock; nr-cli is the first missing thing. The
+# list is read first: in `for x in $(cmd)` a failing cmd is an empty list, not
+# an error (#654).
+live_seeds="$(python3 -c "import yaml,sys; print(' '.join(str(s['seed']) for s in yaml.safe_load(open(sys.argv[1]))['seeds']))" \
+    "$repo/config/demo-ai-paging/d440a-live-seeds.yaml")" || not_ok "reading the d440a live seeds"
+[ -n "$live_seeds" ] || not_ok "no d440a live seed"
+for seed in $live_seeds; do
     err="$(d440a ct "$seed" || true)"
     case "$err" in *"no nr-cli at /nonexistent"*) ;; *) not_ok "d440a-check.sh ct $seed: $err" ;; esac
 done
