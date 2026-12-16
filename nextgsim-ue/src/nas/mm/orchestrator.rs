@@ -4442,6 +4442,23 @@ impl MmOrchestrator {
             .unwrap_or(0);
         let hdp = security_info & ADDITIONAL_5G_SECURITY_HDP != 0;
         let rinmr = security_info & ADDITIONAL_5G_SECURITY_RINMR != 0;
+        // TS 24.501 §5.4.2.3: "When the SECURITY MODE COMMAND message includes
+        // an EAP-success message the UE handles the EAP-success message and the
+        // ABBA as described in clause 5.4.1.2.2.8" (#676). §5.4.2.2 has the AMF
+        // include one when the command takes into use the partial native
+        // context an EAP-based authentication created. An EAP message that is
+        // neither EAP-success nor EAP-failure is treated as not present
+        // (§7.7.1).
+        let eap = smc.eap_message.as_deref().and_then(|m| {
+            use nextgsim_nas::{decode_eap, EapCode};
+            match decode_eap(&mut &m[..]).map(|e| e.code()) {
+                Ok(code @ (EapCode::Success | EapCode::Failure)) => Some(code),
+                other => {
+                    warn!("SMC EAP message is neither EAP-success nor EAP-failure ({other:?}): ignored");
+                    None
+                }
+            }
+        });
 
         // 1) Bidding-down check (TS 24.501 5.4.2.3): the replayed UE
         // security capabilities must match what the UE sent
@@ -4673,6 +4690,27 @@ impl MmOrchestrator {
             return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
         }
 
+        // An EAP-failure says the EAP-based authentication that created the
+        // context the command names failed (§5.4.1.2.2.11): the UE deletes
+        // that partial native context, with its new KAUSF and KSEAF, and does
+        // not take it into use (§5.4.2.5, #676). The context in use stays.
+        // Checked after the MAC, so a forged EAP-failure deletes nothing.
+        // Before, the EAP message was not read and the context was taken into
+        // use.
+        if eap == Some(nextgsim_nas::EapCode::Failure) {
+            if takes_partial {
+                self.partial_native = None;
+            } else if !about_context_in_use && !emergency_null && !self.sec.is_active() {
+                self.sec.reset();
+            }
+            warn!(
+                "SMC carries an EAP-failure: the partial native context (ngKSI {}) is \
+                 deleted, the command rejected (TS 24.501 §5.4.1.2.2.11)",
+                smc.ng_ksi.ksi
+            );
+            return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
+        }
+
         // MAC verified: commit the staged context and activate it. A partial
         // native context taken into use replaces the previously current one
         // (TS 24.501 §4.4.2.1.1, limit b)), and its KAUSF and KSEAF become the
@@ -4692,6 +4730,23 @@ impl MmOrchestrator {
             "Security Mode Command accepted: security context activated (NEA{} / NIA{}, ngKSI {})",
             cipher_alg as u8, integ_alg as u8, smc.ng_ksi.ksi
         );
+        // EAP-success (§5.4.1.2.2.8, #676): the new KAUSF and KSEAF of the
+        // context taken into use are now the valid ones, and the EAP-based
+        // authentication is complete. They came with it from the partial native
+        // context, or were in `sec` already, and the ABBA was applied at step
+        // 4. With a command about the context in use there is no new context
+        // for it to complete.
+        if eap == Some(nextgsim_nas::EapCode::Success) {
+            if about_context_in_use {
+                info!("SMC carries an EAP-success, but takes no new context into use: ignored");
+            } else {
+                info!(
+                    "SMC carries an EAP-success: EAP-based primary authentication complete, the \
+                     KAUSF and KSEAF of ngKSI {} are the valid ones (TS 24.501 §5.4.1.2.2.8)",
+                    smc.ng_ksi.ksi
+                );
+            }
+        }
 
         // Build the Security Mode Complete
         let mut complete = SecurityModeComplete::new();
@@ -21149,5 +21204,159 @@ mod tests {
         assert_eq!(&dr[..3], &DEREG_REQUEST_HEADER, "{dr:02x?}");
         let complete = command(&mut orch, None);
         assert_eq!(complete.nas_message_container, None, "RINMR absent: none");
+    }
+
+    // ------------------------------------------------------------------
+    // #676: an EAP message in the SECURITY MODE COMMAND
+    // ------------------------------------------------------------------
+
+    /// [`smc_637`] carrying an EAP-success or EAP-failure (`code`) in its EAP
+    /// message IE (#676).
+    fn smc_with_eap_676(
+        orch: &MmOrchestrator,
+        ksi: u8,
+        sec: &NasSecurityContext,
+        abba: Option<&[u8]>,
+        code: nextgsim_nas::EapCode,
+        bad_mac: Option<[u8; 4]>,
+    ) -> Vec<u8> {
+        let mut smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(2, 2),
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            replayed_caps(orch),
+        );
+        smc.abba = abba.map(<[u8]>::to_vec);
+        smc.eap_message = Some(nextgsim_nas::encode_eap_to_vec(
+            &nextgsim_nas::Eap::Simple { code, id: 42 },
+        ));
+        let mut inner = Vec::new();
+        smc.encode(&mut inner);
+        let knas_int = nextgsim_crypto::kdf::derive_knas_int(sec.keys().kamf().expect("KAMF"), 2);
+        let mac = bad_mac.unwrap_or_else(|| {
+            compute_nas_mac(
+                IntegrityAlgorithm::Nia2,
+                &knas_int,
+                &NasCount::new(0, 0),
+                NasDirection::Downlink,
+                0,
+                &inner,
+            )
+        });
+        let mut pdu = vec![0x7E, 0x03];
+        pdu.extend_from_slice(&mac);
+        pdu.push(0);
+        pdu.extend_from_slice(&inner);
+        pdu
+    }
+
+    /// **#676**, TS 24.501 §5.4.2.3, §5.4.1.2.2.8: the AMF may skip the
+    /// AUTHENTICATION RESULT and put the EAP-success, with an ABBA, in the
+    /// SECURITY MODE COMMAND that takes the new context into use (§5.4.2.2).
+    /// After an EAP-AKA' re-authentication on a secured connection, such a
+    /// command with ABBA 0002 (the challenge's was 0001) is verified under the
+    /// KAMF that ABBA gives, and takes the new context into use: its KAUSF and
+    /// KSEAF become the valid ones.
+    ///
+    /// REVERT-VERIFIED: with the SMC's ABBA not applied, this fails at "the
+    /// command is accepted under the KAMF of ABBA 0002".
+    #[test]
+    fn an_eap_success_with_another_abba_in_a_security_mode_command_is_applied_676() {
+        use nextgsim_nas::EapCode;
+        let (mut orch, _, _, kausf, kseaf) = eap_reauthenticated_665();
+        let abba = [0x00, 0x02];
+        assert_ne!(abba, REAUTH_ABBA_637);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &abba);
+        let smc = smc_with_eap_676(&orch, 1, &new, Some(&abba), EapCode::Success, None);
+        let outs = orch.handle_downlink(&smc);
+        let complete = first_sent_pdu(&outs);
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the command is accepted under the KAMF of ABBA 0002: {complete:02x?}"
+        );
+        let sec = orch.security_context();
+        assert_eq!(sec.keys().kamf(), new.keys().kamf());
+        assert_eq!(
+            sec.keys().kausf(),
+            Some(&kausf),
+            "the new KAUSF is the valid one"
+        );
+        assert_eq!(
+            sec.keys().kseaf(),
+            Some(&kseaf),
+            "the new KSEAF is the valid one"
+        );
+        assert_eq!(sec.ng_ksi(), 1);
+        assert_eq!(orch.abba, abba.to_vec(), "the ABBA in use");
+        assert!(
+            orch.partial_native.is_none(),
+            "the partial context is in use"
+        );
+    }
+
+    /// **#676**, TS 24.501 §5.4.1.2.2.11, §5.4.2.5: a SECURITY MODE COMMAND
+    /// carrying an EAP-failure is not accepted, and the partial native context
+    /// it names is deleted. After a re-authentication on a secured connection:
+    /// - with a bad NAS-MAC (a forged EAP-failure) the command is rejected and
+    ///   the partial context stays, so a later genuine command still takes it
+    ///   into use;
+    /// - with a good NAS-MAC it is rejected with cause #24 under the context
+    ///   in use, which stays, and the partial context is gone.
+    ///
+    /// After a first EAP-AKA' authentication (the context in `sec`, not in
+    /// use), the same command leaves no context.
+    ///
+    /// Before, the EAP message was not read, and the context was taken into
+    /// use.
+    ///
+    /// REVERT-VERIFIED: with the EAP-failure ignored, this fails at
+    /// "re-authentication: rejected"; with the partial context kept, at "the
+    /// partial context is deleted".
+    #[test]
+    fn an_eap_failure_in_a_security_mode_command_deletes_the_partial_context_676() {
+        use nextgsim_nas::EapCode;
+        let (mut orch, mut old, new, _, _) = eap_reauthenticated_665();
+        let smc = smc_with_eap_676(&orch, 1, &new, None, EapCode::Failure, Some([0; 4]));
+        let outs = orch.handle_downlink(&smc);
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), "forged: rejected");
+        old.increment_uplink_count().expect("COUNT");
+        assert_eq!(
+            orch.partial_native.as_ref().map(NasSecurityContext::ng_ksi),
+            Some(1),
+            "forged: the partial context stays"
+        );
+
+        let smc = smc_with_eap_676(&orch, 1, &new, None, EapCode::Failure, None);
+        let outs = orch.handle_downlink(&smc);
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), "re-authentication: rejected");
+        assert!(
+            orch.partial_native.is_none(),
+            "re-authentication: the partial context is deleted"
+        );
+        let sec = orch.security_context();
+        assert!(sec.is_active(), "the context in use stays");
+        assert_eq!(sec.keys().kamf(), old.keys().kamf());
+        assert_eq!(sec.ng_ksi(), 0);
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let req = eap_auth_request_665(&orch, 0, &[0x00, 0x00], [0, 0, 0, 0, 0, 1]);
+        orch.handle_downlink(&req);
+        let (kausf, kseaf) = eap_aka_prime_keys_665(&orch, [0, 0, 0, 0, 0, 1]);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &[0x00, 0x00]);
+        let smc = smc_with_eap_676(&orch, 0, &new, None, EapCode::Failure, None);
+        let outs = orch.handle_downlink(&smc);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "first authentication: rejected: {pdu:02x?}"
+        );
+        assert_eq!(pdu[3], MmCause::SecurityModeRejectedUnspecified as u8);
+        assert!(!orch.security_context().is_active());
+        assert!(
+            !orch.security_context().keys().has_kamf(),
+            "first authentication: no context left"
+        );
     }
 }
