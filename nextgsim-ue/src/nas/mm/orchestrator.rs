@@ -775,6 +775,7 @@ pub struct MmOrchestrator {
     /// until the next connection, its uplink sent nowhere and never asked for.
     inferred_up: u16,
     /// When the sessions in [`Self::inferred_up`] stop waiting for their DRB.
+    /// One deadline for all of them: a later Accept restarts it (#684).
     inferred_up_until: Option<std::time::Instant>,
     /// The user-plane re-establishment backoff of each PSI (#601), indexed by PSI.
     up_backoff: [UpBackoff; 16],
@@ -2158,6 +2159,12 @@ impl MmOrchestrator {
     /// only RRC's indication confirms it and resets its backoff; one with no DRB
     /// by [`INFERRED_USER_PLANE_DRB_WAIT`] goes back down (`tick`). On a resumed
     /// connection the Accept decides: a kept DRB is never indicated.
+    ///
+    /// A later Accept restarts the wait for every session still waiting, not
+    /// only its own (#684): it starts another N2 request and RRC
+    /// reconfiguration on the connection (TS 23.502 §4.2.3.2 steps 12-13), so
+    /// the gNB is still setting up resources, and a session whose DRB never
+    /// comes costs at most one more wait.
     fn note_user_plane_inferred(&mut self, inferred: u16) {
         if !self.drbs_indicated {
             self.note_user_plane_restored(inferred);
@@ -21145,6 +21152,147 @@ mod tests {
         assert!(orch.uplink_user_plane_ready());
     }
 
+    /// **#684** (1, #643 review): the bundled order. A gNB that carries the
+    /// NAS-PDU in the RRCReconfiguration with the DRBs configures the radio
+    /// bearers, and so indicates them (TS 38.331 §5.3.5.6.5), before it
+    /// forwards the dedicatedNAS-MessageList (§5.3.5.3): PSI 1's DRB comes
+    /// before the SERVICE ACCEPT, PSI 2's (failed by the gNB) never. RRC
+    /// reported on PSI 1, so the Accept's inference leaves it alone (#605) and
+    /// only PSI 2 waits; when the wait ends PSI 1 stays up and PSI 2 goes down
+    /// with the backoff of a failed session.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with the wait's end taking every
+    /// active session down, this fails at "PSI 1 stays up".
+    #[test]
+    fn a_drb_indicated_before_the_accept_keeps_its_session_up_684() {
+        let (psi1, psi2) = (psi_bits_601(&[1]), psi_bits_601(&[2]));
+        let both = psi1 | psi2;
+        let mut orch = idle_with_sessions_643(&[1, 2]);
+        service_request_on_a_new_connection_643(&mut orch, &[1, 2]);
+
+        orch.on_user_plane_indication(1, true);
+        assert_eq!(orch.up_down & both, psi2, "PSI 1's DRB first");
+        let outs = accept_service_request_601(&mut orch, Some(0), 2);
+        assert_eq!(sent_service_request_601(&orch, &outs), None, "{outs:?}");
+        assert_eq!(orch.uplink_ready_psis() & both, both, "then the Accept");
+        assert_eq!(orch.inferred_up, psi2, "only PSI 2 waits for its DRB");
+
+        orch.up_clock_advance +=
+            INFERRED_USER_PLANE_DRB_WAIT + std::time::Duration::from_millis(50);
+        assert!(orch.tick().is_empty(), "no request at once");
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1, "PSI 1 stays up");
+        assert_eq!(orch.uplink_ready_psis() & psi2, 0, "PSI 2: no DRB, down");
+        assert_eq!(orch.up_backoff[1].failures, 0, "PSI 1 did not fail");
+        assert_eq!(orch.up_backoff[2].failures, 1, "PSI 2 backs off");
+    }
+
+    /// **#684** (2, #643 review): a DRB that comes after the wait still brings
+    /// its session up and resets its backoff, which the 2 s wait relies on. It
+    /// comes either inside the backoff, before anything is asked again, or
+    /// after the extra SERVICE REQUEST the backoff's end sent and before or
+    /// after that request's Accept. No further SERVICE REQUEST follows.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with RRC's indication not
+    /// resetting the backoff, this fails at "the DRB resets the backoff"
+    /// (inside the backoff).
+    #[test]
+    fn a_drb_after_the_wait_still_brings_its_session_up_684() {
+        let ms = std::time::Duration::from_millis;
+        let psi2 = psi_bits_601(&[2]);
+        for after_request in [false, true] {
+            let case = if after_request {
+                "after the extra SERVICE REQUEST"
+            } else {
+                "inside the backoff"
+            };
+            let mut orch = idle_with_sessions_643(&[1, 2]);
+            service_request_on_a_new_connection_643(&mut orch, &[1, 2]);
+            accept_service_request_601(&mut orch, Some(0), 2);
+            orch.on_user_plane_indication(1, true);
+            orch.up_clock_advance += INFERRED_USER_PLANE_DRB_WAIT + ms(50);
+            orch.tick();
+            assert_eq!(orch.uplink_ready_psis() & psi2, 0, "{case}: down");
+            assert_eq!(orch.up_backoff[2].failures, 1, "{case}: backing off");
+            assert!(
+                orch.uplink_pending(Some(2)).is_empty(),
+                "{case}: its uplink is held"
+            );
+            if after_request {
+                orch.up_clock_advance += ms(1050);
+                let outs = orch.tick();
+                assert_eq!(
+                    sent_service_request_601(&orch, &outs).map(|(initial, _)| initial),
+                    Some(false),
+                    "{case}: the backoff's end asks from CM-CONNECTED: {outs:?}"
+                );
+            }
+
+            orch.on_user_plane_indication(2, true);
+            assert_eq!(orch.uplink_ready_psis() & psi2, psi2, "{case}: up");
+            assert_eq!(orch.held_uplink_data_status, None, "{case}: none held");
+            assert_eq!(
+                orch.up_backoff[2].failures, 0,
+                "{case}: the DRB resets the backoff"
+            );
+            if after_request {
+                let outs = accept_service_request_601(&mut orch, Some(0), 3);
+                assert_eq!(sent_service_request_601(&orch, &outs), None, "{case}");
+            }
+            orch.up_clock_advance += INFERRED_USER_PLANE_DRB_WAIT * 3;
+            let outs = orch.tick();
+            assert_eq!(sent_service_request_601(&orch, &outs), None, "{case}");
+            assert_eq!(orch.uplink_ready_psis() & psi2, psi2, "{case}: stays up");
+            assert_eq!(orch.inferred_up, 0, "{case}: nothing waits");
+        }
+    }
+
+    /// **#684** (3, #643 review): a later Accept on the connection restarts the
+    /// wait for every session still waiting. One deadline serves them all
+    /// (`note_user_plane_inferred`). Chosen over a deadline per session: the
+    /// later Accept starts another N2 request and RRC reconfiguration on the
+    /// connection (TS 23.502 §4.2.3.2 steps 12-13), so the gNB is still setting
+    /// up resources, and a session whose DRB never comes costs at most one
+    /// more wait before it is down and asked for again.
+    /// Here PSI 1 waits from its Accept; 1.5 s later a SERVICE REQUEST from
+    /// CM-CONNECTED for PSI 2 is accepted. PSI 1 is still up past its own 2 s,
+    /// and both go down 2 s after the second Accept.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with the first deadline kept,
+    /// this fails at "the second Accept restarted PSI 1's wait".
+    #[test]
+    fn a_later_accept_restarts_the_wait_for_every_waiting_session_684() {
+        let ms = std::time::Duration::from_millis;
+        let (psi1, psi2) = (psi_bits_601(&[1]), psi_bits_601(&[2]));
+        let both = psi1 | psi2;
+        let mut orch = idle_with_sessions_643(&[1, 2]);
+        service_request_on_a_new_connection_643(&mut orch, &[1]);
+        accept_service_request_601(&mut orch, Some(0), 2);
+        assert_eq!(orch.inferred_up, psi1, "precondition: PSI 1 waits");
+        assert_eq!(orch.uplink_ready_psis() & psi2, 0, "precondition");
+
+        orch.up_clock_advance += ms(1500);
+        assert!(orch.tick().is_empty());
+        let outs = orch.uplink_pending(Some(2));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs).map(|(initial, _)| initial),
+            Some(false),
+            "a SERVICE REQUEST from CM-CONNECTED for PSI 2: {outs:?}"
+        );
+        accept_service_request_601(&mut orch, Some(0), 3);
+        assert_eq!(orch.inferred_up, both, "both wait");
+
+        orch.up_clock_advance += ms(1000);
+        orch.tick();
+        assert_eq!(
+            orch.uplink_ready_psis() & both,
+            both,
+            "the second Accept restarted PSI 1's wait"
+        );
+        orch.up_clock_advance += ms(1100);
+        orch.tick();
+        assert_eq!(orch.uplink_ready_psis() & both, 0, "no DRB came: both down");
+    }
+
     // ------------------------------------------------------------------
     // #644: the REGISTRATION ACCEPT log names what came back
     // ------------------------------------------------------------------
@@ -21155,7 +21303,8 @@ mod tests {
     /// released PSI 1's DRB on this connection first and none came back, so the
     /// Accept leaves it down (#605); otherwise PSI 1 went down with the last
     /// connection and the Accept brings it back.
-    fn registration_accepted_644(released_by_rrc: bool) -> MmOrchestrator {
+    /// Returns the orchestrator and what the REGISTRATION ACCEPT logged.
+    fn registration_accepted_644(released_by_rrc: bool) -> (MmOrchestrator, String) {
         let psi1 = psi_bits_601(&[1]);
         let mut orch = if released_by_rrc {
             let mut orch = connected_with_session_up_605();
@@ -21176,13 +21325,16 @@ mod tests {
         acc.pdu_session_reactivation_result = Some(0);
         let mut plain = Vec::new();
         acc.encode(&mut plain);
-        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        let pdu = protect_downlink(&orch, &plain, 2);
+        let logs = crate::test_support::capture_logs(|| {
+            orch.handle_downlink(&pdu);
+        });
         assert_eq!(
             orch.uplink_ready_psis() & psi1,
             if released_by_rrc { 0 } else { psi1 },
             "precondition: the behaviour, which #644 does not change"
         );
-        orch
+        (orch, logs)
     }
 
     /// **#644** (#605 review n2): what the REGISTRATION ACCEPT logs names the
@@ -21190,29 +21342,39 @@ mod tests {
     /// on this connection stays down when the Accept reports it re-established
     /// (#605), and the log said "re-established the user plane for held uplink"
     /// regardless. The handler logs `registration_accept_user_plane_report`;
-    /// the test reads it from the state the real REGISTRATION ACCEPT left.
-    /// Capturing the log itself flaked under the parallel test runner: 5 of 6
-    /// runs lost the line, and 7 of 20 even after an uncaptured warm-up run
-    /// (`tracing`'s process-global interest cache, `test_support` hazard 3).
+    /// the test reads it from the state the real REGISTRATION ACCEPT left, and
+    /// the log line itself (#684). Capturing the line flaked under the
+    /// parallel test runner until `capture_logs` kept lines another thread
+    /// registers first (`test_support` hazard 3b, #666).
     ///
     /// REVERT-VERIFIED (specs/evidence-643): with the old wording, this fails
     /// at "RRC released PSI 1".
     #[test]
     fn the_registration_accept_log_names_the_sessions_still_down_644() {
         let psi1 = psi_bits_601(&[1]);
-        let orch = registration_accepted_644(true);
+        let (orch, logs) = registration_accepted_644(true);
+        let report = orch.registration_accept_user_plane_report(psi1);
         assert_eq!(
-            orch.registration_accept_user_plane_report(psi1),
+            report,
             "re-established the user plane of 0x0000 for held uplink (0x0000 awaiting its \
              DRB); still down, released by RRC on this connection: 0x0002",
             "RRC released PSI 1"
         );
-        let orch = registration_accepted_644(false);
+        assert!(
+            logs.contains(&format!("Registration Accept {report}")),
+            "RRC released PSI 1: the line logged (#684): {logs:?}"
+        );
+        let (orch, logs) = registration_accepted_644(false);
+        let report = orch.registration_accept_user_plane_report(psi1);
         assert_eq!(
-            orch.registration_accept_user_plane_report(psi1),
+            report,
             "re-established the user plane of 0x0002 for held uplink (0x0000 awaiting its \
              DRB); still down, released by RRC on this connection: 0x0000",
             "PSI 1 brought back"
+        );
+        assert!(
+            logs.contains(&format!("Registration Accept {report}")),
+            "PSI 1 brought back: the line logged (#684): {logs:?}"
         );
 
         // On a connection RRC set up (#643): PSI 1's DRB came, PSI 2's is due.
