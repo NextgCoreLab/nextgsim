@@ -176,8 +176,9 @@ pub enum MmOutput {
     /// integrity-protected SERVICE REJECT (TS 24.501 §5.5.1.3.4 a),
     /// §5.6.1.4.1 a), §5.6.1.5 a)).
     ///
-    /// The UE must locally release every session that is active on the UE and
-    /// **not** set in `status`. The diff is not computed in this orchestrator
+    /// The UE must locally release every session that is in neither PDU
+    /// SESSION INACTIVE nor PDU SESSION ACTIVE PENDING on the UE and **not**
+    /// set in `status` (#629). The diff is not computed in this orchestrator
     /// because session state lives in the SM orchestrator; the caller hands
     /// both fields to
     /// [`crate::nas::sm::SmOrchestrator::reconcile_pdu_session_status`], which
@@ -3066,8 +3067,9 @@ impl MmOrchestrator {
             ));
         }
         // TS 24.501 §5.5.1.3.4 a): on a Registration Accept carrying a PDU
-        // session status IE the UE locally releases the sessions that are
-        // active on the UE but indicated as inactive by the network. Emitted BEFORE
+        // session status IE the UE locally releases the sessions that are in
+        // neither PDU SESSION INACTIVE nor PDU SESSION ACTIVE PENDING on the UE
+        // but indicated as inactive by the network. Emitted BEFORE
         // RegistrationSucceeded so the caller reconciles away the stale sessions
         // before that arm establishes the configured default ones -- otherwise
         // the establish gate (`active_sessions().is_empty()`) still sees the
@@ -5495,8 +5497,9 @@ impl MmOrchestrator {
         self.state.switch_cm_state(CmState::Connected);
 
         // TS 24.501 §5.6.1.4.1 a): the UE shall locally release every PDU
-        // session that is active on the UE but indicated as inactive in the
-        // PDU session status IE. Before this the handler took no message bytes
+        // session that is in neither PDU SESSION INACTIVE nor PDU SESSION
+        // ACTIVE PENDING on the UE but indicated as inactive in the PDU
+        // session status IE. Before this the handler took no message bytes
         // at all, so the decoded IE was discarded and a session the network had
         // released stayed up on the UE with a live TUN device, black-holing
         // whatever was written to it.

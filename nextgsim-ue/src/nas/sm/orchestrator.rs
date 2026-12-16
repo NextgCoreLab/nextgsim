@@ -111,6 +111,19 @@ pub enum PsState {
     InactivePending,
 }
 
+impl PsState {
+    /// The state's name in TS 24.501 §6.1.3.2.1, for log lines.
+    pub fn spec_name(self) -> &'static str {
+        match self {
+            PsState::Inactive => "PDU SESSION INACTIVE",
+            PsState::ActivePending => "PDU SESSION ACTIVE PENDING",
+            PsState::Active => "PDU SESSION ACTIVE",
+            PsState::ModificationPending => "PDU SESSION MODIFICATION PENDING",
+            PsState::InactivePending => "PDU SESSION INACTIVE PENDING",
+        }
+    }
+}
+
 /// The 5GMM message that carried a PDU session status IE. Each has its own
 /// clause for the UE's local release (#645), which
 /// [`SmOrchestrator::reconcile_pdu_session_status`] names in its log lines.
@@ -1297,7 +1310,8 @@ impl SmOrchestrator {
             }
             warn!(
                 "{message} PDU session status IE marks PSI {psi} inactive while it is \
-                 {state:?} on the UE: releasing locally (TS 24.501 {clause})"
+                 {} on the UE: releasing locally (TS 24.501 {clause})",
+                state.spec_name()
             );
             let session = self.take_session(psi);
             // Abort any in-flight procedure for this PSI so its PTI is
@@ -3992,6 +4006,10 @@ mod tests {
             orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT),
             vec![SmOutput::SessionReleased { psi }]
         );
+        assert!(
+            !orch.held_retransmissions.contains_key(&mod_pti),
+            "the release drops the hold (#673)"
+        );
 
         let est_pti = unwrap_ul(first_sent_pdu(&orch.start_establishment(test_params()))).1[2];
         assert_eq!(est_pti, mod_pti, "precondition: the PTI is used again");
@@ -4000,7 +4018,6 @@ mod tests {
             vec![],
             "on the connection the new request is not sent again"
         );
-        assert!(orch.held_retransmissions.is_empty());
     }
 
     /// #645 (m3): the log lines name the message that carried the IE and its
@@ -4043,7 +4060,13 @@ mod tests {
             ),
         ] {
             let logs = capture(message);
-            for (psi, what) in [(1, "releasing locally"), (2, "kept")] {
+            for (psi, what) in [
+                (
+                    1,
+                    "while it is PDU SESSION ACTIVE on the UE: releasing locally",
+                ),
+                (2, "(PDU SESSION ACTIVE PENDING): kept"),
+            ] {
                 let line = line_for(&logs, psi)
                     .unwrap_or_else(|| panic!("{name}: no line for PSI {psi} in {logs}"));
                 assert!(
@@ -4052,6 +4075,28 @@ mod tests {
                 );
             }
             assert!(!logs.contains("§5.6.1.4.2"), "{logs}");
+        }
+    }
+
+    /// **#673** (3): the release line names the session's state as TS 24.501
+    /// §6.1.3.2.1 does, as the line for a kept session already did, not by
+    /// its Rust name ("ModificationPending").
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with `{state:?}` back in the
+    /// line, the #645 log test fails at PSI 1.
+    #[test]
+    fn the_5gsm_state_names_are_the_spec_names_673() {
+        for (state, name) in [
+            (PsState::Inactive, "PDU SESSION INACTIVE"),
+            (PsState::ActivePending, "PDU SESSION ACTIVE PENDING"),
+            (PsState::Active, "PDU SESSION ACTIVE"),
+            (
+                PsState::ModificationPending,
+                "PDU SESSION MODIFICATION PENDING",
+            ),
+            (PsState::InactivePending, "PDU SESSION INACTIVE PENDING"),
+        ] {
+            assert_eq!(state.spec_name(), name, "{state:?}");
         }
     }
 

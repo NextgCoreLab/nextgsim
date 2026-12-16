@@ -1528,8 +1528,9 @@ async fn process_mm_outputs(
             }
             MmOutput::NetworkPduSessionStatus { status, message } => {
                 // TS 24.501 §5.5.1.3.4 a) / §5.6.1.4.1 a) / §5.6.1.5 a): the
-                // network's PDU session status IE decides which UE-active
-                // sessions must be released locally. The SM orchestrator owns
+                // network's PDU session status IE decides which sessions in
+                // neither PDU SESSION INACTIVE nor PDU SESSION ACTIVE PENDING
+                // on the UE must be released locally. The SM orchestrator owns
                 // the session state, so it computes the diff and returns a
                 // SessionReleased per casualty, which the normal SM output path
                 // turns into a TUN teardown.
