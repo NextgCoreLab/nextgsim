@@ -4563,8 +4563,7 @@ impl MmOrchestrator {
         // Before, it was staged from the context in `sec`, which then took the
         // ngKSI it named. The exception is the emergency command of §5.4.2.2
         // and §5.4.2.3 (`emergency_null` above), for which the UE takes a
-        // context of its own into use; with null algorithms, the one in `sec`
-        // serves.
+        // context of its own into use (below).
         if !takes_partial && smc.ng_ksi != self.sec.nas_ksi() && !emergency_null {
             warn!(
                 "SMC names ngKSI {} ({:?}), which the UE does not hold (in `sec`: {}, partial \
@@ -4578,6 +4577,28 @@ impl MmOrchestrator {
         }
         let (mut staged, mut staged_abba) = match from_partial {
             Some(p) => (p.clone(), p.keys().abba.clone()),
+            // TS 24.501 §5.4.2.3: on the emergency command "the UE shall locally
+            // derive and take in use 5G NAS security context" and "shall delete
+            // existing current 5G NAS security context" (#677). The local
+            // context needs no K_AMF: 5G-IA0 and 5G-EA0 use no key. It gets an
+            // all-zero placeholder, so the NAS key plumbing has keys to hold;
+            // nothing is protected with them, and a 5G-IA0 context is never
+            // written to the state file (`SecurityContextSnapshot::capture`).
+            // The valid KAUSF and KSEAF are kept: they are not part of the NAS
+            // security context (Annex C.1 stores them apart). Before, the
+            // context in `sec` was staged, and a UE without a K_AMF (an
+            // unauthenticated emergency registration) rejected the command.
+            None if emergency_null => {
+                let mut local = NasSecurityContext::new_3gpp();
+                local.keys_mut().set_kamf(&[0u8; 32]);
+                if let Some(kausf) = self.sec.keys().kausf().copied() {
+                    local.keys_mut().set_kausf(&kausf);
+                }
+                if let Some(kseaf) = self.sec.keys().kseaf().copied() {
+                    local.keys_mut().set_kseaf(&kseaf);
+                }
+                (local, self.abba.clone())
+            }
             None => (self.sec.clone(), self.abba.clone()),
         };
 
@@ -4589,8 +4610,9 @@ impl MmOrchestrator {
         }
 
         // 4) If the SMC signals a (different) ABBA, re-derive KAMF with it
-        // (TS 33.501 Annex A.7: ABBA is a KAMF derivation input)
-        if let Some(ref abba) = smc.abba {
+        // (TS 33.501 Annex A.7: ABBA is a KAMF derivation input). Not for the
+        // locally derived emergency context, which has no K_AMF to re-derive.
+        if let Some(abba) = smc.abba.as_ref().filter(|_| !emergency_null) {
             if *abba != staged_abba {
                 let Some(kseaf) = staged.keys().kseaf().copied() else {
                     warn!("SMC carries new ABBA but no KSEAF stored");
@@ -4681,7 +4703,11 @@ impl MmOrchestrator {
         }
         // §4.4.3.2: under the context in use, a downlink COUNT is accepted at
         // most once, so a replayed command is not accepted either (§5.4.2.5).
-        if about_context_in_use && !staged.is_acceptable_downlink_count(&count) {
+        // "Replay protection is not applicable when 5G-IA0 is used" (#677).
+        if about_context_in_use
+            && integ_alg != IntegrityAlgorithm::Nia0
+            && !staged.is_acceptable_downlink_count(&count)
+        {
             warn!(
                 "SMC downlink NAS COUNT {} not greater than last accepted {}: replay, rejecting",
                 count.to_u32(),
@@ -6445,7 +6471,13 @@ impl MmOrchestrator {
         // TS 24.501 4.4.3.1 / 4.4.4.2: after a successful integrity check the
         // estimated downlink NAS COUNT must be strictly greater than the last
         // accepted one; a replayed or non-monotonic COUNT is discarded.
-        if !self.sec.is_acceptable_downlink_count(&count) {
+        // §4.4.3.2: "Replay protection is not applicable when 5G-IA0 is used"
+        // (#677): with no integrity check a COUNT proves nothing. Before, a
+        // message repeated under 5G-IA0 (e.g. a retransmission at the same
+        // SQN) was discarded.
+        if self.sec.integrity_algorithm() != IntegrityAlgorithm::Nia0
+            && !self.sec.is_acceptable_downlink_count(&count)
+        {
             warn!(
                 "Downlink NAS COUNT {} not greater than last accepted {}: replay / non-monotonic, discarded",
                 count.to_u32(),
@@ -21357,6 +21389,160 @@ mod tests {
         assert!(
             !orch.security_context().keys().has_kamf(),
             "first authentication: no context left"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // #677: the emergency null SECURITY MODE COMMAND, 5G-IA0 replay
+    // ------------------------------------------------------------------
+
+    /// An emergency SECURITY MODE COMMAND (TS 24.501 §5.4.2.2 a)): ngKSI
+    /// "000", 5G-EA0 / 5G-IA0, under security header type 3 at downlink SQN
+    /// `sqn`, with the Additional 5G security information octet `info` and
+    /// the ABBA `abba` when given. 5G-IA0 has no MAC: the field is zero
+    /// (#677).
+    fn emergency_null_smc_677(
+        orch: &MmOrchestrator,
+        sqn: u8,
+        info: Option<u8>,
+        abba: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(0, 0),
+            NasKeySetIdentifier::new(SecurityContextType::Native, 0),
+            replayed_caps(orch),
+        );
+        smc.additional_5g_security_information = info.map(|i| vec![i]);
+        smc.abba = abba.map(<[u8]>::to_vec);
+        let mut pdu = vec![0x7E, 0x03, 0, 0, 0, 0, sqn];
+        smc.encode(&mut pdu);
+        pdu
+    }
+
+    /// **#677**, TS 24.501 §5.4.2.3: on an emergency SECURITY MODE COMMAND
+    /// "the UE shall locally derive and take in use 5G NAS security context",
+    /// and delete the current one. An unauthenticated emergency registration
+    /// has no K_AMF, and still takes the null context into use: the SECURITY
+    /// MODE COMPLETE goes out under security header type 4 at uplink COUNT 0,
+    /// with the REGISTRATION REQUEST, sent without a context, in it. HDP and
+    /// an ABBA in that command are ignored: no key is derived for 5G-IA0. The context is
+    /// never written to the state file. On a registered UE the same command
+    /// replaces the context in use: its K_AMF is gone, the valid KAUSF stays.
+    /// Before, the context in `sec` was staged, and with no K_AMF the command
+    /// was rejected.
+    ///
+    /// REVERT-VERIFIED: with the context in `sec` staged, this fails at "no
+    /// K_AMF: accepted"; with HDP or the ABBA not ignored for the null
+    /// command, at the same place; with a 5G-IA0 context stored, at "never
+    /// stored"; with the KAUSF not carried over, at "the valid KAUSF stays".
+    #[test]
+    fn an_emergency_null_smc_takes_a_locally_derived_context_into_use_677() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        assert!(!orch.security_context().keys().has_kamf(), "precondition");
+        let smc = emergency_null_smc_677(
+            &orch,
+            0,
+            Some(ADDITIONAL_5G_SECURITY_HDP | ADDITIONAL_5G_SECURITY_RINMR),
+            Some(&[0x00, 0x01]),
+        );
+        let outs = orch.handle_downlink(&smc);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "no K_AMF: accepted: {pdu:02x?}"
+        );
+        assert_eq!(pdu[6], 0, "at uplink COUNT 0");
+        // 5G-EA0: the message is in clear after the header.
+        assert_eq!(pdu[9], u8::from(MmMessageType::SecurityModeComplete));
+        let complete = SecurityModeComplete::decode(&mut &pdu[10..]).expect("COMPLETE");
+        assert_eq!(
+            complete.nas_message_container, orch.last_registration_request,
+            "the REGISTRATION REQUEST sent without a context"
+        );
+        let sec = orch.security_context();
+        assert!(sec.is_active());
+        assert_eq!(sec.integrity_algorithm(), IntegrityAlgorithm::Nia0);
+        assert_eq!(sec.ciphering_algorithm(), CipheringAlgorithm::Nea0);
+        assert_eq!(sec.ng_ksi(), 0);
+        assert!(
+            orch.state_snapshot().security.is_none(),
+            "a 5G-IA0 context is never stored"
+        );
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        let old = orch.security_context().clone();
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        let outs = orch.handle_downlink(&emergency_null_smc_677(&orch, 0, None, None));
+        assert_eq!(
+            first_sent_pdu(&outs)[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "registered: accepted"
+        );
+        let sec = orch.security_context();
+        assert_ne!(
+            sec.keys().kamf(),
+            old.keys().kamf(),
+            "the context in use is deleted"
+        );
+        assert_eq!(
+            sec.keys().kausf(),
+            old.keys().kausf(),
+            "the valid KAUSF stays"
+        );
+        assert_eq!(sec.integrity_algorithm(), IntegrityAlgorithm::Nia0);
+    }
+
+    /// **#677**, TS 24.501 §4.4.3.2: "Replay protection is not applicable when
+    /// 5G-IA0 is used". Under the emergency null context a downlink message
+    /// repeated at the same SQN is processed again, and so is a SECURITY MODE
+    /// COMMAND about the context in use at a COUNT already seen. Under any
+    /// other algorithm the replay is still discarded
+    /// (`test_duplicate_downlink_pdu_replay_rejected`). Before, the COUNT
+    /// check ran whatever the algorithm.
+    ///
+    /// REVERT-VERIFIED: with the downlink COUNT check under 5G-IA0, this
+    /// fails at "the repeat is processed"; with the SECURITY MODE COMMAND's,
+    /// at "a command at a COUNT already seen is accepted".
+    #[test]
+    fn replay_protection_is_not_applied_under_5g_ia0_677() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        orch.handle_downlink(&emergency_null_smc_677(&orch, 0, None, None));
+        assert_eq!(
+            orch.security_context().integrity_algorithm(),
+            IntegrityAlgorithm::Nia0,
+            "precondition"
+        );
+        let mut req = Vec::new();
+        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        let pdu = protect_downlink(&orch, &req, 1);
+        let outs = orch.handle_downlink(&pdu);
+        assert!(
+            matches!(&outs[..], [MmOutput::NotHandled(_)]),
+            "first: handed on: {outs:?}"
+        );
+        let outs = orch.handle_downlink(&pdu);
+        assert!(
+            matches!(&outs[..], [MmOutput::NotHandled(_)]),
+            "the repeat is processed: {outs:?}"
+        );
+
+        // NEA2 / NIA0 about the null context in use, at SQN 1 again.
+        let mut smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(2, 0),
+            NasKeySetIdentifier::new(SecurityContextType::Native, 0),
+            replayed_caps(&orch),
+        );
+        smc.imeisv_request = None;
+        let mut pdu = vec![0x7E, 0x03, 0, 0, 0, 0, 1];
+        smc.encode(&mut pdu);
+        let outs = orch.handle_downlink(&pdu);
+        assert_eq!(
+            first_sent_pdu(&outs)[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "a command at a COUNT already seen is accepted"
         );
     }
 }

@@ -97,7 +97,11 @@ impl SecurityContextSnapshot {
     /// GUTI-first branch believing it has a native context and then fail every
     /// integrity check.
     pub fn capture(sec: &NasSecurityContext) -> Option<Self> {
-        if !sec.is_active() {
+        // A 5G-IA0 context is the emergency one the UE derived locally, with
+        // no K_AMF of an authentication (TS 24.501 §5.4.2.3). It is not a "full
+        // native 5G NAS security context" (Annex C.1 d)), and its K_AMF is a
+        // placeholder: never stored (#677).
+        if !sec.is_active() || sec.integrity_algorithm() == IntegrityAlgorithm::Nia0 {
             return None;
         }
         let keys = sec.keys();
@@ -485,7 +489,12 @@ mod tests {
     }
 
     /// An inactive context is not captured. Capturing one would write a file
-    /// that makes the next start claim a native context it cannot use.
+    /// that makes the next start claim a native context it cannot use. Nor is
+    /// a 5G-IA0 one: the emergency context the UE derived locally, whose K_AMF
+    /// is a placeholder (TS 24.501 §5.4.2.3, Annex C.1 d), #677).
+    ///
+    /// REVERT-VERIFIED: with a 5G-IA0 context captured, this fails at "5G-IA0:
+    /// not captured".
     #[test]
     fn only_an_active_context_is_captured() {
         let inactive = NasSecurityContext::new_3gpp();
@@ -495,7 +504,14 @@ mod tests {
         let mut active = NasSecurityContext::new_3gpp();
         active.keys_mut().set_kamf(&[0x01; 32]);
         active.activate();
+        active.set_algorithms(CipheringAlgorithm::Nea2, IntegrityAlgorithm::Nia2);
         assert!(SecurityContextSnapshot::capture(&active).is_some());
+
+        active.set_algorithms(CipheringAlgorithm::Nea0, IntegrityAlgorithm::Nia0);
+        assert!(
+            SecurityContextSnapshot::capture(&active).is_none(),
+            "5G-IA0: not captured"
+        );
     }
 
     /// A missing file is a first run, not a failure; a file that exists and
