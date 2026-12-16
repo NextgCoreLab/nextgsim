@@ -829,6 +829,23 @@ impl UeApp {
                             info!("RRC connection resumed");
                             orch.on_rrc_connection_resumed();
                         }
+                        NasMessage::RrcConnectionFallback => {
+                            // TS 24.501 §5.3.1.2 (#669): 5GMM-IDLE, then the
+                            // message the RRCSetupComplete carries.
+                            warn!("Fallback of the RRC connection");
+                            let outs = orch.on_rrc_connection_fallback();
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
+                        }
                         NasMessage::RrcConnectionRelease
                         | NasMessage::RrcConnectionSuspended
                         | NasMessage::RadioLinkFailure => {

@@ -343,6 +343,11 @@ pub enum NasMessage {
     },
     /// RRC connection setup complete (from RRC)
     RrcConnectionSetup,
+    /// Fallback of the RRC connection (from RRC, TS 38.331 §5.3.3.4, #669): the
+    /// network answered a re-establishment or a resume with an RRCSetup. The NAS
+    /// enters 5GMM-IDLE and answers with the NAS message the RRCSetupComplete
+    /// carries (TS 24.501 §5.3.1.2), or with a local release.
+    RrcConnectionFallback,
     /// RRC connection release (from RRC)
     RrcConnectionRelease,
     /// The RRC connection was suspended to RRC_INACTIVE (from RRC, TS 38.331

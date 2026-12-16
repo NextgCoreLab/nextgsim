@@ -581,6 +581,12 @@ pub struct RrcTask {
     /// procedure module, so this field is its home; see
     /// [`Self::apply_broadcast_t300`].
     t300_duration_ms: u64,
+    /// Deadline for the NAS message of the RRCSetupComplete after a fallback
+    /// (#669, TS 38.331 §5.3.3.4): `Some` from an RRCSetup that answered a
+    /// re-establishment or a resume until the NAS answers its fallback
+    /// indication. The Complete waits for the message (TS 24.501 §5.3.1.2); on
+    /// expiry the connection is released locally, as if it had never been set up.
+    fallback_nas_deadline: Option<tokio::time::Instant>,
     /// Cells whose system information came from a real BCCH broadcast, so the
     /// simulated fallback must not overwrite it with the UE's own assumptions.
     cells_with_broadcast_si: std::collections::HashSet<i32>,
@@ -841,6 +847,7 @@ impl RrcTask {
             rrc_setup_transaction_id: None,
             t300_deadline: None,
             t300_duration_ms: T300_DEFAULT_MS,
+            fallback_nas_deadline: None,
             cells_with_broadcast_si: std::collections::HashSet::new(),
             cells_with_broadcast_sib1: std::collections::HashSet::new(),
             broadcast_log: BroadcastLog::default(),
@@ -3090,10 +3097,8 @@ impl RrcTask {
                     "Received RRC Setup from cell {} (tid {})",
                     cell_id, setup.rrc_transaction_id
                 );
-                // If a re-establishment was in progress, this is the fallback path
-                if self.reestablishment_proc.is_in_progress() {
-                    self.reestablishment_proc.on_rrc_setup_fallback();
-                }
+                // A fallback when it answers a re-establishment or a resume
+                // (§5.3.3.4, #669): `handle_rrc_setup` tells them apart.
                 self.handle_rrc_setup(cell_id, Some(&setup)).await;
             }
             Ok(DlCcchMessage::RrcReject) => {
@@ -3119,9 +3124,6 @@ impl RrcTask {
                          ({}); treating it as the peer's RRCSetup fallback framing",
                         cell_id, e
                     );
-                    if self.reestablishment_proc.is_in_progress() {
-                        self.reestablishment_proc.on_rrc_setup_fallback();
-                    }
                     self.handle_rrc_setup(cell_id, None).await;
                 } else {
                     debug!("Undecodable DL-CCCH message from cell {}: {}", cell_id, e);
@@ -3456,9 +3458,31 @@ impl RrcTask {
     /// framing, which is tolerated (warn + legacy behaviour) so the matched sim
     /// stays default-safe -- no config flag.
     async fn handle_rrc_setup(&mut self, cell_id: i32, setup: Option<&RrcSetupData>) {
+        // TS 38.331 §5.3.3.4: an RRCSetup answers an RRCSetupRequest, or it is
+        // the fallback of an RRCReestablishmentRequest or an RRCResumeRequest
+        // (§5.3.13.7, #669). Checked before anything is applied: an RRCSetup
+        // that answers none of them, in RRC_CONNECTED or in RRC_INACTIVE with
+        // no resume in flight, is ignored, not half-applied.
+        let reestablishing = self.reestablishment_proc.is_in_progress();
+        let resuming = self.resume_proc.is_in_progress();
+        let state = self.state_machine.state();
+        let answers_something = match state {
+            RrcState::Idle => true,
+            RrcState::Inactive => resuming,
+            RrcState::Connected => false,
+        };
+        if !answers_something {
+            warn!("RRCSetup in {state} answers no request of this UE: ignored");
+            return;
+        }
+        let fallback = reestablishing || resuming;
+
         // RRCSetup received: stop the T300 establishment guard (TS 38.331
         // §5.3.3.4) before applying the configuration.
         self.stop_t300();
+        if fallback {
+            self.discard_context_for_setup_fallback(reestablishing, resuming);
+        }
 
         // Wave-6 C2: per TS 38.331 §5.3.3.4 the UE shall apply the
         // radioBearerConfig (SRB1 establishment, §5.3.5.6.3) and the
@@ -3504,6 +3528,30 @@ impl RrcTask {
         // was for: the next connection's SRB1 starts afresh (#348 run).
         self.srb1_suspended_for_reestablishment = false;
 
+        if fallback {
+            // §5.3.3.4: "indicate to upper layers fallback of the RRC
+            // connection". The NAS enters 5GMM-IDLE and answers with the message
+            // the RRCSetupComplete carries (TS 24.501 §5.3.1.2), which
+            // `handle_uplink_nas_delivery` puts in it.
+            self.fallback_nas_deadline =
+                Some(tokio::time::Instant::now() + Duration::from_millis(self.t300_duration_ms));
+            if let Err(e) = self
+                .task_base
+                .nas_tx
+                .send(NasMessage::RrcConnectionFallback)
+                .await
+            {
+                error!("Failed to indicate the fallback to NAS: {}", e);
+            }
+            return;
+        }
+        self.fallback_nas_deadline = None;
+        self.complete_rrc_setup().await;
+    }
+
+    /// Send the RRCSetupComplete with the initial NAS message and tell the NAS
+    /// the connection is set up.
+    async fn complete_rrc_setup(&mut self) {
         // Send RRC Setup Complete with initial NAS
         self.send_rrc_setup_complete().await;
 
@@ -3515,6 +3563,42 @@ impl RrcTask {
             .await
         {
             error!("Failed to notify NAS of RRC setup: {}", e);
+        }
+    }
+
+    /// TS 38.331 §5.3.3.4 (#669), for an RRCSetup that answers a
+    /// re-establishment or a resume: the procedure ends, the UE "discard[s] any
+    /// stored UE Inactive AS context and suspendConfig" and "any current AS
+    /// security context", and an RRC_INACTIVE UE leaves it (the setup then
+    /// moves it to RRC_CONNECTED from RRC_IDLE, as for any new connection).
+    ///
+    /// The NAS message a resume was carrying goes too: the NAS proceeds with its
+    /// procedure on the fallback indication (TS 24.501 §5.3.1.2) and sends the
+    /// message again, for this new connection.
+    fn discard_context_for_setup_fallback(&mut self, reestablishing: bool, resuming: bool) {
+        info!(
+            "RRCSetup answers the {}: fallback of the RRC connection (TS 38.331 §5.3.3.4)",
+            if reestablishing {
+                "re-establishment"
+            } else {
+                "resume"
+            }
+        );
+        if reestablishing {
+            self.reestablishment_proc.on_rrc_setup_fallback();
+        }
+        if resuming {
+            self.resume_proc.on_setup_fallback();
+        }
+        self.inactive = None;
+        self.suspended_in_cell_identity = None;
+        self.as_security = None;
+        self.inactive_as_security = None;
+        self.initial_nas_pdu = None;
+        if self.state_machine.state() == RrcState::Inactive {
+            if let Err(e) = self.state_machine.on_rrc_release() {
+                warn!("Could not leave RRC_INACTIVE for the fallback: {e}");
+            }
         }
     }
 
@@ -5238,6 +5322,15 @@ impl RrcTask {
     /// (`RrcMessage::UplinkNasDelivery`) also driven directly by the
     /// in-process strict-peer harness (`tests/src/rrc_handshake.rs`, Wave-6 C3).
     pub async fn handle_uplink_nas_delivery(&mut self, pdu_id: u32, pdu: OctetString) {
+        // The NAS answer to a fallback indication (#669, TS 24.501 §5.3.1.2):
+        // the RRCSetupComplete was waiting for it (TS 38.331 §5.3.3.4).
+        if self.fallback_nas_deadline.is_some() && self.state_machine.state() == RrcState::Connected
+        {
+            self.fallback_nas_deadline = None;
+            self.initial_nas_pdu = Some(pdu);
+            self.complete_rrc_setup().await;
+            return;
+        }
         // If not connected, this is initial NAS - start connection establishment
         if self.state_machine.state() == RrcState::Idle {
             self.initial_nas_pdu = Some(pdu.clone());
@@ -5426,6 +5519,21 @@ impl RrcTask {
     /// wait real seconds for a 1000 ms guard would be a slow test that still could not
     /// say which timer fired.
     pub async fn check_guard_timers(&mut self) {
+        // #669: the NAS never answered the fallback indication, so the
+        // RRCSetupComplete has nothing to carry. The connection is released
+        // locally and the NAS told the establishment failed.
+        if self
+            .fallback_nas_deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            warn!(
+                "No NAS message for the RRCSetupComplete after the fallback: the connection \
+                 is released locally"
+            );
+            self.handle_local_release_connection(false).await;
+            self.handle_establishment_failure().await;
+        }
+
         // T319: the network never answered the RRCResumeRequest.
         if self.resume_proc.t319_expired() {
             warn!("T319 expired: the resume was not answered (TS 38.331 §5.3.13.5)");
@@ -5792,6 +5900,8 @@ impl RrcTask {
         // in flight (TS 38.331 §5.3.3.2 stops T300 on abort by upper layers) so
         // the guard can't fire a spurious expiry after the attempt is dropped.
         self.stop_t300();
+        // So does a fallback's wait for the NAS message (#669).
+        self.fallback_nas_deadline = None;
 
         // Transition to idle
         let _ = self.state_machine.on_rrc_release();
@@ -7658,6 +7768,260 @@ mod tests {
                     Ok((8, 5, vec![1], true, vec![]))
                 ]
             );
+        });
+    }
+
+    /// An RRCSetup at tid 2, as a gNB that cannot re-establish or resume the UE
+    /// answers (TS 38.331 §5.3.3.4, #669).
+    fn fallback_setup_669() -> OctetString {
+        use nextgsim_rrc::procedures::rrc_setup::{encode_rrc_setup, srb1_rrc_setup_params};
+        OctetString::from_slice(
+            &encode_rrc_setup(&srb1_rrc_setup_params(2).expect("setup params"))
+                .expect("encode RRCSetup"),
+        )
+    }
+
+    /// What the RRC task told the NAS about the connection, the #603 names plus
+    /// "fallback" and "failure" (#669).
+    fn connection_notifications_669(
+        rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                TaskMessage::Message(NasMessage::RrcConnectionSetup) => out.push("setup"),
+                TaskMessage::Message(NasMessage::RrcConnectionFallback) => out.push("fallback"),
+                TaskMessage::Message(NasMessage::RrcConnectionRelease) => out.push("release"),
+                TaskMessage::Message(NasMessage::RrcConnectionResumed) => out.push("resumed"),
+                TaskMessage::Message(NasMessage::RrcEstablishmentFailure) => out.push("failure"),
+                TaskMessage::Message(NasMessage::RadioLinkFailure) => out.push("rlf"),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The RRCSetupComplete the UE sent, decoded: its tid and its NAS message.
+    fn sent_setup_complete_669(
+        rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) -> Option<(u8, Vec<u8>)> {
+        use nextgsim_rrc::procedures::rrc_setup::decode_rrc_setup_complete;
+        while let Some((channel, pdu)) = next_uplink_rrc_opt(rx) {
+            if channel != RrcChannel::UlDcch {
+                continue;
+            }
+            if let Ok(complete) = decode_rrc_setup_complete(pdu.data()) {
+                return Some((complete.rrc_transaction_id, complete.dedicated_nas_message));
+            }
+        }
+        None
+    }
+
+    /// A UE whose re-establishment request went out on cell 2 after a radio link
+    /// failure on cell 1 (as `a_reestablishment_goes_to_the_cell_selected_after_the_failure`).
+    async fn reestablishing_669(
+        task: &mut RrcTask,
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) {
+        connected_with_broadcast_timers(task, rls_rx, 1, 1, 2000).await;
+        task.handle_radio_link_failure(RlfCause::SignalLostToConnectedCell)
+            .await;
+        task.handle_signal_changed(1, i32::MIN).await;
+        task.handle_signal_changed(2, -60).await;
+        task.handle_downlink_rrc(
+            2,
+            RrcChannel::BcchDlSch,
+            OctetString::from_slice(&sib1_with_nci(0x20)),
+        )
+        .await;
+        task.force_cell_selection_now();
+        task.perform_cycle().await;
+        assert!(
+            task.reestablishment_proc.t301_remaining().is_some(),
+            "precondition: T301"
+        );
+        while nas_rx.try_recv().is_ok() {}
+        while rls_rx.try_recv().is_ok() {}
+    }
+
+    /// **#669**, TS 38.331 §5.3.3.4: an RRCSetup answering a re-establishment is
+    /// a fallback. The re-establishment ends, the AS security context goes, and
+    /// the NAS gets a fallback indication, not a setup. The RRCSetupComplete
+    /// waits for the NAS message the NAS answers with (TS 24.501 §5.3.1.2), then
+    /// goes with it and the setup's tid, and only then is the NAS told the
+    /// connection is set up.
+    ///
+    /// Before, the NAS was told `RrcConnectionSetup` and stayed CM-CONNECTED
+    /// with the old connection's state, and the Complete went with no NAS
+    /// message at all (none was pending).
+    #[test]
+    fn an_rrc_setup_answering_a_reestablishment_is_a_fallback_669() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            reestablishing_669(&mut task, &mut nas_rx, &mut rls_rx).await;
+            task.handle_downlink_rrc(2, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert!(!task.reestablishment_proc.is_in_progress());
+            assert!(
+                task.reestablishment_proc.t301_remaining().is_none(),
+                "T301 stopped"
+            );
+            assert!(
+                task.as_security.is_none(),
+                "the AS security context is discarded"
+            );
+            assert!(!task.srb1_suspended_for_reestablishment);
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["fallback"]);
+            assert_eq!(
+                sent_setup_complete_669(&mut rls_rx),
+                None,
+                "the Complete waits for the NAS message"
+            );
+
+            let nas = [0x7E, 0x00, 0x41, 0x01];
+            task.handle_uplink_nas_delivery(9, OctetString::from_slice(&nas))
+                .await;
+            assert_eq!(
+                sent_setup_complete_669(&mut rls_rx),
+                Some((2, nas.to_vec()))
+            );
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["setup"]);
+            assert!(task.fallback_nas_deadline.is_none());
+
+            // The next NAS message is an ordinary one on the connection.
+            task.handle_uplink_nas_delivery(10, OctetString::from_slice(&nas))
+                .await;
+            assert_eq!(sent_setup_complete_669(&mut rls_rx), None);
+        });
+    }
+
+    /// **#669**, TS 38.331 §5.3.3.4 via §5.3.13.7: an RRCSetup answering a resume
+    /// from RRC_INACTIVE is a fallback too. The UE leaves RRC_INACTIVE for
+    /// RRC_CONNECTED, discards its inactive context and its DRBs, and drops the
+    /// NAS message the resume carried: the NAS resends its procedure's message
+    /// on the fallback indication.
+    ///
+    /// Before, the setup was refused by the state machine (SetupComplete only
+    /// from RRC_IDLE) after its configuration had been applied: the UE stayed in
+    /// RRC_INACTIVE, half configured, until T319.
+    #[test]
+    fn an_rrc_setup_answering_a_resume_is_a_fallback_669() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_with_a_drb_671(&mut task, &mut nas_rx, &mut rls_rx).await;
+            assert!(task.resume_proc.is_in_progress(), "precondition: resuming");
+            assert!(
+                task.initial_nas_pdu.is_some(),
+                "precondition: the resume's NAS"
+            );
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert!(!task.resume_proc.is_in_progress());
+            assert!(task.inactive.is_none(), "the inactive context is discarded");
+            assert!(task.as_security.is_none(), "and the AS security context");
+            assert!(
+                task.initial_nas_pdu.is_none(),
+                "and the resume's NAS message"
+            );
+            assert_eq!(task.drb_sessions.sessions(), 0, "the DRBs are released");
+            assert!(task.keyed_drbs.is_empty());
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["fallback"]);
+            let nas = [0x7E, 0x00, 0x4C, 0x01];
+            task.handle_uplink_nas_delivery(9, OctetString::from_slice(&nas))
+                .await;
+            assert_eq!(
+                sent_setup_complete_669(&mut rls_rx),
+                Some((2, nas.to_vec()))
+            );
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["setup"]);
+        });
+    }
+
+    /// **#669**, abuse: an RRCSetup that answers no request of this UE is not
+    /// applied. In RRC_CONNECTED, and in RRC_INACTIVE with no resume in flight,
+    /// the UE keeps its state, its tid and its context, sends nothing, and tells
+    /// the NAS nothing.
+    #[test]
+    fn an_rrc_setup_answering_nothing_is_not_applied_669() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            while nas_rx.try_recv().is_ok() {}
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert_eq!(
+                task.rrc_setup_transaction_id,
+                Some(0),
+                "the tid is not taken"
+            );
+            assert!(task.as_security.is_some(), "the context is kept");
+            assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "nothing sent");
+            assert!(connection_notifications_669(&mut nas_rx).is_empty());
+
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+            while nas_rx.try_recv().is_ok() {}
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+            assert_eq!(
+                task.rrc_setup_transaction_id,
+                Some(0),
+                "nor applied in RRC_INACTIVE"
+            );
+            assert!(task.inactive.is_some(), "the inactive context is kept");
+            assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "nothing sent");
+            assert!(connection_notifications_669(&mut nas_rx).is_empty());
+        });
+    }
+
+    /// **#669**, timeout: a NAS that never answers the fallback indication does
+    /// not leave the UE in RRC_CONNECTED with no RRCSetupComplete. At the guard
+    /// the connection is released locally and the NAS told the establishment
+    /// failed; the next NAS message starts a new establishment, not a Complete.
+    /// A second RRCSetup during the wait is not applied.
+    #[test]
+    fn a_fallback_the_nas_never_answers_is_released_locally_669() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            reestablishing_669(&mut task, &mut nas_rx, &mut rls_rx).await;
+            task.handle_downlink_rrc(2, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["fallback"]);
+            task.handle_downlink_rrc(2, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert!(
+                connection_notifications_669(&mut nas_rx).is_empty(),
+                "not applied again"
+            );
+
+            task.check_guard_timers().await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected, "not yet");
+            task.fallback_nas_deadline = Some(tokio::time::Instant::now());
+            task.check_guard_timers().await;
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
+            assert!(task.fallback_nas_deadline.is_none());
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["failure"]);
+            while rls_rx.try_recv().is_ok() {}
+
+            task.handle_uplink_nas_delivery(9, OctetString::from_slice(&[0x7E, 0x00, 0x41]))
+                .await;
+            assert_eq!(sent_setup_complete_669(&mut rls_rx), None);
         });
     }
 
