@@ -26,7 +26,10 @@ use std::collections::HashMap;
 use tracing::{debug, info, warn};
 
 use nextgsim_common::config::{OpType, UeConfig};
-use nextgsim_crypto::kdf::{derive_kamf, derive_kausf, derive_kgnb, derive_kseaf, derive_res_star};
+use nextgsim_crypto::kdf::{
+    derive_kamf, derive_kamf_prime, derive_kausf, derive_kgnb, derive_kseaf, derive_res_star,
+    KAMF_PRIME_DIRECTION_IDLE_MOBILITY,
+};
 use nextgsim_crypto::milenage::{compute_opc, Milenage};
 use nextgsim_nas::enums::{MmMessageType, SecurityHeaderType};
 use nextgsim_nas::ies::ie1::{
@@ -272,6 +275,14 @@ impl RejectedSNssaiCause {
 /// counter (at most 10). Once it is reached, a reject without integrity
 /// protection is handled as if it were protected.
 const USIM_INVALID_EVENTS_MAX: u8 = 5;
+
+/// Additional 5G security information, octet 3 bit 1: the horizontal
+/// derivation parameter, "K_AMF derivation is required" (TS 24.501
+/// §9.11.3.12).
+const ADDITIONAL_5G_SECURITY_HDP: u8 = 0x01;
+/// Additional 5G security information, octet 3 bit 2: "retransmission of the
+/// initial NAS message requested" (RINMR, TS 24.501 §9.11.3.12).
+const ADDITIONAL_5G_SECURITY_RINMR: u8 = 0x02;
 
 /// One entry of a Rejected NSSAI IE (TS 24.501 §9.11.3.46).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -834,6 +845,18 @@ pub struct MmOrchestrator {
     /// Plain encoding of the last Registration Request (for the Security
     /// Mode Complete NAS message container and retransmission)
     last_registration_request: Option<Vec<u8>>,
+    /// Whether the last REGISTRATION REQUEST went out without a valid 5G NAS
+    /// security context (none, or no USIM). A SECURITY MODE COMPLETE during
+    /// that registration carries the whole request whatever RINMR says (TS
+    /// 24.501 §5.4.2.3, §4.4.6) (#675).
+    registration_sent_without_context: bool,
+    /// The ngKSI and the uplink NAS COUNT the last REGISTRATION REQUEST was
+    /// protected with: the inputs of a horizontal K'AMF derivation (TS 33.501
+    /// §6.9.3, Annex A.13). `None` when it went out unprotected (#675).
+    registration_ul_count: Option<(NasKeySetIdentifier, u32)>,
+    /// Plain encoding of the last SERVICE REQUEST, for a SECURITY MODE COMPLETE
+    /// whose command sets RINMR (TS 24.501 §5.4.2.3) (#675).
+    last_service_request: Option<Vec<u8>>,
     pending_reg_type: RegistrationType,
     registration_attempt_counter: u32,
     stored_guti: Option<Ie5gsMobileIdentity>,
@@ -1021,6 +1044,9 @@ impl MmOrchestrator {
             res_star: None,
             auth_failure_count: 0,
             last_registration_request: None,
+            registration_sent_without_context: false,
+            registration_ul_count: None,
+            last_service_request: None,
             pending_reg_type: RegistrationType::InitialRegistration,
             registration_attempt_counter: 0,
             stored_guti: None,
@@ -2742,6 +2768,16 @@ impl MmOrchestrator {
             initial_protected
         );
 
+        // What a SECURITY MODE COMMAND during this registration needs (#675):
+        // whether the request went out without a valid context, so the
+        // COMPLETE must carry it (§5.4.2.3, §4.4.6), and the ngKSI and uplink
+        // NAS COUNT it was protected with, the K'AMF inputs of a command with
+        // the horizontal derivation parameter (TS 33.501 §6.9.3). The COUNT is
+        // the one the request is sent at, read before protecting advances it.
+        let sent_protected = !no_usim && self.sec.is_active();
+        self.registration_sent_without_context = !sent_protected;
+        self.registration_ul_count =
+            sent_protected.then(|| (self.sec.nas_ksi(), self.sec.uplink_count().to_u32()));
         let pdu = if no_usim {
             // No NAS security context without the USIM: the cleartext IEs,
             // unprotected (§4.4.6), as with no context at all.
@@ -4394,6 +4430,19 @@ impl MmOrchestrator {
             }
         };
 
+        // TS 24.501 §9.11.3.12, octet 3: bit 1 the horizontal derivation
+        // parameter (HDP), bit 2 "retransmission of initial NAS message
+        // requested" (RINMR). An IE without its octet is syntactically
+        // incorrect, so not present (§7.7.1) (#675).
+        let security_info = smc
+            .additional_5g_security_information
+            .as_deref()
+            .and_then(<[u8]>::first)
+            .copied()
+            .unwrap_or(0);
+        let hdp = security_info & ADDITIONAL_5G_SECURITY_HDP != 0;
+        let rinmr = security_info & ADDITIONAL_5G_SECURITY_RINMR != 0;
+
         // 1) Bidding-down check (TS 24.501 5.4.2.3): the replayed UE
         // security capabilities must match what the UE sent
         let mut replayed = Vec::new();
@@ -4482,8 +4531,12 @@ impl MmOrchestrator {
         // use. Any other takes a new context into use: the partial native one
         // of a re-authentication, the emergency null context, or the one the
         // first authentication wrote into `sec` (§5.4.2.3 a)).
+        // A command with the horizontal derivation parameter names the context
+        // in use too, but takes a new one, with K'AMF, into use (TS 33.501
+        // §6.9.3): its COUNTs restart at zero (§5.4.2.3) (#675).
         let about_context_in_use = !takes_partial
             && !emergency_null
+            && !hdp
             && self.sec.is_active()
             && smc.ng_ksi == self.sec.nas_ksi();
         // TS 33.501 §6.7.2 protects the command with "the K_AMF indicated by
@@ -4533,6 +4586,47 @@ impl MmOrchestrator {
                 staged.keys_mut().set_kamf(&kamf);
                 staged.keys_mut().abba = staged_abba.clone();
             }
+        }
+
+        // 4a) The horizontal derivation parameter (TS 24.501 §5.4.2.3, TS
+        // 33.501 §6.9.3, #675): "the UE shall derive a new K_AMF from the
+        // current active K_AMF identified by the received ngKSI ... using the
+        // uplink NAS COUNT value that was sent in the Registration Request
+        // message" (Annex A.13, DIRECTION 0x00 for idle mode mobility), and set
+        // both NAS COUNTs to zero (below: not about the context in use). The
+        // command must come during a registration whose request was protected
+        // under that ngKSI; otherwise the UE holds no K_AMF it derives from,
+        // and the command is not accepted (§5.4.2.5). The emergency null
+        // command needs no key, so HDP is ignored there. Before, HDP was not
+        // read: the command was checked under K_AMF and its MAC failed.
+        if hdp && !emergency_null {
+            let count = self
+                .registration_ul_count
+                .filter(|(ksi, _)| {
+                    !takes_partial
+                        && *ksi == smc.ng_ksi
+                        && self.state.mm_substate() == MmSubState::RegisteredInitiated
+                })
+                .map(|(_, count)| count);
+            let Some(count) = count else {
+                warn!(
+                    "SMC asks for K'AMF (HDP), but no REGISTRATION REQUEST in progress was \
+                     protected under ngKSI {}: rejecting",
+                    smc.ng_ksi.ksi
+                );
+                return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
+            };
+            let kamf = *staged.keys().kamf().expect("checked above");
+            staged.keys_mut().set_kamf(&derive_kamf_prime(
+                &kamf,
+                KAMF_PRIME_DIRECTION_IDLE_MOBILITY,
+                count,
+            ));
+            info!(
+                "SMC asks for K'AMF (HDP): derived from the K_AMF of ngKSI {} at uplink NAS \
+                 COUNT {count}",
+                smc.ng_ksi.ksi
+            );
         }
 
         // 5) Derive the NAS keys and verify the SMC NAS-MAC *before*
@@ -4604,9 +4698,7 @@ impl MmOrchestrator {
         if smc.imeisv_request.is_some() {
             complete.imeisv = Some(build_imeisv_identity(&self.identity.imei_sv));
         }
-        // The strict core requires the replayed initial NAS message in the
-        // NAS message container (RINMR, TS 24.501 5.4.2.3)
-        complete.nas_message_container = self.last_registration_request.clone();
+        complete.nas_message_container = self.initial_nas_message_for_complete(rinmr);
 
         let mut plain = Vec::new();
         complete.encode(&mut plain);
@@ -4648,6 +4740,35 @@ impl MmOrchestrator {
             outs.push(MmOutput::AsSecurityKgnb(kgnb));
         }
         outs
+    }
+
+    /// The initial NAS message a SECURITY MODE COMPLETE carries in its NAS
+    /// message container (TS 24.501 §5.4.2.3, #675):
+    /// - during a registration whose REGISTRATION REQUEST went out without a
+    ///   valid 5G NAS security context, the whole request, RINMR or not
+    ///   (§4.4.6);
+    /// - with RINMR set, during a registration, service request or
+    ///   de-registration procedure, the whole unciphered REGISTRATION REQUEST,
+    ///   SERVICE REQUEST or DEREGISTRATION REQUEST of that procedure;
+    /// - nothing otherwise.
+    ///
+    /// Before, it was always the last REGISTRATION REQUEST: during a service
+    /// request too, and with RINMR clear, after the AMF had verified the
+    /// protected request and asked for nothing.
+    fn initial_nas_message_for_complete(&self, rinmr: bool) -> Option<Vec<u8>> {
+        let substate = self.state.mm_substate();
+        if substate == MmSubState::RegisteredInitiated && self.registration_sent_without_context {
+            return self.last_registration_request.clone();
+        }
+        if !rinmr {
+            return None;
+        }
+        match substate {
+            MmSubState::RegisteredInitiated => self.last_registration_request.clone(),
+            MmSubState::ServiceRequestInitiated => self.last_service_request.clone(),
+            MmSubState::DeregisteredInitiated => self.dereg_pdu.clone(),
+            _ => None,
+        }
     }
 
     /// Derive KgNB for AS security from the active NAS context (TS 33.501 Annex
@@ -4768,6 +4889,8 @@ impl MmOrchestrator {
 
         let mut plain = Vec::new();
         req.encode(&mut plain);
+        // The whole request, for a SECURITY MODE COMMAND with RINMR (#675).
+        self.last_service_request = Some(plain.clone());
 
         // TS 24.501 §5.6.1.2.1 / §4.4.6 b): a SERVICE REQUEST sent from
         // 5GMM-IDLE is an initial NAS message. With a valid context it is sent
@@ -20712,5 +20835,319 @@ mod tests {
              DRB); still down, released by RRC on this connection: 0x0000",
             "PSI 2's DRB is due"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // #675: the Additional 5G security information IE (HDP, RINMR)
+    // ------------------------------------------------------------------
+
+    /// A SECURITY MODE COMMAND naming native ngKSI `ksi`, selecting NEA2/NIA2,
+    /// with the Additional 5G security information octet `info` when given,
+    /// under security header type 3, its NAS-MAC computed under `kamf` at
+    /// downlink COUNT `count` (#675).
+    fn smc_675(
+        orch: &MmOrchestrator,
+        ksi: u8,
+        kamf: &[u8; 32],
+        count: NasCount,
+        info: Option<u8>,
+    ) -> Vec<u8> {
+        let mut smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(2, 2),
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            replayed_caps(orch),
+        );
+        smc.additional_5g_security_information = info.map(|i| vec![i]);
+        let mut inner = Vec::new();
+        smc.encode(&mut inner);
+        let knas_int = nextgsim_crypto::kdf::derive_knas_int(kamf, 2);
+        let mac = compute_nas_mac(
+            IntegrityAlgorithm::Nia2,
+            &knas_int,
+            &count,
+            NasDirection::Downlink,
+            count.sqn,
+            &inner,
+        );
+        let mut pdu = vec![0x7E, 0x03];
+        pdu.extend_from_slice(&mac);
+        pdu.push(count.sqn);
+        pdu.extend_from_slice(&inner);
+        pdu
+    }
+
+    /// The SECURITY MODE COMPLETE in `pdu`, opened under `orch`'s context in
+    /// use (the one the command took into use) at uplink NAS COUNT `count`:
+    /// security header type 4, the MAC checked, the payload deciphered (#675).
+    fn security_mode_complete_675(
+        orch: &MmOrchestrator,
+        pdu: &[u8],
+        count: NasCount,
+    ) -> SecurityModeComplete {
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the command is accepted: {pdu:02x?}"
+        );
+        let sec = orch.security_context();
+        let mac = compute_nas_mac(
+            sec.integrity_algorithm(),
+            sec.keys().knas_int().expect("KNASint"),
+            &count,
+            NasDirection::Uplink,
+            count.sqn,
+            &pdu[7..],
+        );
+        assert_eq!(
+            &pdu[2..6],
+            &mac,
+            "the COMPLETE's MAC verifies at uplink COUNT {}",
+            count.to_u32()
+        );
+        let mut payload = pdu[7..].to_vec();
+        nas_cipher(
+            sec.ciphering_algorithm(),
+            sec.keys().knas_enc().expect("KNASenc"),
+            &count,
+            NAS_BEARER,
+            NasDirection::Uplink,
+            &mut payload,
+        );
+        assert_eq!(payload[2], u8::from(MmMessageType::SecurityModeComplete));
+        SecurityModeComplete::decode(&mut &payload[3..]).expect("a SECURITY MODE COMPLETE")
+    }
+
+    /// A registered UE in 5GMM-IDLE that has sent a protected REGISTRATION
+    /// REQUEST for mobility. Returns it, its KAMF, and the uplink NAS COUNT
+    /// the request went out at (#675).
+    fn mobility_update_in_progress_675() -> (MmOrchestrator, [u8; 32], u32) {
+        let mut orch = registered_ue_in(CmState::Idle);
+        let kamf = *orch.security_context().keys().kamf().expect("KAMF");
+        let count = orch.security_context().uplink_count().to_u32();
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "precondition: an integrity protected initial NAS message"
+        );
+        assert_eq!(
+            pdu[6], count as u8,
+            "precondition: sent at uplink COUNT {count}"
+        );
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredInitiated,
+            "precondition"
+        );
+        (orch, kamf, count)
+    }
+
+    /// **#675**, TS 24.501 §5.4.2.3, TS 33.501 §6.9.3 and Annex A.13: a
+    /// SECURITY MODE COMMAND with the horizontal derivation parameter, during
+    /// a mobility registration whose request went out protected, is verified
+    /// under K'AMF, derived from the K_AMF in use and the uplink NAS COUNT of
+    /// the REGISTRATION REQUEST, at downlink COUNT 0. The UE takes K'AMF into
+    /// use and its SECURITY MODE COMPLETE goes out at uplink COUNT 0. RINMR is
+    /// set too, so it carries the REGISTRATION REQUEST. Before, HDP was not
+    /// read: the command was taken for one about the context in use, checked
+    /// under K_AMF at its own COUNT, and rejected for its MAC.
+    ///
+    /// REVERT-VERIFIED: with HDP ignored, this fails at "the command is
+    /// accepted".
+    #[test]
+    fn a_security_mode_command_with_hdp_is_verified_under_kamf_prime_675() {
+        let (mut orch, kamf, count) = mobility_update_in_progress_675();
+        let ksi = orch.security_context().ng_ksi();
+        let kamf_prime = derive_kamf_prime(&kamf, KAMF_PRIME_DIRECTION_IDLE_MOBILITY, count);
+        assert_ne!(kamf_prime, kamf);
+
+        let smc = smc_675(
+            &orch,
+            ksi,
+            &kamf_prime,
+            NasCount::new(0, 0),
+            Some(ADDITIONAL_5G_SECURITY_HDP | ADDITIONAL_5G_SECURITY_RINMR),
+        );
+        let outs = orch.handle_downlink(&smc);
+        let complete =
+            security_mode_complete_675(&orch, first_sent_pdu(&outs), NasCount::new(0, 0));
+        let sec = orch.security_context();
+        assert_eq!(sec.keys().kamf(), Some(&kamf_prime), "K'AMF taken into use");
+        assert_eq!(sec.ng_ksi(), ksi, "under the ngKSI the command named");
+        assert_eq!(sec.downlink_count().to_u32(), 0, "downlink COUNT reset");
+        assert_eq!(
+            sec.uplink_count().to_u32(),
+            1,
+            "uplink COUNT reset, COMPLETE at 0"
+        );
+        assert_eq!(
+            complete.nas_message_container, orch.last_registration_request,
+            "RINMR: the whole REGISTRATION REQUEST"
+        );
+    }
+
+    /// **#675**, abuse: a command with HDP is accepted only during a
+    /// registration whose REGISTRATION REQUEST went out protected under the
+    /// ngKSI it names, since the UE derives K'AMF from that request's uplink
+    /// COUNT (TS 33.501 §6.9.3). Each command below carries the NAS-MAC a UE
+    /// deriving anyway would verify (K'AMF from the uplink COUNT it has, or
+    /// from 0), and each is rejected with cause #24, the context in use (or
+    /// the one the authentication made) unchanged:
+    /// - a registered UE with no registration in progress;
+    /// - an initial registration whose request went out without a context
+    ///   (after the authentication: a KAMF, but no protected request);
+    /// - a UE whose mobility registration, with its protected request, has
+    ///   completed.
+    ///
+    /// REVERT-VERIFIED: with the uplink COUNT taken from the context when no
+    /// protected request is recorded, this fails at "no registration in
+    /// progress: rejected".
+    #[test]
+    fn a_security_mode_command_with_hdp_and_no_protected_registration_request_is_rejected_675() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let old = orch.security_context().clone();
+        let kamf = *old.keys().kamf().expect("KAMF");
+        let kamf_prime = derive_kamf_prime(
+            &kamf,
+            KAMF_PRIME_DIRECTION_IDLE_MOBILITY,
+            old.uplink_count().to_u32(),
+        );
+        let smc = smc_675(
+            &orch,
+            old.ng_ksi(),
+            &kamf_prime,
+            NasCount::new(0, 0),
+            Some(ADDITIONAL_5G_SECURITY_HDP),
+        );
+        let outs = orch.handle_downlink(&smc);
+        assert_security_mode_reject_664(
+            &old,
+            first_sent_pdu(&outs),
+            "no registration in progress: rejected",
+        );
+        assert_eq!(
+            orch.security_context().keys().kamf(),
+            Some(&kamf),
+            "K_AMF unchanged"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count(),
+            old.downlink_count(),
+            "COUNTs unchanged"
+        );
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]));
+        let kamf = *orch.security_context().keys().kamf().expect("KAMF");
+        let kamf_prime = derive_kamf_prime(&kamf, KAMF_PRIME_DIRECTION_IDLE_MOBILITY, 0);
+        let smc = smc_675(
+            &orch,
+            0,
+            &kamf_prime,
+            NasCount::new(0, 0),
+            Some(ADDITIONAL_5G_SECURITY_HDP),
+        );
+        let outs = orch.handle_downlink(&smc);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "unprotected request: rejected: {pdu:02x?}"
+        );
+        assert_eq!(pdu[3], MmCause::SecurityModeRejectedUnspecified as u8);
+        assert!(
+            !orch.security_context().is_active(),
+            "no context taken into use"
+        );
+        assert_eq!(orch.security_context().keys().kamf(), Some(&kamf));
+
+        let (mut orch, kamf, count) = mobility_update_in_progress_675();
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let accept = protect_downlink(&orch, &build_registration_accept_pdu(false), sqn);
+        orch.handle_downlink(&accept);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredNormalService,
+            "precondition: the update completed"
+        );
+        let old = orch.security_context().clone();
+        let kamf_prime = derive_kamf_prime(&kamf, KAMF_PRIME_DIRECTION_IDLE_MOBILITY, count);
+        let smc = smc_675(
+            &orch,
+            old.ng_ksi(),
+            &kamf_prime,
+            NasCount::new(0, 0),
+            Some(ADDITIONAL_5G_SECURITY_HDP),
+        );
+        let outs = orch.handle_downlink(&smc);
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), "update completed: rejected");
+        assert_eq!(
+            orch.security_context().keys().kamf(),
+            Some(&kamf),
+            "K_AMF unchanged"
+        );
+    }
+
+    /// **#675**, TS 24.501 §5.4.2.3: RINMR decides whether the SECURITY MODE
+    /// COMPLETE carries the initial NAS message, and which one: the whole
+    /// REGISTRATION REQUEST, SERVICE REQUEST or DEREGISTRATION REQUEST of the
+    /// procedure in progress. With RINMR clear, after a request that went out
+    /// protected, it carries none. Before, it carried the last REGISTRATION
+    /// REQUEST every time: with RINMR clear, and during a service request or
+    /// a de-registration too. (A request sent without a context is always
+    /// carried, §4.4.6: `test_smc_complete_round_trip_contains_container_and_imeisv`
+    /// and the other first-registration tests pin that.)
+    ///
+    /// REVERT-VERIFIED: with the last REGISTRATION REQUEST always carried,
+    /// this fails at "no IE: none"; with RINMR ignored but the message
+    /// chosen by procedure, at the same place.
+    #[test]
+    fn rinmr_decides_what_the_security_mode_complete_carries_675() {
+        // A command about the context in use, at the network's next downlink
+        // COUNT; its COMPLETE goes out at the UE's uplink COUNT.
+        let command = |orch: &mut MmOrchestrator, info: Option<u8>| {
+            let ksi = orch.security_context().ng_ksi();
+            let kamf = *orch.security_context().keys().kamf().expect("KAMF");
+            let up = *orch.security_context().uplink_count();
+            let smc = smc_675(orch, ksi, &kamf, next_downlink_count_663(orch), info);
+            let outs = orch.handle_downlink(&smc);
+            security_mode_complete_675(orch, first_sent_pdu(&outs), up)
+        };
+
+        let (mut orch, _, _) = mobility_update_in_progress_675();
+        let complete = command(&mut orch, None);
+        assert_eq!(complete.nas_message_container, None, "no IE: none");
+        let complete = command(&mut orch, Some(0x00));
+        assert_eq!(complete.nas_message_container, None, "RINMR clear: none");
+        let complete = command(&mut orch, Some(ADDITIONAL_5G_SECURITY_RINMR));
+        let rr = complete
+            .nas_message_container
+            .expect("RINMR set: the request");
+        assert_eq!(Some(&rr), orch.last_registration_request.as_ref());
+        assert_eq!(rr[2], u8::from(MmMessageType::RegistrationRequest));
+
+        let mut orch = registered_ue_in(CmState::Idle);
+        orch.start_service_request(ServiceType::Signalling, None);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::ServiceRequestInitiated,
+            "precondition"
+        );
+        let complete = command(&mut orch, Some(ADDITIONAL_5G_SECURITY_RINMR));
+        let sr = complete.nas_message_container.expect("the SERVICE REQUEST");
+        assert_eq!(sr[2], u8::from(MmMessageType::ServiceRequest), "{sr:02x?}");
+        assert_eq!(Some(&sr), orch.last_service_request.as_ref());
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.start_deregistration(false);
+        let complete = command(&mut orch, Some(ADDITIONAL_5G_SECURITY_RINMR));
+        let dr = complete
+            .nas_message_container
+            .expect("the DEREGISTRATION REQUEST");
+        assert_eq!(&dr[..3], &DEREG_REQUEST_HEADER, "{dr:02x?}");
+        let complete = command(&mut orch, None);
+        assert_eq!(complete.nas_message_container, None, "RINMR absent: none");
     }
 }
