@@ -1012,6 +1012,28 @@ pub struct MmOrchestrator {
     uav: Option<UavContext>,
 }
 
+/// A change of the RRC connection that RRC reports to the NAS (#642). main.rs
+/// maps each `NasMessage` that carries one
+/// ([`crate::tasks::NasMessage::rrc_connection_event`]) to
+/// [`MmOrchestrator::on_rrc_connection_event`], which hands it to its handler,
+/// so a test covers the routing: a suspend handled as a release, or a resume as
+/// a setup, sent every non-initial uplink after the resume unciphered (#603
+/// review M1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RrcConnectionEvent {
+    /// An RRC connection was set up or re-established (TS 38.331 §5.3.3,
+    /// §5.3.7)
+    Setup,
+    /// The suspended RRC connection was resumed (TS 38.331 §5.3.13.4)
+    Resumed,
+    /// The RRC connection was suspended to RRC_INACTIVE (TS 38.331 §5.3.8.3)
+    Suspended,
+    /// The lower layers reported a radio link failure
+    RadioLinkFailure,
+    /// The RRC connection was released (TS 38.331 §5.3.8)
+    Released,
+}
+
 impl MmOrchestrator {
     /// Create a new orchestrator for the given UE identity.
     pub fn new(identity: MmUeIdentity) -> Self {
@@ -1863,6 +1885,48 @@ impl MmOrchestrator {
         info!("5GS services enabled: 5GMM-NULL -> {next} (TS 24.501 §5.1.3.2.1.3)");
         self.state.switch_mm_state(next);
         true
+    }
+
+    /// RRC reported a change of the RRC connection (#642): log it and hand it to
+    /// its handler. Only a suspend, a radio link failure and a release return
+    /// outputs (a registration the end of the connection lets start).
+    ///
+    /// - a setup: [`Self::on_rrc_connection_setup`], a new connection with no
+    ///   secure exchange yet;
+    /// - a resume: [`Self::on_rrc_connection_resumed`], the same N1 NAS
+    ///   signalling connection, with the exchange it had (TS 24.501 §5.3.1.4);
+    /// - a suspend: [`Self::on_rrc_connection_suspended`], a release that keeps
+    ///   the exchange for the resume (#603);
+    /// - a radio link failure: [`Self::on_radio_link_failure`], a release that
+    ///   arms the §5.5.1.3.2 f) recovery update (#372);
+    /// - a release: [`Self::on_nas_signalling_connection_released`], CM-IDLE,
+    ///   plus any registration that had to wait for the connection to go
+    ///   (§5.5.2.3.2, #265).
+    pub fn on_rrc_connection_event(&mut self, event: RrcConnectionEvent) -> Vec<MmOutput> {
+        match event {
+            RrcConnectionEvent::Setup => {
+                info!("RRC connection setup complete");
+                self.on_rrc_connection_setup();
+                Vec::new()
+            }
+            RrcConnectionEvent::Resumed => {
+                info!("RRC connection resumed");
+                self.on_rrc_connection_resumed();
+                Vec::new()
+            }
+            RrcConnectionEvent::Suspended => {
+                info!("RRC connection suspended");
+                self.on_rrc_connection_suspended()
+            }
+            RrcConnectionEvent::RadioLinkFailure => {
+                warn!("Radio link failure");
+                self.on_radio_link_failure()
+            }
+            RrcConnectionEvent::Released => {
+                info!("RRC connection released");
+                self.on_nas_signalling_connection_released()
+            }
+        }
     }
 
     /// The lower layers reported a radio link failure (#372). The NAS
@@ -16982,6 +17046,104 @@ mod tests {
             ciphered,
             "an RRC re-establishment keeps the connection and its exchange"
         );
+    }
+
+    /// **#642** (#603 review o1): each RRC connection message main.rs receives
+    /// reaches its own handler. The RRC test proves RRC sends the messages and
+    /// the #603 tests prove the handlers; this pins the routing between them,
+    /// which main.rs now delegates (`NasMessage::rrc_connection_event`,
+    /// `on_rrc_connection_event`). A resume after a suspend keeps the secure
+    /// exchange (the uplink stays ciphered); a setup after a release or after a
+    /// suspend (a resume that fell back to a setup) does not; only a radio link
+    /// failure arms the §5.5.1.3.2 f) recovery update; each end of the
+    /// connection leaves the UE in CM-IDLE.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with the suspend routed to the
+    /// release, this fails at "a resume after a suspend"; with the resume
+    /// routed to the setup, at the same place; with the radio link failure
+    /// routed to the release, at "radio link failure".
+    #[test]
+    fn each_rrc_connection_event_reaches_its_handler_642() {
+        use crate::tasks::NasMessage;
+        for (msg, event) in [
+            (NasMessage::RrcConnectionSetup, RrcConnectionEvent::Setup),
+            (
+                NasMessage::RrcConnectionResumed,
+                RrcConnectionEvent::Resumed,
+            ),
+            (
+                NasMessage::RrcConnectionSuspended,
+                RrcConnectionEvent::Suspended,
+            ),
+            (
+                NasMessage::RadioLinkFailure,
+                RrcConnectionEvent::RadioLinkFailure,
+            ),
+            (
+                NasMessage::RrcConnectionRelease,
+                RrcConnectionEvent::Released,
+            ),
+        ] {
+            assert_eq!(msg.rrc_connection_event(), Some(event), "{msg:?}");
+        }
+        for msg in [
+            NasMessage::NasNotify,
+            NasMessage::RrcEstablishmentFailure,
+            NasMessage::UserPlaneIndication {
+                psi: 1,
+                established: true,
+            },
+        ] {
+            assert_eq!(msg.rrc_connection_event(), None, "{msg:?}");
+        }
+
+        let ciphered = u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered);
+        let integrity = u8::from(SecurityHeaderType::IntegrityProtected);
+        let mut orch = registered_ue_in(CmState::Connected);
+        assert_eq!(status_uplink_603(&mut orch).0, ciphered, "precondition");
+
+        orch.on_rrc_connection_event(RrcConnectionEvent::Suspended);
+        assert!(orch.state().is_idle(), "a suspend: CM-IDLE");
+        orch.on_rrc_connection_event(RrcConnectionEvent::Resumed);
+        assert!(!orch.state().is_idle(), "a resume: CM-CONNECTED");
+        assert_eq!(
+            status_uplink_603(&mut orch).0,
+            ciphered,
+            "a resume after a suspend keeps the exchange"
+        );
+
+        orch.on_rrc_connection_event(RrcConnectionEvent::Released);
+        assert!(orch.state().is_idle(), "a release: CM-IDLE");
+        orch.on_rrc_connection_event(RrcConnectionEvent::Setup);
+        assert!(!orch.state().is_idle(), "a setup: CM-CONNECTED");
+        assert_eq!(
+            status_uplink_603(&mut orch).0,
+            integrity,
+            "a setup after a release: a new connection, no exchange yet"
+        );
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_rrc_connection_event(RrcConnectionEvent::Suspended);
+        orch.on_rrc_connection_event(RrcConnectionEvent::Setup);
+        assert_eq!(
+            status_uplink_603(&mut orch).0,
+            integrity,
+            "a setup after a suspend: the suspended exchange does not carry over"
+        );
+
+        for (event, recovery) in [
+            (RrcConnectionEvent::RadioLinkFailure, true),
+            (RrcConnectionEvent::Released, false),
+            (RrcConnectionEvent::Suspended, false),
+        ] {
+            let mut orch = registered_ue_in(CmState::Connected);
+            orch.on_rrc_connection_event(event);
+            assert!(orch.state().is_idle(), "{event:?}: CM-IDLE");
+            assert_eq!(
+                orch.connection_recovery_pending, recovery,
+                "radio link failure: only it arms the recovery update ({event:?})"
+            );
+        }
     }
 
     // ========================================================================

@@ -821,49 +821,31 @@ impl UeApp {
                                 warn!("NAS PDU too short: {} bytes", pdu.len());
                             }
                         }
-                        NasMessage::RrcConnectionSetup => {
-                            info!("RRC connection setup complete");
-                            orch.on_rrc_connection_setup();
-                        }
-                        NasMessage::RrcConnectionResumed => {
-                            info!("RRC connection resumed");
-                            orch.on_rrc_connection_resumed();
-                        }
-                        NasMessage::RrcConnectionRelease
+                        NasMessage::RrcConnectionSetup
+                        | NasMessage::RrcConnectionResumed
                         | NasMessage::RrcConnectionSuspended
-                        | NasMessage::RadioLinkFailure => {
-                            if matches!(msg, NasMessage::RadioLinkFailure) {
-                                warn!("Radio link failure");
-                            } else if matches!(msg, NasMessage::RrcConnectionSuspended) {
-                                info!("RRC connection suspended");
-                            } else {
-                                info!("RRC connection released");
+                        | NasMessage::RadioLinkFailure
+                        | NasMessage::RrcConnectionRelease => {
+                            // #642: the orchestrator hands each to its handler,
+                            // where a test pins the routing. A release, a radio
+                            // link failure and a suspend can start a registration
+                            // that waited for the connection to go (TS 24.501
+                            // §5.5.2.3.2, #265); a suspend keeps the secure
+                            // exchange for the resume (§5.3.1.4, #603).
+                            if let Some(event) = msg.rrc_connection_event() {
+                                let outs = orch.on_rrc_connection_event(event);
+                                process_mm_outputs(
+                                    outs,
+                                    &mut orch,
+                                    &mut sm_orch,
+                                    &sm_session_params,
+                                    &mut plmn_selector,
+                                    &task_base,
+                                    &tun_tx,
+                                    &mut pdu_counter,
+                                )
+                                .await;
                             }
-                            // CM-IDLE, plus any registration that had to wait for
-                            // the NAS signalling connection to go (TS 24.501
-                            // §5.5.2.3.2, issue #265).
-                            // A radio link failure also arms the §5.5.1.3.2 f)
-                            // recovery update on the next camp (#372).
-                            // A suspend keeps the secure exchange for the resume
-                            // (TS 24.501 §5.3.1.4, #603).
-                            let outs = match msg {
-                                NasMessage::RadioLinkFailure => orch.on_radio_link_failure(),
-                                NasMessage::RrcConnectionSuspended => {
-                                    orch.on_rrc_connection_suspended()
-                                }
-                                _ => orch.on_nas_signalling_connection_released(),
-                            };
-                            process_mm_outputs(
-                                outs,
-                                &mut orch,
-                                &mut sm_orch,
-                                &sm_session_params,
-                                &mut plmn_selector,
-                                &task_base,
-                                &tun_tx,
-                                &mut pdu_counter,
-                            )
-                            .await;
                         }
                         NasMessage::UserPlaneIndication { psi, established } => {
                             // TS 24.501 §5.6.1.1 NOTE 1 (#605): the TUN forwarder
