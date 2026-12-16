@@ -21,24 +21,24 @@
 //! 3. **`tracing`'s callsite-interest cache is PROCESS-GLOBAL, while
 //!    `with_default` is per-THREAD.** Two ways it loses a line:
 //!
-//!    a. Registering or dropping a dispatcher rebuilds that cache for every
-//!       callsite (`tracing_core::callsite::register_dispatch`), so two captures
-//!       running concurrently rebuild each other's. [`capture_logs`] therefore
-//!       takes [`CAPTURE_LOCK`] so only one capture exists at a time. CI's
-//!       sidelink job failed on issue #136's merge commit with the ranging task's
-//!       *stopped* line captured and its *started* line missing.
-//!    b. A callsite's interest is computed when it is first reached
-//!       (`DefaultCallsite::register`). With exactly one dispatcher registered,
-//!       tracing-core (0.1.36, `Dispatchers::rebuilder`, `Rebuilder::JustOne`)
-//!       does not ask the registered dispatchers: it asks the *registering
-//!       thread's* default. A test thread with no capture has none, so a callsite
-//!       that thread reaches first while a capture is alive is cached as
-//!       `Interest::never()` until the next registration, and the capture misses
-//!       it (issue #666: 15 runs in 50 for #645's log test, 5 in 6 for #644's).
-//!       [`capture_logs`] therefore registers one never-dropped
-//!       [`NoSubscriber`](tracing::subscriber::NoSubscriber) dispatcher first:
-//!       with two registered, the interest is taken from every registered
-//!       dispatcher, whichever thread asks, and the capture's is among them.
+//!    - **3a.** Registering or dropping a dispatcher rebuilds that cache for every
+//!      callsite (`tracing_core::callsite::register_dispatch`), so two captures
+//!      running concurrently rebuild each other's. [`capture_logs`] therefore
+//!      takes [`CAPTURE_LOCK`] so only one capture exists at a time. CI's
+//!      sidelink job failed on issue #136's merge commit with the ranging task's
+//!      *stopped* line captured and its *started* line missing.
+//!    - **3b.** A callsite's interest is computed when it is first reached
+//!      (`DefaultCallsite::register`). With exactly one dispatcher registered,
+//!      tracing-core (0.1.36, `Dispatchers::rebuilder`, `Rebuilder::JustOne`)
+//!      does not ask the registered dispatchers: it asks the *registering
+//!      thread's* default. A test thread with no capture has none, so a callsite
+//!      that thread reaches first while a capture is alive is cached as
+//!      `Interest::never()` until the next registration, and the capture misses
+//!      it (issue #666: 15 runs in 50 for #645's log test, 5 in 6 for #644's).
+//!      [`capture_logs`] therefore registers one never-dropped
+//!      [`NoSubscriber`](tracing::subscriber::NoSubscriber) dispatcher first:
+//!      with two registered, the interest is taken from every registered
+//!      dispatcher, whichever thread asks, and the capture's is among them.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
