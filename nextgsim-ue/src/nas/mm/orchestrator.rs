@@ -3574,6 +3574,40 @@ impl MmOrchestrator {
         outs
     }
 
+    /// TS 24.501 §5.5.1.2.5 and §5.5.1.3.5 #15 1): whether a REGISTRATION
+    /// REJECT #15 stores the current TAI in the "5GS forbidden tracking areas
+    /// for roaming" list. Not when it includes ii) a valid forbidden-TAI IE
+    /// for that list (`roaming_ie`, #707), and, under integrity protection,
+    /// iii) the Extended 5GMM cause "Satellite NG-RAN not allowed in PLMN"
+    /// (#709) or iv) an access technology utilization control IE.
+    ///
+    /// The "Additionally" 1) of #15 disables the satellite NG-RAN capability
+    /// for an integrity checked Extended 5GMM cause only when the UE is
+    /// configured for "Satellite Access Disabling for 5GMM cause #15"
+    /// (TS 24.368, TS 31.102). This UE has no such configuration, so ii)
+    /// applies: beyond iii), the IE is ignored, and logged.
+    fn reject_15_stores_current_tai(
+        rej: &RegistrationReject,
+        protected: bool,
+        roaming_ie: bool,
+    ) -> bool {
+        let sat_nr_not_allowed = rej.satellite_ng_ran_not_allowed();
+        if sat_nr_not_allowed {
+            info!(
+                "Registration Reject #15 with the Extended 5GMM cause \"Satellite NG-RAN not \
+                 allowed in PLMN\" ({}): no satellite access disabling configured, the \
+                 capability is kept (TS 24.501 §5.5.1.2.5)",
+                if protected {
+                    "integrity protected: the current TAI is not stored"
+                } else {
+                    "not integrity protected: ignored"
+                }
+            );
+        }
+        let atuc = rej.access_tech_utilization_control.is_some();
+        !(roaming_ie || (protected && (sat_nr_not_allowed || atuc)))
+    }
+
     /// The handling of a REGISTRATION REJECT's 5GMM cause (TS 24.501
     /// §5.5.1.2.5, §5.5.1.3.5), once [`Self::handle_registration_reject`] has
     /// decoded it, stored its forbidden-TAI IEs and found it is not a
@@ -3689,20 +3723,17 @@ impl MmOrchestrator {
             // and 5GMM-REGISTERED.LIMITED-SERVICE, from which the UE looks for a
             // suitable cell in another TA. The current TAI is stored only
             // without a valid forbidden-TAI IE for the roaming list, and without
-            // an access technology utilization control IE under integrity
-            // protection (1) ii) and iv), #707); the Extended 5GMM cause of iii)
-            // is not decoded, so taken as absent. It is the serving cell's, as
-            // for a SERVICE REJECT #15. The 5G-GUTI and
+            // an Extended 5GMM cause "Satellite NG-RAN not allowed in PLMN" or an
+            // access technology utilization control IE under integrity
+            // protection (1) ii) to iv), #707, #709). It is the serving cell's,
+            // as for a SERVICE REJECT #15. The 5G-GUTI and
             // the security contexts stay: the UE does not leave
             // 5GMM-REGISTERED (§4.4.2.1.1 g)). Before, it entered
             // 5GMM-DEREGISTERED.LIMITED-SERVICE, as for an initial registration.
             MmCause::NoSuitableCellsInTa if self.pending_is_registration_update() => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                // ii) and iv): neither the roaming IE, nor this IE under
-                // integrity protection.
-                let atuc_protected = rej.access_tech_utilization_control.is_some() && protected;
-                let store_current = !(roaming_ie || atuc_protected);
+                let store_current = Self::reject_15_stores_current_tai(rej, protected, roaming_ie);
                 if let Some(tai) = self.current_tai_for_reject().filter(|_| store_current) {
                     self.forbid_tai(false, tai, !protected);
                     self.remove_tai_from_tai_list(&tai);
@@ -3719,14 +3750,12 @@ impl MmOrchestrator {
             // list, and (a single-access UE) the 5G-GUTI and the ngKSI deleted,
             // the current TAI forbidden for roaming, the attempt counter reset,
             // 5GMM-DEREGISTERED.LIMITED-SERVICE (#685). Before, nothing was
-            // deleted. The current TAI as for an update (1) ii) to iv), #707).
+            // deleted. The current TAI as for an update (1) ii) to iv), #707,
+            // #709).
             MmCause::NoSuitableCellsInTa => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                // ii) and iv): neither the roaming IE, nor this IE under
-                // integrity protection.
-                let atuc_protected = rej.access_tech_utilization_control.is_some() && protected;
-                let store_current = !(roaming_ie || atuc_protected);
+                let store_current = Self::reject_15_stores_current_tai(rej, protected, roaming_ie);
                 let current = self.current_tai_for_reject().filter(|_| store_current);
                 self.delete_registration_area_context();
                 if let Some(tai) = current {
@@ -5759,6 +5788,14 @@ impl MmOrchestrator {
             }
             // #12 tracking area not allowed: the TA goes on the "regional
             // provision of service" list and the UE de-registers.
+            //
+            // #12, #13 and #15 store the current TAI memorized for T3247 when
+            // the reject is not integrity protected (§5.6.1.5, §5.3.20.2), so
+            // T3247's expiry removes it (#709). Before, it was never memorized,
+            // and a spoofed reject forbade the TA until the list overflowed.
+            // Unlike a REGISTRATION REJECT's (§5.5.1.2.5), the SERVICE REJECT's
+            // #12 and #13 store it whatever forbidden-TAI IEs the reject
+            // includes: §5.6.1.5 has no "IE is not included" condition there.
             MmCause::TrackingAreaNotAllowed => {
                 self.clear_user_plane_state();
                 self.state
@@ -5766,7 +5803,7 @@ impl MmOrchestrator {
                 let tai = self.current_tai_for_reject();
                 self.delete_registration_context();
                 if let Some(tai) = tai {
-                    tais_changed |= Self::add_forbidden_tai(&mut self.forbidden_tais_service, tai);
+                    tais_changed |= self.forbid_tai(true, tai, !protected);
                 }
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredLimitedService);
@@ -5779,7 +5816,7 @@ impl MmOrchestrator {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 if let Some(tai) = self.current_tai_for_reject() {
-                    tais_changed |= Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    tais_changed |= self.forbid_tai(false, tai, !protected);
                     self.remove_tai_from_tai_list(&tai);
                 }
                 self.state.switch_mm_state(MmSubState::RegisteredPlmnSearch);
@@ -5794,8 +5831,7 @@ impl MmOrchestrator {
                     && !(rej.access_tech_utilization_control.is_some() && protected);
                 if store_current {
                     if let Some(tai) = self.current_tai_for_reject() {
-                        tais_changed |=
-                            Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                        tais_changed |= self.forbid_tai(false, tai, !protected);
                         self.remove_tai_from_tai_list(&tai);
                     }
                 }
@@ -22724,6 +22760,258 @@ mod tests {
             orch.forbidden_tais_service(),
             &all[8..],
             "the oldest deleted"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // #709: the Extended 5GMM cause, and a SERVICE REJECT's current TAI
+    // ------------------------------------------------------------------
+
+    /// A REGISTRATION REJECT #15 with the Extended 5GMM cause value octet
+    /// `ext`.
+    fn reject_15_709(ext: Option<u8>) -> Vec<u8> {
+        let mut rej = RegistrationReject::with_cause(MmCause::NoSuitableCellsInTa);
+        rej.extended_mm_cause = ext;
+        let mut pdu = Vec::new();
+        rej.encode(&mut pdu);
+        pdu
+    }
+
+    /// **#709**, TS 24.501 §5.5.1.2.5 and §5.5.1.3.5 #15 1) iii): an integrity
+    /// protected REGISTRATION REJECT #15 with the Extended 5GMM cause
+    /// "Satellite NG-RAN not allowed in PLMN" (Sat-NR, bit 1, §9.11.3.109)
+    /// does not store the current TAI. With Sat-NR clear ("allowed"), or an
+    /// empty IE (not present, §7.7.1), it does. The spare bits are not read.
+    /// Initial registration and mobility update alike; the rest of #15 is
+    /// unchanged (5U3, LIMITED-SERVICE). Before, the IE was not decoded and
+    /// the current TAI was always stored.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with iii) dropped, this fails at
+    /// "Sat-NR not allowed, update false".
+    #[test]
+    fn a_protected_15_with_satellite_not_allowed_keeps_the_current_tai_709() {
+        let empty_ie = [reject_15_709(None), vec![0x62, 0x00]].concat();
+        for (what, pdu, stored) in [
+            ("Sat-NR not allowed", reject_15_709(Some(0x01)), false),
+            (
+                "Sat-NR not allowed, spare set",
+                reject_15_709(Some(0xFF)),
+                false,
+            ),
+            ("Sat-NR allowed", reject_15_709(Some(0x00)), true),
+            ("Sat-NR allowed, spare set", reject_15_709(Some(0xFE)), true),
+            ("empty IE", empty_ie, true),
+            ("no IE", reject_15_709(None), true),
+        ] {
+            for update in [false, true] {
+                let what = format!("{what}, update {update}");
+                let (mut orch, sqn, substate) = if update {
+                    (
+                        registered_with_update_in_flight(
+                            RegistrationType::MobilityRegistrationUpdating,
+                            TAI_NOT_IN_LIST,
+                        ),
+                        2,
+                        MmSubState::RegisteredLimitedService,
+                    )
+                } else {
+                    (
+                        registering_protected_707(),
+                        1,
+                        MmSubState::DeregisteredLimitedService,
+                    )
+                };
+                orch.handle_downlink(&protect_downlink(&orch, &pdu, sqn));
+                assert_eq!(
+                    orch.forbidden_tais_roaming().contains(&TAI_NOT_IN_LIST),
+                    stored,
+                    "{what}"
+                );
+                assert_eq!(
+                    orch.state().update_status(),
+                    UpdateStatus::RoamingNotAllowed,
+                    "{what}"
+                );
+                assert_eq!(orch.state().mm_substate(), substate, "{what}");
+            }
+        }
+    }
+
+    /// **#709**, #15 1) iii), "or the REGISTRATION REJECT message is not
+    /// integrity protected": without integrity protection the Extended 5GMM
+    /// cause does not keep the current TAI out. It is stored and memorized,
+    /// and T3247's expiry removes it (§5.3.20.2). An unprotected reject can
+    /// use the IE neither to keep a TA from being stored nor to forbid it for
+    /// good.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with iii) not checking the
+    /// protection, this fails at "stored".
+    #[test]
+    fn an_unprotected_15_with_satellite_not_allowed_stores_the_current_tai_709() {
+        let mut orch = registering_from_tai_not_in_list();
+        orch.handle_downlink(&reject_15_709(Some(0x01)));
+        assert!(t3247_started(&orch), "#15 without integrity protection");
+        assert_eq!(orch.forbidden_tais_roaming(), &[TAI_NOT_IN_LIST], "stored");
+        assert_eq!(
+            orch.unprotected_reject_tais,
+            vec![TAI_NOT_IN_LIST],
+            "memorized"
+        );
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, false, 1));
+        assert!(
+            orch.forbidden_tais_roaming().is_empty(),
+            "T3247 expiry removes it"
+        );
+    }
+
+    /// **#709**, §5.6.1.5: a SERVICE REJECT's forbidden-TAI IEs are stored
+    /// whatever its cause ("Regardless of the 5GMM cause value", #361), and,
+    /// unlike a REGISTRATION REJECT's (§5.5.1.2.5, #707), its #12 and #13
+    /// store the current TAI as well: §5.6.1.5 sets no "IE is not included"
+    /// condition for them. #15 stores it only without a valid roaming IE
+    /// (1) ii)). An IE that is not a valid TAI list (17 TAIs) is not present
+    /// (§7.7.1): none of its TAIs is stored, and #15 stores the current TAI.
+    /// Integrity protected: nothing is memorized.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with #12 storing the current TAI
+    /// only without the regional IE, as a REGISTRATION REJECT does, this fails
+    /// at "#12, regional IE".
+    #[test]
+    fn a_service_reject_stores_the_current_tai_whatever_its_ies_709() {
+        let other = tai_707(HOME_707, 9);
+        let ie = || encode_tai_list(&[other]);
+        let invalid = || Some(tai_list_707(&[other; 17]));
+        let cur = FIXTURE_TAI;
+        for (what, cause, roaming, service, want_roaming, want_service) in [
+            (
+                "#12, regional IE",
+                MmCause::TrackingAreaNotAllowed,
+                None,
+                ie(),
+                vec![],
+                vec![other, cur],
+            ),
+            (
+                "#12, both IEs",
+                MmCause::TrackingAreaNotAllowed,
+                ie(),
+                ie(),
+                vec![other],
+                vec![other, cur],
+            ),
+            (
+                "#13, roaming IE",
+                MmCause::RoamingNotAllowedInTa,
+                ie(),
+                None,
+                vec![other, cur],
+                vec![],
+            ),
+            (
+                "#15, roaming IE",
+                MmCause::NoSuitableCellsInTa,
+                ie(),
+                None,
+                vec![other],
+                vec![],
+            ),
+            (
+                "#15, invalid roaming IE",
+                MmCause::NoSuitableCellsInTa,
+                invalid(),
+                None,
+                vec![cur],
+                vec![],
+            ),
+        ] {
+            let mut orch = connected_without_user_plane_with_sr_in_flight();
+            let outs = reject_service_request_with(&mut orch, cause, 2, |r| {
+                r.forbidden_tais_roaming = roaming;
+                r.forbidden_tais_service = service;
+            });
+            assert_eq!(
+                orch.forbidden_tais_roaming(),
+                want_roaming.as_slice(),
+                "{what}"
+            );
+            assert_eq!(
+                orch.forbidden_tais_service(),
+                want_service.as_slice(),
+                "{what}"
+            );
+            assert!(orch.unprotected_reject_tais.is_empty(), "{what}: protected");
+            assert!(
+                outs.iter().any(|o| matches!(
+                    o,
+                    MmOutput::ForbiddenTaisChanged { roaming, service }
+                        if roaming == &want_roaming && service == &want_service
+                )),
+                "{what}: the lists go to RRC: {outs:?}"
+            );
+        }
+    }
+
+    /// **#709**, §5.6.1.5 #12, #13, #15 and §5.3.20.2: a SERVICE REJECT
+    /// without integrity protection starts T3247 and stores the current TAI
+    /// memorized, beside its forbidden-TAI IE's TAIs, so T3247's expiry
+    /// removes them all. A current TAI an integrity protected reject stored
+    /// before is not memorized, and stays. Before, the current TAI was never
+    /// memorized: a spoofed SERVICE REJECT #12, #13 or #15 forbade the TA
+    /// until the list overflowed.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with #12, #13 or #15 storing the
+    /// current TAI unmemorized, this fails at "#12: memorized", "#13:
+    /// memorized" or "#15: memorized".
+    #[test]
+    fn an_unprotected_service_rejects_current_tai_lasts_until_t3247_709() {
+        let other = tai_707(HOME_707, 9);
+        let plain = |cause: MmCause| {
+            let mut rej = ServiceReject::new(cause);
+            rej.forbidden_tais_service = encode_tai_list(&[other]);
+            let mut pdu = Vec::new();
+            rej.encode(&mut pdu);
+            pdu
+        };
+        for (cause, regional) in [
+            (MmCause::TrackingAreaNotAllowed, true),
+            (MmCause::RoamingNotAllowedInTa, false),
+            (MmCause::NoSuitableCellsInTa, false),
+        ] {
+            let what = format!("#{}", cause as u8);
+            let mut orch = connected_without_user_plane_with_sr_in_flight();
+            orch.handle_downlink(&plain(cause));
+            assert!(t3247_started(&orch), "{what}: T3247");
+            let list = if regional {
+                orch.forbidden_tais_service()
+            } else {
+                orch.forbidden_tais_roaming()
+            };
+            assert!(list.contains(&FIXTURE_TAI), "{what}: stored: {list:02x?}");
+            assert!(
+                orch.unprotected_reject_tais.contains(&FIXTURE_TAI),
+                "{what}: memorized"
+            );
+            assert!(orch.unprotected_reject_tais.contains(&other), "{what}");
+            orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, false, 1));
+            assert!(
+                orch.forbidden_tais_roaming().is_empty()
+                    && orch.forbidden_tais_service().is_empty(),
+                "{what}: T3247 expiry removes them"
+            );
+        }
+
+        let mut orch = connected_without_user_plane_with_sr_in_flight();
+        orch.forbidden_tais_roaming.push(FIXTURE_TAI);
+        orch.handle_downlink(&plain(MmCause::RoamingNotAllowedInTa));
+        assert!(
+            !orch.unprotected_reject_tais.contains(&FIXTURE_TAI),
+            "already stored: not memorized"
+        );
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, false, 1));
+        assert_eq!(
+            orch.forbidden_tais_roaming(),
+            &[FIXTURE_TAI],
+            "already stored: it stays"
         );
     }
 }
