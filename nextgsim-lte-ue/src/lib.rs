@@ -14,4 +14,5 @@ pub mod control;
 pub mod nas;
 pub mod rrc;
 pub mod task;
+pub mod tun;
 pub mod uplink_buffer;

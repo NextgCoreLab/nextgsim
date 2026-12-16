@@ -15,6 +15,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - nr-ue, nr-gnb, lte-ue and lte-enb take their shutdown path on SIGTERM as on Ctrl+C, so
   `docker stop`, `docker compose down` and a pod termination stop them cleanly instead of killing
   them (or, as PID 1, waiting out the grace period). #652
+- lte-ue programs a default route and a source rule for its default bearer's PDN address, as nr-ue
+  does for a PDU session (#650); `tun.configure_routing: false` turns it off. Before, the setting
+  was read by nothing. #653
 - nr-ue writes a policy rule (priority 20039) and a route table (`0x4E470000` + the interface index)
   per PDU session into its network namespace unless `-r` / `--no-routing-config` is given (since
   #650). Where policy routing is unsupported (not Linux) it says so at debug level only. #659
