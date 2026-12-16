@@ -19,20 +19,26 @@
 //!    captured text and assert nothing; callers are expected to pin something
 //!    that *must* be present before concluding anything from what is missing.
 //! 3. **`tracing`'s callsite-interest cache is PROCESS-GLOBAL, while
-//!    `with_default` is per-THREAD.** Registering or dropping a dispatcher
-//!    rebuilds that cache for every callsite (`tracing_core::callsite::
-//!    register_dispatch`), so two captures running concurrently rebuild each
-//!    other's — and a callsite re-evaluated at the instant no dispatcher is
-//!    registered is cached as `Interest::never()` and stays off until the next
-//!    registration. One capture then loses a line while another capture's guard
-//!    was being dropped. [`capture_logs`] therefore takes [`CAPTURE_LOCK`] so only
-//!    one capture exists at a time.
+//!    `with_default` is per-THREAD.** Two ways it loses a line:
 //!
-//!    This is not hypothetical: CI's sidelink job failed on issue #136's merge
-//!    commit with the ranging task's *stopped* line captured and its *started* line
-//!    missing — two `info!` calls in the same function, on the same thread, under
-//!    the same subscriber. The extra tests in that commit changed the timing; the
-//!    hazard was already there.
+//!    a. Registering or dropping a dispatcher rebuilds that cache for every
+//!       callsite (`tracing_core::callsite::register_dispatch`), so two captures
+//!       running concurrently rebuild each other's. [`capture_logs`] therefore
+//!       takes [`CAPTURE_LOCK`] so only one capture exists at a time. CI's
+//!       sidelink job failed on issue #136's merge commit with the ranging task's
+//!       *stopped* line captured and its *started* line missing.
+//!    b. A callsite's interest is computed when it is first reached
+//!       (`DefaultCallsite::register`). With exactly one dispatcher registered,
+//!       tracing-core (0.1.36, `Dispatchers::rebuilder`, `Rebuilder::JustOne`)
+//!       does not ask the registered dispatchers: it asks the *registering
+//!       thread's* default. A test thread with no capture has none, so a callsite
+//!       that thread reaches first while a capture is alive is cached as
+//!       `Interest::never()` until the next registration, and the capture misses
+//!       it (issue #666: 15 runs in 50 for #645's log test, 5 in 6 for #644's).
+//!       [`capture_logs`] therefore registers one never-dropped
+//!       [`NoSubscriber`](tracing::subscriber::NoSubscriber) dispatcher first:
+//!       with two registered, the interest is taken from every registered
+//!       dispatcher, whichever thread asks, and the capture's is among them.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -143,6 +149,9 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
     }
 }
 
+/// A second dispatcher, alive for the whole test process: hazard 3b.
+static PINNED_DISPATCH: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+
 /// Runs `body` with a capturing subscriber installed and returns everything it
 /// logged.
 ///
@@ -157,10 +166,14 @@ pub(crate) fn capture_logs<F: FnOnce()>(body: F) -> String {
         .with_ansi(false)
         .finish();
 
-    // Held for the whole capture: see hazard 3. Poisoning is tolerated rather than
+    // Held for the whole capture: see hazard 3a. Poisoning is tolerated rather than
     // propagated -- one panicking capture test must not turn every other one into a
     // failure whose message is about a mutex.
     let _guard = hold_capture_lock();
+    // Registered before the capture's own dispatcher and never dropped, so that a
+    // capture is never the only dispatcher registered: see hazard 3b.
+    PINNED_DISPATCH
+        .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
     tracing::subscriber::with_default(subscriber, body);
 
     captured.text()
@@ -240,6 +253,34 @@ mod tests {
         assert!(
             !b.contains(FIRST),
             "and none of the other thread's; captured: {b:?}"
+        );
+    }
+
+    /// Reached only by [`a_callsite_another_thread_reaches_first_is_captured_666`],
+    /// so its callsite is registered there and nowhere else.
+    fn probe_666() {
+        tracing::info!("capture probe 666");
+    }
+
+    /// **#666** (hazard 3b): a callsite that a thread without a capture reaches
+    /// first, while a capture is alive, is still logged by the capture. This is
+    /// the parallel runner's case made deterministic: the other thread registers
+    /// the callsite before the capturing thread reaches it.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-666): without the pinned dispatcher, the
+    /// callsite is cached as never and this fails at "once".
+    #[test]
+    fn a_callsite_another_thread_reaches_first_is_captured_666() {
+        let logs = capture_logs(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(probe_666).join().expect("uncaptured thread");
+            });
+            probe_666();
+        });
+        assert_eq!(
+            logs.matches("capture probe 666").count(),
+            1,
+            "once: the capturing thread's event, not the other thread's; captured: {logs:?}"
         );
     }
 }

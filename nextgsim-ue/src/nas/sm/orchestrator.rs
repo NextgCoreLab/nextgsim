@@ -4007,17 +4007,8 @@ mod tests {
     /// own clause: §5.5.1.3.4 a) for a REGISTRATION ACCEPT, §5.6.1.4.1 a) for a
     /// SERVICE ACCEPT, §5.6.1.5 a) for a SERVICE REJECT. Before, every release
     /// cited §5.6.1.4.2, the control plane CIoT case this UE never uses.
-    ///
-    /// A line can be missing from a capture for a reason outside this code:
-    /// `tracing`'s callsite interest is process-global (test_support, hazard
-    /// 3). With the capture's dispatcher the only one alive, tracing-core
-    /// (0.1.36, `Dispatchers::rebuilder`, `has_just_one`) computes the interest
-    /// of a callsite that another test thread registers first, here the other
-    /// status-IE tests, from that thread's own default dispatcher, which is
-    /// none, and caches `Interest::never` until the next capture rebuilds every
-    /// interest. Without a second capture this failed 10 runs in 50. A
-    /// callsite is registered once, so a capture missing a line is taken
-    /// again, up to 3 times; a line with the wrong content fails at once.
+    /// The other status-IE tests reach the same log lines on other threads;
+    /// `capture_logs` keeps them (test_support, hazard 3b, #666).
     #[test]
     fn the_status_ie_log_lines_name_the_clause_of_their_message_645() {
         // PSI 1 established and released, PSI 2 pending and kept
@@ -4051,13 +4042,7 @@ mod tests {
                 "TS 24.501 §5.6.1.5 a)",
             ),
         ] {
-            let mut logs = String::new();
-            for _ in 0..3 {
-                logs = capture(message);
-                if line_for(&logs, 1).is_some() && line_for(&logs, 2).is_some() {
-                    break;
-                }
-            }
+            let logs = capture(message);
             for (psi, what) in [(1, "releasing locally"), (2, "kept")] {
                 let line = line_for(&logs, psi)
                     .unwrap_or_else(|| panic!("{name}: no line for PSI {psi} in {logs}"));
