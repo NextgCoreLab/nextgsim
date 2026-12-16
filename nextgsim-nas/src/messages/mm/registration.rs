@@ -2028,6 +2028,8 @@ mod registration_reject_iei {
     pub const FORBIDDEN_TAIS_SERVICE_OLD: u8 = 0x3C;
     /// Access technology utilization control (TLV, §9.11.3.110).
     pub const ACCESS_TECH_UTILIZATION_CONTROL: u8 = 0x63;
+    /// Extended 5GMM cause (TLV, 3 octets, §9.11.3.109).
+    pub const EXTENDED_5GMM_CAUSE: u8 = 0x62;
 }
 
 /// Registration Reject message (network to UE)
@@ -2057,6 +2059,10 @@ pub struct RegistrationReject {
     /// value part. Kept because its presence changes the forbidden-TAI
     /// handling (TS 24.501 §5.5.1.2.5, §5.5.1.3.5).
     pub access_tech_utilization_control: Option<Vec<u8>>,
+    /// Extended 5GMM cause (optional, TLV, IEI 0x62, §9.11.3.109): its value
+    /// octet (#709). Sent with #15 (§8.2.9.15); see
+    /// [`Self::satellite_ng_ran_not_allowed`].
+    pub extended_mm_cause: Option<u8>,
 }
 
 impl RegistrationReject {
@@ -2071,6 +2077,13 @@ impl RegistrationReject {
     /// Create a Registration Reject with a cause value
     pub fn with_cause(cause: MmCause) -> Self {
         Self::new(Ie5gMmCause::new(cause))
+    }
+
+    /// Whether the reject carries the Extended 5GMM cause "Satellite NG-RAN
+    /// not allowed in PLMN": Sat-NR, bit 1 of the value octet, set
+    /// (§9.11.3.109). Bits 2 to 8 are spare and not read.
+    pub fn satellite_ng_ran_not_allowed(&self) -> bool {
+        self.extended_mm_cause.is_some_and(|v| v & 0x01 != 0)
     }
 
     /// Decode from bytes (after header has been parsed)
@@ -2168,6 +2181,25 @@ impl RegistrationReject {
                     };
                     field.get_or_insert(value);
                 }
+                registration_reject_iei::EXTENDED_5GMM_CAUSE => {
+                    buf.advance(1);
+                    if buf.remaining() < 1 {
+                        break;
+                    }
+                    let len = buf.get_u8() as usize;
+                    if buf.remaining() < len {
+                        break;
+                    }
+                    // §9.11.3.109: one value octet. With none the IE is
+                    // syntactically incorrect, so not present (§7.7.1); octets
+                    // past the first are skipped, as for the timer IEs above.
+                    // Of a repeated IE the first counts (§7.6.3) (#709).
+                    if len >= 1 {
+                        let value = buf.get_u8();
+                        buf.advance(len - 1);
+                        msg.extended_mm_cause.get_or_insert(value);
+                    }
+                }
                 _ => {
                     // Skip an IE this decoder does not keep, by its format
                     // (TS 24.501 §11.2.4): IEIs 0x80 and up are type 1 TV (one
@@ -2243,16 +2275,24 @@ impl RegistrationReject {
                 registration_reject_iei::FORBIDDEN_TAIS_SERVICE,
                 &self.forbidden_tais_service,
             ),
-            (
-                registration_reject_iei::ACCESS_TECH_UTILIZATION_CONTROL,
-                &self.access_tech_utilization_control,
-            ),
         ] {
             if let Some(v) = value {
                 buf.put_u8(iei);
                 buf.put_u8(v.len() as u8);
                 buf.put_slice(v);
             }
+        }
+
+        if let Some(value) = self.extended_mm_cause {
+            buf.put_u8(registration_reject_iei::EXTENDED_5GMM_CAUSE);
+            buf.put_u8(1);
+            buf.put_u8(value);
+        }
+
+        if let Some(ref v) = self.access_tech_utilization_control {
+            buf.put_u8(registration_reject_iei::ACCESS_TECH_UTILIZATION_CONTROL);
+            buf.put_u8(v.len() as u8);
+            buf.put_slice(v);
         }
     }
 
@@ -2940,5 +2980,95 @@ mod tests {
         body.extend(std::iter::repeat_n(0x00, 255));
         let decoded = RegistrationReject::decode(&mut &body[..]).unwrap();
         assert_eq!(decoded.forbidden_tais_roaming.map(|v| v.len()), Some(255));
+    }
+
+    // ========================================================================
+    // REGISTRATION REJECT Extended 5GMM cause (#709)
+    // ========================================================================
+
+    /// **#709**, TS 24.501 Table 8.2.9.1.1, §9.11.3.109: the Extended 5GMM
+    /// cause (0x62, TLV, one value octet) survives a round trip, beside the
+    /// IEs around it. Sat-NR is bit 1: 0x01 is "Satellite NG-RAN not allowed
+    /// in PLMN", 0x00 "allowed"; the spare bits 2 to 8 are not read. Before,
+    /// decode skipped the IE.
+    #[test]
+    fn registration_reject_extended_5gmm_cause_round_trip_709() {
+        for (value, not_allowed) in [(0x01u8, true), (0x00, false), (0xFF, true), (0xFE, false)] {
+            let mut msg = RegistrationReject::with_cause(MmCause::NoSuitableCellsInTa);
+            msg.forbidden_tais_roaming = Some(vec![0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x07]);
+            msg.extended_mm_cause = Some(value);
+            msg.access_tech_utilization_control = Some(vec![0x01, 0x02]);
+            let mut buf = Vec::new();
+            msg.encode(&mut buf);
+            assert!(
+                buf.windows(3).any(|w| w == [0x62, 0x01, value]),
+                "IEI 0x62, length 1, the value: {buf:02X?}"
+            );
+            let decoded = RegistrationReject::decode(&mut &buf[3..]).unwrap();
+            assert_eq!(decoded, msg, "{value:#04x}");
+            assert_eq!(
+                decoded.satellite_ng_ran_not_allowed(),
+                not_allowed,
+                "{value:#04x}"
+            );
+        }
+        assert!(
+            !RegistrationReject::with_cause(MmCause::NoSuitableCellsInTa)
+                .satellite_ng_ran_not_allowed()
+        );
+    }
+
+    /// **#709**, abuse cases for the Extended 5GMM cause: an empty one is
+    /// syntactically incorrect, so not present (§7.7.1), and the IEs after it
+    /// still decode; octets past the first are skipped; of a repeated IE the
+    /// first counts (§7.6.3); a length past the end of the message, or an IE
+    /// cut after its IEI, ends the walk without a panic, the IEs before it
+    /// kept.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with the last occurrence kept,
+    /// this fails at "the first of a repeated IE"; with an empty IE read as a
+    /// value, at "empty".
+    #[test]
+    fn registration_reject_malformed_extended_5gmm_cause_709() {
+        let tai_ie = [0x1D, 7, 0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x07];
+        let decode = |body: &[u8]| RegistrationReject::decode(&mut &body[..]).unwrap();
+
+        let empty = decode(&[&[15u8, 0x62, 0x00][..], &tai_ie].concat());
+        assert_eq!(empty.extended_mm_cause, None, "empty");
+        assert!(
+            empty.forbidden_tais_roaming.is_some(),
+            "empty: the IE after"
+        );
+
+        let long = decode(&[&[15u8, 0x62, 0x03, 0x01, 0xAA, 0xBB][..], &tai_ie].concat());
+        assert_eq!(
+            long.extended_mm_cause,
+            Some(0x01),
+            "longer: the first octet"
+        );
+        assert!(
+            long.forbidden_tais_roaming.is_some(),
+            "longer: the IE after"
+        );
+
+        let repeated = decode(&[15u8, 0x62, 0x01, 0x01, 0x62, 0x01, 0x00]);
+        assert_eq!(
+            repeated.extended_mm_cause,
+            Some(0x01),
+            "the first of a repeated IE"
+        );
+        let repeated = decode(&[15u8, 0x62, 0x00, 0x62, 0x01, 0x01]);
+        assert_eq!(
+            repeated.extended_mm_cause,
+            Some(0x01),
+            "an empty first one is not present, so the next counts"
+        );
+
+        let past_end = decode(&[15u8, 0x16, 0x01, 0x21, 0x62, 0x05, 0x01]);
+        assert_eq!(past_end.t3502_value, Some(0x21));
+        assert_eq!(past_end.extended_mm_cause, None, "length past the end");
+        let cut = decode(&[15u8, 0x16, 0x01, 0x21, 0x62]);
+        assert_eq!(cut.t3502_value, Some(0x21));
+        assert_eq!(cut.extended_mm_cause, None, "cut after the IEI");
     }
 }

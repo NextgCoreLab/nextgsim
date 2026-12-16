@@ -111,6 +111,19 @@ pub enum PsState {
     InactivePending,
 }
 
+impl PsState {
+    /// The state's name in TS 24.501 §6.1.3.2.1, for log lines.
+    pub fn spec_name(self) -> &'static str {
+        match self {
+            PsState::Inactive => "PDU SESSION INACTIVE",
+            PsState::ActivePending => "PDU SESSION ACTIVE PENDING",
+            PsState::Active => "PDU SESSION ACTIVE",
+            PsState::ModificationPending => "PDU SESSION MODIFICATION PENDING",
+            PsState::InactivePending => "PDU SESSION INACTIVE PENDING",
+        }
+    }
+}
+
 /// The 5GMM message that carried a PDU session status IE. Each has its own
 /// clause for the UE's local release (#645), which
 /// [`SmOrchestrator::reconcile_pdu_session_status`] names in its log lines.
@@ -444,8 +457,37 @@ struct RetryEntry {
     /// End of the UE's own re-attempt wait. A running back-off timer bars the
     /// re-attempt on top of this.
     due_at: std::time::Instant,
-    /// Consecutive failed establishments so far
+    /// Consecutive failed establishments so far. For a session the network
+    /// released, the count `reestablish_after_network_release` bases its wait
+    /// on.
     failures: u32,
+    /// What made the UE ask again: its log line names it (#646)
+    cause: RetryCause,
+}
+
+/// What queued a configured session's re-attempt (#646).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryCause {
+    /// Its establishment failed, or could not go out
+    Failed,
+    /// The network released the session: a PDU session status IE or a
+    /// MODIFICATION REJECT #43 (#608), or a RELEASE COMMAND for lack of
+    /// resources (#379). Nothing the UE asked for failed.
+    ReleasedByNetwork,
+}
+
+impl RetryEntry {
+    /// The re-attempt's log line (#646).
+    fn log_line(&self) -> String {
+        let trigger = match self.cause {
+            RetryCause::Failed => format!("{} failed attempt(s) so far", self.failures),
+            RetryCause::ReleasedByNetwork => "the network released it".to_owned(),
+        };
+        format!(
+            "Re-attempting the configured PDU session for DNN {:?} / S-NSSAI {:?} ({trigger})",
+            self.base.dnn, self.base.s_nssai
+        )
+    }
 }
 
 /// The UE's own re-attempt wait after `failures` consecutive failures.
@@ -829,19 +871,16 @@ impl SmOrchestrator {
         self.retries = waiting;
         let mut outs = Vec::new();
         for r in due {
-            info!(
-                "Re-attempting the configured PDU session for DNN {:?} / S-NSSAI {:?} \
-                 ({} failed attempt(s) so far)",
-                r.base.dnn, r.base.s_nssai, r.failures
-            );
+            info!("{}", r.log_line());
             outs.extend(self.establish_wanted(r.base, r.failures));
         }
         outs
     }
 
     /// Queue the configured session `base` for a re-attempt (#379). `failures`
-    /// counts its consecutive failed establishments including this one.
-    fn queue_retry(&mut self, base: SmSessionParams, failures: u32) {
+    /// counts its consecutive failed establishments including this one;
+    /// `cause` says what made the UE ask again (#646).
+    fn queue_retry(&mut self, base: SmSessionParams, failures: u32, cause: RetryCause) {
         if !self.wanted.contains(&base) || self.retries.iter().any(|r| r.base == base) {
             return;
         }
@@ -869,6 +908,7 @@ impl SmOrchestrator {
             base,
             due_at: std::time::Instant::now() + std::time::Duration::from_secs(u64::from(wait)),
             failures,
+            cause,
         });
     }
 
@@ -881,7 +921,7 @@ impl SmOrchestrator {
             ..
         }) = session
         {
-            self.queue_retry(base, failures.saturating_add(1));
+            self.queue_retry(base, failures.saturating_add(1), RetryCause::Failed);
         }
     }
 
@@ -930,7 +970,7 @@ impl SmOrchestrator {
             "Configured PDU session {} released by the network: re-establishing it (#608)",
             session.psi
         );
-        self.queue_retry(base, failures);
+        self.queue_retry(base, failures, RetryCause::ReleasedByNetwork);
     }
 
     // ========================================================================
@@ -1051,7 +1091,7 @@ impl SmOrchestrator {
                 self.backoff_remaining(params.s_nssai.as_deref(), params.dnn.as_deref())
             );
             if let Some(base) = wanted {
-                self.queue_retry(base, failures);
+                self.queue_retry(base, failures, RetryCause::Failed);
             }
             return Vec::new();
         }
@@ -1071,14 +1111,14 @@ impl SmOrchestrator {
         let Some(psi) = self.allocate_psi() else {
             warn!("No free PDU session identity");
             if let Some(base) = wanted {
-                self.queue_retry(base, failures.saturating_add(1));
+                self.queue_retry(base, failures.saturating_add(1), RetryCause::Failed);
             }
             return Vec::new();
         };
         let Some(pti) = self.pt.allocate() else {
             warn!("No free procedure transaction identity");
             if let Some(base) = wanted {
-                self.queue_retry(base, failures.saturating_add(1));
+                self.queue_retry(base, failures.saturating_add(1), RetryCause::Failed);
             }
             return Vec::new();
         };
@@ -1297,7 +1337,8 @@ impl SmOrchestrator {
             }
             warn!(
                 "{message} PDU session status IE marks PSI {psi} inactive while it is \
-                 {state:?} on the UE: releasing locally (TS 24.501 {clause})"
+                 {} on the UE: releasing locally (TS 24.501 {clause})",
+                state.spec_name()
             );
             let session = self.take_session(psi);
             // Abort any in-flight procedure for this PSI so its PTI is
@@ -2288,7 +2329,7 @@ impl SmOrchestrator {
                 Some(PduSession {
                     wanted: Some(base), ..
                 }),
-            ) => self.queue_retry(base, 1),
+            ) => self.queue_retry(base, 1, RetryCause::ReleasedByNetwork),
             _ => {}
         }
         outs
@@ -3992,6 +4033,10 @@ mod tests {
             orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT),
             vec![SmOutput::SessionReleased { psi }]
         );
+        assert!(
+            !orch.held_retransmissions.contains_key(&mod_pti),
+            "the release drops the hold (#673)"
+        );
 
         let est_pti = unwrap_ul(first_sent_pdu(&orch.start_establishment(test_params()))).1[2];
         assert_eq!(est_pti, mod_pti, "precondition: the PTI is used again");
@@ -4000,24 +4045,14 @@ mod tests {
             vec![],
             "on the connection the new request is not sent again"
         );
-        assert!(orch.held_retransmissions.is_empty());
     }
 
     /// #645 (m3): the log lines name the message that carried the IE and its
     /// own clause: §5.5.1.3.4 a) for a REGISTRATION ACCEPT, §5.6.1.4.1 a) for a
     /// SERVICE ACCEPT, §5.6.1.5 a) for a SERVICE REJECT. Before, every release
     /// cited §5.6.1.4.2, the control plane CIoT case this UE never uses.
-    ///
-    /// A line can be missing from a capture for a reason outside this code:
-    /// `tracing`'s callsite interest is process-global (test_support, hazard
-    /// 3). With the capture's dispatcher the only one alive, tracing-core
-    /// (0.1.36, `Dispatchers::rebuilder`, `has_just_one`) computes the interest
-    /// of a callsite that another test thread registers first, here the other
-    /// status-IE tests, from that thread's own default dispatcher, which is
-    /// none, and caches `Interest::never` until the next capture rebuilds every
-    /// interest. Without a second capture this failed 10 runs in 50. A
-    /// callsite is registered once, so a capture missing a line is taken
-    /// again, up to 3 times; a line with the wrong content fails at once.
+    /// The other status-IE tests reach the same log lines on other threads;
+    /// `capture_logs` keeps them (test_support, hazard 3b, #666).
     #[test]
     fn the_status_ie_log_lines_name_the_clause_of_their_message_645() {
         // PSI 1 established and released, PSI 2 pending and kept
@@ -4051,14 +4086,14 @@ mod tests {
                 "TS 24.501 §5.6.1.5 a)",
             ),
         ] {
-            let mut logs = String::new();
-            for _ in 0..3 {
-                logs = capture(message);
-                if line_for(&logs, 1).is_some() && line_for(&logs, 2).is_some() {
-                    break;
-                }
-            }
-            for (psi, what) in [(1, "releasing locally"), (2, "kept")] {
+            let logs = capture(message);
+            for (psi, what) in [
+                (
+                    1,
+                    "while it is PDU SESSION ACTIVE on the UE: releasing locally",
+                ),
+                (2, "(PDU SESSION ACTIVE PENDING): kept"),
+            ] {
                 let line = line_for(&logs, psi)
                     .unwrap_or_else(|| panic!("{name}: no line for PSI {psi} in {logs}"));
                 assert!(
@@ -4067,6 +4102,28 @@ mod tests {
                 );
             }
             assert!(!logs.contains("§5.6.1.4.2"), "{logs}");
+        }
+    }
+
+    /// **#673** (3): the release line names the session's state as TS 24.501
+    /// §6.1.3.2.1 does, as the line for a kept session already did, not by
+    /// its Rust name ("ModificationPending").
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with `{state:?}` back in the
+    /// line, the #645 log test fails at PSI 1.
+    #[test]
+    fn the_5gsm_state_names_are_the_spec_names_673() {
+        for (state, name) in [
+            (PsState::Inactive, "PDU SESSION INACTIVE"),
+            (PsState::ActivePending, "PDU SESSION ACTIVE PENDING"),
+            (PsState::Active, "PDU SESSION ACTIVE"),
+            (
+                PsState::ModificationPending,
+                "PDU SESSION MODIFICATION PENDING",
+            ),
+            (PsState::InactivePending, "PDU SESSION INACTIVE PENDING"),
+        ] {
+            assert_eq!(state.spec_name(), name, "{state:?}");
         }
     }
 
@@ -5093,6 +5150,68 @@ mod tests {
         assert!(orch.session(psi).is_none());
         assert_eq!(queued_wait(&orch, &test_params()), 2);
         re_establishment_608(&mut orch);
+    }
+
+    /// **#646**: the re-attempt's log line says what made the UE ask again. A
+    /// session the network released (a PDU session status IE or a
+    /// MODIFICATION REJECT #43, #608; a RELEASE COMMAND for lack of resources,
+    /// #379) is not a failed attempt; a rejected establishment is.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with the old wording, this fails
+    /// at "status IE"; with the RELEASE COMMAND queued as a failure, at
+    /// "RELEASE COMMAND #26".
+    #[test]
+    fn a_re_attempt_logs_what_made_the_ue_ask_again_646() {
+        let retry_line = |orch: &mut SmOrchestrator| {
+            expire_backoffs(orch);
+            elapse_retry_waits(orch);
+            let logs = crate::test_support::capture_logs(|| {
+                one_request(&orch.retry_wanted_sessions());
+            });
+            logs.lines()
+                .find(|l| l.contains("Re-attempting the configured PDU session"))
+                .map(str::to_owned)
+                .unwrap_or_else(|| panic!("no re-attempt line in {logs:?}"))
+        };
+        const RELEASED: &str = "/ S-NSSAI Some([1]) (the network released it)";
+
+        let (mut orch, _) = configured_and_up_608();
+        orch.reconcile_pdu_session_status(0, SERVICE_ACCEPT);
+        let line = retry_line(&mut orch);
+        assert!(line.contains(RELEASED), "status IE: {line}");
+        assert!(!line.contains("failed"), "status IE: {line}");
+
+        let (mut orch, psi) = configured_and_up_608();
+        let (_, inner) = unwrap_ul(first_sent_pdu(&orch.start_modification(psi)));
+        deliver(
+            &mut orch,
+            modification_reject_bytes_608(psi, inner[2], SmCause::InvalidPduSessionIdentity),
+            psi,
+        );
+        let line = retry_line(&mut orch);
+        assert!(line.contains(RELEASED), "MODIFICATION REJECT #43: {line}");
+
+        let (mut orch, psi) = configured_and_up_608();
+        deliver(
+            &mut orch,
+            release_command_bytes(psi, SmCause::InsufficientResources, None),
+            psi,
+        );
+        let line = retry_line(&mut orch);
+        assert!(line.contains(RELEASED), "RELEASE COMMAND #26: {line}");
+
+        let (mut orch, ids) = configured(&[test_params()]);
+        let (psi, pti) = ids[0];
+        deliver(
+            &mut orch,
+            reject_bytes(psi, pti, SmCause::InsufficientResources, None),
+            psi,
+        );
+        let line = retry_line(&mut orch);
+        assert!(
+            line.contains("/ S-NSSAI Some([1]) (1 failed attempt(s) so far)"),
+            "ESTABLISHMENT REJECT #26: {line}"
+        );
     }
 
     /// #629: a configured session whose establishment is still pending when
