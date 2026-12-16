@@ -4918,6 +4918,11 @@ impl RrcTask {
             .target_cell()
             .and_then(|cell| cell.new_ue_id)
             .and_then(|id| u16::try_from(id).ok());
+        // And the radio bearers the command stated (#626), for the same reason.
+        let bearer_reconfiguration = self
+            .handover_manager
+            .bearer_reconfiguration()
+            .map(<[u8]>::to_vec);
 
         self.handover_manager.sync_complete();
 
@@ -4973,6 +4978,9 @@ impl RrcTask {
                     error!("Failed to give RLS the target C-RNTI: {}", e);
                 }
             }
+            if let Some(bytes) = bearer_reconfiguration {
+                self.apply_handover_bearer_configuration(&bytes).await;
+            }
 
             info!(
                 "Handover successful: {} -> {}",
@@ -4983,6 +4991,36 @@ impl RrcTask {
             // Send RRC Reconfiguration Complete
             self.send_reconfiguration_complete(transaction_id).await;
         }
+    }
+
+    /// Apply the radio bearers a completed handover's command stated (nextgsim
+    /// #626) with the functions an ordinary reconfiguration's go through
+    /// (TS 38.331 §5.3.5.3): the DRBs' user-plane keys (the target's, which
+    /// the command's `masterKeyUpdate` derived), their QoS flow mapping, and
+    /// the NAS indication of each PDU session whose user plane that established
+    /// or released (§5.3.5.6). With `fullConfig` the UE's DRBs are released
+    /// first and the stated ones set up as new (§5.3.5.11), so a session the
+    /// target did not admit loses its user plane, and a DRB the target added
+    /// is set up. Before the Complete, like an ordinary reconfiguration's: the
+    /// target may send on the DRBs as soon as it arrives.
+    ///
+    /// At completion rather than on reception: T304 expiry reverts to the
+    /// source's configuration (§5.3.5.8.3), and applied at completion there is
+    /// no bearer configuration to revert.
+    async fn apply_handover_bearer_configuration(&mut self, bytes: &[u8]) {
+        let Ok(data) =
+            nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration(bytes)
+        else {
+            warn!("The handover command's radio bearer configuration does not decode; not applied");
+            return;
+        };
+        if data.full_config {
+            // §5.3.5.11 released them: a later re-key keys the stated DRBs only.
+            self.keyed_drbs.clear();
+        }
+        self.apply_drb_user_plane_security(bytes).await;
+        self.apply_drb_sdap_mapping(bytes).await;
+        self.indicate_user_plane_changes(&data).await;
     }
 
     /// Give a handover that is still synchronising another attempt (§5.3.5.8.3).
@@ -12281,6 +12319,164 @@ mod tests {
             master_key_update: None,
         })
         .expect("the gNB's own encoder")
+    }
+
+    /// #626: a handover command to the cell with PCI `target_pci` that states
+    /// one DRB, DRB 5 of PSI 8 (QFI 1, default, integrity protected), with
+    /// `fullConfig`.
+    fn bearer_handover_command_626(target_pci: u16) -> Vec<u8> {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            encode_handover_command_with_bearers, DrbIntegrityProtection, DrbRlcMode, DrbSpec,
+            HandoverBearerSession, HandoverCommandParams,
+        };
+        encode_handover_command_with_bearers(
+            &HandoverCommandParams {
+                rrc_transaction_id: 0,
+                target_phys_cell_id: target_pci,
+                new_ue_identity: 1,
+                t304_ms: 500,
+                full_config: true,
+                master_key_update: None,
+            },
+            &[HandoverBearerSession {
+                pdu_session_id: 8,
+                specs: vec![DrbSpec {
+                    drb_id: 5,
+                    lcid: 8,
+                    qfis: vec![1],
+                    default_drb: true,
+                    sdap_header: true,
+                    integrity_protection: DrbIntegrityProtection::Enabled,
+                }],
+                rlc_mode: DrbRlcMode::Unacknowledged,
+            }],
+        )
+        .expect("the gNB's own encoder")
+    }
+
+    /// #626: the user-plane indications the NAS got, as `(psi, established)`.
+    fn user_plane_indications_626(
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> Vec<(u8, bool)> {
+        let mut out = Vec::new();
+        while let Ok(msg) = nas_rx.try_recv() {
+            if let TaskMessage::Message(NasMessage::UserPlaneIndication { psi, established }) = msg
+            {
+                out.push((psi, established));
+            }
+        }
+        out
+    }
+
+    /// #626, TS 38.331 §5.3.5.11 / §5.3.5.6: a handover command whose
+    /// `radioBearerConfig` adds a DRB, with `fullConfig` releasing the one the UE
+    /// had, takes the UE to the target's layout when the handover completes:
+    /// PSI 7's DRB 3 goes, PSI 8's DRB 5 comes, and the NAS is told both. The
+    /// handover path used to return before any DRB handling.
+    #[test]
+    fn a_handover_command_adds_and_releases_drbs_626() {
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            assert_eq!(
+                task.drb_sessions.sessions(),
+                1 << 7,
+                "precondition: PSI 7's DRB"
+            );
+            task.handle_signal_changed(2, -70).await;
+            while nas_rx.try_recv().is_ok() {}
+            while rls_rx.try_recv().is_ok() {}
+
+            let command = bearer_handover_command_626(2);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&command))
+                .await;
+
+            assert_eq!(task.serving_cell_id, Some(2), "precondition: completed");
+            assert_eq!(task.drb_sessions.sessions(), 1 << 8, "the target's layout");
+            assert_eq!(
+                user_plane_indications_626(&mut nas_rx),
+                vec![(7, false), (8, true)]
+            );
+            #[cfg(feature = "up-security")]
+            assert_eq!(
+                task.keyed_drbs,
+                vec![(8, 5, true)],
+                "DRB 3 was released; DRB 5 is keyed with the target's keys"
+            );
+            #[cfg(feature = "sdap-dataplane")]
+            assert_eq!(
+                sdap_rule_changes_704(&mut rls_rx),
+                vec![Err(None), Ok((8, 5, vec![1], true, vec![]))],
+                "the SDAP rules start again from the command's"
+            );
+        });
+    }
+
+    /// #626, timeout: the command's radio bearers are applied when the handover
+    /// completes, so while T304 runs nothing changes, and a T304 expiry leaves
+    /// the source's DRBs and tells the NAS nothing.
+    #[test]
+    fn a_handover_that_times_out_keeps_the_sources_drbs_626() {
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            while nas_rx.try_recv().is_ok() {}
+
+            let command = bearer_handover_command_626(UNACQUIRABLE_PCI);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&command))
+                .await;
+            assert_eq!(task.handover_manager.state(), HandoverState::Synchronizing);
+            assert!(
+                task.handover_manager.bearer_reconfiguration().is_some(),
+                "precondition: the command's bearers are held"
+            );
+            assert_eq!(task.drb_sessions.sessions(), 1 << 7, "nothing applied yet");
+
+            task.handover_manager.expire_t304_for_test();
+            task.check_guard_timers().await;
+            assert_eq!(task.drb_sessions.sessions(), 1 << 7, "the source's DRB");
+            assert!(
+                user_plane_indications_626(&mut nas_rx).is_empty(),
+                "no user-plane change reached the NAS"
+            );
+        });
+    }
+
+    /// #626: a handover command with no `radioBearerConfig` (the intra-gNB and
+    /// DAPS commands) keeps the UE's DRBs, as before.
+    #[test]
+    fn a_handover_command_without_bearers_keeps_the_drbs_626() {
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            task.handle_signal_changed(2, -70).await;
+            while nas_rx.try_recv().is_ok() {}
+            let pdu = handover_command_pdu(2, 500);
+            assert!(parse_handover_command(&pdu)
+                .expect("parse")
+                .bearer_reconfiguration
+                .is_none());
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
+                .await;
+            assert_eq!(task.serving_cell_id, Some(2), "precondition: completed");
+            assert_eq!(task.drb_sessions.sessions(), 1 << 7);
+            assert!(user_plane_indications_626(&mut nas_rx).is_empty());
+        });
     }
 
     /// The T304 the network signalled must be the one the UE runs.

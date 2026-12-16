@@ -3953,6 +3953,133 @@ mod tests {
              configuration; a UE reading both must not get two different answers"
         );
     }
+
+    fn ho_params_626(full_config: bool) -> HandoverCommandParams {
+        HandoverCommandParams {
+            rrc_transaction_id: 0,
+            target_phys_cell_id: 407,
+            new_ue_identity: 0x4601,
+            t304_ms: 1000,
+            full_config,
+            master_key_update: Some(MasterKeyUpdateParams {
+                key_set_change_indicator: false,
+                next_hop_chaining_count: 2,
+            }),
+        }
+    }
+
+    fn ho_session_626(psi: u8, drbs: &[(u8, u8, &[u8], bool)]) -> HandoverBearerSession {
+        HandoverBearerSession {
+            pdu_session_id: psi,
+            specs: drbs
+                .iter()
+                .map(|&(drb_id, lcid, qfis, default_drb)| DrbSpec {
+                    drb_id,
+                    lcid,
+                    qfis: qfis.to_vec(),
+                    default_drb,
+                    sdap_header: true,
+                    integrity_protection: DrbIntegrityProtection::Enabled,
+                })
+                .collect(),
+            rlc_mode: DrbRlcMode::Unacknowledged,
+        }
+    }
+
+    /// #626, TS 38.331 §5.3.5.11 / §5.3.5.6.5: a handover command can state the
+    /// target's DRBs. Every session's DRBs ride its `radioBearerConfig`, their RLC
+    /// bearers ride the `masterCellGroup` beside the `reconfigurationWithSync`,
+    /// and the message still reads as the same handover command. Before, the
+    /// command carried no `radioBearerConfig`.
+    #[test]
+    fn a_handover_command_states_every_sessions_drbs_626() {
+        let sessions = [
+            ho_session_626(5, &[(5, 8, &[5], true)]),
+            ho_session_626(6, &[(6, 9, &[1], true), (20, 23, &[2], false)]),
+        ];
+        let bytes =
+            encode_handover_command_with_bearers(&ho_params_626(true), &sessions).expect("encode");
+
+        let command = decode_handover_command(&bytes).expect("still a handover command");
+        assert_eq!(command.target_phys_cell_id, 407);
+        assert_eq!(command.new_ue_identity, 0x4601);
+        assert!(command.full_config);
+        assert_eq!(
+            command.master_key_update.map(|u| u.next_hop_chaining_count),
+            Some(2)
+        );
+
+        let data = decode_rrc_reconfiguration(&bytes).expect("decode");
+        let rbc: RadioBearerConfig =
+            decode_rrc(&data.radio_bearer_config.expect("a radioBearerConfig")).expect("rbc");
+        let cgc: CellGroupConfig =
+            decode_rrc(&data.master_cell_group.expect("a masterCellGroup")).expect("cgc");
+        for session in &sessions {
+            let read: Vec<(u8, Vec<u8>, bool)> = read_drb_specs(&rbc, session.pdu_session_id)
+                .into_iter()
+                .map(|s| (s.drb_id, s.qfis, s.default_drb))
+                .collect();
+            let want: Vec<(u8, Vec<u8>, bool)> = session
+                .specs
+                .iter()
+                .map(|s| (s.drb_id, s.qfis.clone(), s.default_drb))
+                .collect();
+            assert_eq!(read, want, "PSI {}", session.pdu_session_id);
+            for spec in &session.specs {
+                assert_eq!(lcid_for_drb(&cgc, spec.drb_id), Some(spec.lcid));
+            }
+        }
+    }
+
+    /// #626: with no session the command is the plain handover command, byte
+    /// for byte, so an intra-gNB or DAPS command is unchanged.
+    #[test]
+    fn a_handover_command_without_sessions_is_the_plain_one_626() {
+        let plain = encode_handover_command(&ho_params_626(true)).unwrap();
+        let with_none = encode_handover_command_with_bearers(&ho_params_626(true), &[]).unwrap();
+        assert_eq!(plain, with_none);
+    }
+
+    /// #626, abuse: a session named twice, a DRB or LCID shared by two sessions,
+    /// and more than maxDRB (29) DRBs are refused, not encoded.
+    #[test]
+    fn a_handover_command_refuses_a_bearer_layout_it_cannot_state_626() {
+        let p = ho_params_626(true);
+        let twice = [
+            ho_session_626(5, &[(5, 8, &[5], true)]),
+            ho_session_626(5, &[(6, 9, &[6], true)]),
+        ];
+        assert!(build_handover_command_with_bearers_params(&p, &twice).is_err());
+        let shared_drb = [
+            ho_session_626(5, &[(5, 8, &[5], true)]),
+            ho_session_626(6, &[(5, 9, &[6], true)]),
+        ];
+        assert!(build_handover_command_with_bearers_params(&p, &shared_drb).is_err());
+        let shared_lcid = [
+            ho_session_626(5, &[(5, 8, &[5], true)]),
+            ho_session_626(6, &[(6, 8, &[6], true)]),
+        ];
+        assert!(build_handover_command_with_bearers_params(&p, &shared_lcid).is_err());
+        let thirty: Vec<HandoverBearerSession> = (1..=15u8)
+            .map(|psi| {
+                ho_session_626(
+                    psi,
+                    &[
+                        (psi, psi + 2, &[1], true),
+                        (psi + 15, psi + 17, &[2], false),
+                    ],
+                )
+            })
+            .collect();
+        // Refused up front, by name, not only by the encoder's SIZE (1..maxDRB).
+        let err = build_handover_command_with_bearers_params(&p, &thirty).unwrap_err();
+        assert!(err.to_string().contains("maxDRB"), "{err}");
+        let ok = [
+            ho_session_626(5, &[(5, 8, &[5], true)]),
+            ho_session_626(6, &[(6, 9, &[6], true)]),
+        ];
+        assert!(build_handover_command_with_bearers_params(&p, &ok).is_ok());
+    }
 }
 
 // ============================================================================
@@ -4180,6 +4307,115 @@ pub fn encode_handover_command(
     params: &HandoverCommandParams,
 ) -> Result<Vec<u8>, RrcReconfigurationError> {
     encode_rrc_reconfiguration(&build_handover_command_params(params)?)
+}
+
+/// The DRBs of one PDU session as a handover command restates them (TS 38.331
+/// §5.3.5.11, §5.3.5.6.5; nextgsim #626).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoverBearerSession {
+    /// The PDU session the DRBs serve (`sdap-Config.pdu-Session`).
+    pub pdu_session_id: u8,
+    /// The session's DRBs on the target, as
+    /// [`build_multi_drb_reconfiguration_params`] takes them.
+    pub specs: Vec<DrbSpec>,
+    /// The RLC mode of the session's DRBs on the target (issue #616).
+    pub rlc_mode: DrbRlcMode,
+}
+
+/// Builds the `RrcReconfigurationParams` for a handover command that also
+/// states the target's radio bearers (nextgsim #626): a `radioBearerConfig`
+/// with every session's DRBs and, beside the `reconfigurationWithSync` in the
+/// `masterCellGroup`, their RLC bearers.
+///
+/// With `fullConfig` the UE releases every DRB and sets up those the message
+/// names (TS 38.331 §5.3.5.11: "for each pdu-Session that is part of the current
+/// UE configuration: ... release each DRB associated to the pdu-Session", and
+/// NOTE 3, "the DRB re-setup is equivalent with a new DRB setup"), so a target
+/// whose bearer layout differs from the source's has the UE adopt it. With no
+/// session this is [`build_handover_command_params`].
+///
+/// Refuses: a PDU session named twice, more than maxDRB (29) DRBs in all, and
+/// a DRB identity or logical channel identity used by two sessions (one MAC
+/// entity), on top of what [`build_multi_drb_radio_bearer_config`] refuses per
+/// session.
+pub fn build_handover_command_with_bearers_params(
+    params: &HandoverCommandParams,
+    sessions: &[HandoverBearerSession],
+) -> Result<RrcReconfigurationParams, RrcReconfigurationError> {
+    let mut out = build_handover_command_params(params)?;
+    if sessions.is_empty() {
+        return Ok(out);
+    }
+    let total: usize = sessions.iter().map(|s| s.specs.len()).sum();
+    if total > 29 {
+        return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+            "a handover command states at most 29 DRBs (maxDRB), not {total}"
+        )));
+    }
+    let mut drbs = Vec::with_capacity(total);
+    let mut rlc_bearers = Vec::with_capacity(total);
+    let mut seen: Vec<&DrbSpec> = Vec::with_capacity(total);
+    for (index, session) in sessions.iter().enumerate() {
+        if sessions[..index]
+            .iter()
+            .any(|s| s.pdu_session_id == session.pdu_session_id)
+        {
+            return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+                "PDU session {} is named twice in one handover command",
+                session.pdu_session_id
+            )));
+        }
+        for spec in &session.specs {
+            if let Some(clash) = seen
+                .iter()
+                .find(|s| s.drb_id == spec.drb_id || s.lcid == spec.lcid)
+            {
+                return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+                    "DRB {} (LCID {}) of PDU session {} clashes with DRB {} (LCID {}) of \
+                     another session",
+                    spec.drb_id, spec.lcid, session.pdu_session_id, clash.drb_id, clash.lcid
+                )));
+            }
+        }
+        seen.extend(session.specs.iter());
+        let rbc = build_multi_drb_radio_bearer_config(session.pdu_session_id, &session.specs)?;
+        drbs.extend(rbc.drb_to_add_mod_list.map(|l| l.0).unwrap_or_default());
+        let bearers: Vec<(u8, u8)> = session.specs.iter().map(|s| (s.drb_id, s.lcid)).collect();
+        let cgc = build_multi_drb_cell_group_config(&bearers, session.rlc_mode)?;
+        rlc_bearers.extend(
+            cgc.rlc_bearer_to_add_mod_list
+                .map(|l| l.0)
+                .unwrap_or_default(),
+        );
+    }
+    let rbc = RadioBearerConfig {
+        extensions: Default::default(),
+        srb_to_add_mod_list: None,
+        srb3_to_release: None,
+        drb_to_add_mod_list: Some(DRB_ToAddModList(drbs)),
+        drb_to_release_list: None,
+        security_config: None,
+    };
+    let mut cgc = build_handover_cell_group_config(
+        params.target_phys_cell_id,
+        params.new_ue_identity,
+        params.t304_ms,
+    )?;
+    cgc.rlc_bearer_to_add_mod_list = Some(CellGroupConfigRlc_BearerToAddModList(rlc_bearers));
+    out.radio_bearer_config = Some(encode_rrc(&rbc)?);
+    out.master_cell_group = Some(encode_rrc(&cgc)?);
+    Ok(out)
+}
+
+/// Builds and encodes a handover command stating the target's radio bearers
+/// (nextgsim #626), see [`build_handover_command_with_bearers_params`].
+pub fn encode_handover_command_with_bearers(
+    params: &HandoverCommandParams,
+    sessions: &[HandoverBearerSession],
+) -> Result<Vec<u8>, RrcReconfigurationError> {
+    encode_rrc_reconfiguration(&build_handover_command_with_bearers_params(
+        params, sessions,
+    )?)
 }
 
 /// Decodes a handover command, i.e. an `RRCReconfiguration` whose

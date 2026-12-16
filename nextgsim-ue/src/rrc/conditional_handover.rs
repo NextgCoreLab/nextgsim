@@ -272,6 +272,9 @@ pub fn handover_command_for(candidate: &ChoCandidateCell, transaction_id: u8) ->
         // it is stated here rather than inherited silently from `HandoverManager::new`:
         // the reader needs to know the network did not choose it.
         t304_ms: CHO_DEFAULT_T304_MS,
+        // The container's `rrc_reconfiguration` is opaque here (see above), so no
+        // radio bearer configuration is read from it (#626).
+        bearer_reconfiguration: None,
     }
 }
 
