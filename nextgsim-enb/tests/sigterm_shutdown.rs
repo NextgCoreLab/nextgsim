@@ -6,7 +6,7 @@
 //!
 //! The eNB runs only with the kernel SCTP backend on Linux (CI's "LTE eNB
 //! kernel SCTP" job). Here it runs on loopback with no MME listening, so it
-//! stays in its S1 connect-and-retry loop, the wait the signal must end.
+//! stays in its S1 connect (and retry) wait, which the signal must end.
 //!
 //! The harness is the same in the nr-ue, nr-gnb, lte-ue and lte-enb crates
 //! (`CARGO_BIN_EXE_*` exists only in the binary's own package).
@@ -125,7 +125,10 @@ fn sigterm_takes_the_shutdown_path_652() {
             ("NEXTGSIM_ENB_IP", "127.0.0.1"),
             ("NEXTGSIM_ENB_MME_ADDR", "127.0.0.1:9"),
         ],
-        "S1-MME SCTP connect to",
+        // Logged as the S1 connect starts, after the handlers are installed.
+        // The connect itself may hang (an INIT to a closed port is not always
+        // answered), which is the wait the signal must end.
+        "Connecting to kernel SCTP endpoint",
     );
     assert!(
         status.success(),
