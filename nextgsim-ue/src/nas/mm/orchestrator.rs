@@ -26,7 +26,10 @@ use std::collections::HashMap;
 use tracing::{debug, info, warn};
 
 use nextgsim_common::config::{OpType, UeConfig};
-use nextgsim_crypto::kdf::{derive_kamf, derive_kausf, derive_kgnb, derive_kseaf, derive_res_star};
+use nextgsim_crypto::kdf::{
+    derive_kamf, derive_kamf_prime, derive_kausf, derive_kgnb, derive_kseaf, derive_res_star,
+    KAMF_PRIME_DIRECTION_IDLE_MOBILITY,
+};
 use nextgsim_crypto::milenage::{compute_opc, Milenage};
 use nextgsim_nas::enums::{MmMessageType, SecurityHeaderType};
 use nextgsim_nas::ies::ie1::{
@@ -272,6 +275,17 @@ impl RejectedSNssaiCause {
 /// counter (at most 10). Once it is reached, a reject without integrity
 /// protection is handled as if it were protected.
 const USIM_INVALID_EVENTS_MAX: u8 = 5;
+
+/// The TAIs each forbidden-TA list holds (TS 24.501 §5.3.13: "40 or more").
+const FORBIDDEN_TAIS_MAX: usize = 40;
+
+/// Additional 5G security information, octet 3 bit 1: the horizontal
+/// derivation parameter, "K_AMF derivation is required" (TS 24.501
+/// §9.11.3.12).
+const ADDITIONAL_5G_SECURITY_HDP: u8 = 0x01;
+/// Additional 5G security information, octet 3 bit 2: "retransmission of the
+/// initial NAS message requested" (RINMR, TS 24.501 §9.11.3.12).
+const ADDITIONAL_5G_SECURITY_RINMR: u8 = 0x02;
 
 /// One entry of a Rejected NSSAI IE (TS 24.501 §9.11.3.46).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -834,6 +848,18 @@ pub struct MmOrchestrator {
     /// Plain encoding of the last Registration Request (for the Security
     /// Mode Complete NAS message container and retransmission)
     last_registration_request: Option<Vec<u8>>,
+    /// Whether the last REGISTRATION REQUEST went out without a valid 5G NAS
+    /// security context (none, or no USIM). A SECURITY MODE COMPLETE during
+    /// that registration carries the whole request whatever RINMR says (TS
+    /// 24.501 §5.4.2.3, §4.4.6) (#675).
+    registration_sent_without_context: bool,
+    /// The ngKSI and the uplink NAS COUNT the last REGISTRATION REQUEST was
+    /// protected with: the inputs of a horizontal K'AMF derivation (TS 33.501
+    /// §6.9.3, Annex A.13). `None` when it went out unprotected (#675).
+    registration_ul_count: Option<(NasKeySetIdentifier, u32)>,
+    /// Plain encoding of the last SERVICE REQUEST, for a SECURITY MODE COMPLETE
+    /// whose command sets RINMR (TS 24.501 §5.4.2.3) (#675).
+    last_service_request: Option<Vec<u8>>,
     pending_reg_type: RegistrationType,
     registration_attempt_counter: u32,
     stored_guti: Option<Ie5gsMobileIdentity>,
@@ -1021,6 +1047,9 @@ impl MmOrchestrator {
             res_star: None,
             auth_failure_count: 0,
             last_registration_request: None,
+            registration_sent_without_context: false,
+            registration_ul_count: None,
+            last_service_request: None,
             pending_reg_type: RegistrationType::InitialRegistration,
             registration_attempt_counter: 0,
             stored_guti: None,
@@ -1911,10 +1940,19 @@ impl MmOrchestrator {
         self.serving_tai.or(self.current_tai)
     }
 
-    /// Add `tai` to a forbidden-TA list unless already there. True if it was added.
+    /// Add `tai` to a forbidden-TA list unless already there. True if it was
+    /// added. TS 24.501 §5.3.13: "Each list shall accommodate 40 or more
+    /// TAIs. When the list is full and a new entry has to be inserted, the
+    /// oldest entry shall be deleted." This UE holds 40 (#707). Before, the
+    /// lists grew without bound, and since a REGISTRATION REJECT adds up to 16
+    /// TAIs to each, a network could grow them at will.
     fn add_forbidden_tai(list: &mut Vec<[u8; 6]>, tai: [u8; 6]) -> bool {
         if list.contains(&tai) {
             return false;
+        }
+        if list.len() >= FORBIDDEN_TAIS_MAX {
+            let oldest = list.remove(0);
+            info!("Forbidden-TA list full: oldest TAI {oldest:02x?} deleted (TS 24.501 §5.3.13)");
         }
         list.push(tai);
         true
@@ -2742,6 +2780,16 @@ impl MmOrchestrator {
             initial_protected
         );
 
+        // What a SECURITY MODE COMMAND during this registration needs (#675):
+        // whether the request went out without a valid context, so the
+        // COMPLETE must carry it (§5.4.2.3, §4.4.6), and the ngKSI and uplink
+        // NAS COUNT it was protected with, the K'AMF inputs of a command with
+        // the horizontal derivation parameter (TS 33.501 §6.9.3). The COUNT is
+        // the one the request is sent at, read before protecting advances it.
+        let sent_protected = !no_usim && self.sec.is_active();
+        self.registration_sent_without_context = !sent_protected;
+        self.registration_ul_count =
+            sent_protected.then(|| (self.sec.nas_ksi(), self.sec.uplink_count().to_u32()));
         let pdu = if no_usim {
             // No NAS security context without the USIM: the cleartext IEs,
             // unprotected (§4.4.6), as with no context at all.
@@ -3168,9 +3216,86 @@ impl MmOrchestrator {
     /// unmemorized: an integrity protected reject put it there, and T3247's
     /// expiry must not undo that.
     fn forbid_tai_until_t3247(&mut self, tai: [u8; 6]) {
-        if Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai) {
+        self.forbid_tai(false, tai, true);
+    }
+
+    /// Put `tai` on the "5GS forbidden tracking areas for regional provision
+    /// of service" list (`regional`) or the one for roaming, and, for a
+    /// reject without integrity protection (`unprotected`), memorize it, so
+    /// T3247's expiry removes it (§5.3.20.2), as [`Self::forbid_tai_until_t3247`]
+    /// does. True if the list changed.
+    fn forbid_tai(&mut self, regional: bool, tai: [u8; 6], unprotected: bool) -> bool {
+        let list = if regional {
+            &mut self.forbidden_tais_service
+        } else {
+            &mut self.forbidden_tais_roaming
+        };
+        let added = Self::add_forbidden_tai(list, tai);
+        if added && unprotected && !self.unprotected_reject_tais.contains(&tai) {
             self.unprotected_reject_tais.push(tai);
         }
+        added
+    }
+
+    /// The TAIs of a reject's forbidden-TAI IE for the list `which`, when the
+    /// IE is there and valid ([`forbidden_tai_ie_entries`]). An invalid one is
+    /// logged and treated as not present (TS 24.501 §7.7.1).
+    fn forbidden_tai_ie(ie: Option<&[u8]>, which: &str) -> Option<Vec<[u8; 6]>> {
+        let value = ie?;
+        let tais = forbidden_tai_ie_entries(value);
+        if tais.is_none() {
+            warn!(
+                "Forbidden TAI(s) IE for the {which} list is not a valid TAI list \
+                 ({} octets): treated as not present (TS 24.501 §7.7.1)",
+                value.len()
+            );
+        }
+        tais
+    }
+
+    /// Store the TAIs of a reject's forbidden-TAI IEs (TS 24.501
+    /// §5.5.1.2.5, §5.5.1.3.5, §5.6.1.5, "Regardless of the 5GMM cause value
+    /// received ... via satellite NG-RAN"), if not already stored: those of
+    /// the serving PLMN or an equivalent PLMN, the rest ignored. `roaming` is
+    /// `None` when the IE is absent or invalid, or when the reject carries an
+    /// access technology utilization control IE. From a reject without
+    /// integrity protection they are memorized for T3247 (§5.3.20.2). True if
+    /// a list changed.
+    ///
+    /// Rel-19 scopes these IEs to a reject received via satellite NG-RAN, and
+    /// the AMF includes them only then. This NAS layer does not know whether
+    /// the cell is a satellite one, so it honours them whenever they arrive: an
+    /// AMF that sends them means them.
+    fn store_forbidden_tai_ies(
+        &mut self,
+        roaming: Option<&[[u8; 6]]>,
+        service: Option<&[[u8; 6]]>,
+        unprotected: bool,
+    ) -> bool {
+        let serving_plmn: [u8; 3] = match self.serving_tai {
+            Some(t) => [t[0], t[1], t[2]],
+            None => self.identity.plmn_bcd,
+        };
+        let ours = |tai: &[u8; 6]| {
+            let plmn = [tai[0], tai[1], tai[2]];
+            plmn == serving_plmn || self.equivalent_plmns.contains(&plmn)
+        };
+        let pick = |tais: Option<&[[u8; 6]]>| -> Vec<[u8; 6]> {
+            tais.unwrap_or_default()
+                .iter()
+                .filter(|t| ours(t))
+                .copied()
+                .collect()
+        };
+        let (roaming, service) = (pick(roaming), pick(service));
+        let mut changed = false;
+        for tai in roaming {
+            changed |= self.forbid_tai(false, tai, unprotected);
+        }
+        for tai in service {
+            changed |= self.forbid_tai(true, tai, unprotected);
+        }
+        changed
     }
 
     /// TS 24.501 §5.3.20.2 1) a) ii) and 3) a): what a reject without integrity
@@ -3333,12 +3458,63 @@ impl MmOrchestrator {
         if let Some(t3502_byte) = rej.t3502_value {
             self.t3502_value = Some(GprsTimer3::from_byte(t3502_byte));
         }
-        if !protected {
+        // §5.5.1.2.5, §5.5.1.3.5, "Regardless of the 5GMM cause value received
+        // in the REGISTRATION REJECT message via satellite NG-RAN": the
+        // forbidden-TAI IEs, the roaming one only without an access technology
+        // utilization control IE (#707). An invalid IE is not present (§7.7.1).
+        // From a reject without integrity protection the TAIs are memorized,
+        // and T3247's expiry removes them (§5.3.20.2). Before, decode skipped
+        // the IEs.
+        let roaming_ie = Self::forbidden_tai_ie(rej.forbidden_tais_roaming.as_deref(), "roaming");
+        let service_ie = Self::forbidden_tai_ie(
+            rej.forbidden_tais_service.as_deref(),
+            "regional provision of service",
+        );
+        let ie_tais_changed = self.store_forbidden_tai_ies(
+            roaming_ie
+                .as_deref()
+                .filter(|_| rej.access_tech_utilization_control.is_none()),
+            service_ie.as_deref(),
+            !protected,
+        );
+        let mut outs = if !protected {
             let raw_cause = plain.get(3).copied().unwrap_or(0);
-            if let Some(outs) = self.handle_unprotected_reject(raw_cause, cause, false) {
-                return outs;
-            }
+            self.handle_unprotected_reject(raw_cause, cause, false)
+        } else {
+            None
         }
+        .unwrap_or_else(|| {
+            self.registration_reject_for_cause(
+                &rej,
+                protected,
+                roaming_ie.is_some(),
+                service_ie.is_some(),
+            )
+        });
+        if ie_tais_changed
+            && !outs
+                .iter()
+                .any(|o| matches!(o, MmOutput::ForbiddenTaisChanged { .. }))
+        {
+            outs.insert(0, self.forbidden_tais_output());
+        }
+        outs
+    }
+
+    /// The handling of a REGISTRATION REJECT's 5GMM cause (TS 24.501
+    /// §5.5.1.2.5, §5.5.1.3.5), once [`Self::handle_registration_reject`] has
+    /// decoded it, stored its forbidden-TAI IEs and found it is not a
+    /// §5.3.20.2 case. `roaming_ie` and `service_ie`: whether the reject
+    /// includes a valid forbidden-TAI IE for that list, which keeps #12, #13,
+    /// #15 and #62 from storing the current TAI (#707).
+    fn registration_reject_for_cause(
+        &mut self,
+        rej: &RegistrationReject,
+        protected: bool,
+        roaming_ie: bool,
+        service_ie: bool,
+    ) -> Vec<MmOutput> {
+        let cause = rej.mm_cause.value;
         // A REGISTRATION REJECT may carry the rejected NSSAI too
         // (TS 24.501 §8.2.7). Storing it matters most here: the registration
         // that failed is the one whose requested NSSAI should not be repeated.
@@ -3393,13 +3569,18 @@ impl MmOrchestrator {
             // Before, `current_tai`, the first TAI of the stored list, which an
             // initial registration may not have, so no TA was forbidden (#685).
             // The last visited registered TAI goes too (§5.5.1.2.5).
+            //
+            // Each stores the current TAI only if the forbidden-TAI IE for its
+            // list "is not included", and memorizes it for T3247 when the reject
+            // is not integrity protected (§5.5.1.2.5, §5.5.1.3.5, #707). Before,
+            // it was always stored, and never memorized.
             MmCause::TrackingAreaNotAllowed => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                let current = self.current_tai_for_reject();
+                let current = self.current_tai_for_reject().filter(|_| !service_ie);
                 self.delete_registration_area_context();
                 if let Some(tai) = current {
-                    Self::add_forbidden_tai(&mut self.forbidden_tais_service, tai);
+                    self.forbid_tai(true, tai, !protected);
                 }
                 self.registration_attempt_counter = 0;
                 self.state
@@ -3412,11 +3593,11 @@ impl MmOrchestrator {
             MmCause::RoamingNotAllowedInTa => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                let current = self.current_tai_for_reject();
+                let current = self.current_tai_for_reject().filter(|_| !roaming_ie);
                 self.delete_registration_area_context();
                 let mut outs: Vec<MmOutput> = self.delete_equivalent_plmns().into_iter().collect();
                 if let Some(tai) = current {
-                    Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    self.forbid_tai(false, tai, !protected);
                 }
                 self.registration_attempt_counter = 0;
                 self.state
@@ -3433,17 +3614,24 @@ impl MmOrchestrator {
             // attempt counter reset, the current TAI on the "5GS forbidden
             // tracking areas for roaming" list and out of the stored TAI list,
             // and 5GMM-REGISTERED.LIMITED-SERVICE, from which the UE looks for a
-            // suitable cell in another TA. The REGISTRATION REJECT's forbidden
-            // TAI IE is not decoded, so the current TAI is always stored. It is
-            // the serving cell's, as for a SERVICE REJECT #15. The 5G-GUTI and
+            // suitable cell in another TA. The current TAI is stored only
+            // without a valid forbidden-TAI IE for the roaming list, and without
+            // an access technology utilization control IE under integrity
+            // protection (1) ii) and iv), #707); the Extended 5GMM cause of iii)
+            // is not decoded, so taken as absent. It is the serving cell's, as
+            // for a SERVICE REJECT #15. The 5G-GUTI and
             // the security contexts stay: the UE does not leave
             // 5GMM-REGISTERED (§4.4.2.1.1 g)). Before, it entered
             // 5GMM-DEREGISTERED.LIMITED-SERVICE, as for an initial registration.
             MmCause::NoSuitableCellsInTa if self.pending_is_registration_update() => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                if let Some(tai) = self.current_tai_for_reject() {
-                    Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                // ii) and iv): neither the roaming IE, nor this IE under
+                // integrity protection.
+                let atuc_protected = rej.access_tech_utilization_control.is_some() && protected;
+                let store_current = !(roaming_ie || atuc_protected);
+                if let Some(tai) = self.current_tai_for_reject().filter(|_| store_current) {
+                    self.forbid_tai(false, tai, !protected);
                     self.remove_tai_from_tai_list(&tai);
                 }
                 self.registration_attempt_counter = 0;
@@ -3458,14 +3646,18 @@ impl MmOrchestrator {
             // list, and (a single-access UE) the 5G-GUTI and the ngKSI deleted,
             // the current TAI forbidden for roaming, the attempt counter reset,
             // 5GMM-DEREGISTERED.LIMITED-SERVICE (#685). Before, nothing was
-            // deleted.
+            // deleted. The current TAI as for an update (1) ii) to iv), #707).
             MmCause::NoSuitableCellsInTa => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                let current = self.current_tai_for_reject();
+                // ii) and iv): neither the roaming IE, nor this IE under
+                // integrity protection.
+                let atuc_protected = rej.access_tech_utilization_control.is_some() && protected;
+                let store_current = !(roaming_ie || atuc_protected);
+                let current = self.current_tai_for_reject().filter(|_| store_current);
                 self.delete_registration_area_context();
                 if let Some(tai) = current {
-                    Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    self.forbid_tai(false, tai, !protected);
                 }
                 self.registration_attempt_counter = 0;
                 self.state
@@ -3526,7 +3718,8 @@ impl MmOrchestrator {
             MmCause::NoNetworkSlicesAvailable if self.pending_is_registration_update() => {
                 self.state.switch_update_status(UpdateStatus::NotUpdated);
                 self.registration_attempt_counter = 0;
-                if protected && self.every_s_nssai_rejected_one_for_the_area() {
+                // 2) i) needs the roaming forbidden-TAI IE absent too (#707).
+                if protected && !roaming_ie && self.every_s_nssai_rejected_one_for_the_area() {
                     let ra = self.tai_list.as_deref().map(tai_list_entries);
                     let forbid = match (self.current_tai_for_reject(), ra) {
                         (Some(current), Some(ra)) if ra.contains(&current) => ra,
@@ -3567,7 +3760,7 @@ impl MmOrchestrator {
             MmCause::NoNetworkSlicesAvailable => {
                 self.state.switch_update_status(UpdateStatus::NotUpdated);
                 self.registration_attempt_counter = 0;
-                if protected && self.every_s_nssai_rejected_one_for_the_area() {
+                if protected && !roaming_ie && self.every_s_nssai_rejected_one_for_the_area() {
                     if let Some(tai) = self.current_tai_for_reject() {
                         Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
                     }
@@ -4394,6 +4587,36 @@ impl MmOrchestrator {
             }
         };
 
+        // TS 24.501 §9.11.3.12, octet 3: bit 1 the horizontal derivation
+        // parameter (HDP), bit 2 "retransmission of initial NAS message
+        // requested" (RINMR). An IE without its octet is syntactically
+        // incorrect, so not present (§7.7.1) (#675).
+        let security_info = smc
+            .additional_5g_security_information
+            .as_deref()
+            .and_then(<[u8]>::first)
+            .copied()
+            .unwrap_or(0);
+        let hdp = security_info & ADDITIONAL_5G_SECURITY_HDP != 0;
+        let rinmr = security_info & ADDITIONAL_5G_SECURITY_RINMR != 0;
+        // TS 24.501 §5.4.2.3: "When the SECURITY MODE COMMAND message includes
+        // an EAP-success message the UE handles the EAP-success message and the
+        // ABBA as described in clause 5.4.1.2.2.8" (#676). §5.4.2.2 has the AMF
+        // include one when the command takes into use the partial native
+        // context an EAP-based authentication created. An EAP message that is
+        // neither EAP-success nor EAP-failure is treated as not present
+        // (§7.7.1).
+        let eap = smc.eap_message.as_deref().and_then(|m| {
+            use nextgsim_nas::{decode_eap, EapCode};
+            match decode_eap(&mut &m[..]).map(|e| e.code()) {
+                Ok(code @ (EapCode::Success | EapCode::Failure)) => Some(code),
+                other => {
+                    warn!("SMC EAP message is neither EAP-success nor EAP-failure ({other:?}): ignored");
+                    None
+                }
+            }
+        });
+
         // 1) Bidding-down check (TS 24.501 5.4.2.3): the replayed UE
         // security capabilities must match what the UE sent
         let mut replayed = Vec::new();
@@ -4482,8 +4705,12 @@ impl MmOrchestrator {
         // use. Any other takes a new context into use: the partial native one
         // of a re-authentication, the emergency null context, or the one the
         // first authentication wrote into `sec` (§5.4.2.3 a)).
+        // A command with the horizontal derivation parameter names the context
+        // in use too, but takes a new one, with K'AMF, into use (TS 33.501
+        // §6.9.3): its COUNTs restart at zero (§5.4.2.3) (#675).
         let about_context_in_use = !takes_partial
             && !emergency_null
+            && !hdp
             && self.sec.is_active()
             && smc.ng_ksi == self.sec.nas_ksi();
         // TS 33.501 §6.7.2 protects the command with "the K_AMF indicated by
@@ -4493,8 +4720,7 @@ impl MmOrchestrator {
         // Before, it was staged from the context in `sec`, which then took the
         // ngKSI it named. The exception is the emergency command of §5.4.2.2
         // and §5.4.2.3 (`emergency_null` above), for which the UE takes a
-        // context of its own into use; with null algorithms, the one in `sec`
-        // serves.
+        // context of its own into use (below).
         if !takes_partial && smc.ng_ksi != self.sec.nas_ksi() && !emergency_null {
             warn!(
                 "SMC names ngKSI {} ({:?}), which the UE does not hold (in `sec`: {}, partial \
@@ -4508,6 +4734,28 @@ impl MmOrchestrator {
         }
         let (mut staged, mut staged_abba) = match from_partial {
             Some(p) => (p.clone(), p.keys().abba.clone()),
+            // TS 24.501 §5.4.2.3: on the emergency command "the UE shall locally
+            // derive and take in use 5G NAS security context" and "shall delete
+            // existing current 5G NAS security context" (#677). The local
+            // context needs no K_AMF: 5G-IA0 and 5G-EA0 use no key. It gets an
+            // all-zero placeholder, so the NAS key plumbing has keys to hold;
+            // nothing is protected with them, and a 5G-IA0 context is never
+            // written to the state file (`SecurityContextSnapshot::capture`).
+            // The valid KAUSF and KSEAF are kept: they are not part of the NAS
+            // security context (Annex C.1 stores them apart). Before, the
+            // context in `sec` was staged, and a UE without a K_AMF (an
+            // unauthenticated emergency registration) rejected the command.
+            None if emergency_null => {
+                let mut local = NasSecurityContext::new_3gpp();
+                local.keys_mut().set_kamf(&[0u8; 32]);
+                if let Some(kausf) = self.sec.keys().kausf().copied() {
+                    local.keys_mut().set_kausf(&kausf);
+                }
+                if let Some(kseaf) = self.sec.keys().kseaf().copied() {
+                    local.keys_mut().set_kseaf(&kseaf);
+                }
+                (local, self.abba.clone())
+            }
             None => (self.sec.clone(), self.abba.clone()),
         };
 
@@ -4519,8 +4767,9 @@ impl MmOrchestrator {
         }
 
         // 4) If the SMC signals a (different) ABBA, re-derive KAMF with it
-        // (TS 33.501 Annex A.7: ABBA is a KAMF derivation input)
-        if let Some(ref abba) = smc.abba {
+        // (TS 33.501 Annex A.7: ABBA is a KAMF derivation input). Not for the
+        // locally derived emergency context, which has no K_AMF to re-derive.
+        if let Some(abba) = smc.abba.as_ref().filter(|_| !emergency_null) {
             if *abba != staged_abba {
                 let Some(kseaf) = staged.keys().kseaf().copied() else {
                     warn!("SMC carries new ABBA but no KSEAF stored");
@@ -4533,6 +4782,47 @@ impl MmOrchestrator {
                 staged.keys_mut().set_kamf(&kamf);
                 staged.keys_mut().abba = staged_abba.clone();
             }
+        }
+
+        // 4a) The horizontal derivation parameter (TS 24.501 §5.4.2.3, TS
+        // 33.501 §6.9.3, #675): "the UE shall derive a new K_AMF from the
+        // current active K_AMF identified by the received ngKSI ... using the
+        // uplink NAS COUNT value that was sent in the Registration Request
+        // message" (Annex A.13, DIRECTION 0x00 for idle mode mobility), and set
+        // both NAS COUNTs to zero (below: not about the context in use). The
+        // command must come during a registration whose request was protected
+        // under that ngKSI; otherwise the UE holds no K_AMF it derives from,
+        // and the command is not accepted (§5.4.2.5). The emergency null
+        // command needs no key, so HDP is ignored there. Before, HDP was not
+        // read: the command was checked under K_AMF and its MAC failed.
+        if hdp && !emergency_null {
+            let count = self
+                .registration_ul_count
+                .filter(|(ksi, _)| {
+                    !takes_partial
+                        && *ksi == smc.ng_ksi
+                        && self.state.mm_substate() == MmSubState::RegisteredInitiated
+                })
+                .map(|(_, count)| count);
+            let Some(count) = count else {
+                warn!(
+                    "SMC asks for K'AMF (HDP), but no REGISTRATION REQUEST in progress was \
+                     protected under ngKSI {}: rejecting",
+                    smc.ng_ksi.ksi
+                );
+                return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
+            };
+            let kamf = *staged.keys().kamf().expect("checked above");
+            staged.keys_mut().set_kamf(&derive_kamf_prime(
+                &kamf,
+                KAMF_PRIME_DIRECTION_IDLE_MOBILITY,
+                count,
+            ));
+            info!(
+                "SMC asks for K'AMF (HDP): derived from the K_AMF of ngKSI {} at uplink NAS \
+                 COUNT {count}",
+                smc.ng_ksi.ksi
+            );
         }
 
         // 5) Derive the NAS keys and verify the SMC NAS-MAC *before*
@@ -4570,11 +4860,36 @@ impl MmOrchestrator {
         }
         // §4.4.3.2: under the context in use, a downlink COUNT is accepted at
         // most once, so a replayed command is not accepted either (§5.4.2.5).
-        if about_context_in_use && !staged.is_acceptable_downlink_count(&count) {
+        // "Replay protection is not applicable when 5G-IA0 is used" (#677).
+        if about_context_in_use
+            && integ_alg != IntegrityAlgorithm::Nia0
+            && !staged.is_acceptable_downlink_count(&count)
+        {
             warn!(
                 "SMC downlink NAS COUNT {} not greater than last accepted {}: replay, rejecting",
                 count.to_u32(),
                 self.sec.downlink_count().to_u32()
+            );
+            return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
+        }
+
+        // An EAP-failure says the EAP-based authentication that created the
+        // context the command names failed (§5.4.1.2.2.11): the UE deletes
+        // that partial native context, with its new KAUSF and KSEAF, and does
+        // not take it into use (§5.4.2.5, #676). The context in use stays.
+        // Checked after the MAC, so a forged EAP-failure deletes nothing.
+        // Before, the EAP message was not read and the context was taken into
+        // use.
+        if eap == Some(nextgsim_nas::EapCode::Failure) {
+            if takes_partial {
+                self.partial_native = None;
+            } else if !about_context_in_use && !emergency_null && !self.sec.is_active() {
+                self.sec.reset();
+            }
+            warn!(
+                "SMC carries an EAP-failure: the partial native context (ngKSI {}) is \
+                 deleted, the command rejected (TS 24.501 §5.4.1.2.2.11)",
+                smc.ng_ksi.ksi
             );
             return self.send_security_mode_reject(MmCause::SecurityModeRejectedUnspecified);
         }
@@ -4598,15 +4913,30 @@ impl MmOrchestrator {
             "Security Mode Command accepted: security context activated (NEA{} / NIA{}, ngKSI {})",
             cipher_alg as u8, integ_alg as u8, smc.ng_ksi.ksi
         );
+        // EAP-success (§5.4.1.2.2.8, #676): the new KAUSF and KSEAF of the
+        // context taken into use are now the valid ones, and the EAP-based
+        // authentication is complete. They came with it from the partial native
+        // context, or were in `sec` already, and the ABBA was applied at step
+        // 4. With a command about the context in use there is no new context
+        // for it to complete.
+        if eap == Some(nextgsim_nas::EapCode::Success) {
+            if about_context_in_use {
+                info!("SMC carries an EAP-success, but takes no new context into use: ignored");
+            } else {
+                info!(
+                    "SMC carries an EAP-success: EAP-based primary authentication complete, the \
+                     KAUSF and KSEAF of ngKSI {} are the valid ones (TS 24.501 §5.4.1.2.2.8)",
+                    smc.ng_ksi.ksi
+                );
+            }
+        }
 
         // Build the Security Mode Complete
         let mut complete = SecurityModeComplete::new();
         if smc.imeisv_request.is_some() {
             complete.imeisv = Some(build_imeisv_identity(&self.identity.imei_sv));
         }
-        // The strict core requires the replayed initial NAS message in the
-        // NAS message container (RINMR, TS 24.501 5.4.2.3)
-        complete.nas_message_container = self.last_registration_request.clone();
+        complete.nas_message_container = self.initial_nas_message_for_complete(rinmr);
 
         let mut plain = Vec::new();
         complete.encode(&mut plain);
@@ -4648,6 +4978,35 @@ impl MmOrchestrator {
             outs.push(MmOutput::AsSecurityKgnb(kgnb));
         }
         outs
+    }
+
+    /// The initial NAS message a SECURITY MODE COMPLETE carries in its NAS
+    /// message container (TS 24.501 §5.4.2.3, #675):
+    /// - during a registration whose REGISTRATION REQUEST went out without a
+    ///   valid 5G NAS security context, the whole request, RINMR or not
+    ///   (§4.4.6);
+    /// - with RINMR set, during a registration, service request or
+    ///   de-registration procedure, the whole unciphered REGISTRATION REQUEST,
+    ///   SERVICE REQUEST or DEREGISTRATION REQUEST of that procedure;
+    /// - nothing otherwise.
+    ///
+    /// Before, it was always the last REGISTRATION REQUEST: during a service
+    /// request too, and with RINMR clear, after the AMF had verified the
+    /// protected request and asked for nothing.
+    fn initial_nas_message_for_complete(&self, rinmr: bool) -> Option<Vec<u8>> {
+        let substate = self.state.mm_substate();
+        if substate == MmSubState::RegisteredInitiated && self.registration_sent_without_context {
+            return self.last_registration_request.clone();
+        }
+        if !rinmr {
+            return None;
+        }
+        match substate {
+            MmSubState::RegisteredInitiated => self.last_registration_request.clone(),
+            MmSubState::ServiceRequestInitiated => self.last_service_request.clone(),
+            MmSubState::DeregisteredInitiated => self.dereg_pdu.clone(),
+            _ => None,
+        }
     }
 
     /// Derive KgNB for AS security from the active NAS context (TS 33.501 Annex
@@ -4768,6 +5127,8 @@ impl MmOrchestrator {
 
         let mut plain = Vec::new();
         req.encode(&mut plain);
+        // The whole request, for a SECURITY MODE COMMAND with RINMR (#675).
+        self.last_service_request = Some(plain.clone());
 
         // TS 24.501 §5.6.1.2.1 / §4.4.6 b): a SERVICE REQUEST sent from
         // 5GMM-IDLE is an initial NAS message. With a valid context it is sent
@@ -5227,8 +5588,22 @@ impl MmOrchestrator {
             }
         }
         // §5.6.1.5, "Regardless of the 5GMM cause value received in the SERVICE
-        // REJECT message via satellite NG-RAN": the forbidden-TAI IEs.
-        let mut tais_changed = self.store_service_reject_forbidden_tais(&rej);
+        // REJECT message via satellite NG-RAN": the forbidden-TAI IEs. The
+        // roaming list takes the IE's TAIs only "if ... the Access technology
+        // utilization control IE is not included" (#361 review). An invalid IE
+        // is not present (§7.7.1, #707).
+        let roaming_ie = Self::forbidden_tai_ie(rej.forbidden_tais_roaming.as_deref(), "roaming");
+        let service_ie = Self::forbidden_tai_ie(
+            rej.forbidden_tais_service.as_deref(),
+            "regional provision of service",
+        );
+        let mut tais_changed = self.store_forbidden_tai_ies(
+            roaming_ie
+                .as_deref()
+                .filter(|_| rej.access_tech_utilization_control.is_none()),
+            service_ie.as_deref(),
+            !protected,
+        );
         let snpn = self.identity.snpn_nid.is_some();
 
         match cause {
@@ -5341,7 +5716,7 @@ impl MmOrchestrator {
             // the reject names the forbidden TAIs itself, or carries an access
             // technology utilization control IE under integrity protection.
             MmCause::NoSuitableCellsInTa => {
-                let store_current = rej.forbidden_tais_roaming.is_none()
+                let store_current = roaming_ie.is_none()
                     && !(rej.access_tech_utilization_control.is_some() && protected);
                 if store_current {
                     if let Some(tai) = self.current_tai_for_reject() {
@@ -5444,57 +5819,6 @@ impl MmOrchestrator {
             outs.push(self.forbidden_tais_output());
         }
         outs
-    }
-
-    /// Store the TAIs of a SERVICE REJECT's forbidden-TAI IEs (TS 24.501
-    /// §5.6.1.5, "Regardless of the 5GMM cause value received in the SERVICE
-    /// REJECT message via satellite NG-RAN"), if not already stored.
-    /// Only TAIs of the serving PLMN or an equivalent PLMN are kept; the rest
-    /// are ignored. True if a list changed.
-    ///
-    /// Rel-19 scopes these IEs to a reject received via satellite NG-RAN, and
-    /// the AMF includes them only then. This NAS layer does not know whether
-    /// the cell is a satellite one, so it honours them whenever they arrive: an
-    /// AMF that sends them means them.
-    fn store_service_reject_forbidden_tais(&mut self, rej: &ServiceReject) -> bool {
-        let serving_plmn: [u8; 3] = match self.serving_tai {
-            Some(t) => [t[0], t[1], t[2]],
-            None => self.identity.plmn_bcd,
-        };
-        let ours = |tai: &[u8; 6]| {
-            let plmn = [tai[0], tai[1], tai[2]];
-            plmn == serving_plmn || self.equivalent_plmns.contains(&plmn)
-        };
-        let mut roaming: Vec<[u8; 6]> = Vec::new();
-        let mut service: Vec<[u8; 6]> = Vec::new();
-        // §5.6.1.5: the roaming list takes the IE's TAIs only "if the UE receives
-        // the Forbidden TAI(s) for the list of "5GS forbidden tracking areas for
-        // roaming" IE and the Access technology utilization control IE is not
-        // included in the SERVICE REJECT message" (#361 review). The regional
-        // provision list has no such condition.
-        if let (Some(ref v), None) = (
-            &rej.forbidden_tais_roaming,
-            &rej.access_tech_utilization_control,
-        ) {
-            roaming = tai_list_entries(v)
-                .into_iter()
-                .filter(|t| ours(t))
-                .collect();
-        }
-        if let Some(ref v) = rej.forbidden_tais_service {
-            service = tai_list_entries(v)
-                .into_iter()
-                .filter(|t| ours(t))
-                .collect();
-        }
-        let mut changed = false;
-        for tai in roaming {
-            changed |= Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
-        }
-        for tai in service {
-            changed |= Self::add_forbidden_tai(&mut self.forbidden_tais_service, tai);
-        }
-        changed
     }
 
     // ========================================================================
@@ -6267,7 +6591,13 @@ impl MmOrchestrator {
         // TS 24.501 4.4.3.1 / 4.4.4.2: after a successful integrity check the
         // estimated downlink NAS COUNT must be strictly greater than the last
         // accepted one; a replayed or non-monotonic COUNT is discarded.
-        if !self.sec.is_acceptable_downlink_count(&count) {
+        // §4.4.3.2: "Replay protection is not applicable when 5G-IA0 is used"
+        // (#677): with no integrity check a COUNT proves nothing. Before, a
+        // message repeated under 5G-IA0 (e.g. a retransmission at the same
+        // SQN) was discarded.
+        if self.sec.integrity_algorithm() != IntegrityAlgorithm::Nia0
+            && !self.sec.is_acceptable_downlink_count(&count)
+        {
             warn!(
                 "Downlink NAS COUNT {} not greater than last accepted {}: replay / non-monotonic, discarded",
                 count.to_u32(),
@@ -6380,6 +6710,14 @@ impl MmOrchestrator {
                 warn!("Failed to decode DL NAS Transport");
                 self.send_invalid_mandatory_information_status()
             }
+            MmMessageType::DlNasTransport
+                if DlNasTransport::decode(&mut &plain[3..]).is_ok_and(|dl| {
+                    dl.payload_container_type
+                        == nextgsim_nas::ies::ie1::PayloadContainerType::MultiplePayloads
+                }) =>
+            {
+                self.handle_multiple_payloads(&plain)
+            }
             // TS 24.501 §5.5.2.2.6 e), during a normal de-registration: a
             // CONFIGURATION UPDATE COMMAND, and a DL NAS TRANSPORT carrying a
             // Service-level-AA container, are ignored and the de-registration
@@ -6388,14 +6726,8 @@ impl MmOrchestrator {
             // the command was applied, and its "registration requested" started
             // a registration for mobility that abandoned the de-registration.
             //
-            // A "Multiple payloads" DL NAS TRANSPORT is handled entry by entry,
-            // each "the same as the content of the Payload container IE"
-            // (§5.4.5.3.3 n) 3)), so e) applies per entry: a Service-level-AA
-            // entry is ignored, the others are handled. It is not ignored as a
-            // whole, and so it is handed on. The UE decodes no "Multiple
-            // payloads" yet: main.rs passes it to the SM orchestrator, which acts
-            // on N1 SM information only, so none of its entries is applied, the
-            // Service-level-AA one included (#621).
+            // A "Multiple payloads" DL NAS TRANSPORT is handled entry by entry
+            // (`handle_multiple_payloads`), so e) applies per entry (#621, #688).
             MmMessageType::ConfigurationUpdateCommand if self.deregistration_in_progress() => {
                 info!(
                     "Configuration Update Command during de-registration: ignored \
@@ -6418,6 +6750,65 @@ impl MmOrchestrator {
             }
             _ => vec![MmOutput::NotHandled(plain)],
         }
+    }
+
+    /// A DL NAS TRANSPORT with payload container type "Multiple payloads"
+    /// (TS 24.501 §5.4.5.3.3 n)): the UE decodes the container (§9.11.3.39)
+    /// and handles each entry "the same as the content of the Payload
+    /// container IE and the associated optional IEs as specified in bullets
+    /// a) to m3)" (#688). Each entry goes out as the single DL NAS TRANSPORT
+    /// it stands for, in order, for the handling of its type (main.rs). A
+    /// container that does not decode is a syntactically incorrect mandatory
+    /// IE: 5GMM STATUS #96 (§7.5.1), and no entry is handled. An entry of a
+    /// type this UE has no handling for is ignored. During a normal
+    /// de-registration a Service-level-AA entry is ignored (§5.5.2.2.6 e),
+    /// per entry as decided for #621); a switch-off ignored the message before
+    /// it got here. Before, the message went to the SM orchestrator as it
+    /// was, which acts on N1 SM information only: every entry was lost.
+    fn handle_multiple_payloads(&mut self, plain: &[u8]) -> Vec<MmOutput> {
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        let entries = match DlNasTransport::decode(&mut &plain[3..])
+            .and_then(|dl| DlNasTransport::decode_multiple_payloads(&dl.payload_container))
+        {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!("DL NAS Transport with Multiple payloads: {e}");
+                return self.send_invalid_mandatory_information_status();
+            }
+        };
+        let deregistering = self.deregistration_in_progress();
+        let count = entries.len();
+        let mut outs = Vec::with_capacity(count);
+        for (i, entry) in entries.into_iter().enumerate() {
+            let Some(single) = entry.to_dl_nas_transport() else {
+                warn!(
+                    "Multiple payloads entry {} of {count}: payload container type {} not \
+                     supported: ignored",
+                    i + 1,
+                    entry.payload_container_type
+                );
+                continue;
+            };
+            if deregistering
+                && single.payload_container_type == PayloadContainerType::ServiceLevelAa
+            {
+                info!(
+                    "Multiple payloads entry {} of {count}: Service-level-AA container during \
+                     de-registration: ignored (TS 24.501 §5.5.2.2.6 e))",
+                    i + 1
+                );
+                continue;
+            }
+            debug!(
+                "Multiple payloads entry {} of {count}: {:?}, handed on",
+                i + 1,
+                single.payload_container_type
+            );
+            let mut pdu = Vec::new();
+            single.encode(&mut pdu);
+            outs.push(MmOutput::NotHandled(pdu));
+        }
+        outs
     }
 
     /// 5GMM STATUS with cause #96 "invalid mandatory information" (TS 24.501
@@ -6890,6 +7281,57 @@ fn tai_list_contains(list: &[u8], tai: &[u8; 6]) -> bool {
         }
     }
     false
+}
+
+/// The TAIs of a REGISTRATION or SERVICE REJECT's forbidden-TAI IE value, a
+/// 5GS tracking area identity list (TS 24.501 §9.11.3.9), checked strictly as
+/// it is network input that changes where the UE may camp (#707). `None`, the
+/// IE then being treated as not present (§7.7.1), for a value outside 7 to
+/// 112 octets (the IE's 9 to 114), a partial list cut short or of the reserved
+/// type "11", a type "01" run past TAC 0xFFFFFF, or more than the 16 TAIs a
+/// list may hold. Before, the lenient [`tai_list_entries`] would have kept
+/// the TAIs before a fault.
+fn forbidden_tai_ie_entries(value: &[u8]) -> Option<Vec<[u8; 6]>> {
+    if !(7..=112).contains(&value.len()) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut rest = value;
+    while let Some((&head, body)) = rest.split_first() {
+        let n = usize::from(head & 0x1F) + 1;
+        let used = match (head >> 5) & 0x03 {
+            0b00 => {
+                let part = body.get(..3 + 3 * n)?;
+                for tac in part[3..].chunks_exact(3) {
+                    out.push([part[0], part[1], part[2], tac[0], tac[1], tac[2]]);
+                }
+                3 + 3 * n
+            }
+            0b01 => {
+                let part = body.get(..6)?;
+                let first = u32::from_be_bytes([0, part[3], part[4], part[5]]);
+                for i in 0..n as u32 {
+                    let tac = first.checked_add(i).filter(|t| *t <= 0x00FF_FFFF)?;
+                    let tac = tac.to_be_bytes();
+                    out.push([part[0], part[1], part[2], tac[1], tac[2], tac[3]]);
+                }
+                6
+            }
+            0b10 => {
+                let part = body.get(..6 * n)?;
+                for t in part.chunks_exact(6) {
+                    out.push([t[0], t[1], t[2], t[3], t[4], t[5]]);
+                }
+                6 * n
+            }
+            _ => return None,
+        };
+        if out.len() > 16 {
+            return None;
+        }
+        rest = &body[used..];
+    }
+    Some(out)
 }
 
 /// Every TAI in a 5GS tracking area identity list IE value (TS 24.501
@@ -9747,8 +10189,10 @@ mod tests {
     /// protection while neither T3516 nor T3520 runs answers nothing of this
     /// UE and is discarded: nothing changes. With T3520 running it is
     /// processed (§5.3.20.2 handling, as above). Other causes: #15 without
-    /// integrity protection keeps its own handling and starts T3247, without
-    /// memorizing the TAI; #22 is not a §5.3.20.2 cause and starts no T3247.
+    /// integrity protection keeps its own handling and starts T3247, and the
+    /// current TAI it stores is memorized, so T3247's expiry removes it
+    /// (§5.5.1.2.5 #15; before #707 it was not); #22 is not a §5.3.20.2 cause
+    /// and starts no T3247.
     ///
     /// REVERT-VERIFIED: without the discard this fails at "unsolicited:
     /// discarded"; with every cause starting T3247, at "#22: no T3247".
@@ -9773,9 +10217,10 @@ mod tests {
             None,
         ));
         assert_eq!(orch.forbidden_tais_roaming(), &[TAI_NOT_IN_LIST], "#15");
-        assert!(
-            orch.unprotected_reject_tais.is_empty(),
-            "#15: not memorized"
+        assert_eq!(
+            orch.unprotected_reject_tais,
+            vec![TAI_NOT_IN_LIST],
+            "#15: memorized"
         );
         assert!(t3247_started(&orch), "#15: T3247");
 
@@ -17445,15 +17890,15 @@ mod tests {
     /// entry by entry, each like a single container (n) 3)). e) therefore
     /// applies per entry: during a normal de-registration a Service-level-AA
     /// entry is ignored and the others are handled. The message is not
-    /// ignored as a whole: the MM layer hands it on, and the de-registration
-    /// continues to its Accept. Here it carries a Service-level-AA entry (a
-    /// UUAA result the UE would apply on its own) and an N1 SM information
-    /// entry with its PDU session ID. Downstream nothing is applied yet: the
-    /// UE decodes no "Multiple payloads", and the SM orchestrator acts on N1 SM
-    /// information only.
+    /// ignored as a whole, and the de-registration continues to its Accept.
+    /// Here it carries a Service-level-AA entry (a UUAA result the UE would
+    /// apply on its own) and an N1 SM information entry with its PDU session
+    /// ID: only the N1 SM one is handed on, as the single DL NAS TRANSPORT it
+    /// stands for (#688).
     ///
     /// REVERT-VERIFIED: with the Service-level-AA arm ignoring a "Multiple
-    /// payloads" message as a whole, this fails at "handed on".
+    /// payloads" message as a whole, this fails at "handed on"; with the
+    /// Service-level-AA entry not ignored per entry, at the same place.
     #[test]
     fn a_multiple_payloads_dl_nas_transport_during_deregistration_is_handed_on_621() {
         use nextgsim_nas::ies::ie1::PayloadContainerType;
@@ -17493,9 +17938,17 @@ mod tests {
         };
         let dl = DlNasTransport::decode(&mut &handed[3..]).expect("a DL NAS TRANSPORT");
         assert_eq!(
-            (dl.payload_container_type, dl.payload_container),
-            (PayloadContainerType::MultiplePayloads, container),
-            "handed on as received"
+            (
+                dl.payload_container_type,
+                dl.pdu_session_id,
+                dl.payload_container
+            ),
+            (
+                PayloadContainerType::N1SmInformation,
+                Some(5),
+                status.to_vec()
+            ),
+            "the N1 SM entry, handed on alone"
         );
         assert_eq!(orch.uuaa_state(), uuaa, "no UUAA result applied here");
         assert_eq!(
@@ -20711,6 +21164,1170 @@ mod tests {
             "re-established the user plane of 0x0006 for held uplink (0x0004 awaiting its \
              DRB); still down, released by RRC on this connection: 0x0000",
             "PSI 2's DRB is due"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // #675: the Additional 5G security information IE (HDP, RINMR)
+    // ------------------------------------------------------------------
+
+    /// A SECURITY MODE COMMAND naming native ngKSI `ksi`, selecting NEA2/NIA2,
+    /// with the Additional 5G security information octet `info` when given,
+    /// under security header type 3, its NAS-MAC computed under `kamf` at
+    /// downlink COUNT `count` (#675).
+    fn smc_675(
+        orch: &MmOrchestrator,
+        ksi: u8,
+        kamf: &[u8; 32],
+        count: NasCount,
+        info: Option<u8>,
+    ) -> Vec<u8> {
+        let mut smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(2, 2),
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            replayed_caps(orch),
+        );
+        smc.additional_5g_security_information = info.map(|i| vec![i]);
+        let mut inner = Vec::new();
+        smc.encode(&mut inner);
+        let knas_int = nextgsim_crypto::kdf::derive_knas_int(kamf, 2);
+        let mac = compute_nas_mac(
+            IntegrityAlgorithm::Nia2,
+            &knas_int,
+            &count,
+            NasDirection::Downlink,
+            count.sqn,
+            &inner,
+        );
+        let mut pdu = vec![0x7E, 0x03];
+        pdu.extend_from_slice(&mac);
+        pdu.push(count.sqn);
+        pdu.extend_from_slice(&inner);
+        pdu
+    }
+
+    /// The SECURITY MODE COMPLETE in `pdu`, opened under `orch`'s context in
+    /// use (the one the command took into use) at uplink NAS COUNT `count`:
+    /// security header type 4, the MAC checked, the payload deciphered (#675).
+    fn security_mode_complete_675(
+        orch: &MmOrchestrator,
+        pdu: &[u8],
+        count: NasCount,
+    ) -> SecurityModeComplete {
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the command is accepted: {pdu:02x?}"
+        );
+        let sec = orch.security_context();
+        let mac = compute_nas_mac(
+            sec.integrity_algorithm(),
+            sec.keys().knas_int().expect("KNASint"),
+            &count,
+            NasDirection::Uplink,
+            count.sqn,
+            &pdu[7..],
+        );
+        assert_eq!(
+            &pdu[2..6],
+            &mac,
+            "the COMPLETE's MAC verifies at uplink COUNT {}",
+            count.to_u32()
+        );
+        let mut payload = pdu[7..].to_vec();
+        nas_cipher(
+            sec.ciphering_algorithm(),
+            sec.keys().knas_enc().expect("KNASenc"),
+            &count,
+            NAS_BEARER,
+            NasDirection::Uplink,
+            &mut payload,
+        );
+        assert_eq!(payload[2], u8::from(MmMessageType::SecurityModeComplete));
+        SecurityModeComplete::decode(&mut &payload[3..]).expect("a SECURITY MODE COMPLETE")
+    }
+
+    /// A registered UE in 5GMM-IDLE that has sent a protected REGISTRATION
+    /// REQUEST for mobility. Returns it, its KAMF, and the uplink NAS COUNT
+    /// the request went out at (#675).
+    fn mobility_update_in_progress_675() -> (MmOrchestrator, [u8; 32], u32) {
+        let mut orch = registered_ue_in(CmState::Idle);
+        let kamf = *orch.security_context().keys().kamf().expect("KAMF");
+        let count = orch.security_context().uplink_count().to_u32();
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "precondition: an integrity protected initial NAS message"
+        );
+        assert_eq!(
+            pdu[6], count as u8,
+            "precondition: sent at uplink COUNT {count}"
+        );
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredInitiated,
+            "precondition"
+        );
+        (orch, kamf, count)
+    }
+
+    /// **#675**, TS 24.501 §5.4.2.3, TS 33.501 §6.9.3 and Annex A.13: a
+    /// SECURITY MODE COMMAND with the horizontal derivation parameter, during
+    /// a mobility registration whose request went out protected, is verified
+    /// under K'AMF, derived from the K_AMF in use and the uplink NAS COUNT of
+    /// the REGISTRATION REQUEST, at downlink COUNT 0. The UE takes K'AMF into
+    /// use and its SECURITY MODE COMPLETE goes out at uplink COUNT 0. RINMR is
+    /// set too, so it carries the REGISTRATION REQUEST. Before, HDP was not
+    /// read: the command was taken for one about the context in use, checked
+    /// under K_AMF at its own COUNT, and rejected for its MAC.
+    ///
+    /// REVERT-VERIFIED: with HDP ignored, this fails at "the command is
+    /// accepted".
+    #[test]
+    fn a_security_mode_command_with_hdp_is_verified_under_kamf_prime_675() {
+        let (mut orch, kamf, count) = mobility_update_in_progress_675();
+        let ksi = orch.security_context().ng_ksi();
+        let kamf_prime = derive_kamf_prime(&kamf, KAMF_PRIME_DIRECTION_IDLE_MOBILITY, count);
+        assert_ne!(kamf_prime, kamf);
+
+        let smc = smc_675(
+            &orch,
+            ksi,
+            &kamf_prime,
+            NasCount::new(0, 0),
+            Some(ADDITIONAL_5G_SECURITY_HDP | ADDITIONAL_5G_SECURITY_RINMR),
+        );
+        let outs = orch.handle_downlink(&smc);
+        let complete =
+            security_mode_complete_675(&orch, first_sent_pdu(&outs), NasCount::new(0, 0));
+        let sec = orch.security_context();
+        assert_eq!(sec.keys().kamf(), Some(&kamf_prime), "K'AMF taken into use");
+        assert_eq!(sec.ng_ksi(), ksi, "under the ngKSI the command named");
+        assert_eq!(sec.downlink_count().to_u32(), 0, "downlink COUNT reset");
+        assert_eq!(
+            sec.uplink_count().to_u32(),
+            1,
+            "uplink COUNT reset, COMPLETE at 0"
+        );
+        assert_eq!(
+            complete.nas_message_container, orch.last_registration_request,
+            "RINMR: the whole REGISTRATION REQUEST"
+        );
+    }
+
+    /// **#675**, abuse: a command with HDP is accepted only during a
+    /// registration whose REGISTRATION REQUEST went out protected under the
+    /// ngKSI it names, since the UE derives K'AMF from that request's uplink
+    /// COUNT (TS 33.501 §6.9.3). Each command below carries the NAS-MAC a UE
+    /// deriving anyway would verify (K'AMF from the uplink COUNT it has, or
+    /// from 0), and each is rejected with cause #24, the context in use (or
+    /// the one the authentication made) unchanged:
+    /// - a registered UE with no registration in progress;
+    /// - an initial registration whose request went out without a context
+    ///   (after the authentication: a KAMF, but no protected request);
+    /// - a UE whose mobility registration, with its protected request, has
+    ///   completed.
+    ///
+    /// REVERT-VERIFIED: with the uplink COUNT taken from the context when no
+    /// protected request is recorded, this fails at "no registration in
+    /// progress: rejected".
+    #[test]
+    fn a_security_mode_command_with_hdp_and_no_protected_registration_request_is_rejected_675() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        let old = orch.security_context().clone();
+        let kamf = *old.keys().kamf().expect("KAMF");
+        let kamf_prime = derive_kamf_prime(
+            &kamf,
+            KAMF_PRIME_DIRECTION_IDLE_MOBILITY,
+            old.uplink_count().to_u32(),
+        );
+        let smc = smc_675(
+            &orch,
+            old.ng_ksi(),
+            &kamf_prime,
+            NasCount::new(0, 0),
+            Some(ADDITIONAL_5G_SECURITY_HDP),
+        );
+        let outs = orch.handle_downlink(&smc);
+        assert_security_mode_reject_664(
+            &old,
+            first_sent_pdu(&outs),
+            "no registration in progress: rejected",
+        );
+        assert_eq!(
+            orch.security_context().keys().kamf(),
+            Some(&kamf),
+            "K_AMF unchanged"
+        );
+        assert_eq!(
+            orch.security_context().downlink_count(),
+            old.downlink_count(),
+            "COUNTs unchanged"
+        );
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]));
+        let kamf = *orch.security_context().keys().kamf().expect("KAMF");
+        let kamf_prime = derive_kamf_prime(&kamf, KAMF_PRIME_DIRECTION_IDLE_MOBILITY, 0);
+        let smc = smc_675(
+            &orch,
+            0,
+            &kamf_prime,
+            NasCount::new(0, 0),
+            Some(ADDITIONAL_5G_SECURITY_HDP),
+        );
+        let outs = orch.handle_downlink(&smc);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "unprotected request: rejected: {pdu:02x?}"
+        );
+        assert_eq!(pdu[3], MmCause::SecurityModeRejectedUnspecified as u8);
+        assert!(
+            !orch.security_context().is_active(),
+            "no context taken into use"
+        );
+        assert_eq!(orch.security_context().keys().kamf(), Some(&kamf));
+
+        let (mut orch, kamf, count) = mobility_update_in_progress_675();
+        let sqn = next_downlink_count_663(&orch).sqn;
+        let accept = protect_downlink(&orch, &build_registration_accept_pdu(false), sqn);
+        orch.handle_downlink(&accept);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredNormalService,
+            "precondition: the update completed"
+        );
+        let old = orch.security_context().clone();
+        let kamf_prime = derive_kamf_prime(&kamf, KAMF_PRIME_DIRECTION_IDLE_MOBILITY, count);
+        let smc = smc_675(
+            &orch,
+            old.ng_ksi(),
+            &kamf_prime,
+            NasCount::new(0, 0),
+            Some(ADDITIONAL_5G_SECURITY_HDP),
+        );
+        let outs = orch.handle_downlink(&smc);
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), "update completed: rejected");
+        assert_eq!(
+            orch.security_context().keys().kamf(),
+            Some(&kamf),
+            "K_AMF unchanged"
+        );
+    }
+
+    /// **#675**, TS 24.501 §5.4.2.3: RINMR decides whether the SECURITY MODE
+    /// COMPLETE carries the initial NAS message, and which one: the whole
+    /// REGISTRATION REQUEST, SERVICE REQUEST or DEREGISTRATION REQUEST of the
+    /// procedure in progress. With RINMR clear, after a request that went out
+    /// protected, it carries none. Before, it carried the last REGISTRATION
+    /// REQUEST every time: with RINMR clear, and during a service request or
+    /// a de-registration too. (A request sent without a context is always
+    /// carried, §4.4.6: `test_smc_complete_round_trip_contains_container_and_imeisv`
+    /// and the other first-registration tests pin that.)
+    ///
+    /// REVERT-VERIFIED: with the last REGISTRATION REQUEST always carried,
+    /// this fails at "no IE: none"; with RINMR ignored but the message
+    /// chosen by procedure, at the same place.
+    #[test]
+    fn rinmr_decides_what_the_security_mode_complete_carries_675() {
+        // A command about the context in use, at the network's next downlink
+        // COUNT; its COMPLETE goes out at the UE's uplink COUNT.
+        let command = |orch: &mut MmOrchestrator, info: Option<u8>| {
+            let ksi = orch.security_context().ng_ksi();
+            let kamf = *orch.security_context().keys().kamf().expect("KAMF");
+            let up = *orch.security_context().uplink_count();
+            let smc = smc_675(orch, ksi, &kamf, next_downlink_count_663(orch), info);
+            let outs = orch.handle_downlink(&smc);
+            security_mode_complete_675(orch, first_sent_pdu(&outs), up)
+        };
+
+        let (mut orch, _, _) = mobility_update_in_progress_675();
+        let complete = command(&mut orch, None);
+        assert_eq!(complete.nas_message_container, None, "no IE: none");
+        let complete = command(&mut orch, Some(0x00));
+        assert_eq!(complete.nas_message_container, None, "RINMR clear: none");
+        let complete = command(&mut orch, Some(ADDITIONAL_5G_SECURITY_RINMR));
+        let rr = complete
+            .nas_message_container
+            .expect("RINMR set: the request");
+        assert_eq!(Some(&rr), orch.last_registration_request.as_ref());
+        assert_eq!(rr[2], u8::from(MmMessageType::RegistrationRequest));
+
+        let mut orch = registered_ue_in(CmState::Idle);
+        orch.start_service_request(ServiceType::Signalling, None);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::ServiceRequestInitiated,
+            "precondition"
+        );
+        let complete = command(&mut orch, Some(ADDITIONAL_5G_SECURITY_RINMR));
+        let sr = complete.nas_message_container.expect("the SERVICE REQUEST");
+        assert_eq!(sr[2], u8::from(MmMessageType::ServiceRequest), "{sr:02x?}");
+        assert_eq!(Some(&sr), orch.last_service_request.as_ref());
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.start_deregistration(false);
+        let complete = command(&mut orch, Some(ADDITIONAL_5G_SECURITY_RINMR));
+        let dr = complete
+            .nas_message_container
+            .expect("the DEREGISTRATION REQUEST");
+        assert_eq!(&dr[..3], &DEREG_REQUEST_HEADER, "{dr:02x?}");
+        let complete = command(&mut orch, None);
+        assert_eq!(complete.nas_message_container, None, "RINMR absent: none");
+    }
+
+    // ------------------------------------------------------------------
+    // #676: an EAP message in the SECURITY MODE COMMAND
+    // ------------------------------------------------------------------
+
+    /// [`smc_637`] carrying an EAP-success or EAP-failure (`code`) in its EAP
+    /// message IE (#676).
+    fn smc_with_eap_676(
+        orch: &MmOrchestrator,
+        ksi: u8,
+        sec: &NasSecurityContext,
+        abba: Option<&[u8]>,
+        code: nextgsim_nas::EapCode,
+        bad_mac: Option<[u8; 4]>,
+    ) -> Vec<u8> {
+        let mut smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(2, 2),
+            NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
+            replayed_caps(orch),
+        );
+        smc.abba = abba.map(<[u8]>::to_vec);
+        smc.eap_message = Some(nextgsim_nas::encode_eap_to_vec(
+            &nextgsim_nas::Eap::Simple { code, id: 42 },
+        ));
+        let mut inner = Vec::new();
+        smc.encode(&mut inner);
+        let knas_int = nextgsim_crypto::kdf::derive_knas_int(sec.keys().kamf().expect("KAMF"), 2);
+        let mac = bad_mac.unwrap_or_else(|| {
+            compute_nas_mac(
+                IntegrityAlgorithm::Nia2,
+                &knas_int,
+                &NasCount::new(0, 0),
+                NasDirection::Downlink,
+                0,
+                &inner,
+            )
+        });
+        let mut pdu = vec![0x7E, 0x03];
+        pdu.extend_from_slice(&mac);
+        pdu.push(0);
+        pdu.extend_from_slice(&inner);
+        pdu
+    }
+
+    /// **#676**, TS 24.501 §5.4.2.3, §5.4.1.2.2.8: the AMF may skip the
+    /// AUTHENTICATION RESULT and put the EAP-success, with an ABBA, in the
+    /// SECURITY MODE COMMAND that takes the new context into use (§5.4.2.2).
+    /// After an EAP-AKA' re-authentication on a secured connection, such a
+    /// command with ABBA 0002 (the challenge's was 0001) is verified under the
+    /// KAMF that ABBA gives, and takes the new context into use: its KAUSF and
+    /// KSEAF become the valid ones.
+    ///
+    /// REVERT-VERIFIED: with the SMC's ABBA not applied, this fails at "the
+    /// command is accepted under the KAMF of ABBA 0002".
+    #[test]
+    fn an_eap_success_with_another_abba_in_a_security_mode_command_is_applied_676() {
+        use nextgsim_nas::EapCode;
+        let (mut orch, _, _, kausf, kseaf) = eap_reauthenticated_665();
+        let abba = [0x00, 0x02];
+        assert_ne!(abba, REAUTH_ABBA_637);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &abba);
+        let smc = smc_with_eap_676(&orch, 1, &new, Some(&abba), EapCode::Success, None);
+        let outs = orch.handle_downlink(&smc);
+        let complete = first_sent_pdu(&outs);
+        assert_eq!(
+            complete[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "the command is accepted under the KAMF of ABBA 0002: {complete:02x?}"
+        );
+        let sec = orch.security_context();
+        assert_eq!(sec.keys().kamf(), new.keys().kamf());
+        assert_eq!(
+            sec.keys().kausf(),
+            Some(&kausf),
+            "the new KAUSF is the valid one"
+        );
+        assert_eq!(
+            sec.keys().kseaf(),
+            Some(&kseaf),
+            "the new KSEAF is the valid one"
+        );
+        assert_eq!(sec.ng_ksi(), 1);
+        assert_eq!(orch.abba, abba.to_vec(), "the ABBA in use");
+        assert!(
+            orch.partial_native.is_none(),
+            "the partial context is in use"
+        );
+    }
+
+    /// **#676**, TS 24.501 §5.4.1.2.2.11, §5.4.2.5: a SECURITY MODE COMMAND
+    /// carrying an EAP-failure is not accepted, and the partial native context
+    /// it names is deleted. After a re-authentication on a secured connection:
+    /// - with a bad NAS-MAC (a forged EAP-failure) the command is rejected and
+    ///   the partial context stays, so a later genuine command still takes it
+    ///   into use;
+    /// - with a good NAS-MAC it is rejected with cause #24 under the context
+    ///   in use, which stays, and the partial context is gone.
+    ///
+    /// After a first EAP-AKA' authentication (the context in `sec`, not in
+    /// use), the same command leaves no context.
+    ///
+    /// Before, the EAP message was not read, and the context was taken into
+    /// use.
+    ///
+    /// REVERT-VERIFIED: with the EAP-failure ignored, this fails at
+    /// "re-authentication: rejected"; with the partial context kept, at "the
+    /// partial context is deleted".
+    #[test]
+    fn an_eap_failure_in_a_security_mode_command_deletes_the_partial_context_676() {
+        use nextgsim_nas::EapCode;
+        let (mut orch, mut old, new, _, _) = eap_reauthenticated_665();
+        let smc = smc_with_eap_676(&orch, 1, &new, None, EapCode::Failure, Some([0; 4]));
+        let outs = orch.handle_downlink(&smc);
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), "forged: rejected");
+        old.increment_uplink_count().expect("COUNT");
+        assert_eq!(
+            orch.partial_native.as_ref().map(NasSecurityContext::ng_ksi),
+            Some(1),
+            "forged: the partial context stays"
+        );
+
+        let smc = smc_with_eap_676(&orch, 1, &new, None, EapCode::Failure, None);
+        let outs = orch.handle_downlink(&smc);
+        assert_security_mode_reject_664(&old, first_sent_pdu(&outs), "re-authentication: rejected");
+        assert!(
+            orch.partial_native.is_none(),
+            "re-authentication: the partial context is deleted"
+        );
+        let sec = orch.security_context();
+        assert!(sec.is_active(), "the context in use stays");
+        assert_eq!(sec.keys().kamf(), old.keys().kamf());
+        assert_eq!(sec.ng_ksi(), 0);
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let req = eap_auth_request_665(&orch, 0, &[0x00, 0x00], [0, 0, 0, 0, 0, 1]);
+        orch.handle_downlink(&req);
+        let (kausf, kseaf) = eap_aka_prime_keys_665(&orch, [0, 0, 0, 0, 0, 1]);
+        let new = context_with_keys_637(&orch, &kausf, &kseaf, &[0x00, 0x00]);
+        let smc = smc_with_eap_676(&orch, 0, &new, None, EapCode::Failure, None);
+        let outs = orch.handle_downlink(&smc);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[2],
+            u8::from(MmMessageType::SecurityModeReject),
+            "first authentication: rejected: {pdu:02x?}"
+        );
+        assert_eq!(pdu[3], MmCause::SecurityModeRejectedUnspecified as u8);
+        assert!(!orch.security_context().is_active());
+        assert!(
+            !orch.security_context().keys().has_kamf(),
+            "first authentication: no context left"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // #677: the emergency null SECURITY MODE COMMAND, 5G-IA0 replay
+    // ------------------------------------------------------------------
+
+    /// An emergency SECURITY MODE COMMAND (TS 24.501 §5.4.2.2 a)): ngKSI
+    /// "000", 5G-EA0 / 5G-IA0, under security header type 3 at downlink SQN
+    /// `sqn`, with the Additional 5G security information octet `info` and
+    /// the ABBA `abba` when given. 5G-IA0 has no MAC: the field is zero
+    /// (#677).
+    fn emergency_null_smc_677(
+        orch: &MmOrchestrator,
+        sqn: u8,
+        info: Option<u8>,
+        abba: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(0, 0),
+            NasKeySetIdentifier::new(SecurityContextType::Native, 0),
+            replayed_caps(orch),
+        );
+        smc.additional_5g_security_information = info.map(|i| vec![i]);
+        smc.abba = abba.map(<[u8]>::to_vec);
+        let mut pdu = vec![0x7E, 0x03, 0, 0, 0, 0, sqn];
+        smc.encode(&mut pdu);
+        pdu
+    }
+
+    /// **#677**, TS 24.501 §5.4.2.3: on an emergency SECURITY MODE COMMAND
+    /// "the UE shall locally derive and take in use 5G NAS security context",
+    /// and delete the current one. An unauthenticated emergency registration
+    /// has no K_AMF, and still takes the null context into use: the SECURITY
+    /// MODE COMPLETE goes out under security header type 4 at uplink COUNT 0,
+    /// with the REGISTRATION REQUEST, sent without a context, in it. HDP and
+    /// an ABBA in that command are ignored: no key is derived for 5G-IA0. The context is
+    /// never written to the state file. On a registered UE the same command
+    /// replaces the context in use: its K_AMF is gone, the valid KAUSF stays.
+    /// Before, the context in `sec` was staged, and with no K_AMF the command
+    /// was rejected.
+    ///
+    /// REVERT-VERIFIED: with the context in `sec` staged, this fails at "no
+    /// K_AMF: accepted"; with HDP or the ABBA not ignored for the null
+    /// command, at the same place; with a 5G-IA0 context stored, at "never
+    /// stored"; with the KAUSF not carried over, at "the valid KAUSF stays".
+    #[test]
+    fn an_emergency_null_smc_takes_a_locally_derived_context_into_use_677() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        assert!(!orch.security_context().keys().has_kamf(), "precondition");
+        let smc = emergency_null_smc_677(
+            &orch,
+            0,
+            Some(ADDITIONAL_5G_SECURITY_HDP | ADDITIONAL_5G_SECURITY_RINMR),
+            Some(&[0x00, 0x01]),
+        );
+        let outs = orch.handle_downlink(&smc);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "no K_AMF: accepted: {pdu:02x?}"
+        );
+        assert_eq!(pdu[6], 0, "at uplink COUNT 0");
+        // 5G-EA0: the message is in clear after the header.
+        assert_eq!(pdu[9], u8::from(MmMessageType::SecurityModeComplete));
+        let complete = SecurityModeComplete::decode(&mut &pdu[10..]).expect("COMPLETE");
+        assert_eq!(
+            complete.nas_message_container, orch.last_registration_request,
+            "the REGISTRATION REQUEST sent without a context"
+        );
+        let sec = orch.security_context();
+        assert!(sec.is_active());
+        assert_eq!(sec.integrity_algorithm(), IntegrityAlgorithm::Nia0);
+        assert_eq!(sec.ciphering_algorithm(), CipheringAlgorithm::Nea0);
+        assert_eq!(sec.ng_ksi(), 0);
+        assert!(
+            orch.state_snapshot().security.is_none(),
+            "a 5G-IA0 context is never stored"
+        );
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        let old = orch.security_context().clone();
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        let outs = orch.handle_downlink(&emergency_null_smc_677(&orch, 0, None, None));
+        assert_eq!(
+            first_sent_pdu(&outs)[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "registered: accepted"
+        );
+        let sec = orch.security_context();
+        assert_ne!(
+            sec.keys().kamf(),
+            old.keys().kamf(),
+            "the context in use is deleted"
+        );
+        assert_eq!(
+            sec.keys().kausf(),
+            old.keys().kausf(),
+            "the valid KAUSF stays"
+        );
+        assert_eq!(sec.integrity_algorithm(), IntegrityAlgorithm::Nia0);
+    }
+
+    /// **#677**, TS 24.501 §4.4.3.2: "Replay protection is not applicable when
+    /// 5G-IA0 is used". Under the emergency null context a downlink message
+    /// repeated at the same SQN is processed again, and so is a SECURITY MODE
+    /// COMMAND about the context in use at a COUNT already seen. Under any
+    /// other algorithm the replay is still discarded
+    /// (`test_duplicate_downlink_pdu_replay_rejected`). Before, the COUNT
+    /// check ran whatever the algorithm.
+    ///
+    /// REVERT-VERIFIED: with the downlink COUNT check under 5G-IA0, this
+    /// fails at "the repeat is processed"; with the SECURITY MODE COMMAND's,
+    /// at "a command at a COUNT already seen is accepted".
+    #[test]
+    fn replay_protection_is_not_applied_under_5g_ia0_677() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        orch.handle_downlink(&emergency_null_smc_677(&orch, 0, None, None));
+        assert_eq!(
+            orch.security_context().integrity_algorithm(),
+            IntegrityAlgorithm::Nia0,
+            "precondition"
+        );
+        let mut req = Vec::new();
+        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        let pdu = protect_downlink(&orch, &req, 1);
+        let outs = orch.handle_downlink(&pdu);
+        assert!(
+            matches!(&outs[..], [MmOutput::NotHandled(_)]),
+            "first: handed on: {outs:?}"
+        );
+        let outs = orch.handle_downlink(&pdu);
+        assert!(
+            matches!(&outs[..], [MmOutput::NotHandled(_)]),
+            "the repeat is processed: {outs:?}"
+        );
+
+        // NEA2 / NIA0 about the null context in use, at SQN 1 again.
+        let mut smc = SecurityModeCommand::new(
+            IeNasSecurityAlgorithms::new(2, 0),
+            NasKeySetIdentifier::new(SecurityContextType::Native, 0),
+            replayed_caps(&orch),
+        );
+        smc.imeisv_request = None;
+        let mut pdu = vec![0x7E, 0x03, 0, 0, 0, 0, 1];
+        smc.encode(&mut pdu);
+        let outs = orch.handle_downlink(&pdu);
+        assert_eq!(
+            first_sent_pdu(&outs)[1],
+            u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
+            "a command at a COUNT already seen is accepted"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // #688: "Multiple payloads" DL NAS TRANSPORT
+    // ------------------------------------------------------------------
+
+    /// A protected DL NAS TRANSPORT of type "Multiple payloads" with
+    /// `container` as its payload container, at downlink SQN `sqn`.
+    fn multiple_payloads_688(orch: &MmOrchestrator, container: Vec<u8>, sqn: u8) -> Vec<u8> {
+        let mut plain = Vec::new();
+        DlNasTransport::new(
+            nextgsim_nas::ies::ie1::PayloadContainerType::MultiplePayloads,
+            container,
+        )
+        .encode(&mut plain);
+        protect_downlink(orch, &plain, sqn)
+    }
+
+    /// **#688**, TS 24.501 §5.4.5.3.3 n): a "Multiple payloads" DL NAS
+    /// TRANSPORT is decoded, and each entry handed on, in order, as the single
+    /// DL NAS TRANSPORT it stands for, with its own optional IEs: N1 SM
+    /// information with PDU session ID 5 and a back-off timer, a UE policy
+    /// container, and a SOR transparent container. An entry of a type this UE
+    /// has no handling for (CIoT user data) is ignored, and the others are
+    /// still handled. Outside a de-registration a Service-level-AA entry is
+    /// handed on too. Before, the message was handed on as it was, and the SM
+    /// orchestrator, which acts on N1 SM information only, dropped it.
+    ///
+    /// REVERT-VERIFIED: without the "Multiple payloads" arm, this fails at
+    /// "three entries"; with the entries' optional IEs dropped, at "the N1 SM
+    /// entry".
+    #[test]
+    fn a_multiple_payloads_dl_nas_transport_is_handled_entry_by_entry_688() {
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        let status = [0x2E, 0x05, 0x00, 0xD6, 0x6F];
+        let policy = [0x01, 0x02, 0x03];
+        let sor = [0x10, 0x20];
+        let container = [
+            vec![4],
+            payload_container_entry_621(
+                PayloadContainerType::N1SmInformation,
+                &[(0x12, &[0x05]), (0x37, &[0x21])],
+                &status,
+            ),
+            // CIoT user data container: valid, not handled by this UE.
+            {
+                let mut e = payload_container_entry_621(PayloadContainerType::Sms, &[], &[0xEE]);
+                e[2] = 0x08;
+                e
+            },
+            payload_container_entry_621(PayloadContainerType::UePolicyContainer, &[], &policy),
+            payload_container_entry_621(PayloadContainerType::SorTransparentContainer, &[], &sor),
+        ]
+        .concat();
+        let mut orch = establish_security_context();
+        let outs = orch.handle_downlink(&multiple_payloads_688(&orch, container, 1));
+        let handed: Vec<DlNasTransport> = outs
+            .iter()
+            .map(|o| match o {
+                MmOutput::NotHandled(p) => {
+                    assert_eq!(p[2], u8::from(MmMessageType::DlNasTransport));
+                    DlNasTransport::decode(&mut &p[3..]).expect("a DL NAS TRANSPORT")
+                }
+                other => panic!("only entries handed on: {other:?}"),
+            })
+            .collect();
+        assert_eq!(handed.len(), 3, "three entries: {handed:?}");
+        let mut sm = DlNasTransport::new(PayloadContainerType::N1SmInformation, status.to_vec());
+        sm.pdu_session_id = Some(5);
+        sm.back_off_timer_value = Some(0x21);
+        assert_eq!(handed[0], sm, "the N1 SM entry");
+        assert_eq!(
+            handed[1],
+            DlNasTransport::new(PayloadContainerType::UePolicyContainer, policy.to_vec())
+        );
+        assert_eq!(
+            handed[2],
+            DlNasTransport::new(PayloadContainerType::SorTransparentContainer, sor.to_vec())
+        );
+
+        let container = [
+            vec![1],
+            payload_container_entry_621(PayloadContainerType::ServiceLevelAa, &[], &[0x01]),
+        ]
+        .concat();
+        let outs = orch.handle_downlink(&multiple_payloads_688(&orch, container, 2));
+        assert!(
+            matches!(&outs[..], [MmOutput::NotHandled(p)]
+                if DlNasTransport::decode(&mut &p[3..]).is_ok_and(|d| d.payload_container_type
+                    == PayloadContainerType::ServiceLevelAa)),
+            "registered: the Service-level-AA entry is handled: {outs:?}"
+        );
+    }
+
+    /// **#688**, abuse cases, §7.5.1: a "Multiple payloads" container that
+    /// does not decode (no entries, a count above the entries, a truncated
+    /// entry, an optional IE overrunning its entry, trailing octets, a nested
+    /// "Multiple payloads") is a syntactically incorrect mandatory IE. The UE
+    /// answers 5GMM STATUS #96 and hands on no entry, not even the well-formed
+    /// one before the fault.
+    ///
+    /// REVERT-VERIFIED: with a container that does not decode handed on as
+    /// received, in place of the STATUS, this fails at "no entries: nothing
+    /// handed on".
+    #[test]
+    fn a_malformed_multiple_payloads_container_is_answered_with_status_96_688() {
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        let ok = payload_container_entry_621(
+            PayloadContainerType::N1SmInformation,
+            &[(0x12, &[0x05])],
+            &[0x2E, 0x05, 0x00, 0xD6, 0x6F],
+        );
+        let mut overrun = ok.clone();
+        overrun[4] = 0x20;
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("no entries", vec![0]),
+            ("count above the entries", [vec![2], ok.clone()].concat()),
+            (
+                "truncated entry",
+                [vec![2], ok.clone(), ok[..4].to_vec()].concat(),
+            ),
+            (
+                "optional IE overrun",
+                [vec![2], ok.clone(), overrun].concat(),
+            ),
+            (
+                "trailing octets",
+                [vec![1], ok.clone(), vec![0x00]].concat(),
+            ),
+            (
+                "nested multiple payloads",
+                [vec![2], ok.clone(), {
+                    let mut e = ok.clone();
+                    e[2] = 0x1F;
+                    e
+                }]
+                .concat(),
+            ),
+        ];
+        for (what, container) in cases {
+            let mut orch = establish_security_context();
+            let outs = orch.handle_downlink(&multiple_payloads_688(&orch, container, 1));
+            assert!(
+                !outs.iter().any(|o| matches!(o, MmOutput::NotHandled(_))),
+                "{what}: nothing handed on: {outs:?}"
+            );
+            assert_eq!(outs.len(), 1, "{what}: {outs:?}");
+            assert_eq!(
+                open_uplink(&orch, first_sent_pdu(&outs)),
+                STATUS_96,
+                "{what}: STATUS #96"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // #707: the REGISTRATION REJECT's forbidden-TAI IEs
+    // ------------------------------------------------------------------
+
+    /// The serving PLMN of these tests (999/70), an equivalent PLMN (999/80)
+    /// and a foreign one (001/01).
+    const HOME_707: [u8; 3] = [0x99, 0xF9, 0x07];
+    const EQUIVALENT_707: [u8; 3] = [0x99, 0xF9, 0x08];
+    const FOREIGN_707: [u8; 3] = [0x00, 0xF1, 0x10];
+
+    fn tai_707(plmn: [u8; 3], tac: u8) -> [u8; 6] {
+        [plmn[0], plmn[1], plmn[2], 0, 0, tac]
+    }
+
+    /// A 5GS TAI list value (§9.11.3.9) of type "10", one partial list.
+    fn tai_list_707(tais: &[[u8; 6]]) -> Vec<u8> {
+        let mut v = vec![0x40 | (tais.len() as u8 - 1)];
+        for t in tais {
+            v.extend_from_slice(t);
+        }
+        v
+    }
+
+    /// A REGISTRATION REJECT with `cause` and the forbidden-TAI IE values and
+    /// access technology utilization control IE given.
+    fn reject_707(
+        cause: MmCause,
+        roaming: Option<Vec<u8>>,
+        service: Option<Vec<u8>>,
+        atuc: bool,
+    ) -> Vec<u8> {
+        let mut rej = RegistrationReject::with_cause(cause);
+        rej.forbidden_tais_roaming = roaming;
+        rej.forbidden_tais_service = service;
+        rej.access_tech_utilization_control = atuc.then(|| vec![0x01]);
+        let mut pdu = Vec::new();
+        rej.encode(&mut pdu);
+        pdu
+    }
+
+    /// A UE whose initial registration is in flight under a security
+    /// context, camped on TAI_NOT_IN_LIST, with an equivalent PLMN.
+    fn registering_protected_707() -> MmOrchestrator {
+        let mut orch = establish_security_context();
+        orch.equivalent_plmns = vec![EQUIVALENT_707];
+        orch.serving_tai = Some(TAI_NOT_IN_LIST);
+        orch
+    }
+
+    /// **#707**, TS 24.501 §5.5.1.2.5, "Regardless of the 5GMM cause value
+    /// received in the REGISTRATION REJECT message via satellite NG-RAN": the
+    /// TAIs of the forbidden-TAI IEs that belong to the serving or an
+    /// equivalent PLMN are stored in their lists, the others ignored. With
+    /// the roaming IE included, #15 does not store the current TAI. With an
+    /// access technology utilization control IE the roaming IE's TAIs are not
+    /// stored, the regional one's are. Before, decode skipped the IEs, and #15
+    /// always stored the current TAI.
+    ///
+    /// REVERT-VERIFIED: without the IE store, this fails at "the serving and
+    /// equivalent PLMNs' TAIs"; without the PLMN filter, or with #15 storing
+    /// the current TAI regardless, at the same place; with the IE stored
+    /// despite the access
+    /// technology utilization control IE, at "ATUC: the roaming IE is not
+    /// stored".
+    #[test]
+    fn a_registration_reject_stores_its_forbidden_tais_707() {
+        let (a, b, c, d) = (
+            tai_707(HOME_707, 5),
+            tai_707(EQUIVALENT_707, 6),
+            tai_707(FOREIGN_707, 7),
+            tai_707(HOME_707, 8),
+        );
+        let mut orch = registering_protected_707();
+        let rej = reject_707(
+            MmCause::NoSuitableCellsInTa,
+            Some(tai_list_707(&[a, b, c])),
+            Some(tai_list_707(&[d, c])),
+            false,
+        );
+        let outs = orch.handle_downlink(&protect_downlink(&orch, &rej, 1));
+        assert_eq!(
+            orch.forbidden_tais_roaming(),
+            &[a, b],
+            "the serving and equivalent PLMNs' TAIs"
+        );
+        assert!(
+            !orch.forbidden_tais_roaming().contains(&TAI_NOT_IN_LIST),
+            "IE included: the current TAI is not stored"
+        );
+        assert_eq!(orch.forbidden_tais_service(), &[d]);
+        assert!(orch.unprotected_reject_tais.is_empty(), "protected");
+        assert!(outs.iter().any(|o| matches!(
+            o,
+            MmOutput::ForbiddenTaisChanged { roaming, service }
+                if roaming == &[a, b] && service == &[d]
+        )));
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredLimitedService
+        );
+
+        let mut orch = registering_protected_707();
+        let rej = reject_707(
+            MmCause::Congestion,
+            Some(tai_list_707(&[a])),
+            Some(tai_list_707(&[d])),
+            true,
+        );
+        let outs = orch.handle_downlink(&protect_downlink(&orch, &rej, 1));
+        assert!(
+            orch.forbidden_tais_roaming().is_empty(),
+            "ATUC: the roaming IE is not stored"
+        );
+        assert_eq!(orch.forbidden_tais_service(), &[d], "any cause");
+        assert!(
+            matches!(outs.first(), Some(MmOutput::ForbiddenTaisChanged { .. })),
+            "the lists go to RRC: {outs:?}"
+        );
+    }
+
+    /// **#707**, §5.5.1.2.5 and §5.5.1.3.5 #12, #13, #15: the current TAI is
+    /// stored only when the reject includes no valid forbidden-TAI IE for
+    /// that list. An IE that is not a valid TAI list is treated as not
+    /// present (§7.7.1): its TAIs are not stored and the current TAI is. For
+    /// #15, an access technology utilization control IE under integrity
+    /// protection keeps the current TAI out too (iv)). Initial registration
+    /// and mobility update alike.
+    ///
+    /// REVERT-VERIFIED: with #12 ignoring the IE, this fails at "#12, IE";
+    /// with #13 ignoring it, at "#13, IE"; with an invalid IE counted as
+    /// included, at "#13, invalid IE".
+    #[test]
+    fn the_current_tai_is_stored_only_without_a_forbidden_tai_ie_707() {
+        let other = tai_707(HOME_707, 9);
+        let ie = || Some(tai_list_707(&[other]));
+        // 17 TAIs: more than a list may hold.
+        let invalid = || Some(tai_list_707(&[other; 17]));
+        let regional = |c: MmCause| c == MmCause::TrackingAreaNotAllowed;
+        for (what, cause, roaming, service, atuc, current_stored) in [
+            (
+                "#12, no IE",
+                MmCause::TrackingAreaNotAllowed,
+                None,
+                None,
+                false,
+                true,
+            ),
+            (
+                "#12, IE",
+                MmCause::TrackingAreaNotAllowed,
+                None,
+                ie(),
+                false,
+                false,
+            ),
+            (
+                "#12, roaming IE only",
+                MmCause::TrackingAreaNotAllowed,
+                ie(),
+                None,
+                false,
+                true,
+            ),
+            (
+                "#13, no IE",
+                MmCause::RoamingNotAllowedInTa,
+                None,
+                None,
+                false,
+                true,
+            ),
+            (
+                "#13, IE",
+                MmCause::RoamingNotAllowedInTa,
+                ie(),
+                None,
+                false,
+                false,
+            ),
+            (
+                "#13, invalid IE",
+                MmCause::RoamingNotAllowedInTa,
+                invalid(),
+                None,
+                false,
+                true,
+            ),
+            (
+                "#15, IE",
+                MmCause::NoSuitableCellsInTa,
+                ie(),
+                None,
+                false,
+                false,
+            ),
+            (
+                "#15, ATUC",
+                MmCause::NoSuitableCellsInTa,
+                None,
+                None,
+                true,
+                false,
+            ),
+            (
+                "#15, no IE",
+                MmCause::NoSuitableCellsInTa,
+                None,
+                None,
+                false,
+                true,
+            ),
+        ] {
+            for update in [false, true] {
+                let what = format!("{what}, update {update}");
+                let mut orch = if update {
+                    let mut o = registered_with_update_in_flight(
+                        RegistrationType::MobilityRegistrationUpdating,
+                        TAI_NOT_IN_LIST,
+                    );
+                    o.equivalent_plmns = vec![EQUIVALENT_707];
+                    o
+                } else {
+                    registering_protected_707()
+                };
+                let sqn = if update { 2 } else { 1 };
+                let rej = reject_707(cause, roaming.clone(), service.clone(), atuc);
+                orch.handle_downlink(&protect_downlink(&orch, &rej, sqn));
+                let list = if regional(cause) {
+                    orch.forbidden_tais_service()
+                } else {
+                    orch.forbidden_tais_roaming()
+                };
+                assert_eq!(
+                    list.contains(&TAI_NOT_IN_LIST),
+                    current_stored,
+                    "{what}: {list:02x?}"
+                );
+                let ie_valid = (regional(cause) && service.is_some())
+                    || (!regional(cause) && roaming.as_ref().is_some_and(|v| v.len() < 100));
+                assert_eq!(
+                    list.contains(&other),
+                    ie_valid && !atuc,
+                    "{what}: the IE's TAI"
+                );
+                assert!(orch.unprotected_reject_tais.is_empty(), "{what}: protected");
+            }
+        }
+    }
+
+    /// **#707**, §5.3.20.2: a REGISTRATION REJECT without integrity
+    /// protection still has its forbidden-TAI IEs stored (§5.5.1.2.5 sets no
+    /// such condition), but memorized, with a current TAI #12, #13 or #15
+    /// stores: T3247's expiry removes them all. A TAI a protected reject
+    /// stored before stays. Before, #12, #13 and #15 did not memorize the
+    /// current TAI.
+    ///
+    /// REVERT-VERIFIED: with nothing memorized, this fails at the memorized
+    /// list (`unprotected_reject_tais`); with #13 storing the current TAI
+    /// despite the IE, at the same place.
+    #[test]
+    fn an_unprotected_rejects_forbidden_tais_last_until_t3247_707() {
+        let (a, d, kept) = (
+            tai_707(HOME_707, 5),
+            tai_707(EQUIVALENT_707, 8),
+            tai_707(HOME_707, 3),
+        );
+        let mut orch = registering_from_tai_not_in_list();
+        orch.forbidden_tais_roaming.push(kept);
+        let rej = reject_707(
+            MmCause::RoamingNotAllowedInTa,
+            Some(tai_list_707(&[a, kept])),
+            Some(tai_list_707(&[d])),
+            false,
+        );
+        orch.handle_downlink(&rej);
+        assert!(t3247_started(&orch), "#13 without integrity protection");
+        assert_eq!(orch.forbidden_tais_roaming(), &[kept, a]);
+        assert_eq!(orch.forbidden_tais_service(), &[d]);
+        assert_eq!(orch.unprotected_reject_tais, vec![a, d]);
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, false, 1));
+        assert_eq!(
+            orch.forbidden_tais_roaming(),
+            &[kept],
+            "T3247 expiry: the IE's TAIs go: {outs:?}"
+        );
+        assert!(orch.forbidden_tais_service().is_empty());
+
+        let mut orch = registering_from_tai_not_in_list();
+        orch.handle_downlink(&reject_707(
+            MmCause::TrackingAreaNotAllowed,
+            None,
+            None,
+            false,
+        ));
+        assert_eq!(orch.forbidden_tais_service(), &[TAI_NOT_IN_LIST]);
+        assert_eq!(
+            orch.unprotected_reject_tais,
+            vec![TAI_NOT_IN_LIST],
+            "#12: memorized"
+        );
+    }
+
+    /// **#707**, abuse cases for the forbidden-TAI IE (§9.11.3.9: 7 to 112
+    /// value octets, at most 16 TAIs): a value too short or too long, a
+    /// partial list cut short, one of the reserved type "11", more than 16
+    /// TAIs (in one partial list of type "10", across several, or as a type
+    /// "01" run of 32), a run past TAC 0xFFFFFF, and a stray octet after the
+    /// last list are all rejected whole. 16 TAIs in 112 octets are accepted.
+    ///
+    /// REVERT-VERIFIED: without the 16-TAI bound, this fails at "17 in one
+    /// list".
+    #[test]
+    fn a_malformed_forbidden_tai_ie_is_not_present_707() {
+        let t = tai_707(HOME_707, 1);
+        let one = tai_list_707(&[t]);
+        let type00 = |n: u8| {
+            let mut v = vec![n - 1, 0x99, 0xF9, 0x07];
+            for i in 0..n {
+                v.extend([0, 0, i]);
+            }
+            v
+        };
+        let sixteen_in_112: Vec<u8> = (0..16).flat_map(|_| type00(1)).collect();
+        assert_eq!(sixteen_in_112.len(), 112);
+        assert_eq!(
+            forbidden_tai_ie_entries(&sixteen_in_112).map(|v| v.len()),
+            Some(16)
+        );
+        assert_eq!(forbidden_tai_ie_entries(&one), Some(vec![t]));
+        assert_eq!(
+            forbidden_tai_ie_entries(&[0x2F, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]).map(|v| v.len()),
+            Some(16),
+            "a type 01 run of 16"
+        );
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", vec![]),
+            ("6 octets", one[..6].to_vec()),
+            ("113 octets", [sixteen_in_112.clone(), vec![0]].concat()),
+            ("255 octets", vec![0x00; 255]),
+            (
+                "truncated partial list",
+                [one.clone(), type00(2)[..6].to_vec()].concat(),
+            ),
+            ("stray octet", [one.clone(), vec![0x40]].concat()),
+            (
+                "reserved type 11",
+                vec![0x60, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01],
+            ),
+            ("17 in one list", tai_list_707(&[t; 17])),
+            ("17 across lists", [type00(16), type00(1)].concat()),
+            (
+                "type 01 run of 32",
+                vec![0x3F, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01],
+            ),
+            (
+                "run past 0xFFFFFF",
+                vec![0x21, 0x99, 0xF9, 0x07, 0xFF, 0xFF, 0xFF],
+            ),
+        ];
+        for (what, value) in cases {
+            assert_eq!(forbidden_tai_ie_entries(&value), None, "{what}");
+        }
+    }
+
+    /// **#707**, §5.3.13: "Each list shall accommodate 40 or more TAIs. When
+    /// the list is full and a new entry has to be inserted, the oldest entry
+    /// shall be deleted." Three rejects of 16 TAIs each leave the 40 newest.
+    /// Before, the lists grew without bound.
+    ///
+    /// REVERT-VERIFIED: without the cap, this fails at "40 held".
+    #[test]
+    fn the_forbidden_lists_hold_the_40_newest_tais_707() {
+        let mut orch = registering_protected_707();
+        let mut all = Vec::new();
+        for round in 0..3u8 {
+            let tais: Vec<[u8; 6]> = (0..16).map(|i| tai_707(HOME_707, round * 16 + i)).collect();
+            all.extend_from_slice(&tais);
+            let rej = reject_707(MmCause::Congestion, None, Some(tai_list_707(&tais)), false);
+            orch.handle_downlink(&protect_downlink(&orch, &rej, round + 1));
+            orch.start_registration(RegistrationType::InitialRegistration);
+        }
+        assert_eq!(orch.forbidden_tais_service().len(), 40, "40 held");
+        assert_eq!(
+            orch.forbidden_tais_service(),
+            &all[8..],
+            "the oldest deleted"
         );
     }
 }

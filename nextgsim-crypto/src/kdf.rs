@@ -43,7 +43,17 @@ pub enum FcValue {
     /// FC = 0x70: Derivation of `KNG-RAN*` (`KgNB*`) for the target NG-RAN node on
     /// handover, from the current `KgNB` or a fresh NH (TS 33.501 Annex A.11).
     KngRanStar = 0x70,
+    /// FC = 0x72: Derivation of K'AMF from KAMF in mobility (TS 33.501 Annex
+    /// A.13).
+    KamfPrime = 0x72,
 }
+
+/// DIRECTION of a K'AMF derivation at idle mode mobility, which takes the
+/// uplink NAS COUNT (TS 33.501 Annex A.13).
+pub const KAMF_PRIME_DIRECTION_IDLE_MOBILITY: u8 = 0x00;
+/// DIRECTION of a K'AMF derivation at handover, which takes the downlink NAS
+/// COUNT (TS 33.501 Annex A.13).
+pub const KAMF_PRIME_DIRECTION_HANDOVER: u8 = 0x01;
 
 /// Algorithm type distinguisher for NAS key derivation (TS 33.501 A.8)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +341,33 @@ pub fn derive_rrc_up_key(
 /// 256-bit NH
 pub fn derive_nh(kamf: &[u8; KEY_256_SIZE], sync_input: &[u8; KEY_256_SIZE]) -> [u8; KEY_256_SIZE] {
     calculate_kdf_key(kamf, FcValue::Nh as u8, &[sync_input])
+}
+
+/// Derive K'AMF from KAMF in mobility (3GPP TS 33.501 Annex A.13): the
+/// horizontal KAMF derivation that a SECURITY MODE COMMAND with the horizontal
+/// derivation parameter asks of the UE (TS 24.501 §5.4.2.3, TS 33.501 §6.9.3).
+///
+/// K'AMF = KDF(KAMF, FC = 0x72, P0 = DIRECTION, P1 = COUNT)
+///
+/// # Arguments
+/// * `kamf` - 256-bit KAMF
+/// * `direction` - [`KAMF_PRIME_DIRECTION_IDLE_MOBILITY`] (0x00), with the
+///   uplink NAS COUNT of the 3GPP access used in the REGISTRATION REQUEST, or
+///   [`KAMF_PRIME_DIRECTION_HANDOVER`] (0x01), with the downlink NAS COUNT
+/// * `nas_count` - that NAS COUNT (4 octets, big-endian)
+///
+/// # Returns
+/// 256-bit K'AMF
+pub fn derive_kamf_prime(
+    kamf: &[u8; KEY_256_SIZE],
+    direction: u8,
+    nas_count: u32,
+) -> [u8; KEY_256_SIZE] {
+    calculate_kdf_key(
+        kamf,
+        FcValue::KamfPrime as u8,
+        &[&[direction], &nas_count.to_be_bytes()],
+    )
 }
 
 /// Which key a `KgNB*` is chained from (TS 33.501 §6.9.2.3.1, issue #39).
@@ -1027,6 +1064,29 @@ mod tests {
             star,
             derive_kgnb_star(&nh, 407, 632_448),
             "and horizontal must differ from vertical for the same target"
+        );
+    }
+
+    /// TS 33.501 Annex A.13 (nextgsim #675): K'AMF = HMAC-SHA-256(KAMF, S), S =
+    /// 0x72 || DIRECTION || 00 01 || COUNT || 00 04. No 3GPP vector is
+    /// published; the expected values were computed apart from this crate, with
+    /// Python's `hmac` over that S (`specs/evidence-675/a13.py` in the
+    /// workspace). KAMF = 00 01 .. 1f.
+    #[test]
+    fn test_derive_kamf_prime() {
+        let kamf: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let hex = |s: &str| -> [u8; 32] {
+            core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+        };
+        assert_eq!(
+            derive_kamf_prime(&kamf, KAMF_PRIME_DIRECTION_IDLE_MOBILITY, 0x0000_0105),
+            hex("3375dcdbfa277f712db45c1999f7b11ec359ad7dc165067654f85d232acb2368"),
+            "S = 72 00 0001 00000105 0004"
+        );
+        assert_eq!(
+            derive_kamf_prime(&kamf, KAMF_PRIME_DIRECTION_HANDOVER, 2),
+            hex("fc18f831e9ebf05c27cf938de28b0d3cf10c524b2f7c8b45f190f2147b12634e"),
+            "S = 72 01 0001 00000002 0004"
         );
     }
 }

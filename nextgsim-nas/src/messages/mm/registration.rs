@@ -2016,6 +2016,18 @@ mod registration_reject_iei {
     pub const EAP_MESSAGE: u8 = 0x78;
     /// Rejected NSSAI
     pub const REJECTED_NSSAI: u8 = 0x69;
+    /// Forbidden TAI(s) for the list of "5GS forbidden tracking areas for
+    /// roaming" (TLV, TS 24.501 Table 8.2.9.1.1).
+    pub const FORBIDDEN_TAIS_ROAMING: u8 = 0x1D;
+    /// The IEI AMFs of 17.7.0/17.8.0 may send for it (Table 8.2.9.1.1 NOTE).
+    pub const FORBIDDEN_TAIS_ROAMING_OLD: u8 = 0x3B;
+    /// Forbidden TAI(s) for the list of "5GS forbidden tracking areas for
+    /// regional provision of service" (TLV).
+    pub const FORBIDDEN_TAIS_SERVICE: u8 = 0x1E;
+    /// The IEI AMFs of 17.7.0/17.8.0 may send for it.
+    pub const FORBIDDEN_TAIS_SERVICE_OLD: u8 = 0x3C;
+    /// Access technology utilization control (TLV, §9.11.3.110).
+    pub const ACCESS_TECH_UTILIZATION_CONTROL: u8 = 0x63;
 }
 
 /// Registration Reject message (network to UE)
@@ -2033,6 +2045,18 @@ pub struct RegistrationReject {
     pub eap_message: Option<Vec<u8>>,
     /// Rejected NSSAI (optional, Type 4, IEI 0x69)
     pub rejected_nssai: Option<Vec<u8>>,
+    /// Forbidden TAI(s) for the "5GS forbidden tracking areas for roaming"
+    /// list (optional, TLV, IEI 0x1D, or 0x3B from AMFs of 17.7.0/17.8.0):
+    /// the value part, a 5GS TAI list (§9.11.3.9), as received (#707).
+    pub forbidden_tais_roaming: Option<Vec<u8>>,
+    /// Forbidden TAI(s) for the "5GS forbidden tracking areas for regional
+    /// provision of service" list (optional, TLV, IEI 0x1E or 0x3C): the
+    /// value part, as received.
+    pub forbidden_tais_service: Option<Vec<u8>>,
+    /// Access technology utilization control (optional, TLV, IEI 0x63): the
+    /// value part. Kept because its presence changes the forbidden-TAI
+    /// handling (TS 24.501 §5.5.1.2.5, §5.5.1.3.5).
+    pub access_tech_utilization_control: Option<Vec<u8>>,
 }
 
 impl RegistrationReject {
@@ -2115,15 +2139,60 @@ impl RegistrationReject {
                     buf.copy_to_slice(&mut data);
                     msg.rejected_nssai = Some(data);
                 }
-                _ => {
-                    // Skip unknown IEs
+                registration_reject_iei::FORBIDDEN_TAIS_ROAMING
+                | registration_reject_iei::FORBIDDEN_TAIS_ROAMING_OLD
+                | registration_reject_iei::FORBIDDEN_TAIS_SERVICE
+                | registration_reject_iei::FORBIDDEN_TAIS_SERVICE_OLD
+                | registration_reject_iei::ACCESS_TECH_UTILIZATION_CONTROL => {
                     buf.advance(1);
-                    if buf.remaining() > 0 {
-                        let len = buf.get_u8() as usize;
-                        if buf.remaining() >= len {
-                            buf.advance(len);
-                        }
+                    if buf.remaining() < 1 {
+                        break;
                     }
+                    let len = buf.get_u8() as usize;
+                    if buf.remaining() < len {
+                        break;
+                    }
+                    let mut value = vec![0u8; len];
+                    buf.copy_to_slice(&mut value);
+                    // TS 24.501 §7.6.3: of an IE repeated where it may not be,
+                    // only the first occurrence is handled.
+                    let field = match iei {
+                        registration_reject_iei::FORBIDDEN_TAIS_ROAMING
+                        | registration_reject_iei::FORBIDDEN_TAIS_ROAMING_OLD => {
+                            &mut msg.forbidden_tais_roaming
+                        }
+                        registration_reject_iei::ACCESS_TECH_UTILIZATION_CONTROL => {
+                            &mut msg.access_tech_utilization_control
+                        }
+                        _ => &mut msg.forbidden_tais_service,
+                    };
+                    field.get_or_insert(value);
+                }
+                _ => {
+                    // Skip an IE this decoder does not keep, by its format
+                    // (TS 24.501 §11.2.4): IEIs 0x80 and up are type 1 TV (one
+                    // octet), 0x7x are TLV-E (two-octet length), the rest TLV.
+                    // Treating a TLV-E (CAG information list, 0x75/0x71) as TLV
+                    // used to desynchronise the walk and lose every IE after it.
+                    buf.advance(1);
+                    if iei >= 0x80 {
+                        continue;
+                    }
+                    let len = if iei & 0xF0 == 0x70 {
+                        if buf.remaining() < 2 {
+                            break;
+                        }
+                        buf.get_u16() as usize
+                    } else {
+                        if buf.remaining() < 1 {
+                            break;
+                        }
+                        buf.get_u8() as usize
+                    };
+                    if buf.remaining() < len {
+                        break;
+                    }
+                    buf.advance(len);
                 }
             }
         }
@@ -2163,6 +2232,27 @@ impl RegistrationReject {
             buf.put_u8(registration_reject_iei::REJECTED_NSSAI);
             buf.put_u8(nssai.len() as u8);
             buf.put_slice(nssai);
+        }
+
+        for (iei, value) in [
+            (
+                registration_reject_iei::FORBIDDEN_TAIS_ROAMING,
+                &self.forbidden_tais_roaming,
+            ),
+            (
+                registration_reject_iei::FORBIDDEN_TAIS_SERVICE,
+                &self.forbidden_tais_service,
+            ),
+            (
+                registration_reject_iei::ACCESS_TECH_UTILIZATION_CONTROL,
+                &self.access_tech_utilization_control,
+            ),
+        ] {
+            if let Some(v) = value {
+                buf.put_u8(iei);
+                buf.put_u8(v.len() as u8);
+                buf.put_slice(v);
+            }
         }
     }
 
@@ -2787,5 +2877,68 @@ mod tests {
             .expect("the message still decodes")
             .ue_radio_capability_id
             .is_none());
+    }
+
+    // ========================================================================
+    // REGISTRATION REJECT forbidden-TAI IEs (#707)
+    // ========================================================================
+
+    /// **#707**, TS 24.501 Table 8.2.9.1.1: the forbidden-TAI IEs (0x1D,
+    /// 0x1E) and the access technology utilization control IE (0x63) survive
+    /// a round trip. Before, decode skipped them.
+    #[test]
+    fn registration_reject_forbidden_tai_ies_round_trip_707() {
+        let mut msg = RegistrationReject::with_cause(MmCause::NoSuitableCellsInTa);
+        msg.forbidden_tais_roaming = Some(vec![0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x07]);
+        msg.forbidden_tais_service = Some(vec![0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x08]);
+        msg.access_tech_utilization_control = Some(vec![0x01, 0x02]);
+        let mut buf = Vec::new();
+        msg.encode(&mut buf);
+        let decoded = RegistrationReject::decode(&mut &buf[3..]).unwrap();
+        assert_eq!(decoded, msg);
+    }
+
+    /// **#707**: the pre-17.9 IEIs (Table 8.2.9.1.1 NOTE) decode into the same
+    /// fields; of a repeated IE the first counts (§7.6.3); an unknown TLV-E
+    /// IE (an Extended CAG information list, 0x71, longer than 255 octets)
+    /// and an unknown TLV IE before them are skipped by their own length.
+    #[test]
+    fn registration_reject_decodes_old_ieis_repeats_and_skips_by_format_707() {
+        let mut body = vec![15u8]; // 5GMM cause #15
+        body.extend([0x71, 0x01, 0x2C]);
+        body.extend(std::iter::repeat_n(0xAB, 300));
+        body.extend([0x2C, 0x02, 0x01, 0x02]); // Disaster return wait range
+        body.extend([0x3B, 7, 0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x07]);
+        body.extend([0x1D, 7, 0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x09]);
+        body.extend([0x3C, 7, 0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x08]);
+        let decoded = RegistrationReject::decode(&mut &body[..]).unwrap();
+        assert_eq!(
+            decoded.forbidden_tais_roaming.as_deref(),
+            Some(&[0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x07][..]),
+            "the first of the repeated IE"
+        );
+        assert_eq!(
+            decoded.forbidden_tais_service.as_deref(),
+            Some(&[0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x08][..])
+        );
+    }
+
+    /// **#707**, abuse cases: a forbidden-TAI IE whose length runs past the
+    /// message, or that is cut after its IEI, ends the walk without a panic,
+    /// and the IEs before it stay decoded. The IE's contents are checked by
+    /// the UE, not here: an oversized one is kept as received.
+    #[test]
+    fn registration_reject_truncated_forbidden_tai_ies_707() {
+        let body = [15u8, 0x16, 0x01, 0x21, 0x1D, 0x72, 0x00, 0x00];
+        let decoded = RegistrationReject::decode(&mut &body[..]).unwrap();
+        assert_eq!(decoded.t3502_value, Some(0x21));
+        assert_eq!(decoded.forbidden_tais_roaming, None);
+        let body = [15u8, 0x1E];
+        let decoded = RegistrationReject::decode(&mut &body[..]).unwrap();
+        assert_eq!(decoded.forbidden_tais_service, None);
+        let mut body = vec![15u8, 0x1D, 0xFF];
+        body.extend(std::iter::repeat_n(0x00, 255));
+        let decoded = RegistrationReject::decode(&mut &body[..]).unwrap();
+        assert_eq!(decoded.forbidden_tais_roaming.map(|v| v.len()), Some(255));
     }
 }

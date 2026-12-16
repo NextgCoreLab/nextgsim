@@ -212,6 +212,59 @@ impl DlNasTransport {
         Ok(msg)
     }
 
+    /// Decode the entries of a "Multiple payloads" payload container (TS
+    /// 24.501 §9.11.3.39, figures 9.11.3.39.2 to 9.11.3.39.4): the number of
+    /// entries, then each entry's length, its number of optional IEs with its
+    /// payload container type, the optional IEs (type, length, value) and its
+    /// contents. `container` is [`Self::payload_container`] of a message whose
+    /// type is [`PayloadContainerType::MultiplePayloads`].
+    ///
+    /// Strict, as the container is network input: an error for no entries, a
+    /// count that is not the number of entries there, a truncated entry or
+    /// optional IE, optional IEs that overrun their entry, bytes after the
+    /// last entry, or an entry type that is reserved or "Multiple payloads"
+    /// (only the container's own type, Table 9.11.3.40.1 NOTE). An optional IE
+    /// with an unknown IEI is ignored (§9.11.3.39), one with a wrong length is
+    /// treated as not present (§7.7.1), and of a repeated one the first counts
+    /// (§7.6.3).
+    pub fn decode_multiple_payloads(
+        container: &[u8],
+    ) -> Result<Vec<PayloadContainerEntry>, NasTransportError> {
+        let invalid = |what: String| NasTransportError::InvalidIeValue(what);
+        let (&count, mut rest) = container
+            .split_first()
+            .ok_or_else(|| invalid("Multiple payloads: no number of entries".into()))?;
+        if count == 0 {
+            return Err(invalid("Multiple payloads: no entries".into()));
+        }
+        let mut entries = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if rest.len() < 2 {
+                return Err(invalid(format!(
+                    "Multiple payloads: entry {} of {count} missing",
+                    i + 1
+                )));
+            }
+            let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+            let body = rest.get(2..2 + len).ok_or_else(|| {
+                invalid(format!(
+                    "Multiple payloads: entry {} truncated ({len} octets announced, {} there)",
+                    i + 1,
+                    rest.len() - 2
+                ))
+            })?;
+            rest = &rest[2 + len..];
+            entries.push(PayloadContainerEntry::decode(body)?);
+        }
+        if !rest.is_empty() {
+            return Err(invalid(format!(
+                "Multiple payloads: {} octets after the last of {count} entries",
+                rest.len()
+            )));
+        }
+        Ok(entries)
+    }
+
     /// Encode to bytes (including header)
     pub fn encode<B: BufMut>(&self, buf: &mut B) {
         // Header
@@ -253,6 +306,104 @@ impl DlNasTransport {
     /// Get the message type
     pub fn message_type() -> MmMessageType {
         MmMessageType::DlNasTransport
+    }
+}
+
+/// One entry of a "Multiple payloads" payload container (TS 24.501
+/// §9.11.3.39, figure 9.11.3.39.3), from
+/// [`DlNasTransport::decode_multiple_payloads`]. The UE handles it "the same
+/// as the content of the Payload container IE and the associated optional
+/// IEs" (§5.4.5.3.3 n) 3)): [`Self::to_dl_nas_transport`] makes it that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadContainerEntry {
+    /// The entry's payload container type, as received (4 bits): one of
+    /// Table 9.11.3.40.1, never "Multiple payloads", and possibly one
+    /// [`PayloadContainerType`] does not have.
+    pub payload_container_type: u8,
+    /// The payload container entry contents.
+    pub contents: Vec<u8>,
+    /// PDU session ID (optional IE 0x12, length 1).
+    pub pdu_session_id: Option<u8>,
+    /// Additional information (optional IE 0x24, length 1 or more).
+    pub additional_info: Option<Vec<u8>>,
+    /// 5GMM cause (optional IE 0x58, length 1).
+    pub mm_cause: Option<u8>,
+    /// Back-off timer value (optional IE 0x37, GPRS timer 3, length 1).
+    pub back_off_timer_value: Option<u8>,
+}
+
+impl PayloadContainerEntry {
+    /// Decode one entry, without its length field.
+    fn decode(body: &[u8]) -> Result<Self, NasTransportError> {
+        let invalid = |what: String| NasTransportError::InvalidIeValue(what);
+        let (&first, mut rest) = body
+            .split_first()
+            .ok_or_else(|| invalid("Multiple payloads: an empty entry".into()))?;
+        let payload_container_type = first & 0x0F;
+        // Table 9.11.3.40.1: 0, 13 and 14 are reserved; "Multiple payloads"
+        // is the container's own type only.
+        if matches!(payload_container_type, 0b0000 | 0b1101 | 0b1110 | 0b1111) {
+            return Err(invalid(format!(
+                "Multiple payloads: entry of type {payload_container_type}"
+            )));
+        }
+        let mut entry = Self {
+            payload_container_type,
+            contents: Vec::new(),
+            pdu_session_id: None,
+            additional_info: None,
+            mm_cause: None,
+            back_off_timer_value: None,
+        };
+        for _ in 0..first >> 4 {
+            let [iei, len, ..] = *rest else {
+                return Err(invalid("Multiple payloads: optional IE truncated".into()));
+            };
+            let value = rest.get(2..2 + len as usize).ok_or_else(|| {
+                invalid(format!(
+                    "Multiple payloads: optional IE 0x{iei:02X} overruns its entry"
+                ))
+            })?;
+            rest = &rest[2 + len as usize..];
+            let single = || <[u8; 1]>::try_from(value).ok().map(|[v]| v);
+            match iei {
+                dl_nas_transport_iei::PDU_SESSION_ID if entry.pdu_session_id.is_none() => {
+                    entry.pdu_session_id = single();
+                }
+                dl_nas_transport_iei::MM_CAUSE if entry.mm_cause.is_none() => {
+                    entry.mm_cause = single();
+                }
+                dl_nas_transport_iei::BACK_OFF_TIMER_VALUE
+                    if entry.back_off_timer_value.is_none() =>
+                {
+                    entry.back_off_timer_value = single();
+                }
+                dl_nas_transport_iei::ADDITIONAL_INFO
+                    if entry.additional_info.is_none() && !value.is_empty() =>
+                {
+                    entry.additional_info = Some(value.to_vec());
+                }
+                _ => {}
+            }
+        }
+        entry.contents = rest.to_vec();
+        Ok(entry)
+    }
+
+    /// The entry as a single DL NAS TRANSPORT, its type and optional IEs in
+    /// the message's places (§5.4.5.3.3 n) 3)). `None` for a payload
+    /// container type [`PayloadContainerType`] does not have (Location
+    /// services, CIoT user data, Event notification, UPP-CMI).
+    pub fn to_dl_nas_transport(&self) -> Option<DlNasTransport> {
+        let kind = PayloadContainerType::try_from(self.payload_container_type).ok()?;
+        Some(DlNasTransport {
+            payload_container_type: kind,
+            payload_container: self.contents.clone(),
+            pdu_session_id: self.pdu_session_id,
+            additional_info: self.additional_info.clone(),
+            mm_cause: self.mm_cause,
+            back_off_timer_value: self.back_off_timer_value,
+        })
     }
 }
 
@@ -823,5 +974,154 @@ mod tests {
         );
         let decoded = UlNasTransport::decode(&mut &buf[3..]).expect("decodes");
         assert_eq!(decoded.additional_info.as_deref(), Some(&b"c1"[..]));
+    }
+
+    // ========================================================================
+    // "Multiple payloads" (TS 24.501 §9.11.3.39, #688)
+    // ========================================================================
+
+    /// One entry: its length, the number of optional IEs with the type, the
+    /// optional IEs, the contents.
+    fn entry_688(kind: u8, options: &[(u8, &[u8])], contents: &[u8]) -> Vec<u8> {
+        let mut body = vec![((options.len() as u8) << 4) | kind];
+        for (iei, value) in options {
+            body.push(*iei);
+            body.push(value.len() as u8);
+            body.extend_from_slice(value);
+        }
+        body.extend_from_slice(contents);
+        let mut out = (body.len() as u16).to_be_bytes().to_vec();
+        out.extend(body);
+        out
+    }
+
+    /// **#688**: three entries, N1 SM information with its PDU session ID and
+    /// a back-off timer, UE policy, and SOR with no optional IE, are decoded
+    /// in order, and each makes the single DL NAS TRANSPORT it stands for. An
+    /// optional IE with an unknown IEI is skipped; one with a wrong length is
+    /// not present (§7.7.1); of a repeated one the first counts (§7.6.3).
+    #[test]
+    fn test_multiple_payloads_entries_are_decoded_688() {
+        let container = [
+            vec![3],
+            entry_688(
+                0x01,
+                &[
+                    (0x12, &[0x05]),
+                    (0x99, &[0xAA, 0xBB]),
+                    (0x12, &[0x06]),
+                    (0x37, &[0x21]),
+                    (0x58, &[0x16, 0x00]),
+                    (0x24, &[0x07]),
+                ],
+                &[0x2E, 0x05, 0x00, 0xD6, 0x6F],
+            ),
+            entry_688(0x05, &[], &[0x01, 0x02, 0x03]),
+            entry_688(0x04, &[], &[0x10]),
+        ]
+        .concat();
+        let entries = DlNasTransport::decode_multiple_payloads(&container).expect("entries");
+        assert_eq!(entries.len(), 3);
+        let sm = &entries[0];
+        assert_eq!(sm.payload_container_type, 0x01);
+        assert_eq!(sm.contents, vec![0x2E, 0x05, 0x00, 0xD6, 0x6F]);
+        assert_eq!(sm.pdu_session_id, Some(0x05), "the first of a repeated IE");
+        assert_eq!(sm.back_off_timer_value, Some(0x21));
+        assert_eq!(sm.mm_cause, None, "a wrong length: not present");
+        assert_eq!(sm.additional_info, Some(vec![0x07]));
+        let dl = sm.to_dl_nas_transport().expect("N1 SM");
+        assert_eq!(
+            dl.payload_container_type,
+            PayloadContainerType::N1SmInformation
+        );
+        assert_eq!(dl.pdu_session_id, Some(0x05));
+        let mut pdu = Vec::new();
+        dl.encode(&mut pdu);
+        let back = DlNasTransport::decode(&mut &pdu[3..]).expect("re-decodes");
+        assert_eq!(back, dl);
+
+        assert_eq!(
+            entries[1]
+                .to_dl_nas_transport()
+                .map(|d| d.payload_container_type),
+            Some(PayloadContainerType::UePolicyContainer)
+        );
+        assert_eq!(entries[1].contents, vec![0x01, 0x02, 0x03]);
+        assert_eq!(
+            entries[2]
+                .to_dl_nas_transport()
+                .map(|d| d.payload_container_type),
+            Some(PayloadContainerType::SorTransparentContainer)
+        );
+        assert_eq!(entries[2].pdu_session_id, None);
+
+        // A valid type this build has no handling for (CIoT user data).
+        let entries = DlNasTransport::decode_multiple_payloads(
+            &[vec![1], entry_688(0x08, &[], &[1])].concat(),
+        )
+        .expect("decoded");
+        assert_eq!(entries[0].to_dl_nas_transport(), None);
+    }
+
+    /// **#688**, abuse cases: each malformed container is an error, never a
+    /// panic or a partial list.
+    #[test]
+    fn test_malformed_multiple_payloads_are_errors_688() {
+        let ok = entry_688(0x01, &[(0x12, &[0x05])], &[0x2E]);
+        let mut overrun = ok.clone();
+        // The optional IE claims 9 octets; the entry has 2 after it.
+        overrun[4] = 9;
+        let mut long_ie_count = ok.clone();
+        // Three optional IEs announced, one there: the second reads the
+        // contents octet and runs out.
+        long_ie_count[2] = 0x31;
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", vec![]),
+            ("no entries", vec![0]),
+            ("count above the entries", [vec![2], ok.clone()].concat()),
+            (
+                "count below the entries",
+                [vec![1], ok.clone(), ok.clone()].concat(),
+            ),
+            ("truncated length", vec![1, 0x00]),
+            (
+                "truncated entry",
+                [vec![1], ok[..ok.len() - 1].to_vec()].concat(),
+            ),
+            (
+                "trailing octets",
+                [vec![1], ok.clone(), vec![0xFF]].concat(),
+            ),
+            ("empty entry", vec![1, 0x00, 0x00]),
+            (
+                "nested multiple payloads",
+                [vec![1], entry_688(0x0F, &[], &[1])].concat(),
+            ),
+            (
+                "reserved type 0",
+                [vec![1], entry_688(0x00, &[], &[1])].concat(),
+            ),
+            (
+                "reserved type 13",
+                [vec![1], entry_688(0x0D, &[], &[1])].concat(),
+            ),
+            ("optional IE overruns", [vec![1], overrun].concat()),
+            (
+                "optional IE count overruns",
+                [vec![1], long_ie_count].concat(),
+            ),
+            ("announced 0xFFFF, little there", vec![1, 0xFF, 0xFF, 0x01]),
+            (
+                "255 entries announced, one there",
+                [vec![255], ok.clone()].concat(),
+            ),
+        ];
+        for (what, container) in cases {
+            assert!(
+                DlNasTransport::decode_multiple_payloads(&container).is_err(),
+                "{what}: {container:02x?}"
+            );
+        }
+        assert!(DlNasTransport::decode_multiple_payloads(&[vec![1], ok].concat()).is_ok());
     }
 }
