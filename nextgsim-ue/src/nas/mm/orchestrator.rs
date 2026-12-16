@@ -6587,7 +6587,11 @@ impl MmOrchestrator {
             payload,
             &mac,
         ) {
-            // TS 24.501 4.4.4.2: discard messages failing the integrity check
+            // TS 33.501 §6.4.3.3: a message whose integrity check fails "shall
+            // be discarded" by the ME, before the secure exchange too: the
+            // §4.4.4.2 discard applies once the exchange is established, and
+            // its list admits messages without integrity protection, not ones
+            // whose MAC fails (#674).
             warn!("Downlink NAS-MAC verification failed ({e}): message discarded");
             return Vec::new();
         }
@@ -17107,14 +17111,16 @@ mod tests {
         }
     }
 
-    /// **#633**, with a bad MAC. Before the secure exchange §4.4.4.2 lets the
-    /// UE process the listed messages "without integrity protection", and says
-    /// nothing of an integrity protected one whose check fails. The AMF side
-    /// (§4.4.4.3) has a paragraph processing its listed messages "even if the
-    /// MAC included in the message fails the integrity check"; the UE side has
-    /// none. So the UE goes on discarding a message whose MAC fails, listed or
-    /// not, and its downlink COUNT does not move: the same IDENTITY REQUEST
-    /// with the right MAC at the same SQN is then processed.
+    /// **#633**, with a bad MAC. TS 33.501 §6.4.3.3: "In case of failed
+    /// integrity check (i.e. faulty or missing NAS-MAC) is detected after the
+    /// start of NAS integrity protection, the concerned message shall be
+    /// discarded"; its exceptions are the AMF's (TS 24.501 §4.4.4.3 processes
+    /// its listed messages "even if the MAC ... fails the integrity check").
+    /// §4.4.4.2 lets the UE process the listed messages "without integrity
+    /// protection", not ones whose MAC fails (#674). So the UE discards a
+    /// message whose MAC fails, listed or not, and its downlink COUNT does not
+    /// move: the same IDENTITY REQUEST with the right MAC at the same SQN is
+    /// then processed.
     ///
     /// REVERT-VERIFIED: with a message whose MAC fails handed to the allow-list
     /// like a plain one, this fails at "IDENTITY REQUEST (SUCI), bad MAC".
@@ -17145,6 +17151,69 @@ mod tests {
             vec![MmOutput::NotHandled(plain)],
             "the right MAC at the same SQN"
         );
+    }
+
+    /// **#674** (#633 review, from its probes): an integrity protected, not
+    /// ciphered (security header type 1) reject before the secure exchange is
+    /// held to §4.4.4.2's cause conditions like a plain one. A REGISTRATION
+    /// REJECT is processed unless its cause is #76, #78, #81 or #82 (e)); a
+    /// SERVICE REJECT unless it is #76 or #78 (g)). A discarded one sends
+    /// nothing and leaves T3510 / T3517 running.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with an integrity protected
+    /// message exempt from the gate, this fails at "REGISTRATION REJECT #76".
+    #[test]
+    fn an_sht1_reject_before_the_secure_exchange_is_held_to_the_cause_list_674() {
+        for (raw, processed) in [
+            (11u8, true),
+            (76, false),
+            (78, false),
+            (81, false),
+            (82, false),
+        ] {
+            let mut orch = ue_on_an_unsecured_connection_633();
+            let mut plain = build_registration_reject_pdu(MmCause::PlmnNotAllowed, None);
+            plain[3] = raw;
+            let outs = orch.handle_downlink(&integrity_only_downlink_633(&orch, &plain, 2, false));
+            let t3510 = orch.timers().t3510.is_running();
+            if processed {
+                assert!(!t3510, "REGISTRATION REJECT #{raw}: processed");
+                assert_eq!(
+                    orch.state().mm_state(),
+                    crate::nas::mm::state::MmState::Deregistered,
+                    "#{raw}"
+                );
+            } else {
+                assert!(
+                    outs.is_empty() && t3510,
+                    "REGISTRATION REJECT #{raw}: discarded: {outs:?}"
+                );
+            }
+        }
+
+        for (raw, processed) in [(22u8, true), (76, false), (78, false)] {
+            let mut orch = establish_security_context();
+            let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+            orch.handle_downlink(&acc);
+            orch.on_nas_signalling_connection_released();
+            let sr = orch.start_service_request(ServiceType::Data, uplink_data_status(&[1]));
+            assert_eq!(first_sent_pdu(&sr)[1], 1, "the SERVICE REQUEST is SHT 1");
+            orch.state_mut().switch_cm_state(CmState::Connected);
+            assert!(!orch.secure_exchange, "precondition");
+            let mut plain = Vec::new();
+            ServiceReject::new(MmCause::Congestion).encode(&mut plain);
+            plain[3] = raw;
+            let outs = orch.handle_downlink(&integrity_only_downlink_633(&orch, &plain, 2, false));
+            let t3517 = orch.timers().t3517.is_running();
+            if processed {
+                assert!(!t3517, "SERVICE REJECT #{raw}: processed");
+            } else {
+                assert!(
+                    outs.is_empty() && t3517,
+                    "SERVICE REJECT #{raw}: discarded: {outs:?}"
+                );
+            }
+        }
     }
 
     /// **#633**, the REGISTRATION ACCEPT of a mobility registration update from
