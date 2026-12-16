@@ -204,6 +204,14 @@ pub struct RrcUeContext {
     /// The next DL-DCCH PDU is integrity protected but NOT ciphered: the
     /// RRCReestablishment (TS 38.331 §5.3.7.5 resumes ciphering only after it).
     pub(crate) dl_next_integrity_only: bool,
+    /// The RRCReconfigurations (plain) sent after a protected
+    /// SecurityModeCommand and before its answer (#700). TS 38.331 §5.3.1.2 lets
+    /// the network establish DRBs "prior to receiving the confirmation of the
+    /// initial AS security activation", so they go protected with the new keys.
+    /// A SecurityModeComplete that activates AS security drops them; a
+    /// SecurityModeFailure means the UE could not read them, and their NAS PDUs
+    /// are passed on in the clear, as for any refused reconfiguration (#627).
+    pub(crate) reconfigurations_before_smc_answer: Vec<OctetString>,
     /// A re-establishment waiting for its RRCReestablishmentComplete (#414).
     pub pending_reestablishment: Option<PendingReestablishment>,
     /// DL-DCCH messages (plain) held while a secured re-establishment waits
@@ -236,6 +244,7 @@ impl RrcUeContext {
             dl_protection_active: false,
             smc_complete_verified: false,
             dl_next_integrity_only: false,
+            reconfigurations_before_smc_answer: Vec::new(),
             pending_reestablishment: None,
             held_downlink: Vec::new(),
         }
@@ -260,11 +269,23 @@ impl RrcUeContext {
     pub fn on_as_security_activated(&mut self) {
         self.as_security_active = true;
         self.dl_protection_active = true;
+        // The UE verified the command, so it reads what followed it (#700).
+        self.reconfigurations_before_smc_answer.clear();
     }
 
     /// Whether AS security is active for this UE.
     pub fn as_security_active(&self) -> bool {
         self.as_security_active
+    }
+
+    /// Whether the initial AS security activation has been initiated: a
+    /// protected SecurityModeCommand went out (downlink protection is on), or
+    /// AS security is already active. From then on a DRB may be configured
+    /// (TS 38.331 §5.3.1.2: "prior to receiving the confirmation of the initial
+    /// AS security activation"), protected with the new keys, and the UE
+    /// processes it after the SecurityModeCommand (§5.3.4, §5.3.5) (#700).
+    pub fn as_security_activation_initiated(&self) -> bool {
+        self.as_security_active || self.dl_protection_active
     }
 
     /// The shared SRB PDCP security state, once the keys have arrived.

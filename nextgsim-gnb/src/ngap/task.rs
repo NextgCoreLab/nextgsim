@@ -49,8 +49,9 @@ use nextgsim_rrc::procedures::handover_preparation::{
 // so the only remaining caller of the single-DRB one is a test, which imports it
 // itself rather than leaving an unused name in the production scope.
 use nextgsim_rrc::procedures::rrc_reconfiguration::{
-    build_drb_release_reconfiguration_params, build_multi_drb_reconfiguration_params,
-    encode_rrc_reconfiguration, DrbIntegrityProtection, DrbSpec, RrcReconfigurationParams,
+    build_drb_mapping_update_params, build_drb_release_reconfiguration_params,
+    build_multi_drb_reconfiguration_params, encode_rrc_reconfiguration, DrbIntegrityProtection,
+    DrbMappingUpdate, DrbSpec, RrcReconfigurationParams,
 };
 use nextgsim_rrc::procedures::rrc_reestablishment::{phys_cell_id_from_nci, SIMULATED_C_RNTI};
 use nextgsim_rrc::procedures::security_mode::{
@@ -123,8 +124,7 @@ use nextgsim_ngap::procedures::handover::{
     UserLocationInfoNr as HandoverUserLocationInfoNr,
 };
 use nextgsim_ngap::procedures::initial_context_setup::{
-    decode_initial_context_setup_request, encode_initial_context_setup_failure,
-    encode_initial_context_setup_response, InitialContextSetupFailureParams,
+    decode_initial_context_setup_request, encode_initial_context_setup_response,
     InitialContextSetupResponseParams,
 };
 use nextgsim_ngap::procedures::initial_ue_message::{FiveGSTmsi, NrCgi, Tai, UserLocationInfoNr};
@@ -1487,7 +1487,6 @@ impl NgapTask {
         // the first PDU session this way during registration+PDU, so the N3
         // tunnel must be established here, not only on the dedicated PDU Session
         // Resource Setup procedure.
-        let carried_sessions = ics_req.pdu_session_setup_list.len();
         let gnb_ip = self
             .task_base
             .config
@@ -1502,28 +1501,22 @@ impl NgapTask {
             }
         }
 
-        // If the ICS Request carried PDU sessions but none could be set up,
-        // answer with InitialContextSetupFailure (TS 38.413 §8.3.1.4) instead of
-        // a bare success.
-        if carried_sessions > 0 && cxt_res_items.is_empty() {
+        // The NG UE context is established (above: state, AS security, the
+        // NAS-PDU passed to the UE), so this is a successful operation even when
+        // none of the carried PDU sessions could be set up: TS 38.413 §8.3.1.2,
+        // an INITIAL CONTEXT SETUP RESPONSE that reports each failed session, with
+        // its cause, in the PDU Session Resource Failed to Setup List (#670).
+        // INITIAL CONTEXT SETUP FAILURE is for an NG-RAN node "not able to
+        // establish an NG UE context" (§8.3.1.3); on it the AMF "may consider that
+        // the NAS PDU ... was not delivered", which here it was. This used to
+        // answer FAILURE whenever every session failed, citing §8.3.1.4 (the
+        // abnormal conditions).
+        if !cxt_failed_items.is_empty() && cxt_res_items.is_empty() {
             warn!(
-                "ICS carried {} PDU session(s) but none set up; sending InitialContextSetupFailure",
-                carried_sessions
+                "ICS carried {} PDU session(s) and none could be set up; reported as \
+                 failed in the Initial Context Setup Response",
+                cxt_failed_items.len()
             );
-            let fail_params = InitialContextSetupFailureParams {
-                amf_ue_ngap_id: ics_req.amf_ue_ngap_id,
-                ran_ue_ngap_id: ics_req.ran_ue_ngap_id,
-                cause: NgSetupFailureCause::RadioNetwork(
-                    RadioNetworkCause::RadioResourcesNotAvailable,
-                ),
-            };
-            match encode_initial_context_setup_failure(&fail_params) {
-                Ok(bytes) => {
-                    let _ = self.send_ngap_ue_associated(amf_id, stream, bytes).await;
-                }
-                Err(e) => error!("Failed to encode InitialContextSetupFailure: {}", e),
-            }
-            return;
         }
 
         // Send Initial Context Setup Response (with the CxtRes / FailedToSetup
@@ -1738,13 +1731,31 @@ impl NgapTask {
     ///
     /// The default DRB keeps the identity the PSI produced, so a session with one
     /// flow is numbered identically with the feature on or off.
+    ///
+    /// # The session's NAS-PDU rides it (#690)
+    ///
+    /// `nas_pdu`, the PDU Session NAS-PDU of the setup (for example the PDU
+    /// SESSION ESTABLISHMENT ACCEPT), goes in this message's
+    /// `dedicatedNAS-MessageList`: TS 23.502 §4.3.2.2.1 step 13 has the (R)AN
+    /// "only provide the NAS message to the UE if the AN specific signalling
+    /// exchange with the UE includes the (R)AN resource additions associated to
+    /// the received N2 command", and the UE forwards the list to its NAS after it
+    /// has applied the radioBearerConfig (TS 38.331 §5.3.5.3).
+    ///
+    /// Returns whether the message, and with it `nas_pdu`, was handed to the RRC
+    /// task. `false` when it could not be built or the hand-off failed: the
+    /// session's resources were then not set up over Uu, and the caller fails the
+    /// session without passing its NAS-PDU (TS 38.413 §8.2.1.2: the NG-RAN node
+    /// "shall not send to the UE the PDU Session NAS PDUs associated to the failed
+    /// PDU sessions").
     async fn establish_drb(
         &mut self,
         ue_id: i32,
         psi: u8,
         accepted_flows: &[(u8, Option<u16>)],
         integrity_protection: DrbIntegrityProtection,
-    ) {
+        nas_pdu: Option<&[u8]>,
+    ) -> bool {
         if !self
             .ue_contexts
             .values()
@@ -1801,7 +1812,7 @@ impl NgapTask {
                     "Failed to build DRB reconfiguration for PDU session {}: {}",
                     psi, e
                 );
-                return;
+                return false;
             }
         };
         // Carry the serving cell's `ntn-Config` on this reconfiguration for the
@@ -1818,6 +1829,7 @@ impl NgapTask {
         // terrestrial cell, where the field is simply absent.
         let params = RrcReconfigurationParams {
             ntn_config: sib19_params(&self.task_base.config),
+            dedicated_nas_message_list: nas_pdu.into_iter().map(<[u8]>::to_vec).collect(),
             ..params
         };
         match encode_rrc_reconfiguration(&params) {
@@ -1828,6 +1840,7 @@ impl NgapTask {
                 };
                 if let Err(e) = self.task_base.rrc_tx.send(msg).await {
                     error!("Failed to hand RRCReconfiguration to RRC task: {}", e);
+                    false
                 } else {
                     // What a release of the session's resources releases (#605).
                     if let Some(session) = self
@@ -1837,9 +1850,10 @@ impl NgapTask {
                         .and_then(|c| c.pdu_sessions.get_mut(&psi))
                     {
                         session.drbs = specs.iter().map(|s| (s.drb_id, s.lcid)).collect();
+                        session.drb_specs = specs.clone();
                     }
                     info!(
-                        "Sent RRCReconfiguration establishing {} DRB(s) for PDU session {}: {} (all QFIs {:?})",
+                        "Sent RRCReconfiguration establishing {} DRB(s) for PDU session {}: {} (all QFIs {:?}){}",
                         specs.len(),
                         psi,
                         specs
@@ -1847,14 +1861,86 @@ impl NgapTask {
                             .map(|s| format!("DRB {} <- QFIs {:?}", s.drb_id, s.qfis))
                             .collect::<Vec<_>>()
                             .join(", "),
-                        qfis
+                        qfis,
+                        if nas_pdu.is_some() {
+                            ", with the session's NAS-PDU"
+                        } else {
+                            ""
+                        }
                     );
+                    true
                 }
             }
-            Err(e) => error!(
-                "Failed to encode RRCReconfiguration for PDU session {}: {}",
-                psi, e
-            ),
+            Err(e) => {
+                error!(
+                    "Failed to encode RRCReconfiguration for PDU session {}: {}",
+                    psi, e
+                );
+                false
+            }
+        }
+    }
+
+    /// Send the UE an RRCReconfiguration changing the QoS flow to DRB mapping of
+    /// PDU session `psi`'s DRBs (TS 38.331 §5.3.5.6.5, SDAP-Config; nextgsim
+    /// #701), with `nas_pdu`, if any, in its `dedicatedNAS-MessageList` (TS 23.502
+    /// §4.3.3.2 step 5).
+    ///
+    /// Returns whether the message, and with it `nas_pdu`, was handed to the RRC
+    /// task. `false` when it could not be built or the hand-off failed: the caller
+    /// then keeps the mapping it had and sends `nas_pdu` alone.
+    async fn send_drb_mapping_update(
+        &mut self,
+        ue_id: i32,
+        psi: u8,
+        updates: &[DrbMappingUpdate],
+        nas_pdu: Option<&[u8]>,
+    ) -> bool {
+        let rrc_transaction_id = self
+            .ue_contexts
+            .values_mut()
+            .find(|c| c.ue_id == ue_id)
+            .map(|c| c.transactions.allocate(RrcProcedure::Reconfiguration))
+            .unwrap_or(0);
+        let pdu = build_drb_mapping_update_params(rrc_transaction_id, psi, updates).and_then(
+            |mut params| {
+                params.dedicated_nas_message_list =
+                    nas_pdu.into_iter().map(<[u8]>::to_vec).collect();
+                encode_rrc_reconfiguration(&params)
+            },
+        );
+        match pdu {
+            Ok(pdu) => {
+                let msg = RrcMessage::RrcReconfiguration {
+                    ue_id,
+                    pdu: OctetString::from_slice(&pdu),
+                };
+                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
+                    error!("Failed to hand PSI {psi}'s DRB mapping update to RRC task: {e}");
+                    return false;
+                }
+                info!(
+                    "Sent RRCReconfiguration remapping PDU session {psi}'s QoS flows: {}{}",
+                    updates
+                        .iter()
+                        .map(|u| format!(
+                            "DRB {} <- QFIs {:?}, released {:?}",
+                            u.spec.drb_id, u.spec.qfis, u.released_qfis
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    if nas_pdu.is_some() {
+                        ", with the NAS-PDU"
+                    } else {
+                        ""
+                    }
+                );
+                true
+            }
+            Err(e) => {
+                error!("Failed to build PSI {psi}'s DRB mapping update for UE {ue_id}: {e}");
+                false
+            }
         }
     }
 
@@ -1914,12 +2000,17 @@ impl NgapTask {
 
     /// The DRB set one PDU session gets, and which QFIs ride each (issue #44).
     ///
-    /// Without `sdap-dataplane`: exactly the single bearer the pre-SDAP path sent —
-    /// all QFIs on one default DRB with the PSI-derived identity and LCID. The
-    /// `build_multi_drb_*` builders are byte-identical to the single-DRB ones for a
-    /// lone bearer (pinned by
-    /// `the_multi_drb_builder_matches_the_single_drb_one_for_a_lone_bearer`), so the
-    /// message is unchanged and the frozen golden vectors still describe it.
+    /// Without `sdap-dataplane`: the single bearer the pre-SDAP path sent, all QFIs
+    /// on it, with the PSI-derived identity and LCID, and **no SDAP header** (#696):
+    /// this build puts no header on the wire in either direction, so the message
+    /// says `sdap-HeaderDL/UL absent` (TS 38.331 §6.3.2 SDAP-Config, TS 37.324
+    /// §6.2.2.1). It said `present`, so a UE built to the specification dropped the
+    /// first octet of every downlink packet and put a header on every uplink one.
+    /// A DRB without the UL header cannot be the default DRB (sdap-HeaderUL is
+    /// "present if the field defaultDRB is set to true"), so the bearer is not
+    /// the default DRB either: every admitted QFI is mapped to it in
+    /// `mappedQoS-FlowsToAdd`, which is the mapping rule the UE sends them by (TS
+    /// 37.324 §5.2.1).
     ///
     /// With the feature: two bearers, split by the 5QI's resource type, and the
     /// GBR one is **omitted when no admitted flow maps to it** — a DRB with no QoS
@@ -1940,7 +2031,8 @@ impl NgapTask {
                 drb_id,
                 lcid,
                 qfis: accepted_flows.iter().map(|(qfi, _)| *qfi).collect(),
-                default_drb: true,
+                default_drb: false,
+                sdap_header: false,
                 integrity_protection,
             }]
         }
@@ -1965,6 +2057,8 @@ impl NgapTask {
                 lcid: alloc.default_lcid,
                 qfis: map.qfis_for(DrbChoice::Default),
                 default_drb: true,
+                // The SDAP entity of this build puts the header on both ways.
+                sdap_header: true,
                 integrity_protection,
             }];
             let gbr_qfis = map.qfis_for(DrbChoice::Gbr);
@@ -1974,6 +2068,7 @@ impl NgapTask {
                     lcid: alloc.gbr_lcid,
                     qfis: gbr_qfis,
                     default_drb: false,
+                    sdap_header: true,
                     integrity_protection,
                 });
             }
@@ -2132,7 +2227,8 @@ impl NgapTask {
         psi: u8,
         accepted_flows: &[(u8, Option<u16>)],
         decision: DrbSecurityDecision,
-    ) {
+        nas_pdu: Option<&[u8]>,
+    ) -> bool {
         self.install_drb_security(ue_id, psi, decision).await;
         self.establish_drb(
             ue_id,
@@ -2143,8 +2239,9 @@ impl NgapTask {
             } else {
                 DrbIntegrityProtection::Disabled
             },
+            nas_pdu,
         )
-        .await;
+        .await
     }
 
     async fn setup_one_pdu_session(
@@ -2239,6 +2336,7 @@ impl NgapTask {
                 up_security_policy: policy,
                 up_security: decision,
                 drbs: Vec::new(),
+                drb_specs: Vec::new(),
             });
         }
 
@@ -2280,25 +2378,55 @@ impl NgapTask {
             psi, gnb_teid
         );
 
-        // If NAS PDU present, forward to RRC
-        if let Some(ref nas_pdu) = item.nas_pdu {
-            let msg = RrcMessage::NasDelivery {
-                ue_id,
-                pdu: OctetString::from_slice(nas_pdu),
-            };
-            if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                error!("Failed to forward NAS PDU from Setup Request to RRC: {}", e);
-            }
-        }
-
         // TS 38.331 §5.3.5.6: establish the PDU session's user-plane DRB via an
         // RRCReconfiguration carrying the accepted QoS flows (QFIs).
         let accepted_qfis: Vec<u8> = request.qos_flows.iter().map(|f| f.qfi).collect();
         // `accepted_flows` is the same set the `SessionCreate` above carried, by
         // construction: one binding shared by both, so the GTP task's SDAP mapping and
         // the mapping the UE is told cannot drift apart.
-        self.key_and_establish_drb(ue_id, psi, &accepted_flows, decision)
-            .await;
+        //
+        // The session's NAS-PDU (the PDU SESSION ESTABLISHMENT ACCEPT) rides that
+        // RRCReconfiguration, in its `dedicatedNAS-MessageList` (#690): TS 23.502
+        // §4.3.2.2.1 step 13 has the (R)AN "only provide the NAS message to the UE
+        // if the AN specific signalling exchange with the UE includes the (R)AN
+        // resource additions associated to the received N2 command". Before #690 it
+        // went first, alone, in a DLInformationTransfer, so the UE learned of the
+        // session before its DRB existed, and kept the Accept when the DRB setup
+        // then failed.
+        if !self
+            .key_and_establish_drb(
+                ue_id,
+                psi,
+                &accepted_flows,
+                decision,
+                item.nas_pdu.as_deref(),
+            )
+            .await
+        {
+            // No DRB over Uu: the session failed (TS 38.413 §8.2.1.2: "establish at
+            // least one DRB"), and its NAS-PDU is not passed to the UE ("shall not
+            // send to the UE the PDU Session NAS PDUs associated to the failed PDU
+            // sessions"). The tunnel and the context entry made above go with it.
+            warn!("PDU Session {psi} on UE {ue_id}: no DRB set up; the session failed");
+            if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
+                ctx.remove_pdu_session(psi);
+            }
+            let msg = GtpMessage::SessionRelease {
+                ue_id,
+                psi: psi as i32,
+            };
+            if let Err(e) = self.task_base.gtp_tx.send(msg).await {
+                error!("Failed to release the GTP session of failed PSI {psi}: {e}");
+            }
+            let transfer = encode_setup_unsuccessful_transfer(&NgSetupFailureCause::RadioNetwork(
+                RadioNetworkCause::RadioResourcesNotAvailable,
+            ))
+            .unwrap_or_default();
+            return Err(PduSessionResourceFailedToSetupItem {
+                pdu_session_id: psi,
+                transfer,
+            });
+        }
 
         // Per-UE MBS membership from `MBSSessionSetupRequestList` (318), applied
         // after the unicast session is up: the MBS flows are associated with the
@@ -2599,6 +2727,7 @@ impl NgapTask {
                     up_security_policy: existing.up_security_policy,
                     up_security: existing.up_security,
                     drbs: existing.drbs.clone(),
+                    drb_specs: existing.drb_specs.clone(),
                 });
             }
 
@@ -2619,7 +2748,8 @@ impl NgapTask {
                 // land on the default bearer rather than the GBR one until the codec
                 // surfaces the 5QI. Stated rather than papered over with a guessed
                 // 5QI, which would put flows on a GBR bearer the UE was never told
-                // about — the reconfiguration this path does not send.
+                // about. The UE is told the same thing: an added or modified flow
+                // is mapped to the session's first DRB (`drb_mapping_updates`, #701).
                 qos_flows: request
                     .qos_flows_add_or_modify
                     .iter()
@@ -2642,7 +2772,7 @@ impl NgapTask {
                     .collect(),
                 // §8.2.3.2: "the NG-RAN node shall de-associate the QoS flow with
                 // the previously associated DRB" (#522).
-                qos_flows_to_release: released,
+                qos_flows_to_release: released.clone(),
                 // uplink_teid = UPF's N3 TEID (where the gNB sends uplink G-PDUs);
                 // downlink_teid = gNB's own TEID (where the UPF sends downlink). See gtp/task.rs:148-149.
                 uplink_teid: upf_teid,
@@ -2663,15 +2793,6 @@ impl NgapTask {
                     });
                 }
                 continue;
-            }
-
-            // Forward NAS PDU to RRC if present
-            if let Some(ref nas_pdu) = item.nas_pdu {
-                let msg = RrcMessage::NasDelivery {
-                    ue_id,
-                    pdu: OctetString::from_slice(nas_pdu),
-                };
-                let _ = self.task_base.rrc_tx.send(msg).await;
             }
 
             // Per-UE MBS membership from `MBSSessionSetuporModifyRequestList`
@@ -2713,6 +2834,71 @@ impl NgapTask {
                         "Failed to encode ModifyResponseTransfer for PSI {}: {}",
                         psi, e
                     );
+                    // Reported, rather than left out of both lists (#690).
+                    if let Ok(transfer) =
+                        encode_modify_unsuccessful_transfer(&NgSetupFailureCause::Misc(
+                            nextgsim_ngap::procedures::ng_setup::MiscCause::Unspecified,
+                        ))
+                    {
+                        failed_items.push(PduSessionResourceFailedToModifyItem {
+                            pdu_session_id: psi,
+                            transfer,
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            // TS 38.413 §8.2.3.2: the NAS-PDU (a PDU SESSION MODIFICATION COMMAND)
+            // is passed to the UE "only if at least one of the requests included in
+            // the PDU Session Resource Modify Request Transfer IE is successful
+            // (i.e. the PDU session is included in the PDU Session Resource Modify
+            // Response Item IE ...)" -- so only here, once the session is in that
+            // list (#690).
+            //
+            // A modify that adds or releases QoS flows changes the QoS flow to DRB
+            // mapping, and the UE is told in an RRCReconfiguration (TS 38.331
+            // §5.3.5.6.5, SDAP-Config) that carries the NAS-PDU in its
+            // dedicatedNAS-MessageList (#701). TS 23.502 §4.3.3.2 step 5: "an RRC
+            // Connection Reconfiguration may take place with the UE modifying the
+            // necessary (R)AN resources related to the PDU Session", and "As part
+            // of this, the N1 SM container is provided to the UE". One that changes
+            // no mapping sends the NAS-PDU alone, in a DLInformationTransfer: "if
+            // only N1 SM container is received in step 4 from AMF, RAN transports
+            // only the N1 SM container to the UE".
+            let primary = Self::drb_identity_for(psi);
+            let (updates, specs_after) = drb_mapping_updates(
+                &existing.drb_specs,
+                primary,
+                &request.qos_flows_add_or_modify,
+                &released,
+            );
+            let nas_rode = if updates.is_empty() {
+                false
+            } else if self
+                .send_drb_mapping_update(ue_id, psi, &updates, item.nas_pdu.as_deref())
+                .await
+            {
+                if let Some(session) = self
+                    .ue_contexts
+                    .get_mut(&ue_id)
+                    .and_then(|c| c.pdu_sessions.get_mut(&psi))
+                {
+                    session.drb_specs = specs_after;
+                }
+                true
+            } else {
+                false
+            };
+            if !nas_rode {
+                if let Some(ref nas_pdu) = item.nas_pdu {
+                    let msg = RrcMessage::NasDelivery {
+                        ue_id,
+                        pdu: OctetString::from_slice(nas_pdu),
+                    };
+                    if let Err(e) = self.task_base.rrc_tx.send(msg).await {
+                        error!("Failed to hand PSI {psi}'s modify NAS-PDU to RRC task: {e}");
+                    }
                 }
             }
         }
@@ -3396,6 +3582,7 @@ impl NgapTask {
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
                 drbs: Vec::new(),
+                drb_specs: Vec::new(),
             };
             ctx.add_pdu_session(session);
         }
@@ -5501,6 +5688,7 @@ impl NgapTask {
                 up_security_policy: policy,
                 up_security: decision,
                 drbs: Vec::new(),
+                drb_specs: Vec::new(),
             });
         }
 
@@ -5535,7 +5723,9 @@ impl NgapTask {
         }
 
         let accepted_qfis: Vec<u8> = request.qos_flows.iter().map(|f| f.qfi).collect();
-        self.key_and_establish_drb(ue_id, psi, &accepted_flows, decision)
+        // A handover request carries no PDU Session NAS-PDU to ride it.
+        let _ = self
+            .key_and_establish_drb(ue_id, psi, &accepted_flows, decision, None)
             .await;
 
         let transfer = match encode_handover_ack_transfer(&HandoverAckTransferParams {
@@ -7296,6 +7486,73 @@ impl NgapTask {
     }
 }
 
+/// The changes a PDU Session Resource Modify makes to a session's QoS flow to
+/// DRB mapping, and the mapping after them (TS 38.413 §8.2.3.2, TS 38.331
+/// SDAP-Config; nextgsim #701).
+///
+/// `specs` is the mapping the UE was told. Mirrors what the gNB's own SDAP
+/// entity does with the same modify (`GtpMessage::SessionModify`): a flow in
+/// `add_or_modify` is on the session's first DRB `primary` (the codec carries no
+/// 5QI, so the QFI→DRB policy has nothing to place it elsewhere by), and a flow
+/// in `released` is mapped to no DRB. So:
+/// - a new flow is mapped to `primary`;
+/// - a flow already on another DRB is remapped to `primary`, listed only in
+///   `primary`'s `mappedQoS-FlowsToAdd` ("the QFI value of the remapped QoS flow
+///   is only included in mappedQoS-FlowsToAdd in sdap-Config corresponding to the
+///   new DRB and not included in mappedQoS-FlowsToRelease in sdap-Config
+///   corresponding to the old DRB");
+/// - a released flow is released from the DRB it was on;
+/// - a flow already on `primary`, or a released flow on no DRB, changes nothing.
+///
+/// Returns one [`DrbMappingUpdate`] per DRB whose mapping changed, in the
+/// order of `specs`, and the new mapping. No update when nothing changed (the
+/// modify then has no AN resource change to signal), or when the session has
+/// no DRB to map onto (none was set up, or none of its DRBs is `primary`): a
+/// flow cannot be mapped to a DRB the UE does not have.
+fn drb_mapping_updates(
+    specs: &[DrbSpec],
+    primary: u8,
+    add_or_modify: &[u8],
+    released: &[u8],
+) -> (Vec<DrbMappingUpdate>, Vec<DrbSpec>) {
+    let mut after = specs.to_vec();
+    let Some(target) = after.iter().position(|s| s.drb_id == primary) else {
+        return (Vec::new(), after);
+    };
+    let mut released_from: Vec<Vec<u8>> = vec![Vec::new(); after.len()];
+    let mut changed = vec![false; after.len()];
+    for &qfi in released {
+        if let Some(i) = after.iter().position(|s| s.qfis.contains(&qfi)) {
+            after[i].qfis.retain(|q| *q != qfi);
+            released_from[i].push(qfi);
+            changed[i] = true;
+        }
+    }
+    for &qfi in add_or_modify {
+        match after.iter().position(|s| s.qfis.contains(&qfi)) {
+            Some(i) if i == target => {}
+            Some(i) => {
+                after[i].qfis.retain(|q| *q != qfi);
+                after[target].qfis.push(qfi);
+                changed[i] = true;
+                changed[target] = true;
+            }
+            None => {
+                after[target].qfis.push(qfi);
+                changed[target] = true;
+            }
+        }
+    }
+    let updates = (0..after.len())
+        .filter(|&i| changed[i])
+        .map(|i| DrbMappingUpdate {
+            spec: after[i].clone(),
+            released_qfis: std::mem::take(&mut released_from[i]),
+        })
+        .collect();
+    (updates, after)
+}
+
 /// The TMGI as uppercase hex, for logging.
 fn tmgi_hex(tmgi: &[u8; 6]) -> String {
     tmgi.iter().map(|b| format!("{b:02X}")).collect()
@@ -7728,8 +7985,10 @@ pub(crate) mod tests {
 
         // One flow with no 5QI, so the QFI→DRB policy puts it on the default DRB and
         // this measConfig assertion sees one bearer with `sdap-dataplane` on or off.
-        task.establish_drb(1, 1, &[(1, None)], DrbIntegrityProtection::Disabled)
-            .await;
+        assert!(
+            task.establish_drb(1, 1, &[(1, None)], DrbIntegrityProtection::Disabled, None)
+                .await
+        );
 
         let pdu = loop {
             match rrc_rx.try_recv() {
@@ -7773,8 +8032,10 @@ pub(crate) mod tests {
 
         // One flow with no 5QI, so the QFI→DRB policy puts it on the default DRB and
         // this measConfig assertion sees one bearer with `sdap-dataplane` on or off.
-        task.establish_drb(1, 1, &[(1, None)], DrbIntegrityProtection::Disabled)
-            .await;
+        assert!(
+            task.establish_drb(1, 1, &[(1, None)], DrbIntegrityProtection::Disabled, None)
+                .await
+        );
 
         let pdu = loop {
             match rrc_rx.try_recv() {
@@ -7808,8 +8069,10 @@ pub(crate) mod tests {
         let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
             GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
         let mut task = NgapTask::new(task_base);
-        task.establish_drb(1, 1, accepted_flows, integrity_protection)
-            .await;
+        assert!(
+            task.establish_drb(1, 1, accepted_flows, integrity_protection, None)
+                .await
+        );
         let pdu = loop {
             match rrc_rx.try_recv() {
                 Ok(TaskMessage::Message(RrcMessage::RrcReconfiguration { pdu, .. })) => break pdu,
@@ -9676,6 +9939,7 @@ pub(crate) mod tests {
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
                 drbs: Vec::new(),
+                drb_specs: Vec::new(),
             });
         }
         for initiation in initiations {
@@ -10211,6 +10475,7 @@ pub(crate) mod tests {
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
                 drbs: Vec::new(),
+                drb_specs: Vec::new(),
             });
         }
         let trigger = || HandoverInitiation {
@@ -10563,6 +10828,7 @@ pub(crate) mod tests {
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
                 drbs: Vec::new(),
+                drb_specs: Vec::new(),
             });
         }
         let capability = vec![0xCA, 0xFE, 0xBA, 0xBE];
@@ -11030,6 +11296,487 @@ pub(crate) mod tests {
                 TaskMessage::Message(RrcMessage::RrcReconfiguration { .. })
             )),
             "no DRB to release for a session the UE does not have"
+        );
+    }
+
+    /// **#696**: the DRB setup's SDAP-Config states what this build's user plane
+    /// does (TS 38.331 §6.3.2 SDAP-Config, TS 37.324 §6.2.2). Without
+    /// `sdap-dataplane` no SDAP header goes on the wire, so `sdap-HeaderDL` and
+    /// `sdap-HeaderUL` are absent, and the bearer is not the default DRB (a default
+    /// DRB has the UL header); both QFIs are mapped to it. With the feature, the
+    /// header is present and the default DRB is marked. Before #696 every build
+    /// said `present`.
+    #[tokio::test]
+    async fn the_drb_setup_states_the_builds_sdap_header_696() {
+        use nextgsim_rrc::codec::generated::{
+            DRB_ToAddModCnAssociation, SDAP_ConfigSdap_HeaderDL, SDAP_ConfigSdap_HeaderUL,
+        };
+        use nextgsim_rrc::codec::{decode_rrc, RadioBearerConfig};
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(40).await;
+        assert!(
+            task.establish_drb(
+                40,
+                5,
+                &[(5, Some(9)), (6, Some(8))],
+                DrbIntegrityProtection::Disabled,
+                None
+            )
+            .await
+        );
+        let pdu = loop {
+            match rrc_rx.try_recv() {
+                Ok(TaskMessage::Message(RrcMessage::RrcReconfiguration { pdu, .. })) => break pdu,
+                Ok(_) => continue,
+                Err(e) => panic!("no RRCReconfiguration: {e}"),
+            }
+        };
+        let data = decode_rrc_reconfiguration(pdu.data()).expect("decode");
+        let rbc: RadioBearerConfig =
+            decode_rrc(&data.radio_bearer_config.expect("a RadioBearerConfig")).expect("decode");
+        let sdap: Vec<_> = rbc
+            .drb_to_add_mod_list
+            .expect("DRBs")
+            .0
+            .into_iter()
+            .map(|d| match d.cn_association {
+                Some(DRB_ToAddModCnAssociation::Sdap_Config(sdap)) => (
+                    sdap.sdap_header_dl.0,
+                    sdap.sdap_header_ul.0,
+                    sdap.default_drb.0,
+                    sdap.mapped_qo_s_flows_to_add
+                        .map(|m| m.0.iter().map(|q| q.0).collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                ),
+                other => panic!("an SDAP-Config, not {other:?}"),
+            })
+            .collect();
+        #[cfg(not(feature = "sdap-dataplane"))]
+        assert_eq!(
+            sdap,
+            vec![(
+                SDAP_ConfigSdap_HeaderDL::ABSENT,
+                SDAP_ConfigSdap_HeaderUL::ABSENT,
+                false,
+                vec![5, 6]
+            )],
+            "no header either way, not the default DRB, both flows mapped"
+        );
+        #[cfg(feature = "sdap-dataplane")]
+        {
+            assert!(sdap
+                .iter()
+                .all(|(dl, ul, _, _)| *dl == SDAP_ConfigSdap_HeaderDL::PRESENT
+                    && *ul == SDAP_ConfigSdap_HeaderUL::PRESENT));
+            assert_eq!(
+                sdap.iter().filter(|(_, _, default, _)| *default).count(),
+                1,
+                "one default DRB"
+            );
+        }
+    }
+
+    /// **#690**: a PDU SESSION RESOURCE SETUP item's NAS-PDU (the PDU SESSION
+    /// ESTABLISHMENT ACCEPT) rides the RRCReconfiguration that adds the session's
+    /// DRB, in its `dedicatedNAS-MessageList` (TS 23.502 §4.3.2.2.1 step 13: the
+    /// (R)AN "shall only provide the NAS message to the UE if the AN specific
+    /// signalling exchange with the UE includes the (R)AN resource additions"),
+    /// and is not sent alone as well. The message-level NAS-PDU still goes after
+    /// it, alone. Before #690 the item's NAS-PDU went first, alone, in a
+    /// DLInformationTransfer.
+    #[tokio::test]
+    async fn a_setup_items_nas_pdu_rides_the_drb_setup_690() {
+        use nextgsim_ngap::procedures::pdu_session_resource::PduSessionResourceSetupRequestData;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(37).await;
+        key_ue(&mut task, 37, 2, 2);
+        let ran = task.find_ue_context(37).unwrap().ran_ue_ngap_id as u32;
+        // A 5GSM PDU SESSION ESTABLISHMENT ACCEPT header (TS 24.501 §8.3.2): EPD,
+        // PSI 5, PTI 1, message type 0xC2; the rest is opaque to the gNB.
+        let accept = vec![0x2E, 0x05, 0x01, 0xC2, 0x11, 0x00];
+        let message_level = vec![0x7E, 0x00, 0x4F];
+        let mut item = setup_item_with_policy(5, None);
+        item.nas_pdu = Some(accept.clone());
+        task.handle_pdu_session_resource_setup(
+            1,
+            1,
+            PduSessionResourceSetupRequestData {
+                amf_ue_ngap_id: 4243,
+                ran_ue_ngap_id: ran,
+                nas_pdu: Some(message_level.clone()),
+                pdu_session_resource_setup_list: vec![item],
+            },
+        )
+        .await;
+
+        let mut sent = Vec::new();
+        while let Ok(TaskMessage::Message(m)) = rrc_rx.try_recv() {
+            match m {
+                RrcMessage::RrcReconfiguration { pdu, .. } => {
+                    sent.push(("reconfiguration", pdu.data().to_vec()))
+                }
+                RrcMessage::NasDelivery { pdu, .. } => sent.push(("nas", pdu.data().to_vec())),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            sent.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            vec!["reconfiguration", "nas"],
+            "the DRB setup, then the message-level NAS-PDU alone; nothing else"
+        );
+        let data = decode_rrc_reconfiguration(&sent[0].1).expect("decode");
+        assert_eq!(
+            data.dedicated_nas_message_list,
+            vec![accept],
+            "the item's NAS-PDU, byte for byte, in the DRB setup"
+        );
+        let (added, released, _) = drb_changes_605(&OctetString::from_slice(&sent[0].1));
+        assert!(!added.is_empty(), "the same message adds the session's DRB");
+        assert!(released.is_empty());
+        assert_eq!(sent[1].1, message_level);
+    }
+
+    /// **#690**: a session whose DRB setup is not handed to the RRC task (here the
+    /// RRC task has gone) is failed, not reported set up: TS 38.413 §8.2.1.2 has
+    /// the NG-RAN node "establish at least one DRB", and "not send to the UE the
+    /// PDU Session NAS PDUs associated to the failed PDU sessions". Its GTP
+    /// session and context entry go with it. Before #690 the result of the DRB
+    /// setup was ignored and the session reported set up.
+    #[tokio::test]
+    async fn a_session_whose_drb_setup_fails_is_failed_690() {
+        use nextgsim_ngap::procedures::transfer::decode_setup_unsuccessful_transfer;
+        let (mut task, rrc_rx, mut gtp_rx, _rls_rx) = task_with_live_receivers(38).await;
+        key_ue(&mut task, 38, 2, 2);
+        drop(rrc_rx);
+        let mut item = setup_item_with_policy(6, None);
+        item.nas_pdu = Some(vec![0x2E, 0x06, 0x01, 0xC2]);
+        let gnb_ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+
+        let failed = task
+            .setup_one_pdu_session(38, &item, gnb_ip)
+            .await
+            .expect_err("no DRB, so the session failed");
+        assert_eq!(failed.pdu_session_id, 6);
+        assert!(
+            decode_setup_unsuccessful_transfer(&failed.transfer).is_ok(),
+            "with a PDU Session Resource Setup Unsuccessful Transfer"
+        );
+        assert!(
+            !task
+                .find_ue_context(38)
+                .unwrap()
+                .pdu_sessions
+                .contains_key(&6),
+            "the session is not kept"
+        );
+        let mut gtp = Vec::new();
+        while let Ok(TaskMessage::Message(m)) = gtp_rx.try_recv() {
+            gtp.push(match m {
+                GtpMessage::SessionCreate { .. } => "create",
+                GtpMessage::SessionRelease { psi: 6, .. } => "release",
+                _ => "other",
+            });
+        }
+        assert_eq!(
+            gtp.into_iter()
+                .filter(|k| *k != "other")
+                .collect::<Vec<_>>(),
+            vec!["create", "release"],
+            "the tunnel made for it is released"
+        );
+    }
+
+    /// **#690**, TS 38.413 §8.2.3.2: a PDU SESSION RESOURCE MODIFY item's NAS-PDU
+    /// is passed to the UE "only if ... the PDU session is included in the PDU
+    /// Session Resource Modify Response Item IE". A modify of a session the gNB
+    /// does not hold fails, and its NAS-PDU is not sent; the established
+    /// session's is, alone: the modify changes no QoS flow mapping, so there is
+    /// no RRCReconfiguration for it to ride (TS 23.502 §4.3.3.2 step 5, #701).
+    #[tokio::test]
+    async fn a_modify_nas_pdu_goes_only_for_a_modified_session_690() {
+        use nextgsim_ngap::codec::generated::*;
+        use nextgsim_ngap::procedures::pdu_session_resource::{
+            PduSessionResourceModifyRequestData, PduSessionResourceModifyRequestItem,
+        };
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(39).await;
+        key_ue(&mut task, 39, 2, 2);
+        let ran = task.find_ue_context(39).unwrap().ran_ue_ngap_id as u32;
+        let gnb_ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        task.setup_one_pdu_session(39, &setup_item_with_policy(3, None), gnb_ip)
+            .await
+            .expect("PSI 3 set up");
+        while rrc_rx.try_recv().is_ok() {}
+
+        // A transfer with no change in it: the session is still "modified".
+        let transfer =
+            nextgsim_ngap::codec::encode_aper(&PDUSessionResourceModifyRequestTransfer {
+                protocol_i_es: PDUSessionResourceModifyRequestTransferProtocolIEs(vec![]),
+            })
+            .expect("encode");
+        let command = |psi: u8| vec![0x2E, psi, 0x01, 0xCB];
+        task.handle_pdu_session_resource_modify(
+            1,
+            1,
+            PduSessionResourceModifyRequestData {
+                amf_ue_ngap_id: 4242,
+                ran_ue_ngap_id: ran,
+                pdu_session_resource_modify_list: [9, 3]
+                    .into_iter()
+                    .map(|psi| PduSessionResourceModifyRequestItem {
+                        pdu_session_id: psi,
+                        nas_pdu: Some(command(psi)),
+                        transfer: transfer.clone(),
+                    })
+                    .collect(),
+            },
+        )
+        .await;
+        let mut nas = Vec::new();
+        while let Ok(TaskMessage::Message(m)) = rrc_rx.try_recv() {
+            if let RrcMessage::NasDelivery { pdu, .. } = m {
+                nas.push(pdu.data().to_vec());
+            }
+        }
+        assert_eq!(nas, vec![command(3)], "PSI 3's only; PSI 9 failed");
+    }
+
+    /// #701: a PDU Session Resource Modify Request Transfer that adds the QoS
+    /// flows `add` and releases `release` (cause NAS normal release).
+    fn modify_transfer_701(add: &[u8], release: &[u8]) -> Vec<u8> {
+        use nextgsim_ngap::codec::generated::*;
+        // QoS parameters taken from an encoded setup transfer, so they are built
+        // by the real encoder.
+        let setup: PDUSessionResourceSetupRequestTransfer =
+            nextgsim_ngap::codec::decode_aper(&setup_item_with_policy(1, None).transfer).unwrap();
+        let params = setup
+            .protocol_i_es
+            .0
+            .iter()
+            .find_map(|e| match &e.value {
+                PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue::Id_QosFlowSetupRequestList(l) => {
+                    Some(l.0[0].qos_flow_level_qos_parameters.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let mut ies = Vec::new();
+        if !add.is_empty() {
+            ies.push(PDUSessionResourceModifyRequestTransferProtocolIEs_Entry {
+                id: ProtocolIE_ID(ID_QOS_FLOW_ADD_OR_MODIFY_REQUEST_LIST),
+                criticality: Criticality(Criticality::REJECT),
+                value: PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue::Id_QosFlowAddOrModifyRequestList(
+                    QosFlowAddOrModifyRequestList(
+                        add.iter()
+                            .map(|&qfi| QosFlowAddOrModifyRequestItem {
+                                qos_flow_identifier: QosFlowIdentifier(qfi),
+                                qos_flow_level_qos_parameters: Some(params.clone()),
+                                e_rab_id: None,
+                                ie_extensions: None,
+                            })
+                            .collect(),
+                    ),
+                ),
+            });
+        }
+        if !release.is_empty() {
+            ies.push(PDUSessionResourceModifyRequestTransferProtocolIEs_Entry {
+                id: ProtocolIE_ID(ID_QOS_FLOW_TO_RELEASE_LIST),
+                criticality: Criticality(Criticality::REJECT),
+                value: PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue::Id_QosFlowToReleaseList(
+                    QosFlowListWithCause(
+                        release
+                            .iter()
+                            .map(|&qfi| QosFlowWithCauseItem {
+                                qos_flow_identifier: QosFlowIdentifier(qfi),
+                                cause: Cause::Nas(CauseNas(CauseNas::NORMAL_RELEASE)),
+                                ie_extensions: None,
+                            })
+                            .collect(),
+                    ),
+                ),
+            });
+        }
+        nextgsim_ngap::codec::encode_aper(&PDUSessionResourceModifyRequestTransfer {
+            protocol_i_es: PDUSessionResourceModifyRequestTransferProtocolIEs(ies),
+        })
+        .expect("encode the modify transfer")
+    }
+
+    /// #701: one modify item for `psi`, with `nas` and a transfer adding `add`
+    /// and releasing `release`, handled by `task` for UE `ue_id`.
+    async fn modify_701(
+        task: &mut NgapTask,
+        ue_id: i32,
+        psi: u8,
+        add: &[u8],
+        release: &[u8],
+        nas: Vec<u8>,
+    ) {
+        use nextgsim_ngap::procedures::pdu_session_resource::{
+            PduSessionResourceModifyRequestData, PduSessionResourceModifyRequestItem,
+        };
+        let ran = task.find_ue_context(ue_id).unwrap().ran_ue_ngap_id as u32;
+        task.handle_pdu_session_resource_modify(
+            1,
+            1,
+            PduSessionResourceModifyRequestData {
+                amf_ue_ngap_id: 4242,
+                ran_ue_ngap_id: ran,
+                pdu_session_resource_modify_list: vec![PduSessionResourceModifyRequestItem {
+                    pdu_session_id: psi,
+                    nas_pdu: Some(nas),
+                    transfer: modify_transfer_701(add, release),
+                }],
+            },
+        )
+        .await;
+    }
+
+    /// #701: what `drb_mapping_updates` makes of a modify: a new flow mapped to
+    /// the session's first DRB, a flow on another DRB remapped to it (listed in
+    /// the new DRB's mappedQoS-FlowsToAdd only), a released flow released from
+    /// the DRB it was on, and nothing for a flow already in place or a released
+    /// flow on no DRB. No update when nothing changes, or when the session has
+    /// no DRB to map onto.
+    #[test]
+    fn the_mapping_a_modify_changes_701() {
+        let spec = |drb_id: u8, qfis: Vec<u8>, default_drb: bool| DrbSpec {
+            drb_id,
+            lcid: drb_id + 3,
+            qfis,
+            default_drb,
+            sdap_header: true,
+            integrity_protection: DrbIntegrityProtection::Disabled,
+        };
+        let before = vec![spec(3, vec![1], true), spec(4, vec![5, 6], false)];
+        let (updates, after) = drb_mapping_updates(&before, 3, &[1, 7, 5], &[6, 9]);
+        assert_eq!(
+            after,
+            vec![spec(3, vec![1, 7, 5], true), spec(4, vec![], false)]
+        );
+        assert_eq!(
+            updates,
+            vec![
+                DrbMappingUpdate {
+                    spec: spec(3, vec![1, 7, 5], true),
+                    released_qfis: vec![],
+                },
+                DrbMappingUpdate {
+                    spec: spec(4, vec![], false),
+                    released_qfis: vec![6],
+                },
+            ],
+            "QFI 5 is remapped, not released from DRB 4"
+        );
+
+        let (updates, after) = drb_mapping_updates(&before, 3, &[1], &[9]);
+        assert!(
+            updates.is_empty(),
+            "a modify of a flow in place changes nothing"
+        );
+        assert_eq!(after, before);
+        assert!(
+            drb_mapping_updates(&[], 3, &[2], &[]).0.is_empty(),
+            "no DRB"
+        );
+        assert!(
+            drb_mapping_updates(&before[1..], 3, &[2], &[]).0.is_empty(),
+            "no first DRB to map onto"
+        );
+    }
+
+    /// #701, TS 23.502 §4.3.3.2 step 5 / TS 38.331 §5.3.5.6.5: a modify that adds
+    /// a QoS flow changes the QoS flow to DRB mapping, and the UE is told in an
+    /// RRCReconfiguration that carries the PDU SESSION MODIFICATION COMMAND in its
+    /// dedicatedNAS-MessageList; the command is not also sent alone. A later
+    /// modify that releases the session's first flow releases its mapping. The
+    /// gNB keeps the mapping it told the UE. Before, a modify sent only the NAS-PDU.
+    #[tokio::test]
+    async fn a_modify_that_changes_the_mapping_carries_its_nas_pdu_701() {
+        use nextgsim_rrc::codec::{decode_rrc, RadioBearerConfig};
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            decode_rrc_reconfiguration, read_drb_released_qfis, read_drb_specs,
+        };
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(41).await;
+        key_ue(&mut task, 41, 2, 2);
+        let gnb_ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        task.setup_one_pdu_session(41, &setup_item_with_policy(3, None), gnb_ip)
+            .await
+            .expect("PSI 3 set up with QFI 1");
+        while rrc_rx.try_recv().is_ok() {}
+
+        let command = |n: u8| vec![0x2E, 0x03, n, 0xCB];
+        let sent = |rrc_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<RrcMessage>>| {
+            let (mut reconfigurations, mut alone) = (Vec::new(), Vec::new());
+            while let Ok(TaskMessage::Message(m)) = rrc_rx.try_recv() {
+                match m {
+                    RrcMessage::RrcReconfiguration { pdu, .. } => reconfigurations.push(pdu),
+                    RrcMessage::NasDelivery { pdu, .. } => alone.push(pdu.data().to_vec()),
+                    _ => {}
+                }
+            }
+            (reconfigurations, alone)
+        };
+        let read = |pdu: &OctetString| {
+            let data = decode_rrc_reconfiguration(pdu.data()).expect("a reconfiguration");
+            assert!(data.master_cell_group.is_none(), "no RLC bearer change");
+            let rbc: RadioBearerConfig =
+                decode_rrc(&data.radio_bearer_config.expect("a RadioBearerConfig"))
+                    .expect("decode");
+            let specs = read_drb_specs(&rbc, 3);
+            assert_eq!(specs.len(), 1);
+            (
+                specs[0].drb_id,
+                specs[0].qfis.clone(),
+                read_drb_released_qfis(&rbc, 3),
+                data.dedicated_nas_message_list,
+            )
+        };
+
+        modify_701(&mut task, 41, 3, &[2], &[], command(1)).await;
+        let (reconfigurations, alone) = sent(&mut rrc_rx);
+        assert!(alone.is_empty(), "the command is not also sent alone");
+        assert_eq!(reconfigurations.len(), 1);
+        assert_eq!(
+            read(&reconfigurations[0]),
+            (3, vec![1, 2], vec![], vec![command(1)]),
+            "QFI 2 mapped to DRB 3 (QFI 1 restated), with the command"
+        );
+        assert_eq!(
+            task.find_ue_context(41).unwrap().pdu_sessions[&3].drb_specs[0].qfis,
+            vec![1, 2]
+        );
+
+        modify_701(&mut task, 41, 3, &[], &[1], command(2)).await;
+        let (reconfigurations, alone) = sent(&mut rrc_rx);
+        assert!(alone.is_empty());
+        assert_eq!(
+            read(&reconfigurations[0]),
+            (3, vec![2], vec![(3, vec![1])], vec![command(2)]),
+            "QFI 1's mapping released"
+        );
+        assert_eq!(
+            task.find_ue_context(41).unwrap().pdu_sessions[&3].drb_specs[0].qfis,
+            vec![2]
+        );
+    }
+
+    /// #701: a mapping update that cannot be handed to the RRC task leaves the
+    /// mapping the gNB holds as the UE has it, so a later modify is computed
+    /// against what the UE was told.
+    #[tokio::test]
+    async fn a_mapping_update_that_is_not_sent_leaves_the_mapping_701() {
+        let (mut task, rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(42).await;
+        key_ue(&mut task, 42, 2, 2);
+        let gnb_ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        task.setup_one_pdu_session(42, &setup_item_with_policy(3, None), gnb_ip)
+            .await
+            .expect("PSI 3 set up with QFI 1");
+        drop(rrc_rx);
+        modify_701(&mut task, 42, 3, &[2], &[], vec![0x2E, 0x03, 0x01, 0xCB]).await;
+        assert_eq!(
+            task.find_ue_context(42).unwrap().pdu_sessions[&3].drb_specs[0].qfis,
+            vec![1]
         );
     }
 
@@ -15813,6 +16560,7 @@ pub(crate) mod tests {
                 up_security_policy: UpSecurityPolicy::locally_configured_default(),
                 up_security: DrbSecurityDecision::default(),
                 drbs: Vec::new(),
+                drb_specs: Vec::new(),
             });
         }
         task.handle_ue_context_release_request(10, UeReleaseRequestCause::RadioLinkFailure)
@@ -15929,6 +16677,90 @@ pub(crate) mod tests {
 
     async fn ran_id(task: &NgapTask, ue_id: i32) -> u32 {
         task.find_ue_context(ue_id).expect("ue").ran_ue_ngap_id as u32
+    }
+
+    /// **#670**, TS 38.413 §8.3.1.2: an INITIAL CONTEXT SETUP REQUEST whose PDU
+    /// sessions all fail still establishes the NG UE context, so the answer is an
+    /// INITIAL CONTEXT SETUP RESPONSE with every session, and its unsuccessful
+    /// transfer, in the PDU Session Resource Failed to Setup List -- not an
+    /// INITIAL CONTEXT SETUP FAILURE (§8.3.1.3, for a context that cannot be
+    /// established, on which the AMF "may consider that the NAS PDU ... was not
+    /// delivered"). The NAS-PDU did go to the UE.
+    #[tokio::test]
+    async fn an_ics_whose_sessions_all_fail_is_answered_with_a_response_670() {
+        use nextgsim_ngap::codec::generated::*;
+        use nextgsim_ngap::procedures::transfer::decode_setup_unsuccessful_transfer;
+        let (mut task, mut rrc_rx, _gtp, mut sctp_rx) = task_with_sctp(1).await;
+        let ran = ran_id(&task, 1).await;
+        let nas = vec![0x7E, 0x02, 0x11, 0x22, 0x33, 0x44, 0x01, 0x7E, 0x00, 0x42];
+        let mut ics = racs_ics(ran, Some(vec![1]), None);
+        ics.nas_pdu = Some(nas.clone());
+        // Two sessions whose transfer does not decode: both fail
+        // (transfer-syntax-error).
+        ics.pdu_session_setup_list = [3, 4]
+            .into_iter()
+            .map(|psi| {
+                let mut item = setup_item_with_policy(psi, None);
+                item.transfer = vec![0xFF];
+                item
+            })
+            .collect();
+        task.handle_initial_context_setup_request(1, 1, ics).await;
+
+        let mut nas_sent = Vec::new();
+        while let Ok(TaskMessage::Message(m)) = rrc_rx.try_recv() {
+            if let RrcMessage::NasDelivery { pdu, .. } = m {
+                nas_sent.push(pdu.data().to_vec());
+            }
+        }
+        assert_eq!(nas_sent, vec![nas], "the NAS-PDU went to the UE");
+
+        let answers: Vec<NGAP_PDU> = drain_sctp(&mut sctp_rx)
+            .iter()
+            .filter_map(|b| decode_ngap_pdu(b).ok())
+            .filter(|p| {
+                matches!(
+                    p,
+                    NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+                        value: SuccessfulOutcomeValue::Id_InitialContextSetup(_),
+                        ..
+                    }) | NGAP_PDU::UnsuccessfulOutcome(UnsuccessfulOutcome {
+                        value: UnsuccessfulOutcomeValue::Id_InitialContextSetup(_),
+                        ..
+                    })
+                )
+            })
+            .collect();
+        assert_eq!(answers.len(), 1, "one answer to the ICS");
+        let NGAP_PDU::SuccessfulOutcome(SuccessfulOutcome {
+            value: SuccessfulOutcomeValue::Id_InitialContextSetup(response),
+            ..
+        }) = &answers[0]
+        else {
+            panic!(
+                "an INITIAL CONTEXT SETUP RESPONSE, not a FAILURE: {:?}",
+                answers[0]
+            );
+        };
+        let mut failed = Vec::new();
+        let mut set_up = false;
+        for ie in &response.protocol_i_es.0 {
+            match &ie.value {
+                InitialContextSetupResponseProtocolIEs_EntryValue::Id_PDUSessionResourceFailedToSetupListCxtRes(list) => {
+                    for item in &list.0 {
+                        assert!(decode_setup_unsuccessful_transfer(
+                            &item.pdu_session_resource_setup_unsuccessful_transfer.0
+                        )
+                        .is_ok());
+                        failed.push(item.pdu_session_id.0);
+                    }
+                }
+                InitialContextSetupResponseProtocolIEs_EntryValue::Id_PDUSessionResourceSetupListCxtRes(_) => set_up = true,
+                _ => {}
+            }
+        }
+        assert_eq!(failed, vec![3, 4], "every session in the failed list");
+        assert!(!set_up, "no Setup List: nothing was set up");
     }
 
     /// TS 38.413 §8.3.1.2 + §8.14.3: an ICS carrying only an ID the gNB has never

@@ -393,16 +393,24 @@ async fn nea2_up_to_the_reestablishment(gnb_ncc: u8) -> Nea2Pair {
     }
 }
 
-/// AS security with NEA2/NIA2 through the real handlers of both ends, up to the
-/// gNB having the UE's SecurityModeComplete. The gNB's AS context holds NCC
-/// `gnb_ncc` and `gnb_kgnb` (default [`KGNB`]); the UE is given `KAMF`, the root
-/// of its NH chain (#325).
-async fn nea2_secured(gnb_ncc: u8, gnb_kgnb: Option<[u8; 32]>) -> Nea2Pair {
+/// Connection establishment through the real handlers of both ends, then the
+/// gNB's NEA2/NIA2 SecurityModeCommand through its own send path, not yet
+/// handed to the UE. The gNB's AS context holds NCC `gnb_ncc` and `gnb_kgnb`
+/// (default [`KGNB`]); the UE is given `KAMF`, the root of its NH chain (#325).
+/// Returns the pair and the command's channel and PDU.
+///
+/// Callers `Box::pin` it: the future holds both RRC tasks, and nested inside
+/// its callers' futures it overflowed a test thread's 2 MiB stack in the
+/// `sdap-dataplane` build.
+async fn nea2_command_sent(
+    gnb_ncc: u8,
+    gnb_kgnb: Option<[u8; 32]>,
+) -> (Nea2Pair, RrcChannel, OctetString) {
     use nextgsim_crypto::kdf::{derive_rrc_up_key, AlgorithmTypeDistinguisher};
     use nextgsim_gnb::rrc::ue_context::ReestablishmentSecurity;
     use nextgsim_rrc::procedures::rrc_reestablishment::{phys_cell_id_from_nci, SIMULATED_C_RNTI};
 
-    let (ue_base, _ue_app_rx, mut ue_nas_rx, _ue_rrc_rx, mut ue_rls_rx) = UeTaskBase::new(
+    let (ue_base, _ue_app_rx, ue_nas_rx, _ue_rrc_rx, mut ue_rls_rx) = UeTaskBase::new(
         UeConfig {
             as_security_enabled: true,
             ..UeConfig::default()
@@ -477,6 +485,37 @@ async fn nea2_secured(gnb_ncc: u8, gnb_kgnb: Option<[u8; 32]>) -> Nea2Pair {
     gnb.handle_security_mode_command(UE_ID, OctetString::from_slice(&smc))
         .await;
     let (_, smc_ch, protected_smc) = next_gnb_downlink_rrc(&mut gnb_rls_rx);
+    (
+        Nea2Pair {
+            ue,
+            gnb,
+            ue_nas_rx,
+            ue_rls_rx,
+            gnb_ngap_rx,
+            gnb_rls_rx,
+        },
+        smc_ch,
+        protected_smc,
+    )
+}
+
+/// AS security with NEA2/NIA2 through the real handlers of both ends, up to the
+/// gNB having the UE's SecurityModeComplete. The gNB's AS context holds NCC
+/// `gnb_ncc` and `gnb_kgnb` (default [`KGNB`]); the UE is given `KAMF`, the root
+/// of its NH chain (#325).
+async fn nea2_secured(gnb_ncc: u8, gnb_kgnb: Option<[u8; 32]>) -> Nea2Pair {
+    let (
+        Nea2Pair {
+            mut ue,
+            mut gnb,
+            mut ue_nas_rx,
+            mut ue_rls_rx,
+            gnb_ngap_rx,
+            mut gnb_rls_rx,
+        },
+        smc_ch,
+        protected_smc,
+    ) = Box::pin(nea2_command_sent(gnb_ncc, gnb_kgnb)).await;
 
     // A downlink NAS PDU right behind the command, before the UE has answered --
     // the Registration Accept the AMF sends after the SMC. It must already be
@@ -978,5 +1017,100 @@ async fn a_re_establishment_commits_the_nh_chain_for_the_next_handover() {
         ue.as_security().expect("keyed").kgnb,
         derive_kgnb_star(&nh8, TARGET_PCI, gnb_config().dl_arfcn),
         "KgNB* from NH(8), chained on from the re-establishment's NH(3)"
+    );
+}
+
+/// #700: the DRB setup an Initial Context Setup hands over right behind the
+/// SecurityModeCommand, carrying its session's NAS PDU (#690), reaches the UE
+/// through the real handlers of both ends, before the UE has answered the
+/// command.
+///
+/// - gNB: TS 38.331 §5.3.1.2 lets the network establish DRBs "prior to
+///   receiving the confirmation of the initial AS security activation", with
+///   ciphering and integrity protection; the setup goes protected with the new
+///   keys. It used to be refused for want of the SecurityModeComplete, and only
+///   its NAS PDU went, so the session had no DRB.
+/// - UE: it processes the command first (§5.3.4), then the reconfiguration
+///   (§5.3.5): the DRB is in force before the NAS PDU goes up (§5.3.5.3), and
+///   the SecurityModeComplete leaves before the RRCReconfigurationComplete.
+#[tokio::test]
+async fn a_drb_setup_behind_the_security_mode_command_reaches_the_ue_700() {
+    use nextgsim_rrc::procedures::rrc_reconfiguration::{
+        build_drb_reconfiguration_params, encode_rrc_reconfiguration, DrbIntegrityProtection,
+        DrbRlcMode,
+    };
+
+    let (
+        Nea2Pair {
+            mut ue,
+            mut gnb,
+            mut ue_nas_rx,
+            mut ue_rls_rx,
+            gnb_ngap_rx: _,
+            mut gnb_rls_rx,
+        },
+        smc_ch,
+        protected_smc,
+    ) = Box::pin(nea2_command_sent(0, None)).await;
+
+    // The session's PDU SESSION ESTABLISHMENT ACCEPT rides its DRB setup (#690).
+    let accept = vec![0x2E, 0x05, 0x01, 0xC2, 0x11, 0x00];
+    let mut params = build_drb_reconfiguration_params(
+        0,
+        5,
+        1,
+        4,
+        &[9],
+        true,
+        DrbIntegrityProtection::Disabled,
+        DrbRlcMode::Unacknowledged,
+        None,
+    )
+    .expect("build");
+    params.dedicated_nas_message_list = vec![accept.clone()];
+    let setup = encode_rrc_reconfiguration(&params).expect("encode");
+    gnb.handle_rrc_reconfiguration(UE_ID, OctetString::from_slice(&setup))
+        .await;
+    let (_, ch, dl) = next_gnb_downlink_rrc(&mut gnb_rls_rx);
+    assert!(
+        !dl.data()
+            .windows(accept.len())
+            .any(|w| w == accept.as_slice()),
+        "the DRB setup behind the command is ciphered"
+    );
+
+    // The UE takes the command first, then the setup, in the order they came.
+    ue.handle_downlink_rrc(CELL_ID, smc_ch, protected_smc).await;
+    let (smc_answer_ch, _smc_complete) = next_ue_uplink_rrc(&mut ue_rls_rx);
+    assert_eq!(smc_answer_ch, RrcChannel::UlDcch);
+    while ue_nas_rx.try_recv().is_ok() {}
+    ue.handle_downlink_rrc(CELL_ID, ch, dl).await;
+
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        UserPlane(u8, bool),
+        Nas(Vec<u8>),
+    }
+    let seen: Vec<Seen> = std::iter::from_fn(|| ue_nas_rx.try_recv().ok())
+        .filter_map(|m| match m {
+            UeTaskMessage::Message(NasMessage::UserPlaneIndication { psi, established }) => {
+                Some(Seen::UserPlane(psi, established))
+            }
+            UeTaskMessage::Message(NasMessage::NasDelivery { pdu }) => {
+                Some(Seen::Nas(pdu.data().to_vec()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![Seen::UserPlane(5, true), Seen::Nas(accept)],
+        "the UE verified and applied the DRB setup, then passed its NAS PDU up"
+    );
+    let (complete_ch, _complete) = next_ue_uplink_rrc(&mut ue_rls_rx);
+    assert_eq!(
+        complete_ch,
+        RrcChannel::UlDcch,
+        "the RRCReconfigurationComplete follows the SecurityModeComplete"
     );
 }
