@@ -79,14 +79,10 @@ pub use nas::mm::{
     DeregistrationCause,
     DeregistrationProcedure,
     DeregistrationProcedureError,
-    // Emergency registration
-    EmergencyRegistrationError,
-    EmergencyRegistrationProcedure,
     // States
     MmState,
     MmSubState,
     NetworkDeregistrationResult,
-    ProcedureResult,
     RmState,
     // Service request
     ServiceAcceptResult,
@@ -95,15 +91,9 @@ pub use nas::mm::{
     ServiceRequestError,
     ServiceRequestProcedure,
     UpdateStatus,
-    T3510_CODE,
-    T3510_DEFAULT_INTERVAL_SECS,
-    T3510_MAX_RETRANSMISSION,
     T3517_CODE,
     T3517_DEFAULT_INTERVAL_SECS,
     T3517_MAX_RETRANSMISSION,
-    T3521_CODE,
-    T3521_DEFAULT_INTERVAL_SECS,
-    T3521_MAX_RETRANSMISSION,
 };
 
 // Re-export SM types

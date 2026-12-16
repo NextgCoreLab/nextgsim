@@ -210,6 +210,19 @@ pub struct UeStateSnapshot {
     pub update_status: StoredUpdateStatus,
     /// The native 5G NAS security context, when one was active.
     pub security: Option<SecurityContextSnapshot>,
+    /// The SUPI of the USIM these parameters belong to. Annex C.1 stores them
+    /// in the ME "together with the SUPI from the USIM", and they "can only be
+    /// used if the SUPI from the USIM matches the SUPI stored in the
+    /// non-volatile memory; else the UE shall delete the 5GMM parameters"
+    /// (#686). `None` in a file written before #686, which therefore matches
+    /// no SUPI.
+    #[serde(default)]
+    pub supi: Option<String>,
+    /// The TS 24.501 §5.3.20.2 e) counter for "SIM/USIM considered invalid for
+    /// GPRS services" events, which the UE keeps "in its non-volatile memory".
+    /// 0 in a file written before it was kept.
+    #[serde(default)]
+    pub usim_invalid_events: u8,
 }
 
 /// 5GS update status as stored. A separate enum from [`UpdateStatus`] so the
@@ -276,7 +289,7 @@ impl UeStateSnapshot {
     /// whose only effect on the next start is a SUCI registration — which is
     /// what happens with no file at all — so it is not written.
     pub fn is_empty(&self) -> bool {
-        self.guti.is_none() && self.security.is_none()
+        self.guti.is_none() && self.security.is_none() && self.usim_invalid_events == 0
     }
 
     /// Read a snapshot from `path`.
@@ -387,7 +400,28 @@ mod tests {
             last_visited_tai: Some([0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]),
             update_status: StoredUpdateStatus::Updated,
             security: Some(sample_security()),
+            supi: Some("999700000000001".to_string()),
+            usim_invalid_events: 2,
         }
+    }
+
+    /// TS 24.501 §5.3.20.2: the event counter is kept in non-volatile memory.
+    /// A file without it parses with 0, and one holding only it is not empty.
+    ///
+    /// REVERT-VERIFIED: without the counter in `is_empty`, this fails at "a
+    /// counter alone is kept".
+    #[test]
+    fn the_usim_invalid_event_counter_is_kept_in_the_file() {
+        let json = r#"{"guti":null,"tai_list":null,"last_visited_tai":null,
+            "update_status":"U1","security":null,"supi":"999700000000001"}"#;
+        let snapshot: UeStateSnapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(snapshot.usim_invalid_events, 0);
+        assert!(snapshot.is_empty());
+        let counted = UeStateSnapshot {
+            usim_invalid_events: 1,
+            ..snapshot
+        };
+        assert!(!counted.is_empty(), "a counter alone is kept");
     }
 
     #[test]
@@ -530,6 +564,17 @@ mod tests {
             UpdateStatus::from(StoredUpdateStatus::RoamingNotAllowed),
             UpdateStatus::RoamingNotAllowed
         );
+    }
+
+    /// #686: a file written before the SUPI was stored still parses, with no
+    /// SUPI, so the orchestrator deletes it rather than failing on it.
+    #[test]
+    fn a_file_without_a_supi_parses_with_none_686() {
+        let mut json = serde_json::to_value(sample_snapshot()).unwrap();
+        json.as_object_mut().unwrap().remove("supi");
+        let snap: UeStateSnapshot = serde_json::from_value(json).expect("parses");
+        assert_eq!(snap.supi, None);
+        assert_eq!(snap.guti, sample_snapshot().guti);
     }
 
     /// A snapshot with nothing to restore is not written: the next start would

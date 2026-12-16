@@ -573,6 +573,9 @@ impl UeApp {
         }
 
         let mut pdu_counter: u32 = 0;
+        // The category of the cell the UE last camped on, for the registration
+        // `enable-5gs` starts there (#686). `None` until the first camp.
+        let mut camped_cell_category = None;
 
         // UAV tracking-report cadence (Rel-18, TS 23.256). `uav_report_ticks`
         // counts NAS timer ticks once the aerial UE is registered; the report
@@ -918,6 +921,7 @@ impl UeApp {
                                 previous_tai, serving_tai
                             );
                             orch.set_serving_tai(serving_tai.encode());
+                            camped_cell_category = Some(cell_category);
                             // Refresh the selector's available-PLMN candidate set
                             // from the radio report (TS 23.122 §4.4.3); an empty
                             // report leaves the last-known set in place.
@@ -951,16 +955,7 @@ impl UeApp {
                                     &mut pdu_counter,
                                 )
                                 .await;
-                            } else if orch.state().is_deregistered()
-                                && orch.state().mm_substate()
-                                    != nextgsim_ue::nas::mm::MmSubState::RegisteredInitiated
-                                // A retry is already scheduled (TS 24.501
-                                // §5.5.1.2.7): re-camping after the local release
-                                // on T3510 expiry must not bypass T3511/T3502
-                                // (nextgsim #275).
-                                && !orch.timers().t3511.is_running()
-                                && !orch.timers().t3502.is_running()
-                            {
+                            } else if orch.initial_registration_on_cell_change() {
                                 // Initial registration on first camp, and the ONLY
                                 // initial-attach trigger: the library RrcTask emits
                                 // ActiveCellChanged when it camps on a cell, and
@@ -968,8 +963,12 @@ impl UeApp {
                                 // drive the attach from a NasMessage::PerformMmCycle
                                 // self-message (that variant and its handler were
                                 // subsequently deleted as unreachable — nothing ever
-                                // sent it again). The mm_substate guard makes this
-                                // one-shot: while a registration is in flight
+                                // sent it again). The method decides (#620): no
+                                // registration from 5GMM-NULL (a switch-off, or 5GS
+                                // services disabled) or without a valid USIM, and
+                                // none while a retry is scheduled (T3511/T3502,
+                                // nextgsim #275). Its 5GMM-REGISTERED-INITIATED term
+                                // makes this one-shot: while a registration is in flight
                                 // (5GMM-REGISTERED-INITIATED still reports rm_state
                                 // DEREGISTERED) a re-entrant ActiveCellChanged from a
                                 // mid-attach cell reselection is dropped here rather
@@ -1236,57 +1235,47 @@ impl UeApp {
                             .await;
                         }
                         NasMessage::InitiateEmergencyRegistration => {
+                            // The orchestrator builds it (#625), with T3510, the
+                            // pending registration type and the identity of
+                            // TS 24.501 §5.5.1.2.2: the 5G-GUTI, the SUCI, or,
+                            // without a valid USIM, the PEI (§5.2.2.3.5). Before,
+                            // this arm built its own unprotected request with a
+                            // SUCI from the config, outside the orchestrator,
+                            // even with the USIM removed.
                             info!("Initiating emergency registration");
-
-                            use nextgsim_nas::messages::mm::{
-                                Ie5gsMobileIdentity, MobileIdentityType,
-                            };
-                            use nextgsim_ue::nas::mm::{
-                                EmergencyRegistrationProcedure, MmState, MmSubState,
-                            };
-
-                            let mut emerg_proc = EmergencyRegistrationProcedure::new();
-
-                            // Use IMEI as identity if SUCI is not available (no USIM).
-                            // Here we always build a SUCI — a full implementation would
-                            // fall back to IMEI when no USIM is present.
-                            let suci_data = match build_suci_from_config(&task_base.config) {
-                                Ok(suci_data) => suci_data,
-                                Err(e) => {
-                                    warn!("Emergency registration aborted: cannot build SUCI: {e}");
-                                    continue;
-                                }
-                            };
-                            let mobile_identity =
-                                Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci_data);
-
-                            match emerg_proc.initiate(
-                                MmState::Deregistered,
-                                MmSubState::DeregisteredNormalService,
-                                None,
-                                mobile_identity,
-                                false,
-                            ) {
-                                Ok((req, new_sub_state)) => {
-                                    let mut nas_pdu = Vec::new();
-                                    req.encode(&mut nas_pdu);
-                                    info!(
-                                        "Sending Emergency Registration Request, len={}, new_sub_state={:?}",
-                                        nas_pdu.len(), new_sub_state
-                                    );
-                                    orch.state_mut().switch_mm_state(new_sub_state);
-                                    pdu_counter += 1;
-                                    let _ = task_base
-                                        .rrc_tx
-                                        .send(RrcMessage::UplinkNasDelivery {
-                                            pdu_id: pdu_counter,
-                                            pdu: nas_pdu.into(),
-                                        })
-                                        .await;
-                                }
-                                Err(e) => {
-                                    warn!("Emergency registration initiation failed: {}", e);
-                                }
+                            let outs =
+                                orch.start_registration(RegistrationType::EmergencyRegistration);
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
+                        }
+                        NasMessage::Enable5gsServices => {
+                            // #686: the way out of 5GMM-NULL. On a cell, the UE
+                            // registers there as on a cell change; with none
+                            // yet, the next ActiveCellChanged does it.
+                            if let Some(registration_type) =
+                                enable_5gs_services(&mut orch, camped_cell_category)
+                            {
+                                let outs = orch.start_registration(registration_type);
+                                process_mm_outputs(
+                                    outs,
+                                    &mut orch,
+                                    &mut sm_orch,
+                                    &sm_session_params,
+                                    &mut plmn_selector,
+                                    &task_base,
+                                    &tun_tx,
+                                    &mut pdu_counter,
+                                )
+                                .await;
                             }
                         }
                         NasMessage::DownlinkDataDelivery { psi, data } => {
@@ -1367,6 +1356,27 @@ impl UeApp {
             }
         }
     }
+}
+
+/// Enable 5GS services again (`enable-5gs`, #686) and return the registration
+/// to start on the cell the UE is camped on: the one a cell change would start
+/// there ([`MmOrchestrator::initial_registration_on_cell_change`], and
+/// [`registration_type_for_cell_category`] for its type). `None` when 5GS
+/// services were not disabled, when the UE has camped on no cell yet (the next
+/// cell change registers), or when that rule holds it back (no valid USIM, a
+/// retry timer running).
+///
+/// [`MmOrchestrator::initial_registration_on_cell_change`]: nextgsim_ue::nas::mm::MmOrchestrator::initial_registration_on_cell_change
+fn enable_5gs_services(
+    orch: &mut nextgsim_ue::nas::mm::MmOrchestrator,
+    camped_cell_category: Option<nextgsim_ue::rrc::cell_selection::CellCategory>,
+) -> Option<nextgsim_nas::ies::RegistrationType> {
+    if !orch.enable_5gs_services() {
+        return None;
+    }
+    let category = camped_cell_category?;
+    orch.initial_registration_on_cell_change()
+        .then(|| registration_type_for_cell_category(category))
 }
 
 /// Deliver MM orchestrator outputs: transmit NAS PDUs, react to procedure
@@ -1478,12 +1488,20 @@ async fn process_mm_outputs(
             }
             MmOutput::RegistrationFailed(cause) => {
                 warn!("Registration failed: {:?} (#{})", cause, cause as u8);
-                plmn_selector.set_registered_plmn(None);
-                sync_registered_plmns(plmn_selector, task_base).await;
-                notify_rel18_registration(task_base, false).await;
+                // Only a reject that leaves the UE de-registered ends its
+                // registration on the PLMN. A mobility or periodic update
+                // rejected with #15, #22 or #62 keeps it in 5GMM-REGISTERED
+                // (TS 24.501 §5.5.1.3.5, #277, #667), still registered on the
+                // PLMN (#685). Before, every reject cleared the registered PLMN
+                // and told the MINT task the UE was not registered.
+                if !orch.state().is_registered() {
+                    plmn_selector.set_registered_plmn(None);
+                    sync_registered_plmns(plmn_selector, task_base).await;
+                    notify_rel18_registration(task_base, false).await;
+                }
             }
             MmOutput::AuthenticationRejected => {
-                warn!("Network rejected authentication: USIM considered invalid");
+                warn!("Network rejected authentication (AUTHENTICATION REJECT)");
                 notify_rel18_registration(task_base, false).await;
             }
             MmOutput::PlmnSearchNeeded => {
@@ -2327,7 +2345,35 @@ fn all_ue_instance_configs(base: &UeConfig, num_ue: u32) -> Result<Vec<Vec<UeCon
             );
         }
     }
-    Ok(all)
+    Ok(per_instance_state_files(all))
+}
+
+/// Give each UE instance its own `state_file` when one configuration runs
+/// several (`--num-ue`, or MINT secondaries): `<stem>-<supi>.<ext>` beside the
+/// configured path. TS 24.501 Annex C.1 binds the stored parameters to the
+/// SUPI, and since #686 a UE deletes a file stored for another SUPI. With one
+/// shared path, the instances wrote over each other's 5G-GUTI and keys on
+/// shutdown, restored one subscriber's into all of them before #686, and
+/// deleted each other's file on start after it. A single instance keeps the
+/// configured path, so an existing file is still found.
+fn per_instance_state_files(mut all: Vec<Vec<UeConfig>>) -> Vec<Vec<UeConfig>> {
+    if all.iter().map(Vec::len).sum::<usize>() < 2 {
+        return all;
+    }
+    for config in all.iter_mut().flatten() {
+        let (Some(path), Some(supi)) = (config.state_file.as_ref(), config.supi.as_ref()) else {
+            continue;
+        };
+        let stem = path
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        let name = match path.extension() {
+            Some(ext) => format!("{stem}-{supi}.{}", ext.to_string_lossy()),
+            None => format!("{stem}-{supi}"),
+        };
+        config.state_file = Some(path.with_file_name(name));
+    }
+    all
 }
 
 fn increment_imsi(imsi: &str, offset: u64) -> Result<String> {
@@ -2490,6 +2536,164 @@ mod tests {
         assert!(
             all_ue_instance_configs(&base, 1).is_ok(),
             "one UE: no overlap"
+        );
+    }
+
+    /// #686 self-review: one configuration running several UE instances gives
+    /// each its own state file, named for its SUPI; one instance keeps the
+    /// configured path. A shared file was written by every instance, and since
+    /// #686 deleted by every instance whose SUPI it did not carry.
+    ///
+    /// REVERT-VERIFIED: returning `all` unchanged fails at "one file per
+    /// SUPI".
+    #[test]
+    fn several_ue_instances_get_a_state_file_each_686() {
+        let mut base = UeConfig {
+            supi: Some(nextgsim_common::Supi::imsi("999700000000001".to_string())),
+            state_file: Some(std::path::PathBuf::from("/var/lib/nr-ue/state.json")),
+            ..UeConfig::default()
+        };
+        let files = |all: Vec<Vec<UeConfig>>| -> Vec<std::path::PathBuf> {
+            all.into_iter()
+                .flatten()
+                .map(|c| c.state_file.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            files(all_ue_instance_configs(&base, 1).unwrap()),
+            [std::path::PathBuf::from("/var/lib/nr-ue/state.json")],
+            "one instance: the configured path"
+        );
+        assert_eq!(
+            files(all_ue_instance_configs(&base, 2).unwrap()),
+            [
+                std::path::PathBuf::from("/var/lib/nr-ue/state-imsi-999700000000001.json"),
+                std::path::PathBuf::from("/var/lib/nr-ue/state-imsi-999700000000002.json"),
+            ],
+            "one file per SUPI"
+        );
+        base.state_file = Some(std::path::PathBuf::from("ue-state"));
+        assert_eq!(
+            files(all_ue_instance_configs(&base, 2).unwrap())[1],
+            std::path::PathBuf::from("ue-state-imsi-999700000000002"),
+            "no extension"
+        );
+        base.state_file = None;
+        assert!(
+            all_ue_instance_configs(&base, 2)
+                .unwrap()
+                .iter()
+                .flatten()
+                .all(|c| c.state_file.is_none()),
+            "no state file: none made up"
+        );
+    }
+
+    /// **#685**: a REGISTRATION REJECT that leaves the UE in 5GMM-REGISTERED (a
+    /// mobility or periodic update rejected with #15, #22 or #62, TS 24.501
+    /// §5.5.1.3.5) keeps the registered PLMN; one that leaves it
+    /// de-registered clears it. Before, every `RegistrationFailed` cleared it.
+    ///
+    /// REVERT-VERIFIED: clearing it on every `RegistrationFailed` again fails
+    /// at "still registered".
+    #[tokio::test]
+    async fn a_reject_that_keeps_the_ue_registered_keeps_the_registered_plmn_685() {
+        use nextgsim_nas::messages::mm::MmCause;
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmOutput, MmSubState, MmUeIdentity};
+        use nextgsim_ue::nas::sm::SmOrchestrator;
+        use nextgsim_ue::rrc::cell_selection::{Plmn, PlmnSelector};
+        use nextgsim_ue::TaskManager;
+
+        let config = UeConfig::default();
+        let (task_manager, _app_rx, _nas_rx, _rrc_rx, _rls_rx) =
+            TaskManager::new(config.clone(), 16);
+        let task_base = task_manager.task_base();
+        let suci = build_suci_from_config(&config).unwrap_or_default();
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config, suci));
+        let mut sm_orch = SmOrchestrator::new();
+        let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+        let mut pdu_counter = 0;
+        let plmn = Plmn::new(999, 70, false);
+        let mut plmn_selector = PlmnSelector::new(plmn);
+
+        for (state, kept) in [
+            (MmSubState::RegisteredAttemptingRegistrationUpdate, true),
+            (MmSubState::RegisteredLimitedService, true),
+            (MmSubState::DeregisteredLimitedService, false),
+        ] {
+            plmn_selector.set_registered_plmn(Some(plmn));
+            orch.state_mut().switch_mm_state(state);
+            process_mm_outputs(
+                vec![MmOutput::RegistrationFailed(MmCause::Congestion)],
+                &mut orch,
+                &mut sm_orch,
+                &[],
+                &mut plmn_selector,
+                &task_base,
+                &tun_tx,
+                &mut pdu_counter,
+            )
+            .await;
+            assert_eq!(
+                plmn_selector.registered_plmn().is_some(),
+                kept,
+                "{state}: still registered on the PLMN only while 5GMM-REGISTERED"
+            );
+        }
+    }
+
+    /// #686: `enable-5gs` leaves 5GMM-NULL and, camped on a cell, starts the
+    /// registration a cell change would start there: an initial registration
+    /// on a suitable cell, an emergency one on an acceptable-only cell. With
+    /// no cell yet, it waits for the next cell change. Outside 5GMM-NULL it
+    /// starts nothing.
+    ///
+    /// REVERT-VERIFIED: with the registration type fixed at initial
+    /// registration this fails at "acceptable-only".
+    #[test]
+    fn enable_5gs_starts_the_registration_a_cell_change_would_686() {
+        use nextgsim_nas::ies::RegistrationType;
+        use nextgsim_ue::nas::mm::{DeregistrationCause, MmOrchestrator, MmSubState, MmUeIdentity};
+        use nextgsim_ue::rrc::cell_selection::CellCategory;
+
+        let config = UeConfig::default();
+        let suci = build_suci_from_config(&config).unwrap_or_default();
+        let switched_off = || {
+            let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config, suci.clone()));
+            orch.set_serving_tai([0x99, 0xF9, 0x07, 0, 0, 1]);
+            orch.start_deregistration_for(DeregistrationCause::SwitchOff);
+            assert_eq!(orch.state().mm_substate(), MmSubState::Null, "precondition");
+            orch
+        };
+
+        for (what, camped, expected) in [
+            (
+                "suitable",
+                Some(CellCategory::SuitableCell),
+                Some(RegistrationType::InitialRegistration),
+            ),
+            (
+                "acceptable-only",
+                Some(CellCategory::AcceptableCell),
+                Some(RegistrationType::EmergencyRegistration),
+            ),
+            ("no cell yet", None, None),
+        ] {
+            let mut orch = switched_off();
+            assert_eq!(enable_5gs_services(&mut orch, camped), expected, "{what}");
+            assert_ne!(
+                orch.state().mm_substate(),
+                MmSubState::Null,
+                "{what}: enabled"
+            );
+        }
+
+        let mut orch = switched_off();
+        enable_5gs_services(&mut orch, Some(CellCategory::SuitableCell));
+        assert_eq!(
+            enable_5gs_services(&mut orch, Some(CellCategory::SuitableCell)),
+            None,
+            "5GS services already enabled"
         );
     }
 

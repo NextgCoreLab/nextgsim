@@ -299,8 +299,9 @@ pub enum UeCliCommandType {
     Timers,
     /// Deregister from network
     Deregister {
-        /// Switch off flag
-        switch_off: bool,
+        /// The de-registration's cause: `normal`, `switch-off`,
+        /// `disable-5g` or `remove-sim` (nr-cli's types)
+        cause: crate::nas::mm::DeregistrationCause,
     },
     /// Establish PDU session
     PsEstablish {
@@ -320,6 +321,8 @@ pub enum UeCliCommandType {
     PsReleaseAll,
     /// Initiate emergency registration
     EmergencyRegister,
+    /// Enable 5GS services again, leaving 5GMM-NULL (#686)
+    Enable5gs,
 }
 
 // ============================================================================
@@ -512,6 +515,10 @@ pub enum NasMessage {
     /// Builds a `RegistrationRequest` with `RegistrationType::EmergencyRegistration`
     /// and sends it via RRC. The UE must currently be in a DEREGISTERED sub-state.
     InitiateEmergencyRegistration,
+    /// Enable 5GS services again (from App/CLI, #686): leave 5GMM-NULL, where
+    /// a switch-off or a de-registration that disabled them left the UE
+    /// (TS 24.501 §5.1.3.2.1.2.1), and register as on a cell change.
+    Enable5gsServices,
 }
 
 // ============================================================================

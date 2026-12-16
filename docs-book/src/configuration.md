@@ -254,7 +254,7 @@ tun_name: null
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `state_file` | path | none | File keeping the TS 24.501 Annex C.1 parameters (5G-GUTI, last visited TAI, update status, native security context) across restarts. Unset disables persistence |
+| `state_file` | path | none | File keeping the TS 24.501 Annex C.1 parameters (5G-GUTI, last visited TAI, update status, native security context) across restarts, with the SUPI they belong to; another SUPI's file is deleted on start. With several UE instances (`--num-ue`, MINT secondaries) each uses `<stem>-<supi>.<ext>` beside it. Unset disables persistence |
 | `racs_store_assigned_id` | bool | true | Keep the network-assigned UE radio capability ID (RACS) from a CONFIGURATION UPDATE COMMAND and present it in later Registration Requests |
 | `paging_default_cycle_frames` | u16 | 128 | Paging cycle for the UE's own paging occasion (TS 38.304 §7.1). Must match the gNB |
 | `as_security_enabled` | bool | false | AS security on SRB1. Must match the gNB |

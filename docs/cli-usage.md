@@ -135,11 +135,12 @@ exactly this).
 | `status` | RM, CM and MM state and the PDU sessions, as YAML |
 | `ps-list` | Same as `status` |
 | `timers` | Running NAS session-management timers |
-| `deregister [normal\|switch-off]` | UE-originated de-registration. `normal` (the default) waits for DEREGISTRATION ACCEPT; `switch-off` (also `--switch-off`, `-s`) does not. `disable-5g` and `remove-sim` are refused |
+| `deregister [normal\|switch-off\|disable-5g\|remove-sim]` | UE-originated de-registration. `normal` (the default) waits for DEREGISTRATION ACCEPT; `switch-off` (also `--switch-off`, `-s`) does not. `disable-5g` is a normal one that ends in 5GMM-NULL (`enable-5gs` leaves it); `remove-sim` is a "switch off" one that drops the USIM's 5G-GUTI, keys and stored state. Both also work when not registered, applied locally with nothing sent |
 | `ps-establish [--type\|-t <type>] [--apn\|-a <apn>] [--sst\|-s <sst>]` | Establish a PDU session (default type IPv4) |
 | `ps-release <psi>` | Release the PDU session with this PSI (1..15) |
 | `ps-release-all` | Release every PDU session |
 | `emergency-register` | Emergency registration (only from DEREGISTERED) |
+| `enable-5gs` | Enable 5GS services again after `deregister switch-off` (only from 5GMM-NULL); the UE then registers on its cell |
 
 ### gNB commands
 

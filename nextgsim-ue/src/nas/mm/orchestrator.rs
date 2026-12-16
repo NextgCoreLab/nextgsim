@@ -55,9 +55,9 @@ use nextgsim_nas::security::{
 };
 
 use crate::timer::{
-    GprsTimer2, GprsTimer3, NasTimerManager, TimerExpiryEvent, TIMER_T3346, TIMER_T3502,
-    TIMER_T3510, TIMER_T3511, TIMER_T3512, TIMER_T3516, TIMER_T3517, TIMER_T3519, TIMER_T3520,
-    TIMER_T3521, TIMER_T3525,
+    GprsTimer2, GprsTimer3, NasTimerManager, TimerExpiryEvent, TIMER_T3247, TIMER_T3346,
+    TIMER_T3502, TIMER_T3510, TIMER_T3511, TIMER_T3512, TIMER_T3516, TIMER_T3517, TIMER_T3519,
+    TIMER_T3520, TIMER_T3521, TIMER_T3525,
 };
 
 use super::config_update::ConfigUpdateResult;
@@ -267,6 +267,11 @@ impl RejectedSNssaiCause {
         }
     }
 }
+
+/// The UE implementation-specific maximum of the TS 24.501 §5.3.20.2 event
+/// counter (at most 10). Once it is reached, a reject without integrity
+/// protection is handled as if it were protected.
+const USIM_INVALID_EVENTS_MAX: u8 = 5;
 
 /// One entry of a Rejected NSSAI IE (TS 24.501 §9.11.3.46).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -881,6 +886,15 @@ pub struct MmOrchestrator {
     usim_invalid: bool,
     /// Set when N1 mode was disabled by the network (cause #27)
     n1_mode_disabled: bool,
+    /// TS 24.501 §5.3.20.2 e): the counter for "SIM/USIM considered invalid
+    /// for GPRS services" events. While it is below its maximum, a reject
+    /// without integrity protection does not invalidate the USIM. Kept in the
+    /// state file and zeroed on USIM removal.
+    usim_invalid_events: u8,
+    /// The TAIs a reject without integrity protection put on the "5GS
+    /// forbidden tracking areas for roaming" list (§5.3.20.2 "memorize"),
+    /// taken off again when T3247 expires.
+    unprotected_reject_tais: Vec<[u8; 6]>,
 
     // -- deregistration state --
     /// The DEREGISTRATION REQUEST of the UE-initiated de-registration in
@@ -894,9 +908,12 @@ pub struct MmOrchestrator {
     /// §5.5.2.2.3 a)) or aborted (§5.5.2.2.6 a) 1), c) 1)) (#606). A TAI change
     /// re-initiates it for the same cause (§5.5.2.2.6 f) 1), #610).
     dereg_cause: Option<DeregistrationCause>,
-    /// A de-registration a TAI change aborted, re-initiated once a registration
-    /// for mobility completes (TS 24.501 §5.5.2.2.6 f) 1), #610).
-    deregistration_after_update: Option<DeregistrationCause>,
+    /// A de-registration re-initiated once the registration update it waits
+    /// for (the type beside it) completes: one a TAI change aborted, after a
+    /// registration for mobility (TS 24.501 §5.5.2.2.6 f) 1), #610), or one
+    /// started during a mobility or periodic update, after that update
+    /// (§5.5.1.3.7 l), #695).
+    deregistration_after_update: Option<(DeregistrationCause, RegistrationType)>,
     /// A network-initiated de-registration said "re-registration required"
     /// while the NAS signalling connection was up: the initial registration
     /// waits for that connection's release (TS 24.501 §5.5.2.3.2, issue #265).
@@ -1025,6 +1042,8 @@ impl MmOrchestrator {
             snpn_temporarily_forbidden: false,
             snpn_permanently_forbidden: false,
             usim_invalid: false,
+            usim_invalid_events: 0,
+            unprotected_reject_tais: Vec::new(),
             n1_mode_disabled: false,
             dereg_pdu: None,
             dereg_cause: None,
@@ -1076,6 +1095,21 @@ impl MmOrchestrator {
         };
         orch.state_file = Some(path.clone());
         match UeStateSnapshot::load(path) {
+            // TS 24.501 Annex C.1: parameters stored in the ME "can only be used
+            // if the SUPI from the USIM matches the SUPI stored in the
+            // non-volatile memory; else the UE shall delete the 5GMM
+            // parameters". Before, a file was restored whatever USIM it came
+            // from (#686).
+            Ok(Some(snapshot)) if snapshot.supi.as_deref() != Some(orch.identity.supi.as_str()) => {
+                warn!(
+                    "stored 5GMM state at {} belongs to another USIM, or names none: deleted, \
+                     registering with SUCI (TS 24.501 Annex C.1)",
+                    path.display()
+                );
+                if let Err(e) = UeStateSnapshot::remove(path) {
+                    warn!("could not delete {}: {e}", path.display());
+                }
+            }
             Ok(Some(snapshot)) => orch.restore_stored_state(snapshot),
             Ok(None) => info!(
                 "no stored 5GMM state at {} yet; registering with SUCI",
@@ -1238,6 +1272,7 @@ impl MmOrchestrator {
     /// one, and the network then runs a fresh authentication -- which is the
     /// pre-existing behaviour, not a regression.
     pub fn restore_stored_state(&mut self, snapshot: UeStateSnapshot) {
+        self.usim_invalid_events = snapshot.usim_invalid_events.min(USIM_INVALID_EVENTS_MAX);
         if let Some(guti) = snapshot.guti_ie() {
             info!(
                 "restored 5G-GUTI from non-volatile state: registration will be GUTI-first \
@@ -1283,6 +1318,8 @@ impl MmOrchestrator {
             last_visited_tai: self.current_tai,
             update_status: self.state.update_status().into(),
             security: SecurityContextSnapshot::capture(&self.sec),
+            supi: Some(self.identity.supi.clone()),
+            usim_invalid_events: self.usim_invalid_events,
         }
     }
 
@@ -1445,6 +1482,31 @@ impl MmOrchestrator {
                 before - self.rejected_nssai.len()
             );
         }
+    }
+
+    /// TS 24.501 §5.5.1.2.5 and §5.5.1.3.5 #62, sub-case 2): every S-NSSAI of
+    /// the allowed NSSAI and the configured NSSAI is in the rejected NSSAI, and
+    /// at least one is rejected as "S-NSSAI not available in the current
+    /// registration area". False when the UE has no S-NSSAI at all.
+    fn every_s_nssai_rejected_one_for_the_area(&self) -> bool {
+        let mut own = Vec::new();
+        for nssai in [&self.allowed_nssai, &self.identity.requested_nssai]
+            .into_iter()
+            .flatten()
+        {
+            own.extend(parse_nssai_entries(nssai));
+        }
+        let rejected_as = |entry: &NssaiEntry| {
+            self.rejected_nssai
+                .iter()
+                .find(|r| r.sst == entry.sst && r.sd == entry.sd)
+                .map(|r| r.cause)
+        };
+        !own.is_empty()
+            && own.iter().all(|e| rejected_as(e).is_some())
+            && own.iter().any(|e| {
+                rejected_as(e) == Some(RejectedSNssaiCause::NotAvailableInRegistrationArea)
+            })
     }
 
     /// The Requested NSSAI to send in the next REGISTRATION REQUEST: the
@@ -1641,7 +1703,8 @@ impl MmOrchestrator {
         self.timers.stop(TIMER_T3521, true);
         self.dereg_pdu = None;
         self.dereg_cause = None;
-        self.deregistration_after_update = Some(cause);
+        self.deregistration_after_update =
+            Some((cause, RegistrationType::MobilityRegistrationUpdating));
         self.state
             .switch_mm_state(MmSubState::RegisteredNormalService);
         info!(
@@ -1702,6 +1765,73 @@ impl MmOrchestrator {
         !self.serving_tai_in_tai_list()
             || self.connection_recovery_pending
             || self.state.update_status() == UpdateStatus::NotUpdated
+    }
+
+    /// Whether a cell change (RRC's `ActiveCellChanged`, the serving TAI already
+    /// recorded) starts an initial registration. main.rs asks when
+    /// [`Self::registration_update_on_cell_change`] says no; it is the only
+    /// initial-registration trigger on camping (#30).
+    ///
+    /// - RM-DEREGISTERED, with no registration in flight: 5GMM-REGISTERED-INITIATED
+    ///   still reports RM-DEREGISTERED, and a re-entrant cell change mid-attach
+    ///   must not start another.
+    /// - No retry scheduled: re-camping after the local release on T3510 expiry
+    ///   must not bypass T3511 or T3502 (TS 24.501 §5.5.1.2.7, #275).
+    /// - Not in 5GMM-NULL: "5GS services are disabled in the UE. No 5GS mobility
+    ///   management function shall be performed in this state"
+    ///   (§5.1.3.2.1.2.1). A switch-off (#624) and disabling 5GS services (#606)
+    ///   leave the UE there.
+    /// - Not without a valid USIM (5GMM-DEREGISTERED.NO-SUPI, §5.1.3.2.1.3.6),
+    ///   where only an initial registration for emergency services may be
+    ///   started (§5.2.2.3.5), not one for a cell change. A USIM removal leaves
+    ///   the UE there (#610 review).
+    ///
+    /// Before #620 the first two were main.rs's own conditions, and
+    /// [`Self::start_registration`] refused a UE without a valid USIM but not
+    /// one in 5GMM-NULL: a switched-off UE, or one that had disabled 5GS
+    /// services, sent a REGISTRATION REQUEST on its next cell change.
+    pub fn initial_registration_on_cell_change(&self) -> bool {
+        self.state.is_deregistered()
+            && self.state.mm_substate() != MmSubState::RegisteredInitiated
+            && self.state.mm_substate() != MmSubState::Null
+            && !self.usim_invalid
+            && !self.timers.t3511.is_running()
+            && !self.timers.t3502.is_running()
+    }
+
+    /// Enable 5GS services again (#686). In 5GMM-NULL "5GS services are
+    /// disabled in the UE" (TS 24.501 §5.1.3.2.1.2.1), after a switch-off or a
+    /// de-registration that disabled them, and before #686 nothing left it: the
+    /// UE stayed there until restarted. Enabling enters 5GMM-DEREGISTERED in
+    /// the substate §5.1.3.2.1.3 chooses: NO-SUPI without a valid USIM,
+    /// LIMITED-SERVICE on a cell in a forbidden tracking area,
+    /// NORMAL-SERVICE on any other cell, PLMN-SEARCH with no cell yet. From
+    /// there the UE registers as on a cell change
+    /// ([`Self::initial_registration_on_cell_change`]); a T3346 still running
+    /// holds it back as before (§5.3.9).
+    ///
+    /// Returns whether 5GS services were disabled; in any other state this
+    /// does nothing.
+    pub fn enable_5gs_services(&mut self) -> bool {
+        if self.state.mm_substate() != MmSubState::Null {
+            info!(
+                "5GS services already enabled ({}): nothing to do",
+                self.state.mm_substate()
+            );
+            return false;
+        }
+        let next = if self.usim_invalid {
+            MmSubState::DeregisteredNoSupi
+        } else if self.serving_tai.is_none() {
+            MmSubState::DeregisteredPlmnSearch
+        } else if self.serving_tai_forbidden() {
+            MmSubState::DeregisteredLimitedService
+        } else {
+            MmSubState::DeregisteredNormalService
+        };
+        info!("5GS services enabled: 5GMM-NULL -> {next} (TS 24.501 §5.1.3.2.1.3)");
+        self.state.switch_mm_state(next);
+        true
     }
 
     /// The lower layers reported a radio link failure (#372). The NAS
@@ -2062,6 +2192,18 @@ impl MmOrchestrator {
     pub fn handle_timer_expiry(&mut self, ev: TimerExpiryEvent) -> Vec<MmOutput> {
         match ev.timer_code {
             TIMER_T3510 => {
+                // T3510 runs in 5GMM-REGISTERED-INITIATED only (TS 24.501 Table
+                // 10.2.1). An expiry anywhere else is stale: a de-registration
+                // aborted the registration (§5.5.1.2.7 f), §5.5.1.3.7 l)), and
+                // the abnormal case would move the UE out of the state it left
+                // (#695).
+                if self.state.mm_substate() != MmSubState::RegisteredInitiated {
+                    debug!(
+                        "T3510 expired outside 5GMM-REGISTERED-INITIATED ({}): ignored",
+                        self.state.mm_substate()
+                    );
+                    return Vec::new();
+                }
                 // TS 24.501 5.5.1.2.7 case c: T3510 expiry -> abort the
                 // procedure, abnormal case handling
                 warn!("T3510 expired: registration procedure timed out");
@@ -2106,11 +2248,20 @@ impl MmOrchestrator {
                     Vec::new()
                 }
             }
+            TIMER_T3247 => self.handle_t3247_expiry(),
             TIMER_T3346 => {
                 let update_waiting = self.state.mm_substate()
                     == MmSubState::RegisteredAttemptingRegistrationUpdate
                     && self.pending_is_registration_update();
-                if (!self.state.is_registered() || update_waiting) && !self.usim_invalid {
+                // An initial registration waits for T3346 in
+                // 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION (§5.5.1.2.5 #22, a
+                // deferred start). Anywhere else it is no longer "required"
+                // (Table 10.2.1): a de-registration since then left 5GMM-NULL,
+                // NO-SUPI or NORMAL-SERVICE, from which T3346 expiry registered
+                // the UE again (#695).
+                let registration_waiting =
+                    self.state.mm_substate() == MmSubState::DeregisteredAttemptingRegistration;
+                if (registration_waiting || update_waiting) && !self.usim_invalid {
                     info!("T3346 expired: congestion backoff over, retrying registration");
                     self.registration_attempt_counter = 0;
                     self.build_and_send_registration(self.pending_reg_type)
@@ -2283,8 +2434,23 @@ impl MmOrchestrator {
 
     /// Start a registration procedure of the given type.
     pub fn start_registration(&mut self, reg_type: RegistrationType) -> Vec<MmOutput> {
-        if self.usim_invalid {
-            warn!("Registration not started: USIM considered invalid");
+        // TS 24.501 §5.1.3.2.1.2.1: in 5GMM-NULL "no 5GS mobility management
+        // function shall be performed", a registration of any type included
+        // (#620). Checked first: with T3346 running, the deferral below would
+        // move the UE out of 5GMM-NULL.
+        if self.state.mm_substate() == MmSubState::Null {
+            warn!(
+                "Registration ({reg_type:?}) not started: 5GMM-NULL, 5GS services are \
+                 disabled (TS 24.501 §5.1.3.2.1.2.1)"
+            );
+            return Vec::new();
+        }
+        // TS 24.501 §5.2.2.3.5: without a valid USIM (5GMM-DEREGISTERED.NO-SUPI,
+        // §5.1.3.2.1.3.6) "the UE may initiate the registration procedure for
+        // initial registration for emergency services", and no other (#625).
+        // Before, every type was refused.
+        if self.usim_invalid && reg_type != RegistrationType::EmergencyRegistration {
+            warn!("Registration ({reg_type:?}) not started: USIM considered invalid");
             return Vec::new();
         }
         if self.n1_mode_disabled {
@@ -2320,6 +2486,18 @@ impl MmOrchestrator {
 
     /// Build, record and emit a Registration Request; arms T3510.
     fn build_and_send_registration(&mut self, reg_type: RegistrationType) -> Vec<MmOutput> {
+        // TS 24.501 §5.1.3.2.1.2.1: none from 5GMM-NULL, whatever triggers it: a
+        // T3511, T3502 or T3346 expiry, or a re-registration deferred to a
+        // release, as well as `start_registration` (#620). T3346 keeps running
+        // through a switch-off, and its expiry retried the registration of an
+        // RM-DEREGISTERED UE.
+        if self.state.mm_substate() == MmSubState::Null {
+            info!(
+                "Registration ({reg_type:?}) not sent: 5GMM-NULL, 5GS services are disabled \
+                 (TS 24.501 §5.1.3.2.1.2.1)"
+            );
+            return Vec::new();
+        }
         // Any registration recovers the connection (§5.5.1.3.2 f), #372)
         self.connection_recovery_pending = false;
         if matches!(
@@ -2329,17 +2507,35 @@ impl MmOrchestrator {
         ) {
             self.update_attempt_tai = self.serving_tai;
         }
-        let ng_ksi = if self.sec.is_active() {
+        // Without a valid USIM (5GMM-DEREGISTERED.NO-SUPI, §5.1.3.2.1.3.6) the
+        // UE has no valid subscriber data. Its 5G-GUTI and 5G NAS security
+        // context are the USIM's, or usable only with the USIM's SUPI (Annex
+        // C.1), so neither is used: ngKSI "no key is available", the PEI as
+        // identity (§5.5.1.2.2 f)), and the request unprotected. Only an
+        // initial registration for emergency services gets here so
+        // (`start_registration`, §5.2.2.3.5, #625).
+        let no_usim = self.usim_invalid;
+        let ng_ksi = if self.sec.is_active() && !no_usim {
             self.sec.nas_ksi()
         } else {
             NasKeySetIdentifier::no_key()
         };
 
         // TS 24.501 5.5.1.2.2: use the valid 5G-GUTI when available,
-        // otherwise the SUCI. A SUCI sent here is stored and T3519 armed so the
-        // identity/registration paths reuse it until the timer expires.
-        let mobile_identity = if let Some(ref guti) = self.stored_guti {
+        // otherwise the SUCI. "If the SUCI is included ... and the timer T3519
+        // is not running, the UE shall start timer T3519 and store the value of
+        // the SUCI ... The UE shall include the stored SUCI ... while timer
+        // T3519 is running": a REGISTRATION REQUEST sent while T3519 runs
+        // carries the stored SUCI and leaves T3519 alone. Before, every one
+        // stored `identity.suci` over it and restarted T3519 (the sibling of
+        // #687). With neither, the PEI (f)): here the IMEISV, a PEI form (TS
+        // 23.003 §6.4).
+        let mobile_identity = if no_usim {
+            build_imeisv_identity(&self.identity.imei_sv)
+        } else if let Some(ref guti) = self.stored_guti {
             guti.clone()
+        } else if let Some(suci) = self.stored_suci_while_t3519_running() {
+            Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci)
         } else {
             let suci = self.identity.suci.clone();
             self.store_suci_and_arm_t3519(suci.clone());
@@ -2536,17 +2732,23 @@ impl MmOrchestrator {
             }
             ct
         };
-        let initial_protected = self.sec.is_active() && self.state.is_idle();
+        let initial_protected = self.sec.is_active() && self.state.is_idle() && !no_usim;
 
         info!(
             "Sending Registration Request ({:?}), len={}, cleartext_only={}, initial_protected={}, T3510 started",
             reg_type,
             plain.len(),
-            !self.sec.is_active(),
+            !self.sec.is_active() || no_usim,
             initial_protected
         );
 
-        let pdu = if !self.sec.is_active() {
+        let pdu = if no_usim {
+            // No NAS security context without the USIM: the cleartext IEs,
+            // unprotected (§4.4.6), as with no context at all.
+            let mut ct_bytes = Vec::new();
+            cleartext_request(NasKeySetIdentifier::no_key()).encode(&mut ct_bytes);
+            ct_bytes
+        } else if !self.sec.is_active() {
             let mut ct_bytes = Vec::new();
             cleartext_request(NasKeySetIdentifier::no_key()).encode(&mut ct_bytes);
             self.protect_if_active(ct_bytes)
@@ -2830,23 +3032,25 @@ impl MmOrchestrator {
             });
         }
         // TS 24.501 §5.5.2.2.6 f) 1): the de-registration a TAI change aborted
-        // is re-initiated once a registration for mobility completes. It goes
-        // out in place of `RegistrationSucceeded`, on which the caller would
-        // establish the default PDU sessions the de-registration released
-        // (#610). Any other registration completing drops it.
-        if let Some(cause) = self.deregistration_after_update.take() {
-            if self.pending_reg_type == RegistrationType::MobilityRegistrationUpdating {
+        // is re-initiated once a registration for mobility completes (#610);
+        // §5.5.1.3.7 l): one started during a mobility or periodic update, once
+        // that update completes (#695). It goes out in place of
+        // `RegistrationSucceeded`, on which the caller would establish the
+        // default PDU sessions the de-registration released. Any other
+        // registration completing drops it.
+        if let Some((cause, after)) = self.deregistration_after_update.take() {
+            if self.pending_reg_type == after {
                 info!(
-                    "Registration for mobility completed: re-initiating the de-registration \
-                     ({cause}) (TS 24.501 §5.5.2.2.6 f) 1))"
+                    "{after:?} completed: re-initiating the de-registration ({cause}) (TS 24.501 \
+                     §5.5.2.2.6 f) 1), §5.5.1.3.7 l))"
                 );
                 outs.extend(self.start_deregistration_for(cause));
                 return outs;
             }
             // The user's de-registration is lost here: say so above INFO.
             warn!(
-                "De-registration ({cause}) not re-initiated: a {:?} completed, not a \
-                 registration for mobility (TS 24.501 §5.5.2.2.6 f) 1))",
+                "De-registration ({cause}) not re-initiated: a {:?} completed, not the \
+                 {after:?} it waited for (TS 24.501 §5.5.2.2.6 f) 1), §5.5.1.3.7 l))",
                 self.pending_reg_type
             );
         }
@@ -2920,7 +3124,199 @@ impl MmOrchestrator {
 
     /// Registration Reject handling with the full cause table of
     /// TS 24.501 Sections 5.5.1.2.5 and 5.5.1.3.5.
-    fn handle_registration_reject(&mut self, plain: &[u8]) -> Vec<MmOutput> {
+    /// TS 24.501 §5.3.20.2: the 5GMM causes whose REGISTRATION REJECT or
+    /// SERVICE REJECT, received without integrity protection, starts T3247.
+    fn is_t3247_cause(raw_cause: u8) -> bool {
+        matches!(
+            raw_cause,
+            3 | 6 | 7 | 11 | 12 | 13 | 15 | 27 | 31 | 36 | 62 | 72 | 73 | 80
+        )
+    }
+
+    /// Start T3247 with a value drawn uniformly from 30 to 60 minutes, unless
+    /// it is running (TS 24.501 §5.3.20.2, §5.4.1.3.5 2)).
+    fn start_t3247(&mut self) {
+        if self.timers.t3247.is_running() {
+            return;
+        }
+        use rand::Rng;
+        let secs = rand::thread_rng().gen_range(30 * 60..=60 * 60);
+        self.timers.t3247.start_with_interval(secs, true);
+        warn!(
+            "T3247 started: {secs}s (a reject without integrity protection, TS 24.501 §5.3.20.2)"
+        );
+    }
+
+    /// Whether the serving PLMN is the HPLMN. EHPLMNs are not modelled; an
+    /// unknown serving TAI counts as home.
+    fn in_home_plmn(&self) -> bool {
+        self.current_tai_for_reject()
+            .is_none_or(|tai| tai[..3] == self.identity.plmn_bcd)
+    }
+
+    /// Reset the attempt counter of the procedure a reject ended.
+    fn reset_attempt_counter_for(&mut self, service: bool) {
+        if service {
+            self.reset_service_request_attempts();
+        } else {
+            self.registration_attempt_counter = 0;
+        }
+    }
+
+    /// Put `tai` on the "5GS forbidden tracking areas for roaming" list and
+    /// memorize it for T3247 (TS 24.501 §5.3.20.2). A TAI already there stays
+    /// unmemorized: an integrity protected reject put it there, and T3247's
+    /// expiry must not undo that.
+    fn forbid_tai_until_t3247(&mut self, tai: [u8; 6]) {
+        if Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai) {
+            self.unprotected_reject_tais.push(tai);
+        }
+    }
+
+    /// TS 24.501 §5.3.20.2 1) a) ii) and 3) a): what a reject without integrity
+    /// protection does in place of invalidating the USIM or forbidding the
+    /// PLMN. 5U3; the 5G-GUTI, the last visited registered TAI, the TAI list and
+    /// the ngKSI deleted, and the equivalent PLMNs when `delete_eplmns`; the
+    /// current TAI forbidden for roaming until T3247 expires; and
+    /// 5GMM-DEREGISTERED.LIMITED-SERVICE, to look for a cell in another TA. The
+    /// state file keeps the event counter.
+    fn bar_ta_until_t3247(&mut self, delete_eplmns: bool) -> Vec<MmOutput> {
+        self.state
+            .switch_update_status(UpdateStatus::RoamingNotAllowed);
+        let current = self.current_tai_for_reject();
+        self.delete_registration_area_context();
+        let mut outs: Vec<MmOutput> = if delete_eplmns {
+            self.delete_equivalent_plmns().into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(tai) = current {
+            self.forbid_tai_until_t3247(tai);
+        }
+        self.state
+            .switch_mm_state(MmSubState::DeregisteredLimitedService);
+        self.persist_state();
+        outs.push(self.forbidden_tais_output());
+        outs
+    }
+
+    /// TS 24.501 §5.3.20.2: a REGISTRATION REJECT (`service` false) or SERVICE
+    /// REJECT received without integrity protection. That is before the secure
+    /// exchange, as §4.4.4.2 discards one after it. For the listed causes T3510
+    /// and T3517 stop and T3247 starts. A spoofed reject then costs the UE a TA
+    /// for 30 to 60 minutes, not its USIM or its PLMN:
+    /// - #3, #6, #7, while the event counter is below its maximum (1) a) ii)):
+    ///   the counter incremented, the attempt counter reset, and
+    ///   [`Self::bar_ta_until_t3247`] in place of the USIM invalid;
+    /// - #11, #36, #73 in the HPLMN (3) a)): the attempt counter reset and
+    ///   the TA barred in place of the PLMN forbidden;
+    /// - #62 in a REGISTRATION REJECT (8)), the "should" alternative to
+    ///   discarding it: 5U3 and the current TAI forbidden until T3247
+    ///   expires, in LIMITED-SERVICE (DEREGISTERED for an initial
+    ///   registration, REGISTERED for an update).
+    ///
+    /// Returns the outputs then, and `None` when the cause's own handling
+    /// applies: the other causes, the counter at its maximum, and #11, #36 or
+    /// #73 outside the HPLMN.
+    fn handle_unprotected_reject(
+        &mut self,
+        raw_cause: u8,
+        cause: MmCause,
+        service: bool,
+    ) -> Option<Vec<MmOutput>> {
+        if !Self::is_t3247_cause(raw_cause) {
+            return None;
+        }
+        self.timers.stop(TIMER_T3510, true);
+        self.timers.stop(TIMER_T3517, true);
+        self.start_t3247();
+        let mut outs = match raw_cause {
+            3 | 6 | 7 if self.usim_invalid_events < USIM_INVALID_EVENTS_MAX => {
+                self.usim_invalid_events += 1;
+                warn!(
+                    "#{raw_cause} without integrity protection: the TA is barred until T3247 \
+                     expires, the USIM stays valid (event {} of {USIM_INVALID_EVENTS_MAX})",
+                    self.usim_invalid_events
+                );
+                self.reset_attempt_counter_for(service);
+                self.bar_ta_until_t3247(raw_cause != 7)
+            }
+            11 | 36 | 73 if self.in_home_plmn() => {
+                warn!(
+                    "#{raw_cause} without integrity protection in the HPLMN: the TA is barred \
+                     until T3247 expires, the PLMN is not forbidden"
+                );
+                self.reset_attempt_counter_for(service);
+                self.bar_ta_until_t3247(true)
+            }
+            62 if !service => {
+                warn!("#62 without integrity protection: the TA is barred until T3247 expires");
+                self.state
+                    .switch_update_status(UpdateStatus::RoamingNotAllowed);
+                if let Some(tai) = self.current_tai_for_reject() {
+                    self.forbid_tai_until_t3247(tai);
+                }
+                let substate = if self.pending_is_registration_update() {
+                    MmSubState::RegisteredLimitedService
+                } else {
+                    MmSubState::DeregisteredLimitedService
+                };
+                self.state.switch_mm_state(substate);
+                vec![self.forbidden_tais_output()]
+            }
+            _ => return None,
+        };
+        if service {
+            // 5GMM-DEREGISTERED holds no PDU sessions (§5.6.1.5).
+            outs.push(MmOutput::ReleasePduSessionsLocally);
+        }
+        outs.push(MmOutput::RegistrationFailed(cause));
+        Some(outs)
+    }
+
+    /// TS 24.501 §5.3.20.2, "Upon expiry of timer T3247":
+    /// - the TAIs that rejects without integrity protection forbade are
+    ///   allowed again;
+    /// - the USIM is valid again while the event counter is below its
+    ///   maximum;
+    /// - N1 mode is re-enabled for 3GPP access;
+    /// - a registration starts "if still needed". From
+    ///   5GMM-DEREGISTERED.LIMITED-SERVICE or NO-SUPI that is an initial
+    ///   registration, and from 5GMM-REGISTERED.LIMITED-SERVICE a mobility
+    ///   update. None starts while the serving TA is still forbidden or T3346
+    ///   runs.
+    ///
+    /// The PLMN-specific attempt counters are not kept: the forbidden PLMNs
+    /// they would release are not kept across a switch-off either.
+    fn handle_t3247_expiry(&mut self) -> Vec<MmOutput> {
+        let mut outs = Vec::new();
+        let tais = std::mem::take(&mut self.unprotected_reject_tais);
+        if !tais.is_empty() {
+            self.forbidden_tais_roaming.retain(|t| !tais.contains(t));
+            self.forbidden_tais_service.retain(|t| !tais.contains(t));
+            outs.push(self.forbidden_tais_output());
+        }
+        if self.usim_invalid && self.usim_invalid_events < USIM_INVALID_EVENTS_MAX {
+            info!("T3247 expired: the USIM is valid for 5GS services again");
+            self.usim_invalid = false;
+        }
+        self.n1_mode_disabled = false;
+        if self.usim_invalid || self.serving_tai_forbidden() || self.timers.t3346.is_running() {
+            return outs;
+        }
+        let reg_type = match self.state.mm_substate() {
+            MmSubState::DeregisteredLimitedService | MmSubState::DeregisteredNoSupi => {
+                RegistrationType::InitialRegistration
+            }
+            MmSubState::RegisteredLimitedService => RegistrationType::MobilityRegistrationUpdating,
+            _ => return outs,
+        };
+        info!("T3247 expired: registering again ({reg_type:?})");
+        outs.extend(self.build_and_send_registration(reg_type));
+        outs
+    }
+
+    fn handle_registration_reject(&mut self, plain: &[u8], protected: bool) -> Vec<MmOutput> {
         let rej = match RegistrationReject::decode(&mut &plain[3..]) {
             Ok(rej) => rej,
             Err(e) => {
@@ -2937,6 +3333,12 @@ impl MmOrchestrator {
         if let Some(t3502_byte) = rej.t3502_value {
             self.t3502_value = Some(GprsTimer3::from_byte(t3502_byte));
         }
+        if !protected {
+            let raw_cause = plain.get(3).copied().unwrap_or(0);
+            if let Some(outs) = self.handle_unprotected_reject(raw_cause, cause, false) {
+                return outs;
+            }
+        }
         // A REGISTRATION REJECT may carry the rejected NSSAI too
         // (TS 24.501 §8.2.7). Storing it matters most here: the registration
         // that failed is the one whose requested NSSAI should not be repeated.
@@ -2945,33 +3347,58 @@ impl MmOrchestrator {
         }
 
         match cause {
+            // TS 24.501 §5.5.1.2.5, §5.5.1.3.5 #3, #6, #7: 5U3, the 5G-GUTI,
+            // the last visited registered TAI, the TAI list and the ngKSI
+            // deleted, the USIM invalid for 5GS services, the list of
+            // equivalent PLMNs deleted, and 5GMM-DEREGISTERED.NO-SUPI, the
+            // substate of a UE whose USIM is considered invalid
+            // (§5.1.3.2.1.3.6, #685). Before, it entered the primary
+            // 5GMM-DEREGISTERED and kept the last visited registered TAI and the
+            // equivalent PLMNs.
             MmCause::IllegalUe | MmCause::IllegalMe | MmCause::FiveGsServicesNotAllowed => {
-                // 5U3, delete 5G-GUTI/TAI list/ngKSI, USIM invalid, no retry
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                self.delete_registration_context();
+                self.delete_registration_area_context();
                 self.usim_invalid = true;
-                self.state.switch_mm_state(MmSubState::Deregistered);
-                vec![MmOutput::RegistrationFailed(cause)]
+                // §5.5.1.2.5: an integrity checked one sets the §5.3.20.2 event
+                // counter to its maximum, so T3247 cannot revalidate the USIM.
+                if protected {
+                    self.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
+                }
+                self.persist_state();
+                let mut outs: Vec<MmOutput> = self.delete_equivalent_plmns().into_iter().collect();
+                self.state.switch_mm_state(MmSubState::DeregisteredNoSupi);
+                outs.push(MmOutput::RegistrationFailed(cause));
+                outs
             }
+            // #11: also the last visited registered TAI and the list of
+            // equivalent PLMNs (§5.5.1.2.5, #685).
             MmCause::PlmnNotAllowed => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                self.delete_registration_context();
+                self.delete_registration_area_context();
+                let mut outs: Vec<MmOutput> = self.delete_equivalent_plmns().into_iter().collect();
                 self.forbidden_plmns.push(self.identity.plmn_bcd);
                 self.registration_attempt_counter = 0;
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
-                vec![
+                outs.extend([
                     MmOutput::PlmnSearchNeeded,
                     MmOutput::RegistrationFailed(cause),
-                ]
+                ]);
+                outs
             }
+            // #12, #13 and #15 (initial registration) forbid "the current TAI":
+            // the serving cell's, as for an update (#667) and a SERVICE REJECT.
+            // Before, `current_tai`, the first TAI of the stored list, which an
+            // initial registration may not have, so no TA was forbidden (#685).
+            // The last visited registered TAI goes too (§5.5.1.2.5).
             MmCause::TrackingAreaNotAllowed => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                self.delete_registration_context();
-                if let Some(tai) = self.current_tai {
+                let current = self.current_tai_for_reject();
+                self.delete_registration_area_context();
+                if let Some(tai) = current {
                     Self::add_forbidden_tai(&mut self.forbidden_tais_service, tai);
                 }
                 self.registration_attempt_counter = 0;
@@ -2985,23 +3412,59 @@ impl MmOrchestrator {
             MmCause::RoamingNotAllowedInTa => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                self.delete_registration_context();
-                if let Some(tai) = self.current_tai {
+                let current = self.current_tai_for_reject();
+                self.delete_registration_area_context();
+                let mut outs: Vec<MmOutput> = self.delete_equivalent_plmns().into_iter().collect();
+                if let Some(tai) = current {
                     Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
                 }
                 self.registration_attempt_counter = 0;
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
-                vec![
+                outs.extend([
                     self.forbidden_tais_output(),
                     MmOutput::PlmnSearchNeeded,
                     MmOutput::RegistrationFailed(cause),
+                ]);
+                outs
+            }
+            // TS 24.501 §5.5.1.3.5 #15: a mobility or periodic registration
+            // update rejected so leaves the UE registered (#667): 5U3, the
+            // attempt counter reset, the current TAI on the "5GS forbidden
+            // tracking areas for roaming" list and out of the stored TAI list,
+            // and 5GMM-REGISTERED.LIMITED-SERVICE, from which the UE looks for a
+            // suitable cell in another TA. The REGISTRATION REJECT's forbidden
+            // TAI IE is not decoded, so the current TAI is always stored. It is
+            // the serving cell's, as for a SERVICE REJECT #15. The 5G-GUTI and
+            // the security contexts stay: the UE does not leave
+            // 5GMM-REGISTERED (§4.4.2.1.1 g)). Before, it entered
+            // 5GMM-DEREGISTERED.LIMITED-SERVICE, as for an initial registration.
+            MmCause::NoSuitableCellsInTa if self.pending_is_registration_update() => {
+                self.state
+                    .switch_update_status(UpdateStatus::RoamingNotAllowed);
+                if let Some(tai) = self.current_tai_for_reject() {
+                    Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    self.remove_tai_from_tai_list(&tai);
+                }
+                self.registration_attempt_counter = 0;
+                self.state
+                    .switch_mm_state(MmSubState::RegisteredLimitedService);
+                vec![
+                    self.forbidden_tais_output(),
+                    MmOutput::RegistrationFailed(cause),
                 ]
             }
+            // §5.5.1.2.5 #15: 5U3, the last visited registered TAI, the TAI
+            // list, and (a single-access UE) the 5G-GUTI and the ngKSI deleted,
+            // the current TAI forbidden for roaming, the attempt counter reset,
+            // 5GMM-DEREGISTERED.LIMITED-SERVICE (#685). Before, nothing was
+            // deleted.
             MmCause::NoSuitableCellsInTa => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                if let Some(tai) = self.current_tai {
+                let current = self.current_tai_for_reject();
+                self.delete_registration_area_context();
+                if let Some(tai) = current {
                     Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
                 }
                 self.registration_attempt_counter = 0;
@@ -3044,12 +3507,79 @@ impl MmOrchestrator {
                 self.state.switch_mm_state(MmSubState::Deregistered);
                 vec![MmOutput::RegistrationFailed(cause)]
             }
-            MmCause::NoNetworkSlicesAvailable => {
-                // #62: delete the allowed NSSAI, limited service
-                self.allowed_nssai = None;
+            // §5.5.1.3.5 #62: the update is aborted, 5U2 NOT UPDATED,
+            // 5GMM-REGISTERED.ATTEMPTING-REGISTRATION-UPDATE, the attempt
+            // counter reset (#667). The allowed NSSAI stays: with an S-NSSAI of
+            // it not rejected, the UE may start a new update requesting it. The
+            // rejected NSSAI was stored above. Before, the UE deleted its allowed
+            // NSSAI and entered 5GMM-DEREGISTERED.LIMITED-SERVICE.
+            //
+            // Sub-case 2) i): with every S-NSSAI of the allowed and the
+            // configured NSSAI rejected, one of them for the current
+            // registration area, an integrity protected reject forbids the
+            // registration area's TAIs for roaming (the current TAI alone when
+            // the reject came from outside it) and the UE enters
+            // 5GMM-REGISTERED.LIMITED-SERVICE to look for a cell in another TA.
+            // An unprotected reject does not get here: §5.3.20.2 8) takes it
+            // first (`handle_unprotected_reject`). The check keeps the arm
+            // right on its own.
+            MmCause::NoNetworkSlicesAvailable if self.pending_is_registration_update() => {
+                self.state.switch_update_status(UpdateStatus::NotUpdated);
                 self.registration_attempt_counter = 0;
+                if protected && self.every_s_nssai_rejected_one_for_the_area() {
+                    let ra = self.tai_list.as_deref().map(tai_list_entries);
+                    let forbid = match (self.current_tai_for_reject(), ra) {
+                        (Some(current), Some(ra)) if ra.contains(&current) => ra,
+                        (Some(current), _) => vec![current],
+                        (None, ra) => ra.unwrap_or_default(),
+                    };
+                    for tai in forbid {
+                        Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    }
+                    self.state
+                        .switch_mm_state(MmSubState::RegisteredLimitedService);
+                    return vec![
+                        self.forbidden_tais_output(),
+                        MmOutput::RegistrationFailed(cause),
+                    ];
+                }
                 self.state
-                    .switch_mm_state(MmSubState::DeregisteredLimitedService);
+                    .switch_mm_state(MmSubState::RegisteredAttemptingRegistrationUpdate);
+                vec![MmOutput::RegistrationFailed(cause)]
+            }
+            // §5.5.1.2.5 #62: the initial registration is aborted, 5U2 NOT
+            // UPDATED, the attempt counter reset, and
+            // 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION (or PLMN-SEARCH). The
+            // allowed NSSAI stays: with an S-NSSAI of it or of the configured
+            // NSSAI not rejected, the UE may register again requesting it. The
+            // rejected NSSAI was stored above (#685). Before, the UE deleted its
+            // allowed NSSAI and entered 5GMM-DEREGISTERED.LIMITED-SERVICE with
+            // its update status unchanged.
+            //
+            // Sub-case 2) i) (and its "neither allowed nor configured NSSAI"
+            // twin, the configured NSSAI here being the configured one): with
+            // every S-NSSAI rejected, one of them for the current registration
+            // area, an integrity protected reject forbids the current TAI for
+            // roaming and the UE enters 5GMM-DEREGISTERED.LIMITED-SERVICE to
+            // look for a cell in another TA. An unprotected reject does not get
+            // here: §5.3.20.2 8) takes it first. The check keeps the arm right
+            // on its own.
+            MmCause::NoNetworkSlicesAvailable => {
+                self.state.switch_update_status(UpdateStatus::NotUpdated);
+                self.registration_attempt_counter = 0;
+                if protected && self.every_s_nssai_rejected_one_for_the_area() {
+                    if let Some(tai) = self.current_tai_for_reject() {
+                        Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    }
+                    self.state
+                        .switch_mm_state(MmSubState::DeregisteredLimitedService);
+                    return vec![
+                        self.forbidden_tais_output(),
+                        MmOutput::RegistrationFailed(cause),
+                    ];
+                }
+                self.state
+                    .switch_mm_state(MmSubState::DeregisteredAttemptingRegistration);
                 vec![MmOutput::RegistrationFailed(cause)]
             }
             MmCause::Non3gppAccessTo5gcnNotAllowed => {
@@ -3240,6 +3770,24 @@ impl MmOrchestrator {
             }
         }
         Vec::new()
+    }
+
+    /// [`Self::delete_registration_context`], and the last visited registered
+    /// TAI with it, as the reject causes that list both ask (TS 24.501
+    /// §5.5.1.2.5 #3, #6, #7, #11, #12, #13, #15; §5.4.1.3.5, #685).
+    fn delete_registration_area_context(&mut self) {
+        self.delete_registration_context();
+        self.current_tai = None;
+    }
+
+    /// Delete the list of equivalent PLMNs, and tell main.rs when there was
+    /// one (TS 24.501 §5.5.1.2.5 #3, #6, #7, #11, #13; §5.4.1.3.5, #685).
+    fn delete_equivalent_plmns(&mut self) -> Option<MmOutput> {
+        if self.equivalent_plmns.is_empty() {
+            return None;
+        }
+        self.equivalent_plmns.clear();
+        Some(MmOutput::EquivalentPlmnsUpdated(Vec::new()))
     }
 
     /// Delete the stored registration context (5G-GUTI, TAI list, ngKSI)
@@ -3625,20 +4173,72 @@ impl MmOrchestrator {
     }
 
     /// Authentication Reject handling (TS 24.501 Section 5.4.1.3.5)
-    fn handle_authentication_reject(&mut self) -> Vec<MmOutput> {
-        warn!("Authentication Reject received: USIM considered invalid");
+    ///
+    /// The UE aborts any 5GMM procedure and stops T3510, T3516, T3517, T3519,
+    /// T3520 and T3521, deletes any stored SUCI, sets 5U3, deletes the 5G-GUTI,
+    /// the TAI list, the last visited registered TAI, the ngKSI and the list
+    /// of equivalent PLMNs, resets the attempt counter of the registration or
+    /// service request it was part of, and considers the USIM invalid. It
+    /// enters 5GMM-DEREGISTERED, in NO-SUPI, the substate of a UE whose USIM is
+    /// considered invalid (§5.1.3.2.1.3.6, #685). Before, it entered the
+    /// primary 5GMM-DEREGISTERED, and T3519, the stored SUCI, the last visited
+    /// registered TAI and the equivalent PLMNs stayed.
+    fn handle_authentication_reject(&mut self, protected: bool) -> Vec<MmOutput> {
+        // TS 24.501 §5.4.1.3.7 m): one without integrity protection while
+        // neither T3516 nor T3520 runs answers no AUTHENTICATION RESPONSE or
+        // AUTHENTICATION FAILURE of this UE, and is discarded. Before, it
+        // invalidated the USIM.
+        if !protected && !self.timers.t3516.is_running() && !self.timers.t3520.is_running() {
+            warn!(
+                "Authentication Reject without integrity protection, T3516 and T3520 not \
+                 running: discarded (TS 24.501 §5.4.1.3.7 m))"
+            );
+            return Vec::new();
+        }
+        warn!("Authentication Reject received");
+        match self.state.mm_substate() {
+            MmSubState::RegisteredInitiated => self.registration_attempt_counter = 0,
+            MmSubState::ServiceRequestInitiated => self.reset_service_request_attempts(),
+            _ => {}
+        }
         self.timers.stop(TIMER_T3510, true);
         self.timers.stop(TIMER_T3516, true);
         self.timers.stop(TIMER_T3517, true);
+        self.timers.stop(TIMER_T3519, true);
         self.timers.stop(TIMER_T3520, true);
         self.timers.stop(TIMER_T3521, true);
+        self.stored_suci = None;
         self.res_star = None;
+        if protected {
+            // §5.4.1.3.5 1): the event counters set to their maximum.
+            self.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
+        } else {
+            // §5.4.1.3.5 2) and a): T3247, and while the event counter is below
+            // its maximum, §5.3.20.2 1) a) for #3 in place of the USIM invalid.
+            self.start_t3247();
+            if self.usim_invalid_events < USIM_INVALID_EVENTS_MAX {
+                self.usim_invalid_events += 1;
+                warn!(
+                    "Authentication Reject without integrity protection: the TA is barred \
+                     until T3247 expires, the USIM stays valid (event {} of \
+                     {USIM_INVALID_EVENTS_MAX})",
+                    self.usim_invalid_events
+                );
+                let mut outs = self.bar_ta_until_t3247(true);
+                outs.push(MmOutput::AuthenticationRejected);
+                return outs;
+            }
+        }
+        warn!("USIM considered invalid for 5GS services");
         self.usim_invalid = true;
         self.state
             .switch_update_status(UpdateStatus::RoamingNotAllowed);
-        self.delete_registration_context();
-        self.state.switch_mm_state(MmSubState::Deregistered);
-        vec![MmOutput::AuthenticationRejected]
+        self.delete_registration_area_context();
+        self.persist_state();
+        let mut outs: Vec<MmOutput> = self.delete_equivalent_plmns().into_iter().collect();
+        self.state.switch_mm_state(MmSubState::DeregisteredNoSupi);
+        outs.push(MmOutput::AuthenticationRejected);
+        outs
     }
 
     /// AUTHENTICATION RESULT, the EAP result message transport procedure (TS
@@ -4601,6 +5201,11 @@ impl MmOrchestrator {
         // §5.6.1.1: "a service request procedure is rejected" resets the
         // attempt counter (#323)
         self.reset_service_request_attempts();
+        if !protected {
+            if let Some(outs) = self.handle_unprotected_reject(raw_cause, cause, true) {
+                return outs;
+            }
+        }
         // `up_down` is NOT cleared here (#313). Only the arms
         // that release the PDU sessions clear it; after any other reject the
         // user plane is still down, so uplink stays held and a new request is
@@ -4639,6 +5244,12 @@ impl MmOrchestrator {
                     self.equivalent_plmns.clear();
                 }
                 self.usim_invalid = true;
+                // As for a REGISTRATION REJECT: integrity checked, the event
+                // counter goes to its maximum.
+                if protected {
+                    self.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
+                }
+                self.persist_state();
                 // §5.6.1.5 #3/#6/#7: "shall enter the state
                 // 5GMM-DEREGISTERED.NO-SUPI" (#361 review).
                 self.state.switch_mm_state(MmSubState::DeregisteredNoSupi);
@@ -4923,6 +5534,68 @@ impl MmOrchestrator {
             cause,
             DeregistrationCause::SwitchOff | DeregistrationCause::UsimRemoval
         );
+        // Not registered and no registration in progress: there is no
+        // registration to end, so no DEREGISTRATION REQUEST is due (§5.5.2.2.1
+        // starts the procedure for a UE registered over the access). The cause
+        // still applies locally (#686): `disable-5g` enters 5GMM-NULL,
+        // `remove-sim` NO-SUPI and drops the USIM's data, a switch-off
+        // 5GMM-NULL. Reachable since the CLI accepts `disable-5g` and
+        // `remove-sim` from 5GMM-DEREGISTERED; before, a request went out from
+        // any state.
+        if !self.state.is_registered() && !self.timers.t3510.is_running() {
+            info!(
+                "De-registration ({cause}) from {}: no registration to end, applied locally",
+                self.state.mm_substate()
+            );
+            if cause == DeregistrationCause::ExplicitDeregistration {
+                return Vec::new();
+            }
+            // 5GS services disabled stay disabled: a USIM removed in 5GMM-NULL
+            // leaves the UE there, with the USIM unavailable.
+            let was_null = self.state.mm_substate() == MmSubState::Null;
+            self.dereg_cause = Some(cause);
+            self.end_deregistration();
+            if was_null {
+                self.state.switch_mm_state(MmSubState::Null);
+            }
+            return if cause == DeregistrationCause::UsimRemoval {
+                self.forget_removed_usim().into_iter().collect()
+            } else {
+                Vec::new()
+            };
+        }
+        // A registration in progress (T3510 running) meets the de-registration
+        // (#695):
+        // - an initial registration is aborted, and the de-registration is
+        //   performed (TS 24.501 §5.5.1.2.7 f));
+        // - a mobility or periodic update is aborted for a switch-off or a USIM
+        //   removal (§5.5.1.3.7 l)); for any other cause "the UE initiated
+        //   de-registration procedure shall be initiated after successful
+        //   completion of the registration procedure for mobility and periodic
+        //   registration update", as a TAI change does it (#610).
+        // Both clauses have the request carry the REGISTRATION REQUEST's
+        // identity: the 5G-GUTI, else the SUCI, which §5.5.2.2.1 b) reuses
+        // while T3519 runs ([`Self::deregistration_identity`], #687).
+        // Before, T3510 ran on: its expiry moved the UE out of 5GMM-NULL,
+        // NO-SUPI or DEREGISTERED-INITIATED, into 5GMM-REGISTERED for an update,
+        // and the retry it scheduled registered the switched-off UE again.
+        if self.timers.t3510.is_running() {
+            if self.pending_is_registration_update() && !switch_off {
+                self.deregistration_after_update = Some((cause, self.pending_reg_type));
+                info!(
+                    "De-registration ({cause}) deferred until the {:?} in progress completes \
+                     (TS 24.501 §5.5.1.3.7 l))",
+                    self.pending_reg_type
+                );
+                return Vec::new();
+            }
+            self.timers.stop(TIMER_T3510, true);
+            info!(
+                "{:?} in progress aborted for the de-registration ({cause}) (TS 24.501 \
+                 §5.5.1.2.7 f), §5.5.1.3.7 l))",
+                self.pending_reg_type
+            );
+        }
         self.dereg_cause = Some(cause);
         // It replaces one a TAI change left to re-initiate (#610).
         self.deregistration_after_update = None;
@@ -4935,14 +5608,7 @@ impl MmOrchestrator {
                 NasSwitchOff::NormalDeRegistration
             },
         );
-        let mobile_identity = if let Some(ref guti) = self.stored_guti {
-            guti.clone()
-        } else {
-            // §5.5.2.2.2: store the SUCI and arm T3519 under the same rule.
-            let suci = self.identity.suci.clone();
-            self.store_suci_and_arm_t3519(suci.clone());
-            Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci)
-        };
+        let mobile_identity = self.deregistration_identity(cause);
         let req = DeregistrationRequestUeOriginating::new(
             dereg_type,
             self.sec.nas_ksi(),
@@ -4978,7 +5644,40 @@ impl MmOrchestrator {
             // #637).
             self.end_deregistration();
         }
-        vec![MmOutput::SendNasPdu(pdu)]
+        let mut outs = vec![MmOutput::SendNasPdu(pdu)];
+        if cause == DeregistrationCause::UsimRemoval {
+            // After the request: it identifies the UE with the removed USIM's
+            // 5G-GUTI, under its security context (#686).
+            outs.extend(self.forget_removed_usim());
+        }
+        outs
+    }
+
+    /// The 5GS mobile identity of a DEREGISTRATION REQUEST for `cause`, by
+    /// TS 24.501 §5.5.2.2.1 (#687): the valid 5G-GUTI; without one, the SUCI:
+    /// - a) T3519 not running and the de-registration not due to USIM
+    ///   removal: a fresh SUCI, stored, with T3519 started;
+    /// - b) T3519 running: the stored SUCI, with T3519 left running;
+    ///
+    /// and with neither a 5G-GUTI nor a valid SUCI, the PEI (here the
+    /// IMEISV, TS 23.003 §6.4): a USIM removal with T3519 not running, or a
+    /// UE without a valid USIM, such as one registered for emergency services
+    /// with the PEI (NOTE 2). Before, every cause sent `identity.suci`, stored
+    /// it and restarted T3519, whether or not T3519 ran (and the comment
+    /// cited §5.5.2.2.2).
+    fn deregistration_identity(&mut self, cause: DeregistrationCause) -> Ie5gsMobileIdentity {
+        if let Some(ref guti) = self.stored_guti {
+            return guti.clone();
+        }
+        if let Some(suci) = self.stored_suci_while_t3519_running() {
+            return Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci);
+        }
+        if cause != DeregistrationCause::UsimRemoval && !self.usim_invalid {
+            let suci = self.identity.suci.clone();
+            self.store_suci_and_arm_t3519(suci.clone());
+            return Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci);
+        }
+        build_imeisv_identity(&self.identity.imei_sv)
     }
 
     /// Protect a DEREGISTRATION REQUEST (UE originating) for sending now (#600).
@@ -5043,6 +5742,14 @@ impl MmOrchestrator {
         self.clear_user_plane_state();
         self.timers.stop(TIMER_T3521, true);
         self.timers.stop(TIMER_T3512, true);
+        // The de-registration leaves no registration to retry: T3511 and T3502
+        // restart it only "if still required" (TS 24.501 Table 10.2.1). Left
+        // running after a failed registration or update, their expiry sent a
+        // REGISTRATION REQUEST from the state the de-registration left (#695).
+        // T3346 keeps running (a switched-off UE restarts it with the time left
+        // when switched on, §5.3.9), but registers only where it deferred one.
+        self.timers.stop(TIMER_T3511, true);
+        self.timers.stop(TIMER_T3502, true);
         self.dereg_pdu = None;
         // §4.4.2.1.1 g): leaving 5GMM-REGISTERED deletes any partial native
         // context (#637). The context in use stays for the next registration.
@@ -5088,6 +5795,48 @@ impl MmOrchestrator {
             }
             _ => None,
         }
+    }
+
+    /// The USIM is gone (#686), and what belongs to it goes with it:
+    /// - the 5GMM parameters TS 24.501 Annex C.1 keeps on the USIM, or in the
+    ///   ME "together with the SUPI from the USIM": the 5G-GUTI, the last
+    ///   visited registered TAI (and the TAI list it came from), the 5G NAS
+    ///   security contexts with KAUSF and KSEAF (the partial native one too).
+    ///   They are written to the state file first, when one is configured,
+    ///   with the SUPI that binds them, so the same USIM finds them again and
+    ///   another one deletes them ([`Self::from_config`]);
+    /// - the SUCI stored with T3519 (§5.4.3.3), concealed from its SUPI;
+    /// - the equivalent PLMNs (§5.3.14, "delete the stored list if the USIM is
+    ///   removed") and the 5GS forbidden tracking areas (§5.3.13 a)).
+    ///
+    /// With no GUTI and no security context left, a later `persist_state`
+    /// writes nothing over the stored copy. Before, all of it stayed in memory,
+    /// and the shutdown `persist_state` wrote the GUTI and keys to a file any
+    /// USIM would restore; only the emergency registration of #625 avoided
+    /// using them.
+    fn forget_removed_usim(&mut self) -> Option<MmOutput> {
+        // TS 24.501 §5.3.20.2: the event counter is zeroed on USIM removal,
+        // before the state file is written. T3247 stops so that its expiry
+        // cannot make the missing USIM "valid" again. Its TAIs are cleared
+        // with the forbidden lists below.
+        self.usim_invalid_events = 0;
+        self.unprotected_reject_tais.clear();
+        self.timers.stop(TIMER_T3247, true);
+        self.persist_state();
+        self.stored_guti = None;
+        self.tai_list = None;
+        self.current_tai = None;
+        self.sec.reset();
+        self.partial_native = None;
+        self.timers.stop(TIMER_T3519, true);
+        self.stored_suci = None;
+        self.forbidden_tais_roaming.clear();
+        self.forbidden_tais_service.clear();
+        info!(
+            "USIM removed: its 5G-GUTI, TAI list and 5G NAS security context dropped \
+             (TS 24.501 Annex C.1)"
+        );
+        self.delete_equivalent_plmns()
     }
 
     /// TS 24.501 §5.5.2.2.6 a): a lower-layer failure or a release of the N1
@@ -5138,7 +5887,7 @@ impl MmOrchestrator {
         // Drive the TS 24.501 §5.5.2.3.2 receive-side procedure with the current
         // registration state.
         let rm_state = self.state.rm_state();
-        let mut proc = DeregistrationProcedure::new();
+        let proc = DeregistrationProcedure::new();
         let result = match proc.receive_deregistration_request(&msg, rm_state) {
             Ok(r) => r,
             Err(e) => {
@@ -5227,7 +5976,6 @@ impl MmOrchestrator {
                  the UE's own: no initial registration (TS 24.501 §5.5.2.2.6 d))"
             );
         } else if result.re_registration_required {
-            let _ = proc.perform_local_deregistration();
             self.delete_registration_context();
             self.state
                 .switch_mm_state(MmSubState::DeregisteredNormalService);
@@ -5595,10 +6343,10 @@ impl MmOrchestrator {
 
         match msg_type {
             MmMessageType::AuthenticationRequest => self.handle_authentication_request(&plain),
-            MmMessageType::AuthenticationReject => self.handle_authentication_reject(),
+            MmMessageType::AuthenticationReject => self.handle_authentication_reject(protected),
             MmMessageType::AuthenticationResult => self.handle_authentication_result(&plain),
             MmMessageType::RegistrationAccept => self.handle_registration_accept(&plain),
-            MmMessageType::RegistrationReject => self.handle_registration_reject(&plain),
+            MmMessageType::RegistrationReject => self.handle_registration_reject(&plain, protected),
             MmMessageType::ServiceAccept => self.handle_service_accept(&plain),
             MmMessageType::ServiceReject => self.handle_service_reject(&plain, protected),
             MmMessageType::DeregistrationAcceptUeOriginating => self.handle_deregistration_accept(),
@@ -6436,10 +7184,14 @@ mod tests {
         orch.handle_downlink(&protect_downlink(&orch, &rej, 2));
 
         assert!(orch.stored_guti().is_none(), "in-memory GUTI is gone");
+        // The file now keeps only the §5.3.20.2 event counter (at its maximum,
+        // the reject being integrity protected).
+        let stored = UeStateSnapshot::load(&path).unwrap().unwrap();
         assert!(
-            !path.exists(),
+            stored.guti.is_none() && stored.security.is_none(),
             "the stored copy must go with it, or a restart presents a stale 5G-GUTI"
         );
+        assert_eq!(stored.usim_invalid_events, USIM_INVALID_EVENTS_MAX);
         // And a fresh start really does fall back to SUCI.
         let mut restarted = MmOrchestrator::from_config(test_identity(), &config);
         let (identity_type, _, _) = registration_identity(&mut restarted);
@@ -6472,6 +7224,244 @@ mod tests {
         assert_eq!(restarted.security_context().downlink_count(), &downlink);
 
         UeStateSnapshot::remove(&path).unwrap();
+    }
+
+    /// The same subscriber with another USIM's SUPI (#686).
+    fn other_usim_identity() -> MmUeIdentity {
+        MmUeIdentity {
+            supi: "999700000000002".to_string(),
+            ..test_identity()
+        }
+    }
+
+    /// #686, TS 24.501 Annex C.1: a USIM removal takes what belongs to the
+    /// USIM with it. The UE keeps no 5G-GUTI, TAI, NAS security context,
+    /// stored SUCI, equivalent PLMNs or forbidden TAs, and main.rs is told the
+    /// equivalent PLMNs are gone. The parameters are stored once, bound to the
+    /// removed USIM's SUPI, and nothing later writes over them: the same USIM
+    /// finds them again, another one does not.
+    ///
+    /// REVERT-VERIFIED: without `forget_removed_usim` this fails at "no
+    /// 5G-GUTI left"; without the SUPI check in `from_config`, at "another
+    /// USIM restores nothing".
+    #[test]
+    fn a_usim_removal_leaves_nothing_of_the_usim_to_use_or_persist_686() {
+        let (config, path) = state_file_config("usim-removal");
+        let mut orch = registered_idle_updated();
+        orch.state_file = Some(path.clone());
+        orch.equivalent_plmns = vec![[0x99, 0xF9, 0x08]];
+        orch.forbidden_tais_roaming.push(TAI_NOT_IN_LIST);
+        orch.forbidden_tais_service.push(TAI_NOT_IN_LIST);
+        orch.store_suci_and_arm_t3519(orch.identity.suci.clone());
+        let guti = orch
+            .stored_guti()
+            .cloned()
+            .expect("the Accept assigned a 5G-GUTI");
+
+        let outs = orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
+
+        let pdu = first_sent_pdu(&outs);
+        assert_ne!(pdu[1], 0x00, "the request still goes protected");
+        assert_eq!(orch.state().mm_substate(), MmSubState::DeregisteredNoSupi);
+        assert!(orch.stored_guti().is_none(), "no 5G-GUTI left");
+        assert!(
+            outs.iter()
+                .any(|o| matches!(o, MmOutput::EquivalentPlmnsUpdated(l) if l.is_empty())),
+            "main.rs is told the equivalent PLMNs are gone: {outs:?}"
+        );
+        assert!(
+            orch.tai_list.is_none() && orch.current_tai.is_none(),
+            "no TAI left"
+        );
+        assert!(
+            !orch.security_context().is_active(),
+            "no security context left"
+        );
+        assert_eq!(
+            orch.security_context().ng_ksi(),
+            NasKeySetIdentifier::NO_KEY_AVAILABLE,
+            "no ngKSI left"
+        );
+        assert!(orch.stored_suci.is_none(), "no stored SUCI left");
+        assert_eq!(
+            orch.timers.is_running(TIMER_T3519),
+            Some(false),
+            "T3519 stopped"
+        );
+        assert!(
+            orch.equivalent_plmns().is_empty(),
+            "no equivalent PLMNs left"
+        );
+        assert!(
+            orch.forbidden_tais_roaming.is_empty() && orch.forbidden_tais_service.is_empty(),
+            "no forbidden TAs left"
+        );
+        assert!(orch.state_snapshot().is_empty(), "nothing left to persist");
+
+        // Stored once, with the SUPI that binds it; the shutdown
+        // `persist_state` writes nothing over it.
+        let stored = UeStateSnapshot::load(&path)
+            .unwrap()
+            .expect("stored on removal");
+        assert_eq!(stored.supi.as_deref(), Some(test_identity().supi.as_str()));
+        assert_eq!(stored.guti.as_deref(), Some(guti.data.as_slice()));
+        orch.persist_state();
+        assert_eq!(UeStateSnapshot::load(&path).unwrap(), Some(stored));
+
+        // Another USIM finds nothing, and the file is deleted.
+        let other = MmOrchestrator::from_config(other_usim_identity(), &config);
+        assert!(
+            other.stored_guti().is_none(),
+            "another USIM restores nothing"
+        );
+        assert!(!other.security_context().is_active());
+        assert!(!path.exists(), "and the parameters are deleted (Annex C.1)");
+    }
+
+    /// #686, TS 24.501 Annex C.1: stored parameters are used only with the
+    /// USIM whose SUPI they were stored with. A file written before #686 has
+    /// no SUPI, and matches none.
+    ///
+    /// REVERT-VERIFIED: without the SUPI check in `from_config` this fails at
+    /// "another USIM".
+    #[test]
+    fn stored_parameters_are_restored_only_for_their_usim_686() {
+        let (config, path) = state_file_config("supi-bound");
+        let mut orch = registered_idle_updated();
+        orch.state_file = Some(path.clone());
+        orch.persist_state();
+        let stored = UeStateSnapshot::load(&path).unwrap().unwrap();
+        assert_eq!(stored.supi.as_deref(), Some(test_identity().supi.as_str()));
+
+        let same = MmOrchestrator::from_config(test_identity(), &config);
+        assert!(same.stored_guti().is_some(), "the same USIM restores them");
+        assert!(same.security_context().is_active());
+
+        for (what, snapshot, identity) in [
+            ("another USIM", stored.clone(), other_usim_identity()),
+            (
+                "a file with no SUPI",
+                UeStateSnapshot {
+                    supi: None,
+                    ..stored.clone()
+                },
+                test_identity(),
+            ),
+        ] {
+            snapshot.store(&path).unwrap();
+            let restarted = MmOrchestrator::from_config(identity, &config);
+            assert!(restarted.stored_guti().is_none(), "{what}: no 5G-GUTI");
+            assert!(!restarted.security_context().is_active(), "{what}: no keys");
+            assert!(!path.exists(), "{what}: deleted");
+        }
+    }
+
+    /// #686, TS 24.501 §5.1.3.2.1.2.1: `enable_5gs_services` leaves 5GMM-NULL
+    /// for the 5GMM-DEREGISTERED substate §5.1.3.2.1.3 chooses, from where a
+    /// cell change registers. Before, nothing left 5GMM-NULL. Outside it,
+    /// it does nothing.
+    ///
+    /// REVERT-VERIFIED: with `enable_5gs_services` returning before the state
+    /// change this fails at "a cell: NORMAL-SERVICE"; with the substate fixed
+    /// at NORMAL-SERVICE, at "no cell yet".
+    #[test]
+    fn enabling_5gs_services_leaves_5gmm_null_686() {
+        let switched_off = || {
+            let mut orch = registered_idle_updated();
+            orch.start_deregistration_for(DeregistrationCause::SwitchOff);
+            assert_eq!(orch.state().mm_substate(), MmSubState::Null);
+            assert!(!orch.initial_registration_on_cell_change(), "precondition");
+            orch
+        };
+        type Setup = fn(&mut MmOrchestrator);
+        let cases: [(&str, Setup, MmSubState); 4] = [
+            (
+                "a cell: NORMAL-SERVICE",
+                |o| o.set_serving_tai(TAI_IN_LIST),
+                MmSubState::DeregisteredNormalService,
+            ),
+            (
+                "no cell yet: PLMN-SEARCH",
+                |o| o.serving_tai = None,
+                MmSubState::DeregisteredPlmnSearch,
+            ),
+            (
+                "a forbidden TA: LIMITED-SERVICE",
+                |o| {
+                    o.set_serving_tai(TAI_NOT_IN_LIST);
+                    o.forbidden_tais_roaming.push(TAI_NOT_IN_LIST);
+                },
+                MmSubState::DeregisteredLimitedService,
+            ),
+            (
+                "no valid USIM: NO-SUPI",
+                |o| {
+                    o.set_serving_tai(TAI_IN_LIST);
+                    o.usim_invalid = true;
+                },
+                MmSubState::DeregisteredNoSupi,
+            ),
+        ];
+        for (what, setup, expected) in cases {
+            let mut orch = switched_off();
+            setup(&mut orch);
+            assert!(orch.enable_5gs_services(), "{what}: enabled");
+            assert_eq!(orch.state().mm_substate(), expected, "{what}");
+            assert!(
+                !orch.enable_5gs_services(),
+                "{what}: a second call does nothing"
+            );
+            assert_eq!(orch.state().mm_substate(), expected, "{what}: unchanged");
+        }
+
+        let mut orch = switched_off();
+        orch.set_serving_tai(TAI_IN_LIST);
+        orch.enable_5gs_services();
+        assert!(
+            orch.initial_registration_on_cell_change(),
+            "a cell change registers again"
+        );
+        let outs = orch.start_registration(RegistrationType::InitialRegistration);
+        first_sent_pdu(&outs);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredInitiated,
+            "and the REGISTRATION REQUEST goes"
+        );
+
+        // §5.3.9: a T3346 that survived the switch-off holds the
+        // registration back, and its expiry sends it.
+        let mut orch = switched_off();
+        orch.set_serving_tai(TAI_IN_LIST);
+        orch.timers.start(TIMER_T3346, true);
+        orch.enable_5gs_services();
+        assert!(
+            orch.start_registration(RegistrationType::InitialRegistration)
+                .is_empty(),
+            "T3346 running: deferred"
+        );
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredAttemptingRegistration
+        );
+        orch.timers.stop(TIMER_T3346, true);
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3346, true, 1));
+        first_sent_pdu(&outs);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredInitiated,
+            "T3346 expiry: the REGISTRATION REQUEST goes"
+        );
+
+        let mut registered = registered_idle_updated();
+        assert!(
+            !registered.enable_5gs_services(),
+            "registered: nothing to do"
+        );
+        assert_eq!(
+            registered.state().mm_substate(),
+            MmSubState::RegisteredNormalService
+        );
     }
 
     /// Build a valid AUTN for the test credentials with the given SQN and AMF
@@ -6693,7 +7683,12 @@ mod tests {
     /// Protect a downlink plain message the way the core does
     /// (cipher, then MAC over SQN || ciphered payload).
     fn protect_downlink(orch: &MmOrchestrator, plain: &[u8], sqn: u8) -> Vec<u8> {
-        let sec = orch.security_context();
+        protect_downlink_under(orch.security_context(), plain, sqn)
+    }
+
+    /// [`protect_downlink`] under `sec`: a context the UE no longer holds, as
+    /// after a USIM removal (#686), the network still does.
+    fn protect_downlink_under(sec: &NasSecurityContext, plain: &[u8], sqn: u8) -> Vec<u8> {
         let count = sec.estimate_downlink_count(sqn);
         let mut payload = plain.to_vec();
         nas_cipher(
@@ -6932,12 +7927,16 @@ mod tests {
     #[test]
     fn test_registration_reject_cause_3_terminal() {
         let mut orch = new_orch();
+        // The §5.3.20.2 event counter at its maximum: a reject without
+        // integrity protection is handled as a protected one.
+        orch.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
         orch.start_registration(RegistrationType::InitialRegistration);
         let pdu = build_registration_reject_pdu(MmCause::IllegalUe, None);
         let outs = orch.handle_downlink(&pdu);
         assert_eq!(outs, vec![MmOutput::RegistrationFailed(MmCause::IllegalUe)]);
         assert!(orch.is_usim_invalid());
-        assert_eq!(orch.state().mm_substate(), MmSubState::Deregistered);
+        // #685: the USIM considered invalid: NO-SUPI (§5.1.3.2.1.3.6)
+        assert_eq!(orch.state().mm_substate(), MmSubState::DeregisteredNoSupi);
         assert_eq!(
             orch.state().update_status(),
             UpdateStatus::RoamingNotAllowed
@@ -6952,6 +7951,9 @@ mod tests {
     #[test]
     fn test_registration_reject_cause_11_forbidden_plmn() {
         let mut orch = new_orch();
+        // Roaming: outside the HPLMN #11 forbids the PLMN even without
+        // integrity protection (§5.3.20.2 4)).
+        orch.set_serving_tai(VISITED_TAI);
         orch.start_registration(RegistrationType::InitialRegistration);
         let pdu = build_registration_reject_pdu(MmCause::PlmnNotAllowed, None);
         let outs = orch.handle_downlink(&pdu);
@@ -6999,6 +8001,9 @@ mod tests {
         // 4.4.4.2: cause #11 (PLMN not allowed) is not in the excluded set, so a
         // plain REGISTRATION REJECT carrying it is still processed.
         let mut orch = new_orch();
+        // Roaming: outside the HPLMN #11 forbids the PLMN even without
+        // integrity protection (§5.3.20.2 4)).
+        orch.set_serving_tai(VISITED_TAI);
         orch.start_registration(RegistrationType::InitialRegistration);
         let pdu = build_registration_reject_pdu(MmCause::PlmnNotAllowed, None);
         assert_eq!(pdu[3], 11);
@@ -7360,21 +8365,240 @@ mod tests {
             .is_empty());
     }
 
+    /// **#685**, TS 24.501 §5.5.1.2.5: an initial registration rejected with
+    /// #3, #6, #7, #11, #12, #13 or #15 deletes what its clause lists, and
+    /// #12, #13 and #15 forbid the current TAI, the serving cell's:
+    /// - all: the 5G-GUTI, the TAI list, the ngKSI and the last visited
+    ///   registered TAI;
+    /// - #3, #6, #7, #11, #13: the list of equivalent PLMNs too;
+    /// - #3, #6, #7: 5GMM-DEREGISTERED.NO-SUPI, the USIM being invalid
+    ///   (§5.1.3.2.1.3.6).
+    ///
+    /// The UE camps on TAI_NOT_IN_LIST; the first TAI of its stored list,
+    /// TAI_IN_LIST, is not the current one. Before, #12, #13 and #15 forbade
+    /// TAI_IN_LIST, #15 deleted nothing, none deleted the last visited
+    /// registered TAI, #3/#6/#7 entered the primary 5GMM-DEREGISTERED, and the
+    /// equivalent PLMNs stayed.
+    ///
+    /// REVERT-VERIFIED: with the forbidden TAI taken from `current_tai` again,
+    /// this fails at "the serving cell's TAI forbidden"; with
+    /// `delete_registration_context` in place of
+    /// `delete_registration_area_context`, at "the last visited registered
+    /// TAI"; without `delete_equivalent_plmns`, at "the equivalent PLMNs"; with
+    /// #3/#6/#7 entering 5GMM-DEREGISTERED again, at "the substate".
     #[test]
-    fn test_registration_reject_cause_62_deletes_allowed_nssai() {
-        let mut orch = establish_security_context();
-        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
-        orch.handle_downlink(&acc);
-        assert!(orch.allowed_nssai().is_some());
+    fn an_initial_registration_reject_deletes_what_its_clause_lists_685() {
+        const EPLMN: [u8; 3] = [0x99, 0xF9, 0x08];
+        let roaming = |o: &MmOrchestrator| o.forbidden_tais_roaming().to_vec();
+        let service = |o: &MmOrchestrator| o.forbidden_tais_service().to_vec();
+        type Forbidden = Option<fn(&MmOrchestrator) -> Vec<[u8; 6]>>;
+        let cases: [(MmCause, MmSubState, bool, Forbidden); 7] = [
+            (
+                MmCause::IllegalUe,
+                MmSubState::DeregisteredNoSupi,
+                true,
+                None,
+            ),
+            (
+                MmCause::IllegalMe,
+                MmSubState::DeregisteredNoSupi,
+                true,
+                None,
+            ),
+            (
+                MmCause::FiveGsServicesNotAllowed,
+                MmSubState::DeregisteredNoSupi,
+                true,
+                None,
+            ),
+            (
+                MmCause::PlmnNotAllowed,
+                MmSubState::DeregisteredPlmnSearch,
+                true,
+                None,
+            ),
+            (
+                MmCause::TrackingAreaNotAllowed,
+                MmSubState::DeregisteredLimitedService,
+                false,
+                Some(service),
+            ),
+            (
+                MmCause::RoamingNotAllowedInTa,
+                MmSubState::DeregisteredPlmnSearch,
+                true,
+                Some(roaming),
+            ),
+            (
+                MmCause::NoSuitableCellsInTa,
+                MmSubState::DeregisteredLimitedService,
+                false,
+                Some(roaming),
+            ),
+        ];
+        for (cause, state, eplmns_deleted, forbidden) in cases {
+            let what = format!("#{}", cause as u8);
+            let mut orch = establish_security_context();
+            let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+            orch.handle_downlink(&acc);
+            orch.equivalent_plmns = vec![EPLMN];
+            orch.set_serving_tai(TAI_NOT_IN_LIST);
+            assert!(orch.stored_guti.is_some(), "{what}: precondition");
+            assert_eq!(orch.current_tai, Some(TAI_IN_LIST), "{what}: precondition");
+            assert_eq!(
+                orch.pending_reg_type,
+                RegistrationType::InitialRegistration,
+                "{what}: precondition"
+            );
 
-        let pdu = build_registration_reject_pdu(MmCause::NoNetworkSlicesAvailable, None);
-        let protected = protect_downlink(&orch, &pdu, 2);
-        orch.handle_downlink(&protected);
-        assert!(orch.allowed_nssai().is_none());
+            let rej = protect_downlink(&orch, &build_registration_reject_pdu(cause, None), 2);
+            let outs = orch.handle_downlink(&rej);
+            assert!(
+                outs.contains(&MmOutput::RegistrationFailed(cause)),
+                "{what}: {outs:?}"
+            );
+            assert_eq!(orch.state().mm_substate(), state, "{what}: the substate");
+            assert_eq!(
+                orch.state().update_status(),
+                UpdateStatus::RoamingNotAllowed,
+                "{what}"
+            );
+            assert!(orch.stored_guti.is_none(), "{what}: the 5G-GUTI");
+            assert!(orch.tai_list.is_none(), "{what}: the TAI list");
+            assert!(!orch.security_context().is_active(), "{what}: the ngKSI");
+            assert_eq!(
+                orch.current_tai, None,
+                "{what}: the last visited registered TAI"
+            );
+            assert_eq!(
+                orch.equivalent_plmns.is_empty(),
+                eplmns_deleted,
+                "{what}: the equivalent PLMNs"
+            );
+            assert_eq!(
+                outs.contains(&MmOutput::EquivalentPlmnsUpdated(Vec::new())),
+                eplmns_deleted,
+                "{what}: main.rs told: {outs:?}"
+            );
+            if let Some(list) = forbidden {
+                assert_eq!(
+                    list(&orch),
+                    vec![TAI_NOT_IN_LIST],
+                    "{what}: the serving cell's TAI forbidden"
+                );
+            }
+        }
+    }
+
+    /// **#685**, TS 24.501 §5.5.1.2.5 #15: an initial registration with no TAI
+    /// list stored, rejected with #15, forbids the serving cell's TAI. Before,
+    /// it forbade `current_tai`, which was `None`: no TA was forbidden, and
+    /// cell selection could pick the same TA again.
+    ///
+    /// REVERT-VERIFIED: with the forbidden TAI taken from `current_tai` again,
+    /// this fails at "forbidden".
+    #[test]
+    fn a_cause_15_reject_without_a_tai_list_forbids_the_serving_tai_685() {
+        let mut orch = new_orch();
+        orch.set_serving_tai(TAI_NOT_IN_LIST);
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let outs = orch.handle_downlink(&build_registration_reject_pdu(
+            MmCause::NoSuitableCellsInTa,
+            None,
+        ));
+        assert_eq!(
+            orch.forbidden_tais_roaming(),
+            &[TAI_NOT_IN_LIST],
+            "forbidden: {outs:?}"
+        );
+        assert!(outs.contains(&MmOutput::ForbiddenTaisChanged {
+            roaming: vec![TAI_NOT_IN_LIST],
+            service: Vec::new(),
+        }));
         assert_eq!(
             orch.state().mm_substate(),
             MmSubState::DeregisteredLimitedService
         );
+    }
+
+    /// **#685**, TS 24.501 §5.4.1.3.5: an AUTHENTICATION REJECT received
+    /// during a registration stops T3519 and deletes the stored SUCI, deletes
+    /// the last visited registered TAI and the list of equivalent PLMNs (and
+    /// tells main.rs), resets the registration attempt counter, and leaves the
+    /// UE in 5GMM-DEREGISTERED.NO-SUPI (§5.1.3.2.1.3.6). Before, T3519, the SUCI,
+    /// the TAI, the equivalent PLMNs and the counter stayed, in the primary
+    /// 5GMM-DEREGISTERED.
+    ///
+    /// REVERT-VERIFIED: without the T3519 stop and the SUCI deletion, this
+    /// fails at "T3519"; without `delete_equivalent_plmns`, at "the equivalent
+    /// PLMNs"; without the counter reset, at "the registration attempt
+    /// counter"; entering 5GMM-DEREGISTERED again, at "NO-SUPI".
+    #[test]
+    fn an_authentication_reject_deletes_what_section_5_4_1_3_5_lists_685() {
+        let mut orch = new_orch();
+        // The §5.3.20.2 event counter at its maximum: a reject without
+        // integrity protection is handled as a protected one.
+        orch.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
+        orch.equivalent_plmns = vec![[0x99, 0xF9, 0x08]];
+        orch.current_tai = Some(TAI_IN_LIST);
+        orch.registration_attempt_counter = 2;
+        orch.start_registration(RegistrationType::InitialRegistration);
+        assert!(orch.timers().t3519.is_running(), "precondition: SUCI sent");
+        let pdu = build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]);
+        orch.handle_downlink(&pdu);
+
+        let mut pdu = Vec::new();
+        nextgsim_nas::messages::mm::AuthenticationReject::new().encode(&mut pdu);
+        let outs = orch.handle_downlink(&pdu);
+        assert!(outs.contains(&MmOutput::AuthenticationRejected), "{outs:?}");
+        assert!(
+            !orch.timers().t3519.is_running() && orch.stored_suci.is_none(),
+            "T3519 stopped, the SUCI deleted"
+        );
+        assert_eq!(orch.current_tai, None, "the last visited registered TAI");
+        assert!(
+            orch.equivalent_plmns.is_empty()
+                && outs.contains(&MmOutput::EquivalentPlmnsUpdated(Vec::new())),
+            "the equivalent PLMNs: {outs:?}"
+        );
+        assert_eq!(
+            orch.registration_attempt_counter(),
+            0,
+            "the registration attempt counter"
+        );
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNoSupi,
+            "NO-SUPI"
+        );
+    }
+
+    /// **#685**, TS 24.501 §5.5.1.2.5 #62: an initial registration rejected
+    /// with #62 is aborted: 5U2 NOT UPDATED, the attempt counter reset,
+    /// 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION, and the allowed NSSAI kept.
+    /// This test pinned the old behaviour: the allowed NSSAI deleted and
+    /// 5GMM-DEREGISTERED.LIMITED-SERVICE.
+    ///
+    /// REVERT-VERIFIED: with the old arm, this fails at "the allowed NSSAI
+    /// stays".
+    #[test]
+    fn an_initial_registration_rejected_with_62_keeps_the_allowed_nssai_685() {
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        assert!(orch.allowed_nssai().is_some());
+        orch.registration_attempt_counter = 3;
+
+        let pdu = build_registration_reject_pdu(MmCause::NoNetworkSlicesAvailable, None);
+        let protected = protect_downlink(&orch, &pdu, 2);
+        orch.handle_downlink(&protected);
+        assert!(orch.allowed_nssai().is_some(), "the allowed NSSAI stays");
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredAttemptingRegistration
+        );
+        assert_eq!(orch.state().update_status(), UpdateStatus::NotUpdated);
+        assert_eq!(orch.registration_attempt_counter(), 0);
     }
 
     #[test]
@@ -7385,6 +8609,9 @@ mod tests {
             MmCause::ServingNetworkNotAuthorized,
         ] {
             let mut orch = new_orch();
+            // Roaming: #73 outside the HPLMN keeps its own handling without
+            // integrity protection (§5.3.20.2 4)).
+            orch.set_serving_tai(VISITED_TAI);
             orch.start_registration(RegistrationType::InitialRegistration);
             let pdu = build_registration_reject_pdu(cause, None);
             let outs = orch.handle_downlink(&pdu);
@@ -7519,6 +8746,8 @@ mod tests {
     const TAI_IN_LIST: [u8; 6] = [0x99, 0xF9, 0x07, 0x00, 0x00, 0x01];
     /// A TAI the list does not hold: same PLMN, TAC 2.
     const TAI_NOT_IN_LIST: [u8; 6] = [0x99, 0xF9, 0x07, 0x00, 0x00, 0x02];
+    /// A TAI of a visited PLMN (001/01), not the test identity's HPLMN 999/70.
+    const VISITED_TAI: [u8; 6] = [0x00, 0xF1, 0x10, 0x00, 0x00, 0x01];
 
     /// A registered UE, camped on `serving_tai`, whose registration update of
     /// `reg_type` is in flight.
@@ -7850,6 +9079,738 @@ mod tests {
             full.registration_type.registration_type,
             RegistrationType::MobilityRegistrationUpdating
         );
+    }
+
+    /// **#667**, TS 24.501 §5.5.1.3.5 #15: a mobility or periodic registration
+    /// update rejected with "no suitable cells in tracking area" leaves the UE
+    /// registered: 5U3 ROAMING NOT ALLOWED, the attempt counter reset, the
+    /// current (serving) TAI on the "5GS forbidden tracking areas for roaming"
+    /// list and out of the stored TAI list, RRC told, and
+    /// 5GMM-REGISTERED.LIMITED-SERVICE. The 5G-GUTI and the NAS security
+    /// context stay. An initial registration (§5.5.1.2.5) still ends in
+    /// 5GMM-DEREGISTERED.LIMITED-SERVICE. Before, the update case did too.
+    ///
+    /// REVERT-VERIFIED: without the update arm, this fails at
+    /// "MobilityRegistrationUpdating: still registered"; with it but without
+    /// the TAI handling, at "MobilityRegistrationUpdating: the current TAI is
+    /// forbidden for roaming".
+    #[test]
+    fn a_cause_15_reject_of_an_update_keeps_the_ue_registered_in_limited_service_667() {
+        for (reg_type, tai) in [
+            (
+                RegistrationType::MobilityRegistrationUpdating,
+                TAI_NOT_IN_LIST,
+            ),
+            (RegistrationType::PeriodicRegistrationUpdating, TAI_IN_LIST),
+        ] {
+            let what = format!("{reg_type:?}");
+            let mut orch = registered_with_update_in_flight(reg_type, tai);
+            orch.registration_attempt_counter = 2;
+            let kept = (
+                orch.stored_guti.clone(),
+                true,
+                orch.security_context().nas_ksi(),
+            );
+            let rej = protect_downlink(
+                &orch,
+                &build_registration_reject_pdu(MmCause::NoSuitableCellsInTa, None),
+                2,
+            );
+            let outs = orch.handle_downlink(&rej);
+            assert!(orch.state().is_registered(), "{what}: still registered");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredLimitedService,
+                "{what}"
+            );
+            assert_eq!(
+                orch.state().update_status(),
+                UpdateStatus::RoamingNotAllowed,
+                "{what}: 5U3"
+            );
+            assert_eq!(
+                orch.registration_attempt_counter(),
+                0,
+                "{what}: the attempt counter reset"
+            );
+            assert_eq!(
+                orch.forbidden_tais_roaming,
+                vec![tai],
+                "{what}: the current TAI is forbidden for roaming"
+            );
+            assert!(
+                !orch
+                    .tai_list
+                    .as_deref()
+                    .is_some_and(|l| tai_list_contains(l, &tai)),
+                "{what}: and out of the TAI list"
+            );
+            assert!(
+                outs.contains(&orch.forbidden_tais_output()),
+                "{what}: RRC told: {outs:?}"
+            );
+            assert_eq!(
+                (
+                    orch.stored_guti.clone(),
+                    orch.security_context().is_active(),
+                    orch.security_context().nas_ksi()
+                ),
+                kept,
+                "{what}: the 5G-GUTI and the context stay"
+            );
+        }
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_registration_reject_pdu(
+            MmCause::NoSuitableCellsInTa,
+            None,
+        ));
+        assert!(!orch.state().is_registered(), "initial: de-registered");
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredLimitedService,
+            "initial"
+        );
+    }
+
+    /// **#667**, TS 24.501 §5.5.1.3.5 #62: a mobility or periodic registration
+    /// update rejected with "no network slices available" leaves the UE
+    /// registered: the update aborted, 5U2 NOT UPDATED,
+    /// 5GMM-REGISTERED.ATTEMPTING-REGISTRATION-UPDATE, the attempt counter
+    /// reset. The allowed NSSAI, the 5G-GUTI and the NAS security context stay,
+    /// and a cell change runs the update again (5U2, §5.2.3.2.3). An initial
+    /// registration (§5.5.1.2.5) still ends in 5GMM-DEREGISTERED. Before, the
+    /// update case entered 5GMM-DEREGISTERED.LIMITED-SERVICE and deleted the
+    /// allowed NSSAI.
+    ///
+    /// REVERT-VERIFIED: without the update arm, this fails at
+    /// "MobilityRegistrationUpdating: still registered"; deleting the allowed
+    /// NSSAI in it, at "MobilityRegistrationUpdating: the allowed NSSAI stays";
+    /// without 5U2, at "MobilityRegistrationUpdating: 5U2".
+    #[test]
+    fn a_cause_62_reject_of_an_update_keeps_the_ue_registered_attempting_the_update_667() {
+        for (reg_type, tai) in [
+            (
+                RegistrationType::MobilityRegistrationUpdating,
+                TAI_NOT_IN_LIST,
+            ),
+            (RegistrationType::PeriodicRegistrationUpdating, TAI_IN_LIST),
+        ] {
+            let what = format!("{reg_type:?}");
+            let mut orch = registered_with_update_in_flight(reg_type, tai);
+            orch.registration_attempt_counter = 2;
+            let nssai = orch.allowed_nssai.clone();
+            assert!(nssai.is_some(), "{what}: precondition");
+            let kept = (
+                orch.stored_guti.clone(),
+                true,
+                orch.security_context().nas_ksi(),
+            );
+            let rej = protect_downlink(
+                &orch,
+                &build_registration_reject_pdu(MmCause::NoNetworkSlicesAvailable, None),
+                2,
+            );
+            orch.handle_downlink(&rej);
+            assert!(orch.state().is_registered(), "{what}: still registered");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredAttemptingRegistrationUpdate,
+                "{what}"
+            );
+            assert_eq!(
+                orch.state().update_status(),
+                UpdateStatus::NotUpdated,
+                "{what}: 5U2"
+            );
+            assert_eq!(
+                orch.registration_attempt_counter(),
+                0,
+                "{what}: the attempt counter reset"
+            );
+            assert_eq!(orch.allowed_nssai, nssai, "{what}: the allowed NSSAI stays");
+            assert_eq!(
+                (
+                    orch.stored_guti.clone(),
+                    orch.security_context().is_active(),
+                    orch.security_context().nas_ksi()
+                ),
+                kept,
+                "{what}: the 5G-GUTI and the context stay"
+            );
+            assert!(
+                orch.registration_update_on_cell_change(),
+                "{what}: a cell change runs the update again"
+            );
+        }
+
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_registration_reject_pdu(
+            MmCause::NoNetworkSlicesAvailable,
+            None,
+        ));
+        assert!(!orch.state().is_registered(), "initial: de-registered");
+        assert_eq!(
+            orch.state().mm_state(),
+            crate::nas::mm::state::MmState::Deregistered,
+            "initial: 5GMM-DEREGISTERED"
+        );
+    }
+
+    /// A REGISTRATION REJECT #62 carrying `rejected` as its Rejected NSSAI IE.
+    fn reject_62_with(rejected: &[u8]) -> Vec<u8> {
+        let mut rej = RegistrationReject::new(Ie5gMmCause::new(MmCause::NoNetworkSlicesAvailable));
+        rej.rejected_nssai = Some(rejected.to_vec());
+        let mut pdu = Vec::new();
+        rej.encode(&mut pdu);
+        pdu
+    }
+
+    /// SST 1 rejected "not available in the current registration area".
+    const SST1_REJECTED_FOR_THE_AREA: [u8; 2] = [0x11, 0x01];
+    /// SST 1 rejected "not available in the current PLMN".
+    const SST1_REJECTED_FOR_THE_PLMN: [u8; 2] = [0x10, 0x01];
+
+    /// #685 self-review, TS 24.501 §5.5.1.2.5 #62 sub-case 2) i): an initial
+    /// registration rejected, under integrity protection, with every S-NSSAI of
+    /// the allowed and the configured NSSAI rejected and one of them for the
+    /// current registration area: the current TAI forbidden for roaming and
+    /// 5GMM-DEREGISTERED.LIMITED-SERVICE. Any other case keeps
+    /// ATTEMPTING-REGISTRATION and forbids nothing: an S-NSSAI left, or every
+    /// one rejected for the PLMN. The abuse case, the same reject without
+    /// integrity protection, gets §5.3.20.2 8) instead: the current TAI only
+    /// until T3247 expires, and its rejected NSSAI is not stored.
+    ///
+    /// REVERT-VERIFIED: without the sub-case this fails at "all rejected, one
+    /// for the area"; with `all` turned to `any`, at "one S-NSSAI left";
+    /// without the registration area condition, at "all rejected for the
+    /// PLMN"; without §5.3.20.2 8), at "unprotected: 5U3".
+    #[test]
+    fn a_62_reject_of_every_s_nssai_for_the_area_forbids_the_ta_685() {
+        type Setup = fn(&mut MmOrchestrator);
+        let nothing: Setup = |_| {};
+        let second_slice: Setup = |o| o.allowed_nssai = Some(vec![0x01, 0x01, 0x01, 0x02]);
+        for (what, setup, rejected, limited) in [
+            (
+                "all rejected, one for the area",
+                nothing,
+                &SST1_REJECTED_FOR_THE_AREA,
+                true,
+            ),
+            (
+                "one S-NSSAI left",
+                second_slice,
+                &SST1_REJECTED_FOR_THE_AREA,
+                false,
+            ),
+            (
+                "all rejected for the PLMN",
+                nothing,
+                &SST1_REJECTED_FOR_THE_PLMN,
+                false,
+            ),
+        ] {
+            let mut orch = establish_security_context();
+            orch.allowed_nssai = Some(vec![0x01, 0x01]);
+            setup(&mut orch);
+            orch.set_serving_tai(TAI_NOT_IN_LIST);
+            let pdu = protect_downlink(&orch, &reject_62_with(rejected), 1);
+            let outs = orch.handle_downlink(&pdu);
+            assert!(
+                outs.contains(&MmOutput::RegistrationFailed(
+                    MmCause::NoNetworkSlicesAvailable
+                )),
+                "{what}: the reject was processed: {outs:?}"
+            );
+            let (substate, forbidden): (_, &[[u8; 6]]) = if limited {
+                (MmSubState::DeregisteredLimitedService, &[TAI_NOT_IN_LIST])
+            } else {
+                (MmSubState::DeregisteredAttemptingRegistration, &[])
+            };
+            assert_eq!(orch.state().mm_substate(), substate, "{what}");
+            assert_eq!(orch.forbidden_tais_roaming(), forbidden, "{what}");
+            assert_eq!(
+                orch.state().update_status(),
+                UpdateStatus::NotUpdated,
+                "{what}"
+            );
+            assert_eq!(orch.registration_attempt_counter(), 0, "{what}");
+        }
+
+        // The abuse case: the reject in the clear, before security is activated
+        // (§4.4.4.2 lets it through). §5.3.20.2 8): 5U3, the current TAI
+        // forbidden until T3247 expires, nothing of the reject's NSSAI kept.
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.allowed_nssai = Some(vec![0x01, 0x01]);
+        orch.set_serving_tai(TAI_NOT_IN_LIST);
+        orch.handle_downlink(&reject_62_with(&SST1_REJECTED_FOR_THE_AREA));
+        assert_eq!(
+            orch.state().update_status(),
+            UpdateStatus::RoamingNotAllowed,
+            "unprotected: 5U3"
+        );
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredLimitedService
+        );
+        assert_eq!(orch.forbidden_tais_roaming(), &[TAI_NOT_IN_LIST]);
+        assert_eq!(orch.unprotected_reject_tais, vec![TAI_NOT_IN_LIST]);
+        assert!(orch.timers().t3247.is_running(), "unprotected: T3247");
+        assert!(orch.rejected_nssai().is_empty(), "unprotected: not stored");
+
+        // The abuse case once security is active: a plain reject is discarded
+        // whole (§4.4.4.2), so nothing changes.
+        let mut orch = establish_security_context();
+        orch.allowed_nssai = Some(vec![0x01, 0x01]);
+        orch.set_serving_tai(TAI_NOT_IN_LIST);
+        let outs = orch.handle_downlink(&reject_62_with(&SST1_REJECTED_FOR_THE_AREA));
+        assert!(outs.is_empty(), "plain, after the SMC: {outs:?}");
+        assert_eq!(orch.state().mm_substate(), MmSubState::RegisteredInitiated);
+        assert!(orch.forbidden_tais_roaming().is_empty());
+        assert!(orch.rejected_nssai().is_empty(), "nothing stored either");
+    }
+
+    /// #667 self-review, TS 24.501 §5.5.1.3.5 #62 sub-case 2) i): an update
+    /// rejected so forbids for roaming the TAIs of the registration area when
+    /// the reject came from one of them, the current TAI alone when it came
+    /// from outside, and enters 5GMM-REGISTERED.LIMITED-SERVICE. The 5G-GUTI and
+    /// the security context stay. An S-NSSAI left keeps
+    /// ATTEMPTING-REGISTRATION-UPDATE. The abuse case, the reject in the clear
+    /// on a new connection before the secure exchange (§4.4.4.2 lets it
+    /// through), forbids the current TAI alone, until T3247 expires
+    /// (§5.3.20.2 8)).
+    ///
+    /// REVERT-VERIFIED: without the sub-case this fails at "from the area";
+    /// forbidding the current TAI alone, at "from the area: the area's TAIs";
+    /// forbidding the area from outside it, at "from outside: the current TAI".
+    #[test]
+    fn a_62_reject_of_an_update_for_every_s_nssai_forbids_the_area_667() {
+        const TAI_3: [u8; 6] = [0x99, 0xF9, 0x07, 0x00, 0x00, 0x03];
+        for (what, serving, left, expected) in [
+            (
+                "from the area",
+                TAI_IN_LIST,
+                false,
+                vec![TAI_IN_LIST, TAI_3],
+            ),
+            (
+                "from outside",
+                TAI_NOT_IN_LIST,
+                false,
+                vec![TAI_NOT_IN_LIST],
+            ),
+            ("one S-NSSAI left", TAI_IN_LIST, true, vec![]),
+            ("unprotected", TAI_IN_LIST, false, vec![TAI_IN_LIST]),
+        ] {
+            let mut orch = registered_with_update_in_flight(
+                RegistrationType::MobilityRegistrationUpdating,
+                serving,
+            );
+            // A two-TAI registration area: TAC 1 and TAC 3.
+            orch.tai_list = Some(vec![
+                0x01, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03,
+            ]);
+            if left {
+                orch.allowed_nssai = Some(vec![0x01, 0x01, 0x01, 0x02]);
+            }
+            let plain = reject_62_with(&SST1_REJECTED_FOR_THE_AREA);
+            let rej = if what == "unprotected" {
+                // A new NAS signalling connection: no secure exchange on it yet.
+                orch.secure_exchange = false;
+                plain
+            } else {
+                protect_downlink(&orch, &plain, 2)
+            };
+            let outs = orch.handle_downlink(&rej);
+            assert!(
+                outs.contains(&MmOutput::RegistrationFailed(
+                    MmCause::NoNetworkSlicesAvailable
+                )),
+                "{what}: the reject was processed: {outs:?}"
+            );
+            let substate = if left || expected.is_empty() {
+                MmSubState::RegisteredAttemptingRegistrationUpdate
+            } else {
+                MmSubState::RegisteredLimitedService
+            };
+            assert_eq!(orch.state().mm_substate(), substate, "{what}");
+            assert_eq!(
+                orch.forbidden_tais_roaming(),
+                expected.as_slice(),
+                "{what}: {}",
+                if serving == TAI_IN_LIST {
+                    "the area's TAIs"
+                } else {
+                    "the current TAI"
+                }
+            );
+            assert!(orch.stored_guti().is_some(), "{what}: the 5G-GUTI stays");
+            assert!(
+                orch.security_context().is_active(),
+                "{what}: the context stays"
+            );
+        }
+    }
+
+    // ---- TS 24.501 §5.3.20.2: rejects without integrity protection, T3247 ----
+
+    fn plain_service_reject(cause: MmCause) -> Vec<u8> {
+        let mut pdu = Vec::new();
+        ServiceReject::new(cause).encode(&mut pdu);
+        pdu
+    }
+
+    fn plain_authentication_reject() -> Vec<u8> {
+        let mut pdu = Vec::new();
+        nextgsim_nas::messages::mm::AuthenticationReject::new().encode(&mut pdu);
+        pdu
+    }
+
+    /// T3247 runs with a value from 30 to 60 minutes.
+    fn t3247_started(orch: &MmOrchestrator) -> bool {
+        orch.timers().t3247.is_running()
+            && (30 * 60 - 5..=60 * 60).contains(&orch.timers().t3247.remaining())
+    }
+
+    /// A UE registering from TAI_NOT_IN_LIST, with an equivalent PLMN.
+    fn registering_from_tai_not_in_list() -> MmOrchestrator {
+        let mut orch = new_orch();
+        orch.equivalent_plmns = vec![[0x99, 0xF9, 0x08]];
+        orch.serving_tai = Some(TAI_NOT_IN_LIST);
+        orch.registration_attempt_counter = 2;
+        orch.start_registration(RegistrationType::InitialRegistration);
+        assert!(orch.timers().t3510.is_running(), "precondition");
+        orch
+    }
+
+    /// TS 24.501 §5.3.20.2 1) a) ii), §5.4.1.3.5 2) a): a REGISTRATION REJECT
+    /// or SERVICE REJECT #3, #6 or #7, or an AUTHENTICATION REJECT, received
+    /// without integrity protection, so possibly spoofed, does not invalidate
+    /// the USIM. T3510 and T3517 stop, T3247 starts (30 to 60 minutes), the
+    /// event counter goes up, and the UE does what it would for the cause
+    /// except invalidating the USIM: 5U3, the 5G-GUTI, the TAI list and the
+    /// context deleted, the equivalent PLMNs too (not for #7), the current
+    /// TAI forbidden for roaming until T3247 expires, and
+    /// 5GMM-DEREGISTERED.LIMITED-SERVICE. Before, every one invalidated the
+    /// USIM until switch-off, which made a one-message denial of service.
+    ///
+    /// REVERT-VERIFIED: without the #3/#6/#7 arm this fails at "REGISTRATION
+    /// REJECT #3: the USIM stays valid"; without the SERVICE REJECT hook, at
+    /// "SERVICE REJECT #3: the USIM stays valid"; without the AUTHENTICATION
+    /// REJECT path, at "AUTHENTICATION REJECT: the USIM stays valid"; deleting
+    /// the equivalent PLMNs for #7, at "REGISTRATION REJECT #7: the equivalent
+    /// PLMNs"; without the PDU sessions released, at "SERVICE REJECT #3: the
+    /// PDU sessions".
+    #[test]
+    fn a_reject_without_integrity_protection_bars_the_ta_not_the_usim_5320() {
+        let mut cases: Vec<(String, MmOrchestrator, Vec<u8>, bool)> = Vec::new();
+        for cause in [
+            MmCause::IllegalUe,
+            MmCause::IllegalMe,
+            MmCause::FiveGsServicesNotAllowed,
+        ] {
+            cases.push((
+                format!("REGISTRATION REJECT #{}", cause as u8),
+                registering_from_tai_not_in_list(),
+                build_registration_reject_pdu(cause, None),
+                cause != MmCause::FiveGsServicesNotAllowed,
+            ));
+        }
+        let mut orch = registering_from_tai_not_in_list();
+        orch.handle_downlink(&build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]));
+        assert!(orch.timers().t3516.is_running(), "precondition");
+        cases.push((
+            "AUTHENTICATION REJECT".to_string(),
+            orch,
+            plain_authentication_reject(),
+            true,
+        ));
+        let mut orch = connected_without_user_plane_with_sr_in_flight();
+        orch.equivalent_plmns = vec![[0x99, 0xF9, 0x08]];
+        orch.serving_tai = Some(TAI_NOT_IN_LIST);
+        cases.push((
+            "SERVICE REJECT #3".to_string(),
+            orch,
+            plain_service_reject(MmCause::IllegalUe),
+            true,
+        ));
+
+        for (what, mut orch, pdu, eplmns_go) in cases {
+            let outs = orch.handle_downlink(&pdu);
+            assert!(!orch.is_usim_invalid(), "{what}: the USIM stays valid");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::DeregisteredLimitedService,
+                "{what}"
+            );
+            assert_eq!(
+                orch.state().update_status(),
+                UpdateStatus::RoamingNotAllowed,
+                "{what}"
+            );
+            assert!(orch.stored_guti().is_none(), "{what}: the 5G-GUTI");
+            assert!(!orch.security_context().is_active(), "{what}: the context");
+            assert_eq!(orch.forbidden_tais_roaming(), &[TAI_NOT_IN_LIST], "{what}");
+            assert_eq!(
+                orch.unprotected_reject_tais,
+                vec![TAI_NOT_IN_LIST],
+                "{what}"
+            );
+            assert!(t3247_started(&orch), "{what}: T3247");
+            assert_eq!(orch.usim_invalid_events, 1, "{what}: the event counter");
+            assert_eq!(
+                orch.equivalent_plmns.is_empty(),
+                eplmns_go,
+                "{what}: the equivalent PLMNs"
+            );
+            assert!(
+                !orch.timers().t3510.is_running() && !orch.timers().t3517.is_running(),
+                "{what}: T3510 and T3517"
+            );
+            if what.starts_with("SERVICE") {
+                assert!(
+                    outs.contains(&MmOutput::ReleasePduSessionsLocally),
+                    "{what}: the PDU sessions: {outs:?}"
+                );
+            } else {
+                assert_eq!(orch.registration_attempt_counter(), 0, "{what}");
+            }
+        }
+    }
+
+    /// TS 24.501 §5.3.20.2 e): the event counter caps how many unprotected
+    /// rejects are spared. Below the maximum one is, and the counter reaches
+    /// it. At the maximum the cause's own handling applies (the USIM invalid,
+    /// NO-SUPI), and T3247 still starts. Its expiry then leaves the USIM
+    /// invalid. An integrity checked #3 (§5.5.1.2.5) or AUTHENTICATION REJECT
+    /// (§5.4.1.3.5 1)) sets the counter to the maximum, so a running T3247
+    /// cannot revalidate the USIM either.
+    ///
+    /// REVERT-VERIFIED: with `<=` for `<` this fails at "at the maximum:
+    /// invalid"; without the counter check on expiry, at "at the maximum:
+    /// still invalid after T3247"; without the protected #3 setting the
+    /// counter, at "protected #3: the counter"; likewise for the
+    /// AUTHENTICATION REJECT, at "protected AUTHENTICATION REJECT: the
+    /// counter".
+    #[test]
+    fn the_event_counter_caps_what_unprotected_rejects_spare_5320() {
+        let mut orch = registering_from_tai_not_in_list();
+        orch.usim_invalid_events = USIM_INVALID_EVENTS_MAX - 1;
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::IllegalUe, None));
+        assert!(!orch.is_usim_invalid(), "below the maximum: spared");
+        assert_eq!(orch.usim_invalid_events, USIM_INVALID_EVENTS_MAX);
+
+        let mut orch = registering_from_tai_not_in_list();
+        orch.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::IllegalUe, None));
+        assert!(orch.is_usim_invalid(), "at the maximum: invalid");
+        assert_eq!(orch.state().mm_substate(), MmSubState::DeregisteredNoSupi);
+        assert!(t3247_started(&orch), "at the maximum: T3247 all the same");
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, true, 1));
+        assert!(
+            orch.is_usim_invalid(),
+            "at the maximum: still invalid after T3247"
+        );
+        assert!(!outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))));
+
+        let mut orch = establish_security_context();
+        orch.start_t3247();
+        let rej = build_registration_reject_pdu(MmCause::IllegalUe, None);
+        orch.handle_downlink(&protect_downlink(&orch, &rej, 1));
+        assert_eq!(
+            orch.usim_invalid_events, USIM_INVALID_EVENTS_MAX,
+            "protected #3: the counter"
+        );
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, true, 1));
+        assert!(orch.is_usim_invalid(), "protected #3: still invalid");
+
+        let mut orch = establish_security_context();
+        orch.start_t3247();
+        orch.timers.t3520.start(true);
+        let rej = protect_downlink(&orch, &plain_authentication_reject(), 1);
+        orch.handle_downlink(&rej);
+        assert_eq!(
+            orch.usim_invalid_events, USIM_INVALID_EVENTS_MAX,
+            "protected AUTHENTICATION REJECT: the counter"
+        );
+        assert!(orch.is_usim_invalid());
+    }
+
+    /// TS 24.501 §5.3.20.2, "Upon expiry of timer T3247": the TAIs the
+    /// unprotected rejects forbade are allowed again, N1 mode is re-enabled,
+    /// and the UE registers again. A TAI an integrity protected reject
+    /// forbade stays forbidden, even when an unprotected reject named it
+    /// again, and the UE does not register there. While T3346 runs it does not
+    /// register either.
+    ///
+    /// REVERT-VERIFIED: without the TAIs freed this fails at "the TA is
+    /// free"; memorizing a TAI already forbidden, at "a protected reject's TAI
+    /// stays"; without the registration, in `first_sent_pdu` ("no SendNasPdu
+    /// in outputs"); without N1 mode
+    /// re-enabled, at "N1 mode".
+    #[test]
+    fn t3247_expiry_frees_the_ta_and_registers_again_5320() {
+        const PROTECTED_TAI: [u8; 6] = [0x99, 0xF9, 0x07, 0x00, 0x00, 0x04];
+        let mut orch = registering_from_tai_not_in_list();
+        orch.forbidden_tais_roaming.push(PROTECTED_TAI);
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::IllegalUe, None));
+        orch.n1_mode_disabled = true;
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, true, 1));
+        assert_eq!(
+            orch.forbidden_tais_roaming(),
+            &[PROTECTED_TAI],
+            "the TA is free"
+        );
+        assert!(orch.unprotected_reject_tais.is_empty());
+        assert!(
+            outs.iter()
+                .any(|o| matches!(o, MmOutput::ForbiddenTaisChanged { .. })),
+            "RRC told: {outs:?}"
+        );
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[2],
+            u8::from(MmMessageType::RegistrationRequest),
+            "registers again"
+        );
+        assert!(!orch.n1_mode_disabled, "N1 mode");
+
+        // The serving TAI was already forbidden by a protected reject.
+        let mut orch = registering_from_tai_not_in_list();
+        orch.forbidden_tais_roaming.push(TAI_NOT_IN_LIST);
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::IllegalUe, None));
+        assert!(orch.unprotected_reject_tais.is_empty());
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, true, 1));
+        assert_eq!(
+            orch.forbidden_tais_roaming(),
+            &[TAI_NOT_IN_LIST],
+            "a protected reject's TAI stays"
+        );
+        assert!(!outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))));
+
+        // T3346 running: the TA is freed, the registration waits.
+        let mut orch = registering_from_tai_not_in_list();
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::IllegalUe, None));
+        orch.timers.t3346.start(true);
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, true, 1));
+        assert!(orch.forbidden_tais_roaming().is_empty());
+        assert!(!outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))));
+    }
+
+    /// TS 24.501 §5.3.20.2 3) a): #11 or #73 without integrity protection in
+    /// the HPLMN bars the TA, not the PLMN. No PLMN is forbidden and no PLMN
+    /// selection runs. Outside the HPLMN (4)) the cause's own handling
+    /// applies: the PLMN forbidden, PLMN-SEARCH. T3247 starts either way.
+    ///
+    /// REVERT-VERIFIED: without the HPLMN arm this fails at "PlmnNotAllowed,
+    /// HPLMN: no PLMN forbidden"; with every PLMN taken as home, at
+    /// "PlmnNotAllowed, visited: the PLMN forbidden".
+    #[test]
+    fn a_plmn_reject_without_integrity_protection_in_the_hplmn_bars_the_ta_5320() {
+        for cause in [
+            MmCause::PlmnNotAllowed,
+            MmCause::ServingNetworkNotAuthorized,
+        ] {
+            let mut orch = registering_from_tai_not_in_list();
+            let outs = orch.handle_downlink(&build_registration_reject_pdu(cause, None));
+            assert!(
+                orch.forbidden_plmns().is_empty(),
+                "{cause:?}, HPLMN: no PLMN forbidden"
+            );
+            assert!(!outs.contains(&MmOutput::PlmnSearchNeeded), "{cause:?}");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::DeregisteredLimitedService,
+                "{cause:?}, HPLMN"
+            );
+            assert_eq!(orch.forbidden_tais_roaming(), &[TAI_NOT_IN_LIST]);
+            assert!(orch.equivalent_plmns.is_empty(), "{cause:?}");
+            assert!(t3247_started(&orch), "{cause:?}, HPLMN: T3247");
+
+            let mut orch = new_orch();
+            orch.serving_tai = Some(VISITED_TAI);
+            orch.start_registration(RegistrationType::InitialRegistration);
+            let outs = orch.handle_downlink(&build_registration_reject_pdu(cause, None));
+            assert!(
+                !orch.forbidden_plmns().is_empty(),
+                "{cause:?}, visited: the PLMN forbidden"
+            );
+            assert!(outs.contains(&MmOutput::PlmnSearchNeeded), "{cause:?}");
+            assert!(t3247_started(&orch), "{cause:?}, visited: T3247");
+        }
+    }
+
+    /// TS 24.501 §5.4.1.3.7 m): an AUTHENTICATION REJECT without integrity
+    /// protection while neither T3516 nor T3520 runs answers nothing of this
+    /// UE and is discarded: nothing changes. With T3520 running it is
+    /// processed (§5.3.20.2 handling, as above). Other causes: #15 without
+    /// integrity protection keeps its own handling and starts T3247, without
+    /// memorizing the TAI; #22 is not a §5.3.20.2 cause and starts no T3247.
+    ///
+    /// REVERT-VERIFIED: without the discard this fails at "unsolicited:
+    /// discarded"; with every cause starting T3247, at "#22: no T3247".
+    #[test]
+    fn an_unsolicited_plain_authentication_reject_is_discarded_5320() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let outs = orch.handle_downlink(&plain_authentication_reject());
+        assert!(outs.is_empty(), "unsolicited: discarded: {outs:?}");
+        assert!(!orch.is_usim_invalid());
+        assert_eq!(orch.state().mm_substate(), MmSubState::RegisteredInitiated);
+        assert!(orch.timers().t3510.is_running() && !orch.timers().t3247.is_running());
+
+        orch.timers.t3520.start(true);
+        let outs = orch.handle_downlink(&plain_authentication_reject());
+        assert!(outs.contains(&MmOutput::AuthenticationRejected), "{outs:?}");
+        assert!(!orch.is_usim_invalid() && t3247_started(&orch));
+
+        let mut orch = registering_from_tai_not_in_list();
+        orch.handle_downlink(&build_registration_reject_pdu(
+            MmCause::NoSuitableCellsInTa,
+            None,
+        ));
+        assert_eq!(orch.forbidden_tais_roaming(), &[TAI_NOT_IN_LIST], "#15");
+        assert!(
+            orch.unprotected_reject_tais.is_empty(),
+            "#15: not memorized"
+        );
+        assert!(t3247_started(&orch), "#15: T3247");
+
+        let mut orch = registering_from_tai_not_in_list();
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::Congestion, None));
+        assert!(!orch.timers().t3247.is_running(), "#22: no T3247");
+    }
+
+    /// TS 24.501 §5.3.20.2: the event counter is kept in non-volatile memory,
+    /// so a restart does not reset what spoofed rejects have used up. It is
+    /// zeroed on USIM removal, which also stops T3247: its expiry must not make
+    /// a USIM that is gone valid again.
+    ///
+    /// REVERT-VERIFIED: without the counter restored this fails at "restored";
+    /// without the reset on removal, at "removal: the counter"; without T3247
+    /// stopped, at "removal: T3247".
+    #[test]
+    fn the_event_counter_survives_a_restart_and_not_a_usim_removal_5320() {
+        let (config, path) = state_file_config("t3247-counter");
+        let mut orch = MmOrchestrator::from_config(test_identity(), &config);
+        orch.serving_tai = Some(TAI_NOT_IN_LIST);
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::IllegalUe, None));
+        assert_eq!(orch.usim_invalid_events, 1);
+        let stored = UeStateSnapshot::load(&path).unwrap().unwrap();
+        assert_eq!(stored.usim_invalid_events, 1, "stored");
+        let restarted = MmOrchestrator::from_config(test_identity(), &config);
+        assert_eq!(restarted.usim_invalid_events, 1, "restored");
+
+        let outs = orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
+        assert!(!outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))));
+        assert_eq!(orch.usim_invalid_events, 0, "removal: the counter");
+        assert!(!orch.timers().t3247.is_running(), "removal: T3247");
+        assert!(orch.unprotected_reject_tais.is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 
     /// #277, §5.2.3.2.3: in ATTEMPTING-REGISTRATION-UPDATE no data Service Request
@@ -8197,6 +10158,9 @@ mod tests {
     #[test]
     fn test_authentication_reject_invalidates_usim() {
         let mut orch = new_orch();
+        // The §5.3.20.2 event counter at its maximum: a reject without
+        // integrity protection is handled as a protected one.
+        orch.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
         orch.start_registration(RegistrationType::InitialRegistration);
         let pdu = build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]);
         orch.handle_downlink(&pdu);
@@ -8209,7 +10173,8 @@ mod tests {
         assert!(orch.is_usim_invalid());
         assert!(orch.res_star().is_none());
         assert!(!orch.timers().t3516.is_running());
-        assert_eq!(orch.state().mm_substate(), MmSubState::Deregistered);
+        // #685: the USIM considered invalid: NO-SUPI (§5.1.3.2.1.3.6)
+        assert_eq!(orch.state().mm_substate(), MmSubState::DeregisteredNoSupi);
     }
 
     #[test]
@@ -13936,7 +15901,12 @@ mod tests {
     /// return its security header type and its payload deciphered (as is when the
     /// header says it is not ciphered).
     fn opened_uplink(orch: &MmOrchestrator, pdu: &[u8], count: NasCount) -> (u8, Vec<u8>) {
-        let sec = orch.security_context();
+        opened_uplink_under(orch.security_context(), pdu, count)
+    }
+
+    /// [`opened_uplink`] under `sec`: the context a request went out under,
+    /// which a USIM removal then deletes (#686).
+    fn opened_uplink_under(sec: &NasSecurityContext, pdu: &[u8], count: NasCount) -> (u8, Vec<u8>) {
         let mac = compute_nas_mac(
             sec.integrity_algorithm(),
             sec.keys().knas_int().expect("KNASint"),
@@ -15019,6 +16989,247 @@ mod tests {
         req
     }
 
+    /// **#687**, TS 24.501 §5.5.2.2.1: a DEREGISTRATION REQUEST from a UE
+    /// without a valid 5G-GUTI carries, decoded off the PDU sent:
+    /// - a) T3519 not running, not a USIM removal: a fresh SUCI, stored, with
+    ///   T3519 started;
+    /// - b) T3519 running: the stored SUCI, for a USIM removal too, with
+    ///   T3519 not restarted and the stored SUCI kept;
+    /// - a USIM removal with T3519 not running, or a UE without a valid USIM:
+    ///   the PEI, with no SUCI stored and T3519 not started.
+    ///
+    /// Before, every case sent `identity.suci`, stored it and restarted T3519.
+    ///
+    /// REVERT-VERIFIED: with the stored SUCI not reused this fails at
+    /// "ExplicitDeregistration, T3519 running: the identity"; reused but with
+    /// T3519 restarted, at "ExplicitDeregistration, T3519 running: T3519 not
+    /// restarted"; with the PEI
+    /// fallback off, at "UsimRemoval, T3519 not running: the identity"; with a
+    /// fresh SUCI for a USIM removal, at the same; with `usim_invalid` not
+    /// checked, at "ExplicitDeregistration, no valid USIM: the identity".
+    #[test]
+    fn a_deregistration_without_a_guti_follows_the_t3519_suci_rules_687() {
+        use DeregistrationCause::{ExplicitDeregistration, SwitchOff, UsimRemoval};
+        const STORED: [u8; 12] = [
+            0x01, 0x09, 0xF9, 0x07, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99,
+        ];
+        // DEFAULT_IMEISV "4370816125816151": type IMEISV (0b101), even.
+        const PEI: [u8; 9] = [0x45, 0x73, 0x80, 0x61, 0x21, 0x85, 0x61, 0x51, 0xF1];
+        let suci = test_identity().suci;
+        // (cause, T3519 running with STORED, USIM valid, identity, stored after)
+        type Case<'a> = (
+            DeregistrationCause,
+            bool,
+            bool,
+            MobileIdentityType,
+            Option<&'a [u8]>,
+        );
+        let cases: [Case; 7] = [
+            (
+                ExplicitDeregistration,
+                false,
+                true,
+                MobileIdentityType::Suci,
+                Some(&suci),
+            ),
+            (
+                SwitchOff,
+                false,
+                true,
+                MobileIdentityType::Suci,
+                Some(&suci),
+            ),
+            (
+                ExplicitDeregistration,
+                true,
+                true,
+                MobileIdentityType::Suci,
+                Some(&STORED),
+            ),
+            (UsimRemoval, true, true, MobileIdentityType::Suci, None),
+            (UsimRemoval, false, true, MobileIdentityType::ImeiSv, None),
+            (
+                ExplicitDeregistration,
+                false,
+                false,
+                MobileIdentityType::ImeiSv,
+                None,
+            ),
+            (
+                ExplicitDeregistration,
+                true,
+                false,
+                MobileIdentityType::Suci,
+                Some(&STORED),
+            ),
+        ];
+        for (cause, t3519, usim, identity_type, stored_after) in cases {
+            let what = format!(
+                "{cause:?}, {}",
+                match (t3519, usim) {
+                    (false, false) => "no valid USIM",
+                    (true, false) => "no valid USIM, T3519 running",
+                    (true, true) => "T3519 running",
+                    (false, true) => "T3519 not running",
+                }
+            );
+            let mut orch = establish_security_context();
+            let acc = protect_downlink(&orch, &build_registration_accept_pdu(false), 1);
+            orch.handle_downlink(&acc);
+            assert!(
+                orch.stored_guti().is_none(),
+                "{what}: precondition: no 5G-GUTI"
+            );
+            orch.timers.stop(TIMER_T3519, true);
+            orch.stored_suci = None;
+            if t3519 {
+                orch.store_suci_and_arm_t3519(STORED.to_vec());
+                // Its interval spent: a restart would show in `remaining`.
+                orch.timers.t3519.run_out_for_test();
+            }
+            orch.usim_invalid = !usim;
+            let count = *orch.security_context().uplink_count();
+            let sec = orch.security_context().clone();
+
+            let outs = orch.start_deregistration_for(cause);
+
+            let (_, plain) = opened_uplink_under(&sec, first_sent_pdu(&outs), count);
+            let req = DeregistrationRequestUeOriginating::decode(&mut &plain[3..])
+                .expect("a DEREGISTRATION REQUEST");
+            let expected: &[u8] = match identity_type {
+                MobileIdentityType::ImeiSv => &PEI,
+                _ if t3519 => &STORED,
+                _ => &suci,
+            };
+            assert_eq!(
+                (
+                    req.mobile_identity.identity_type,
+                    req.mobile_identity.data.as_slice()
+                ),
+                (identity_type, expected),
+                "{what}: the identity"
+            );
+            assert_eq!(
+                orch.stored_suci.as_deref(),
+                stored_after,
+                "{what}: the stored SUCI"
+            );
+            if t3519 && cause != UsimRemoval {
+                assert_eq!(
+                    orch.timers.t3519.remaining(),
+                    0,
+                    "{what}: T3519 not restarted"
+                );
+            }
+            if !t3519 && identity_type == MobileIdentityType::ImeiSv {
+                assert!(!orch.timers.t3519.is_running(), "{what}: T3519 not started");
+            }
+        }
+    }
+
+    /// #686 self-review: with no registration to end and none in progress, a
+    /// de-registration sends nothing and applies its cause locally:
+    /// `disable-5g` and a switch-off enter 5GMM-NULL, `remove-sim` NO-SUPI and
+    /// drops the USIM's 5GMM data, a normal one does nothing. 5GMM-NULL stays
+    /// 5GMM-NULL. The CLI accepts `disable-5g` and `remove-sim` from
+    /// 5GMM-DEREGISTERED; before, a DEREGISTRATION REQUEST went out from any
+    /// state.
+    ///
+    /// REVERT-VERIFIED: without the local path this fails at "Disable5g: nothing
+    /// sent"; without keeping 5GMM-NULL, at "in 5GMM-NULL: still NULL".
+    #[test]
+    fn a_deregistration_with_no_registration_applies_its_cause_locally_686() {
+        use DeregistrationCause::{Disable5g, ExplicitDeregistration, SwitchOff, UsimRemoval};
+        for (cause, end) in [
+            (Disable5g, MmSubState::Null),
+            (SwitchOff, MmSubState::Null),
+            (UsimRemoval, MmSubState::DeregisteredNoSupi),
+            (
+                ExplicitDeregistration,
+                MmSubState::DeregisteredNormalService,
+            ),
+        ] {
+            // De-registered, but still holding the 5G-GUTI and the context
+            // a normal de-registration leaves.
+            let mut orch = registered_idle_updated();
+            orch.state_mut()
+                .switch_mm_state(MmSubState::DeregisteredNormalService);
+            let outs = orch.start_deregistration_for(cause);
+            assert!(
+                !outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+                "{cause:?}: nothing sent: {outs:?}"
+            );
+            assert_eq!(orch.state().mm_substate(), end, "{cause:?}");
+            assert!(!orch.timers().t3521.is_running(), "{cause:?}: no T3521");
+            assert_eq!(orch.is_usim_invalid(), cause == UsimRemoval, "{cause:?}");
+            assert_eq!(
+                orch.stored_guti().is_none(),
+                cause == UsimRemoval,
+                "{cause:?}: the 5G-GUTI goes with the USIM only"
+            );
+        }
+
+        let mut orch = registered_idle_updated();
+        orch.start_deregistration_for(SwitchOff);
+        assert_eq!(orch.state().mm_substate(), MmSubState::Null);
+        let outs = orch.start_deregistration_for(UsimRemoval);
+        assert!(!outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))));
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::Null,
+            "in 5GMM-NULL: still NULL"
+        );
+        assert!(orch.is_usim_invalid() && orch.stored_guti().is_none());
+        orch.enable_5gs_services();
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNoSupi,
+            "enabled without a USIM: NO-SUPI"
+        );
+    }
+
+    /// TS 24.501 §5.5.1.2.2 (the registration sibling of #687): a REGISTRATION
+    /// REQUEST from a UE without a valid 5G-GUTI carries the stored SUCI while
+    /// T3519 runs, leaving the SUCI and T3519 as they are; with T3519 not
+    /// running, a fresh SUCI, stored, with T3519 started.
+    ///
+    /// REVERT-VERIFIED: with the stored SUCI not reused this fails at "T3519
+    /// running: the stored SUCI".
+    #[test]
+    fn a_registration_without_a_guti_reuses_the_suci_while_t3519_runs_687() {
+        const STORED: [u8; 12] = [
+            0x01, 0x09, 0xF9, 0x07, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99,
+        ];
+        let mut orch = new_orch();
+        orch.store_suci_and_arm_t3519(STORED.to_vec());
+        orch.timers.t3519.run_out_for_test();
+        let outs = orch.start_registration(RegistrationType::InitialRegistration);
+        let pdu = first_sent_pdu(&outs).to_vec();
+        let (_, req) = open_registration_request(&orch, &pdu);
+        assert_eq!(
+            (
+                req.mobile_identity.identity_type,
+                req.mobile_identity.data.as_slice()
+            ),
+            (MobileIdentityType::Suci, STORED.as_slice()),
+            "T3519 running: the stored SUCI"
+        );
+        assert_eq!(orch.stored_suci.as_deref(), Some(STORED.as_slice()));
+        assert_eq!(orch.timers.t3519.remaining(), 0, "T3519 not restarted");
+
+        let mut orch = new_orch();
+        let outs = orch.start_registration(RegistrationType::InitialRegistration);
+        let pdu = first_sent_pdu(&outs).to_vec();
+        let (_, req) = open_registration_request(&orch, &pdu);
+        let suci = test_identity().suci;
+        assert_eq!(
+            req.mobile_identity.data, suci,
+            "T3519 not running: a fresh SUCI"
+        );
+        assert_eq!(orch.stored_suci.as_deref(), Some(suci.as_slice()), "stored");
+        assert!(orch.timers.t3519.remaining() > 0, "T3519 started");
+    }
+
     /// **#610**, TS 24.501 §5.5.2.2.2: on the DEREGISTRATION ACCEPT the UE stops
     /// T3519 and deletes the SUCI it stored for a request sent with no valid
     /// 5G-GUTI. Before, both outlived the de-registration.
@@ -15175,9 +17386,11 @@ mod tests {
         );
 
         let mut orch = registered_ue_in(CmState::Connected);
+        // The network still holds the context a USIM removal deletes (#686).
+        let sec = orch.security_context().clone();
         orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
-        let req = protect_downlink(
-            &orch,
+        let req = protect_downlink_under(
+            &sec,
             &network_deregistration_610(Access::ThreeGppAccess, ReRegistrationRequired::Required),
             2,
         );
@@ -15509,22 +17722,25 @@ mod tests {
 
     /// main.rs's `ActiveCellChanged` handler after `set_serving_tai`: a
     /// registration for mobility when [`MmOrchestrator::registration_update_on_cell_change`]
-    /// says so, else an initial registration for a de-registered UE that has
-    /// none in flight and no retry scheduled (#610 review; main.rs's 1 s sleep
-    /// and cell-category check left out).
+    /// says so, else an initial registration when
+    /// [`main_starts_initial_registration_620`] does (#610 review, #620;
+    /// main.rs's 1 s sleep and cell-category check left out).
     fn main_cell_change_610(orch: &mut MmOrchestrator, tai: [u8; 6]) -> Vec<MmOutput> {
         orch.set_serving_tai(tai);
         if orch.registration_update_on_cell_change() {
             orch.start_registration(RegistrationType::MobilityRegistrationUpdating)
-        } else if orch.state().is_deregistered()
-            && orch.state().mm_substate() != MmSubState::RegisteredInitiated
-            && !orch.timers().t3511.is_running()
-            && !orch.timers().t3502.is_running()
-        {
+        } else if main_starts_initial_registration_620(orch) {
             orch.start_registration(RegistrationType::InitialRegistration)
         } else {
             Vec::new()
         }
+    }
+
+    /// main.rs's decision, on a cell change that starts no update, to start an
+    /// initial registration: [`MmOrchestrator::initial_registration_on_cell_change`]
+    /// (#620).
+    fn main_starts_initial_registration_620(orch: &MmOrchestrator) -> bool {
+        orch.initial_registration_on_cell_change()
     }
 
     /// **#610 review m1**, TS 24.501 §5.1.3.2.1.3.6 and §5.2.2.3.5: a
@@ -15552,6 +17768,8 @@ mod tests {
             let mut orch = registered_idle_updated();
             orch.set_serving_tai(TAI_IN_LIST);
             orch.state_mut().switch_cm_state(cm);
+            // The network still holds the context a USIM removal deletes (#686).
+            let sec = orch.security_context().clone();
             orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
             assert_eq!(
                 orch.state().mm_substate(),
@@ -15562,7 +17780,10 @@ mod tests {
                 orch.on_nas_signalling_connection_released().is_empty(),
                 "{what}: a release"
             );
-            let outs = deregistration_accept_606(&mut orch, 2);
+            let mut accept = Vec::new();
+            nextgsim_nas::messages::mm::DeregistrationAcceptUeOriginating::new()
+                .encode(&mut accept);
+            let outs = orch.handle_downlink(&protect_downlink_under(&sec, &accept, 2));
             assert!(outs.is_empty(), "{what}: a stray Accept: {outs:?}");
             let outs = main_cell_change_610(&mut orch, tai);
             assert!(
@@ -15576,6 +17797,317 @@ mod tests {
                 "{what}"
             );
             assert!(orch.is_usim_invalid(), "{what}: the USIM is unavailable");
+        }
+    }
+
+    /// The emergency REGISTRATION REQUEST `outs` carries, sent without any
+    /// NAS security (security header type 0), decoded (#625).
+    fn unprotected_emergency_request_625(outs: &[MmOutput], what: &str) -> RegistrationRequest {
+        let sent: Vec<&Vec<u8>> = outs
+            .iter()
+            .filter_map(|o| match o {
+                MmOutput::SendNasPdu(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent.len(),
+            1,
+            "{what}: one REGISTRATION REQUEST sent: {outs:?}"
+        );
+        let pdu = sent[0];
+        assert_eq!(&pdu[..3], &[0x7E, 0x00, 0x41], "{what}: unprotected");
+        let req = RegistrationRequest::decode(&mut &pdu[3..]).expect("a REGISTRATION REQUEST");
+        assert_eq!(
+            req.registration_type.registration_type,
+            RegistrationType::EmergencyRegistration,
+            "{what}"
+        );
+        req
+    }
+
+    /// **#625**, TS 24.501 §5.2.2.3.5: in 5GMM-DEREGISTERED.NO-SUPI "the UE may
+    /// initiate the registration procedure for initial registration for
+    /// emergency services". The USIM unavailable three ways: removed (#610,
+    /// #624), after an AUTHENTICATION REJECT (§5.4.1.3.5), after a REGISTRATION
+    /// REJECT cause 3 (§5.5.1.2.5). In each, a normal initial registration is
+    /// still refused, and an emergency one is sent: with the PEI as identity
+    /// (§5.5.1.2.2 f), the IMEISV, TS 23.003 §6.4), ngKSI "no key is
+    /// available", and unprotected, since the 5G-GUTI and 5G NAS security
+    /// context are the USIM's (Annex C.1). A USIM removal deletes both since
+    /// #686; a UE that still holds them with the USIM unavailable uses
+    /// neither. T3510 runs, no SUCI is stored, and the uplink NAS COUNT is not
+    /// used. Before, every registration type was refused without a valid USIM.
+    ///
+    /// REVERT-VERIFIED: refusing every type again fails at "USIM removal, Idle:
+    /// one REGISTRATION REQUEST sent"; with the USIM's identity, ngKSI and
+    /// protection all used again (`no_usim` false), at "USIM removal, Idle:
+    /// the PEI"; with only the ngKSI in use kept, at "USIM unavailable, 5G-GUTI
+    /// held, Idle: the whole request: no ngKSI, the PEI".
+    #[test]
+    fn an_emergency_registration_without_a_valid_usim_carries_the_pei_625() {
+        // DEFAULT_IMEISV "4370816125816151": type IMEISV (0b101), even.
+        const PEI: [u8; 9] = [0x45, 0x73, 0x80, 0x61, 0x21, 0x85, 0x61, 0x51, 0xF1];
+        let mut cases: Vec<(String, MmOrchestrator)> = Vec::new();
+        for cm in [CmState::Idle, CmState::Connected] {
+            let mut orch = registered_ue_in(cm);
+            orch.start_deregistration_for(DeregistrationCause::UsimRemoval);
+            // Deleted with the USIM since #686.
+            assert!(orch.stored_guti.is_none() && !orch.security_context().is_active());
+            cases.push((format!("USIM removal, {cm:?}"), orch));
+            // The #625 guard, kept as defence in depth: a USIM marked
+            // unavailable while its 5G-GUTI and context are still held.
+            let mut orch = registered_ue_in(cm);
+            orch.usim_invalid = true;
+            orch.state_mut()
+                .switch_mm_state(MmSubState::DeregisteredNoSupi);
+            assert!(orch.stored_guti.is_some() && orch.security_context().is_active());
+            cases.push((format!("USIM unavailable, 5G-GUTI held, {cm:?}"), orch));
+        }
+        let mut orch = new_orch();
+        // The §5.3.20.2 event counter at its maximum: a reject without
+        // integrity protection is handled as a protected one.
+        orch.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]));
+        let mut reject = Vec::new();
+        nextgsim_nas::messages::mm::AuthenticationReject::new().encode(&mut reject);
+        orch.handle_downlink(&reject);
+        cases.push(("AUTHENTICATION REJECT".to_string(), orch));
+        let mut orch = new_orch();
+        // The §5.3.20.2 event counter at its maximum: a reject without
+        // integrity protection is handled as a protected one.
+        orch.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::IllegalUe, None));
+        cases.push(("REGISTRATION REJECT cause 3".to_string(), orch));
+
+        for (what, mut orch) in cases {
+            assert!(orch.is_usim_invalid(), "{what}: precondition");
+            orch.timers.stop(TIMER_T3510, true);
+            orch.timers.stop(TIMER_T3519, true);
+            orch.stored_suci = None;
+            let count = *orch.security_context().uplink_count();
+            assert!(
+                orch.start_registration(RegistrationType::InitialRegistration)
+                    .is_empty(),
+                "{what}: a normal registration is still refused"
+            );
+
+            let outs = orch.start_registration(RegistrationType::EmergencyRegistration);
+            let req = unprotected_emergency_request_625(&outs, &what);
+            assert_eq!(
+                (
+                    req.mobile_identity.identity_type,
+                    req.mobile_identity.data.as_slice()
+                ),
+                (MobileIdentityType::ImeiSv, PEI.as_slice()),
+                "{what}: the PEI"
+            );
+            assert!(req.ng_ksi.is_no_key(), "{what}: no ngKSI");
+            // The whole request, kept for the SECURITY MODE COMPLETE's NAS
+            // message container (§4.4.6), names the same.
+            let full = orch
+                .last_registration_request
+                .as_ref()
+                .map(|p| RegistrationRequest::decode(&mut &p[3..]).expect("decodes"))
+                .expect("the whole request kept");
+            assert_eq!(
+                (full.ng_ksi.is_no_key(), &full.mobile_identity),
+                (true, &req.mobile_identity),
+                "{what}: the whole request: no ngKSI, the PEI"
+            );
+            assert!(orch.timers().t3510.is_running(), "{what}: T3510");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredInitiated,
+                "{what}"
+            );
+            assert!(
+                orch.stored_suci.is_none() && !orch.timers().t3519.is_running(),
+                "{what}: no SUCI sent"
+            );
+            assert_eq!(
+                *orch.security_context().uplink_count(),
+                count,
+                "{what}: the uplink NAS COUNT is not used"
+            );
+        }
+    }
+
+    /// **#625**, the control: with a valid USIM an emergency registration
+    /// still identifies the UE as before (§5.5.1.2.2): with the SUCI and no
+    /// ngKSI when it holds neither a 5G-GUTI nor a context, and with its
+    /// 5G-GUTI and ngKSI, protected, after a normal de-registration (an
+    /// initial NAS message from 5GMM-IDLE, type 1, §4.4.6).
+    ///
+    /// REVERT-VERIFIED: with the PEI for every emergency registration, this
+    /// fails at "no 5G-GUTI: the SUCI".
+    #[test]
+    fn an_emergency_registration_with_a_valid_usim_keeps_its_identity_625() {
+        let mut orch = new_orch();
+        let outs = orch.start_registration(RegistrationType::EmergencyRegistration);
+        let req = unprotected_emergency_request_625(&outs, "no 5G-GUTI");
+        assert_eq!(
+            req.mobile_identity,
+            Ie5gsMobileIdentity::new(MobileIdentityType::Suci, orch.identity.suci.clone()),
+            "no 5G-GUTI: the SUCI"
+        );
+        assert!(req.ng_ksi.is_no_key());
+
+        let mut orch = registered_ue_in(CmState::Idle);
+        let guti = orch.stored_guti.clone().expect("a 5G-GUTI");
+        orch.start_deregistration_for(DeregistrationCause::ExplicitDeregistration);
+        deregistration_accept_606(&mut orch, 2);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNormalService
+        );
+        let outs = orch.start_registration(RegistrationType::EmergencyRegistration);
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(pdu[1], 0x01, "with a 5G-GUTI: integrity protected");
+        let (outer, full) = open_registration_request(&orch, pdu);
+        assert_eq!(
+            full.registration_type.registration_type,
+            RegistrationType::EmergencyRegistration
+        );
+        assert_eq!(outer.mobile_identity, guti, "with a 5G-GUTI: the 5G-GUTI");
+        assert_eq!(outer.ng_ksi, orch.security_context().nas_ksi());
+    }
+
+    /// **#620**, TS 24.501 §5.1.3.2.1.2.1: "5GS services are disabled in the
+    /// UE. No 5GS mobility management function shall be performed" in
+    /// 5GMM-NULL. A switch-off (#624) and disabling 5GS services (#606) leave
+    /// the UE there; a USIM removal leaves it in 5GMM-DEREGISTERED.NO-SUPI
+    /// (§5.1.3.2.1.3.6), where only an emergency registration may follow
+    /// (§5.2.2.3.5). After each, from 5GMM-IDLE or 5GMM-CONNECTED, a cell
+    /// change through main.rs's path, to a TAI outside the TAI list or in it,
+    /// starts no registration: main.rs does not try one, nothing is sent, and
+    /// the state stays. Before, main.rs started an initial registration for
+    /// any RM-DEREGISTERED UE, and from 5GMM-NULL the REGISTRATION REQUEST went
+    /// out. The control, a normal de-registration completed by its
+    /// DEREGISTRATION ACCEPT, still registers again on the cell change.
+    ///
+    /// REVERT-VERIFIED: with main.rs's old conditions and no 5GMM-NULL check
+    /// in `start_registration`, this fails at "SwitchOff, Idle, TAI [99, f9,
+    /// 07, 00, 00, 02]: main.rs starts no registration"; with the conditions
+    /// but without the 5GMM-NULL term, at the same place; without the USIM
+    /// term, at "UsimRemoval, Idle, TAI [99, f9, 07, 00, 00, 02]: main.rs
+    /// starts no registration".
+    #[test]
+    fn a_cell_change_after_switch_off_disable_5gs_or_usim_removal_registers_nothing_620() {
+        use DeregistrationCause::{Disable5g, ExplicitDeregistration, SwitchOff, UsimRemoval};
+        for cm in [CmState::Idle, CmState::Connected] {
+            for (cause, end) in [
+                (SwitchOff, MmSubState::Null),
+                (Disable5g, MmSubState::Null),
+                (UsimRemoval, MmSubState::DeregisteredNoSupi),
+                (
+                    ExplicitDeregistration,
+                    MmSubState::DeregisteredNormalService,
+                ),
+            ] {
+                for tai in [TAI_NOT_IN_LIST, TAI_IN_LIST] {
+                    let what = format!("{cause:?}, {cm:?}, TAI {tai:02x?}");
+                    let mut orch = registered_ue_in(cm);
+                    orch.set_serving_tai(TAI_IN_LIST);
+                    orch.start_deregistration_for(cause);
+                    if orch.state().mm_substate() == MmSubState::DeregisteredInitiated {
+                        // A normal de-registration waits for its Accept.
+                        deregistration_accept_606(&mut orch, 2);
+                    }
+                    assert_eq!(orch.state().mm_substate(), end, "{what}: de-registered");
+
+                    let registers = cause == ExplicitDeregistration;
+                    orch.set_serving_tai(tai);
+                    assert_eq!(
+                        main_starts_initial_registration_620(&orch),
+                        registers,
+                        "{what}: main.rs starts no registration (true for the control)"
+                    );
+                    let outs = main_cell_change_610(&mut orch, tai);
+                    let sent: Vec<&Vec<u8>> = outs
+                        .iter()
+                        .filter_map(|o| match o {
+                            MmOutput::SendNasPdu(p) => Some(p),
+                            _ => None,
+                        })
+                        .collect();
+                    if registers {
+                        assert_eq!(sent.len(), 1, "{what}: one PDU: {outs:?}");
+                        let (_, req) = open_registration_request(&orch, sent[0]);
+                        assert_eq!(
+                            req.registration_type.registration_type,
+                            RegistrationType::InitialRegistration,
+                            "{what}: the control registers again"
+                        );
+                        assert_eq!(
+                            orch.state().mm_substate(),
+                            MmSubState::RegisteredInitiated,
+                            "{what}"
+                        );
+                    } else {
+                        assert!(sent.is_empty(), "{what}: nothing sent: {outs:?}");
+                        assert_eq!(orch.state().mm_substate(), end, "{what}: the state stays");
+                    }
+                }
+            }
+        }
+    }
+
+    /// **#620**, TS 24.501 §5.1.3.2.1.2.1: in 5GMM-NULL no registration is
+    /// started by any other trigger either. With T3346 running from a SERVICE
+    /// REJECT #22 (§5.6.1.5) when the UE is switched off or disables 5GS
+    /// services:
+    /// - `start_registration`, of every type, sends nothing and leaves the UE
+    ///   in 5GMM-NULL. Before, with T3346 running, it deferred a normal one and
+    ///   moved the UE to 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION, out of
+    ///   5GMM-NULL, and it sent an emergency one;
+    /// - T3346 keeps running, and its expiry sends no REGISTRATION REQUEST.
+    ///   Before, it retried the registration of an RM-DEREGISTERED UE.
+    ///
+    /// REVERT-VERIFIED: without the 5GMM-NULL check in `start_registration`,
+    /// this fails at "SwitchOff: InitialRegistration: still in 5GMM-NULL";
+    /// without the one in `build_and_send_registration`, at "SwitchOff: T3346
+    /// expiry: nothing sent".
+    #[test]
+    fn no_registration_starts_in_5gmm_null_620() {
+        for cause in [
+            DeregistrationCause::SwitchOff,
+            DeregistrationCause::Disable5g,
+        ] {
+            let mut orch = connected_without_user_plane_with_sr_in_flight();
+            reject_service_request(&mut orch, MmCause::Congestion, Some(0x05), 2);
+            assert!(orch.state().is_registered(), "{cause:?}: precondition");
+            assert!(orch.timers().t3346.is_running(), "{cause:?}: precondition");
+            orch.start_deregistration_for(cause);
+            if orch.state().mm_substate() == MmSubState::DeregisteredInitiated {
+                deregistration_accept_606(&mut orch, 3);
+            }
+            assert_eq!(orch.state().mm_substate(), MmSubState::Null, "{cause:?}");
+            assert!(orch.timers().t3346.is_running(), "{cause:?}: T3346 runs on");
+
+            for reg_type in [
+                RegistrationType::InitialRegistration,
+                RegistrationType::EmergencyRegistration,
+                RegistrationType::MobilityRegistrationUpdating,
+                RegistrationType::PeriodicRegistrationUpdating,
+            ] {
+                let outs = orch.start_registration(reg_type);
+                assert_eq!(
+                    (outs, orch.state().mm_substate()),
+                    (Vec::new(), MmSubState::Null),
+                    "{cause:?}: {reg_type:?}: still in 5GMM-NULL, nothing sent"
+                );
+            }
+
+            orch.timers.stop(TIMER_T3346, true);
+            let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3346, true, 1));
+            assert!(
+                !outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+                "{cause:?}: T3346 expiry: nothing sent: {outs:?}"
+            );
+            assert_eq!(orch.state().mm_substate(), MmSubState::Null, "{cause:?}");
         }
     }
 
@@ -15620,8 +18152,10 @@ mod tests {
                 let what = format!("{cause:?}, {cm:?}");
                 let mut orch = registered_ue_in(cm);
                 let count = *orch.security_context().uplink_count();
+                // A USIM removal deletes the context after sending (#686).
+                let sec = orch.security_context().clone();
                 let outs = orch.start_deregistration_for(cause);
-                let (_, plain) = opened_uplink(&orch, first_sent_pdu(&outs), count);
+                let (_, plain) = opened_uplink_under(&sec, first_sent_pdu(&outs), count);
                 assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER, "{what}");
                 let req = DeregistrationRequestUeOriginating::decode(&mut &plain[3..])
                     .expect("a DEREGISTRATION REQUEST");
@@ -15691,6 +18225,234 @@ mod tests {
             orch.state().mm_substate(),
             MmSubState::RegisteredNormalService
         );
+    }
+
+    /// The NAS PDUs `outs` sends (#695).
+    fn sent_pdus_695(outs: &[MmOutput]) -> Vec<&Vec<u8>> {
+        outs.iter()
+            .filter_map(|o| match o {
+                MmOutput::SendNasPdu(p) => Some(p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// **#695**, TS 24.501 §5.5.1.2.7 f), §5.5.1.3.7 l): a switch-off or a USIM
+    /// removal aborts a registration in progress, initial or update: T3510
+    /// stops, and no T3510 expiry moves the UE out of 5GMM-NULL or NO-SUPI or
+    /// schedules a retry. Before, T3510 ran on, and its expiry moved the UE to
+    /// DEREGISTERED.ATTEMPTING-REGISTRATION, or for an update to
+    /// 5GMM-REGISTERED, with T3511 running.
+    ///
+    /// REVERT-VERIFIED: without the abort in `start_deregistration_for`, or
+    /// without only its T3510 stop, this fails at "T3510 stopped"; without the
+    /// guard on a T3510 expiry outside 5GMM-REGISTERED-INITIATED, at "a stale
+    /// T3510 expiry".
+    #[test]
+    fn a_switch_off_or_usim_removal_aborts_the_registration_in_progress_695() {
+        for reg_type in [
+            RegistrationType::InitialRegistration,
+            RegistrationType::MobilityRegistrationUpdating,
+            RegistrationType::PeriodicRegistrationUpdating,
+        ] {
+            for (cause, end) in [
+                (DeregistrationCause::SwitchOff, MmSubState::Null),
+                (
+                    DeregistrationCause::UsimRemoval,
+                    MmSubState::DeregisteredNoSupi,
+                ),
+            ] {
+                let what = format!("{reg_type:?}, {cause}");
+                let mut orch = if reg_type == RegistrationType::InitialRegistration {
+                    establish_security_context()
+                } else {
+                    registered_with_update_in_flight(reg_type, TAI_NOT_IN_LIST)
+                };
+                assert!(orch.timers().t3510.is_running(), "{what}: precondition");
+                let outs = orch.start_deregistration_for(cause);
+                assert_eq!(
+                    sent_pdus_695(&outs).len(),
+                    1,
+                    "{what}: the DEREGISTRATION REQUEST goes out: {outs:?}"
+                );
+                assert_eq!(orch.state().mm_substate(), end, "{what}");
+                assert!(!orch.timers().t3510.is_running(), "{what}: T3510 stopped");
+
+                let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3510, true, 1));
+                assert!(outs.is_empty(), "{what}: a stale T3510 expiry: {outs:?}");
+                assert_eq!(orch.state().mm_substate(), end, "{what}: still in");
+                assert!(
+                    !orch.timers().t3511.is_running(),
+                    "{what}: no retry scheduled"
+                );
+            }
+        }
+    }
+
+    /// **#695**, TS 24.501 §5.5.1.2.7 f): a normal de-registration aborts an
+    /// initial registration in progress and is performed: T3510 stops, the UE
+    /// waits in 5GMM-DEREGISTERED-INITIATED, and the DEREGISTRATION ACCEPT
+    /// completes it. Before, T3510 expiry moved the UE to
+    /// DEREGISTERED.ATTEMPTING-REGISTRATION, so the Accept was ignored, T3521
+    /// expiries too, and T3511 registered the UE again.
+    ///
+    /// REVERT-VERIFIED: without the abort in `start_deregistration_for`, this
+    /// fails at "T3510 stopped"; without the guard on a T3510 expiry outside
+    /// 5GMM-REGISTERED-INITIATED, at "still waiting for the Accept".
+    #[test]
+    fn a_normal_deregistration_aborts_an_initial_registration_in_progress_695() {
+        let mut orch = establish_security_context();
+        assert!(orch.timers().t3510.is_running(), "precondition");
+        let outs = orch.start_deregistration_for(DeregistrationCause::ExplicitDeregistration);
+        assert_eq!(sent_pdus_695(&outs).len(), 1, "{outs:?}");
+        assert!(!orch.timers().t3510.is_running(), "T3510 stopped");
+        assert!(orch.timers().t3521.is_running());
+
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3510, true, 1));
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredInitiated,
+            "still waiting for the Accept"
+        );
+        deregistration_accept_606(&mut orch, 1);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNormalService
+        );
+        assert!(!orch.timers().t3511.is_running());
+    }
+
+    /// **#695**, TS 24.501 §5.5.1.3.7 l), "Otherwise": a normal de-registration
+    /// started during a mobility or periodic update waits for it, and "shall be
+    /// initiated after successful completion" of the update: nothing is sent
+    /// at once, the update's REGISTRATION ACCEPT sends the DEREGISTRATION
+    /// REQUEST in place of `RegistrationSucceeded`, and its Accept ends it.
+    /// Before, the request went out at once with T3510 running, and T3510
+    /// expiry moved the UE back to 5GMM-REGISTERED.
+    ///
+    /// REVERT-VERIFIED: without the deferral, this fails at "nothing sent
+    /// yet"; re-initiating only after a registration for mobility (as #610's
+    /// TAI change does), at "after the update" for the periodic one.
+    #[test]
+    fn a_normal_deregistration_during_an_update_follows_it_695() {
+        for reg_type in [
+            RegistrationType::MobilityRegistrationUpdating,
+            RegistrationType::PeriodicRegistrationUpdating,
+        ] {
+            let mut orch = registered_with_update_in_flight(reg_type, TAI_NOT_IN_LIST);
+            let outs = orch.start_deregistration_for(DeregistrationCause::ExplicitDeregistration);
+            assert!(outs.is_empty(), "{reg_type:?}: nothing sent yet: {outs:?}");
+            assert!(orch.timers().t3510.is_running(), "{reg_type:?}");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredInitiated,
+                "{reg_type:?}: the update goes on"
+            );
+
+            let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 2);
+            let outs = orch.handle_downlink(&acc);
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::DeregisteredInitiated,
+                "{reg_type:?}: after the update: {outs:?}"
+            );
+            assert!(
+                !outs.contains(&MmOutput::RegistrationSucceeded),
+                "{reg_type:?}: {outs:?}"
+            );
+            let last = *sent_pdus_695(&outs).last().expect("a request sent");
+            let count = NasCount::new(
+                0,
+                orch.security_context().uplink_count().sqn.wrapping_sub(1),
+            );
+            let (_, plain) = opened_uplink(&orch, last, count);
+            assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER, "{reg_type:?}");
+
+            deregistration_accept_606(&mut orch, 3);
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::DeregisteredNormalService,
+                "{reg_type:?}"
+            );
+        }
+    }
+
+    /// **#695**, TS 24.501 Table 10.2.1: a registration is retried on T3511 or
+    /// T3502 expiry, and started on T3346 expiry, only "if still required". A
+    /// UE-initiated de-registration ends that: it stops T3511 and T3502, and
+    /// T3346, which runs on (§5.3.9), registers on expiry only in the state
+    /// that waited for it. Here a
+    /// failed initial registration (T3511, then T3502) and a mobility update
+    /// rejected with #22 (T3346) are followed by a switch-off and a normal
+    /// de-registration. Before, each expiry sent a REGISTRATION REQUEST (only
+    /// 5GMM-NULL refused it, since #620).
+    ///
+    /// REVERT-VERIFIED: without stopping T3511 and T3502 in
+    /// `end_deregistration`, this fails at "stopped"; without the T3346 state
+    /// check, at "no REGISTRATION REQUEST" for T3346 after the normal
+    /// de-registration.
+    #[test]
+    fn a_deregistration_ends_the_registration_retries_695() {
+        for cause in [
+            DeregistrationCause::SwitchOff,
+            DeregistrationCause::ExplicitDeregistration,
+        ] {
+            for timer in [TIMER_T3511, TIMER_T3502, TIMER_T3346] {
+                let what = format!("{cause}, timer {timer}");
+                let mut orch = if timer == TIMER_T3346 {
+                    let mut orch = registered_with_update_in_flight(
+                        RegistrationType::MobilityRegistrationUpdating,
+                        TAI_NOT_IN_LIST,
+                    );
+                    let rej = protect_downlink(
+                        &orch,
+                        &build_registration_reject_pdu(MmCause::Congestion, Some(0x22)),
+                        2,
+                    );
+                    orch.handle_downlink(&rej);
+                    assert!(orch.timers().t3346.is_running(), "{what}: precondition");
+                    orch
+                } else {
+                    let mut orch = establish_security_context();
+                    orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3510, true, 1));
+                    assert!(orch.timers().t3511.is_running(), "{what}: precondition");
+                    if timer == TIMER_T3502 {
+                        orch.timers.stop(TIMER_T3511, true);
+                        orch.timers.start(TIMER_T3502, true);
+                    }
+                    orch
+                };
+                orch.start_deregistration_for(cause);
+                if cause == DeregistrationCause::ExplicitDeregistration {
+                    let dl = if timer == TIMER_T3346 { 3 } else { 1 };
+                    deregistration_accept_606(&mut orch, dl);
+                }
+                let end = orch.state().mm_substate();
+                assert!(
+                    matches!(
+                        end,
+                        MmSubState::Null | MmSubState::DeregisteredNormalService
+                    ),
+                    "{what}: de-registered: {end}"
+                );
+                assert!(
+                    !orch.timers().t3511.is_running() && !orch.timers().t3502.is_running(),
+                    "{what}: T3511 and T3502 stopped"
+                );
+                if timer != TIMER_T3346 {
+                    // Stopped, they do not expire.
+                    continue;
+                }
+
+                assert!(orch.timers().t3346.is_running(), "{what}: T3346 runs on");
+                let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(timer, true, 1));
+                assert!(
+                    sent_pdus_695(&outs).is_empty(),
+                    "{what}: no REGISTRATION REQUEST: {outs:?}"
+                );
+                assert_eq!(orch.state().mm_substate(), end, "{what}");
+            }
+        }
     }
 
     // TS 24.501 §5.4.3.3: the UE reuses a stored SUCI while T3519 runs and only
