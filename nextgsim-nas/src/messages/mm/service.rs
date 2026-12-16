@@ -578,16 +578,20 @@ impl ServiceReject {
                     }
                     let mut value = vec![0u8; len];
                     buf.copy_to_slice(&mut value);
-                    match iei {
+                    // TS 24.501 §7.6.3: of an IE repeated where it may not be,
+                    // only the first occurrence is handled (#707). Before, the
+                    // last one was.
+                    let field = match iei {
                         service_reject_iei::FORBIDDEN_TAIS_ROAMING
                         | service_reject_iei::FORBIDDEN_TAIS_ROAMING_OLD => {
-                            msg.forbidden_tais_roaming = Some(value);
+                            &mut msg.forbidden_tais_roaming
                         }
                         service_reject_iei::ACCESS_TECH_UTILIZATION_CONTROL => {
-                            msg.access_tech_utilization_control = Some(value);
+                            &mut msg.access_tech_utilization_control
                         }
-                        _ => msg.forbidden_tais_service = Some(value),
-                    }
+                        _ => &mut msg.forbidden_tais_service,
+                    };
+                    field.get_or_insert(value);
                 }
                 _ => {
                     // Skip an IE this decoder does not keep, by its format
@@ -885,6 +889,25 @@ mod tests {
         assert_eq!(
             decoded.access_tech_utilization_control,
             msg.access_tech_utilization_control
+        );
+    }
+
+    /// **#707**, TS 24.501 §7.6.3: of a repeated forbidden-TAI IE the first
+    /// counts, whichever IEI it came with.
+    ///
+    /// REVERT-VERIFIED: with the last one kept, this fails at "the first".
+    #[test]
+    fn service_reject_keeps_the_first_of_a_repeated_forbidden_tai_ie_707() {
+        let body = [
+            22u8, // 5GMM cause
+            0x3B, 7, 0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x07, //
+            0x1D, 7, 0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x09,
+        ];
+        let decoded = ServiceReject::decode(&mut &body[..]).unwrap();
+        assert_eq!(
+            decoded.forbidden_tais_roaming.as_deref(),
+            Some(&body[3..10]),
+            "the first"
         );
     }
 
