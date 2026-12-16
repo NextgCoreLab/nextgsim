@@ -4346,10 +4346,37 @@ pub fn build_handover_command_with_bearers_params(
     if sessions.is_empty() {
         return Ok(out);
     }
+    let (drbs, rlc_bearers) = session_bearer_lists(sessions)?;
+    let rbc = RadioBearerConfig {
+        extensions: Default::default(),
+        srb_to_add_mod_list: None,
+        srb3_to_release: None,
+        drb_to_add_mod_list: Some(DRB_ToAddModList(drbs)),
+        drb_to_release_list: None,
+        security_config: None,
+    };
+    let mut cgc = build_handover_cell_group_config(
+        params.target_phys_cell_id,
+        params.new_ue_identity,
+        params.t304_ms,
+    )?;
+    cgc.rlc_bearer_to_add_mod_list = Some(CellGroupConfigRlc_BearerToAddModList(rlc_bearers));
+    out.radio_bearer_config = Some(encode_rrc(&rbc)?);
+    out.master_cell_group = Some(encode_rrc(&cgc)?);
+    Ok(out)
+}
+
+/// Every session's `DRB-ToAddMod`s and their `RLC-BearerConfig`s, for a
+/// message that states a UE's whole DRB layout: a handover command (#626) or
+/// an RRCResume (#671). Refuses what
+/// [`build_handover_command_with_bearers_params`] documents.
+pub(crate) fn session_bearer_lists(
+    sessions: &[HandoverBearerSession],
+) -> Result<(Vec<DRB_ToAddMod>, Vec<RLC_BearerConfig>), RrcReconfigurationError> {
     let total: usize = sessions.iter().map(|s| s.specs.len()).sum();
     if total > 29 {
         return Err(RrcReconfigurationError::InvalidFieldValue(format!(
-            "a handover command states at most 29 DRBs (maxDRB), not {total}"
+            "a message states at most 29 DRBs (maxDRB), not {total}"
         )));
     }
     let mut drbs = Vec::with_capacity(total);
@@ -4361,7 +4388,7 @@ pub fn build_handover_command_with_bearers_params(
             .any(|s| s.pdu_session_id == session.pdu_session_id)
         {
             return Err(RrcReconfigurationError::InvalidFieldValue(format!(
-                "PDU session {} is named twice in one handover command",
+                "PDU session {} is named twice in one bearer layout",
                 session.pdu_session_id
             )));
         }
@@ -4388,23 +4415,7 @@ pub fn build_handover_command_with_bearers_params(
                 .unwrap_or_default(),
         );
     }
-    let rbc = RadioBearerConfig {
-        extensions: Default::default(),
-        srb_to_add_mod_list: None,
-        srb3_to_release: None,
-        drb_to_add_mod_list: Some(DRB_ToAddModList(drbs)),
-        drb_to_release_list: None,
-        security_config: None,
-    };
-    let mut cgc = build_handover_cell_group_config(
-        params.target_phys_cell_id,
-        params.new_ue_identity,
-        params.t304_ms,
-    )?;
-    cgc.rlc_bearer_to_add_mod_list = Some(CellGroupConfigRlc_BearerToAddModList(rlc_bearers));
-    out.radio_bearer_config = Some(encode_rrc(&rbc)?);
-    out.master_cell_group = Some(encode_rrc(&cgc)?);
-    Ok(out)
+    Ok((drbs, rlc_bearers))
 }
 
 /// Builds and encodes a handover command stating the target's radio bearers

@@ -832,6 +832,54 @@ mod tests {
         let bytes = encode_rrc_resume_request1(&params).unwrap();
         assert!(decode_rrc_resume_request1(&bytes[..3]).is_err());
     }
+
+    /// #671: an RRCResume can restate the suspended UE's DRBs beside SRB1, with
+    /// their RLC bearers beside SRB1's, still `fullConfig`; with no session it is
+    /// the fresh resume byte for byte.
+    #[test]
+    fn a_resume_restates_the_drbs_beside_srb1_671() {
+        use crate::procedures::drb_l2_config::DrbRlcMode;
+        use crate::procedures::rrc_reconfiguration::{
+            lcid_for_drb, read_drb_specs, DrbIntegrityProtection, DrbSpec, HandoverBearerSession,
+        };
+        let sessions = [HandoverBearerSession {
+            pdu_session_id: 5,
+            specs: vec![DrbSpec {
+                drb_id: 5,
+                lcid: 8,
+                qfis: vec![5, 6],
+                default_drb: true,
+                sdap_header: true,
+                integrity_protection: DrbIntegrityProtection::Enabled,
+            }],
+            rlc_mode: DrbRlcMode::Acknowledged,
+        }];
+        let params = rrc_resume_params_with_bearers(1, None, &sessions).expect("params");
+        let data = decode_rrc_resume(&encode_rrc_resume(&params).expect("encode")).expect("decode");
+        assert!(data.full_config);
+        let rbc = data.radio_bearer_config.expect("a radioBearerConfig");
+        assert_eq!(
+            rbc.srb_to_add_mod_list.as_ref().map(|l| l.0.len()),
+            Some(1),
+            "SRB1 is still there"
+        );
+        let specs = read_drb_specs(&rbc, 5);
+        assert_eq!(specs.len(), 1);
+        assert_eq!((specs[0].drb_id, specs[0].qfis.clone()), (5, vec![5, 6]));
+        let cgc: CellGroupConfig =
+            decode_rrc(&data.master_cell_group.expect("a masterCellGroup")).expect("cgc");
+        assert_eq!(lcid_for_drb(&cgc, 5), Some(8));
+        assert_eq!(
+            cgc.rlc_bearer_to_add_mod_list.map(|l| l.0.len()),
+            Some(2),
+            "SRB1's RLC bearer and the DRB's"
+        );
+
+        let fresh = encode_rrc_resume(&fresh_rrc_resume_params(1, None).unwrap()).unwrap();
+        let none =
+            encode_rrc_resume(&rrc_resume_params_with_bearers(1, None, &[]).unwrap()).unwrap();
+        assert_eq!(fresh, none);
+    }
 }
 
 // ============================================================================
@@ -995,10 +1043,11 @@ pub fn decode_rrc_resume(bytes: &[u8]) -> Result<RrcResumeData, RrcResumeError> 
 /// would ask the UE to merge them into a stored configuration that does not exist,
 /// and a UE that had a real one would end up with a mixture neither side intended.
 ///
-/// This is honest rather than complete: a UE resumed this way loses its bearers, so
-/// the user plane needs re-establishing after a resume. Storing the configuration
-/// alongside the security context is what a delta would need, and that is the next
-/// step here — not a different `fullConfig` decision.
+/// A UE resumed with this alone loses its DRBs (§5.3.5.11). Since #671 the gNB
+/// keeps the DRBs it told the UE of and restates them beside SRB1 with
+/// [`rrc_resume_params_with_bearers`], still with `fullConfig`: the UE sets them
+/// up as new, so its sessions keep their user plane. This function is what that
+/// one starts from, and what a UE with no DRB gets.
 /// # The measurement configuration is not optional here
 ///
 /// `meas_config` is threaded in rather than left `None` (issue #170) because
@@ -1020,4 +1069,43 @@ pub fn fresh_rrc_resume_params(
         full_config: true,
         meas_config,
     })
+}
+
+/// [`fresh_rrc_resume_params`] restating the DRBs the UE had when it was
+/// suspended (nextgsim #671): SRB1 and every session's DRBs in the
+/// `radioBearerConfig`, and their RLC bearers beside SRB1's in the
+/// `masterCellGroup`.
+///
+/// Still `fullConfig`. The UE releases every DRB and sets up those named
+/// (TS 38.331 §5.3.5.11, NOTE 3: "the DRB re-setup is equivalent with a new
+/// DRB setup"; §5.3.13.4 performs the radio bearer configuration of
+/// §5.3.5.6), so a session restated here keeps its user plane, and one left
+/// out loses it. With no session this is [`fresh_rrc_resume_params`]. Refuses
+/// what [`crate::procedures::rrc_reconfiguration::build_handover_command_with_bearers_params`]
+/// refuses.
+pub fn rrc_resume_params_with_bearers(
+    rrc_transaction_id: u8,
+    meas_config: Option<A3MeasConfigParams>,
+    sessions: &[crate::procedures::rrc_reconfiguration::HandoverBearerSession],
+) -> Result<RrcResumeParams, RrcResumeError> {
+    let mut params = fresh_rrc_resume_params(rrc_transaction_id, meas_config)?;
+    if sessions.is_empty() {
+        return Ok(params);
+    }
+    let (drbs, rlc_bearers) =
+        crate::procedures::rrc_reconfiguration::session_bearer_lists(sessions)
+            .map_err(|e| RrcResumeError::InvalidFieldValue(e.to_string()))?;
+    let mut rbc: RadioBearerConfig = decode_rrc(&params.radio_bearer_config)?;
+    rbc.drb_to_add_mod_list = Some(DRB_ToAddModList(drbs));
+    let mut cgc: CellGroupConfig = decode_rrc(&params.master_cell_group)?;
+    let mut bearers = cgc
+        .rlc_bearer_to_add_mod_list
+        .take()
+        .map(|l| l.0)
+        .unwrap_or_default();
+    bearers.extend(rlc_bearers);
+    cgc.rlc_bearer_to_add_mod_list = Some(CellGroupConfigRlc_BearerToAddModList(bearers));
+    params.radio_bearer_config = encode_rrc(&rbc)?;
+    params.master_cell_group = encode_rrc(&cgc)?;
+    Ok(params)
 }

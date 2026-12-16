@@ -702,6 +702,9 @@ pub enum RrcMessage {
         /// verified with these keys at UL COUNT 0, and SRB1 protection then runs
         /// on them. `None` when the admission derived no `KgNB*`.
         security: Option<Box<crate::rrc::ue_context::ReestablishmentSecurity>>,
+        /// The DRBs the handover command stated (#626), which the UE has when it
+        /// arrives: the RRC context's DRB mirror starts from them (#671).
+        drbs: Vec<nextgsim_rrc::procedures::rrc_reconfiguration::HandoverBearerSession>,
     },
     /// AN release request (from NGAP)
     AnRelease {

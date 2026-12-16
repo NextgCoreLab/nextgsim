@@ -251,6 +251,9 @@ pub struct RrcTask {
     /// `as_security_enabled` the arriving RRCReconfigurationComplete is verified
     /// with them at UL COUNT 0, and SRB1 protection then runs on them.
     pending_handover_security: std::collections::HashMap<i32, ReestablishmentSecurity>,
+    /// The DRBs of each pending handover arrival, as its command stated them
+    /// (#626): the arriving context's DRB mirror (#671).
+    pending_handover_drbs: std::collections::HashMap<i32, super::drb_mirror::DrbMirror>,
     /// Re-establishments heard under an RLS id other than the context's (#397),
     /// by that RLS id: the context's id and when the RRCReestablishment went
     /// out (#406). The RRCReestablishmentRequest proves the UE only by its
@@ -360,6 +363,7 @@ impl RrcTask {
             cho_configured_ues: std::collections::HashSet::new(),
             pending_handover_arrivals: std::collections::HashMap::new(),
             pending_handover_security: std::collections::HashMap::new(),
+            pending_handover_drbs: std::collections::HashMap::new(),
             pending_reestablishment_binds: std::collections::HashMap::new(),
             relay_local_ue_ids: std::collections::HashMap::new(),
             handover_manager: {
@@ -1581,6 +1585,7 @@ impl RrcTask {
         );
         self.pending_handover_arrivals.insert(ue_id, c_rnti);
         self.pending_handover_security.remove(&ue_id);
+        self.pending_handover_drbs.remove(&ue_id);
     }
 
     /// [`Self::handle_expect_handover_arrival`] with the SRB keys the target
@@ -1927,6 +1932,14 @@ impl RrcTask {
                 "UE[{}] has accessed this target cell; reporting HANDOVER NOTIFY",
                 ue_id
             );
+            // The DRBs the handover command stated are the UE's now (#626, #671).
+            let drb_mirror = self
+                .pending_handover_drbs
+                .remove(&ue_id)
+                .unwrap_or_default();
+            if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
+                ctx.drb_mirror = drb_mirror;
+            }
             if let Err(e) = self
                 .task_base
                 .ngap_tx
@@ -2457,6 +2470,13 @@ impl RrcTask {
             ue_id,
             pdu.len()
         );
+        // What the UE is told its DRBs are, for a resume to restate (#671).
+        let config = &self.task_base.config;
+        if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
+            ctx.drb_mirror.apply_reconfiguration(pdu.data(), |psi| {
+                crate::rls::task::drb_rlc_mode(config, psi)
+            });
+        }
         self.send_rrc_message(ue_id, RrcChannel::DlDcch, pdu).await;
         // §5.3.5.5.9: a secondary cell is added by a reconfiguration too, and only
         // makes sense once the UE has a DRB-bearing configuration to add it to.
@@ -2997,6 +3017,7 @@ impl RrcTask {
         if self.pending_handover_arrivals.remove(&ue_id).is_some() {
             info!("UE[{ue_id}]: the pending handover arrival is withdrawn by the release");
         }
+        self.pending_handover_drbs.remove(&ue_id);
         // A pending re-establishment goes with the connection; the release is
         // sent, not held (#414 review)
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
@@ -4141,11 +4162,20 @@ impl Task for RrcTask {
                             RrcMessage::RrcReconfiguration { ue_id, pdu } => {
                                 self.handle_rrc_reconfiguration(ue_id, pdu).await;
                             }
-                            RrcMessage::ExpectHandoverArrival { ue_id, c_rnti, security } => {
+                            RrcMessage::ExpectHandoverArrival {
+                                ue_id,
+                                c_rnti,
+                                security,
+                                drbs,
+                            } => {
                                 self.handle_expect_secured_handover_arrival(
                                     ue_id,
                                     c_rnti,
                                     security.map(|s| *s),
+                                );
+                                self.pending_handover_drbs.insert(
+                                    ue_id,
+                                    super::drb_mirror::DrbMirror::from_sessions(&drbs),
                                 );
                             }
                             RrcMessage::SendHandoverCommand { ue_id, pdu } => {
@@ -8525,6 +8555,83 @@ mod tests {
             !task.expects_handover_arrival(7),
             "and the expectation is spent"
         );
+    }
+
+    /// #671 / #626: the arriving handover-in context's DRB mirror is the layout
+    /// the handover command stated, armed with the arrival; and a DRB setup this
+    /// task sends a connected UE is recorded in its mirror.
+    #[test]
+    fn the_drb_mirror_starts_from_the_command_and_follows_what_is_sent_671() {
+        use nextgsim_rrc::procedures::drb_l2_config::DrbRlcMode;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_multi_drb_reconfiguration_params, encode_rrc_reconfiguration,
+            encode_rrc_reconfiguration_complete, DrbIntegrityProtection, DrbSpec,
+            HandoverBearerSession, RrcReconfigurationCompleteParams,
+        };
+        let spec = |drb_id: u8, lcid: u8| DrbSpec {
+            drb_id,
+            lcid,
+            qfis: vec![1],
+            default_drb: true,
+            sdap_header: true,
+            integrity_protection: DrbIntegrityProtection::Disabled,
+        };
+        let command_drbs = vec![HandoverBearerSession {
+            pdu_session_id: 5,
+            specs: vec![spec(5, 8)],
+            rlc_mode: DrbRlcMode::Unacknowledged,
+        }];
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            establish_pending_setup(&mut task, 7).await;
+            task.handle_expect_handover_arrival(7, 7);
+            task.pending_handover_drbs.insert(
+                7,
+                super::super::drb_mirror::DrbMirror::from_sessions(&command_drbs),
+            );
+            let complete = encode_rrc_reconfiguration_complete(&RrcReconfigurationCompleteParams {
+                rrc_transaction_id: 0,
+            })
+            .unwrap();
+            task.handle_uplink_rrc(7, RrcChannel::UlDcch, OctetString::from_slice(&complete))
+                .await;
+            assert_eq!(
+                task.ue_manager
+                    .try_find_ue(7)
+                    .unwrap()
+                    .drb_mirror
+                    .sessions(),
+                command_drbs,
+                "the arriving context has the command's DRBs"
+            );
+            assert!(task.pending_handover_drbs.is_empty(), "spent");
+
+            let setup = encode_rrc_reconfiguration(
+                &build_multi_drb_reconfiguration_params(
+                    0,
+                    6,
+                    &[spec(6, 9)],
+                    DrbRlcMode::Unacknowledged,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            task.handle_rrc_reconfiguration(7, OctetString::from_slice(&setup))
+                .await;
+            let psis: Vec<u8> = task
+                .ue_manager
+                .try_find_ue(7)
+                .unwrap()
+                .drb_mirror
+                .sessions()
+                .iter()
+                .map(|s| s.pdu_session_id)
+                .collect();
+            assert_eq!(psis, vec![5, 6], "PSI 6's DRB setup is recorded");
+        });
     }
 
     /// The uplink PDUs an RRC task under test asks RLS to rebind, as (from, to).

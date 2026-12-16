@@ -227,6 +227,9 @@ pub struct RrcUeContext {
     /// between could verify at that UE. Sent once the Complete commits the
     /// keys, or under the current keys when the re-establishment expires.
     pub(crate) held_downlink: Vec<(RrcChannel, OctetString)>,
+    /// The DRBs this gNB told the UE it has (#671): restated in an RRCResume,
+    /// which carries `fullConfig`, so a suspend and resume keeps them.
+    pub drb_mirror: super::drb_mirror::DrbMirror,
 }
 
 impl RrcUeContext {
@@ -254,6 +257,7 @@ impl RrcUeContext {
             smc_sent_at: None,
             pending_reestablishment: None,
             held_downlink: Vec::new(),
+            drb_mirror: Default::default(),
         }
     }
 
@@ -459,14 +463,12 @@ pub struct SuspendedUeContext {
     /// Whether SRB1 was protected (AS security active) when the UE was
     /// suspended: a resume brings that back, on a re-established SRB1 (#285).
     pub srb1_protected: bool,
+    /// The UE's DRBs when it was suspended (#671). The RRCResume still carries
+    /// `fullConfig` (issue #107's decision), and restates these beside SRB1, so
+    /// the UE sets them up again rather than losing them: TS 38.331 §5.3.5.11
+    /// releases every DRB, and NOTE 3 has the DRBs named set up as new.
+    pub drb_mirror: super::drb_mirror::DrbMirror,
 }
-
-// NOTE on what is deliberately NOT stored: the UE's radio bearer configuration.
-// `fresh_rrc_resume_params` gives a resumed UE the SRB1 configuration `RRCSetup`
-// builds with `fullConfig` set, which tells it to discard and rebuild rather than
-// merge a delta (issue #107 recorded that decision). Storing a configuration here
-// would only be worth it to send a delta, and the RRC context does not track DRBs at
-// all -- so the honest thing is to keep sending `fullConfig` and say so.
 
 /// RRC UE context manager
 ///
@@ -598,7 +600,9 @@ impl RrcUeContextManager {
         ran_notification_area: Option<RanNotificationArea>,
         t380_minutes: Option<u16>,
     ) -> Option<&SuspendedUeContext> {
-        let srb1_protected = self.contexts.get(&ue_id)?.as_security_active();
+        let ctx = self.contexts.get(&ue_id)?;
+        let srb1_protected = ctx.as_security_active();
+        let drb_mirror = ctx.drb_mirror.clone();
         // Removed from the active map, not merely flagged: the UE is no longer
         // reachable by `ue_id`, and leaving it there would let a downlink send path
         // address a UE that is not listening.
@@ -612,6 +616,7 @@ impl RrcUeContextManager {
                 ran_notification_area,
                 t380_minutes,
                 srb1_protected,
+                drb_mirror,
             },
         );
         self.suspended.get(&full_i_rnti)

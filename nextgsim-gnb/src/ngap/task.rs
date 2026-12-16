@@ -5621,6 +5621,7 @@ impl NgapTask {
                         ue_id,
                         c_rnti: handover_c_rnti(ue_id),
                         security: self.handover_arrival_security(ue_id, ho_ncc),
+                        drbs: self.handover_bearer_sessions(ue_id),
                     })
                     .await
                 {
@@ -5984,6 +5985,34 @@ impl NgapTask {
         }
     }
 
+    /// The DRBs of every session admitted on a handover-in, in PSI order, as
+    /// the handover command states them (#626) and the RRC task's DRB mirror
+    /// starts from them (#671).
+    fn handover_bearer_sessions(
+        &self,
+        ue_id: i32,
+    ) -> Vec<nextgsim_rrc::procedures::rrc_reconfiguration::HandoverBearerSession> {
+        let mut sessions: Vec<_> = self
+            .ue_contexts
+            .get(&ue_id)
+            .map(|c| {
+                c.pdu_sessions
+                    .values()
+                    .filter(|s| !s.drb_specs.is_empty())
+                    .map(
+                        |s| nextgsim_rrc::procedures::rrc_reconfiguration::HandoverBearerSession {
+                            pdu_session_id: s.psi,
+                            specs: s.drb_specs.clone(),
+                            rlc_mode: drb_rlc_mode(&self.task_base.config, s.psi),
+                        },
+                    )
+                    .collect()
+            })
+            .unwrap_or_default();
+        sessions.sort_by_key(|s| s.pdu_session_id);
+        sessions
+    }
+
     /// The Target-to-Source transparent container for a handover-in (#324): an
     /// RRC HandoverCommand wrapping the RRCReconfiguration with
     /// reconfigurationWithSync for this cell.
@@ -6000,25 +6029,9 @@ impl NgapTask {
     fn build_target_to_source_container(&self, ue_id: i32, ncc: u8) -> Option<Vec<u8>> {
         use nextgsim_rrc::procedures::handover_preparation::encode_rrc_handover_command;
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
-            encode_handover_command_with_bearers, HandoverBearerSession, HandoverCommandParams,
-            MasterKeyUpdateParams,
+            encode_handover_command_with_bearers, HandoverCommandParams, MasterKeyUpdateParams,
         };
-        let mut sessions: Vec<HandoverBearerSession> = self
-            .ue_contexts
-            .get(&ue_id)
-            .map(|c| {
-                c.pdu_sessions
-                    .values()
-                    .filter(|s| !s.drb_specs.is_empty())
-                    .map(|s| HandoverBearerSession {
-                        pdu_session_id: s.psi,
-                        specs: s.drb_specs.clone(),
-                        rlc_mode: drb_rlc_mode(&self.task_base.config, s.psi),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        sessions.sort_by_key(|s| s.pdu_session_id);
+        let sessions = self.handover_bearer_sessions(ue_id);
         let reconfiguration = encode_handover_command_with_bearers(
             &HandoverCommandParams {
                 rrc_transaction_id: 0,
@@ -10394,6 +10407,7 @@ pub(crate) mod tests {
                 assert_eq!(lcid_for_drb(&cgc, spec.drb_id), Some(spec.lcid));
             }
         }
+        let mut armed_drbs = None;
         while let Ok(msg) = rrc_rx.try_recv() {
             assert!(
                 !matches!(
@@ -10402,7 +10416,25 @@ pub(crate) mod tests {
                 ),
                 "no DRB setup is sent before the UE arrives"
             );
+            if let TaskMessage::Message(RrcMessage::ExpectHandoverArrival { drbs, .. }) = msg {
+                armed_drbs = Some(drbs);
+            }
         }
+        // #671: the RRC task learns the same layout, for a later resume to restate.
+        let armed_drbs = armed_drbs.expect("the arrival is armed");
+        assert_eq!(
+            armed_drbs
+                .iter()
+                .map(|s| (s.pdu_session_id, s.specs.clone()))
+                .collect::<Vec<_>>(),
+            [5u8, 6]
+                .iter()
+                .map(|psi| (
+                    *psi,
+                    task.ue_contexts[&ue_id].pdu_sessions[psi].drb_specs.clone()
+                ))
+                .collect::<Vec<_>>()
+        );
     }
 
     /// #355 review, TS 38.413 §9.2.3.4 / §10.3.5: the Security Context IE is
@@ -10800,6 +10832,7 @@ pub(crate) mod tests {
                 ue_id,
                 c_rnti,
                 security,
+                ..
             }) = msg
             {
                 armed = Some((ue_id, c_rnti, security));
