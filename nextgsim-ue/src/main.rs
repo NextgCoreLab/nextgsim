@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use tokio::signal;
 use tokio::sync::watch;
 use tracing::{debug, error, info, trace, warn};
 
@@ -1299,10 +1298,11 @@ impl UeApp {
             self.instance_id
         );
 
-        // Wait for shutdown signal (Ctrl+C or SIGTERM)
+        // Wait for SIGINT (Ctrl+C) or SIGTERM (a container stop, #652)
+        let mut signals = nextgsim_common::ShutdownSignals::new()?;
         tokio::select! {
-            _ = signal::ctrl_c() => {
-                info!("Received Ctrl+C, initiating shutdown...");
+            signal = signals.recv() => {
+                info!("Received {signal}, initiating shutdown...");
             }
             _ = async {
                 loop {
@@ -2266,11 +2266,15 @@ async fn run_ue(options: UeOptions) -> Result<()> {
         }
     }
 
+    // SIGINT (Ctrl+C) or SIGTERM: `docker stop` and a pod termination send
+    // SIGTERM, and take the same path (#652). Before, only Ctrl+C was awaited.
+    // Installed before the line below, which says the UE is ready to be told
+    // to stop.
+    let mut signals = nextgsim_common::ShutdownSignals::new()?;
     info!("All {} UE instance(s) started", ue_apps.len());
 
-    // Wait for shutdown signal
-    signal::ctrl_c().await?;
-    info!("Received Ctrl+C, shutting down all UEs...");
+    let signal = signals.recv().await;
+    info!("Received {signal}, shutting down all UEs...");
 
     // Shutdown all UE instances
     for ue_app in ue_apps {

@@ -322,8 +322,18 @@ async fn main() -> ExitCode {
         };
     let (state_tx, _state_rx) = tokio::sync::watch::channel(UeRrcState::NoCell);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    // SIGINT (Ctrl+C) or SIGTERM (`docker stop`, a pod termination) stops the
+    // UE (#652). Before, only Ctrl+C was awaited.
+    let mut signals = match nextgsim_common::ShutdownSignals::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("cannot install the SIGINT/SIGTERM handlers: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        let signal = signals.recv().await;
+        log::info!("Received {signal}, stopping");
         let _ = stop_tx.send(true);
     });
     let (ip, ul_tx, dl_rx) = nextgsim_lte_ue::task::IpIo::channel(256);

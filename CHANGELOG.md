@@ -11,6 +11,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Changed
+- nr-ue, nr-gnb, lte-ue and lte-enb take their shutdown path on SIGTERM as on Ctrl+C, so
+  `docker stop`, `docker compose down` and a pod termination stop them cleanly instead of killing
+  them (or, as PID 1, waiting out the grace period). #652
+
 ## [0.2.0] — 2026-12-10
 
 Entries end with their 3GPP clause, where one applies, then `#issue → PR #n` (`PR #n` alone when
