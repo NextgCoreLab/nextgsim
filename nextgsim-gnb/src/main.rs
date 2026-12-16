@@ -20,7 +20,6 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use tokio::signal;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
@@ -140,12 +139,15 @@ impl GnbApp {
 
     /// Runs the main event loop until shutdown
     async fn run(&mut self) -> Result<()> {
+        // SIGINT (Ctrl+C) or SIGTERM: `docker stop` and a pod termination send
+        // SIGTERM, and take the same path (#652). Before, only Ctrl+C was
+        // awaited. Installed before the line that says the gNB waits for one.
+        let mut signals = nextgsim_common::ShutdownSignals::new()?;
         info!("gNB started, waiting for shutdown signal...");
 
-        // Wait for shutdown signal (Ctrl+C or SIGTERM)
         tokio::select! {
-            _ = signal::ctrl_c() => {
-                info!("Received Ctrl+C, initiating shutdown...");
+            signal = signals.recv() => {
+                info!("Received {signal}, initiating shutdown...");
             }
             _ = async {
                 loop {

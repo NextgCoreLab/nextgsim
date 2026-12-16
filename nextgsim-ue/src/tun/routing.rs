@@ -301,6 +301,33 @@ fn unsupported() -> io::Error {
     )
 }
 
+/// [`install`], run on tokio's blocking pool (#659). An rtnetlink request is
+/// a blocking socket call with a read timeout of 2 s; the kernel answers it
+/// inside `send`, so it takes microseconds, but an answer that never came would
+/// otherwise hold an async worker for the whole timeout.
+///
+/// # Errors
+///
+/// As [`install`]; a panic of the blocking task is returned as an error.
+pub async fn install_off_runtime(route: SessionRoute) -> io::Result<()> {
+    blocking(move || install(&route)).await
+}
+
+/// [`remove`], run on tokio's blocking pool, as [`install_off_runtime`].
+///
+/// # Errors
+///
+/// As [`remove`]; a panic of the blocking task is returned as an error.
+pub async fn remove_off_runtime(route: SessionRoute) -> io::Result<()> {
+    blocking(move || remove(&route)).await
+}
+
+async fn blocking(f: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)))
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{self, Read};
@@ -479,6 +506,96 @@ mod tests {
                 (FRA_PRIORITY, RULE_PRIORITY.to_ne_bytes()),
             ]
         );
+    }
+
+    /// **#659** (1): the messages octet by octet against numbers written out
+    /// from the Linux uapi headers, not from this module's constants, so a
+    /// wrong constant fails here even where the layout tests above agree with
+    /// it. `linux/netlink.h`: NLM_F_REQUEST 0x1, NLM_F_ACK 0x4, NLM_F_REPLACE
+    /// 0x100, NLM_F_EXCL 0x200, NLM_F_CREATE 0x400, NLMSG_ERROR 2.
+    /// `linux/rtnetlink.h`: RTM_NEWROUTE 24, RTM_DELROUTE 25, RTM_NEWRULE 32,
+    /// RTM_DELRULE 33, RT_TABLE_UNSPEC 0, RTPROT_STATIC 4, RT_SCOPE_LINK 253,
+    /// RTN_UNICAST 1, RTA_OIF 4, RTA_TABLE 15. `linux/fib_rules.h`:
+    /// FR_ACT_TO_TBL 1, FRA_SRC 2, FRA_PRIORITY 6, FRA_TABLE 15. AF_INET 2.
+    /// The rule is `ip rule add from 10.45.0.2/32 lookup 1313275911 pref
+    /// 20039` (table 0x4E47_0007, the interface index 7).
+    ///
+    /// REVERT-VERIFIED (specs/evidence-652): with FRA_PRIORITY set to 7 (the
+    /// wrong uapi value), this fails at "rule add"; the layout tests pass.
+    #[test]
+    fn the_messages_match_the_uapi_numbers_659() {
+        fn ne16(v: u16) -> [u8; 2] {
+            v.to_ne_bytes()
+        }
+        fn ne32(v: u32) -> [u8; 4] {
+            v.to_ne_bytes()
+        }
+        fn golden(
+            kind: u16,
+            flags: u16,
+            seq: u32,
+            family: [u8; 12],
+            attrs: &[(u16, [u8; 4])],
+        ) -> Vec<u8> {
+            let len = 16 + 12 + 8 * attrs.len();
+            let mut m = Vec::new();
+            m.extend(ne32(len as u32));
+            m.extend(ne16(kind));
+            m.extend(ne16(flags));
+            m.extend(ne32(seq));
+            m.extend(ne32(0));
+            m.extend(family);
+            for (kind, payload) in attrs {
+                m.extend(ne16(8));
+                m.extend(ne16(*kind));
+                m.extend(payload);
+            }
+            m
+        }
+        let table = ne32(1_313_275_911);
+        let rtmsg = [2, 0, 0, 0, 0, 4, 253, 1, 0, 0, 0, 0];
+        let frh = [2, 0, 32, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let route_attrs = [(4, ne32(7)), (15, table)];
+        let rule_attrs = [(2, [10, 45, 0, 2]), (15, table), (6, ne32(20039))];
+        assert_eq!(
+            route_message(Op::Add, 9, &ROUTE),
+            golden(24, 0x1 | 0x4 | 0x400 | 0x100, 9, rtmsg, &route_attrs),
+            "route add"
+        );
+        assert_eq!(
+            route_message(Op::Remove, 9, &ROUTE),
+            golden(25, 0x1 | 0x4, 9, rtmsg, &route_attrs),
+            "route del"
+        );
+        assert_eq!(
+            rule_message(Op::Add, 9, &ROUTE),
+            golden(32, 0x1 | 0x4 | 0x400 | 0x200, 9, frh, &rule_attrs),
+            "rule add"
+        );
+        assert_eq!(
+            rule_message(Op::Remove, 9, &ROUTE),
+            golden(33, 0x1 | 0x4, 9, frh, &rule_attrs),
+            "rule del"
+        );
+        assert_eq!(NLMSG_ERROR, 2, "the acknowledgement's type");
+        assert_eq!(RULE_PRIORITY, 20039);
+    }
+
+    /// **#659** (1), on Linux: the constants `libc` also defines agree with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_constants_match_libc_659() {
+        assert_eq!(RTM_NEWROUTE, libc::RTM_NEWROUTE);
+        assert_eq!(RTM_DELROUTE, libc::RTM_DELROUTE);
+        assert_eq!(RTM_NEWRULE, libc::RTM_NEWRULE);
+        assert_eq!(RTM_DELRULE, libc::RTM_DELRULE);
+        assert_eq!(RT_TABLE_UNSPEC, libc::RT_TABLE_UNSPEC);
+        assert_eq!(RTPROT_STATIC, libc::RTPROT_STATIC);
+        assert_eq!(RT_SCOPE_LINK, libc::RT_SCOPE_LINK);
+        assert_eq!(RTN_UNICAST, libc::RTN_UNICAST);
+        assert_eq!(RTA_OIF, libc::RTA_OIF);
+        assert_eq!(RTA_TABLE, libc::RTA_TABLE);
+        assert_eq!(i32::from(AF_INET), libc::AF_INET);
     }
 
     /// Removal names exactly what was added, with no create flag.

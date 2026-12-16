@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use tokio::sync::mpsc;
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use nextgsim_common::OctetString;
 
@@ -239,7 +239,8 @@ impl TunTask {
                     name, psi, address, netmask
                 );
                 if self.config.configure_routing {
-                    if let Some(route) = program_session_route(&interface, psi, address) {
+                    let what = format!("PSI {psi}");
+                    if let Some(route) = program_session_route(&interface, &what, address).await {
                         self.routes.insert(psi, route);
                     }
                 }
@@ -331,15 +332,7 @@ impl TunTask {
         // The rule first, while the interface still exists: the kernel drops the
         // route with the interface, but a rule stays until it is removed.
         if let Some(route) = self.routes.remove(&psi) {
-            if let Err(e) = routing::remove(&route) {
-                warn!(
-                    "PSI {}: could not remove the rule from {} to table {}: {}",
-                    psi,
-                    route.address,
-                    route.table(),
-                    e
-                );
-            }
+            remove_session_route(route, &format!("PSI {psi}")).await;
         }
         if let Some(interface) = self.interfaces.remove(&psi) {
             // Stop the reader and wait for it, so its half of the device is
@@ -406,30 +399,34 @@ impl TunTask {
 }
 
 /// Programs the session interface's default route and source rule
-/// ([`routing`], #650) and returns what was programmed. A failure is logged with
-/// its consequence and the session stays up: the interface still carries every
-/// packet in a namespace that does not filter on the reverse path.
-fn program_session_route(
+/// ([`routing`], #650) and returns what was programmed. `what` names the
+/// session in the log ("PSI 1", "EBI 5"). A failure is logged with its
+/// consequence and the session stays up: the interface still carries every
+/// packet in a namespace that does not filter on the reverse path. Where
+/// policy routing is unsupported (not Linux) that is logged at debug level
+/// only: there is no `rp_filter` to warn about (#659).
+///
+/// The rtnetlink requests run on the blocking pool
+/// ([`routing::install_off_runtime`], #659).
+pub async fn program_session_route(
     interface: &TunInterface,
-    psi: i32,
+    what: &str,
     address: Ipv4Addr,
 ) -> Option<SessionRoute> {
     let name = interface.name();
-    let programmed = interface
-        .if_index()
-        .map_err(|e| e.to_string())
-        .and_then(|if_index| {
+    let programmed = match interface.if_index() {
+        Ok(if_index) => {
             let route = SessionRoute { if_index, address };
-            routing::install(&route)
-                .map(|()| route)
-                .map_err(|e| e.to_string())
-        });
+            routing::install_off_runtime(route).await.map(|()| route)
+        }
+        Err(e) => Err(std::io::Error::other(e.to_string())),
+    };
     match programmed {
         Ok(route) => {
             info!(
-                "PSI {}: packets from {} are routed through {} (rule to table {}, default route \
+                "{}: packets from {} are routed through {} (rule to table {}, default route \
                  dev {})",
-                psi,
+                what,
                 address,
                 name,
                 route.table(),
@@ -437,15 +434,37 @@ fn program_session_route(
             );
             Some(route)
         }
-        Err(e) => {
-            warn!(
-                "PSI {}: no default route and source rule for {} ({}): {}. Where reverse-path \
-                 filtering is on (net.ipv4.conf.*.rp_filter), the kernel drops downlink packets \
-                 whose source this namespace has no other route to",
-                psi, name, address, e
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            debug!(
+                "{}: no default route and source rule for {}: {}",
+                what, name, e
             );
             None
         }
+        Err(e) => {
+            warn!(
+                "{}: no default route and source rule for {} ({}): {}. Where reverse-path \
+                 filtering is on (net.ipv4.conf.*.rp_filter), the kernel drops downlink packets \
+                 whose source this namespace has no other route to",
+                what, name, address, e
+            );
+            None
+        }
+    }
+}
+
+/// Removes what [`program_session_route`] programmed, before the interface
+/// goes: the kernel drops the route with the interface, but a rule stays until
+/// it is removed. A failure is logged.
+pub async fn remove_session_route(route: SessionRoute, what: &str) {
+    if let Err(e) = routing::remove_off_runtime(route).await {
+        warn!(
+            "{}: could not remove the rule from {} to table {}: {}",
+            what,
+            route.address,
+            route.table(),
+            e
+        );
     }
 }
 

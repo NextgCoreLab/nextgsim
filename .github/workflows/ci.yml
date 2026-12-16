@@ -150,6 +150,26 @@ jobs:
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
             done > "$RUNNER_TEMP/mem.log" ) &
           cargo test --workspace
+      - name: Kernel routing tests, each in a network namespace of its own
+        # #659: the kernel routing tests (nr-ue's PDU session routing, #650;
+        # lte-ue's default bearer routing, #653) drive the real TUN code against
+        # the kernel, so they need CAP_NET_ADMIN, /dev/net/tun and iproute2, and
+        # `cargo test` skips them (#[ignore]). The runner has all three and
+        # passwordless sudo. Each test binary runs under `unshare --net`: a fresh
+        # namespace with no routes (the tests refuse to run where there are
+        # any, so they never touch the runner's own network). `--workspace`
+        # keeps the step above's feature set, so the binaries it built are
+        # reused; `-p` alone resolves features per package and rebuilt both
+        # crates (5 min).
+        run: |
+          set -eu
+          for t in tun_session_routing tun_bearer_routing; do
+            bin=$(cargo test --workspace --test "$t" --no-run --message-format=json \
+              | jq -r --arg t "$t" 'select(.profile.test == true and .target.name == $t) | .executable')
+            test -x "$bin"
+            echo "== $t: $bin"
+            sudo unshare --net "$bin" --ignored --test-threads=1
+          done
       - name: Peak memory
         if: always()
         run: |

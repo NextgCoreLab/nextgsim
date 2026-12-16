@@ -341,13 +341,16 @@ Grounded in the code, these are the honest deviations from a textbook TS
   compose stack on an Ubuntu host). The `main` table is not touched: an
   application still selects the session by binding to the `uesimtun<N>` address
   or interface. IPv4 only, as the TUN is. `-r/--no-routing-config` turns the
-  programming off. A UE that stops without releasing its sessions (killed,
-  SIGTERM (nextgsim#652), possibly Ctrl-C: the TUN task's cleanup can lose the
-  race with the runtime's shutdown) leaves its rules behind; the routes go with
-  the interfaces. A leftover rule is harmless to routing: its table is empty,
-  so the lookup falls through to the next rule. In a namespace that outlives
-  the UE they add up, one per run. The LTE UE's `tun.configure_routing` setting
-  is separate and still programs nothing.
+  programming off. SIGTERM (a container stop) takes the same shutdown path as
+  Ctrl-C (nextgsim#652). A UE that stops without releasing its sessions
+  (killed, or a shutdown whose TUN task cleanup loses the race with the
+  runtime's) leaves its rules behind; the routes go with the interfaces. A
+  leftover rule is harmless to routing: its table is empty, so the lookup
+  falls through to the next rule. In a namespace that outlives the UE they add
+  up, one per run. The LTE UE programs the same route and rule for its default
+  bearer's PDN address (`tun.configure_routing`, on by default, nextgsim#653),
+  moves the rule when a new attach brings a new address, and removes it on
+  detach and when it stops.
 - **TEID allocation is not a real F-TEID pool.** The gNB DL TEID is a plain
   incrementing counter (`next_downlink_teid`), and the auto-create fallback
   bit-packs `ue_id`/`psi` into the TEID (`gtp/task.rs`).

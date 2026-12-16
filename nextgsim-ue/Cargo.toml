@@ -154,3 +154,7 @@ serde_json.workspace = true
 # the UE needs no `ip` binary in its image.
 [target.'cfg(target_os = "linux")'.dependencies]
 socket2.workspace = true
+
+# The rtnetlink constants checked against libc's (#659, tun/routing.rs tests).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
