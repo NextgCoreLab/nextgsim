@@ -212,6 +212,12 @@ pub struct RrcUeContext {
     /// SecurityModeFailure means the UE could not read them, and their NAS PDUs
     /// are passed on in the clear, as for any refused reconfiguration (#627).
     pub(crate) reconfigurations_before_smc_answer: Vec<OctetString>,
+    /// When the protected SecurityModeCommand still waiting for its answer went
+    /// out (#704). `None` when no command is outstanding. A command that is not
+    /// answered with a verified SecurityModeComplete within
+    /// `SECURITY_MODE_ANSWER_GUARD` is a failed AS security activation, as a
+    /// SecurityModeFailure or an unverified Complete is.
+    pub(crate) smc_sent_at: Option<std::time::Instant>,
     /// A re-establishment waiting for its RRCReestablishmentComplete (#414).
     pub pending_reestablishment: Option<PendingReestablishment>,
     /// DL-DCCH messages (plain) held while a secured re-establishment waits
@@ -245,6 +251,7 @@ impl RrcUeContext {
             smc_complete_verified: false,
             dl_next_integrity_only: false,
             reconfigurations_before_smc_answer: Vec::new(),
+            smc_sent_at: None,
             pending_reestablishment: None,
             held_downlink: Vec::new(),
         }
@@ -269,8 +276,31 @@ impl RrcUeContext {
     pub fn on_as_security_activated(&mut self) {
         self.as_security_active = true;
         self.dl_protection_active = true;
+        self.smc_awaiting_answer = false;
+        self.smc_sent_at = None;
         // The UE verified the command, so it reads what followed it (#700).
         self.reconfigurations_before_smc_answer.clear();
+    }
+
+    /// The initial AS security activation failed (#704): the UE refused the
+    /// SecurityModeCommand, answered it with a Complete that did not verify, or
+    /// did not answer in time. The UE keeps its previous configuration
+    /// (TS 38.331 §5.3.4.4), so downlink protection goes back off, and no answer
+    /// is awaited any more. Returns the reconfigurations sent behind the command,
+    /// which the UE could not read (#700).
+    ///
+    /// `None`, with nothing changed, when there was no activation in progress
+    /// to fail: no protected command outstanding, or AS security already active.
+    /// A second or late answer is then not a second failure.
+    pub fn on_as_security_activation_failed(&mut self) -> Option<Vec<OctetString>> {
+        if self.as_security_active || self.smc_sent_at.is_none() {
+            return None;
+        }
+        self.smc_sent_at = None;
+        self.smc_awaiting_answer = false;
+        self.smc_complete_verified = false;
+        self.dl_protection_active = false;
+        Some(std::mem::take(&mut self.reconfigurations_before_smc_answer))
     }
 
     /// Whether AS security is active for this UE.

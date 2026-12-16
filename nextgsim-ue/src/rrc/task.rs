@@ -4424,9 +4424,7 @@ impl RrcTask {
     async fn apply_drb_sdap_mapping(&mut self, bytes: &[u8]) {
         #[cfg(feature = "sdap-dataplane")]
         {
-            use nextgsim_rrc::procedures::rrc_reconfiguration::{
-                decode_rrc_reconfiguration, lcid_for_drb, read_drb_specs,
-            };
+            use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
 
             let Ok(data) = decode_rrc_reconfiguration(bytes) else {
                 return;
@@ -4460,6 +4458,40 @@ impl RrcTask {
                 })
                 .ok()
             });
+            self.apply_sdap_mapping_rules(&rbc, cell_group.as_ref(), data.full_config)
+                .await;
+        }
+    }
+
+    /// Apply a radio bearer configuration's QoS flow to DRB mapping to the RLS
+    /// task's SDAP rules (issue #44, TS 37.324 §5.3.1; #704), in TS 38.331
+    /// §5.3.5.6's order: DRB release (§5.3.5.6.4, which indicates it to SDAP)
+    /// before DRB addition and modification (§5.3.5.6.5). A full configuration
+    /// releases every SDAP entity first (§5.3.5.11). `cell_group` is the message's
+    /// `CellGroupConfig`, when it carried one, for the LCID check below.
+    #[cfg(feature = "sdap-dataplane")]
+    async fn apply_sdap_mapping_rules(
+        &mut self,
+        rbc: &nextgsim_rrc::codec::generated::RadioBearerConfig,
+        cell_group: Option<&nextgsim_rrc::codec::generated::CellGroupConfig>,
+        full_config: bool,
+    ) {
+        {
+            use nextgsim_rrc::procedures::rrc_reconfiguration::{
+                lcid_for_drb, read_drb_released_qfis, read_drb_specs,
+            };
+
+            let released_drbs = if full_config {
+                Some(None)
+            } else {
+                rbc.drb_to_release_list
+                    .as_ref()
+                    .map(|list| Some(list.0.iter().map(|id| i32::from(id.0)).collect::<Vec<_>>()))
+            };
+            if let Some(drb_ids) = released_drbs {
+                self.send_rls(RlsMessage::ReleaseSdapRules { drb_ids })
+                    .await;
+            }
 
             // Which PDU sessions this message configures. Collected from the message
             // rather than assumed, because `read_drb_specs` filters by PSI and the UE
@@ -4486,14 +4518,15 @@ impl RrcTask {
             sessions.dedup();
 
             for psi in sessions {
-                for spec in read_drb_specs(&rbc, psi) {
+                let released = read_drb_released_qfis(rbc, psi);
+                for spec in read_drb_specs(rbc, psi) {
                     // A DRB with no `RLC-BearerConfig` naming it has no logical channel
                     // to ride (TS 38.331 §6.3.2), so nothing would ever carry it. Noted
                     // and still installed: this simulator's RLS transport keys on the
                     // DRB identity and never reads an LCID, so the bearer does in fact
                     // work here -- but a real UE could not use it, and a silent pass
                     // would hide a gNB that forgot the cell group.
-                    if let Some(cgc) = cell_group.as_ref() {
+                    if let Some(cgc) = cell_group {
                         if lcid_for_drb(cgc, spec.drb_id).is_none() {
                             warn!(
                                 "DRB {} (PSI {psi}) has no RLC bearer in the CellGroupConfig; a \
@@ -4502,11 +4535,17 @@ impl RrcTask {
                             );
                         }
                     }
+                    let released_qfis = released
+                        .iter()
+                        .find(|(drb_id, _)| *drb_id == spec.drb_id)
+                        .map(|(_, qfis)| qfis.clone())
+                        .unwrap_or_default();
                     let msg = RlsMessage::InstallSdapMapping {
                         psi: i32::from(psi),
                         drb_id: i32::from(spec.drb_id),
                         qfis: spec.qfis,
                         default_drb: spec.default_drb,
+                        released_qfis,
                     };
                     if let Err(e) = self.task_base.rls_tx.send(msg).await {
                         error!("Failed to install the SDAP mapping on the RLS task: {e}");
@@ -8737,12 +8776,104 @@ mod tests {
                     drb_id,
                     qfis,
                     default_drb,
+                    ..
                 }) = msg
                 {
                     installed.push((psi, drb_id, qfis, default_drb));
                 }
             }
             assert_eq!(installed, vec![(7, 3, vec![9, 10], true)]);
+        });
+    }
+
+    /// #704: what the RRC task told the RLS task's SDAP rules, in order:
+    /// `Ok((psi, drb, qfis, default, released))` for an install, `Err(drbs)` for a
+    /// release (`None` = all).
+    #[cfg(feature = "sdap-dataplane")]
+    #[allow(clippy::type_complexity)]
+    fn sdap_rule_changes_704(
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) -> Vec<Result<(i32, i32, Vec<u8>, bool, Vec<u8>), Option<Vec<i32>>>> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rls_rx.try_recv() {
+            match msg {
+                TaskMessage::Message(RlsMessage::InstallSdapMapping {
+                    psi,
+                    drb_id,
+                    qfis,
+                    default_drb,
+                    released_qfis,
+                }) => out.push(Ok((psi, drb_id, qfis, default_drb, released_qfis))),
+                TaskMessage::Message(RlsMessage::ReleaseSdapRules { drb_ids }) => {
+                    out.push(Err(drb_ids))
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// #704, TS 37.324 §5.3.1 / TS 38.331 SDAP-Config: a modify that releases
+    /// every QoS flow of the session's default DRB reaches the RLS task as that
+    /// DRB with no mapped flow and the released QFI, so its rules (and the
+    /// uplink binding derived from them) drop it. Before, only
+    /// `mappedQoS-FlowsToAdd` was passed on, and an empty one changed nothing. A
+    /// DRB release then forgets the DRB's rules (§5.3.5.6.4).
+    #[cfg(feature = "sdap-dataplane")]
+    #[test]
+    fn a_release_of_the_default_drbs_flows_reaches_the_sdap_rules_704() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_mapping_update_params, build_drb_release_reconfiguration_params,
+            encode_rrc_reconfiguration, DrbIntegrityProtection, DrbMappingUpdate, DrbSpec,
+        };
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let release_flows = encode_rrc_reconfiguration(
+            &build_drb_mapping_update_params(
+                1,
+                7,
+                &[DrbMappingUpdate {
+                    spec: DrbSpec {
+                        drb_id: 3,
+                        lcid: 6,
+                        qfis: vec![],
+                        default_drb: true,
+                        sdap_header: true,
+                        integrity_protection: DrbIntegrityProtection::Enabled,
+                    },
+                    released_qfis: vec![9],
+                }],
+            )
+            .expect("build"),
+        )
+        .expect("encode");
+        let release_drb = encode_rrc_reconfiguration(
+            &build_drb_release_reconfiguration_params(2, &[(3, 6)]).unwrap(),
+        )
+        .unwrap();
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            assert_eq!(
+                sdap_rule_changes_704(&mut rls_rx),
+                vec![Ok((7, 3, vec![9], true, vec![]))],
+                "control: the setup maps QFI 9"
+            );
+            task.handle_downlink_rrc(
+                1,
+                RrcChannel::DlDcch,
+                OctetString::from_slice(&release_flows),
+            )
+            .await;
+            assert_eq!(
+                sdap_rule_changes_704(&mut rls_rx),
+                vec![Ok((7, 3, vec![], true, vec![9]))]
+            );
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&release_drb))
+                .await;
+            assert_eq!(sdap_rule_changes_704(&mut rls_rx), vec![Err(Some(vec![3]))]);
         });
     }
 

@@ -852,6 +852,20 @@ pub enum RlsMessage {
         /// The UE's uplink uses this DRB, because it has no per-packet classifier to
         /// choose another with. See `RlsTask::handle_data_pdu_delivery`.
         default_drb: bool,
+        /// The QFIs whose mapping to this DRB is released
+        /// (`mappedQoS-FlowsToRelease`, TS 37.324 §5.3.1, #704). A QFI listed in
+        /// neither list keeps the mapping it had.
+        released_qfis: Vec<u8>,
+    },
+    /// Forget the stored QoS flow to DRB mapping rules of DRBs that are
+    /// released (TS 38.331 §5.3.5.6.4, which indicates the release to SDAP,
+    /// TS 37.324 §5.3.3), from RRC (#704): `Some` names the DRBs, `None` is
+    /// every DRB, for a full configuration (§5.3.5.11 releases every SDAP
+    /// entity).
+    #[cfg(feature = "sdap-dataplane")]
+    ReleaseSdapRules {
+        /// The DRBs released, or `None` for all of them.
+        drb_ids: Option<Vec<i32>>,
     },
     /// Install the NTN uplink pre-compensation the UE derived from SIB19, from RRC
     /// (TS 38.300 §16.14.2.2, issue #56).

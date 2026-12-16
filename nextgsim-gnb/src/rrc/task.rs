@@ -8,7 +8,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::tasks::{
     GnbTaskBase, GutiMobileIdentity, HandoverInitiation, HandoverTrigger, IsacMessage, NgapMessage,
-    NkefMessage, RlsMessage, RrcMessage, SheMessage, Task, TaskMessage,
+    NkefMessage, RlsMessage, RrcMessage, SheMessage, Task, TaskMessage, UeReleaseRequestCause,
 };
 use nextgsim_common::frame_clock;
 use nextgsim_common::OctetString;
@@ -172,6 +172,19 @@ fn rekeyed_security(
 /// How often expired pending re-establishments are swept, releasing the
 /// DL-DCCH messages they held (#421, #422 review).
 const REESTABLISHMENT_SWEEP_PERIOD: Duration = Duration::from_millis(100);
+
+/// How long a protected SecurityModeCommand waits for its answer before the
+/// initial AS security activation is taken as failed (#704).
+///
+/// TS 38.331 defines no network-side timer for the SecurityModeCommand: the UE
+/// answers it at once (§5.3.4.3, §5.3.4.4), and §5.3.1.2 only says the network
+/// "should release the RRC connection if the initial AS security activation ...
+/// fails". Without a bound, a UE that never answers would hold its context, the
+/// downlink protection and the DRB setups sent behind the command forever. Five
+/// seconds is far longer than any answer takes here, even on a loaded host, and
+/// short enough that a silent UE is released well before an AMF's NAS timers
+/// (T3550, 6 s) would retry around it.
+const SECURITY_MODE_ANSWER_GUARD: Duration = Duration::from_secs(5);
 
 /// RRC Task for managing UE RRC connections
 pub struct RrcTask {
@@ -932,7 +945,8 @@ impl RrcTask {
                 true
             }
             Ok(UlDcchMessage::SecurityModeComplete(complete)) => {
-                self.handle_security_mode_complete(ue_id, complete.rrc_transaction_id);
+                self.handle_security_mode_complete(ue_id, complete.rrc_transaction_id)
+                    .await;
                 true
             }
             Ok(UlDcchMessage::RrcReconfigurationComplete(complete)) => {
@@ -1172,7 +1186,12 @@ impl RrcTask {
     /// framing/plumbing only. Full cross-task AS-security completion (notifying
     /// the NGAP/AMF side and enforcing PDCP) is the paired UE-AS-security item
     /// (residue I5) and is NOT claimed here.
-    fn handle_security_mode_complete(&mut self, ue_id: i32, echoed_tid: u8) {
+    ///
+    /// With `as_security_enabled`, a Complete whose MAC-I did not verify, while
+    /// a protected command is outstanding, is a failed AS security activation
+    /// (#704): see [`Self::fail_as_security_activation`]. One with no command
+    /// outstanding (a replay, or a second answer) is discarded and fails nothing.
+    async fn handle_security_mode_complete(&mut self, ue_id: i32, echoed_tid: u8) {
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
             match ctx
                 .transactions
@@ -1198,10 +1217,23 @@ impl RrcTask {
                 // Only a Complete whose MAC-I verified activates (§5.3.4.3, #285):
                 // an unprotected one proves nothing about the keys.
                 if !std::mem::take(&mut ctx.smc_complete_verified) {
-                    warn!(
-                        "Discarding SecurityModeComplete from UE[{ue_id}]: it carries no \
-                         valid MAC-I (TS 38.331 §5.3.4.3); AS security not activated"
-                    );
+                    if ctx.smc_sent_at.is_some() && !ctx.as_security_active() {
+                        // The answer to the outstanding command, and it does not
+                        // verify: the activation failed (#704). Left alone, the
+                        // context would wait for a Complete that is not coming.
+                        self.fail_as_security_activation(
+                            ue_id,
+                            "its SecurityModeComplete carries no valid MAC-I \
+                             (TS 38.331 §5.3.4.3)",
+                        )
+                        .await;
+                    } else {
+                        warn!(
+                            "Discarding SecurityModeComplete from UE[{ue_id}]: it carries \
+                             no valid MAC-I (TS 38.331 §5.3.4.3) and answers no outstanding \
+                             SecurityModeCommand"
+                        );
+                    }
                     return;
                 }
                 ctx.on_as_security_activated();
@@ -1226,9 +1258,10 @@ impl RrcTask {
     ///
     /// AS security is explicitly NOT marked active, and the outstanding transaction
     /// is cleared so a later Complete for the same tid cannot be paired to a
-    /// procedure the UE already refused. The gNB keeps the connection: §5.3.4.4
-    /// leaves the reaction to the network, and releasing a UE that answered
-    /// honestly is worse than carrying on unprotected and saying so.
+    /// procedure the UE already refused. With `as_security_enabled`, the initial
+    /// AS security activation has failed, and the gNB asks the AMF to release the
+    /// UE (TS 38.331 §5.3.1.2, #704): see [`Self::fail_as_security_activation`].
+    /// It used to keep the connection, unprotected.
     ///
     /// Before issue #151 a `SecurityModeFailure` could not reach here at all — its
     /// leading byte's low nibble was read as an unhandled type and it was dropped
@@ -1250,37 +1283,97 @@ impl RrcTask {
                 TidVerification::Match | TidVerification::NoOutstanding => {}
             }
         }
-        // The UE keeps its previous configuration (§5.3.4.4), so the downlink the
-        // SecurityModeCommand turned on goes back off (#285).
-        let mut unread = Vec::new();
-        if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
-            if !ctx.as_security_active() {
-                ctx.dl_protection_active = false;
-                unread = std::mem::take(&mut ctx.reconfigurations_before_smc_answer);
-            }
-        }
-        // The reconfigurations sent behind the command went protected with keys
-        // the UE refused, so it could not read them (#700): the radio bearer
-        // establishment failed (TS 38.331 §5.3.1.2). Their NAS PDUs are passed on
-        // in the clear, as for a reconfiguration refused outright (#627). The
-        // connection is kept, as for every SecurityModeFailure here (see above);
-        // §5.3.1.2's "should release the RRC connection" is not taken up.
+        warn!(
+            "SecurityModeFailure from UE[{}], tid={}: the UE refused AS security and \
+             keeps its previous configuration (TS 38.331 §5.3.4.4)",
+            ue_id, echoed_tid
+        );
+        self.fail_as_security_activation(ue_id, "it answered with a SecurityModeFailure")
+            .await;
+    }
+
+    /// The initial AS security activation of `ue_id` failed (#704): the UE
+    /// refused the SecurityModeCommand, answered it with a Complete that did not
+    /// verify, or did not answer within [`SECURITY_MODE_ANSWER_GUARD`].
+    ///
+    /// The UE keeps its previous configuration (TS 38.331 §5.3.4.4), so the
+    /// downlink protection the command turned on goes back off (#285). The DRB
+    /// setups sent behind the command went protected with keys the UE does not
+    /// use, so it could not read them (#700): their NAS PDUs are passed on in the
+    /// clear, as for a reconfiguration refused outright (#627). Then, with
+    /// `as_security_enabled`, the gNB asks the AMF to release the UE: §5.3.1.2,
+    /// "The network should release the RRC connection if the initial AS security
+    /// activation and/ or the radio bearer establishment fails". The INITIAL
+    /// CONTEXT SETUP RESPONSE has already gone by then (the NGAP task answers the
+    /// request when it hands the command over), so TS 38.413 §8.3.1.3's FAILURE
+    /// is no longer open; a UE CONTEXT RELEASE REQUEST (§8.3.2) with cause
+    /// "failure in the radio interface procedure" is, and the AMF's UE CONTEXT
+    /// RELEASE COMMAND then releases the RRC connection.
+    ///
+    /// Does nothing when no activation is in progress (no protected command
+    /// outstanding, or AS security already active), so a second or late answer,
+    /// or one an attacker replays, fails nothing a second time.
+    async fn fail_as_security_activation(&mut self, ue_id: i32, why: &str) {
+        let Some(unread) = self
+            .ue_manager
+            .try_find_ue_mut(ue_id)
+            .and_then(super::ue_context::RrcUeContext::on_as_security_activation_failed)
+        else {
+            return;
+        };
         for pdu in unread {
             warn!(
-                "UE[{ue_id}]: a DRB reconfiguration sent behind the refused \
-                 SecurityModeCommand was not readable by the UE; passing its NAS \
-                 PDUs on (TS 38.331 §5.3.1.2)"
+                "UE[{ue_id}]: a DRB reconfiguration sent behind the SecurityModeCommand \
+                 was not readable by the UE; passing its NAS PDUs on (TS 38.331 §5.3.1.2)"
             );
             let _ = self
                 .pass_on_refused_reconfigurations_nas_pdus(ue_id, pdu.data())
                 .await;
         }
+        if !self.task_base.config.as_security_enabled {
+            return;
+        }
         warn!(
-            "SecurityModeFailure from UE[{}], tid={}: the UE refused AS security and \
-             keeps its previous configuration (TS 38.331 §5.3.4.4). SRB1 stays \
-             unprotected for this UE",
-            ue_id, echoed_tid
+            "UE[{ue_id}]: the initial AS security activation failed: {why}. Asking the \
+             AMF to release the UE (TS 38.331 §5.3.1.2, TS 38.413 §8.3.2)"
         );
+        if let Err(e) = self
+            .task_base
+            .ngap_tx
+            .send(NgapMessage::UeContextReleaseRequest {
+                ue_id,
+                cause: UeReleaseRequestCause::AsSecurityActivationFailure,
+            })
+            .await
+        {
+            error!("UE[{ue_id}]: could not ask NGAP for the release: {e}");
+        }
+    }
+
+    /// Fails the AS security activation of every UE whose protected
+    /// SecurityModeCommand has waited [`SECURITY_MODE_ANSWER_GUARD`] or longer
+    /// at `now` without a verified answer (#704). Run from the RRC task's sweep.
+    async fn expire_security_mode_answers(&mut self, now: std::time::Instant) {
+        let expired: Vec<i32> = self
+            .ue_manager
+            .ue_ids()
+            .into_iter()
+            .filter(|id| {
+                self.ue_manager
+                    .try_find_ue(*id)
+                    .and_then(|ctx| ctx.smc_sent_at)
+                    .is_some_and(|sent| {
+                        now.saturating_duration_since(sent) >= SECURITY_MODE_ANSWER_GUARD
+                    })
+            })
+            .collect();
+        for ue_id in expired {
+            self.fail_as_security_activation(
+                ue_id,
+                "its SecurityModeCommand was not answered in time",
+            )
+            .await;
+        }
     }
 
     /// The UEs with an RRC context on this cell, lowest id first: every UE
@@ -2650,6 +2743,8 @@ impl RrcTask {
             if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
                 ctx.smc_awaiting_answer = true;
                 ctx.smc_complete_verified = false;
+                // The answer is awaited from now, for SECURITY_MODE_ANSWER_GUARD (#704)
+                ctx.smc_sent_at = Some(std::time::Instant::now());
             }
             // Sent first, unprotected by the DL path (the command carries its own
             // MAC-I at DL COUNT 0); every later DL-DCCH PDU is protected.
@@ -3209,14 +3304,17 @@ impl RrcTask {
                 // protected (UL COUNT 0) and NOT ciphered. A PDU whose trailing
                 // MAC-I verifies is that Complete; anything else is passed on
                 // unprotected -- a SecurityModeFailure is sent in the clear -- and
-                // an unverified Complete is refused by its handler (#285).
-                ctx.smc_awaiting_answer = false;
+                // an unverified Complete fails the activation in its handler
+                // (#285, #704). Only the verified Complete ends the wait: an
+                // unprotected PDU the UE sent before it read the command is
+                // passed on and leaves the Complete still to come (#704).
                 let bytes = data.data();
                 if let (Some(sec), true) = (ctx.srb_security(), bytes.len() > SRB_MAC_I_LEN) {
                     let (body, mac) = bytes.split_at(bytes.len() - SRB_MAC_I_LEN);
                     let expected =
                         sec.compute_mac_i(0, SRB1_PDCP_BEARER, PDCP_DIRECTION_UPLINK, body);
                     if nextgsim_pdcp::algorithms::ct_eq_mac(&expected, mac) {
+                        ctx.smc_awaiting_answer = false;
                         ctx.smc_complete_verified = true;
                         // UL COUNT 0 is spent; the next protected UL PDU is COUNT 1.
                         let _ = ctx.next_ul_pdcp_count();
@@ -3978,6 +4076,7 @@ impl Task for RrcTask {
                     // Its own clock: the SI timer is parked for an hour when
                     // the broadcast is off (#422 review)
                     self.expire_pending_reestablishments().await;
+                    self.expire_security_mode_answers(std::time::Instant::now()).await;
                     self.report_connected_ues_to_agent();
                     #[cfg(feature = "demo-d441d-predictive-ho")]
                     {
@@ -6844,6 +6943,7 @@ mod tests {
             let ctx = task.ue_manager.try_find_ue_mut(7).unwrap();
             ctx.smc_awaiting_answer = true;
             ctx.dl_protection_active = true; // as the SMC arm sets it once sent
+            ctx.smc_sent_at = Some(std::time::Instant::now());
             let plain = vec![0x28u8, 0x11, 0x22];
             let sent = task
                 .protect_dl_dcch(7, RrcChannel::DlDcch, OctetString::from_slice(&plain))
@@ -7196,6 +7296,180 @@ mod tests {
             .is_empty());
     }
 
+    /// #704: the release requests the RRC task handed to NGAP, by cause.
+    fn release_requests_704(
+        ngap_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<NgapMessage>>,
+        ue: i32,
+    ) -> usize {
+        let mut n = 0;
+        while let Ok(msg) = ngap_rx.try_recv() {
+            if let TaskMessage::Message(NgapMessage::UeContextReleaseRequest { ue_id, cause }) = msg
+            {
+                assert_eq!(ue_id, ue);
+                assert!(
+                    matches!(cause, UeReleaseRequestCause::AsSecurityActivationFailure),
+                    "{cause:?}"
+                );
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// #704: what a failed activation leaves behind: no answer awaited, the
+    /// downlink back in the clear, and the setup that rode behind the command
+    /// passed on as its NAS PDU in a DLInformationTransfer.
+    fn assert_activation_failed_704(
+        task: &RrcTask,
+        rls_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<RlsMessage>>,
+        nas: &[u8],
+    ) {
+        use nextgsim_rrc::procedures::dcch_dispatch::{dispatch_dl_dcch, DlDcchMessage};
+        let ctx = task.ue_manager.try_find_ue(7).unwrap();
+        assert!(!ctx.as_security_active());
+        assert!(!ctx.dl_protection_active, "back in the clear");
+        assert!(ctx.smc_sent_at.is_none() && !ctx.smc_awaiting_answer);
+        assert!(ctx.reconfigurations_before_smc_answer.is_empty());
+        let (_, sent) = try_take_downlink_rrc(rls_rx, 7).expect("the NAS PDU is passed on");
+        match dispatch_dl_dcch(sent.data()).expect("in the clear: a DL-DCCH-Message") {
+            DlDcchMessage::DlInformationTransfer(t) => {
+                assert_eq!(t.dedicated_nas_message.as_deref(), Some(nas));
+            }
+            other => panic!("a DLInformationTransfer, not {other:?}"),
+        }
+        assert!(try_take_downlink_rrc(rls_rx, 7).is_none());
+    }
+
+    /// #704, TS 38.331 §5.3.4.3 / §5.3.1.2: a SecurityModeComplete whose MAC-I
+    /// does not verify, answering the outstanding command, is a failed initial
+    /// AS security activation, not a message to drop and wait past: the setup
+    /// behind the command is passed on, and the AMF is asked to release the UE.
+    /// Abuse: a second Complete, valid or forged, fails nothing again.
+    #[test]
+    fn an_unverified_security_mode_complete_fails_the_activation_704() {
+        let nas = vec![0x2E, 0x05, 0x01, 0xC2, 0x11, 0x00];
+        let setup = drb_setup_with_nas_700(&nas);
+        let (mut task, mut ngap_rx, mut rls_rx) =
+            rrc_task_with_connected_ue(as_security_config(), 7);
+        let mut forged = protected_smc_complete(0);
+        let last = forged.len() - 1;
+        forged[last] ^= 0x01;
+        run_async(async {
+            awaiting_security_mode_answer_700(&mut task, &mut rls_rx, 7).await;
+            task.handle_rrc_reconfiguration(7, OctetString::from_slice(&setup))
+                .await;
+            while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+            task.handle_ul_dcch_message(7, &OctetString::from_slice(&forged))
+                .await;
+        });
+        assert_activation_failed_704(&task, &mut rls_rx, &nas);
+        assert_eq!(release_requests_704(&mut ngap_rx, 7), 1);
+
+        run_async(async {
+            for pdu in [forged.clone(), protected_smc_complete(0)] {
+                task.handle_ul_dcch_message(7, &OctetString::from_slice(&pdu))
+                    .await;
+            }
+        });
+        assert!(!task.ue_manager.try_find_ue(7).unwrap().as_security_active());
+        assert!(try_take_downlink_rrc(&mut rls_rx, 7).is_none());
+        assert_eq!(
+            release_requests_704(&mut ngap_rx, 7),
+            0,
+            "a late or replayed Complete fails nothing again"
+        );
+    }
+
+    /// #704, TS 38.331 §5.3.1.2: "The network should release the RRC connection
+    /// if the initial AS security activation and/ or the radio bearer
+    /// establishment fails". A SecurityModeFailure now asks the AMF to release
+    /// the UE (TS 38.413 §8.3.2); before, the gNB kept it, unprotected. A second
+    /// SecurityModeFailure asks nothing more.
+    #[test]
+    fn a_security_mode_failure_asks_for_the_release_704() {
+        let nas = vec![0x2E, 0x05, 0x01, 0xC2, 0x11, 0x00];
+        let setup = drb_setup_with_nas_700(&nas);
+        let (mut task, mut ngap_rx, mut rls_rx) =
+            rrc_task_with_connected_ue(as_security_config(), 7);
+        run_async(async {
+            awaiting_security_mode_answer_700(&mut task, &mut rls_rx, 7).await;
+            task.handle_rrc_reconfiguration(7, OctetString::from_slice(&setup))
+                .await;
+            while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+            task.handle_security_mode_failure(7, 0).await;
+        });
+        assert_activation_failed_704(&task, &mut rls_rx, &nas);
+        assert_eq!(release_requests_704(&mut ngap_rx, 7), 1);
+        run_async(task.handle_security_mode_failure(7, 0));
+        assert_eq!(release_requests_704(&mut ngap_rx, 7), 0);
+    }
+
+    /// #704, timeout: a protected SecurityModeCommand that is not answered
+    /// within SECURITY_MODE_ANSWER_GUARD is a failed activation too, so a silent
+    /// UE does not hold its context and the setups behind the command forever.
+    /// Just inside the guard, nothing happens.
+    #[test]
+    fn an_unanswered_security_mode_command_fails_the_activation_in_time_704() {
+        let nas = vec![0x2E, 0x05, 0x01, 0xC2, 0x11, 0x00];
+        let setup = drb_setup_with_nas_700(&nas);
+        let (mut task, mut ngap_rx, mut rls_rx) =
+            rrc_task_with_connected_ue(as_security_config(), 7);
+        run_async(async {
+            awaiting_security_mode_answer_700(&mut task, &mut rls_rx, 7).await;
+            task.handle_rrc_reconfiguration(7, OctetString::from_slice(&setup))
+                .await;
+            while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+        });
+        let sent = task
+            .ue_manager
+            .try_find_ue(7)
+            .unwrap()
+            .smc_sent_at
+            .expect("armed");
+        run_async(task.expire_security_mode_answers(
+            sent + SECURITY_MODE_ANSWER_GUARD - Duration::from_millis(1),
+        ));
+        assert!(task.ue_manager.try_find_ue(7).unwrap().dl_protection_active);
+        assert!(try_take_downlink_rrc(&mut rls_rx, 7).is_none());
+        assert_eq!(release_requests_704(&mut ngap_rx, 7), 0, "not yet");
+
+        run_async(task.expire_security_mode_answers(sent + SECURITY_MODE_ANSWER_GUARD));
+        assert_activation_failed_704(&task, &mut rls_rx, &nas);
+        assert_eq!(release_requests_704(&mut ngap_rx, 7), 1);
+        run_async(task.expire_security_mode_answers(sent + 2 * SECURITY_MODE_ANSWER_GUARD));
+        assert_eq!(release_requests_704(&mut ngap_rx, 7), 0, "once");
+    }
+
+    /// #704: only a verified SecurityModeComplete ends the wait. An unprotected
+    /// UL-DCCH PDU the UE sent before it read the command (here a
+    /// ULInformationTransfer) is passed on and the Complete behind it still
+    /// verifies at UL COUNT 0 and activates. Before, the first UL PDU after the
+    /// command ended the wait, so the Complete behind it could not verify.
+    #[test]
+    fn an_unprotected_pdu_before_the_complete_does_not_end_the_wait_704() {
+        use nextgsim_rrc::procedures::information_transfer::{
+            encode_ul_information_transfer, UlInformationTransferParams,
+        };
+        let (mut task, mut ngap_rx, mut rls_rx) =
+            rrc_task_with_connected_ue(as_security_config(), 7);
+        let transfer = encode_ul_information_transfer(&UlInformationTransferParams {
+            dedicated_nas_message: Some(vec![0x7E, 0x00, 0x43]),
+        })
+        .expect("encode");
+        run_async(async {
+            awaiting_security_mode_answer_700(&mut task, &mut rls_rx, 7).await;
+            task.handle_ul_dcch_message(7, &OctetString::from_slice(&transfer))
+                .await;
+            assert!(task.ue_manager.try_find_ue(7).unwrap().smc_awaiting_answer);
+            task.handle_ul_dcch_message(7, &OctetString::from_slice(&protected_smc_complete(0)))
+                .await;
+        });
+        let ctx = task.ue_manager.try_find_ue(7).unwrap();
+        assert!(ctx.as_security_active(), "the Complete behind it verified");
+        assert!(ctx.smc_sent_at.is_none());
+        assert_eq!(release_requests_704(&mut ngap_rx, 7), 0);
+    }
+
     /// #700: a SecurityModeComplete that activates AS security means the UE
     /// read what followed the command, so nothing is kept: a SecurityModeFailure
     /// arriving after it passes nothing on a second time.
@@ -7214,7 +7488,7 @@ mod tests {
                 .try_find_ue_mut(7)
                 .unwrap()
                 .smc_complete_verified = true;
-            task.handle_security_mode_complete(7, 0);
+            task.handle_security_mode_complete(7, 0).await;
             let ctx = task.ue_manager.try_find_ue(7).unwrap();
             assert!(ctx.as_security_active());
             assert!(ctx.reconfigurations_before_smc_answer.is_empty());

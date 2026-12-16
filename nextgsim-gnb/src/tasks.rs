@@ -549,6 +549,12 @@ pub enum UeReleaseRequestCause {
     /// TNGRELOCoverall expired at the source of an N2 handover (TS 38.413
     /// §8.3.3.4, §8.4.1.2)
     TngrelocOverallExpiry,
+    /// The initial AS security activation failed (#704): a SecurityModeFailure,
+    /// a SecurityModeComplete that did not verify, or no answer in time. TS
+    /// 38.331 §5.3.1.2: "The network should release the RRC connection if the
+    /// initial AS security activation and/ or the radio bearer establishment
+    /// fails".
+    AsSecurityActivationFailure,
 }
 
 /// GUTI mobile identity for S-TMSI.

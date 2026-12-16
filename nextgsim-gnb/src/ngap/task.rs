@@ -3772,6 +3772,14 @@ impl NgapTask {
                 UeReleaseRequestCause::TngrelocOverallExpiry => {
                     NgSetupFailureCause::RadioNetwork(RadioNetworkCause::TngrelocOverallExpiry)
                 }
+                // TS 38.413 §9.3.1.2 "Failure in the radio interface procedure":
+                // "Radio interface procedure has failed", here the AS security
+                // mode command procedure (TS 38.331 §5.3.4, #704).
+                UeReleaseRequestCause::AsSecurityActivationFailure => {
+                    NgSetupFailureCause::RadioNetwork(
+                        RadioNetworkCause::FailureInRadioInterfaceProcedure,
+                    )
+                }
             };
 
             // TS 23.502 §4.2.6 step 1 / TS 38.413 §9.2.2.4: list the UE's PDU
@@ -16681,6 +16689,40 @@ pub(crate) mod tests {
             matches!(
                 req.cause,
                 NgSetupFailureCause::RadioNetwork(RadioNetworkCause::UserInactivity)
+            ),
+            "{:?}",
+            req.cause
+        );
+    }
+
+    /// #704, TS 38.413 §8.3.2 / §9.3.1.2: a release asked for because the
+    /// initial AS security activation failed carries cause radioNetwork
+    /// "failure in the radio interface procedure" on the wire.
+    #[tokio::test]
+    async fn a_failed_as_security_activation_asks_for_release_with_its_cause_704() {
+        use nextgsim_ngap::procedures::ue_context_release::parse_ue_context_release_request;
+        let (mut task, mut sctp_rx, _) = seed_task_with_ue().await;
+        task.ue_contexts.get_mut(&10).expect("ue").amf_ue_ngap_id = Some(7777);
+        task.handle_ue_context_release_request(
+            10,
+            UeReleaseRequestCause::AsSecurityActivationFailure,
+        )
+        .await;
+        let sent = drain_sctp(&mut sctp_rx);
+        let req = sent
+            .iter()
+            .find_map(|b| {
+                decode_ngap_pdu(b)
+                    .ok()
+                    .and_then(|p| parse_ue_context_release_request(&p).ok())
+            })
+            .expect("a UE Context Release Request");
+        assert!(
+            matches!(
+                req.cause,
+                NgSetupFailureCause::RadioNetwork(
+                    RadioNetworkCause::FailureInRadioInterfaceProcedure
+                )
             ),
             "{:?}",
             req.cause

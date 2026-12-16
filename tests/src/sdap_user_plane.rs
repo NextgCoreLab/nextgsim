@@ -306,6 +306,7 @@ async fn install_mapping(h: &Harness, psi: i32, drb_id: i32, qfis: Vec<u8>, defa
             drb_id,
             qfis,
             default_drb,
+            released_qfis: Vec::new(),
         })
         .await
         .expect("UE RLS task alive");
