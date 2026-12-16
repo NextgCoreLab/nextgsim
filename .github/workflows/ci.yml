@@ -311,10 +311,31 @@ jobs:
     name: Demo check harness
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the demo
+      # stacks on /24s of their own and nextgsim's config/ rendered onto them.
+      NEXTGCORE_DEMO_REF: '14b3ed96649feca7d2b118f9926b762d926aa6ce'
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
         run: shellcheck -x scripts/demo/*.sh
+      - name: Checkout nextgcore (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: NextgCoreLab/nextgcore
+          ref: ${{ env.NEXTGCORE_DEMO_REF }}
+          path: nextgcore
+      - name: The demo overrides run on a moved /24 (NextgCoreLab/nextgcore#2337)
+        # Models every compose set a demo check runs as two copies at once, each
+        # on its own /24s, project and tags (compose config only, nothing runs),
+        # after a self-test that plants each kind of mistake.
+        env:
+          NEXTGCORE_DIR: nextgcore
+        run: |
+          scripts/demo/check-override-nets.sh --self-test
+          scripts/demo/check-override-nets.sh
+      - name: Drop the nextgcore checkout
+        run: rm -rf nextgcore
       - name: Every netcat port probe sets a connect timeout (#569)
         # A probe with no -w blocks ~130 s on one dropped SYN. The self-test
         # checks the pattern against known spellings first.
@@ -1789,8 +1810,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
+      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
+      # renders nextgsim's config/ into configs-nextgsim, which the overrides
+      # and staged configs here rely on. The pin before that:
       # nextgcore main at #1414's merge: the first commit with docker/rust/docker-compose.demo-n2ho.yml.
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '9d50cb9ccb5caca31da40cf631d96c2750e1af33' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
     steps:
       - name: Checkout nextgsim
         uses: actions/checkout@v4
@@ -1966,9 +1990,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
+      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
+      # renders nextgsim's config/ into configs-nextgsim, which the overrides
+      # and staged configs here rely on. The pin before that:
       # nextgcore main at #1418's merge (the amfd HandoverRequired source_gnb_id/cause and
       # HandoverFailure gnb_id log lines this demo asserts).
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '5a42e5fadf6d8999f6b002d6b8d8131dc22efa11' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
     steps:
       - name: Checkout nextgsim
         uses: actions/checkout@v4
@@ -2167,9 +2194,12 @@ jobs:
       matrix:
         arm: [a3, lsq, onnx, arms]
     env:
+      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
+      # renders nextgsim's config/ into configs-nextgsim, which the overrides
+      # and staged configs here rely on. The pin before that:
       # nextgcore main at #1772's merge (the stack with the SBI dev PKI); amfd's
       # HandoverNotify line is the #1414 one n2ho-check.sh asserts.
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || 'a7917ba302174e631efa5f61eed75bf494660002' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
       D441D_SEEDS: ${{ inputs.d441d_seeds || '1-24' }}
     steps:
       - name: Checkout nextgsim
@@ -2387,9 +2417,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
+      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
+      # renders nextgsim's config/ into configs-nextgsim, which the overrides
+      # and staged configs here rely on. The pin before that:
       # nextgcore main at #1448's merge (amfd paging.strategy, which #462's later
       # arms use; the default strategy this gate runs is today's paging).
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '10c50d56e065d92ac9d762c14241bb5fef00344d' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
     steps:
       - name: Checkout nextgsim
         uses: actions/checkout@v4
@@ -2640,10 +2673,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
+      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
+      # renders nextgsim's config/ into configs-nextgsim, which the overrides
+      # and staged configs here rely on. The pin before that:
       # nextgcore main at #2307's merge (nextgsim#580): the compose stack's
       # routable dn, the EAS healthcheck, configs/demo-d443a/netem-preflight.sh
       # and the EES instance id the EAS and EEC token requests name (#596).
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '532b6a37bfb932cda44df179ad88988248417a0a' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
       D443A_CORE_FEATURES: >-
         --features nextgcore-amfd/ntn --features nextgcore-smfd/compute-aware-upf
         --features nextgcore-upfd/compute-aware-upf --features nextgcore-pcfd/intent-loop
