@@ -6590,6 +6590,14 @@ impl MmOrchestrator {
                 warn!("Failed to decode DL NAS Transport");
                 self.send_invalid_mandatory_information_status()
             }
+            MmMessageType::DlNasTransport
+                if DlNasTransport::decode(&mut &plain[3..]).is_ok_and(|dl| {
+                    dl.payload_container_type
+                        == nextgsim_nas::ies::ie1::PayloadContainerType::MultiplePayloads
+                }) =>
+            {
+                self.handle_multiple_payloads(&plain)
+            }
             // TS 24.501 §5.5.2.2.6 e), during a normal de-registration: a
             // CONFIGURATION UPDATE COMMAND, and a DL NAS TRANSPORT carrying a
             // Service-level-AA container, are ignored and the de-registration
@@ -6598,14 +6606,8 @@ impl MmOrchestrator {
             // the command was applied, and its "registration requested" started
             // a registration for mobility that abandoned the de-registration.
             //
-            // A "Multiple payloads" DL NAS TRANSPORT is handled entry by entry,
-            // each "the same as the content of the Payload container IE"
-            // (§5.4.5.3.3 n) 3)), so e) applies per entry: a Service-level-AA
-            // entry is ignored, the others are handled. It is not ignored as a
-            // whole, and so it is handed on. The UE decodes no "Multiple
-            // payloads" yet: main.rs passes it to the SM orchestrator, which acts
-            // on N1 SM information only, so none of its entries is applied, the
-            // Service-level-AA one included (#621).
+            // A "Multiple payloads" DL NAS TRANSPORT is handled entry by entry
+            // (`handle_multiple_payloads`), so e) applies per entry (#621, #688).
             MmMessageType::ConfigurationUpdateCommand if self.deregistration_in_progress() => {
                 info!(
                     "Configuration Update Command during de-registration: ignored \
@@ -6628,6 +6630,65 @@ impl MmOrchestrator {
             }
             _ => vec![MmOutput::NotHandled(plain)],
         }
+    }
+
+    /// A DL NAS TRANSPORT with payload container type "Multiple payloads"
+    /// (TS 24.501 §5.4.5.3.3 n)): the UE decodes the container (§9.11.3.39)
+    /// and handles each entry "the same as the content of the Payload
+    /// container IE and the associated optional IEs as specified in bullets
+    /// a) to m3)" (#688). Each entry goes out as the single DL NAS TRANSPORT
+    /// it stands for, in order, for the handling of its type (main.rs). A
+    /// container that does not decode is a syntactically incorrect mandatory
+    /// IE: 5GMM STATUS #96 (§7.5.1), and no entry is handled. An entry of a
+    /// type this UE has no handling for is ignored. During a normal
+    /// de-registration a Service-level-AA entry is ignored (§5.5.2.2.6 e),
+    /// per entry as decided for #621); a switch-off ignored the message before
+    /// it got here. Before, the message went to the SM orchestrator as it
+    /// was, which acts on N1 SM information only: every entry was lost.
+    fn handle_multiple_payloads(&mut self, plain: &[u8]) -> Vec<MmOutput> {
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        let entries = match DlNasTransport::decode(&mut &plain[3..])
+            .and_then(|dl| DlNasTransport::decode_multiple_payloads(&dl.payload_container))
+        {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!("DL NAS Transport with Multiple payloads: {e}");
+                return self.send_invalid_mandatory_information_status();
+            }
+        };
+        let deregistering = self.deregistration_in_progress();
+        let count = entries.len();
+        let mut outs = Vec::with_capacity(count);
+        for (i, entry) in entries.into_iter().enumerate() {
+            let Some(single) = entry.to_dl_nas_transport() else {
+                warn!(
+                    "Multiple payloads entry {} of {count}: payload container type {} not \
+                     supported: ignored",
+                    i + 1,
+                    entry.payload_container_type
+                );
+                continue;
+            };
+            if deregistering
+                && single.payload_container_type == PayloadContainerType::ServiceLevelAa
+            {
+                info!(
+                    "Multiple payloads entry {} of {count}: Service-level-AA container during \
+                     de-registration: ignored (TS 24.501 §5.5.2.2.6 e))",
+                    i + 1
+                );
+                continue;
+            }
+            debug!(
+                "Multiple payloads entry {} of {count}: {:?}, handed on",
+                i + 1,
+                single.payload_container_type
+            );
+            let mut pdu = Vec::new();
+            single.encode(&mut pdu);
+            outs.push(MmOutput::NotHandled(pdu));
+        }
+        outs
     }
 
     /// 5GMM STATUS with cause #96 "invalid mandatory information" (TS 24.501
@@ -17655,15 +17716,15 @@ mod tests {
     /// entry by entry, each like a single container (n) 3)). e) therefore
     /// applies per entry: during a normal de-registration a Service-level-AA
     /// entry is ignored and the others are handled. The message is not
-    /// ignored as a whole: the MM layer hands it on, and the de-registration
-    /// continues to its Accept. Here it carries a Service-level-AA entry (a
-    /// UUAA result the UE would apply on its own) and an N1 SM information
-    /// entry with its PDU session ID. Downstream nothing is applied yet: the
-    /// UE decodes no "Multiple payloads", and the SM orchestrator acts on N1 SM
-    /// information only.
+    /// ignored as a whole, and the de-registration continues to its Accept.
+    /// Here it carries a Service-level-AA entry (a UUAA result the UE would
+    /// apply on its own) and an N1 SM information entry with its PDU session
+    /// ID: only the N1 SM one is handed on, as the single DL NAS TRANSPORT it
+    /// stands for (#688).
     ///
     /// REVERT-VERIFIED: with the Service-level-AA arm ignoring a "Multiple
-    /// payloads" message as a whole, this fails at "handed on".
+    /// payloads" message as a whole, this fails at "handed on"; with the
+    /// Service-level-AA entry not ignored per entry, at the same place.
     #[test]
     fn a_multiple_payloads_dl_nas_transport_during_deregistration_is_handed_on_621() {
         use nextgsim_nas::ies::ie1::PayloadContainerType;
@@ -17703,9 +17764,17 @@ mod tests {
         };
         let dl = DlNasTransport::decode(&mut &handed[3..]).expect("a DL NAS TRANSPORT");
         assert_eq!(
-            (dl.payload_container_type, dl.payload_container),
-            (PayloadContainerType::MultiplePayloads, container),
-            "handed on as received"
+            (
+                dl.payload_container_type,
+                dl.pdu_session_id,
+                dl.payload_container
+            ),
+            (
+                PayloadContainerType::N1SmInformation,
+                Some(5),
+                status.to_vec()
+            ),
+            "the N1 SM entry, handed on alone"
         );
         assert_eq!(orch.uuaa_state(), uuaa, "no UUAA result applied here");
         assert_eq!(
@@ -21544,5 +21613,158 @@ mod tests {
             u8::from(SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext),
             "a command at a COUNT already seen is accepted"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // #688: "Multiple payloads" DL NAS TRANSPORT
+    // ------------------------------------------------------------------
+
+    /// A protected DL NAS TRANSPORT of type "Multiple payloads" with
+    /// `container` as its payload container, at downlink SQN `sqn`.
+    fn multiple_payloads_688(orch: &MmOrchestrator, container: Vec<u8>, sqn: u8) -> Vec<u8> {
+        let mut plain = Vec::new();
+        DlNasTransport::new(
+            nextgsim_nas::ies::ie1::PayloadContainerType::MultiplePayloads,
+            container,
+        )
+        .encode(&mut plain);
+        protect_downlink(orch, &plain, sqn)
+    }
+
+    /// **#688**, TS 24.501 §5.4.5.3.3 n): a "Multiple payloads" DL NAS
+    /// TRANSPORT is decoded, and each entry handed on, in order, as the single
+    /// DL NAS TRANSPORT it stands for, with its own optional IEs: N1 SM
+    /// information with PDU session ID 5 and a back-off timer, a UE policy
+    /// container, and a SOR transparent container. An entry of a type this UE
+    /// has no handling for (CIoT user data) is ignored, and the others are
+    /// still handled. Outside a de-registration a Service-level-AA entry is
+    /// handed on too. Before, the message was handed on as it was, and the SM
+    /// orchestrator, which acts on N1 SM information only, dropped it.
+    ///
+    /// REVERT-VERIFIED: without the "Multiple payloads" arm, this fails at
+    /// "three entries"; with the entries' optional IEs dropped, at "the N1 SM
+    /// entry".
+    #[test]
+    fn a_multiple_payloads_dl_nas_transport_is_handled_entry_by_entry_688() {
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        let status = [0x2E, 0x05, 0x00, 0xD6, 0x6F];
+        let policy = [0x01, 0x02, 0x03];
+        let sor = [0x10, 0x20];
+        let container = [
+            vec![4],
+            payload_container_entry_621(
+                PayloadContainerType::N1SmInformation,
+                &[(0x12, &[0x05]), (0x37, &[0x21])],
+                &status,
+            ),
+            // CIoT user data container: valid, not handled by this UE.
+            {
+                let mut e = payload_container_entry_621(PayloadContainerType::Sms, &[], &[0xEE]);
+                e[2] = 0x08;
+                e
+            },
+            payload_container_entry_621(PayloadContainerType::UePolicyContainer, &[], &policy),
+            payload_container_entry_621(PayloadContainerType::SorTransparentContainer, &[], &sor),
+        ]
+        .concat();
+        let mut orch = establish_security_context();
+        let outs = orch.handle_downlink(&multiple_payloads_688(&orch, container, 1));
+        let handed: Vec<DlNasTransport> = outs
+            .iter()
+            .map(|o| match o {
+                MmOutput::NotHandled(p) => {
+                    assert_eq!(p[2], u8::from(MmMessageType::DlNasTransport));
+                    DlNasTransport::decode(&mut &p[3..]).expect("a DL NAS TRANSPORT")
+                }
+                other => panic!("only entries handed on: {other:?}"),
+            })
+            .collect();
+        assert_eq!(handed.len(), 3, "three entries: {handed:?}");
+        let mut sm = DlNasTransport::new(PayloadContainerType::N1SmInformation, status.to_vec());
+        sm.pdu_session_id = Some(5);
+        sm.back_off_timer_value = Some(0x21);
+        assert_eq!(handed[0], sm, "the N1 SM entry");
+        assert_eq!(
+            handed[1],
+            DlNasTransport::new(PayloadContainerType::UePolicyContainer, policy.to_vec())
+        );
+        assert_eq!(
+            handed[2],
+            DlNasTransport::new(PayloadContainerType::SorTransparentContainer, sor.to_vec())
+        );
+
+        let container = [
+            vec![1],
+            payload_container_entry_621(PayloadContainerType::ServiceLevelAa, &[], &[0x01]),
+        ]
+        .concat();
+        let outs = orch.handle_downlink(&multiple_payloads_688(&orch, container, 2));
+        assert!(
+            matches!(&outs[..], [MmOutput::NotHandled(p)]
+                if DlNasTransport::decode(&mut &p[3..]).is_ok_and(|d| d.payload_container_type
+                    == PayloadContainerType::ServiceLevelAa)),
+            "registered: the Service-level-AA entry is handled: {outs:?}"
+        );
+    }
+
+    /// **#688**, abuse cases, §7.5.1: a "Multiple payloads" container that
+    /// does not decode (no entries, a count above the entries, a truncated
+    /// entry, an optional IE overrunning its entry, trailing octets, a nested
+    /// "Multiple payloads") is a syntactically incorrect mandatory IE. The UE
+    /// answers 5GMM STATUS #96 and hands on no entry, not even the well-formed
+    /// one before the fault.
+    ///
+    /// REVERT-VERIFIED: with a container that does not decode handed on as
+    /// received, in place of the STATUS, this fails at "no entries: nothing
+    /// handed on".
+    #[test]
+    fn a_malformed_multiple_payloads_container_is_answered_with_status_96_688() {
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        let ok = payload_container_entry_621(
+            PayloadContainerType::N1SmInformation,
+            &[(0x12, &[0x05])],
+            &[0x2E, 0x05, 0x00, 0xD6, 0x6F],
+        );
+        let mut overrun = ok.clone();
+        overrun[4] = 0x20;
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("no entries", vec![0]),
+            ("count above the entries", [vec![2], ok.clone()].concat()),
+            (
+                "truncated entry",
+                [vec![2], ok.clone(), ok[..4].to_vec()].concat(),
+            ),
+            (
+                "optional IE overrun",
+                [vec![2], ok.clone(), overrun].concat(),
+            ),
+            (
+                "trailing octets",
+                [vec![1], ok.clone(), vec![0x00]].concat(),
+            ),
+            (
+                "nested multiple payloads",
+                [vec![2], ok.clone(), {
+                    let mut e = ok.clone();
+                    e[2] = 0x1F;
+                    e
+                }]
+                .concat(),
+            ),
+        ];
+        for (what, container) in cases {
+            let mut orch = establish_security_context();
+            let outs = orch.handle_downlink(&multiple_payloads_688(&orch, container, 1));
+            assert!(
+                !outs.iter().any(|o| matches!(o, MmOutput::NotHandled(_))),
+                "{what}: nothing handed on: {outs:?}"
+            );
+            assert_eq!(outs.len(), 1, "{what}: {outs:?}");
+            assert_eq!(
+                open_uplink(&orch, first_sent_pdu(&outs)),
+                STATUS_96,
+                "{what}: STATUS #96"
+            );
+        }
     }
 }
