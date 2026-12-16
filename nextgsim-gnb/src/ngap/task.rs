@@ -11761,6 +11761,88 @@ pub(crate) mod tests {
         );
     }
 
+    /// #696 with #701: without `sdap-dataplane` the session's DRB is not the
+    /// default DRB (no SDAP header, so it cannot be; TS 37.324 §5.2.1 NOTE 2),
+    /// so a standard UE has no default DRB to put an unmapped QoS flow on. A
+    /// flow a modify adds later therefore needs its own mapping. The modify's
+    /// RRCReconfiguration names the new QFI in the DRB's `mappedQoS-FlowsToAdd`,
+    /// and keeps the header and `defaultDRB` as set up (they "cannot be changed
+    /// after a DRB is established", TS 38.331 SDAP-Config). With the feature,
+    /// the DRB is the default DRB and the QFI is still mapped explicitly.
+    #[tokio::test]
+    async fn a_flow_a_modify_adds_is_mapped_on_a_drb_that_is_not_the_default_696() {
+        use nextgsim_rrc::codec::generated::{
+            DRB_ToAddModCnAssociation, SDAP_ConfigSdap_HeaderDL, SDAP_ConfigSdap_HeaderUL,
+        };
+        use nextgsim_rrc::codec::{decode_rrc, RadioBearerConfig};
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(43).await;
+        key_ue(&mut task, 43, 2, 2);
+        let gnb_ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let reconfiguration = |rrc_rx: &mut tokio::sync::mpsc::Receiver<
+            TaskMessage<RrcMessage>,
+        >| loop {
+            match rrc_rx.try_recv() {
+                Ok(TaskMessage::Message(RrcMessage::RrcReconfiguration { pdu, .. })) => break pdu,
+                Ok(_) => continue,
+                Err(e) => panic!("no RRCReconfiguration: {e}"),
+            }
+        };
+        // (header DL, header UL, defaultDRB, mappedQoS-FlowsToAdd) of each DRB.
+        let sdap = |pdu: &OctetString| -> Vec<_> {
+            let data = decode_rrc_reconfiguration(pdu.data()).expect("decode");
+            let rbc: RadioBearerConfig =
+                decode_rrc(&data.radio_bearer_config.expect("a RadioBearerConfig"))
+                    .expect("decode");
+            rbc.drb_to_add_mod_list
+                .expect("DRBs")
+                .0
+                .into_iter()
+                .map(|d| match d.cn_association {
+                    Some(DRB_ToAddModCnAssociation::Sdap_Config(sdap)) => (
+                        sdap.sdap_header_dl.0,
+                        sdap.sdap_header_ul.0,
+                        sdap.default_drb.0,
+                        sdap.mapped_qo_s_flows_to_add
+                            .map(|m| m.0.iter().map(|q| q.0).collect::<Vec<_>>())
+                            .unwrap_or_default(),
+                    ),
+                    other => panic!("an SDAP-Config, not {other:?}"),
+                })
+                .collect()
+        };
+        let (dl, ul, default_drb) = if cfg!(feature = "sdap-dataplane") {
+            (
+                SDAP_ConfigSdap_HeaderDL::PRESENT,
+                SDAP_ConfigSdap_HeaderUL::PRESENT,
+                true,
+            )
+        } else {
+            (
+                SDAP_ConfigSdap_HeaderDL::ABSENT,
+                SDAP_ConfigSdap_HeaderUL::ABSENT,
+                false,
+            )
+        };
+
+        task.setup_one_pdu_session(43, &setup_item_with_policy(3, None), gnb_ip)
+            .await
+            .expect("PSI 3 set up with QFI 1");
+        assert_eq!(
+            sdap(&reconfiguration(&mut rrc_rx)),
+            vec![(dl, ul, default_drb, vec![1])],
+            "the setup maps QFI 1"
+        );
+        while rrc_rx.try_recv().is_ok() {}
+
+        modify_701(&mut task, 43, 3, &[2], &[], vec![0x2E, 0x03, 0x01, 0xCB]).await;
+        assert_eq!(
+            sdap(&reconfiguration(&mut rrc_rx)),
+            vec![(dl, ul, default_drb, vec![1, 2])],
+            "the modify maps the new QFI 2 to the DRB, header and defaultDRB unchanged"
+        );
+    }
+
     /// #701: a mapping update that cannot be handed to the RRC task leaves the
     /// mapping the gNB holds as the UE has it, so a later modify is computed
     /// against what the UE was told.
