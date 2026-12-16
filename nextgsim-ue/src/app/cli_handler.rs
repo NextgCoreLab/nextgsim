@@ -347,10 +347,13 @@ impl CliHandler {
 
     /// Handles the `deregister` command.
     ///
-    /// `normal` and `switch-off` need a registration to end. `disable-5g` and
-    /// `remove-sim` do not: from 5GMM-DEREGISTERED the NAS task applies them
-    /// locally, as no DEREGISTRATION REQUEST is due (#686). `disable-5g` in
-    /// 5GMM-NULL has nothing to disable.
+    /// `normal` and `switch-off` need a registration to end, or one in
+    /// progress (5GMM-REGISTERED-INITIATED): that one the NAS task aborts and
+    /// de-registers, or, for a normal de-registration during an update,
+    /// follows (TS 24.501 §5.5.1.2.7 f), §5.5.1.3.7 l), #695, #706). `disable-5g`
+    /// and `remove-sim` do not: from 5GMM-DEREGISTERED the NAS task applies
+    /// them locally, as no DEREGISTRATION REQUEST is due (#686). `disable-5g`
+    /// in 5GMM-NULL has nothing to disable.
     fn handle_deregister(
         &mut self,
         cause: DeregistrationCause,
@@ -367,8 +370,12 @@ impl CliHandler {
                 NasAction::None,
             );
         }
-        // Check if UE is registered
-        if rm_state != RmState::Registered && !local_ok {
+        // Check if UE is registered, or registering. RM-DEREGISTERED goes with
+        // 5GMM-REGISTERED-INITIATED (`MmStateMachine::derive_rm_state`), for an
+        // update too, so the RM state alone refused a de-registration during
+        // T3510 (#706).
+        if rm_state != RmState::Registered && mm_state != MmState::RegisteredInitiated && !local_ok
+        {
             return (
                 CliCommandResult::error(format!(
                     "Cannot deregister: UE is not registered (current state: {rm_state})"
@@ -1078,5 +1085,69 @@ mod tests {
         assert!(result.success);
         assert!(result.message.contains("No active PDU sessions"));
         assert!(matches!(action, NasAction::None));
+    }
+
+    /// **#706**, TS 24.501 §5.5.1.2.7 f), §5.5.1.3.7 l): `normal` and
+    /// `switch-off` reach the NAS task during a registration in progress
+    /// (5GMM-REGISTERED-INITIATED, RM-DEREGISTERED as the state machine maps
+    /// it), initial or update, which aborts it or follows it (#695). Before,
+    /// the RM state alone refused them. A de-registration in progress still
+    /// refuses them, and 5GMM-DEREGISTERED `normal`.
+    ///
+    /// REVERT-VERIFIED: with the guard on the RM state alone, this fails at
+    /// "registering from DEREGISTERED".
+    #[test]
+    fn a_deregistration_reaches_the_nas_task_during_a_registration_706() {
+        use crate::nas::mm::MmStateMachine;
+        let deregister = |cause, sm: &MmStateMachine| {
+            let cmd = UeCliCommand {
+                command: UeCliCommandType::Deregister { cause },
+                response_addr: None,
+            };
+            let mut handler = CliHandler::new();
+            let (result, action) =
+                handler.handle_command(&cmd, sm.rm_state(), sm.mm_state(), sm.mm_substate());
+            (result.success, action)
+        };
+        for (what, from) in [
+            (
+                "registering from DEREGISTERED",
+                MmSubState::DeregisteredNormalService,
+            ),
+            (
+                "updating from REGISTERED",
+                MmSubState::RegisteredNormalService,
+            ),
+        ] {
+            let mut sm = MmStateMachine::new();
+            sm.switch_mm_state(from);
+            sm.switch_mm_state(MmSubState::RegisteredInitiated);
+            assert_eq!(sm.mm_state(), MmState::RegisteredInitiated, "{what}");
+            assert_eq!(
+                sm.rm_state(),
+                RmState::Deregistered,
+                "{what}: the mapping kept"
+            );
+            for cause in [
+                DeregistrationCause::ExplicitDeregistration,
+                DeregistrationCause::SwitchOff,
+            ] {
+                let (ok, action) = deregister(cause, &sm);
+                assert!(ok, "{what}, {cause:?}");
+                assert!(
+                    matches!(action, NasAction::Deregister { cause: c } if c == cause),
+                    "{what}, {cause:?}: {action:?}"
+                );
+            }
+        }
+        let mut sm = MmStateMachine::new();
+        sm.switch_mm_state(MmSubState::RegisteredNormalService);
+        sm.switch_mm_state(MmSubState::DeregisteredInitiated);
+        let (ok, _) = deregister(DeregistrationCause::SwitchOff, &sm);
+        assert!(!ok, "de-registering: refused");
+        let mut sm = MmStateMachine::new();
+        sm.switch_mm_state(MmSubState::DeregisteredNormalService);
+        let (ok, _) = deregister(DeregistrationCause::ExplicitDeregistration, &sm);
+        assert!(!ok, "de-registered: refused");
     }
 }
