@@ -97,8 +97,9 @@ pub struct RlsTask {
     ///
     /// Needed because the radio side is per-DRB while GTP-U is per-session: an uplink
     /// SDU arrives on a DRB and has to leave on that session's N3 tunnel, so the
-    /// forwarding needs the PSI back. Recorded when the bearer is first seen rather
-    /// than recomputed, because DRB→PSI is not a function this side can evaluate:
+    /// forwarding needs the PSI back. Recorded when NGAP sets the bearer up
+    /// (`RegisterSessionDrbs`, #683), and again by each downlink SDU, rather than
+    /// recomputed, because DRB→PSI is not a function this side can evaluate:
     /// `allocate_drbs` wraps two identities into 1..=32, so inverting it would take a
     /// search that can match the wrong session.
     drb_to_psi: HashMap<(i32, i32), i32>,
@@ -291,6 +292,39 @@ impl RlsTask {
         if released > 0 {
             debug!("UE[{ue_id}]: released the L2 entities of {released} DRB(s)");
         }
+    }
+
+    /// Record the PDU session of each DRB NGAP set up for it (#683).
+    ///
+    /// Before, the record was written by the first downlink SDU on the bearer
+    /// ([`Self::rlc_entity_for`]) or, with `up-security`, by the keys. A bearer
+    /// whose first packet was uplink was attributed by [`Self::psi_for_drb`]'s
+    /// fallback, the DRB identity. Under `sdap-dataplane` a session's GBR DRB is
+    /// not its PSI (`allocate_drbs`), so the SDU went to another session's tunnel
+    /// and the RLC entity was created for that session's mode, not the one the DRB
+    /// setup stated (TS 38.331 §5.3.5.5: the RLC bearer is established from the
+    /// received RLC-BearerConfig).
+    ///
+    /// An RLC entity already on one of these bearers that belongs to another
+    /// session, or runs another mode, is dropped: the identity is a new bearer
+    /// now, and the next packet creates its entity fresh.
+    fn register_session_drbs(&mut self, ue_id: i32, psi: i32, drb_ids: &[i32]) {
+        let mode = RlcMode::from(drb_rlc_mode(&self.task_base.config, psi as u8));
+        for &drb_id in drb_ids {
+            let previous = self.drb_to_psi.insert((ue_id, drb_id), psi);
+            let stale = self
+                .rlc_entities
+                .get(&(ue_id, drb_id))
+                .is_some_and(|e| previous.is_some_and(|p| p != psi) || e.mode != mode);
+            if stale {
+                self.rlc_entities.remove(&(ue_id, drb_id));
+                debug!(
+                    "UE[{ue_id}] DRB {drb_id}: set up for PDU session {psi}; the RLC entity \
+                     of its previous use is dropped"
+                );
+            }
+        }
+        debug!("UE[{ue_id}]: PDU session {psi} has DRB(s) {drb_ids:?}");
     }
 
     /// The PDCP entity for one UE's DRB, created on first use (issue #33).
@@ -1585,6 +1619,9 @@ impl Task for RlsTask {
                                 RlsMessage::ReleaseUeDrbs { ue_id } => {
                                     self.release_ue_drbs(ue_id);
                                 }
+                                RlsMessage::RegisterSessionDrbs { ue_id, psi, drb_ids } => {
+                                    self.register_session_drbs(ue_id, psi, &drb_ids);
+                                }
                                 RlsMessage::SetUeGrantCeiling { ue_id, grant_octets } => {
                                     self.set_ue_grant_ceiling(ue_id, grant_octets);
                                 }
@@ -2557,6 +2594,97 @@ mod tests {
             task.rlc_entity_for(1, 1, 1).mode,
             RlcMode::UnacknowledgedMode,
             "an unlisted PSI keeps the UM default"
+        );
+    }
+
+    /// **#683**: a GBR DRB whose first packet is uplink goes to its own PDU
+    /// session, with the RLC mode the DRB setup stated. The session's second DRB
+    /// is `allocate_drbs`' GBR identity (PSI + 16 with `sdap-dataplane`), not the
+    /// PSI. Before, an unregistered bearer fell back to its DRB identity as the
+    /// PSI: the SDU went to "PDU session 17", and the RLC entity was created UM
+    /// (17 is not in `rlc_am_psis`) while the setup had told the UE AM.
+    #[tokio::test]
+    async fn a_gbr_drbs_first_uplink_packet_reaches_its_own_session_683() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, mut gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(
+                GnbConfig {
+                    rlc_am_psis: vec![1],
+                    ..test_config()
+                },
+                16,
+            );
+        let mut task =
+            RlsTask::with_bind_address(task_base, "127.0.0.1:0".parse().expect("bind address"));
+        task.init_socket().await.expect("RLS socket");
+        let gbr = i32::from(nextgsim_gtp::qfi_drb::allocate_drbs(1).gbr_drb_id);
+        assert_ne!(gbr, 1, "precondition: the GBR DRB is not the PSI");
+        task.register_session_drbs(1, 1, &[1, gbr]);
+
+        // What the UE sends on the GBR DRB: an AM PDU, as the setup stated.
+        let mut ue_rlc = RlcEntity::new(RlcMode::AcknowledgedMode, DRB_RLC_SN_SIZE);
+        ue_rlc.submit_sdu(drb_sdu(vec![0x45; 20], 0));
+        let pdu = RlsPduTransmission {
+            sti: 0,
+            pdu_type: PduType::Data,
+            pdu_id: 0,
+            payload: gbr as u32,
+            pdu: Bytes::from(ue_rlc.build_pdu(MAC_GRANT_BYTES).expect("an AM PDU")),
+            c_rnti: None,
+        };
+        task.handle_uplink_data(1, &pdu).await;
+
+        assert_eq!(
+            task.rlc_entities[&(1, gbr)].mode,
+            RlcMode::AcknowledgedMode,
+            "the mode the DRB setup stated for PDU session 1"
+        );
+        match gtp_rx.try_recv() {
+            Ok(TaskMessage::Message(GtpMessage::DataPduDelivery { ue_id, psi, pdu })) => {
+                assert_eq!((ue_id, psi), (1, 1), "PDU session 1's tunnel");
+                assert_eq!(pdu.data(), &[0x45; 20][..]);
+            }
+            other => panic!("expected the SDU at GTP, got {other:?}"),
+        }
+    }
+
+    /// **#683**: a DRB identity set up for a session replaces the RLC entity of
+    /// its previous use by another session, or in another mode; an entity of the
+    /// same session and mode, already carrying traffic, is kept.
+    #[test]
+    fn a_drb_setup_replaces_an_entity_of_the_bearers_previous_use_683() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) = GnbTaskBase::new(
+            GnbConfig {
+                rlc_am_psis: vec![1],
+                ..test_config()
+            },
+            16,
+        );
+        let mut task = RlsTask::new(task_base);
+        let gbr = i32::from(nextgsim_gtp::qfi_drb::allocate_drbs(1).gbr_drb_id);
+
+        // DRB `gbr` carried "its own" session before (the fallback's UM entity),
+        // and DRB 1 already carries PDU session 1.
+        task.rlc_entity_for(1, gbr, gbr);
+        task.rlc_entity_for(1, 1, 1).submit_sdu(vec![1, 2, 3]);
+        task.register_session_drbs(1, 1, &[1, gbr]);
+
+        assert!(
+            !task.rlc_entities.contains_key(&(1, gbr)),
+            "the other session's UM entity is dropped"
+        );
+        assert_eq!(task.psi_for_drb(1, gbr), 1);
+        assert!(
+            task.rlc_entities
+                .get_mut(&(1, 1))
+                .expect("PDU session 1's entity")
+                .build_pdu(MAC_GRANT_BYTES)
+                .is_some(),
+            "PDU session 1's own entity is kept, with its queued SDU"
+        );
+        assert_eq!(
+            task.rlc_entity_for(1, gbr, task.psi_for_drb(1, gbr)).mode,
+            RlcMode::AcknowledgedMode,
+            "the next packet creates it in the session's mode"
         );
     }
 

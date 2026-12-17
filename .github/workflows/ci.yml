@@ -93,10 +93,9 @@ jobs:
       # This job compiles the whole workspace, all targets, all features at once,
       # including the gNB's `kernel-sctp` arm, which no other job builds (#311).
       #
-      # It is a compile gate, not a test run. Some features are mutually
-      # exclusive at run time: the drb-pdcp end-to-end test asserts a bare PDCP
-      # header, which `up-security` and `sdap-dataplane` deliberately change. The
-      # feature jobs below run the tests in the combinations that are meaningful.
+      # It is a compile gate, not a test run. The feature jobs below run the tests
+      # in each combination the features support (the DRB PDCP end-to-end test,
+      # for one, under drb-pdcp, up-security and both with sdap-dataplane, #682).
       - name: cargo check --all-features
         run: cargo check --workspace --all-targets --all-features
 
@@ -774,6 +773,13 @@ jobs:
           cargo test -p nextgsim-ue --features sdap-dataplane
       - name: cargo test (end to end)
         run: cargo test -p nextgsim-integration-tests --features sdap-dataplane
+      # The DRB PDCP end-to-end test with SDAP above it (#682): that file compiles
+      # only with the integration crate's own `drb-pdcp`, which `sdap-dataplane`
+      # alone does not enable, so without this step it built empty here and 0 tests
+      # passed. `sdap-dataplane,up-security` below runs it too (`up-security`
+      # enables `drb-pdcp`).
+      - name: cargo test (DRB PDCP end to end, with SDAP above it)
+        run: cargo test -p nextgsim-integration-tests --features drb-pdcp,sdap-dataplane --test drb_pdcp_user_plane
       # The feature also has to compose with the sublayers it sits above: SDAP
       # prepends its header BEFORE PDCP takes the SDU, so a mistake in that order is
       # invisible until all three are on together.
@@ -787,6 +793,7 @@ jobs:
           cargo clippy -p nextgsim-gnb --features sdap-dataplane --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features sdap-dataplane --all-targets -- -D warnings
           cargo clippy -p nextgsim-integration-tests --features sdap-dataplane --all-targets -- -D warnings
+          cargo clippy -p nextgsim-integration-tests --features drb-pdcp,sdap-dataplane --all-targets -- -D warnings
 
   sidelink:
     name: Sidelink facade (feature-gated)
