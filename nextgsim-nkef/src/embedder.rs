@@ -1,13 +1,13 @@
 //! Text embedding generation (TF-IDF; optional ONNX)
 //!
-//! OPERATIONAL PATH: the simulator ships no ONNX model, so the embeddings that
-//! actually run are:
+//! OPERATIONAL PATH: ONNX embedding is not implemented, so the embeddings that
+//! actually run are TF-IDF:
 //! - `TextEmbedder`: TF-IDF embeddings (fast, lightweight, no external model) —
 //!   the primary operational embedder.
-//! - `OnnxEmbedder`: with no model loaded (the default) it falls back to a
-//!   deterministic hash-based multi-scale mock (`mock_neural_embedding`), NOT a
-//!   neural network. It can load a sentence-transformer model via `nextgsim-ai`
-//!   if one is provided, but none is shipped with the simulator.
+//! - `OnnxEmbedder`: always runs its `TextEmbedder` fallback (or zeros with the
+//!   fallback removed). `load_model` refuses with an error rather than pretend
+//!   to load (#617), so its hash-based "neural" placeholder
+//!   (`mock_neural_embedding`, NOT a neural network) is never reached.
 
 use std::collections::{HashMap, HashSet};
 
@@ -375,11 +375,13 @@ mod tests {
 
 /// Embedder with optional ONNX sentence-transformer support.
 ///
-/// OPERATIONAL PATH: no ONNX model ships, so by default this runs
-/// `mock_neural_embedding` — a deterministic hash-based multi-scale embedding,
-/// NOT a neural network. If a pre-trained sentence-transformer model is loaded
-/// through the ONNX runtime it will be used instead, giving genuinely neural
-/// embeddings; the example models below are what such a deployment could load.
+/// OPERATIONAL PATH: this runs its TF-IDF [`TextEmbedder`] fallback. ONNX
+/// inference is not implemented: [`Self::load_model`] returns an error and
+/// loads nothing (#617). The "loaded" branch of [`Self::embed`] holds
+/// `mock_neural_embedding`, a deterministic hash-based multi-scale embedding
+/// (NOT a neural network), as a placeholder for real inference; nothing
+/// reaches it. The example models below are what a real implementation could
+/// load.
 ///
 /// # Example Models
 ///
@@ -415,19 +417,19 @@ impl OnnxEmbedder {
         }
     }
 
-    /// Loads an ONNX model from file
+    /// Would load an ONNX sentence-transformer model; not implemented.
     ///
-    /// In a full implementation, this would use `nextgsim-ai` to load the model:
-    /// ```ignore
-    /// use nextgsim_ai::{ModelLoader, OnnxModel};
-    /// let model = ModelLoader::load_onnx(path)?;
-    /// ```
-    pub fn load_model(&mut self, _path: &std::path::Path, model_id: String) -> Result<(), String> {
-        // Simplified: In real implementation, would load ONNX model
-        // For now, mark as loaded and store model ID
-        self.model_loaded = true;
-        self.model_id = Some(model_id);
-        Ok(())
+    /// Always returns an error and leaves the embedder as it was (no model, the
+    /// TF-IDF fallback in use). Before #617 it ignored `path`, loaded nothing
+    /// and returned `Ok`, after which `embed` returned the hash placeholder as
+    /// if it were a neural embedding. A real implementation would load the model
+    /// through `nextgsim-ai`.
+    pub fn load_model(&mut self, path: &std::path::Path, model_id: String) -> Result<(), String> {
+        Err(format!(
+            "ONNX embedding is not implemented: model {model_id:?} at {} was not loaded; \
+             the TF-IDF fallback stays in use",
+            path.display()
+        ))
     }
 
     /// Returns whether a model is loaded
@@ -447,11 +449,12 @@ impl OnnxEmbedder {
 
     /// Generates an embedding for the given text
     ///
-    /// If a model is loaded, uses ONNX inference. Otherwise falls back to TF-IDF.
+    /// Uses the TF-IDF fallback, since no model can be loaded (see
+    /// [`Self::load_model`]); with the fallback removed, a zero vector.
     pub fn embed(&self, text: &str) -> Vec<f32> {
         if self.model_loaded {
-            // In real implementation, would tokenize and run ONNX inference
-            // For now, return normalized random vector (placeholder)
+            // Placeholder for ONNX inference, unreached while `load_model`
+            // refuses: the deterministic hash embedding.
             self.mock_neural_embedding(text)
         } else if let Some(ref fallback) = self.fallback {
             fallback.embed(text)
@@ -465,7 +468,7 @@ impl OnnxEmbedder {
     /// Batch processing is more efficient for neural models.
     pub fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
         if self.model_loaded {
-            // In real implementation, would batch process through ONNX
+            // Placeholder for batched ONNX inference (see `embed`).
             texts
                 .iter()
                 .map(|t| self.mock_neural_embedding(t))
@@ -487,9 +490,10 @@ impl OnnxEmbedder {
         self.fallback = None;
     }
 
-    /// OPERATIONAL PATH: hash-based multi-scale embedding (NOT a neural net).
-    /// This is what `OnnxEmbedder` actually runs when no ONNX model is loaded,
-    /// which is the default since the simulator ships no model.
+    /// Placeholder for ONNX inference: a hash-based multi-scale embedding (NOT a
+    /// neural net). Runs only in the "model loaded" branch, which nothing
+    /// reaches while [`OnnxEmbedder::load_model`] refuses (#617); the unit tests
+    /// reach it through `with_placeholder_model`.
     ///
     /// Approximates sentence-transformer behavior by:
     /// 1. Word-piece tokenization (splitting on subwords)
@@ -666,6 +670,15 @@ impl Default for OnnxEmbedder {
 mod onnx_tests {
     use super::*;
 
+    /// An embedder in the "model loaded" state, which `load_model` no longer
+    /// produces (#617), so the placeholder branch stays covered.
+    fn with_placeholder_model(dim: usize) -> OnnxEmbedder {
+        let mut embedder = OnnxEmbedder::new(dim);
+        embedder.model_loaded = true;
+        embedder.model_id = Some("test-model".to_string());
+        embedder
+    }
+
     #[test]
     fn test_onnx_embedder_creation() {
         let embedder = OnnxEmbedder::new(384);
@@ -674,17 +687,31 @@ mod onnx_tests {
         assert!(embedder.model_id().is_none());
     }
 
+    /// #617: `load_model` refuses instead of pretending. Before, it ignored the
+    /// path, loaded nothing and returned `Ok`, and `embed` then returned the hash
+    /// placeholder as a "neural" embedding.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-617): with the old `load_model`, this
+    /// fails at "refused".
     #[test]
-    fn test_load_model() {
-        let mut embedder = OnnxEmbedder::new(384);
+    fn loading_a_model_is_refused_not_faked_617() {
+        let mut embedder = OnnxEmbedder::new(64);
+        let mut fallback = TextEmbedder::new(64);
+        fallback.build_vocabulary(&["network entity".to_string(), "base station".to_string()]);
+        embedder.set_fallback(fallback.clone());
         let path = std::path::Path::new("models/sentence-transformer.onnx");
 
-        embedder
+        let err = embedder
             .load_model(path, "all-MiniLM-L6-v2".to_string())
-            .unwrap();
-
-        assert!(embedder.is_loaded());
-        assert_eq!(embedder.model_id(), Some("all-MiniLM-L6-v2"));
+            .expect_err("refused");
+        assert!(err.contains("not implemented"), "{err}");
+        assert!(!embedder.is_loaded());
+        assert_eq!(embedder.model_id(), None);
+        assert_eq!(
+            embedder.embed("network entity"),
+            fallback.embed("network entity"),
+            "the TF-IDF fallback stays in use"
+        );
     }
 
     #[test]
@@ -702,9 +729,7 @@ mod onnx_tests {
 
     #[test]
     fn test_embed_with_model() {
-        let mut embedder = OnnxEmbedder::new(128);
-        let path = std::path::Path::new("models/test.onnx");
-        embedder.load_model(path, "test-model".to_string()).unwrap();
+        let embedder = with_placeholder_model(128);
 
         let emb = embedder.embed("test text");
         assert_eq!(emb.len(), 128);
@@ -716,9 +741,7 @@ mod onnx_tests {
 
     #[test]
     fn test_embed_batch() {
-        let mut embedder = OnnxEmbedder::new(256);
-        let path = std::path::Path::new("models/test.onnx");
-        embedder.load_model(path, "test-model".to_string()).unwrap();
+        let embedder = with_placeholder_model(256);
 
         let texts = vec![
             "first text".to_string(),
@@ -735,9 +758,7 @@ mod onnx_tests {
 
     #[test]
     fn test_deterministic_embeddings() {
-        let mut embedder = OnnxEmbedder::new(128);
-        let path = std::path::Path::new("models/test.onnx");
-        embedder.load_model(path, "test-model".to_string()).unwrap();
+        let embedder = with_placeholder_model(128);
 
         let emb1 = embedder.embed("test input");
         let emb2 = embedder.embed("test input");
@@ -748,9 +769,7 @@ mod onnx_tests {
 
     #[test]
     fn test_different_texts_different_embeddings() {
-        let mut embedder = OnnxEmbedder::new(128);
-        let path = std::path::Path::new("models/test.onnx");
-        embedder.load_model(path, "test-model".to_string()).unwrap();
+        let embedder = with_placeholder_model(128);
 
         let emb1 = embedder.embed("first text");
         let emb2 = embedder.embed("second text");

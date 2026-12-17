@@ -1,11 +1,13 @@
 //! Trajectory and load prediction (linear extrapolation; optional ONNX)
 //!
-//! OPERATIONAL PATH: the simulator ships no ONNX model, so `OnnxPredictor` runs
+//! OPERATIONAL PATH: with no model loaded (the default), `OnnxPredictor` runs
 //! least-squares linear extrapolation (`least_squares_trajectory`) — it fits a
 //! line through the recent position/time samples, projects forward, and reports
 //! the fit's R² as its confidence. It wraps the `nextgsim-ai`
-//! `InferenceEngine` and will use a learned model if one is loaded, but since
-//! none is shipped, linear extrapolation is what actually runs.
+//! `InferenceEngine` and runs an ONNX model if one is loaded. No trained model
+//! ships: the one committed graph, `tools/d440b-model/nwdaf-trajectory-cv.onnx`,
+//! is D440B's constant-velocity reference model, which the gNB loads only when
+//! `nwdaf_model_path` points at it and ONNX Runtime is available.
 
 use std::path::Path;
 
@@ -43,10 +45,10 @@ pub struct PredictionOutput {
 
 /// Predictor with optional ONNX support; linear extrapolation is operational.
 ///
-/// OPERATIONAL PATH: no ONNX model ships, so this runs `predict_linear` (a
-/// least-squares constant-velocity fit over the recent samples, R² confidence). It wraps
-/// the `nextgsim-ai` `InferenceEngine` and will run a learned model if one is
-/// loaded, but since none is shipped, linear extrapolation is what executes.
+/// OPERATIONAL PATH: with no model loaded (the default), this runs `predict_linear`
+/// (a least-squares constant-velocity fit over the recent samples, R² confidence). It
+/// wraps the `nextgsim-ai` `InferenceEngine` and runs an ONNX model if one is loaded;
+/// no trained model ships, only the D440B reference graph (see the module docs).
 ///
 /// # Example
 ///
@@ -159,7 +161,7 @@ impl OnnxPredictor {
     /// # Errors
     ///
     /// `RegistryError::NotProvisioned` when the deployment has no model under
-    /// `id` — the expected case in a tree that ships no `.onnx`. A caller should
+    /// `id` — the expected case, since no trained model ships. A caller should
     /// carry on with linear extrapolation, which is what this predictor does
     /// anyway when no model is loaded.
     #[cfg(feature = "model-registry")]
@@ -205,8 +207,8 @@ impl OnnxPredictor {
     /// session is usable.
     ///
     /// Distinct from [`Self::has_model`], which also requires the engine to be
-    /// ready — so with no `.onnx` in the tree `has_model` is always false and
-    /// cannot show whether a resolution succeeded.
+    /// ready — so without ONNX Runtime (the default test jobs) `has_model` is always
+    /// false and cannot show whether a resolution succeeded.
     #[cfg(feature = "model-registry")]
     pub fn model_is_recorded(&self) -> bool {
         self.model_loaded
@@ -322,7 +324,7 @@ impl OnnxPredictor {
     }
 
     /// OPERATIONAL ALGORITHM: least-squares linear extrapolation (the path that
-    /// actually runs, since no ONNX model ships). See [`least_squares_trajectory`].
+    /// runs whenever no model is loaded, the default). See [`least_squares_trajectory`].
     fn predict_linear(
         &self,
         positions: &[Vector3],

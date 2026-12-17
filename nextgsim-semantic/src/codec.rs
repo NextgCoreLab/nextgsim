@@ -73,7 +73,7 @@ fn warn_fallback_once(flag: &AtomicBool, role: &str, method: &str) {
 ///
 /// Reported rather than inferred: the module docs used to state in prose that the
 /// mean-pooling path is "always the default", which a caller could not check and
-/// a test could not assert. With no `.onnx` in the tree an ONNX-backed and a
+/// a test could not assert. With no semantic model shipped, an ONNX-backed and a
 /// fallback codec produce differently-shaped output but nothing named which ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecAlgorithm {
@@ -242,7 +242,7 @@ impl NeuralEncoder {
     /// # Errors
     ///
     /// `RegistryError::NotProvisioned` when nothing is provisioned under `id` —
-    /// the expected case here, since no `.onnx` ships. The encoder then keeps its
+    /// the expected case here, since no semantic model ships. The encoder then keeps its
     /// mean-pooling fallback, which is what it does with no model anyway.
     #[cfg(feature = "model-registry")]
     pub fn resolve_from_registry(
@@ -906,8 +906,9 @@ mod registry_tests {
     /// `OnnxEngine` — so the same `.onnx` was loaded twice and two `ort::Session`s
     /// were held. Resolving through the registry gives them one.
     ///
-    /// The registry is seeded with `register_preloaded` because no `.onnx` ships
-    /// with this repo, so nothing can be loaded from disk. It populates exactly the
+    /// The registry is seeded with `register_preloaded` because no semantic model
+    /// ships and the default test jobs have no ONNX Runtime, so nothing can be
+    /// loaded from disk. It populates exactly the
     /// cache slot the loading path fills, so what is proven is the sharing.
     #[test]
     fn an_encoder_and_decoder_on_one_model_id_share_a_single_engine() {
