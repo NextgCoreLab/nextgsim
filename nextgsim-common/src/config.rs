@@ -697,6 +697,12 @@ pub struct GnbConfig {
     ///   feature; otherwise the connection fails loud at runtime.
     #[serde(default)]
     pub sctp_backend: SctpBackendKind,
+    /// Allow the test-fault CLI commands (nextgsim#609), such as
+    /// `up-setup-fail <psi>`. Default `false`: a gNB refuses them unless its
+    /// configuration opts in, so a production gNB cannot be told to fail
+    /// sessions it could set up.
+    #[serde(default)]
+    pub test_faults: bool,
 }
 
 /// gNB NGAP SCTP transport backend selector (deserialized from
@@ -823,6 +829,7 @@ impl Default for GnbConfig {
             federated_learning_enabled: false,
             quic_enabled: false,
             sctp_backend: SctpBackendKind::Userspace,
+            test_faults: false,
         }
     }
 }

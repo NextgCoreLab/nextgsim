@@ -172,7 +172,33 @@ impl<'a> GnbCmdHandler<'a> {
             GnbCliCommandType::RanConfigUpdate { amf_id } => {
                 self.handle_ran_config_update(*amf_id, response_addr)
             }
+            GnbCliCommandType::UpSetupFail { psi } => {
+                self.handle_up_setup_fail(*psi, response_addr)
+            }
         }
+    }
+
+    /// Handles the UP-SETUP-FAIL test fault (nextgsim#609).
+    ///
+    /// Refused unless the gNB config opts in with `test_faults: true`: it makes
+    /// the gNB fail a session it could set up. On success the App task arms it in
+    /// the NGAP task.
+    fn handle_up_setup_fail(&self, psi: u8, response_addr: Option<SocketAddr>) -> CliResponse {
+        if !self.task_base.config.test_faults {
+            return CliResponse::error(
+                "up-setup-fail is a test fault and this gNB does not allow test faults \
+                 (set test_faults: true in its config)"
+                    .to_string(),
+                response_addr,
+            );
+        }
+        CliResponse::success(
+            format!(
+                "Armed: the next PDU session resource setup of PSI {psi}, for whichever UE \
+                 comes first, fails once (exact only with one UE)"
+            ),
+            response_addr,
+        )
     }
 
     /// Handles the INFO command - shows gNB configuration.
@@ -357,6 +383,9 @@ impl<'a> GnbCmdHandler<'a> {
 /// - `ue-suspend <ue_id> [t380_minutes]` - Suspend a UE to RRC_INACTIVE
 /// - `xn-path-switch <ue_id> <source_amf_ue_ngap_id>` - Report an Xn handover-in
 /// - `ran-config-update [amf_id]` - Send a RAN Configuration Update (all AMFs if omitted)
+/// - `up-setup-fail <psi>` - Test fault: fail the next setup of a PDU session with ID
+///   `psi` once, for whichever UE comes first, so exact only with one UE (needs
+///   `test_faults: true`)
 ///
 /// # Returns
 ///
@@ -446,6 +475,23 @@ pub fn parse_cli_command(input: &str) -> Result<GnbCliCommandType, String> {
                 ),
             };
             Ok(GnbCliCommandType::RanConfigUpdate { amf_id })
+        }
+        // `up-setup-fail <psi>` (nextgsim#609), a test fault. PSI 0 is "no PDU
+        // session" and 15 is the last one (TS 24.007 §11.2.3.1b).
+        "up-setup-fail" => {
+            let Some(token) = tokens.get(1) else {
+                return Err(
+                    "Usage: up-setup-fail <psi> (test fault: fails the next setup of \
+                            that PSI for whichever UE comes first)"
+                        .to_string(),
+                );
+            };
+            let psi = token
+                .parse::<u8>()
+                .ok()
+                .filter(|p| (1..=15).contains(p))
+                .ok_or_else(|| format!("Invalid PDU session ID: {token} (1..=15)"))?;
+            Ok(GnbCliCommandType::UpSetupFail { psi })
         }
         _ => Err(format!("Unknown command: {}", tokens[0])),
     }
@@ -574,6 +620,60 @@ mod tests {
         let result = parse_cli_command("ue-info abc");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Invalid"));
+    }
+
+    /// #609: `up-setup-fail <psi>` parses a PSI in 1..=15 and nothing else.
+    #[test]
+    fn up_setup_fail_parses_a_psi_609() {
+        assert!(matches!(
+            parse_cli_command("up-setup-fail 1"),
+            Ok(GnbCliCommandType::UpSetupFail { psi: 1 })
+        ));
+        assert!(matches!(
+            parse_cli_command("up-setup-fail 15"),
+            Ok(GnbCliCommandType::UpSetupFail { psi: 15 })
+        ));
+        for bad in [
+            "up-setup-fail",
+            "up-setup-fail 0",
+            "up-setup-fail 16",
+            "up-setup-fail x",
+        ] {
+            assert!(parse_cli_command(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #609: the `up-setup-fail` test fault is refused unless the gNB config sets
+    /// `test_faults: true`, and answered as armed when it does. The App task
+    /// forwards it to NGAP only on a non-error answer.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-609): without the config check, this fails
+    /// at "refused when off".
+    #[test]
+    fn up_setup_fail_is_refused_unless_test_faults_609() {
+        let status_info = GnbStatusInfo::new();
+        let ue_contexts = HashMap::new();
+        let amf_contexts = HashMap::new();
+        let cmd = GnbCliCommandType::UpSetupFail { psi: 1 };
+
+        let off = create_task_base(test_config());
+        assert!(!off.config.test_faults, "off by default");
+        let response = GnbCmdHandler::new(&off, &status_info, &ue_contexts, &amf_contexts)
+            .handle_command(&cmd, None);
+        assert!(response.is_error, "refused when off: {}", response.content);
+        assert!(
+            response.content.contains("test_faults"),
+            "{}",
+            response.content
+        );
+
+        let mut config = test_config();
+        config.test_faults = true;
+        let on = create_task_base(config);
+        let response = GnbCmdHandler::new(&on, &status_info, &ue_contexts, &amf_contexts)
+            .handle_command(&cmd, None);
+        assert!(!response.is_error, "armed when on: {}", response.content);
+        assert!(response.content.contains("PSI 1"), "{}", response.content);
     }
 
     #[test]

@@ -106,6 +106,7 @@ si_broadcast_period_ms: 80
 | `gtp_advertise_ip` | IP | No | none | GTP-U address advertised to the core instead of `gtp_ip` (NAT) |
 | `ignore_stream_ids` | bool | Yes | - | Ignore SCTP stream-id mismatches |
 | `sctp_backend` | `userspace` \| `kernel` | No | `userspace` | `userspace` is the in-process `sctp-proto` over UDP, which only nextgcore's matching backend speaks. `kernel` is real SCTP (IP protocol 132) via libsctp; it needs a Linux build with `--features kernel-sctp` and fails loudly at run time otherwise. Use it for a real AMF |
+| `test_faults` | bool | No | `false` | Allow the test-fault `nr-cli` commands (`up-setup-fail`). Leave off outside tests: with it on, the CLI can make the gNB fail sessions it could set up |
 | `upf_addr` | string | No | none | UPF GTP-U address (IP or hostname). Unset puts the GTP task in loopback mode (it echoes user data back to the UE) |
 | `upf_port` | u16 | No | 2152 | UPF GTP-U port |
 

@@ -304,6 +304,20 @@ pub enum GnbCliCommandType {
         /// Which AMF (its SCTP client ID), or `None` for every Ready AMF
         amf_id: Option<i32>,
     },
+    /// Test fault (nextgsim#609): fail the next PDU session resource setup of
+    /// PDU session `psi`, in an INITIAL CONTEXT SETUP REQUEST or a PDU SESSION
+    /// RESOURCE SETUP REQUEST, once, as radio resources not available
+    /// (TS 38.413 §8.3.1.2, §8.2.1.2). Refused unless the gNB config sets
+    /// `test_faults: true`.
+    ///
+    /// Keyed by PSI, not by UE: the CI step that uses it arms it while the UE
+    /// is CM-IDLE, when the gNB holds no context for it, and the Service
+    /// Request that follows creates a new one. So it fails that PSI's setup for
+    /// whichever UE comes first, and is exact only when one UE is served.
+    UpSetupFail {
+        /// The PDU session ID whose next setup fails (1..=15)
+        psi: u8,
+    },
 }
 
 /// What the RRC plane tells NGAP to start a handover with (issue #39).
@@ -504,6 +518,12 @@ pub enum NgapMessage {
     SendRanConfigurationUpdate {
         /// Which AMF, or `None` for every Ready AMF
         amf_id: Option<i32>,
+    },
+    /// Arm the `up-setup-fail` test fault for PDU session `psi` (nextgsim#609;
+    /// see [`GnbCliCommandType::UpSetupFail`]).
+    ArmUpSetupFault {
+        /// The PDU session ID whose next setup fails
+        psi: u8,
     },
     /// PDU Session Resource Notify (TS 38.413 §8.3.5, issue #98): tell the AMF
     /// that specific PDU sessions are released, or that specific QoS flows are no

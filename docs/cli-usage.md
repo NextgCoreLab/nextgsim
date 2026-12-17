@@ -154,6 +154,7 @@ exactly this).
 | `ue-release <ue-id>` | Release one UE's context |
 | `ue-suspend <ue-id> [t380-minutes]` | Move a UE to RRC_INACTIVE, optionally with a periodic RNAU timer |
 | `xn-path-switch <ue-id> <source-amf-ue-ngap-id>` | Send a Path Switch Request for a UE, as after an Xn handover |
+| `up-setup-fail <psi>` | Test fault: fail the next resource setup of a PDU session with ID `psi` once, as radio resources not available, for whichever UE's setup of that PSI comes first. It names no UE, so it is exact only when one UE is served. Refused unless the config sets `test_faults: true` |
 
 ```bash
 nr-cli ue0 -e "ps-establish --type IPv4 --apn internet --sst 1"

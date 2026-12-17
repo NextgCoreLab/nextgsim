@@ -369,6 +369,22 @@ mod tests {
 
     /// nextgsim#467: a gNB YAML `shadowing:` block loads, and a block that
     /// cannot describe a field fails validation, so it fails startup.
+    /// nextgsim#609: `test_faults` is off when absent, and the committed
+    /// config/gnb.yaml leaves it off; the interop-e2e job's appended
+    /// `test_faults: true` turns it on.
+    #[test]
+    fn test_faults_is_off_unless_the_config_sets_it_609() {
+        let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: false}\n\
+                    tac: 1\nnssai: []\namf_configs: [{address: 127.0.0.1, port: 38412}]\n\
+                    link_ip: 127.0.0.1\nngap_ip: 127.0.0.1\ngtp_ip: 127.0.0.1\n\
+                    ignore_stream_ids: false\nupf_addr: null\nupf_port: 2152\n";
+        assert!(!load_gnb_config_from_str(base).unwrap().test_faults);
+        let shipped = include_str!("../../../config/gnb.yaml");
+        assert!(!load_gnb_config_from_str(shipped).unwrap().test_faults);
+        let ci = format!("{shipped}\ntest_faults: true\n");
+        assert!(load_gnb_config_from_str(&ci).unwrap().test_faults);
+    }
+
     #[test]
     fn test_shadowing_block_loads_and_an_invalid_one_fails_validation() {
         let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: false}\n\
