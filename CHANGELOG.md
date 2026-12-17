@@ -25,6 +25,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `uav_config.remote_id_enabled` is set; off, the report carries the position alone. Before, the
   flag was read by nothing. Direct Remote ID broadcast (ASTM F3411 over PC5) is still not
   implemented. #599
+- An RLC AM transmitter polls per TS 38.322 §5.3.3: every `pollPDU` new PDUs, every `pollByte`
+  new data bytes, and on the PDU that empties its buffers. Before, it polled on the last PDU of
+  every SDU. t-PollRetransmit stops only on a STATUS report that covers `POLL_SN`. It counts
+  `RETX_COUNT` per SDU and indicates `maxRetxThreshold` to upper layers (§5.3.2). The defaults
+  (`p4`, `kB1`, `t32`) are the values the gNB's DRB `RLC-Config` states, and `RlcAmConfig`
+  carries configured ones. #680
 
 ### Fixed
 - The agent coordinator's in-flight handover count (for a `MaxConcurrentHandovers` safety rule) is
