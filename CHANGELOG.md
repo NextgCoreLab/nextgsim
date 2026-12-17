@@ -31,8 +31,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `RETX_COUNT` per SDU and indicates `maxRetxThreshold` to upper layers (§5.3.2). The defaults
   (`p4`, `kB1`, `t32`) are the values the gNB's DRB `RLC-Config` states, and `RlcAmConfig`
   carries configured ones. #680
-- nr-gnb has a test fault, `nr-cli gnb up-setup-fail <psi>`: the next resource setup of that PDU
-  session fails once, as radio resources not available. It is refused unless the gNB config sets
+- nr-gnb has a test fault, `nr-cli gnb up-setup-fail <psi>`: the next resource setup of a PDU
+  session with that ID fails once, as radio resources not available, for whichever UE comes first
+  (so it is exact only with one UE). It is refused unless the gNB config sets
   `test_faults: true` (default false). The interop-e2e nightly uses it to reach CM-CONNECTED with a
   session's user plane down, and checks that the UE's Service Request from CM-CONNECTED brings it
   back (#601). #609

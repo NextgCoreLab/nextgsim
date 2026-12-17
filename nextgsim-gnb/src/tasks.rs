@@ -312,7 +312,8 @@ pub enum GnbCliCommandType {
     ///
     /// Keyed by PSI, not by UE: the CI step that uses it arms it while the UE
     /// is CM-IDLE, when the gNB holds no context for it, and the Service
-    /// Request that follows creates a new one.
+    /// Request that follows creates a new one. So it fails that PSI's setup for
+    /// whichever UE comes first, and is exact only when one UE is served.
     UpSetupFail {
         /// The PDU session ID whose next setup fails (1..=15)
         psi: u8,

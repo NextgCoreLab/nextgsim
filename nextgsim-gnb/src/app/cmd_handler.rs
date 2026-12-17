@@ -193,7 +193,10 @@ impl<'a> GnbCmdHandler<'a> {
             );
         }
         CliResponse::success(
-            format!("Armed: the next PDU session resource setup of PSI {psi} fails once"),
+            format!(
+                "Armed: the next PDU session resource setup of PSI {psi}, for whichever UE \
+                 comes first, fails once (exact only with one UE)"
+            ),
             response_addr,
         )
     }
@@ -380,8 +383,9 @@ impl<'a> GnbCmdHandler<'a> {
 /// - `ue-suspend <ue_id> [t380_minutes]` - Suspend a UE to RRC_INACTIVE
 /// - `xn-path-switch <ue_id> <source_amf_ue_ngap_id>` - Report an Xn handover-in
 /// - `ran-config-update [amf_id]` - Send a RAN Configuration Update (all AMFs if omitted)
-/// - `up-setup-fail <psi>` - Test fault: fail the next setup of PDU session `psi` once
-///   (needs `test_faults: true`)
+/// - `up-setup-fail <psi>` - Test fault: fail the next setup of a PDU session with ID
+///   `psi` once, for whichever UE comes first, so exact only with one UE (needs
+///   `test_faults: true`)
 ///
 /// # Returns
 ///
@@ -476,7 +480,11 @@ pub fn parse_cli_command(input: &str) -> Result<GnbCliCommandType, String> {
         // session" and 15 is the last one (TS 24.007 §11.2.3.1b).
         "up-setup-fail" => {
             let Some(token) = tokens.get(1) else {
-                return Err("Usage: up-setup-fail <psi>".to_string());
+                return Err(
+                    "Usage: up-setup-fail <psi> (test fault: fails the next setup of \
+                            that PSI for whichever UE comes first)"
+                        .to_string(),
+                );
             };
             let psi = token
                 .parse::<u8>()
