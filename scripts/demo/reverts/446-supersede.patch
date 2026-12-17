@@ -25,10 +25,10 @@
              token_lifetime: Duration::from_secs(3600),
              next_token_id: 1,
              executor_registry: ExecutorRegistry::new(),
-@@ -873,7 +877,10 @@
- 
-         // Conflict check via the intent queue.
-         match self.intent_queue.enqueue(intent.clone()) {
+@@ -877,7 +881,10 @@
+         let enqueued = self.intent_queue.enqueue(intent.clone());
+         self.sync_active_handovers();
+         match enqueued {
 -            Ok(()) => Ok(()),
 +            Ok(()) => {
 +                self.pending_intents.push(intent);
@@ -37,7 +37,7 @@
              Err(notification) => {
                  self.audit_trail.record_blocked(
                      &notification.agent_id,
-@@ -910,7 +917,8 @@
+@@ -914,7 +921,8 @@
          // nextgsim#483: execute ONLY what the conflict-checked queue holds. A
          // second list beside it kept every submitted intent, so an intent the
          // queue superseded (or a later one blocked by it) still executed.
