@@ -62,11 +62,10 @@
 //! Every payload is distinct and none is a prefix of another, so a swap between the
 //! two DRBs cannot look correct. One payload exceeds the 1500-byte grant so it is
 //! segmented and reassembled by its own bearer's entity, which is what makes the
-//! routing assertion cover a multi-PDU flow and not just a single datagram. And
-//! each payload's first octet
-//! is chosen NOT to be a plausible SDAP header (`0x80 | qfi`), so a UE that failed
-//! to strip the header would fail the byte comparison rather than accidentally
-//! passing it.
+//! routing assertion cover a multi-PDU flow and not just a single datagram. Every
+//! octet is a valid downlink SDAP header (bit 8 is RDI, TS 37.324 §6.2.2.2, #729),
+//! so no payload can be chosen to fail decoding; a UE that stripped one octet too
+//! many or too few fails the exact byte comparison instead.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -247,13 +246,12 @@ async fn collect_delivered(
     out
 }
 
-/// Payloads whose first octet cannot be mistaken for an SDAP header.
+/// Distinct payloads of a given length, tagged by their first octet.
 ///
-/// A conformant one-octet DL header is `0x80 | (rqi << 6) | qfi`, so every value in
-/// `0x80..=0xFF` is a plausible header. Starting each payload at `0x0N` means a UE
-/// that skipped a byte it should not have, or failed to skip one it should, changes
-/// the payload in a way the byte comparison catches — rather than producing
-/// something that still looks like a valid header followed by data.
+/// A conformant one-octet DL header is `(rdi << 7) | (rqi << 6) | qfi`, so every
+/// octet is a valid header and no first octet can make a mis-stripped payload fail
+/// to decode (#729). What catches a UE that skipped a byte it should not have, or
+/// failed to skip one it should, is the exact comparison of length and content.
 fn payload(tag: u8, len: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(len);
     v.push(tag & 0x0F);
@@ -274,15 +272,23 @@ fn payload(tag: u8, len: usize) -> Vec<u8> {
 /// feature on the field carries an SDAP PDU and without it a bare SDU. A test that
 /// injects at this boundary is standing in for the GTP task, so it owes the same
 /// framing — injecting a bare SDU feature-on is not "testing the old path", it is
-/// sending a malformed PDU that the UE correctly discards (its D/C bit reads as a
-/// Control PDU).
+/// sending a malformed PDU: the UE strips the payload's first octet as the header
+/// and delivers the SDU one octet short.
 ///
 /// Built with the SHIPPED encoder, so a change to the octet layout moves this
 /// helper rather than leaving it encoding a stale format.
 #[cfg(feature = "sdap-dataplane")]
 fn framed(qfi: u8, rqi: bool, sdu: &[u8]) -> Vec<u8> {
     use nextgsim_pdcp::sdap::{build_dl_pdu, SdapHeader};
-    build_dl_pdu(SdapHeader { qfi, rqi }, sdu).expect("a legal QFI")
+    build_dl_pdu(
+        SdapHeader {
+            qfi,
+            rqi,
+            rdi: false,
+        },
+        sdu,
+    )
+    .expect("a legal QFI")
 }
 
 /// Without the feature the field is the bare SDU, exactly as before #44.
@@ -478,16 +484,19 @@ async fn two_drbs_of_one_session_carry_their_own_traffic() {
 async fn the_qfi_and_rqi_survive_the_radio() {
     use nextgsim_pdcp::sdap::{build_dl_pdu, decode_dl_pdu, SdapHeader};
 
-    // Both RQI values and the six-bit boundary, because 63 is where a mask error
-    // would let the QFI bleed into the RQI bit.
-    for (qfi, rqi) in [
-        (QFI_NON_GBR, false),
-        (QFI_NON_GBR, true),
-        (0u8, false),
-        (63u8, true),
+    // Both RQI and RDI values and the six-bit boundary, because 63 is where a mask
+    // error would let the QFI bleed into the RQI bit, and RDI shares bit 8 with
+    // the uplink's D/C (#729).
+    for (qfi, rqi, rdi) in [
+        (QFI_NON_GBR, false, false),
+        (QFI_NON_GBR, true, false),
+        (QFI_NON_GBR, false, true),
+        (0u8, false, false),
+        (63u8, true, true),
     ] {
         let sdu = payload(0x5, 48);
-        let pdu = build_dl_pdu(SdapHeader { qfi, rqi }, &sdu).expect("a legal QFI");
+        let header = SdapHeader { qfi, rqi, rdi };
+        let pdu = build_dl_pdu(header, &sdu).expect("a legal QFI");
 
         // The shipped DECODER is the authority on the layout, so the round trip is
         // driven off it rather than off a hand-written byte comparison here -- the
@@ -495,9 +504,8 @@ async fn the_qfi_and_rqi_survive_the_radio() {
         // vectors, and duplicating them would be a second place to get wrong.
         let (decoded, body) = decode_dl_pdu(&pdu).expect("the gNB's own header must decode");
         assert_eq!(
-            decoded,
-            SdapHeader { qfi, rqi },
-            "QFI {qfi} / RQI {rqi} must survive the octet"
+            decoded, header,
+            "QFI {qfi} / RQI {rqi} / RDI {rdi} must survive the octet"
         );
         assert_eq!(body, &sdu[..], "and the SDU behind it must be untouched");
     }

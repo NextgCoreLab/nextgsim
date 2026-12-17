@@ -1208,8 +1208,15 @@ impl GtpTask {
         // (TS 38.413 caps `QosFlowIdentifier` at 63, so this needs a non-conformant
         // peer). Dropped rather than truncated: a truncated QFI would have the UE
         // attribute the SDU to a DIFFERENT flow, which is worse than losing it.
+        // RDI clear (TS 37.324 §6.2.2.2): this gNB signals the UE's uplink
+        // QoS-flow-to-DRB mapping by RRC and never asks for the reflective one
+        // (§5.3.2), so every downlink header is the ordinary RDI = 0 one (#729).
         let pdu = match nextgsim_pdcp::sdap::build_dl_pdu(
-            nextgsim_pdcp::SdapHeader { qfi, rqi },
+            nextgsim_pdcp::SdapHeader {
+                qfi,
+                rqi,
+                rdi: false,
+            },
             payload,
         ) {
             Ok(pdu) => pdu,
@@ -2053,11 +2060,11 @@ mod tests {
             Ok(TaskMessage::Message(RlsMessage::DownlinkData { pdu, .. })) => {
                 // With the SDAP sublayer the T-PDU follows the 1-octet DL SDAP
                 // header `nextgsim_pdcp::sdap::encode_dl_header` builds for QFI 9,
-                // RQI 0 (TS 37.324 §6.2.2.2): 0x80 | 9 = 0x89.
+                // RQI 0, RDI 0 (TS 37.324 §6.2.2.2, #729): 0x09.
                 #[cfg(feature = "sdap-dataplane")]
                 assert_eq!(
                     pdu.data(),
-                    b"\x89payload",
+                    b"\x09payload",
                     "SDAP header + the T-PDU reach the UE"
                 );
                 #[cfg(not(feature = "sdap-dataplane"))]

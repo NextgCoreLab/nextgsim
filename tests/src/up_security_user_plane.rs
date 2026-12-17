@@ -261,11 +261,9 @@ async fn install_security(h: &Harness, ue_id: i32, integrity_alg_id: Option<u8>)
 /// sees no difference.
 ///
 /// Sending a bare SDU feature-on is not "testing the unprotected framing", it is
-/// sending a malformed PDU that the UE correctly refuses to deliver. Both symptoms
-/// showed up here: `0xD0`-filled and `b"protected"`-style payloads whose first octet
-/// has bit 8 set decode as a "valid" header and arrive one octet short, while a
-/// payload starting `0x00` (`(0..64u8).collect()`) reads as a Control PDU and is
-/// discarded outright (issue #44).
+/// sending a malformed PDU: every octet is a valid downlink SDAP header (bit 8 is
+/// RDI, TS 37.324 §6.2.2.2, #729), so the UE strips the payload's first octet as the
+/// header and every SDU arrives one octet short (issue #44).
 ///
 /// Built with the SHIPPED encoder, so a change to the octet layout moves this helper
 /// rather than leaving it encoding a stale format.
@@ -275,7 +273,15 @@ fn framed(qfi: u8, sdu: &[u8]) -> Vec<u8> {
     // RQI clear: reflective QoS (TS 23.501 §5.7.5.3) is orthogonal to user-plane
     // security, and setting it would have the UE log a flow property this suite never
     // established.
-    build_dl_pdu(SdapHeader { qfi, rqi: false }, sdu).expect("a legal QFI")
+    build_dl_pdu(
+        SdapHeader {
+            qfi,
+            rqi: false,
+            rdi: false,
+        },
+        sdu,
+    )
+    .expect("a legal QFI")
 }
 
 /// Without the feature the field is the bare SDU, exactly as before #44 — so what

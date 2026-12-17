@@ -97,6 +97,7 @@ fn dl_sdu(payload: &[u8]) -> OctetString {
                 SdapHeader {
                     qfi: QFI,
                     rqi: false,
+                    rdi: false,
                 },
                 payload,
             )
