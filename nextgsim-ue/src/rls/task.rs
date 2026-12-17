@@ -155,6 +155,13 @@ pub struct RlsTask {
     /// of the gNB's policy, which would be a second copy of it.
     #[cfg(feature = "sdap-dataplane")]
     sdap_uplink: HashMap<i32, SdapUplinkBinding>,
+    /// The stored QoS flow to DRB mapping rules (TS 37.324 §5.3.1), by DRB
+    /// (#704): every QFI the network mapped to each DRB and has not remapped
+    /// or released since. [`Self::sdap_uplink`] is derived from these, so a
+    /// release of the flows a binding names moves or drops the binding rather
+    /// than leaving it on a QFI the network no longer maps.
+    #[cfg(feature = "sdap-dataplane")]
+    sdap_rules: HashMap<i32, SdapDrbRules>,
     /// When this task started: the origin for the PDCP timers and for the
     /// UE's `sim_movement` (#324) and `sim_route` (#462).
     started_at: std::time::Instant,
@@ -226,6 +233,19 @@ struct SdapUplinkBinding {
     qfi: u8,
 }
 
+/// The QoS flow to DRB mapping rules stored for one DRB (TS 37.324 §5.3.1,
+/// #704).
+#[cfg(feature = "sdap-dataplane")]
+#[derive(Debug, Clone)]
+struct SdapDrbRules {
+    /// The PDU session the DRB belongs to.
+    psi: i32,
+    /// The QFIs mapped to the DRB, ascending.
+    qfis: std::collections::BTreeSet<u8>,
+    /// Whether the DRB is the session's default DRB.
+    default_drb: bool,
+}
+
 impl RlsTask {
     pub fn new(task_base: UeTaskBase, config: RlsTaskConfig) -> Self {
         let sti = rand::random::<u64>();
@@ -276,6 +296,8 @@ impl RlsTask {
             drb_to_psi: HashMap::new(),
             #[cfg(feature = "sdap-dataplane")]
             sdap_uplink: HashMap::new(),
+            #[cfg(feature = "sdap-dataplane")]
+            sdap_rules: HashMap::new(),
             started_at: std::time::Instant::now(),
             motion_started: false,
             // No pre-compensation until a SIB19 says otherwise (issue #56). A
@@ -467,42 +489,131 @@ impl RlsTask {
     }
 
     /// Record the QoS-flow-to-DRB mapping the network signalled for one DRB
-    /// (issue #44, TS 37.324 §5.1).
-    ///
-    /// Only the **default** DRB is recorded as an uplink binding, because that is the
-    /// only one this UE can send on: it has no per-packet classifier to select the
-    /// other with (see [`SdapUplinkBinding`]). A non-default DRB is still noted in
-    /// [`Self::drb_to_psi`] so its *downlink* SDUs reach NAS under the right PSI —
-    /// dropping it there would strand every SDU the gNB sent on the second bearer.
+    /// (issue #44, TS 37.324 §5.1, §5.3.1): `qfis` are mapped to it, and
+    /// `released_qfis` are not any more (#704). The session's uplink binding is
+    /// then derived again, see [`Self::rebind_sdap_uplink`]. A non-default DRB is
+    /// still noted in [`Self::drb_to_psi`] so its *downlink* SDUs reach NAS under
+    /// the right PSI — dropping it there would strand every SDU the gNB sent on the
+    /// second bearer.
     #[cfg(feature = "sdap-dataplane")]
-    fn install_sdap_mapping(&mut self, psi: i32, drb_id: i32, qfis: &[u8], default_drb: bool) {
+    fn install_sdap_mapping(
+        &mut self,
+        psi: i32,
+        drb_id: i32,
+        qfis: &[u8],
+        released_qfis: &[u8],
+        default_drb: bool,
+    ) {
         // Both directions need this regardless of which bearer it is: a downlink SDU
         // on the GBR DRB has to be delivered under its session's PSI too.
         self.drb_to_psi.insert(drb_id, psi);
 
+        // TS 37.324 §5.3.1: storing a rule for a QFI replaces the one stored for
+        // it, so a QFI mapped here leaves any other DRB of the session (a remap),
+        // and a released QFI leaves this one (#704).
+        for (other, rules) in self.sdap_rules.iter_mut() {
+            if *other != drb_id && rules.psi == psi {
+                for qfi in qfis {
+                    rules.qfis.remove(qfi);
+                }
+                // At most one default DRB per session (TS 38.331 SDAP-Config).
+                if default_drb {
+                    rules.default_drb = false;
+                }
+            }
+        }
+        let rules = self
+            .sdap_rules
+            .entry(drb_id)
+            .or_insert_with(|| SdapDrbRules {
+                psi,
+                qfis: std::collections::BTreeSet::new(),
+                default_drb,
+            });
+        rules.psi = psi;
+        rules.default_drb = default_drb;
+        rules.qfis.extend(qfis.iter().copied());
+        for qfi in released_qfis {
+            rules.qfis.remove(qfi);
+        }
         if !default_drb {
             debug!(
-                "SDAP: DRB {drb_id} (PSI {psi}) carries QFIs {qfis:?} downlink only -- \
-                 uplink uses the session's default DRB"
+                "SDAP: DRB {drb_id} (PSI {psi}) carries QFIs {:?} downlink only -- uplink \
+                 uses the session's default DRB",
+                rules.qfis
             );
-            return;
         }
-        // The lowest mapped QFI is the session's default flow. `None` for a default
-        // DRB with no mapped flow at all, which the gNB sends when the core admitted
-        // nothing on the session: a QFI would have to be invented, and an invented one
-        // would name a flow the network never admitted. Uplink then falls back to the
-        // pre-SDAP behaviour for that session rather than guessing (see
-        // `handle_data_pdu_delivery`).
-        let Some(&qfi) = qfis.iter().min() else {
-            warn!(
-                "SDAP: PSI {psi}'s default DRB {drb_id} has no mapped QoS flow; uplink on \
-                 this session cannot be stamped with a QFI the network admitted"
-            );
-            return;
-        };
-        self.sdap_uplink
-            .insert(psi, SdapUplinkBinding { drb_id, qfi });
-        info!("SDAP: PSI {psi} uplink rides DRB {drb_id} as QFI {qfi} (mapped QFIs {qfis:?})");
+        self.rebind_sdap_uplink(psi);
+    }
+
+    /// Forget the mapping rules of released DRBs, `None` for every DRB
+    /// (TS 38.331 §5.3.5.6.4, §5.3.5.11; TS 37.324 §5.3.3; #704), and rebind
+    /// the uplink of each session that had one.
+    #[cfg(feature = "sdap-dataplane")]
+    fn release_sdap_rules(&mut self, drb_ids: Option<&[i32]>) {
+        let mut sessions: Vec<i32> = Vec::new();
+        self.sdap_rules.retain(|drb_id, rules| {
+            let released = drb_ids.is_none_or(|ids| ids.contains(drb_id));
+            if released {
+                sessions.push(rules.psi);
+            }
+            !released
+        });
+        sessions.sort_unstable();
+        sessions.dedup();
+        for psi in sessions {
+            self.rebind_sdap_uplink(psi);
+        }
+    }
+
+    /// Derive where session `psi`'s uplink goes from the stored rules (#44,
+    /// #704): its default DRB, stamped with the lowest QFI mapped to it.
+    ///
+    /// Only the **default** DRB is an uplink binding, because that is the only
+    /// one this UE can send on: it has no per-packet classifier to select another
+    /// with (see [`SdapUplinkBinding`]), and only a default DRB is sure to carry
+    /// the UL header (TS 37.324 §5.2.1 NOTE 2). The lowest QFI is the session's
+    /// default flow. No binding when the default DRB maps no flow -- the gNB
+    /// sends that when the core admitted nothing on the session, and a modify
+    /// that releases every flow of the DRB leaves it so (#704): a QFI would have
+    /// to be invented, and an invented one, or the released one, names a flow
+    /// the network does not map. Uplink then falls back to the pre-SDAP
+    /// behaviour for that session (see `handle_data_pdu_delivery`). Before #704
+    /// the binding was kept on the released QFI.
+    #[cfg(feature = "sdap-dataplane")]
+    fn rebind_sdap_uplink(&mut self, psi: i32) {
+        let binding = self
+            .sdap_rules
+            .iter()
+            .filter(|(_, rules)| rules.psi == psi && rules.default_drb)
+            .find_map(|(drb_id, rules)| {
+                rules.qfis.first().map(|&qfi| SdapUplinkBinding {
+                    drb_id: *drb_id,
+                    qfi,
+                })
+            });
+        match binding {
+            Some(binding) => {
+                info!(
+                    "SDAP: PSI {psi} uplink rides DRB {} as QFI {}",
+                    binding.drb_id, binding.qfi
+                );
+                self.sdap_uplink.insert(psi, binding);
+            }
+            None => {
+                if self.sdap_uplink.remove(&psi).is_some() {
+                    warn!(
+                        "SDAP: PSI {psi}'s default DRB maps no QoS flow any more; uplink on \
+                         this session cannot be stamped with a QFI the network maps"
+                    );
+                } else {
+                    warn!(
+                        "SDAP: PSI {psi} has no default DRB with a mapped QoS flow; uplink on \
+                         this session cannot be stamped with a QFI the network admitted"
+                    );
+                }
+            }
+        }
     }
 
     /// The PDU session a DRB belongs to (issue #44).
@@ -548,7 +659,10 @@ impl RlsTask {
         self.pdcp_entities.clear();
         self.drb_to_psi.clear();
         #[cfg(feature = "sdap-dataplane")]
-        self.sdap_uplink.clear();
+        {
+            self.sdap_uplink.clear();
+            self.sdap_rules.clear();
+        }
         if n > 0 {
             debug!("Released the L2 entities of {n} DRB(s)");
         }
@@ -1398,7 +1512,10 @@ impl RlsTask {
                 drb_id,
                 qfis,
                 default_drb,
-            } => self.install_sdap_mapping(psi, drb_id, &qfis, default_drb),
+                released_qfis,
+            } => self.install_sdap_mapping(psi, drb_id, &qfis, &released_qfis, default_drb),
+            #[cfg(feature = "sdap-dataplane")]
+            RlsMessage::ReleaseSdapRules { drb_ids } => self.release_sdap_rules(drb_ids.as_deref()),
             // Install the pre-compensation the RRC task derived from SIB19
             // (TS 38.300 §16.14.2.2, issue #56). Applied by
             // `apply_ntn_uplink_timing` on every subsequent uplink.
@@ -1664,6 +1781,66 @@ mod tests {
         let task = RlsTask::new(task_base, rls_config);
         assert!(task.serving_cell.is_none());
         assert_eq!(task.cell_count(), 0);
+    }
+
+    /// #704: the session's uplink binding, as `(drb, qfi)`.
+    #[cfg(feature = "sdap-dataplane")]
+    fn binding_704(task: &RlsTask, psi: i32) -> Option<(i32, u8)> {
+        task.sdap_uplink.get(&psi).map(|b| (b.drb_id, b.qfi))
+    }
+
+    /// #704, TS 37.324 §5.3.1: the uplink binding follows the stored QoS flow to
+    /// DRB rules. A modify that releases every flow of the default DRB drops it,
+    /// where it used to stay on the released QFI; a flow mapped back restores it,
+    /// on the lowest QFI; a remap of that flow to another DRB takes it from the
+    /// default DRB; and a released DRB's rules are forgotten. Another session's
+    /// binding is untouched throughout.
+    #[cfg(feature = "sdap-dataplane")]
+    #[test]
+    fn the_uplink_binding_follows_the_stored_mapping_rules_704() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        task.install_sdap_mapping(7, 3, &[9, 5], &[], true);
+        task.install_sdap_mapping(8, 4, &[1], &[], true);
+        assert_eq!(binding_704(&task, 7), Some((3, 5)), "the lowest QFI");
+
+        task.install_sdap_mapping(7, 3, &[], &[5], true);
+        assert_eq!(
+            binding_704(&task, 7),
+            Some((3, 9)),
+            "QFI 5 released, QFI 9 left"
+        );
+        task.install_sdap_mapping(7, 3, &[], &[9], true);
+        assert_eq!(
+            binding_704(&task, 7),
+            None,
+            "every flow of the default DRB released"
+        );
+
+        task.install_sdap_mapping(7, 3, &[12, 10], &[], true);
+        assert_eq!(binding_704(&task, 7), Some((3, 10)));
+        task.install_sdap_mapping(7, 5, &[10], &[], false);
+        assert_eq!(
+            binding_704(&task, 7),
+            Some((3, 12)),
+            "QFI 10 remapped to the non-default DRB 5 leaves DRB 3"
+        );
+        assert_eq!(
+            task.drb_to_psi.get(&5),
+            Some(&7),
+            "DRB 5 still reaches NAS as PSI 7"
+        );
+
+        task.release_sdap_rules(Some(&[3]));
+        assert_eq!(binding_704(&task, 7), None, "the default DRB released");
+        assert_eq!(binding_704(&task, 8), Some((4, 1)), "PSI 8 untouched");
+        task.release_sdap_rules(None);
+        assert_eq!(
+            binding_704(&task, 8),
+            None,
+            "a full configuration forgets all"
+        );
+        assert!(task.sdap_rules.is_empty());
     }
 
     /// #462: the heartbeat position follows `sim_route`, and the motion start is

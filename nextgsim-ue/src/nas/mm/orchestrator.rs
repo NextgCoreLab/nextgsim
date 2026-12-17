@@ -828,6 +828,11 @@ pub struct MmOrchestrator {
     /// The Uplink data status the last registration update carried (#313 review):
     /// the sessions whose user plane the Registration Accept is to bring back.
     registration_uplink_data_status: Option<u16>,
+    /// The PDU sessions whose user plane was up when the lower layers indicated
+    /// a fallback (#669, TS 24.501 §5.3.1.2), for the Uplink data status IE of
+    /// the registration update the fallback starts. Consumed by the next
+    /// registration built.
+    fallback_active_psis: u16,
     /// Whether this UE is configured for high priority access
     /// (`UeConfig::high_priority_access`). §5.6.1.7 c) 4) exempts such a UE from
     /// T3346, and §5.3.5 from the non-allowed-area bar.
@@ -1032,6 +1037,9 @@ pub enum RrcConnectionEvent {
     RadioLinkFailure,
     /// The RRC connection was released (TS 38.331 §5.3.8)
     Released,
+    /// An RRCSetup answered a re-establishment or a resume: fallback of the
+    /// RRC connection (TS 38.331 §5.3.3.4, #669)
+    Fallback,
 }
 
 impl MmOrchestrator {
@@ -1066,6 +1074,7 @@ impl MmOrchestrator {
             sr_attempt_counter: 0,
             active_pdu_sessions: 0,
             registration_uplink_data_status: None,
+            fallback_active_psis: 0,
             abba: vec![0x00, 0x00],
             sqn_ms: [0u8; 6],
             res_star: None,
@@ -1901,7 +1910,9 @@ impl MmOrchestrator {
     ///   arms the §5.5.1.3.2 f) recovery update (#372);
     /// - a release: [`Self::on_nas_signalling_connection_released`], CM-IDLE,
     ///   plus any registration that had to wait for the connection to go
-    ///   (§5.5.2.3.2, #265).
+    ///   (§5.5.2.3.2, #265);
+    /// - a fallback: [`Self::on_rrc_connection_fallback`], 5GMM-IDLE, then the
+    ///   NAS message the RRCSetupComplete carries (§5.3.1.2, #669).
     pub fn on_rrc_connection_event(&mut self, event: RrcConnectionEvent) -> Vec<MmOutput> {
         match event {
             RrcConnectionEvent::Setup => {
@@ -1925,6 +1936,10 @@ impl MmOrchestrator {
             RrcConnectionEvent::Released => {
                 info!("RRC connection released");
                 self.on_nas_signalling_connection_released()
+            }
+            RrcConnectionEvent::Fallback => {
+                warn!("Fallback of the RRC connection");
+                self.on_rrc_connection_fallback()
             }
         }
     }
@@ -2610,6 +2625,8 @@ impl MmOrchestrator {
         }
         // Any registration recovers the connection (§5.5.1.3.2 f), #372)
         self.connection_recovery_pending = false;
+        // §5.3.1.2 (#669): the sessions whose user plane a fallback took down.
+        let fallback_active = std::mem::take(&mut self.fallback_active_psis);
         if matches!(
             reg_type,
             RegistrationType::MobilityRegistrationUpdating
@@ -2680,9 +2697,12 @@ impl MmOrchestrator {
                 } else {
                     self.up_down
                 };
-                self.held_uplink_data_status
-                    .map(|status| status & down)
-                    .filter(|status| *status != 0)
+                // §5.3.1.2 (#669): after a fallback, also the sessions whose
+                // user plane was active before it.
+                let held = self
+                    .held_uplink_data_status
+                    .map_or(0, |status| status & down);
+                Some(held | fallback_active).filter(|status| *status != 0)
             }
             _ => None,
         };
@@ -6530,6 +6550,83 @@ impl MmOrchestrator {
         }
         self.state.switch_cm_state(CmState::Connected);
         self.suspended_secure_exchange = false;
+    }
+
+    /// The lower layers indicated a fallback of the RRC connection (#669, TS
+    /// 38.331 §5.3.3.4): the network answered an RRCReestablishmentRequest or
+    /// an RRCResumeRequest with an RRCSetup. TS 24.501 §5.3.1.2: the UE enters
+    /// 5GMM-IDLE, then
+    /// - proceeds with a pending registration, service request or
+    ///   de-registration, resent on the new connection;
+    /// - else, with uplink user data pending, initiates a service request;
+    /// - else initiates a registration for mobility and periodic registration
+    ///   update.
+    ///
+    /// The Uplink data status IE names the sessions whose user plane was active
+    /// before the fallback, and those with uplink data pending. The NAS message
+    /// rides the RRCSetupComplete, which RRC holds until it arrives. When there
+    /// is nothing to send (not registered, or a request barred), the connection
+    /// is released locally, so RRC does not wait for a message that never comes.
+    pub fn on_rrc_connection_fallback(&mut self) -> Vec<MmOutput> {
+        let active_before = if self.state.is_connected() {
+            self.active_pdu_sessions & !self.up_down
+        } else {
+            0
+        };
+        info!(
+            "Fallback of the RRC connection: 5GMM-IDLE, user plane was up for \
+             {active_before:#06x} (TS 24.501 §5.3.1.2)"
+        );
+        // a) enter 5GMM-IDLE: the connection's secure exchange and user-plane
+        // state go with it, as on a release. The pending procedures do not:
+        // they are proceeded with.
+        self.state.switch_cm_state(CmState::Idle);
+        self.forget_secure_exchange();
+        if self.state.is_registered() {
+            self.up_down = self.active_pdu_sessions;
+        }
+        self.lower_layer_reported = 0;
+        self.inferred_up = 0;
+
+        let mut outs = if self.deregistration_in_progress() {
+            match self.dereg_pdu.clone() {
+                Some(plain) => {
+                    // T3521 runs on: the procedure is the same one.
+                    info!("Fallback: resending the pending Deregistration Request");
+                    vec![MmOutput::SendNasPdu(
+                        self.protect_deregistration_request(plain),
+                    )]
+                }
+                None => Vec::new(),
+            }
+        } else if self.state.mm_substate() == MmSubState::RegisteredInitiated {
+            info!("Fallback: resending the pending Registration Request");
+            if self.pending_is_registration_update() {
+                self.fallback_active_psis = active_before;
+            }
+            self.build_and_send_registration(self.pending_reg_type)
+        } else if self.service_request_in_progress() {
+            let service_type = self.pending_service_type.unwrap_or(ServiceType::Data);
+            let status = self.sr_uplink_data_status.unwrap_or(0) | active_before;
+            self.abort_service_request("fallback of the RRC connection");
+            info!("Fallback: resending the pending Service Request ({service_type:?})");
+            self.start_service_request(service_type, (status != 0).then_some(status))
+        } else if !self.state.is_registered() {
+            Vec::new()
+        } else if let Some(held) = self.held_uplink_data_status {
+            let status = held | active_before;
+            self.start_service_request(ServiceType::Data, (status != 0).then_some(status))
+        } else {
+            self.fallback_active_psis = active_before;
+            let outs = self.start_registration(RegistrationType::MobilityRegistrationUpdating);
+            self.fallback_active_psis = 0;
+            outs
+        };
+        if !outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))) {
+            info!("Fallback: no NAS message to send; the new RRC connection is released locally");
+            outs.push(MmOutput::ReleaseConnectionLocally);
+        }
+        outs
     }
 
     /// The NAS signalling connection was released (RRC release or radio link
@@ -17119,6 +17216,10 @@ mod tests {
                 NasMessage::RrcConnectionRelease,
                 RrcConnectionEvent::Released,
             ),
+            (
+                NasMessage::RrcConnectionFallback,
+                RrcConnectionEvent::Fallback,
+            ),
         ] {
             assert_eq!(msg.rrc_connection_event(), Some(event), "{msg:?}");
         }
@@ -23012,6 +23113,182 @@ mod tests {
             orch.forbidden_tais_roaming(),
             &[FIXTURE_TAI],
             "already stored: it stays"
+        );
+    }
+
+    /// What a fallback sent: the one NAS message, and whether it also asked for
+    /// a local release (#669).
+    fn fallback_outputs_669(outs: &[MmOutput]) -> (usize, bool) {
+        (
+            outs.iter()
+                .filter(|o| matches!(o, MmOutput::SendNasPdu(_)))
+                .count(),
+            outs.iter()
+                .any(|o| matches!(o, MmOutput::ReleaseConnectionLocally)),
+        )
+    }
+
+    /// **#669**, TS 24.501 §5.3.1.2: on a fallback indication a registered UE
+    /// with nothing pending enters 5GMM-IDLE and starts a registration for
+    /// mobility and periodic registration update. Its Uplink data status names
+    /// the sessions whose user plane was up before the fallback (PSI 5, not PSI
+    /// 6, whose user plane RRC had released). The request is an initial NAS
+    /// message (integrity protected, not ciphered): the old connection's secure
+    /// exchange is gone, as it is after a suspend whose resume fell back. The
+    /// setup that follows the Complete makes the UE CM-CONNECTED again.
+    ///
+    /// Before, RRC told the NAS `RrcConnectionSetup`: CM-CONNECTED, nothing sent.
+    #[test]
+    fn a_fallback_starts_a_mobility_update_naming_the_active_sessions_669() {
+        let integrity = u8::from(SecurityHeaderType::IntegrityProtected);
+        for suspended in [false, true] {
+            let mut orch = registered_ue_in(CmState::Connected);
+            orch.on_pdu_session_established(5);
+            orch.on_pdu_session_established(6);
+            orch.on_user_plane_indication(6, false);
+            if suspended {
+                orch.on_rrc_connection_suspended();
+            }
+            // Through main.rs's routing (#642): the event reaches the handler.
+            let outs = orch.on_rrc_connection_event(RrcConnectionEvent::Fallback);
+            assert!(orch.state().is_idle(), "suspended={suspended}: 5GMM-IDLE");
+            assert_eq!(
+                fallback_outputs_669(&outs),
+                (1, false),
+                "suspended={suspended}"
+            );
+            let pdu = first_sent_pdu(&outs);
+            assert_eq!(
+                pdu[1], integrity,
+                "suspended={suspended}: an initial NAS message"
+            );
+            let (_outer, full) = open_registration_request(&orch, pdu);
+            assert_eq!(
+                full.registration_type.registration_type,
+                RegistrationType::MobilityRegistrationUpdating
+            );
+            let expected = if suspended {
+                // The suspend took the user plane down with the connection
+                // (#603): nothing was up when the resume fell back.
+                None
+            } else {
+                uplink_data_status(&[5])
+            };
+            assert_eq!(full.uplink_data_status, expected, "suspended={suspended}");
+            assert_eq!(orch.registration_uplink_data_status, expected);
+            assert_eq!(orch.state().mm_substate(), MmSubState::RegisteredInitiated);
+            assert!(orch.timers().t3510.is_running());
+
+            orch.on_rrc_connection_setup();
+            assert!(!orch.state().is_idle());
+            assert_eq!(
+                orch.uplink_ready_psis() & uplink_data_status(&[5, 6]).unwrap(),
+                0,
+                "suspended={suspended}: no session's user plane is up on the new connection"
+            );
+            assert_eq!(
+                status_uplink_603(&mut orch).0,
+                integrity,
+                "suspended={suspended}: no secure exchange on the new connection yet"
+            );
+        }
+    }
+
+    /// **#669**, §5.3.1.2: a pending registration, service request or
+    /// de-registration is proceeded with: its message is sent again on the new
+    /// connection, as an initial NAS message, with its timer restarted. A
+    /// service request still names the sessions it named.
+    #[test]
+    fn a_fallback_resends_the_pending_procedure_669() {
+        let integrity = u8::from(SecurityHeaderType::IntegrityProtected);
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_pdu_session_established(5);
+        orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        assert_eq!(orch.state().mm_substate(), MmSubState::RegisteredInitiated);
+        let outs = orch.on_rrc_connection_fallback();
+        assert_eq!(fallback_outputs_669(&outs), (1, false), "registration");
+        let (_outer, full) = open_registration_request(&orch, first_sent_pdu(&outs));
+        assert_eq!(
+            full.registration_type.registration_type,
+            RegistrationType::MobilityRegistrationUpdating
+        );
+        assert_eq!(
+            full.uplink_data_status,
+            uplink_data_status(&[5]),
+            "the session whose user plane was up before the fallback"
+        );
+        assert!(orch.timers().t3510.is_running());
+
+        let mut orch = connected_without_user_plane_with_sr_in_flight();
+        let outs = orch.on_rrc_connection_fallback();
+        assert_eq!(fallback_outputs_669(&outs), (1, false), "service request");
+        let (outer, inner) = open_initial_service_request(&orch, first_sent_pdu(&outs));
+        assert_eq!(outer.service_type.service_type, ServiceType::Data);
+        assert_eq!(
+            inner.as_ref().unwrap_or(&outer).uplink_data_status,
+            uplink_data_status(&[1])
+        );
+        assert!(orch.service_request_in_progress());
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.start_deregistration(false);
+        let count = *orch.security_context().uplink_count();
+        let outs = orch.on_rrc_connection_fallback();
+        assert_eq!(fallback_outputs_669(&outs), (1, false), "de-registration");
+        let (sht, plain) = opened_uplink(&orch, first_sent_pdu(&outs), count);
+        assert_eq!(sht, integrity, "an initial NAS message");
+        assert_eq!(&plain[..3], &DEREG_REQUEST_HEADER);
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredInitiated
+        );
+        assert!(orch.timers().t3521.is_running());
+    }
+
+    /// **#669**, §5.3.1.2: a UE with uplink user data pending and no procedure
+    /// pending starts a service request naming the held session.
+    #[test]
+    fn a_fallback_with_uplink_held_starts_a_service_request_669() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_pdu_session_established(1);
+        orch.on_nas_signalling_connection_released();
+        orch.start_service_request(ServiceType::Data, uplink_data_status(&[1]));
+        orch.on_rrc_establishment_failure();
+        assert!(!orch.service_request_in_progress(), "precondition: aborted");
+        assert_eq!(orch.held_uplink_data_status, uplink_data_status(&[1]));
+        orch.state_mut().switch_cm_state(CmState::Connected);
+
+        let outs = orch.on_rrc_connection_fallback();
+        assert_eq!(fallback_outputs_669(&outs), (1, false));
+        let (outer, inner) = open_initial_service_request(&orch, first_sent_pdu(&outs));
+        assert_eq!(outer.service_type.service_type, ServiceType::Data);
+        assert_eq!(
+            inner.as_ref().unwrap_or(&outer).uplink_data_status,
+            uplink_data_status(&[1])
+        );
+    }
+
+    /// **#669**, failure: a fallback the NAS has nothing to answer with (not
+    /// registered; or registered with the update barred by T3346) releases the
+    /// new connection locally, so RRC does not hold an RRCSetupComplete for a
+    /// message that never comes.
+    #[test]
+    fn a_fallback_with_nothing_to_send_releases_the_connection_locally_669() {
+        let mut orch = MmOrchestrator::new(test_identity());
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        let outs = orch.on_rrc_connection_fallback();
+        assert_eq!(fallback_outputs_669(&outs), (0, true), "not registered");
+        assert!(orch.state().is_idle());
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_pdu_session_established(5);
+        orch.timers.start(TIMER_T3346, true);
+        let outs = orch.on_rrc_connection_fallback();
+        assert_eq!(fallback_outputs_669(&outs), (0, true), "T3346 running");
+        assert_eq!(
+            orch.fallback_active_psis, 0,
+            "the unsent update's sessions do not reach a later one"
         );
     }
 }

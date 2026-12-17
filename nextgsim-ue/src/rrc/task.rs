@@ -581,6 +581,12 @@ pub struct RrcTask {
     /// procedure module, so this field is its home; see
     /// [`Self::apply_broadcast_t300`].
     t300_duration_ms: u64,
+    /// Deadline for the NAS message of the RRCSetupComplete after a fallback
+    /// (#669, TS 38.331 §5.3.3.4): `Some` from an RRCSetup that answered a
+    /// re-establishment or a resume until the NAS answers its fallback
+    /// indication. The Complete waits for the message (TS 24.501 §5.3.1.2); on
+    /// expiry the connection is released locally, as if it had never been set up.
+    fallback_nas_deadline: Option<tokio::time::Instant>,
     /// Cells whose system information came from a real BCCH broadcast, so the
     /// simulated fallback must not overwrite it with the UE's own assumptions.
     cells_with_broadcast_si: std::collections::HashSet<i32>,
@@ -841,6 +847,7 @@ impl RrcTask {
             rrc_setup_transaction_id: None,
             t300_deadline: None,
             t300_duration_ms: T300_DEFAULT_MS,
+            fallback_nas_deadline: None,
             cells_with_broadcast_si: std::collections::HashSet::new(),
             cells_with_broadcast_sib1: std::collections::HashSet::new(),
             broadcast_log: BroadcastLog::default(),
@@ -3090,10 +3097,8 @@ impl RrcTask {
                     "Received RRC Setup from cell {} (tid {})",
                     cell_id, setup.rrc_transaction_id
                 );
-                // If a re-establishment was in progress, this is the fallback path
-                if self.reestablishment_proc.is_in_progress() {
-                    self.reestablishment_proc.on_rrc_setup_fallback();
-                }
+                // A fallback when it answers a re-establishment or a resume
+                // (§5.3.3.4, #669): `handle_rrc_setup` tells them apart.
                 self.handle_rrc_setup(cell_id, Some(&setup)).await;
             }
             Ok(DlCcchMessage::RrcReject) => {
@@ -3119,9 +3124,6 @@ impl RrcTask {
                          ({}); treating it as the peer's RRCSetup fallback framing",
                         cell_id, e
                     );
-                    if self.reestablishment_proc.is_in_progress() {
-                        self.reestablishment_proc.on_rrc_setup_fallback();
-                    }
                     self.handle_rrc_setup(cell_id, None).await;
                 } else {
                     debug!("Undecodable DL-CCCH message from cell {}: {}", cell_id, e);
@@ -3370,6 +3372,39 @@ impl RrcTask {
                 // measurement manager's is stale after a suspend.
                 self.measurement_manager.set_serving_cell(Some(cell_id));
 
+                // §5.3.13.4: "if the RRCResume includes the fullConfig: perform the
+                // full configuration procedure as specified in 5.3.5.11", and "if
+                // the RRCResume includes the radioBearerConfig: perform the radio
+                // bearer configuration according to 5.3.5.6" (#671). The DRBs the
+                // UE kept across the suspend are released, the ones named are set
+                // up, and the NAS learns each session whose user plane that
+                // released or established, before the RrcConnectionResumed below.
+                // A fullConfig resume naming no radio bearer releases them all.
+                // Before the Complete, as for a reconfiguration: the network may
+                // send on the DRBs as soon as it arrives.
+                match resume.radio_bearer_config.as_ref() {
+                    Some(rbc) => {
+                        self.apply_radio_bearer_config(
+                            rbc,
+                            resume.master_cell_group.as_deref(),
+                            resume.full_config,
+                        )
+                        .await
+                    }
+                    None if resume.full_config => {
+                        let none = RadioBearerConfig {
+                            extensions: Default::default(),
+                            srb_to_add_mod_list: None,
+                            srb3_to_release: None,
+                            drb_to_add_mod_list: None,
+                            drb_to_release_list: None,
+                            security_config: None,
+                        };
+                        self.apply_radio_bearer_config(&none, None, true).await
+                    }
+                    None => {}
+                }
+
                 // A real UPER `RRCResumeComplete` (TS 38.331 §6.2.2). It used to be
                 // hand-built as `[0x08, tid, 0x00, NAS…]`, which put the tid and the
                 // NAS at byte offsets no decoder reads: the gNB recovered the NAS
@@ -3423,9 +3458,31 @@ impl RrcTask {
     /// framing, which is tolerated (warn + legacy behaviour) so the matched sim
     /// stays default-safe -- no config flag.
     async fn handle_rrc_setup(&mut self, cell_id: i32, setup: Option<&RrcSetupData>) {
+        // TS 38.331 §5.3.3.4: an RRCSetup answers an RRCSetupRequest, or it is
+        // the fallback of an RRCReestablishmentRequest or an RRCResumeRequest
+        // (§5.3.13.7, #669). Checked before anything is applied: an RRCSetup
+        // that answers none of them, in RRC_CONNECTED or in RRC_INACTIVE with
+        // no resume in flight, is ignored, not half-applied.
+        let reestablishing = self.reestablishment_proc.is_in_progress();
+        let resuming = self.resume_proc.is_in_progress();
+        let state = self.state_machine.state();
+        let answers_something = match state {
+            RrcState::Idle => true,
+            RrcState::Inactive => resuming,
+            RrcState::Connected => false,
+        };
+        if !answers_something {
+            warn!("RRCSetup in {state} answers no request of this UE: ignored");
+            return;
+        }
+        let fallback = reestablishing || resuming;
+
         // RRCSetup received: stop the T300 establishment guard (TS 38.331
         // §5.3.3.4) before applying the configuration.
         self.stop_t300();
+        if fallback {
+            self.discard_context_for_setup_fallback(reestablishing, resuming);
+        }
 
         // Wave-6 C2: per TS 38.331 §5.3.3.4 the UE shall apply the
         // radioBearerConfig (SRB1 establishment, §5.3.5.6.3) and the
@@ -3471,6 +3528,30 @@ impl RrcTask {
         // was for: the next connection's SRB1 starts afresh (#348 run).
         self.srb1_suspended_for_reestablishment = false;
 
+        if fallback {
+            // §5.3.3.4: "indicate to upper layers fallback of the RRC
+            // connection". The NAS enters 5GMM-IDLE and answers with the message
+            // the RRCSetupComplete carries (TS 24.501 §5.3.1.2), which
+            // `handle_uplink_nas_delivery` puts in it.
+            self.fallback_nas_deadline =
+                Some(tokio::time::Instant::now() + Duration::from_millis(self.t300_duration_ms));
+            if let Err(e) = self
+                .task_base
+                .nas_tx
+                .send(NasMessage::RrcConnectionFallback)
+                .await
+            {
+                error!("Failed to indicate the fallback to NAS: {}", e);
+            }
+            return;
+        }
+        self.fallback_nas_deadline = None;
+        self.complete_rrc_setup().await;
+    }
+
+    /// Send the RRCSetupComplete with the initial NAS message and tell the NAS
+    /// the connection is set up.
+    async fn complete_rrc_setup(&mut self) {
         // Send RRC Setup Complete with initial NAS
         self.send_rrc_setup_complete().await;
 
@@ -3482,6 +3563,42 @@ impl RrcTask {
             .await
         {
             error!("Failed to notify NAS of RRC setup: {}", e);
+        }
+    }
+
+    /// TS 38.331 §5.3.3.4 (#669), for an RRCSetup that answers a
+    /// re-establishment or a resume: the procedure ends, the UE "discard[s] any
+    /// stored UE Inactive AS context and suspendConfig" and "any current AS
+    /// security context", and an RRC_INACTIVE UE leaves it (the setup then
+    /// moves it to RRC_CONNECTED from RRC_IDLE, as for any new connection).
+    ///
+    /// The NAS message a resume was carrying goes too: the NAS proceeds with its
+    /// procedure on the fallback indication (TS 24.501 §5.3.1.2) and sends the
+    /// message again, for this new connection.
+    fn discard_context_for_setup_fallback(&mut self, reestablishing: bool, resuming: bool) {
+        info!(
+            "RRCSetup answers the {}: fallback of the RRC connection (TS 38.331 §5.3.3.4)",
+            if reestablishing {
+                "re-establishment"
+            } else {
+                "resume"
+            }
+        );
+        if reestablishing {
+            self.reestablishment_proc.on_rrc_setup_fallback();
+        }
+        if resuming {
+            self.resume_proc.on_setup_fallback();
+        }
+        self.inactive = None;
+        self.suspended_in_cell_identity = None;
+        self.as_security = None;
+        self.inactive_as_security = None;
+        self.initial_nas_pdu = None;
+        if self.state_machine.state() == RrcState::Inactive {
+            if let Err(e) = self.state_machine.on_rrc_release() {
+                warn!("Could not leave RRC_INACTIVE for the fallback: {e}");
+            }
         }
     }
 
@@ -4254,7 +4371,14 @@ impl RrcTask {
             warn!("Could not decode the RadioBearerConfig; no user-plane indication to NAS");
             return;
         };
-        for change in self.drb_sessions.apply(&rbc, reconfiguration.full_config) {
+        self.indicate_user_plane_changes_of(&rbc, reconfiguration.full_config)
+            .await;
+    }
+
+    /// [`Self::indicate_user_plane_changes`] on a decoded `RadioBearerConfig`
+    /// (#671).
+    async fn indicate_user_plane_changes_of(&mut self, rbc: &RadioBearerConfig, full_config: bool) {
+        for change in self.drb_sessions.apply(rbc, full_config) {
             info!(
                 "PSI {}: user plane {} (TS 38.331 §5.3.5.6)",
                 change.psi,
@@ -4298,9 +4422,31 @@ impl RrcTask {
     async fn apply_drb_user_plane_security(&mut self, bytes: &[u8]) {
         #[cfg(feature = "up-security")]
         {
+            use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+
+            let Ok(data) = decode_rrc_reconfiguration(bytes) else {
+                return;
+            };
+            let Some(rbc_bytes) = data.radio_bearer_config else {
+                return;
+            };
+            let Ok(rbc) = decode_rrc::<RadioBearerConfig>(&rbc_bytes) else {
+                warn!("Could not decode the RadioBearerConfig; DRB security not applied");
+                return;
+            };
+            self.apply_drb_security_config(&rbc).await;
+        }
+    }
+
+    /// [`Self::apply_drb_user_plane_security`] on a decoded `RadioBearerConfig`,
+    /// for the messages that carry one other than an RRCReconfiguration: an
+    /// RRCResume (#671).
+    #[cfg(feature = "up-security")]
+    async fn apply_drb_security_config(&mut self, rbc: &RadioBearerConfig) {
+        {
             use nextgsim_pdcp::{PdcpSecurity, UpSecurity, DIRECTION_UPLINK};
             use nextgsim_rrc::procedures::rrc_reconfiguration::{
-                decode_rrc_reconfiguration, drb_integrity_protection, DrbIntegrityProtection,
+                drb_integrity_protection, DrbIntegrityProtection,
             };
 
             let Some(as_ctx) = self.as_security.clone() else {
@@ -4308,18 +4454,6 @@ impl RrcTask {
                 // the SecurityModeCommand. Nothing to key with, and nothing to say:
                 // a DRB set up before AS security is already covered by the gNB's
                 // own gate (issue #31).
-                return;
-            };
-            let Ok(data) = decode_rrc_reconfiguration(bytes) else {
-                return;
-            };
-            let Some(rbc_bytes) = data.radio_bearer_config else {
-                return;
-            };
-            let Ok(rbc) = nextgsim_rrc::codec::decode_rrc::<
-                nextgsim_rrc::codec::generated::RadioBearerConfig,
-            >(&rbc_bytes) else {
-                warn!("Could not decode the RadioBearerConfig; DRB security not applied");
                 return;
             };
             let Some(drbs) = rbc.drb_to_add_mod_list.as_ref() else {
@@ -4349,7 +4483,7 @@ impl RrcTask {
                     _ => i32::from(drb_id),
                 };
                 let integrity =
-                    drb_integrity_protection(&rbc, drb_id) == DrbIntegrityProtection::Enabled;
+                    drb_integrity_protection(rbc, drb_id) == DrbIntegrityProtection::Enabled;
                 let security = match UpSecurity::new(
                     as_ctx.k_up_enc,
                     as_ctx.k_up_int,
@@ -4424,9 +4558,7 @@ impl RrcTask {
     async fn apply_drb_sdap_mapping(&mut self, bytes: &[u8]) {
         #[cfg(feature = "sdap-dataplane")]
         {
-            use nextgsim_rrc::procedures::rrc_reconfiguration::{
-                decode_rrc_reconfiguration, lcid_for_drb, read_drb_specs,
-            };
+            use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
 
             let Ok(data) = decode_rrc_reconfiguration(bytes) else {
                 return;
@@ -4460,6 +4592,40 @@ impl RrcTask {
                 })
                 .ok()
             });
+            self.apply_sdap_mapping_rules(&rbc, cell_group.as_ref(), data.full_config)
+                .await;
+        }
+    }
+
+    /// Apply a radio bearer configuration's QoS flow to DRB mapping to the RLS
+    /// task's SDAP rules (issue #44, TS 37.324 §5.3.1; #704), in TS 38.331
+    /// §5.3.5.6's order: DRB release (§5.3.5.6.4, which indicates it to SDAP)
+    /// before DRB addition and modification (§5.3.5.6.5). A full configuration
+    /// releases every SDAP entity first (§5.3.5.11). `cell_group` is the message's
+    /// `CellGroupConfig`, when it carried one, for the LCID check below.
+    #[cfg(feature = "sdap-dataplane")]
+    async fn apply_sdap_mapping_rules(
+        &mut self,
+        rbc: &nextgsim_rrc::codec::generated::RadioBearerConfig,
+        cell_group: Option<&nextgsim_rrc::codec::generated::CellGroupConfig>,
+        full_config: bool,
+    ) {
+        {
+            use nextgsim_rrc::procedures::rrc_reconfiguration::{
+                lcid_for_drb, read_drb_released_qfis, read_drb_specs,
+            };
+
+            let released_drbs = if full_config {
+                Some(None)
+            } else {
+                rbc.drb_to_release_list
+                    .as_ref()
+                    .map(|list| Some(list.0.iter().map(|id| i32::from(id.0)).collect::<Vec<_>>()))
+            };
+            if let Some(drb_ids) = released_drbs {
+                self.send_rls(RlsMessage::ReleaseSdapRules { drb_ids })
+                    .await;
+            }
 
             // Which PDU sessions this message configures. Collected from the message
             // rather than assumed, because `read_drb_specs` filters by PSI and the UE
@@ -4486,14 +4652,15 @@ impl RrcTask {
             sessions.dedup();
 
             for psi in sessions {
-                for spec in read_drb_specs(&rbc, psi) {
+                let released = read_drb_released_qfis(rbc, psi);
+                for spec in read_drb_specs(rbc, psi) {
                     // A DRB with no `RLC-BearerConfig` naming it has no logical channel
                     // to ride (TS 38.331 §6.3.2), so nothing would ever carry it. Noted
                     // and still installed: this simulator's RLS transport keys on the
                     // DRB identity and never reads an LCID, so the bearer does in fact
                     // work here -- but a real UE could not use it, and a silent pass
                     // would hide a gNB that forgot the cell group.
-                    if let Some(cgc) = cell_group.as_ref() {
+                    if let Some(cgc) = cell_group {
                         if lcid_for_drb(cgc, spec.drb_id).is_none() {
                             warn!(
                                 "DRB {} (PSI {psi}) has no RLC bearer in the CellGroupConfig; a \
@@ -4502,11 +4669,17 @@ impl RrcTask {
                             );
                         }
                     }
+                    let released_qfis = released
+                        .iter()
+                        .find(|(drb_id, _)| *drb_id == spec.drb_id)
+                        .map(|(_, qfis)| qfis.clone())
+                        .unwrap_or_default();
                     let msg = RlsMessage::InstallSdapMapping {
                         psi: i32::from(psi),
                         drb_id: i32::from(spec.drb_id),
                         qfis: spec.qfis,
                         default_drb: spec.default_drb,
+                        released_qfis,
                     };
                     if let Err(e) = self.task_base.rls_tx.send(msg).await {
                         error!("Failed to install the SDAP mapping on the RLS task: {e}");
@@ -4879,6 +5052,11 @@ impl RrcTask {
             .target_cell()
             .and_then(|cell| cell.new_ue_id)
             .and_then(|id| u16::try_from(id).ok());
+        // And the radio bearers the command stated (#626), for the same reason.
+        let bearer_reconfiguration = self
+            .handover_manager
+            .bearer_reconfiguration()
+            .map(<[u8]>::to_vec);
 
         self.handover_manager.sync_complete();
 
@@ -4934,6 +5112,9 @@ impl RrcTask {
                     error!("Failed to give RLS the target C-RNTI: {}", e);
                 }
             }
+            if let Some(bytes) = bearer_reconfiguration {
+                self.apply_handover_bearer_configuration(&bytes).await;
+            }
 
             info!(
                 "Handover successful: {} -> {}",
@@ -4944,6 +5125,69 @@ impl RrcTask {
             // Send RRC Reconfiguration Complete
             self.send_reconfiguration_complete(transaction_id).await;
         }
+    }
+
+    /// Apply the radio bearers a completed handover's command stated (nextgsim
+    /// #626) with the functions an ordinary reconfiguration's go through
+    /// (TS 38.331 §5.3.5.3): the DRBs' user-plane keys (the target's, which
+    /// the command's `masterKeyUpdate` derived), their QoS flow mapping, and
+    /// the NAS indication of each PDU session whose user plane that established
+    /// or released (§5.3.5.6). With `fullConfig` the UE's DRBs are released
+    /// first and the stated ones set up as new (§5.3.5.11), so a session the
+    /// target did not admit loses its user plane, and a DRB the target added
+    /// is set up. Before the Complete, like an ordinary reconfiguration's: the
+    /// target may send on the DRBs as soon as it arrives.
+    ///
+    /// At completion rather than on reception: T304 expiry reverts to the
+    /// source's configuration (§5.3.5.8.3), and applied at completion there is
+    /// no bearer configuration to revert.
+    async fn apply_handover_bearer_configuration(&mut self, bytes: &[u8]) {
+        let decoded =
+            nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration(bytes)
+                .ok()
+                .and_then(|data| {
+                    let rbc =
+                        decode_rrc::<RadioBearerConfig>(data.radio_bearer_config.as_ref()?).ok()?;
+                    Some((rbc, data.master_cell_group, data.full_config))
+                });
+        let Some((rbc, master_cell_group, full_config)) = decoded else {
+            warn!("The handover command's radio bearer configuration does not decode; not applied");
+            return;
+        };
+        self.apply_radio_bearer_config(&rbc, master_cell_group.as_deref(), full_config)
+            .await;
+    }
+
+    /// Apply a `radioBearerConfig` that is not an RRCReconfiguration's own: a
+    /// handover command's at completion (#626), an RRCResume's (#671). The same
+    /// steps the reconfiguration path takes (TS 38.331 §5.3.5.3, §5.3.5.6): the
+    /// DRBs' user-plane keys, their QoS flow mapping (with `master_cell_group`,
+    /// the message's `CellGroupConfig`, for the LCIDs), and the NAS indication of
+    /// each PDU session whose user plane that established or released. With
+    /// `fullConfig` every DRB is released first and the named ones set up as
+    /// new (§5.3.5.11), so the keyed-DRB list starts again too.
+    #[allow(unused_variables)]
+    async fn apply_radio_bearer_config(
+        &mut self,
+        rbc: &RadioBearerConfig,
+        master_cell_group: Option<&[u8]>,
+        full_config: bool,
+    ) {
+        if full_config {
+            // §5.3.5.11 released them: a later re-key keys the named DRBs only.
+            self.keyed_drbs.clear();
+        }
+        #[cfg(feature = "up-security")]
+        self.apply_drb_security_config(rbc).await;
+        #[cfg(feature = "sdap-dataplane")]
+        {
+            let cell_group = master_cell_group.and_then(|mcg| {
+                decode_rrc::<nextgsim_rrc::codec::generated::CellGroupConfig>(mcg).ok()
+            });
+            self.apply_sdap_mapping_rules(rbc, cell_group.as_ref(), full_config)
+                .await;
+        }
+        self.indicate_user_plane_changes_of(rbc, full_config).await;
     }
 
     /// Give a handover that is still synchronising another attempt (§5.3.5.8.3).
@@ -5078,6 +5322,15 @@ impl RrcTask {
     /// (`RrcMessage::UplinkNasDelivery`) also driven directly by the
     /// in-process strict-peer harness (`tests/src/rrc_handshake.rs`, Wave-6 C3).
     pub async fn handle_uplink_nas_delivery(&mut self, pdu_id: u32, pdu: OctetString) {
+        // The NAS answer to a fallback indication (#669, TS 24.501 §5.3.1.2):
+        // the RRCSetupComplete was waiting for it (TS 38.331 §5.3.3.4).
+        if self.fallback_nas_deadline.is_some() && self.state_machine.state() == RrcState::Connected
+        {
+            self.fallback_nas_deadline = None;
+            self.initial_nas_pdu = Some(pdu);
+            self.complete_rrc_setup().await;
+            return;
+        }
         // If not connected, this is initial NAS - start connection establishment
         if self.state_machine.state() == RrcState::Idle {
             self.initial_nas_pdu = Some(pdu.clone());
@@ -5266,6 +5519,21 @@ impl RrcTask {
     /// wait real seconds for a 1000 ms guard would be a slow test that still could not
     /// say which timer fired.
     pub async fn check_guard_timers(&mut self) {
+        // #669: the NAS never answered the fallback indication, so the
+        // RRCSetupComplete has nothing to carry. The connection is released
+        // locally and the NAS told the establishment failed.
+        if self
+            .fallback_nas_deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            warn!(
+                "No NAS message for the RRCSetupComplete after the fallback: the connection \
+                 is released locally"
+            );
+            self.handle_local_release_connection(false).await;
+            self.handle_establishment_failure().await;
+        }
+
         // T319: the network never answered the RRCResumeRequest.
         if self.resume_proc.t319_expired() {
             warn!("T319 expired: the resume was not answered (TS 38.331 §5.3.13.5)");
@@ -5632,6 +5900,8 @@ impl RrcTask {
         // in flight (TS 38.331 §5.3.3.2 stops T300 on abort by upper layers) so
         // the guard can't fire a spurious expiry after the attempt is dropped.
         self.stop_t300();
+        // So does a fallback's wait for the NAS message (#669).
+        self.fallback_nas_deadline = None;
 
         // Transition to idle
         let _ = self.state_machine.on_rrc_release();
@@ -7355,6 +7625,406 @@ mod tests {
         });
     }
 
+    /// #671: an RRCResume from the gNB's own builder naming `sessions`.
+    fn resume_naming_671(
+        sessions: &[nextgsim_rrc::procedures::rrc_reconfiguration::HandoverBearerSession],
+    ) -> OctetString {
+        use nextgsim_rrc::procedures::rrc_resume::{
+            encode_rrc_resume, rrc_resume_params_with_bearers,
+        };
+        OctetString::from_slice(
+            &encode_rrc_resume(&rrc_resume_params_with_bearers(0, None, sessions).unwrap())
+                .unwrap(),
+        )
+    }
+
+    /// #671: one DRB of `psi` (QFI 1, default, integrity protected).
+    fn one_drb_671(
+        psi: u8,
+        drb_id: u8,
+    ) -> nextgsim_rrc::procedures::rrc_reconfiguration::HandoverBearerSession {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            DrbIntegrityProtection, DrbRlcMode, DrbSpec, HandoverBearerSession,
+        };
+        HandoverBearerSession {
+            pdu_session_id: psi,
+            specs: vec![DrbSpec {
+                drb_id,
+                lcid: drb_id + 3,
+                qfis: vec![1],
+                default_drb: true,
+                sdap_header: true,
+                integrity_protection: DrbIntegrityProtection::Enabled,
+            }],
+            rlc_mode: DrbRlcMode::Unacknowledged,
+        }
+    }
+
+    /// #671: a UE connected with PSI 7's DRB 3, suspended, and asked to resume
+    /// by an MO NAS message; the NAS and RLS queues drained.
+    async fn suspended_with_a_drb_671(
+        task: &mut RrcTask,
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) {
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        camped_connected_and_keyed(task, rls_rx).await;
+        task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+            .await;
+        task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+            .await;
+        assert_eq!(
+            task.drb_sessions.sessions(),
+            1 << 7,
+            "kept across the suspend"
+        );
+        task.handle_uplink_nas_delivery(2, OctetString::from_slice(&[0x7E, 0x00, 0x4D]))
+            .await;
+        while nas_rx.try_recv().is_ok() {}
+        while rls_rx.try_recv().is_ok() {}
+    }
+
+    /// #671, TS 38.331 §5.3.13.4 / §5.3.5.11: a resume that does not name the
+    /// DRB the UE kept across the suspend releases it, and the NAS is told before
+    /// the resume itself. Before, the resume's radioBearerConfig was decoded and
+    /// never applied, so the DRB and the NAS's session stayed up.
+    #[test]
+    fn a_resume_that_leaves_a_drb_out_releases_it_671() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_with_a_drb_671(&mut task, &mut nas_rx, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, resume_naming_671(&[]))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert_eq!(task.drb_sessions.sessions(), 0);
+            let mut seen = Vec::new();
+            while let Ok(msg) = nas_rx.try_recv() {
+                match msg {
+                    TaskMessage::Message(NasMessage::UserPlaneIndication { psi, established }) => {
+                        seen.push(format!("{psi}:{established}"))
+                    }
+                    TaskMessage::Message(NasMessage::RrcConnectionResumed) => {
+                        seen.push("resumed".to_string())
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(seen, vec!["7:false", "resumed"]);
+            #[cfg(feature = "up-security")]
+            assert!(task.keyed_drbs.is_empty(), "nothing left to re-key");
+            #[cfg(feature = "sdap-dataplane")]
+            assert_eq!(sdap_rule_changes_704(&mut rls_rx), vec![Err(None)]);
+        });
+    }
+
+    /// #671, TS 38.331 §5.3.5.11: a `fullConfig` resume that names no radio
+    /// bearer at all still releases the DRBs the UE kept.
+    #[test]
+    fn a_full_configuration_resume_without_bearers_releases_the_drbs_671() {
+        use nextgsim_rrc::procedures::rrc_resume::decode_rrc_resume;
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_with_a_drb_671(&mut task, &mut nas_rx, &mut rls_rx).await;
+            let mut resume = decode_rrc_resume(resume_naming_671(&[]).data()).unwrap();
+            resume.radio_bearer_config = None;
+            assert!(resume.full_config);
+            task.handle_rrc_resume(1, &resume).await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert_eq!(task.drb_sessions.sessions(), 0);
+            assert_eq!(user_plane_indications_626(&mut nas_rx), vec![(7, false)]);
+        });
+    }
+
+    /// #671: a resume that restates the kept DRB and adds one keeps PSI 7's user
+    /// plane (no indication for it) and establishes PSI 8's, keyed and mapped.
+    #[test]
+    fn a_resume_that_restates_and_adds_a_drb_671() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_with_a_drb_671(&mut task, &mut nas_rx, &mut rls_rx).await;
+            task.handle_downlink_rrc(
+                1,
+                RrcChannel::DlDcch,
+                resume_naming_671(&[one_drb_671(7, 3), one_drb_671(8, 5)]),
+            )
+            .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert_eq!(task.drb_sessions.sessions(), (1 << 7) | (1 << 8));
+            assert_eq!(user_plane_indications_626(&mut nas_rx), vec![(8, true)]);
+            #[cfg(feature = "up-security")]
+            assert_eq!(task.keyed_drbs, vec![(7, 3, true), (8, 5, true)]);
+            #[cfg(feature = "sdap-dataplane")]
+            assert_eq!(
+                sdap_rule_changes_704(&mut rls_rx),
+                vec![
+                    Err(None),
+                    Ok((7, 3, vec![1], true, vec![])),
+                    Ok((8, 5, vec![1], true, vec![]))
+                ]
+            );
+        });
+    }
+
+    /// An RRCSetup at tid 2, as a gNB that cannot re-establish or resume the UE
+    /// answers (TS 38.331 §5.3.3.4, #669).
+    fn fallback_setup_669() -> OctetString {
+        use nextgsim_rrc::procedures::rrc_setup::{encode_rrc_setup, srb1_rrc_setup_params};
+        OctetString::from_slice(
+            &encode_rrc_setup(&srb1_rrc_setup_params(2).expect("setup params"))
+                .expect("encode RRCSetup"),
+        )
+    }
+
+    /// What the RRC task told the NAS about the connection, the #603 names plus
+    /// "fallback" and "failure" (#669).
+    fn connection_notifications_669(
+        rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                TaskMessage::Message(NasMessage::RrcConnectionSetup) => out.push("setup"),
+                TaskMessage::Message(NasMessage::RrcConnectionFallback) => out.push("fallback"),
+                TaskMessage::Message(NasMessage::RrcConnectionRelease) => out.push("release"),
+                TaskMessage::Message(NasMessage::RrcConnectionResumed) => out.push("resumed"),
+                TaskMessage::Message(NasMessage::RrcEstablishmentFailure) => out.push("failure"),
+                TaskMessage::Message(NasMessage::RadioLinkFailure) => out.push("rlf"),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The RRCSetupComplete the UE sent, decoded: its tid and its NAS message.
+    fn sent_setup_complete_669(
+        rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) -> Option<(u8, Vec<u8>)> {
+        use nextgsim_rrc::procedures::rrc_setup::decode_rrc_setup_complete;
+        while let Some((channel, pdu)) = next_uplink_rrc_opt(rx) {
+            if channel != RrcChannel::UlDcch {
+                continue;
+            }
+            if let Ok(complete) = decode_rrc_setup_complete(pdu.data()) {
+                return Some((complete.rrc_transaction_id, complete.dedicated_nas_message));
+            }
+        }
+        None
+    }
+
+    /// A UE whose re-establishment request went out on cell 2 after a radio link
+    /// failure on cell 1 (as `a_reestablishment_goes_to_the_cell_selected_after_the_failure`).
+    async fn reestablishing_669(
+        task: &mut RrcTask,
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) {
+        connected_with_broadcast_timers(task, rls_rx, 1, 1, 2000).await;
+        task.handle_radio_link_failure(RlfCause::SignalLostToConnectedCell)
+            .await;
+        task.handle_signal_changed(1, i32::MIN).await;
+        task.handle_signal_changed(2, -60).await;
+        task.handle_downlink_rrc(
+            2,
+            RrcChannel::BcchDlSch,
+            OctetString::from_slice(&sib1_with_nci(0x20)),
+        )
+        .await;
+        task.force_cell_selection_now();
+        task.perform_cycle().await;
+        assert!(
+            task.reestablishment_proc.t301_remaining().is_some(),
+            "precondition: T301"
+        );
+        while nas_rx.try_recv().is_ok() {}
+        while rls_rx.try_recv().is_ok() {}
+    }
+
+    /// **#669**, TS 38.331 §5.3.3.4: an RRCSetup answering a re-establishment is
+    /// a fallback. The re-establishment ends, the AS security context goes, and
+    /// the NAS gets a fallback indication, not a setup. The RRCSetupComplete
+    /// waits for the NAS message the NAS answers with (TS 24.501 §5.3.1.2), then
+    /// goes with it and the setup's tid, and only then is the NAS told the
+    /// connection is set up.
+    ///
+    /// Before, the NAS was told `RrcConnectionSetup` and stayed CM-CONNECTED
+    /// with the old connection's state, and the Complete went with no NAS
+    /// message at all (none was pending).
+    #[test]
+    fn an_rrc_setup_answering_a_reestablishment_is_a_fallback_669() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            reestablishing_669(&mut task, &mut nas_rx, &mut rls_rx).await;
+            task.handle_downlink_rrc(2, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert!(!task.reestablishment_proc.is_in_progress());
+            assert!(
+                task.reestablishment_proc.t301_remaining().is_none(),
+                "T301 stopped"
+            );
+            assert!(
+                task.as_security.is_none(),
+                "the AS security context is discarded"
+            );
+            assert!(!task.srb1_suspended_for_reestablishment);
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["fallback"]);
+            assert_eq!(
+                sent_setup_complete_669(&mut rls_rx),
+                None,
+                "the Complete waits for the NAS message"
+            );
+
+            let nas = [0x7E, 0x00, 0x41, 0x01];
+            task.handle_uplink_nas_delivery(9, OctetString::from_slice(&nas))
+                .await;
+            assert_eq!(
+                sent_setup_complete_669(&mut rls_rx),
+                Some((2, nas.to_vec()))
+            );
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["setup"]);
+            assert!(task.fallback_nas_deadline.is_none());
+
+            // The next NAS message is an ordinary one on the connection.
+            task.handle_uplink_nas_delivery(10, OctetString::from_slice(&nas))
+                .await;
+            assert_eq!(sent_setup_complete_669(&mut rls_rx), None);
+        });
+    }
+
+    /// **#669**, TS 38.331 §5.3.3.4 via §5.3.13.7: an RRCSetup answering a resume
+    /// from RRC_INACTIVE is a fallback too. The UE leaves RRC_INACTIVE for
+    /// RRC_CONNECTED, discards its inactive context and its DRBs, and drops the
+    /// NAS message the resume carried: the NAS resends its procedure's message
+    /// on the fallback indication.
+    ///
+    /// Before, the setup was refused by the state machine (SetupComplete only
+    /// from RRC_IDLE) after its configuration had been applied: the UE stayed in
+    /// RRC_INACTIVE, half configured, until T319.
+    #[test]
+    fn an_rrc_setup_answering_a_resume_is_a_fallback_669() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_with_a_drb_671(&mut task, &mut nas_rx, &mut rls_rx).await;
+            assert!(task.resume_proc.is_in_progress(), "precondition: resuming");
+            assert!(
+                task.initial_nas_pdu.is_some(),
+                "precondition: the resume's NAS"
+            );
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert!(!task.resume_proc.is_in_progress());
+            assert!(task.inactive.is_none(), "the inactive context is discarded");
+            assert!(task.as_security.is_none(), "and the AS security context");
+            assert!(
+                task.initial_nas_pdu.is_none(),
+                "and the resume's NAS message"
+            );
+            assert_eq!(task.drb_sessions.sessions(), 0, "the DRBs are released");
+            assert!(task.keyed_drbs.is_empty());
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["fallback"]);
+            let nas = [0x7E, 0x00, 0x4C, 0x01];
+            task.handle_uplink_nas_delivery(9, OctetString::from_slice(&nas))
+                .await;
+            assert_eq!(
+                sent_setup_complete_669(&mut rls_rx),
+                Some((2, nas.to_vec()))
+            );
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["setup"]);
+        });
+    }
+
+    /// **#669**, abuse: an RRCSetup that answers no request of this UE is not
+    /// applied. In RRC_CONNECTED, and in RRC_INACTIVE with no resume in flight,
+    /// the UE keeps its state, its tid and its context, sends nothing, and tells
+    /// the NAS nothing.
+    #[test]
+    fn an_rrc_setup_answering_nothing_is_not_applied_669() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            while nas_rx.try_recv().is_ok() {}
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert_eq!(
+                task.rrc_setup_transaction_id,
+                Some(0),
+                "the tid is not taken"
+            );
+            assert!(task.as_security.is_some(), "the context is kept");
+            assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "nothing sent");
+            assert!(connection_notifications_669(&mut nas_rx).is_empty());
+
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+            while nas_rx.try_recv().is_ok() {}
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+            assert_eq!(
+                task.rrc_setup_transaction_id,
+                Some(0),
+                "nor applied in RRC_INACTIVE"
+            );
+            assert!(task.inactive.is_some(), "the inactive context is kept");
+            assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "nothing sent");
+            assert!(connection_notifications_669(&mut nas_rx).is_empty());
+        });
+    }
+
+    /// **#669**, timeout: a NAS that never answers the fallback indication does
+    /// not leave the UE in RRC_CONNECTED with no RRCSetupComplete. At the guard
+    /// the connection is released locally and the NAS told the establishment
+    /// failed; the next NAS message starts a new establishment, not a Complete.
+    /// A second RRCSetup during the wait is not applied.
+    #[test]
+    fn a_fallback_the_nas_never_answers_is_released_locally_669() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            reestablishing_669(&mut task, &mut nas_rx, &mut rls_rx).await;
+            task.handle_downlink_rrc(2, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["fallback"]);
+            task.handle_downlink_rrc(2, RrcChannel::DlCcch, fallback_setup_669())
+                .await;
+            assert!(
+                connection_notifications_669(&mut nas_rx).is_empty(),
+                "not applied again"
+            );
+
+            task.check_guard_timers().await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected, "not yet");
+            task.fallback_nas_deadline = Some(tokio::time::Instant::now());
+            task.check_guard_timers().await;
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
+            assert!(task.fallback_nas_deadline.is_none());
+            assert_eq!(connection_notifications_669(&mut nas_rx), vec!["failure"]);
+            while rls_rx.try_recv().is_ok() {}
+
+            task.handle_uplink_nas_delivery(9, OctetString::from_slice(&[0x7E, 0x00, 0x41]))
+                .await;
+            assert_eq!(sent_setup_complete_669(&mut rls_rx), None);
+        });
+    }
+
     /// The connection notifications the RRC task sent the NAS (#603).
     fn connection_notifications_603(
         rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
@@ -8737,12 +9407,104 @@ mod tests {
                     drb_id,
                     qfis,
                     default_drb,
+                    ..
                 }) = msg
                 {
                     installed.push((psi, drb_id, qfis, default_drb));
                 }
             }
             assert_eq!(installed, vec![(7, 3, vec![9, 10], true)]);
+        });
+    }
+
+    /// #704: what the RRC task told the RLS task's SDAP rules, in order:
+    /// `Ok((psi, drb, qfis, default, released))` for an install, `Err(drbs)` for a
+    /// release (`None` = all).
+    #[cfg(feature = "sdap-dataplane")]
+    #[allow(clippy::type_complexity)]
+    fn sdap_rule_changes_704(
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) -> Vec<Result<(i32, i32, Vec<u8>, bool, Vec<u8>), Option<Vec<i32>>>> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rls_rx.try_recv() {
+            match msg {
+                TaskMessage::Message(RlsMessage::InstallSdapMapping {
+                    psi,
+                    drb_id,
+                    qfis,
+                    default_drb,
+                    released_qfis,
+                }) => out.push(Ok((psi, drb_id, qfis, default_drb, released_qfis))),
+                TaskMessage::Message(RlsMessage::ReleaseSdapRules { drb_ids }) => {
+                    out.push(Err(drb_ids))
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// #704, TS 37.324 §5.3.1 / TS 38.331 SDAP-Config: a modify that releases
+    /// every QoS flow of the session's default DRB reaches the RLS task as that
+    /// DRB with no mapped flow and the released QFI, so its rules (and the
+    /// uplink binding derived from them) drop it. Before, only
+    /// `mappedQoS-FlowsToAdd` was passed on, and an empty one changed nothing. A
+    /// DRB release then forgets the DRB's rules (§5.3.5.6.4).
+    #[cfg(feature = "sdap-dataplane")]
+    #[test]
+    fn a_release_of_the_default_drbs_flows_reaches_the_sdap_rules_704() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_mapping_update_params, build_drb_release_reconfiguration_params,
+            encode_rrc_reconfiguration, DrbIntegrityProtection, DrbMappingUpdate, DrbSpec,
+        };
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let release_flows = encode_rrc_reconfiguration(
+            &build_drb_mapping_update_params(
+                1,
+                7,
+                &[DrbMappingUpdate {
+                    spec: DrbSpec {
+                        drb_id: 3,
+                        lcid: 6,
+                        qfis: vec![],
+                        default_drb: true,
+                        sdap_header: true,
+                        integrity_protection: DrbIntegrityProtection::Enabled,
+                    },
+                    released_qfis: vec![9],
+                }],
+            )
+            .expect("build"),
+        )
+        .expect("encode");
+        let release_drb = encode_rrc_reconfiguration(
+            &build_drb_release_reconfiguration_params(2, &[(3, 6)]).unwrap(),
+        )
+        .unwrap();
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            assert_eq!(
+                sdap_rule_changes_704(&mut rls_rx),
+                vec![Ok((7, 3, vec![9], true, vec![]))],
+                "control: the setup maps QFI 9"
+            );
+            task.handle_downlink_rrc(
+                1,
+                RrcChannel::DlDcch,
+                OctetString::from_slice(&release_flows),
+            )
+            .await;
+            assert_eq!(
+                sdap_rule_changes_704(&mut rls_rx),
+                vec![Ok((7, 3, vec![], true, vec![9]))]
+            );
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&release_drb))
+                .await;
+            assert_eq!(sdap_rule_changes_704(&mut rls_rx), vec![Err(Some(vec![3]))]);
         });
     }
 
@@ -12150,6 +12912,164 @@ mod tests {
             master_key_update: None,
         })
         .expect("the gNB's own encoder")
+    }
+
+    /// #626: a handover command to the cell with PCI `target_pci` that states
+    /// one DRB, DRB 5 of PSI 8 (QFI 1, default, integrity protected), with
+    /// `fullConfig`.
+    fn bearer_handover_command_626(target_pci: u16) -> Vec<u8> {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            encode_handover_command_with_bearers, DrbIntegrityProtection, DrbRlcMode, DrbSpec,
+            HandoverBearerSession, HandoverCommandParams,
+        };
+        encode_handover_command_with_bearers(
+            &HandoverCommandParams {
+                rrc_transaction_id: 0,
+                target_phys_cell_id: target_pci,
+                new_ue_identity: 1,
+                t304_ms: 500,
+                full_config: true,
+                master_key_update: None,
+            },
+            &[HandoverBearerSession {
+                pdu_session_id: 8,
+                specs: vec![DrbSpec {
+                    drb_id: 5,
+                    lcid: 8,
+                    qfis: vec![1],
+                    default_drb: true,
+                    sdap_header: true,
+                    integrity_protection: DrbIntegrityProtection::Enabled,
+                }],
+                rlc_mode: DrbRlcMode::Unacknowledged,
+            }],
+        )
+        .expect("the gNB's own encoder")
+    }
+
+    /// #626: the user-plane indications the NAS got, as `(psi, established)`.
+    fn user_plane_indications_626(
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> Vec<(u8, bool)> {
+        let mut out = Vec::new();
+        while let Ok(msg) = nas_rx.try_recv() {
+            if let TaskMessage::Message(NasMessage::UserPlaneIndication { psi, established }) = msg
+            {
+                out.push((psi, established));
+            }
+        }
+        out
+    }
+
+    /// #626, TS 38.331 §5.3.5.11 / §5.3.5.6: a handover command whose
+    /// `radioBearerConfig` adds a DRB, with `fullConfig` releasing the one the UE
+    /// had, takes the UE to the target's layout when the handover completes:
+    /// PSI 7's DRB 3 goes, PSI 8's DRB 5 comes, and the NAS is told both. The
+    /// handover path used to return before any DRB handling.
+    #[test]
+    fn a_handover_command_adds_and_releases_drbs_626() {
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            assert_eq!(
+                task.drb_sessions.sessions(),
+                1 << 7,
+                "precondition: PSI 7's DRB"
+            );
+            task.handle_signal_changed(2, -70).await;
+            while nas_rx.try_recv().is_ok() {}
+            while rls_rx.try_recv().is_ok() {}
+
+            let command = bearer_handover_command_626(2);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&command))
+                .await;
+
+            assert_eq!(task.serving_cell_id, Some(2), "precondition: completed");
+            assert_eq!(task.drb_sessions.sessions(), 1 << 8, "the target's layout");
+            assert_eq!(
+                user_plane_indications_626(&mut nas_rx),
+                vec![(7, false), (8, true)]
+            );
+            #[cfg(feature = "up-security")]
+            assert_eq!(
+                task.keyed_drbs,
+                vec![(8, 5, true)],
+                "DRB 3 was released; DRB 5 is keyed with the target's keys"
+            );
+            #[cfg(feature = "sdap-dataplane")]
+            assert_eq!(
+                sdap_rule_changes_704(&mut rls_rx),
+                vec![Err(None), Ok((8, 5, vec![1], true, vec![]))],
+                "the SDAP rules start again from the command's"
+            );
+        });
+    }
+
+    /// #626, timeout: the command's radio bearers are applied when the handover
+    /// completes, so while T304 runs nothing changes, and a T304 expiry leaves
+    /// the source's DRBs and tells the NAS nothing.
+    #[test]
+    fn a_handover_that_times_out_keeps_the_sources_drbs_626() {
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            while nas_rx.try_recv().is_ok() {}
+
+            let command = bearer_handover_command_626(UNACQUIRABLE_PCI);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&command))
+                .await;
+            assert_eq!(task.handover_manager.state(), HandoverState::Synchronizing);
+            assert!(
+                task.handover_manager.bearer_reconfiguration().is_some(),
+                "precondition: the command's bearers are held"
+            );
+            assert_eq!(task.drb_sessions.sessions(), 1 << 7, "nothing applied yet");
+
+            task.handover_manager.expire_t304_for_test();
+            task.check_guard_timers().await;
+            assert_eq!(task.drb_sessions.sessions(), 1 << 7, "the source's DRB");
+            assert!(
+                user_plane_indications_626(&mut nas_rx).is_empty(),
+                "no user-plane change reached the NAS"
+            );
+        });
+    }
+
+    /// #626: a handover command with no `radioBearerConfig` (the intra-gNB and
+    /// DAPS commands) keeps the UE's DRBs, as before.
+    #[test]
+    fn a_handover_command_without_bearers_keeps_the_drbs_626() {
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            task.handle_signal_changed(2, -70).await;
+            while nas_rx.try_recv().is_ok() {}
+            let pdu = handover_command_pdu(2, 500);
+            assert!(parse_handover_command(&pdu)
+                .expect("parse")
+                .bearer_reconfiguration
+                .is_none());
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
+                .await;
+            assert_eq!(task.serving_cell_id, Some(2), "precondition: completed");
+            assert_eq!(task.drb_sessions.sessions(), 1 << 7);
+            assert!(user_plane_indications_626(&mut nas_rx).is_empty());
+        });
     }
 
     /// The T304 the network signalled must be the one the UE runs.

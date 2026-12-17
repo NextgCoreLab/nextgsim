@@ -17,7 +17,7 @@ use nextgsim_rrc::procedures::{
         RrcReestablishmentError, RrcReestablishmentParams,
     },
     rrc_release::{encode_rrc_release, CellReselectionPrioritiesParams, RrcReleaseParams},
-    rrc_resume::{compute_resume_mac_i, encode_rrc_resume, fresh_rrc_resume_params},
+    rrc_resume::{compute_resume_mac_i, encode_rrc_resume, rrc_resume_params_with_bearers},
     rrc_setup::{encode_rrc_setup, srb1_rrc_setup_params},
     suspend_config::{encode_suspend_config, RanNotificationArea, SuspendConfigParams},
 };
@@ -864,8 +864,10 @@ impl RrcConnectionManager {
             .ok_or(ResumeRejection::UnknownIRnti)?;
 
         let transaction_id = self.next_tid();
+        // The DRBs the UE had are restated (#671): the resume carries
+        // `fullConfig`, which releases them at the UE otherwise.
         let rrc_resume_pdu = self
-            .build_rrc_resume(transaction_id, meas_config)
+            .build_rrc_resume(transaction_id, meas_config, &stored.drb_mirror.sessions())
             .ok_or(ResumeRejection::ResumeNotBuildable)?;
 
         let ctx = ue_mgr.find_or_create_ue(ue_id);
@@ -874,6 +876,8 @@ impl RrcConnectionManager {
         // connection is keyed on, and dropping it here would leave a CONNECTED UE
         // whose SRB1 could not be protected.
         ctx.reestablishment_security = Some(stored.security);
+        // And the DRBs the resume restated are the UE's again (#671).
+        ctx.drb_mirror = stored.drb_mirror;
         // §5.3.13.3/§5.3.13.4: SRB1 comes back re-established -- COUNTs at 0 --
         // and protected (ciphered and integrity protected, RRCResume included) when
         // it was before the suspend (#285).
@@ -941,19 +945,24 @@ impl RrcConnectionManager {
     /// `radioBearerConfig` and a `masterCellGroup`, rather than a five-byte
     /// hand-rolled PDU whose comment said the ASN.1 builder "requires
     /// masterCellGroup and radio bearer configuration from the suspended UE
-    /// context" -- there is no suspended context, which is why
-    /// `fresh_rrc_resume_params` exists and records that decision. And the channel
+    /// context" -- the suspended context keeps no cell group configuration,
+    /// which is why `fresh_rrc_resume_params` exists and records that decision;
+    /// it keeps the DRBs since #671, restated here. And the channel
     /// is DL-DCCH: the old comment called the message "DL-CCCH", but `RRCResume`
     /// rides SRB1 (`RRCResumeRequest` is the UL-CCCH half).
     ///
     /// A build failure falls back to `None` rather than to a byte PDU, so the
     /// caller declines the resume instead of sending something the UE cannot parse.
+    ///
+    /// `sessions` are the DRBs the UE had when it was suspended, restated
+    /// beside SRB1 (#671), see `rrc_resume_params_with_bearers`.
     fn build_rrc_resume(
         &self,
         transaction_id: u8,
         meas_config: Option<A3MeasConfigParams>,
+        sessions: &[nextgsim_rrc::procedures::rrc_reconfiguration::HandoverBearerSession],
     ) -> Option<OctetString> {
-        let params = match fresh_rrc_resume_params(transaction_id, meas_config) {
+        let params = match rrc_resume_params_with_bearers(transaction_id, meas_config, sessions) {
             Ok(p) => p,
             Err(e) => {
                 warn!("Cannot build RRCResume params: {e}");
@@ -1672,6 +1681,100 @@ mod tests {
                 .find_suspended(SuspendedIdentity::Full(b))
                 .map(|c| c.previous_ue_id),
             Some(2)
+        );
+    }
+
+    /// #671, TS 38.331 §5.3.5.11 / §5.3.13.4: the RRCResume restates the DRBs
+    /// the UE was told it had before the suspend, beside SRB1, still with
+    /// `fullConfig`, and the resumed context has them again (for the next
+    /// suspend). Before, it named SRB1 only, so a UE that applied it lost every
+    /// DRB.
+    #[test]
+    fn the_rrc_resume_restates_the_suspended_ues_drbs_671() {
+        use nextgsim_rrc::codec::decode_rrc;
+        use nextgsim_rrc::codec::generated::CellGroupConfig;
+        use nextgsim_rrc::procedures::drb_l2_config::DrbRlcMode;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_multi_drb_reconfiguration_params, encode_rrc_reconfiguration, lcid_for_drb,
+            read_drb_specs, DrbIntegrityProtection, DrbSpec,
+        };
+        use nextgsim_rrc::procedures::rrc_resume::decode_rrc_resume;
+
+        let resuming_cell = 0x10u64;
+        let mut conn_mgr = RrcConnectionManager::new();
+        let mut ue_mgr = RrcUeContextManager::new();
+        connected_keyed_ue(&mut conn_mgr, &mut ue_mgr, 1);
+        let setup = encode_rrc_reconfiguration(
+            &build_multi_drb_reconfiguration_params(
+                0,
+                5,
+                &[DrbSpec {
+                    drb_id: 5,
+                    lcid: 8,
+                    qfis: vec![5],
+                    default_drb: true,
+                    sdap_header: true,
+                    integrity_protection: DrbIntegrityProtection::Enabled,
+                }],
+                DrbRlcMode::Acknowledged,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        ue_mgr
+            .try_find_ue_mut(1)
+            .unwrap()
+            .drb_mirror
+            .apply_reconfiguration(&setup, |_| DrbRlcMode::Acknowledged);
+        let i_rnti = suspend(&mut conn_mgr, &mut ue_mgr, 1, resuming_cell);
+        let sec = test_as_security();
+        let mac = compute_resume_mac_i(
+            &sec.k_rrc_int,
+            sec.integrity_alg_id,
+            sec.c_rnti,
+            sec.phys_cell_id,
+            resuming_cell,
+        )
+        .expect("derivation");
+
+        let result = conn_mgr
+            .process_rrc_resume_request(
+                &mut ue_mgr,
+                2,
+                ResumeRequestPresented {
+                    identity: SuspendedIdentity::Full(i_rnti),
+                    resume_mac_i: mac,
+                    cause: 0,
+                    resuming_cell_identity: resuming_cell,
+                },
+                None,
+            )
+            .expect("a resume must be emitted");
+        let decoded = decode_rrc_resume(result.rrc_resume_pdu.data()).expect("an RRCResume");
+        assert!(decoded.full_config);
+        let rbc = decoded.radio_bearer_config.expect("a radioBearerConfig");
+        let specs = read_drb_specs(&rbc, 5);
+        assert_eq!(
+            specs
+                .iter()
+                .map(|s| (s.drb_id, s.qfis.clone()))
+                .collect::<Vec<_>>(),
+            vec![(5, vec![5])],
+            "PSI 5's DRB is restated"
+        );
+        let cgc: CellGroupConfig =
+            decode_rrc(&decoded.master_cell_group.expect("a masterCellGroup")).unwrap();
+        assert_eq!(lcid_for_drb(&cgc, 5), Some(8));
+        assert_eq!(
+            ue_mgr
+                .try_find_ue(2)
+                .expect("resumed")
+                .drb_mirror
+                .sessions()
+                .len(),
+            1,
+            "the resumed context has the DRB again"
         );
     }
 

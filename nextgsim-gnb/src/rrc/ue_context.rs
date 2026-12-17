@@ -212,6 +212,12 @@ pub struct RrcUeContext {
     /// SecurityModeFailure means the UE could not read them, and their NAS PDUs
     /// are passed on in the clear, as for any refused reconfiguration (#627).
     pub(crate) reconfigurations_before_smc_answer: Vec<OctetString>,
+    /// When the protected SecurityModeCommand still waiting for its answer went
+    /// out (#704). `None` when no command is outstanding. A command that is not
+    /// answered with a verified SecurityModeComplete within
+    /// `SECURITY_MODE_ANSWER_GUARD` is a failed AS security activation, as a
+    /// SecurityModeFailure or an unverified Complete is.
+    pub(crate) smc_sent_at: Option<std::time::Instant>,
     /// A re-establishment waiting for its RRCReestablishmentComplete (#414).
     pub pending_reestablishment: Option<PendingReestablishment>,
     /// DL-DCCH messages (plain) held while a secured re-establishment waits
@@ -221,6 +227,9 @@ pub struct RrcUeContext {
     /// between could verify at that UE. Sent once the Complete commits the
     /// keys, or under the current keys when the re-establishment expires.
     pub(crate) held_downlink: Vec<(RrcChannel, OctetString)>,
+    /// The DRBs this gNB told the UE it has (#671): restated in an RRCResume,
+    /// which carries `fullConfig`, so a suspend and resume keeps them.
+    pub drb_mirror: super::drb_mirror::DrbMirror,
 }
 
 impl RrcUeContext {
@@ -245,8 +254,10 @@ impl RrcUeContext {
             smc_complete_verified: false,
             dl_next_integrity_only: false,
             reconfigurations_before_smc_answer: Vec::new(),
+            smc_sent_at: None,
             pending_reestablishment: None,
             held_downlink: Vec::new(),
+            drb_mirror: Default::default(),
         }
     }
 
@@ -269,8 +280,31 @@ impl RrcUeContext {
     pub fn on_as_security_activated(&mut self) {
         self.as_security_active = true;
         self.dl_protection_active = true;
+        self.smc_awaiting_answer = false;
+        self.smc_sent_at = None;
         // The UE verified the command, so it reads what followed it (#700).
         self.reconfigurations_before_smc_answer.clear();
+    }
+
+    /// The initial AS security activation failed (#704): the UE refused the
+    /// SecurityModeCommand, answered it with a Complete that did not verify, or
+    /// did not answer in time. The UE keeps its previous configuration
+    /// (TS 38.331 §5.3.4.4), so downlink protection goes back off, and no answer
+    /// is awaited any more. Returns the reconfigurations sent behind the command,
+    /// which the UE could not read (#700).
+    ///
+    /// `None`, with nothing changed, when there was no activation in progress
+    /// to fail: no protected command outstanding, or AS security already active.
+    /// A second or late answer is then not a second failure.
+    pub fn on_as_security_activation_failed(&mut self) -> Option<Vec<OctetString>> {
+        if self.as_security_active || self.smc_sent_at.is_none() {
+            return None;
+        }
+        self.smc_sent_at = None;
+        self.smc_awaiting_answer = false;
+        self.smc_complete_verified = false;
+        self.dl_protection_active = false;
+        Some(std::mem::take(&mut self.reconfigurations_before_smc_answer))
     }
 
     /// Whether AS security is active for this UE.
@@ -429,14 +463,12 @@ pub struct SuspendedUeContext {
     /// Whether SRB1 was protected (AS security active) when the UE was
     /// suspended: a resume brings that back, on a re-established SRB1 (#285).
     pub srb1_protected: bool,
+    /// The UE's DRBs when it was suspended (#671). The RRCResume still carries
+    /// `fullConfig` (issue #107's decision), and restates these beside SRB1, so
+    /// the UE sets them up again rather than losing them: TS 38.331 §5.3.5.11
+    /// releases every DRB, and NOTE 3 has the DRBs named set up as new.
+    pub drb_mirror: super::drb_mirror::DrbMirror,
 }
-
-// NOTE on what is deliberately NOT stored: the UE's radio bearer configuration.
-// `fresh_rrc_resume_params` gives a resumed UE the SRB1 configuration `RRCSetup`
-// builds with `fullConfig` set, which tells it to discard and rebuild rather than
-// merge a delta (issue #107 recorded that decision). Storing a configuration here
-// would only be worth it to send a delta, and the RRC context does not track DRBs at
-// all -- so the honest thing is to keep sending `fullConfig` and say so.
 
 /// RRC UE context manager
 ///
@@ -568,7 +600,9 @@ impl RrcUeContextManager {
         ran_notification_area: Option<RanNotificationArea>,
         t380_minutes: Option<u16>,
     ) -> Option<&SuspendedUeContext> {
-        let srb1_protected = self.contexts.get(&ue_id)?.as_security_active();
+        let ctx = self.contexts.get(&ue_id)?;
+        let srb1_protected = ctx.as_security_active();
+        let drb_mirror = ctx.drb_mirror.clone();
         // Removed from the active map, not merely flagged: the UE is no longer
         // reachable by `ue_id`, and leaving it there would let a downlink send path
         // address a UE that is not listening.
@@ -582,6 +616,7 @@ impl RrcUeContextManager {
                 ran_notification_area,
                 t380_minutes,
                 srb1_protected,
+                drb_mirror,
             },
         );
         self.suspended.get(&full_i_rnti)

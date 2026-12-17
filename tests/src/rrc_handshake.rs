@@ -362,6 +362,10 @@ struct Nea2Pair {
 /// AS security with NEA2/NIA2 through the real handlers of both ends, then an RLF
 /// and a re-establishment, up to the UE receiving the gNB's RRCReestablishment.
 /// The gNB's AS context holds NCC `gnb_ncc`.
+///
+/// Callers `Box::pin` it, as [`nea2_command_sent`]: with the RRCSetup fallback
+/// and the bearer configuration of #669/#626/#671 the UE task's futures grew, and
+/// unboxed it overflowed a test thread's 2 MiB stack in the `sdap-dataplane` build.
 async fn nea2_up_to_the_reestablishment(gnb_ncc: u8) -> Nea2Pair {
     use nextgsim_ue::tasks::RlfCause;
     let Nea2Pair {
@@ -371,7 +375,7 @@ async fn nea2_up_to_the_reestablishment(gnb_ncc: u8) -> Nea2Pair {
         mut ue_rls_rx,
         gnb_ngap_rx,
         mut gnb_rls_rx,
-    } = nea2_secured(gnb_ncc, None).await;
+    } = Box::pin(nea2_secured(gnb_ncc, None)).await;
 
     // Radio link failure, then re-establishment on the same cell.
     ue.handle_radio_link_failure(RlfCause::RadioLinkQualityLost)
@@ -502,7 +506,8 @@ async fn nea2_command_sent(
 /// AS security with NEA2/NIA2 through the real handlers of both ends, up to the
 /// gNB having the UE's SecurityModeComplete. The gNB's AS context holds NCC
 /// `gnb_ncc` and `gnb_kgnb` (default [`KGNB`]); the UE is given `KAMF`, the root
-/// of its NH chain (#325).
+/// of its NH chain (#325). Callers `Box::pin` it (see
+/// [`nea2_up_to_the_reestablishment`]).
 async fn nea2_secured(gnb_ncc: u8, gnb_kgnb: Option<[u8; 32]>) -> Nea2Pair {
     let (
         Nea2Pair {
@@ -580,7 +585,7 @@ async fn nea2_security_and_re_establishment_agree_end_to_end() {
         mut ue_rls_rx,
         mut gnb_ngap_rx,
         mut gnb_rls_rx,
-    } = nea2_up_to_the_reestablishment(0).await;
+    } = Box::pin(nea2_up_to_the_reestablishment(0)).await;
     let accept = vec![0x7E, 0x02, 0x11, 0x22, 0x33, 0x44];
     let (ch, reest_complete) = next_ue_uplink_rrc(&mut ue_rls_rx);
     assert_eq!(
@@ -645,7 +650,7 @@ async fn nea2_security_and_re_establishment_agree_end_to_end() {
 async fn a_re_establishment_with_another_ncc_is_refused() {
     let Nea2Pair {
         ue, mut ue_rls_rx, ..
-    } = nea2_up_to_the_reestablishment(1).await;
+    } = Box::pin(nea2_up_to_the_reestablishment(1)).await;
     let mut completed = false;
     while let Ok(msg) = ue_rls_rx.try_recv() {
         if let UeTaskMessage::Message(UeRlsMessage::RrcPduDelivery { channel, .. }) = msg {
@@ -749,7 +754,7 @@ async fn a_re_establishment_with_a_new_ncc_completes_on_the_vertical_key() {
         mut ue_rls_rx,
         mut gnb_rls_rx,
         ..
-    } = nea2_secured(1, None).await;
+    } = Box::pin(nea2_secured(1, None)).await;
     // The gNB now holds {NH(1), NCC 1}, as after a Path Switch or Handover Request
     gnb.handle_as_security_for_reestablishment(
         UE_ID,
@@ -832,7 +837,7 @@ async fn an_n2_handover_under_as_security_agrees_end_to_end() {
         mut ue_rls_rx,
         mut gnb_rls_rx,
         ..
-    } = nea2_secured(0, None).await;
+    } = Box::pin(nea2_secured(0, None)).await;
     while gnb_rls_rx.try_recv().is_ok() {}
 
     // The target gNB, its cell audible to the UE with its SIB1
@@ -969,7 +974,7 @@ async fn a_re_establishment_commits_the_nh_chain_for_the_next_handover() {
         mut ue_rls_rx,
         mut gnb_rls_rx,
         ..
-    } = nea2_secured(3, None).await;
+    } = Box::pin(nea2_secured(3, None)).await;
     gnb.handle_as_security_for_reestablishment(
         UE_ID,
         ReestablishmentSecurity {

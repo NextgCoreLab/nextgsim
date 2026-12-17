@@ -1748,6 +1748,22 @@ impl NgapTask {
     /// session without passing its NAS-PDU (TS 38.413 §8.2.1.2: the NG-RAN node
     /// "shall not send to the UE the PDU Session NAS PDUs associated to the failed
     /// PDU sessions").
+    /// The DRB set PDU session `psi` gets on this gNB. With `sdap-dataplane`
+    /// the QFI→DRB policy decides it (issue #44); without, it is the single
+    /// bearer keyed by PSI that the pre-SDAP path has always sent, byte for
+    /// byte. One place for the session setup and the handover-in (#626).
+    fn session_drb_layout(
+        &self,
+        psi: u8,
+        accepted_flows: &[(u8, Option<u16>)],
+        integrity_protection: DrbIntegrityProtection,
+    ) -> Vec<DrbSpec> {
+        // One DRB per PDU session; DRB identity 1..=32, DTCH LCID above the SRBs.
+        let drb_id = Self::drb_identity_for(psi);
+        let lcid = (3 + drb_id).min(32);
+        self.drb_specs_for(psi, accepted_flows, drb_id, lcid, integrity_protection)
+    }
+
     async fn establish_drb(
         &mut self,
         ue_id: i32,
@@ -1767,9 +1783,6 @@ impl NgapTask {
             );
         }
         let qfis: Vec<u8> = accepted_flows.iter().map(|(qfi, _)| *qfi).collect();
-        // One DRB per PDU session; DRB identity 1..=32, DTCH LCID above the SRBs.
-        let drb_id = Self::drb_identity_for(psi);
-        let lcid = (3 + drb_id).min(32);
         // Wave-6 C4-final: allocate the RRCReconfiguration tid from THIS UE's
         // per-context allocator (TS 38.331 §5.3.5 / §6.3.2). Pinned to 0 on the
         // wire while C5_TYPED_DCCH_DISPATCH is off (a non-zero tid shuffles the
@@ -1792,10 +1805,7 @@ impl NgapTask {
         // this message still goes out. See `rrc::meas::a3_meas_config_params`.
         let meas_config = a3_meas_config_params(&self.task_base.config);
 
-        // The DRB set this session gets. With `sdap-dataplane` the QFI→DRB policy
-        // decides it (issue #44); without, it is the single bearer keyed by PSI that
-        // the pre-SDAP path has always sent, byte for byte.
-        let specs = self.drb_specs_for(psi, accepted_flows, drb_id, lcid, integrity_protection);
+        let specs = self.session_drb_layout(psi, accepted_flows, integrity_protection);
         // The RLC mode the RLS task's entities for this session run, which the
         // message's `rlc-Config` must state (issue #616).
         let rlc_mode = drb_rlc_mode(&self.task_base.config, psi);
@@ -3772,6 +3782,14 @@ impl NgapTask {
                 UeReleaseRequestCause::TngrelocOverallExpiry => {
                     NgSetupFailureCause::RadioNetwork(RadioNetworkCause::TngrelocOverallExpiry)
                 }
+                // TS 38.413 §9.3.1.2 "Failure in the radio interface procedure":
+                // "Radio interface procedure has failed", here the AS security
+                // mode command procedure (TS 38.331 §5.3.4, #704).
+                UeReleaseRequestCause::AsSecurityActivationFailure => {
+                    NgSetupFailureCause::RadioNetwork(
+                        RadioNetworkCause::FailureInRadioInterfaceProcedure,
+                    )
+                }
             };
 
             // TS 23.502 §4.2.6 step 1 / TS 38.413 §9.2.2.4: list the UE's PDU
@@ -5603,6 +5621,7 @@ impl NgapTask {
                         ue_id,
                         c_rnti: handover_c_rnti(ue_id),
                         security: self.handover_arrival_security(ue_id, ho_ncc),
+                        drbs: self.handover_bearer_sessions(ue_id),
                     })
                     .await
                 {
@@ -5723,10 +5742,31 @@ impl NgapTask {
         }
 
         let accepted_qfis: Vec<u8> = request.qos_flows.iter().map(|f| f.qfi).collect();
-        // A handover request carries no PDU Session NAS-PDU to ride it.
-        let _ = self
-            .key_and_establish_drb(ue_id, psi, &accepted_flows, decision, None)
-            .await;
+        // The session's DRBs on this cell are stated to the UE in the handover
+        // command (`build_target_to_source_container`, #626), the message that
+        // reaches it, so they are keyed and recorded here and nothing is sent.
+        // An RRCReconfiguration establishing them went to the RRC task here
+        // before, for a UE that had not arrived: refused under AS security, sent
+        // nowhere otherwise.
+        self.install_drb_security(ue_id, psi, decision).await;
+        let specs = self.session_drb_layout(
+            psi,
+            &accepted_flows,
+            if decision.integrity {
+                DrbIntegrityProtection::Enabled
+            } else {
+                DrbIntegrityProtection::Disabled
+            },
+        );
+        if let Some(session) = self
+            .ue_contexts
+            .get_mut(&ue_id)
+            .and_then(|c| c.pdu_sessions.get_mut(&psi))
+        {
+            // What the command states and a release of the session releases (#605).
+            session.drbs = specs.iter().map(|s| (s.drb_id, s.lcid)).collect();
+            session.drb_specs = specs;
+        }
 
         let transfer = match encode_handover_ack_transfer(&HandoverAckTransferParams {
             dl_tunnel: GtpTunnelInfo {
@@ -5945,34 +5985,73 @@ impl NgapTask {
         }
     }
 
+    /// The DRBs of every session admitted on a handover-in, in PSI order, as
+    /// the handover command states them (#626) and the RRC task's DRB mirror
+    /// starts from them (#671).
+    fn handover_bearer_sessions(
+        &self,
+        ue_id: i32,
+    ) -> Vec<nextgsim_rrc::procedures::rrc_reconfiguration::HandoverBearerSession> {
+        let mut sessions: Vec<_> = self
+            .ue_contexts
+            .get(&ue_id)
+            .map(|c| {
+                c.pdu_sessions
+                    .values()
+                    .filter(|s| !s.drb_specs.is_empty())
+                    .map(
+                        |s| nextgsim_rrc::procedures::rrc_reconfiguration::HandoverBearerSession {
+                            pdu_session_id: s.psi,
+                            specs: s.drb_specs.clone(),
+                            rlc_mode: drb_rlc_mode(&self.task_base.config, s.psi),
+                        },
+                    )
+                    .collect()
+            })
+            .unwrap_or_default();
+        sessions.sort_by_key(|s| s.pdu_session_id);
+        sessions
+    }
+
     /// The Target-to-Source transparent container for a handover-in (#324): an
     /// RRC HandoverCommand wrapping the RRCReconfiguration with
     /// reconfigurationWithSync for this cell.
     ///
     /// The masterKeyUpdate carries the NCC of the AMF's {NH, NCC}, from which
     /// `adopt_handover_security_context` derived this side's KgNB*.
+    ///
+    /// The `radioBearerConfig` states the DRBs of every session this target
+    /// admitted, with their RLC bearers in the `masterCellGroup` (#626). With
+    /// `fullConfig` the UE releases its DRBs and sets these up (TS 38.331
+    /// §5.3.5.11), so it runs the target's bearer layout. Before, the command
+    /// carried none and the DRB setup was sent to the RRC task before the UE
+    /// arrived, where it could not reach it.
     fn build_target_to_source_container(&self, ue_id: i32, ncc: u8) -> Option<Vec<u8>> {
         use nextgsim_rrc::procedures::handover_preparation::encode_rrc_handover_command;
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
-            encode_handover_command, HandoverCommandParams, MasterKeyUpdateParams,
+            encode_handover_command_with_bearers, HandoverCommandParams, MasterKeyUpdateParams,
         };
-        let reconfiguration = encode_handover_command(&HandoverCommandParams {
-            rrc_transaction_id: 0,
-            target_phys_cell_id: phys_cell_id_from_nci(self.task_base.config.nci),
-            // The C-RNTI the UE uses on this cell; the arriving UE presents it
-            // and the RRC task binds the arrival on it (#355 review).
-            new_ue_identity: handover_c_rnti(ue_id),
-            t304_ms: 1000,
-            full_config: true,
-            // keySetChangeIndicator is false: "the new K_(gNB) key is obtained
-            // from the current K_(gNB) key or from the NH" (TS 38.331 §6.2.2), here
-            // the AMF's NH. nextHopChainingCount is that NH's NCC, which the UE
-            // advances its own NH chain to (TS 33.501 §6.9.2.3.3; TS 38.331 §5.3.5.7).
-            master_key_update: Some(MasterKeyUpdateParams {
-                key_set_change_indicator: false,
-                next_hop_chaining_count: ncc,
-            }),
-        })
+        let sessions = self.handover_bearer_sessions(ue_id);
+        let reconfiguration = encode_handover_command_with_bearers(
+            &HandoverCommandParams {
+                rrc_transaction_id: 0,
+                target_phys_cell_id: phys_cell_id_from_nci(self.task_base.config.nci),
+                // The C-RNTI the UE uses on this cell; the arriving UE presents it
+                // and the RRC task binds the arrival on it (#355 review).
+                new_ue_identity: handover_c_rnti(ue_id),
+                t304_ms: 1000,
+                full_config: true,
+                // keySetChangeIndicator is false: "the new K_(gNB) key is obtained
+                // from the current K_(gNB) key or from the NH" (TS 38.331 §6.2.2), here
+                // the AMF's NH. nextHopChainingCount is that NH's NCC, which the UE
+                // advances its own NH chain to (TS 33.501 §6.9.2.3.3; TS 38.331 §5.3.5.7).
+                master_key_update: Some(MasterKeyUpdateParams {
+                    key_set_change_indicator: false,
+                    next_hop_chaining_count: ncc,
+                }),
+            },
+            &sessions,
+        )
         .map_err(|e| error!("UE[{ue_id}]: RRCReconfiguration for the handover command: {e}"))
         .ok()?;
         let command = encode_rrc_handover_command(&reconfiguration)
@@ -10247,6 +10326,117 @@ pub(crate) mod tests {
         );
     }
 
+    /// #626, TS 38.331 §5.3.5.11 / §5.3.5.6.5: the handover command the target
+    /// builds states the DRBs of every session it admitted, with their RLC
+    /// bearers, as the target recorded them; and no RRCReconfiguration
+    /// establishing them goes to the RRC task before the UE has arrived. Before,
+    /// the command carried no `radioBearerConfig` and one such reconfiguration
+    /// per session went to the RRC task, which could not deliver it.
+    #[tokio::test]
+    async fn the_handover_command_states_the_targets_drbs_626() {
+        use nextgsim_ngap::procedures::handover::{
+            decode_target_to_source_container, parse_handover_request_acknowledge,
+        };
+        use nextgsim_rrc::codec::decode_rrc;
+        use nextgsim_rrc::codec::generated::{CellGroupConfig, RadioBearerConfig};
+        use nextgsim_rrc::procedures::handover_preparation::decode_rrc_handover_command;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            decode_handover_command, decode_rrc_reconfiguration, lcid_for_drb, read_drb_specs,
+        };
+
+        let (mut task, mut rrc_rx, _gtp_rx, mut sctp_rx) = task_with_sctp(1).await;
+        let pdu = handover_request(
+            &[5, 6],
+            Some(HandoverSecurityContext {
+                next_hop_chaining_count: 2,
+                next_hop_nh: [0xA5; 32],
+            }),
+        );
+        let ho_req = nextgsim_ngap::procedures::handover::parse_handover_request(&pdu)
+            .expect("parse the request");
+        task.handle_handover_request(1, 8, ho_req).await;
+
+        let ack = drain_sctp(&mut sctp_rx)
+            .iter()
+            .find_map(|bytes| {
+                nextgsim_ngap::codec::decode_ngap_pdu(bytes)
+                    .ok()
+                    .and_then(|pdu| parse_handover_request_acknowledge(&pdu).ok())
+            })
+            .expect("a Handover Request Acknowledge must be sent");
+        let reconfiguration = decode_rrc_handover_command(
+            &decode_target_to_source_container(&ack.target_to_source_transparent_container)
+                .expect("container"),
+        )
+        .expect("an RRC HandoverCommand")
+        .expect("its handoverCommandMessage");
+        assert!(
+            decode_handover_command(&reconfiguration).is_some(),
+            "still a reconfigurationWithSync"
+        );
+        let data = decode_rrc_reconfiguration(&reconfiguration).expect("decode");
+        let rbc: RadioBearerConfig =
+            decode_rrc(&data.radio_bearer_config.expect("a radioBearerConfig")).expect("rbc");
+        let cgc: CellGroupConfig =
+            decode_rrc(&data.master_cell_group.expect("a masterCellGroup")).expect("cgc");
+
+        let ue_id = task
+            .ue_contexts
+            .values()
+            .find(|c| c.pdu_sessions.contains_key(&5))
+            .map(|c| c.ue_id)
+            .expect("the admitted context");
+        for psi in [5u8, 6] {
+            let recorded = task.ue_contexts[&ue_id].pdu_sessions[&psi]
+                .drb_specs
+                .clone();
+            assert!(!recorded.is_empty(), "PSI {psi}'s DRBs are recorded");
+            let stated = read_drb_specs(&rbc, psi);
+            assert_eq!(
+                stated
+                    .iter()
+                    .map(|s| (s.drb_id, &s.qfis))
+                    .collect::<Vec<_>>(),
+                recorded
+                    .iter()
+                    .map(|s| (s.drb_id, &s.qfis))
+                    .collect::<Vec<_>>(),
+                "PSI {psi}"
+            );
+            for spec in &recorded {
+                assert_eq!(lcid_for_drb(&cgc, spec.drb_id), Some(spec.lcid));
+            }
+        }
+        let mut armed_drbs = None;
+        while let Ok(msg) = rrc_rx.try_recv() {
+            assert!(
+                !matches!(
+                    msg,
+                    TaskMessage::Message(RrcMessage::RrcReconfiguration { .. })
+                ),
+                "no DRB setup is sent before the UE arrives"
+            );
+            if let TaskMessage::Message(RrcMessage::ExpectHandoverArrival { drbs, .. }) = msg {
+                armed_drbs = Some(drbs);
+            }
+        }
+        // #671: the RRC task learns the same layout, for a later resume to restate.
+        let armed_drbs = armed_drbs.expect("the arrival is armed");
+        assert_eq!(
+            armed_drbs
+                .iter()
+                .map(|s| (s.pdu_session_id, s.specs.clone()))
+                .collect::<Vec<_>>(),
+            [5u8, 6]
+                .iter()
+                .map(|psi| (
+                    *psi,
+                    task.ue_contexts[&ue_id].pdu_sessions[psi].drb_specs.clone()
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
     /// #355 review, TS 38.413 §9.2.3.4 / §10.3.5: the Security Context IE is
     /// mandatory with criticality reject. A HANDOVER REQUEST without it is
     /// answered with HANDOVER FAILURE (abstract-syntax-error-reject) and admits
@@ -10642,6 +10832,7 @@ pub(crate) mod tests {
                 ue_id,
                 c_rnti,
                 security,
+                ..
             }) = msg
             {
                 armed = Some((ue_id, c_rnti, security));
@@ -16681,6 +16872,40 @@ pub(crate) mod tests {
             matches!(
                 req.cause,
                 NgSetupFailureCause::RadioNetwork(RadioNetworkCause::UserInactivity)
+            ),
+            "{:?}",
+            req.cause
+        );
+    }
+
+    /// #704, TS 38.413 §8.3.2 / §9.3.1.2: a release asked for because the
+    /// initial AS security activation failed carries cause radioNetwork
+    /// "failure in the radio interface procedure" on the wire.
+    #[tokio::test]
+    async fn a_failed_as_security_activation_asks_for_release_with_its_cause_704() {
+        use nextgsim_ngap::procedures::ue_context_release::parse_ue_context_release_request;
+        let (mut task, mut sctp_rx, _) = seed_task_with_ue().await;
+        task.ue_contexts.get_mut(&10).expect("ue").amf_ue_ngap_id = Some(7777);
+        task.handle_ue_context_release_request(
+            10,
+            UeReleaseRequestCause::AsSecurityActivationFailure,
+        )
+        .await;
+        let sent = drain_sctp(&mut sctp_rx);
+        let req = sent
+            .iter()
+            .find_map(|b| {
+                decode_ngap_pdu(b)
+                    .ok()
+                    .and_then(|p| parse_ue_context_release_request(&p).ok())
+            })
+            .expect("a UE Context Release Request");
+        assert!(
+            matches!(
+                req.cause,
+                NgSetupFailureCause::RadioNetwork(
+                    RadioNetworkCause::FailureInRadioInterfaceProcedure
+                )
             ),
             "{:?}",
             req.cause

@@ -838,6 +838,7 @@ impl UeApp {
                         }
                         NasMessage::RrcConnectionSetup
                         | NasMessage::RrcConnectionResumed
+                        | NasMessage::RrcConnectionFallback
                         | NasMessage::RrcConnectionSuspended
                         | NasMessage::RadioLinkFailure
                         | NasMessage::RrcConnectionRelease => {
@@ -846,7 +847,9 @@ impl UeApp {
                             // link failure and a suspend can start a registration
                             // that waited for the connection to go (TS 24.501
                             // §5.5.2.3.2, #265); a suspend keeps the secure
-                            // exchange for the resume (§5.3.1.4, #603).
+                            // exchange for the resume (§5.3.1.4, #603); a
+                            // fallback enters 5GMM-IDLE and sends the message
+                            // the RRCSetupComplete carries (§5.3.1.2, #669).
                             if let Some(event) = msg.rrc_connection_event() {
                                 let outs = orch.on_rrc_connection_event(event);
                                 process_mm_outputs(

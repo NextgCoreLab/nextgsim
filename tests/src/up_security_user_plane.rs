@@ -204,6 +204,7 @@ async fn key_both_ends(h: &Harness, ue_id: i32, integrity_alg_id: Option<u8>) {
             // The session's default DRB, which is the bearer the UE's uplink rides:
             // it has no per-packet classifier to pick another with.
             default_drb: true,
+            released_qfis: Vec::new(),
         })
         .await
         .expect("UE RLS task alive");

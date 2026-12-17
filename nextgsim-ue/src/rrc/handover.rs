@@ -21,7 +21,9 @@
 //! # Reference
 //! - 3GPP TS 38.331: NR; RRC protocol specification, Section 5.3.5
 
-use nextgsim_rrc::procedures::rrc_reconfiguration::decode_handover_command;
+use nextgsim_rrc::procedures::rrc_reconfiguration::{
+    decode_handover_command, decode_rrc_reconfiguration,
+};
 use std::time::{Duration, Instant};
 
 /// Handover states
@@ -105,6 +107,12 @@ pub struct HandoverCommand {
     /// `parse_daps_reconfiguration` always passed it through, which is why the non-DAPS
     /// path was the one that lost it.
     pub t304_ms: u16,
+    /// The whole `RRCReconfiguration`, when it carried a `radioBearerConfig`
+    /// (nextgsim #626): the DRBs the UE runs on the target. Applied when the
+    /// handover completes (TS 38.331 §5.3.5.3, §5.3.5.6, §5.3.5.11), so a T304
+    /// expiry has no bearer configuration to revert. `None` keeps the UE's DRBs
+    /// as they are, which is what a command naming no radio bearer did before.
+    pub bearer_reconfiguration: Option<Vec<u8>>,
 }
 
 /// What a `masterKeyUpdate` tells the UE to do (TS 38.331 §5.3.5.7,
@@ -178,6 +186,14 @@ impl HandoverManager {
     /// Get the source cell ID
     pub fn source_cell_id(&self) -> Option<i32> {
         self.source_cell_id
+    }
+
+    /// The `RRCReconfiguration` of the handover in progress, when it states radio
+    /// bearers (#626), see [`HandoverCommand::bearer_reconfiguration`].
+    pub fn bearer_reconfiguration(&self) -> Option<&[u8]> {
+        self.command
+            .as_ref()
+            .and_then(|c| c.bearer_reconfiguration.as_deref())
     }
 
     /// The RRC transaction identifier of the handover in progress.
@@ -390,6 +406,12 @@ pub fn parse_handover_command(pdu: &[u8]) -> Option<HandoverCommand> {
         // Was dropped here. `decode_handover_command` has always produced it — see the
         // field's own doc for what running on the wrong T304 cost.
         t304_ms: decoded.t304_ms,
+        // #626: kept whole, for the completion to apply with the same functions an
+        // ordinary reconfiguration's radio bearers go through.
+        bearer_reconfiguration: decode_rrc_reconfiguration(pdu)
+            .ok()
+            .filter(|data| data.radio_bearer_config.is_some())
+            .map(|_| pdu.to_vec()),
     })
 }
 
@@ -428,6 +450,7 @@ mod tests {
             full_config: false,
             transaction_id: 1,
             t304_ms: 1000,
+            bearer_reconfiguration: None,
         };
 
         manager.start_handover(1, command);
