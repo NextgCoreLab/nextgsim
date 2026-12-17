@@ -21,6 +21,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - nr-ue writes a policy rule (priority 20039) and a route table (`0x4E470000` + the interface index)
   per PDU session into its network namespace unless `-r` / `--no-routing-config` is given (since
   #650). Where policy routing is unsupported (not Linux) it says so at debug level only. #659
+- An RLC AM transmitter polls per TS 38.322 §5.3.3: every `pollPDU` new PDUs, every `pollByte`
+  new data bytes, and on the PDU that empties its buffers. Before, it polled on the last PDU of
+  every SDU. t-PollRetransmit stops only on a STATUS report that covers `POLL_SN`. It counts
+  `RETX_COUNT` per SDU and indicates `maxRetxThreshold` to upper layers (§5.3.2). The defaults
+  (`p4`, `kB1`, `t32`) are the values the gNB's DRB `RLC-Config` states, and `RlcAmConfig`
+  carries configured ones. #680
 
 ## [0.2.0] — 2026-12-10
 

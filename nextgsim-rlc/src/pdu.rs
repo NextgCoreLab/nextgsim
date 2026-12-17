@@ -5,7 +5,7 @@ use crate::error::RlcError;
 // ── Segmentation Info ────────────────────────────────────────────────────────
 
 /// SI (Segmentation Info) field — 2-bit field present in every UM/AM PDU
-/// header (TS 38.322 §6.2.3.3, Table 6.2.3.3-1 / §6.2.3.5).
+/// header (TS 38.322 §6.2.3.4, Table 6.2.3.4-1).
 ///
 /// Encodes whether the payload is a complete SDU or a segment thereof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ impl SegmentationInfo {
 
 // ── UM PDU ────────────────────────────────────────────────────────────────────
 
-/// RLC UM PDU — TS 38.322 §6.2.3.3
+/// RLC UM PDU — TS 38.322 §6.2.2.3
 ///
 /// Wire layout (6-bit SN):
 /// ```text
@@ -269,7 +269,7 @@ impl RlcUmPdu {
 
 // ── AM PDU ────────────────────────────────────────────────────────────────────
 
-/// RLC AM Data PDU — TS 38.322 §6.2.3.5
+/// RLC AM Data PDU — TS 38.322 §6.2.2.4
 ///
 /// Wire layout (12-bit SN):
 /// ```text

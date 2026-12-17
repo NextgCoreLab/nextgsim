@@ -51,8 +51,8 @@ pub mod pdu;
 pub mod srap;
 
 pub use entity::{
-    RlcEntity, RlcSegment, DEFAULT_T_POLL_RETRANSMIT, DEFAULT_T_REASSEMBLY,
-    DEFAULT_T_STATUS_PROHIBIT,
+    RlcAmConfig, RlcEntity, RlcSegment, DEFAULT_MAX_RETX_THRESHOLD, DEFAULT_POLL_BYTE,
+    DEFAULT_POLL_PDU, DEFAULT_T_POLL_RETRANSMIT, DEFAULT_T_REASSEMBLY, DEFAULT_T_STATUS_PROHIBIT,
 };
 pub use error::RlcError;
 pub use pdu::{RlcAmPdu, RlcStatusNack, RlcStatusPdu, RlcUmPdu, SegmentationInfo};
@@ -77,9 +77,9 @@ pub enum RlcMode {
 pub enum SnSize {
     /// 6-bit SN (UM only — TS 38.322 §6.2.3.3)
     Sn6,
-    /// 12-bit SN (UM or AM — TS 38.322 §6.2.3.3 / §6.2.3.5)
+    /// 12-bit SN (UM or AM — TS 38.322 §6.2.3.3)
     Sn12,
-    /// 18-bit SN (AM only — TS 38.322 §6.2.3.5)
+    /// 18-bit SN (AM only — TS 38.322 §6.2.3.3)
     Sn18,
 }
 

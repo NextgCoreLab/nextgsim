@@ -4,6 +4,7 @@
 //! The same entity handles both the transmit and receive sides.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroU8};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, trace, warn};
@@ -32,6 +33,69 @@ pub const DEFAULT_T_POLL_RETRANSMIT: Duration = Duration::from_millis(45);
 /// Bounds how often the receiver may answer with a STATUS report, so a bearer
 /// losing many PDUs does not answer every poll with its own control PDU.
 pub const DEFAULT_T_STATUS_PROHIBIT: Duration = Duration::from_millis(10);
+
+/// Default `pollPDU` (TS 38.331 `PollPDU`, `p4`): a poll at least every 4 new
+/// AMD PDUs (TS 38.322 §5.3.3.2).
+///
+/// `p4`, `kB1` and `t32` are what the gNB's DRB `RLC-Config` states (nextgsim-rrc
+/// `drb_l2_config`), so an entity that is not given a configuration behaves as the
+/// one that was advertised.
+pub const DEFAULT_POLL_PDU: Option<NonZeroU32> = NonZeroU32::new(4);
+
+/// Default `pollByte` (TS 38.331 `PollByte`, `kB1`), in bytes: a poll at least
+/// every 1000 new data bytes (TS 38.322 §5.3.3.2). A TS 38.331 kByte is taken
+/// as 1000 bytes. See [`DEFAULT_POLL_PDU`].
+pub const DEFAULT_POLL_BYTE: Option<NonZeroU64> = NonZeroU64::new(1000);
+
+/// Default `maxRetxThreshold` (TS 38.331 `UL-AM-RLC`, `t32`): the RETX_COUNT at
+/// which the AM transmitter indicates to upper layers that max retransmission
+/// has been reached (TS 38.322 §5.3.2). See [`DEFAULT_POLL_PDU`].
+pub const DEFAULT_MAX_RETX_THRESHOLD: NonZeroU8 = match NonZeroU8::new(32) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+
+/// The AM parameters RRC configures for one RLC entity (TS 38.331 `RLC-Config`,
+/// TS 38.322 §7.3 timers and §7.4 configurable parameters).
+///
+/// Apply with [`RlcEntity::apply_am_config`]; read back with
+/// [`RlcEntity::am_config`]. The field names are TS 38.331's. In `RLC-Config`
+/// the transmitting side's parameters (`t_poll_retransmit`, `poll_pdu`,
+/// `poll_byte`, `max_retx_threshold`) are in `UL-AM-RLC` for the UE, and the
+/// receiving side's (`t_reassembly`, `t_status_prohibit`) in `DL-AM-RLC`; the
+/// gNB's own entity takes the mirror image. Values are in the units the entity
+/// uses: a duration for a timer, PDUs for `poll_pdu`, bytes for `poll_byte`
+/// (TS 38.331 `kB25` is 25 000), and `None` for TS 38.331 `infinity` or an
+/// absent timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RlcAmConfig {
+    /// `t-PollRetransmit` (TS 38.322 §5.3.3); `None` disables it.
+    pub t_poll_retransmit: Option<Duration>,
+    /// `pollPDU` (TS 38.322 §5.3.3.2); `None` is `infinity`.
+    pub poll_pdu: Option<NonZeroU32>,
+    /// `pollByte` in bytes (TS 38.322 §5.3.3.2); `None` is `infinity`.
+    pub poll_byte: Option<NonZeroU64>,
+    /// `maxRetxThreshold` (TS 38.322 §5.3.2): `t1` is 1, ..., `t32` is 32.
+    pub max_retx_threshold: NonZeroU8,
+    /// `t-Reassembly` (TS 38.322 §5.2.3.2); `None` disables it.
+    pub t_reassembly: Option<Duration>,
+    /// `t-StatusProhibit` (TS 38.322 §5.3.4); `None` disables it.
+    pub t_status_prohibit: Option<Duration>,
+}
+
+impl Default for RlcAmConfig {
+    /// The entity's defaults: the `DEFAULT_*` constants of this module.
+    fn default() -> Self {
+        Self {
+            t_poll_retransmit: Some(DEFAULT_T_POLL_RETRANSMIT),
+            poll_pdu: DEFAULT_POLL_PDU,
+            poll_byte: DEFAULT_POLL_BYTE,
+            max_retx_threshold: DEFAULT_MAX_RETX_THRESHOLD,
+            t_reassembly: Some(DEFAULT_T_REASSEMBLY),
+            t_status_prohibit: Some(DEFAULT_T_STATUS_PROHIBIT),
+        }
+    }
+}
 
 // ── Reassembly bookkeeping ───────────────────────────────────────────────────
 
@@ -160,6 +224,29 @@ pub struct RlcEntity {
     t_status_prohibit: Option<Duration>,
     /// Deadline of a running `t-StatusProhibit`
     t_status_prohibit_deadline: Option<Instant>,
+    /// `pollPDU` (TS 38.331); `None` is `infinity`
+    poll_pdu: Option<NonZeroU32>,
+    /// `pollByte` in bytes (TS 38.331); `None` is `infinity`
+    poll_byte: Option<NonZeroU64>,
+    /// `maxRetxThreshold` (TS 38.331)
+    max_retx_threshold: NonZeroU8,
+    /// `PDU_WITHOUT_POLL` (TS 38.322 §7.1): new AMD PDUs sent since the last poll
+    am_pdu_without_poll: u32,
+    /// `BYTE_WITHOUT_POLL` (TS 38.322 §7.1): new data bytes sent since the last poll
+    am_byte_without_poll: u64,
+    /// `POLL_SN` (TS 38.322 §7.1): the highest SN submitted when the last poll was
+    am_poll_sn: u32,
+    /// The highest SN submitted to lower layer, `None` before the first
+    am_tx_highest_sn: Option<u32>,
+    /// A `t-PollRetransmit` expiry asked for a poll in the next AMD PDU
+    /// (TS 38.322 §5.3.3.4) and none has been sent yet
+    am_poll_pending: bool,
+    /// `RETX_COUNT` per SN considered for retransmission at least once
+    /// (TS 38.322 §5.3.2); removed when the SN is acknowledged
+    am_retx_count: BTreeMap<u32, u32>,
+    /// SNs whose `RETX_COUNT` reached `maxRetxThreshold`, not yet taken by
+    /// upper layers ([`RlcEntity::take_max_retx_reached`])
+    am_max_retx_reached: VecDeque<u32>,
 
     // ── RX side ───────────────────────────────────────────────────────────────
     /// Reassembly state per SN: `BTreeMap<sn, Reassembly>`
@@ -198,7 +285,7 @@ impl RlcEntity {
                 panic!("18-bit SN is not valid for UM mode (TS 38.322 §6.2.3.3)");
             }
             (RlcMode::AcknowledgedMode, SnSize::Sn6) => {
-                panic!("6-bit SN is not valid for AM mode (TS 38.322 §6.2.3.5)");
+                panic!("6-bit SN is not valid for AM mode (TS 38.322 §6.2.3.3)");
             }
             _ => {}
         }
@@ -222,6 +309,16 @@ impl RlcEntity {
             t_poll_retransmit_deadline: None,
             t_status_prohibit: Some(DEFAULT_T_STATUS_PROHIBIT),
             t_status_prohibit_deadline: None,
+            poll_pdu: DEFAULT_POLL_PDU,
+            poll_byte: DEFAULT_POLL_BYTE,
+            max_retx_threshold: DEFAULT_MAX_RETX_THRESHOLD,
+            am_pdu_without_poll: 0,
+            am_byte_without_poll: 0,
+            am_poll_sn: 0,
+            am_tx_highest_sn: None,
+            am_poll_pending: false,
+            am_retx_count: BTreeMap::new(),
+            am_max_retx_reached: VecDeque::new(),
             rx_reassembly: BTreeMap::new(),
             rx_ready: VecDeque::new(),
             rx_next_reassembly: 0,
@@ -745,12 +842,18 @@ impl RlcEntity {
                 );
                 break;
             }
-            let pdu = orig.clone();
+            let mut pdu = orig.clone();
             self.am_retx_queue.pop_front();
-            debug!(sn = retx_sn, "RLC AM retransmitting PDU");
-            // A retransmission carries a poll (§5.3.3.2), so the sender learns
-            // whether this copy arrived.
-            self.am_start_poll_retransmit();
+            // TS 38.322 §5.3.2: the P field of the new AMD PDU is set per §5.3.3.
+            // A retransmission adds no new bytes, so the counters do not move
+            // (§5.3.3.2, first paragraph); it carries a poll when it empties the
+            // buffers or a t-PollRetransmit expiry asked for one (§5.3.3.4).
+            let poll = self.am_poll_pending || self.am_buffers_empty();
+            set_poll_bit(&mut pdu, poll);
+            if poll {
+                self.am_include_poll();
+            }
+            debug!(sn = retx_sn, poll, "RLC AM retransmitting PDU");
             return Some(pdu);
         }
 
@@ -789,8 +892,22 @@ impl RlcEntity {
         let sn = self.tx_next;
         let pdu_data = remaining[..payload_len].to_vec();
 
-        // Set poll bit on last segment of each SDU (simple poll strategy)
-        let p = is_last;
+        // TS 38.322 §5.3.3.2: every new AMD PDU counts towards pollPDU, and its
+        // data bytes towards pollByte. A poll goes in when either threshold is
+        // reached, when this PDU empties the transmission and retransmission
+        // buffers, or when a t-PollRetransmit expiry asked for one (§5.3.3.4).
+        // This entity has no transmitting window, so it never stalls.
+        self.am_pdu_without_poll = self.am_pdu_without_poll.saturating_add(1);
+        self.am_byte_without_poll = self.am_byte_without_poll.saturating_add(payload_len as u64);
+        let empties_buffers = is_last && self.tx_buffer.is_empty() && self.am_retx_queue.is_empty();
+        let p = self
+            .poll_pdu
+            .is_some_and(|n| self.am_pdu_without_poll >= n.get())
+            || self
+                .poll_byte
+                .is_some_and(|n| self.am_byte_without_poll >= n.get())
+            || empties_buffers
+            || self.am_poll_pending;
 
         let am_pdu = RlcAmPdu {
             dc: true,
@@ -808,6 +925,7 @@ impl RlcEntity {
 
         // Store for possible retransmission
         self.am_unacked.insert(sn, encoded.clone());
+        self.am_tx_highest_sn = Some(sn);
 
         self.tx_current_offset += payload_len;
         if is_last {
@@ -816,21 +934,65 @@ impl RlcEntity {
             self.tx_current_offset = 0;
         }
 
-        // TS 38.322 §5.3.3.2: sending a poll starts (restarts) t-PollRetransmit.
-        // Before this the timer field existed and was never read, so a lost
-        // STATUS report stalled the bearer with no recovery.
+        // TS 38.322 §5.3.3.2: including a poll resets the counters, sets POLL_SN
+        // and starts (restarts) t-PollRetransmit.
         if p {
-            self.am_start_poll_retransmit();
+            self.am_include_poll();
         }
 
         debug!(si = ?si, sn, payload_len, poll = p, "RLC AM build_pdu");
         Some(encoded)
     }
 
-    /// Starts or restarts `t-PollRetransmit` (TS 38.322 §5.3.3.2).
-    fn am_start_poll_retransmit(&mut self) {
+    /// The bookkeeping of an AMD PDU submitted with a poll (TS 38.322 §5.3.3.2):
+    /// `PDU_WITHOUT_POLL` and `BYTE_WITHOUT_POLL` to 0, `POLL_SN` to the highest
+    /// SN submitted, and `t-PollRetransmit` started or restarted.
+    fn am_include_poll(&mut self) {
+        self.am_pdu_without_poll = 0;
+        self.am_byte_without_poll = 0;
+        self.am_poll_pending = false;
+        if let Some(highest) = self.am_tx_highest_sn {
+            self.am_poll_sn = highest;
+        }
         if let Some(duration) = self.t_poll_retransmit {
             self.t_poll_retransmit_deadline = Some(Instant::now() + duration);
+        }
+    }
+
+    /// Whether the transmission and retransmission buffers are both empty
+    /// (TS 38.322 §5.3.3.2, §5.3.3.4), PDUs awaiting acknowledgement aside.
+    fn am_buffers_empty(&self) -> bool {
+        self.tx_current_sdu.is_none() && self.tx_buffer.is_empty() && self.am_retx_queue.is_empty()
+    }
+
+    /// Considers `sn` for retransmission (TS 38.322 §5.3.2): `RETX_COUNT` is set
+    /// to 0 the first time, and otherwise incremented unless the SN is already
+    /// pending retransmission; reaching `maxRetxThreshold` is indicated to upper
+    /// layers. The SN is then queued, once.
+    ///
+    /// A STATUS PDU that NACKs several segments of one SDU counts once: the
+    /// first NACK queues the SN, so the others find it pending.
+    fn am_consider_for_retransmission(&mut self, sn: u32) {
+        let pending = self.am_retx_queue.contains(&sn);
+        match self.am_retx_count.get_mut(&sn) {
+            None => {
+                self.am_retx_count.insert(sn, 0);
+            }
+            Some(count) if !pending => {
+                *count = count.saturating_add(1);
+                if *count == u32::from(self.max_retx_threshold.get()) {
+                    warn!(
+                        sn,
+                        max_retx_threshold = self.max_retx_threshold.get(),
+                        "RLC AM: max retransmission reached"
+                    );
+                    self.am_max_retx_reached.push_back(sn);
+                }
+            }
+            Some(_) => {}
+        }
+        if !pending {
+            self.am_retx_queue.push_back(sn);
         }
     }
 
@@ -1088,6 +1250,7 @@ impl RlcEntity {
             .collect();
         for sn in acked {
             self.am_unacked.remove(&sn);
+            self.am_retx_count.remove(&sn);
             self.am_retx_queue.retain(|queued| *queued != sn);
         }
 
@@ -1096,10 +1259,24 @@ impl RlcEntity {
         // so a running AM bearer never retransmitted at all.
         for sn in nacked {
             let sn = sn % modulus;
-            if self.am_unacked.contains_key(&sn) && !self.am_retx_queue.contains(&sn) {
-                debug!(sn, "RLC AM: NACK received, scheduling retransmission");
-                self.am_retx_queue.push_back(sn);
+            if self.am_unacked.contains_key(&sn) {
+                debug!(
+                    sn,
+                    "RLC AM: NACK received, considering it for retransmission"
+                );
+                self.am_consider_for_retransmission(sn);
             }
+        }
+
+        // §5.3.3.3: t-PollRetransmit stops only when the report positively or
+        // negatively acknowledges POLL_SN, i.e. when ACK_SN is past it. A report
+        // that stops short (one triggered by t-Reassembly, say) leaves the poll
+        // outstanding.
+        let previous_next_ack = self.tx_next_ack;
+        if self.am_sn_distance(previous_next_ack, self.am_poll_sn)
+            < self.am_sn_distance(previous_next_ack, ack_sn)
+        {
+            self.t_poll_retransmit_deadline = None;
         }
 
         // TX_Next_Ack is the lowest SN still awaiting acknowledgement.
@@ -1109,9 +1286,6 @@ impl RlcEntity {
             .copied()
             .min_by_key(|sn| self.am_sn_distance(self.tx_next_ack, *sn))
             .unwrap_or(ack_sn % modulus);
-
-        // A STATUS report answered the poll, so the poll retransmit timer stops.
-        self.t_poll_retransmit_deadline = None;
         Ok(())
     }
 
@@ -1132,17 +1306,21 @@ impl RlcEntity {
             if now >= deadline {
                 self.t_poll_retransmit_deadline = None;
                 expired = true;
-                // §5.3.3.4: consider the highest-SN unacknowledged SDU for
-                // retransmission so the poll is repeated.
-                if let Some(&sn) = self.am_unacked.keys().next_back() {
-                    if !self.am_retx_queue.contains(&sn) {
+                // §5.3.3.4: with both buffers empty, consider the highest SN
+                // submitted for retransmission; in every case, include a poll in
+                // the next AMD PDU, which restarts the timer (§5.3.3.2). With
+                // new data queued, that next PDU is new data.
+                if self.am_buffers_empty() {
+                    let highest = self
+                        .am_tx_highest_sn
+                        .filter(|sn| self.am_unacked.contains_key(sn))
+                        .or_else(|| self.am_unacked.keys().next_back().copied());
+                    if let Some(sn) = highest {
                         debug!(sn, "RLC AM: t-PollRetransmit expired, re-offering PDU");
-                        self.am_retx_queue.push_back(sn);
-                    }
-                    if let Some(duration) = self.t_poll_retransmit {
-                        self.t_poll_retransmit_deadline = Some(now + duration);
+                        self.am_consider_for_retransmission(sn);
                     }
                 }
+                self.am_poll_pending = true;
             }
         }
 
@@ -1207,11 +1385,82 @@ impl RlcEntity {
     ///
     /// Retransmission is normally driven by the NACK list of a received STATUS
     /// PDU; this is the manual entry point for a caller that has its own reason
-    /// to resend (and the pre-#15 behaviour, when nothing else did).
+    /// to resend (and the pre-#15 behaviour, when nothing else did). It counts
+    /// towards `RETX_COUNT` like a NACK (TS 38.322 §5.3.2).
     pub fn request_retransmit(&mut self, sn: u32) {
         if self.am_unacked.contains_key(&sn) {
             debug!(sn, "RLC AM: scheduling retransmission");
-            self.am_retx_queue.push_back(sn);
+            self.am_consider_for_retransmission(sn);
+        }
+    }
+
+    /// Applies the AM parameters RRC configured (TS 38.331 `RLC-Config`).
+    ///
+    /// Timers take effect as [`set_t_poll_retransmit`], [`set_t_reassembly`] and
+    /// [`set_t_status_prohibit`] do. `pollPDU` and `pollByte` apply from the
+    /// next new AMD PDU, against the counters as they stand; `maxRetxThreshold`
+    /// applies from the next time an SN is considered for retransmission.
+    ///
+    /// [`set_t_poll_retransmit`]: RlcEntity::set_t_poll_retransmit
+    /// [`set_t_reassembly`]: RlcEntity::set_t_reassembly
+    /// [`set_t_status_prohibit`]: RlcEntity::set_t_status_prohibit
+    pub fn apply_am_config(&mut self, config: RlcAmConfig) {
+        self.set_t_poll_retransmit(config.t_poll_retransmit);
+        self.set_t_reassembly(config.t_reassembly);
+        self.set_t_status_prohibit(config.t_status_prohibit);
+        self.poll_pdu = config.poll_pdu;
+        self.poll_byte = config.poll_byte;
+        self.max_retx_threshold = config.max_retx_threshold;
+    }
+
+    /// The AM parameters in force (see [`RlcEntity::apply_am_config`]).
+    pub fn am_config(&self) -> RlcAmConfig {
+        RlcAmConfig {
+            t_poll_retransmit: self.t_poll_retransmit,
+            poll_pdu: self.poll_pdu,
+            poll_byte: self.poll_byte,
+            max_retx_threshold: self.max_retx_threshold,
+            t_reassembly: self.t_reassembly,
+            t_status_prohibit: self.t_status_prohibit,
+        }
+    }
+
+    /// Takes the next "max retransmission reached" indication (TS 38.322
+    /// §5.3.2): the SN of an RLC SDU whose `RETX_COUNT` reached
+    /// `maxRetxThreshold`, oldest first, or `None`.
+    ///
+    /// The upper layer acts on it: a UE's RRC treats it as a radio link failure
+    /// (TS 38.331 §5.3.10.3). The entity keeps retransmitting meanwhile; each
+    /// SDU is indicated once.
+    pub fn take_max_retx_reached(&mut self) -> Option<u32> {
+        self.am_max_retx_reached.pop_front()
+    }
+
+    /// `RETX_COUNT` of `sn` (TS 38.322 §5.3.2), `None` if it has not been
+    /// considered for retransmission since it was sent, or is acknowledged.
+    pub fn retx_count(&self, sn: u32) -> Option<u32> {
+        self.am_retx_count.get(&sn).copied()
+    }
+
+    /// `POLL_SN` (TS 38.322 §7.1).
+    pub fn poll_sn(&self) -> u32 {
+        self.am_poll_sn
+    }
+
+    /// Whether `t-PollRetransmit` is running.
+    pub fn t_poll_retransmit_running(&self) -> bool {
+        self.t_poll_retransmit_deadline.is_some()
+    }
+}
+
+/// Sets or clears the P field of an encoded AMD PDU (TS 38.322 §6.2.2.4: octet
+/// 1 is D/C, P, SI, then SN bits, for both SN lengths).
+fn set_poll_bit(pdu: &mut [u8], poll: bool) {
+    if let Some(first) = pdu.first_mut() {
+        if poll {
+            *first |= 0x40;
+        } else {
+            *first &= !0x40;
         }
     }
 }
@@ -1820,6 +2069,256 @@ mod tests {
 
     // ── AM ARQ: STATUS, auto-retransmission and timers (#15) ─────────────────
 
+    /// `pdu` with its P field set.
+    fn with_poll(pdu: &[u8]) -> Vec<u8> {
+        let mut polled = pdu.to_vec();
+        polled[0] |= 0x40;
+        polled
+    }
+
+    /// Whether an encoded AMD PDU carries a poll.
+    fn polled(pdu: &[u8]) -> bool {
+        pdu[0] & 0x40 != 0
+    }
+
+    /// An AM transmitter with `poll_pdu`, `poll_byte` and `max_retx_threshold`,
+    /// and every other parameter at its default.
+    fn am_tx_680(
+        poll_pdu: Option<u32>,
+        poll_byte: Option<u64>,
+        max_retx_threshold: u8,
+    ) -> RlcEntity {
+        let mut tx = RlcEntity::new(RlcMode::AcknowledgedMode, SnSize::Sn12);
+        tx.apply_am_config(RlcAmConfig {
+            poll_pdu: poll_pdu.and_then(NonZeroU32::new),
+            poll_byte: poll_byte.and_then(NonZeroU64::new),
+            max_retx_threshold: NonZeroU8::new(max_retx_threshold).unwrap(),
+            t_poll_retransmit: Some(Duration::from_secs(60)),
+            ..RlcAmConfig::default()
+        });
+        tx
+    }
+
+    /// The indexes of the polled PDUs among `n` SDUs of `len` bytes, each sent
+    /// whole in its own PDU.
+    fn polled_indexes_680(tx: &mut RlcEntity, n: u8, len: usize) -> Vec<usize> {
+        for i in 0..n {
+            tx.submit_sdu(vec![i; len]);
+        }
+        let pdus: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(len + 2)).collect();
+        assert_eq!(pdus.len(), usize::from(n), "one PDU per SDU");
+        (0..pdus.len()).filter(|i| polled(&pdus[*i])).collect()
+    }
+
+    /// TS 38.322 §5.3.3.2: a poll every `pollPDU` new PDUs, and on the PDU that
+    /// empties the buffers. Before #680 every SDU was polled.
+    #[test]
+    fn poll_pdu_polls_every_n_new_pdus_680() {
+        let mut tx = am_tx_680(Some(4), None, 32);
+        assert_eq!(polled_indexes_680(&mut tx, 10, 8), vec![3, 7, 9]);
+        assert_eq!(tx.poll_sn(), 9, "POLL_SN is the highest SN submitted");
+    }
+
+    /// TS 38.322 §5.3.3.2: a poll once `pollByte` new data bytes (headers not
+    /// counted) have been sent since the last one.
+    #[test]
+    fn poll_byte_polls_after_n_new_data_bytes_680() {
+        let mut tx = am_tx_680(None, Some(100), 32);
+        // 40 data bytes a PDU: 40, 80, 120 >= 100 polls, and the count restarts.
+        assert_eq!(polled_indexes_680(&mut tx, 9, 40), vec![2, 5, 8]);
+
+        // A segment counts only its own new bytes: an SDU of 150 bytes in
+        // 50-byte grants is 48 + 46 + 46 + 10 data bytes, so the third segment
+        // reaches 140 and polls, and the last empties the buffers.
+        let mut tx = am_tx_680(None, Some(140), 32);
+        tx.submit_sdu(vec![7u8; 150]);
+        let pdus: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(50)).collect();
+        assert_eq!(
+            pdus.iter().map(|p| polled(p)).collect::<Vec<_>>(),
+            vec![false, false, true, true]
+        );
+    }
+
+    /// `infinity` for both: only the PDU that empties the buffers polls.
+    #[test]
+    fn infinite_poll_pdu_and_poll_byte_poll_only_on_empty_buffers_680() {
+        let mut tx = am_tx_680(None, None, 32);
+        assert_eq!(polled_indexes_680(&mut tx, 10, 200), vec![9]);
+    }
+
+    /// TS 38.322 §5.3.3.4: t-PollRetransmit expiry with new data queued sends no
+    /// retransmission; the next new PDU carries the poll instead.
+    #[test]
+    fn t_poll_retransmit_expiry_with_data_queued_polls_the_next_new_pdu_680() {
+        let mut tx = am_tx_680(None, None, 32);
+        tx.set_t_poll_retransmit(Some(Duration::ZERO));
+        tx.submit_sdu(vec![1u8; 8]);
+        assert!(polled(&tx.build_pdu(64).unwrap()), "it empties the buffers");
+
+        tx.submit_sdu(vec![2u8; 8]);
+        tx.submit_sdu(vec![3u8; 8]);
+        assert!(
+            tx.poll_am_timers(Instant::now()),
+            "t-PollRetransmit expired"
+        );
+        let next = tx.build_pdu(64).unwrap();
+        assert_eq!(
+            RlcAmPdu::decode_sn12(&next).unwrap().sn,
+            1,
+            "new data, not a retransmission"
+        );
+        assert!(polled(&next), "the expiry's poll goes in the next PDU");
+        assert_eq!(
+            tx.retx_count(0),
+            None,
+            "SN 0 was not considered for retransmission"
+        );
+    }
+
+    /// TS 38.322 §5.3.3.3: t-PollRetransmit stops only on a STATUS report that
+    /// acknowledges POLL_SN, positively or negatively.
+    #[test]
+    fn t_poll_retransmit_stops_only_when_poll_sn_is_reported_680() {
+        let mut tx = am_tx_680(None, None, 32);
+        for i in 0..3u8 {
+            tx.submit_sdu(vec![i; 8]);
+        }
+        let _: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(64)).collect();
+        assert_eq!(tx.poll_sn(), 2);
+        assert!(tx.t_poll_retransmit_running());
+
+        // ACK_SN 2: SNs 0 and 1 only. POLL_SN is not reported on.
+        tx.receive_pdu(&RlcStatusPdu::with_nacks(2, vec![]).encode_sn12());
+        assert!(
+            tx.t_poll_retransmit_running(),
+            "a report short of POLL_SN leaves the poll outstanding"
+        );
+
+        // ACK_SN 3 with SN 2 NACKed: POLL_SN is reported on (negatively).
+        tx.receive_pdu(&RlcStatusPdu::with_nacks(3, vec![RlcStatusNack::sdu(2)]).encode_sn12());
+        assert!(!tx.t_poll_retransmit_running());
+    }
+
+    /// TS 38.322 §5.3.2: RETX_COUNT is 0 on the first NACK and counts each later
+    /// one; reaching maxRetxThreshold is indicated to upper layers, once.
+    #[test]
+    fn max_retx_threshold_is_indicated_once_680() {
+        let mut tx = am_tx_680(None, None, 2);
+        tx.submit_sdu(vec![9u8; 8]);
+        tx.build_pdu(64).unwrap();
+        let nack0 = RlcStatusPdu::with_nacks(1, vec![RlcStatusNack::sdu(0)]).encode_sn12();
+
+        for (round, expected_count) in [0u32, 1, 2, 3].into_iter().enumerate() {
+            tx.receive_pdu(&nack0);
+            assert_eq!(tx.retx_count(0), Some(expected_count), "NACK {round}");
+            let indicated = tx.take_max_retx_reached();
+            if expected_count == 2 {
+                assert_eq!(indicated, Some(0), "RETX_COUNT = maxRetxThreshold");
+            } else {
+                assert_eq!(indicated, None, "RETX_COUNT {expected_count}");
+            }
+            assert!(tx.build_pdu(64).is_some(), "still retransmitted");
+        }
+
+        // An acknowledgement ends the SDU's count.
+        tx.receive_pdu(&RlcStatusPdu::with_nacks(1, vec![]).encode_sn12());
+        assert_eq!(tx.retx_count(0), None);
+        assert_eq!(tx.unacked_len(), 0);
+    }
+
+    /// TS 38.322 §5.3.2: an SN already pending retransmission is not counted
+    /// again, so two NACKed segments of one SDU in one STATUS PDU, or a NACK
+    /// before the queued retransmission went out, add nothing.
+    #[test]
+    fn a_pending_retransmission_is_counted_once_680() {
+        let mut tx = am_tx_680(None, None, 1);
+        tx.submit_sdu(vec![9u8; 8]);
+        tx.build_pdu(64).unwrap();
+        let nack0 = RlcStatusPdu::with_nacks(1, vec![RlcStatusNack::sdu(0)]).encode_sn12();
+        tx.receive_pdu(&nack0);
+        assert_eq!(tx.retx_count(0), Some(0));
+        tx.build_pdu(64).unwrap();
+
+        let two_segments = RlcStatusPdu::with_nacks(
+            1,
+            vec![
+                RlcStatusNack {
+                    nack_sn: 0,
+                    so_range: Some((0, 3)),
+                    nack_range: None,
+                },
+                RlcStatusNack {
+                    nack_sn: 0,
+                    so_range: Some((4, 7)),
+                    nack_range: None,
+                },
+            ],
+        )
+        .encode_sn12();
+        tx.receive_pdu(&two_segments);
+        assert_eq!(
+            tx.retx_count(0),
+            Some(1),
+            "one increment for the STATUS PDU"
+        );
+        assert_eq!(tx.take_max_retx_reached(), Some(0), "t1 is reached");
+
+        // Not sent yet, so NACKed again it is still pending: no increment.
+        tx.receive_pdu(&nack0);
+        assert_eq!(tx.retx_count(0), Some(1));
+        assert_eq!(tx.take_max_retx_reached(), None);
+    }
+
+    /// A retransmission is polled only when it empties the buffers (or a
+    /// t-PollRetransmit expiry asked for a poll): of two NACKed SNs, only the
+    /// second retransmission polls.
+    #[test]
+    fn a_retransmission_polls_only_when_it_empties_the_buffers_680() {
+        let mut tx = am_tx_680(None, None, 32);
+        for i in 0..3u8 {
+            tx.submit_sdu(vec![i; 8]);
+        }
+        let _: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(64)).collect();
+        tx.receive_pdu(
+            &RlcStatusPdu::with_nacks(3, vec![RlcStatusNack::sdu(0), RlcStatusNack::sdu(1)])
+                .encode_sn12(),
+        );
+        let first = tx.build_pdu(64).unwrap();
+        let second = tx.build_pdu(64).unwrap();
+        assert!(!polled(&first), "SN 1 is still queued behind it");
+        assert!(polled(&second));
+        assert_eq!(RlcAmPdu::decode_sn12(&second).unwrap().sn, 1);
+    }
+
+    /// The configuration #681 applies from RRC reads back as applied, and an
+    /// entity starts with the `DEFAULT_*` values.
+    #[test]
+    fn am_config_applies_and_reads_back_680() {
+        let mut tx = RlcEntity::new(RlcMode::AcknowledgedMode, SnSize::Sn18);
+        assert_eq!(tx.am_config(), RlcAmConfig::default());
+        assert_eq!(
+            RlcAmConfig::default(),
+            RlcAmConfig {
+                t_poll_retransmit: Some(Duration::from_millis(45)),
+                poll_pdu: NonZeroU32::new(4),
+                poll_byte: NonZeroU64::new(1000),
+                max_retx_threshold: NonZeroU8::new(32).unwrap(),
+                t_reassembly: Some(Duration::from_millis(50)),
+                t_status_prohibit: Some(Duration::from_millis(10)),
+            }
+        );
+        let config = RlcAmConfig {
+            t_poll_retransmit: Some(Duration::from_millis(5)),
+            poll_pdu: None,
+            poll_byte: NonZeroU64::new(25_000),
+            max_retx_threshold: NonZeroU8::new(8).unwrap(),
+            t_reassembly: None,
+            t_status_prohibit: Some(Duration::ZERO),
+        };
+        tx.apply_am_config(config);
+        assert_eq!(tx.am_config(), config);
+    }
+
     /// A pair of AM entities with instant timers, so expiry is deterministic
     /// without sleeping, and no STATUS prohibit in the way of a report.
     fn am_pair() -> (RlcEntity, RlcEntity) {
@@ -1903,7 +2402,12 @@ mod tests {
         let retx = tx
             .build_pdu(64)
             .expect("the NACK alone must schedule the retransmission");
-        assert_eq!(retx, pdus[1], "the retransmission is the lost PDU");
+        assert_eq!(
+            retx,
+            with_poll(&pdus[1]),
+            "the retransmission is the lost PDU, polled because it empties the \
+             buffers (TS 38.322 §5.3.3.2)"
+        );
 
         rx.receive_pdu(&retx);
         assert_eq!(rx.poll_reassembled(), Some(sdus[1].clone()));
@@ -1928,7 +2432,7 @@ mod tests {
 
         assert_eq!(tx.unacked_len(), 1, "only the NACKed SN stays unacked");
         let retx = tx.build_pdu(64).expect("the NACKed SN is retransmitted");
-        assert_eq!(retx, pdus[1]);
+        assert_eq!(retx, with_poll(&pdus[1]));
     }
 
     /// TS 38.322 §5.3.3.4: if no STATUS comes back, `t-PollRetransmit` expiry
@@ -1963,6 +2467,11 @@ mod tests {
         let mut rx = RlcEntity::new(RlcMode::AcknowledgedMode, SnSize::Sn12);
         // Long enough that it is still running for the second poll.
         rx.set_t_status_prohibit(Some(Duration::from_secs(60)));
+        // A poll in every PDU, so both PDUs trigger a report.
+        tx.apply_am_config(RlcAmConfig {
+            poll_pdu: NonZeroU32::new(1),
+            ..RlcAmConfig::default()
+        });
 
         tx.submit_sdu(vec![1u8; 8]);
         tx.submit_sdu(vec![2u8; 8]);
