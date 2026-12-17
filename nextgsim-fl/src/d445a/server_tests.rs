@@ -328,6 +328,12 @@ async fn a_frozen_global_fails_the_scorecard() {
         .collect();
     let report = finish(run).await;
     let arm = &report.arms[0];
+    // The members took part: with none (e.g. their binds failed in the spawned
+    // tasks) the model cannot move either, and the asserts below pass vacuously.
+    assert!(
+        !arm.rounds[0].selected.is_empty(),
+        "no member joined round 1"
+    );
     assert_eq!(arm.last().to_bits(), arm.first().to_bits());
     assert!(arm.last() > 0.5 * arm.first());
     assert!(!arm.oracle_bit_identical);
