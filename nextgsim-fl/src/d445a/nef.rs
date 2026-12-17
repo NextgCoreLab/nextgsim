@@ -1532,6 +1532,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "smoke test; run serially with --ignored --test-threads=1"]
     async fn a_churning_never_pong_flood_keeps_sockets_bounded_and_nefd_admitted() {
+        if !crate::d445a::stub_nef::loopback_peers_or_skip(
+            "a_churning_never_pong_flood_keeps_sockets_bounded_and_nefd_admitted",
+        ) {
+            return;
+        }
         let (addr, id, mut rx) = listener().await;
         let base = open_fds();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1658,6 +1663,11 @@ mod tests {
     /// on a timer, not only when a later refusal comes.
     #[tokio::test]
     async fn the_last_refusal_window_is_flushed_on_a_timer() {
+        if !crate::d445a::stub_nef::loopback_peers_or_skip(
+            "the_last_refusal_window_is_flushed_on_a_timer",
+        ) {
+            return;
+        }
         let logs = Logs::default();
         let sub = tracing_subscriber::fmt()
             .with_writer(logs.clone())
@@ -1798,6 +1808,11 @@ mod tests {
     /// answered 204 and forwarded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn idle_connections_do_not_starve_a_notification() {
+        if !crate::d445a::stub_nef::loopback_peers_or_skip(
+            "idle_connections_do_not_starve_a_notification",
+        ) {
+            return;
+        }
         let (addr, id, mut rx) = listener().await;
         let mut idle = Vec::new();
         for _ in 0..MAX_CALLBACK_CONNECTIONS + 8 {
@@ -1837,6 +1852,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "smoke test; run serially with --ignored --test-threads=1"]
     async fn a_churning_source_cannot_evict_another_sources_notification() {
+        if !crate::d445a::stub_nef::loopback_peers_or_skip(
+            "a_churning_source_cannot_evict_another_sources_notification",
+        ) {
+            return;
+        }
         churn_against_notifications(1).await;
     }
 
@@ -1846,6 +1866,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "smoke test; run serially with --ignored --test-threads=1"]
     async fn a_churning_flood_from_many_sources_cannot_evict_a_notification() {
+        if !crate::d445a::stub_nef::loopback_peers_or_skip(
+            "a_churning_flood_from_many_sources_cannot_evict_a_notification",
+        ) {
+            return;
+        }
         churn_against_notifications(20).await;
     }
 
