@@ -67,7 +67,7 @@ use std::collections::HashMap;
 // ── New modules ──────────────────────────────────────────────────────────────
 
 /// Semantic codec. Operational path: mean-pooling encoder + nearest-neighbor
-/// decoder (no ONNX model ships); optional ONNX model loading is supported.
+/// decoder (no semantic ONNX model ships); optional ONNX model loading is supported.
 pub mod codec;
 
 /// Joint Source-Channel Coding: channel-adaptive encoding in one step.

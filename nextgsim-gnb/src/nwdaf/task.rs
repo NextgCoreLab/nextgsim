@@ -1173,9 +1173,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_unloadable_model_path_is_reported_and_the_task_still_starts() {
-        // The ONNX flip itself is not verifiable here (no .onnx ships and CI has
-        // no ONNX Runtime), but the degradation path is, and it is the one that
-        // decides whether a gNB starts at all.
+        // The ONNX flip itself needs ONNX Runtime, which only the model-verify CI
+        // job has (against the committed D440B reference graph), but the
+        // degradation path needs neither, and it is the one that decides whether a
+        // gNB starts at all.
         let mut config = test_config();
         config.nwdaf_model_path = Some(std::path::PathBuf::from(
             "/nonexistent/nwdaf-trajectory.onnx",
