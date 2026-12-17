@@ -4252,6 +4252,11 @@ impl RrcTask {
         // Regular reconfiguration (no handover)
         debug!("RRC Reconfiguration (no handover) - sending RRC Reconfiguration Complete");
 
+        // Each DRB's PDCP, RLC and logical channel configuration (#681), first:
+        // the keys below create a DRB's PDCP entity when it has none, and that
+        // entity has to be the one the network configured.
+        self.apply_drb_l2_configuration(bytes).await;
+
         // Apply the DRBs' user-plane security before acknowledging, so the gNB's
         // first protected downlink PDU -- which it may send as soon as the
         // Complete arrives -- meets an entity that can verify it (issue #32).
@@ -4528,6 +4533,130 @@ impl RrcTask {
                     error!("Failed to install DRB security on the RLS task: {e}");
                 }
             }
+        }
+    }
+
+    /// Configure each DRB's L2 entities from an RRCReconfiguration (#681): see
+    /// [`Self::apply_drb_l2_config`]. Not gated on any feature, unlike the keys
+    /// and the SDAP mapping: every build has an RLC entity per DRB.
+    async fn apply_drb_l2_configuration(&mut self, bytes: &[u8]) {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+
+        let Ok(data) = decode_rrc_reconfiguration(bytes) else {
+            return;
+        };
+        let Some(rbc_bytes) = data.radio_bearer_config else {
+            return;
+        };
+        let Ok(rbc) = decode_rrc::<RadioBearerConfig>(&rbc_bytes) else {
+            warn!("Could not decode the RadioBearerConfig; DRB L2 configuration not applied");
+            return;
+        };
+        let cell_group = data.master_cell_group.as_ref().and_then(|mcg| {
+            decode_rrc::<CellGroupConfig>(mcg)
+                .inspect_err(|e| {
+                    warn!("Could not decode the CellGroupConfig; DRB RLC configuration not applied: {e:?}")
+                })
+                .ok()
+        });
+        self.apply_drb_l2_config(&rbc, cell_group.as_ref()).await;
+    }
+
+    /// Configure each DRB's L2 entities from what the network sent (#681): the
+    /// `pdcp-Config` of each `DRB-ToAddMod` (TS 38.331 §5.3.5.6.5, "establish a
+    /// PDCP entity and configure it in accordance with the received
+    /// pdcp-Config"), and the `rlc-Config` and `mac-LogicalChannelConfig` of the
+    /// `RLC-BearerConfig` whose `servedRadioBearer` is the DRB (§5.3.5.5.4). One
+    /// [`RlsMessage::ConfigureDrbL2`] per DRB that has any of them.
+    ///
+    /// Before this the UE built its entities from its own defaults and
+    /// `rlc_am_psis`, so a one-sided `rlc_am_psis`, or any change to the gNB's
+    /// DRB configuration, left the two ends parsing each other's PDUs with
+    /// different header shapes.
+    ///
+    /// A field this UE cannot run (a spare code point, UL and DL SN lengths that
+    /// differ, a unidirectional RLC UM) is left out with a warning, so the DRB
+    /// keeps the configuration it had. §5.3.5.8.2 would have the UE refuse the
+    /// whole reconfiguration and re-establish; this simulator's gNB sends none.
+    /// An `RLC-BearerConfig` without `servedRadioBearer` modifies a logical
+    /// channel configured earlier (§5.3.5.5.4 NOTE 1); the UE keeps no logical
+    /// channel to DRB map, so it is not applied, and this gNB sends none either.
+    async fn apply_drb_l2_config(
+        &mut self,
+        rbc: &RadioBearerConfig,
+        cell_group: Option<&CellGroupConfig>,
+    ) {
+        use nextgsim_rrc::codec::generated::RLC_BearerConfigServedRadioBearer;
+        use nextgsim_rrc::procedures::{
+            received_logical_channel_config, received_pdcp_config, received_rlc_config,
+            ReceivedLogicalChannelConfig, ReceivedPdcpConfig, ReceivedRlcConfig,
+        };
+
+        type Received = (
+            Option<ReceivedPdcpConfig>,
+            Option<ReceivedRlcConfig>,
+            Option<ReceivedLogicalChannelConfig>,
+        );
+        let mut drbs: std::collections::BTreeMap<u8, Received> = Default::default();
+        for drb in rbc.drb_to_add_mod_list.iter().flat_map(|list| &list.0) {
+            let drb_id = drb.drb_identity.0;
+            let pdcp = drb.pdcp_config.as_ref().and_then(|config| {
+                received_pdcp_config(config)
+                    .inspect_err(|e| {
+                        warn!("DRB {drb_id}: pdcp-Config not applied: {e}");
+                    })
+                    .ok()
+                    .flatten()
+            });
+            drbs.entry(drb_id).or_default().0 = pdcp;
+        }
+        for bearer in cell_group
+            .and_then(|cgc| cgc.rlc_bearer_to_add_mod_list.as_ref())
+            .iter()
+            .flat_map(|list| &list.0)
+        {
+            let drb_id = match bearer.served_radio_bearer.as_ref() {
+                Some(RLC_BearerConfigServedRadioBearer::Drb_Identity(id)) => id.0,
+                Some(RLC_BearerConfigServedRadioBearer::Srb_Identity(_)) => continue,
+                None => {
+                    debug!(
+                        "RLC bearer of LCID {} names no radio bearer; not applied",
+                        bearer.logical_channel_identity.0
+                    );
+                    continue;
+                }
+            };
+            let rlc = bearer.rlc_config.as_ref().and_then(|config| {
+                received_rlc_config(config)
+                    .inspect_err(|e| warn!("DRB {drb_id}: rlc-Config not applied: {e}"))
+                    .ok()
+            });
+            let logical_channel = bearer
+                .mac_logical_channel_config
+                .as_ref()
+                .and_then(|config| {
+                    received_logical_channel_config(config)
+                        .inspect_err(|e| {
+                            warn!("DRB {drb_id}: mac-LogicalChannelConfig not applied: {e}")
+                        })
+                        .ok()
+                        .flatten()
+                });
+            let entry = drbs.entry(drb_id).or_default();
+            entry.1 = rlc;
+            entry.2 = logical_channel;
+        }
+        for (drb_id, (pdcp, rlc, logical_channel)) in drbs {
+            if pdcp.is_none() && rlc.is_none() && logical_channel.is_none() {
+                continue;
+            }
+            self.send_rls(RlsMessage::ConfigureDrbL2 {
+                drb_id: i32::from(drb_id),
+                pdcp,
+                rlc,
+                logical_channel,
+            })
+            .await;
         }
     }
 
@@ -5161,12 +5290,11 @@ impl RrcTask {
     /// Apply a `radioBearerConfig` that is not an RRCReconfiguration's own: a
     /// handover command's at completion (#626), an RRCResume's (#671). The same
     /// steps the reconfiguration path takes (TS 38.331 §5.3.5.3, §5.3.5.6): the
-    /// DRBs' user-plane keys, their QoS flow mapping (with `master_cell_group`,
+    /// DRBs' L2 configuration (#681), their user-plane keys, their QoS flow mapping (with `master_cell_group`,
     /// the message's `CellGroupConfig`, for the LCIDs), and the NAS indication of
     /// each PDU session whose user plane that established or released. With
     /// `fullConfig` every DRB is released first and the named ones set up as
     /// new (§5.3.5.11), so the keyed-DRB list starts again too.
-    #[allow(unused_variables)]
     async fn apply_radio_bearer_config(
         &mut self,
         rbc: &RadioBearerConfig,
@@ -5177,16 +5305,18 @@ impl RrcTask {
             // §5.3.5.11 released them: a later re-key keys the named DRBs only.
             self.keyed_drbs.clear();
         }
+        let cell_group = master_cell_group.and_then(|mcg| {
+            decode_rrc::<CellGroupConfig>(mcg)
+                .inspect_err(|e| warn!("Could not decode the CellGroupConfig: {e:?}"))
+                .ok()
+        });
+        // Before the keys, as on the reconfiguration path (#681).
+        self.apply_drb_l2_config(rbc, cell_group.as_ref()).await;
         #[cfg(feature = "up-security")]
         self.apply_drb_security_config(rbc).await;
         #[cfg(feature = "sdap-dataplane")]
-        {
-            let cell_group = master_cell_group.and_then(|mcg| {
-                decode_rrc::<nextgsim_rrc::codec::generated::CellGroupConfig>(mcg).ok()
-            });
-            self.apply_sdap_mapping_rules(rbc, cell_group.as_ref(), full_config)
-                .await;
-        }
+        self.apply_sdap_mapping_rules(rbc, cell_group.as_ref(), full_config)
+            .await;
         self.indicate_user_plane_changes_of(rbc, full_config).await;
     }
 
@@ -8314,9 +8444,8 @@ mod tests {
     /// Checked in both RLC modes, with two protected DRBs: the shape `establish_drb`
     /// sends under `sdap-dataplane` with `up-security`.
     ///
-    /// The UE does not read these fields. It creates its PDCP and RLC entities from
-    /// its own defaults and `rlc_am_psis`, so this pins only that adding them broke
-    /// nothing the UE does read.
+    /// What the UE does with these fields (#681) is checked by
+    /// `a_drb_setup_configures_each_drbs_l2_entities_from_the_message_681`.
     #[test]
     fn a_drb_setup_carrying_its_layer_2_configuration_is_accepted_615_616() {
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
@@ -8381,6 +8510,138 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// The DRB setup `establish_drb` sends under `sdap-dataplane`: two DRBs of
+    /// PSI 7 in RLC `mode`, as (the message, its RadioBearerConfig and
+    /// CellGroupConfig bytes).
+    fn two_drb_setup_681(
+        mode: nextgsim_rrc::procedures::rrc_reconfiguration::DrbRlcMode,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_multi_drb_reconfiguration_params, encode_rrc_reconfiguration,
+            DrbIntegrityProtection, DrbSpec,
+        };
+        let spec = |drb_id, lcid, qfi, default_drb| DrbSpec {
+            drb_id,
+            lcid,
+            qfis: vec![qfi],
+            default_drb,
+            sdap_header: true,
+            integrity_protection: DrbIntegrityProtection::Enabled,
+        };
+        let params = build_multi_drb_reconfiguration_params(
+            1,
+            7,
+            &[spec(3, 6, 9, true), spec(17, 20, 1, false)],
+            mode,
+            None,
+        )
+        .expect("build");
+        let rbc = params
+            .radio_bearer_config
+            .clone()
+            .expect("a RadioBearerConfig");
+        let mcg = params.master_cell_group.clone().expect("a CellGroupConfig");
+        (
+            encode_rrc_reconfiguration(&params).expect("encode"),
+            rbc,
+            mcg,
+        )
+    }
+
+    /// The `ConfigureDrbL2` messages on the RLS channel, by DRB, checked against
+    /// what the gNB stated: RLC AM at 12 bits with the default parameters, the
+    /// default PDCP configuration, and the logical channel of
+    /// `drb_logical_channel_config`. Also checks that each DRB is configured
+    /// before it is keyed, since the keys create the PDCP entity.
+    fn assert_configured_as_stated_681(msgs: &[RlsMessage], what: &str) {
+        use nextgsim_rrc::procedures::DrbRlcMode;
+        let mut configured = Vec::new();
+        for msg in msgs {
+            match msg {
+                RlsMessage::ConfigureDrbL2 {
+                    drb_id,
+                    pdcp,
+                    rlc,
+                    logical_channel,
+                } => {
+                    let rlc = rlc.expect("an rlc-Config");
+                    assert_eq!(rlc.mode, DrbRlcMode::Acknowledged, "{what}: DRB {drb_id}");
+                    assert_eq!(rlc.sn_size, Some(nextgsim_rlc::SnSize::Sn12));
+                    assert_eq!(rlc.parameters, nextgsim_rlc::RlcAmConfig::default());
+                    let other = nextgsim_pdcp::PdcpConfig {
+                        sn_size: nextgsim_pdcp::PdcpSnSize::Sn18,
+                        discard_timer_ms: None,
+                        t_reordering_ms: None,
+                    };
+                    assert_eq!(
+                        pdcp.expect("a pdcp-Config").apply_to(other),
+                        nextgsim_pdcp::PdcpConfig::default(),
+                        "{what}: DRB {drb_id}"
+                    );
+                    assert_eq!(logical_channel.expect("a logical channel").priority, 13);
+                    configured.push(*drb_id);
+                }
+                #[cfg(feature = "up-security")]
+                RlsMessage::InstallDrbSecurity { drb_id, .. } => assert!(
+                    configured.contains(drb_id),
+                    "{what}: DRB {drb_id} keyed before it was configured"
+                ),
+                _ => {}
+            }
+        }
+        assert_eq!(configured, vec![3, 17], "{what}");
+    }
+
+    /// #681: the UE configures each DRB's L2 entities from the DRB setup, not from
+    /// its own `rlc_am_psis`, which here lists no session: the gNB's AM reaches
+    /// the RLS task for both DRBs, with the PDCP and logical channel
+    /// configuration.
+    #[test]
+    fn a_drb_setup_configures_each_drbs_l2_entities_from_the_message_681() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::DrbRlcMode;
+        let (reconfig, _, _) = two_drb_setup_681(DrbRlcMode::Acknowledged);
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        assert!(task_base.config.rlc_am_psis.is_empty());
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&reconfig))
+                .await;
+        });
+        let msgs: Vec<RlsMessage> = std::iter::from_fn(|| rls_rx.try_recv().ok())
+            .filter_map(|m| match m {
+                TaskMessage::Message(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_configured_as_stated_681(&msgs, "reconfiguration");
+    }
+
+    /// #681: the same on the path a handover command's and an RRCResume's
+    /// `radioBearerConfig` take.
+    #[test]
+    fn a_handover_or_resume_bearer_configuration_configures_the_drbs_l2_entities_681() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::DrbRlcMode;
+        let (_, rbc, mcg) = two_drb_setup_681(DrbRlcMode::Acknowledged);
+        let rbc: RadioBearerConfig = decode_rrc(&rbc).expect("a RadioBearerConfig");
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            while rls_rx.try_recv().is_ok() {}
+            task.apply_radio_bearer_config(&rbc, Some(&mcg), false)
+                .await;
+        });
+        let msgs: Vec<RlsMessage> = std::iter::from_fn(|| rls_rx.try_recv().ok())
+            .filter_map(|m| match m {
+                TaskMessage::Message(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_configured_as_stated_681(&msgs, "radioBearerConfig");
     }
 
     /// The positive control for the crossing test: a UE **inside** its area does not

@@ -938,6 +938,24 @@ pub enum RlsMessage {
     },
     /// Reset STI (from RRC)
     ResetSti,
+    /// Configure one DRB's L2 entities from what the network sent for it (from
+    /// RRC, #681): its `pdcp-Config` (TS 38.331 §5.3.5.6.5), and the
+    /// `rlc-Config` and `mac-LogicalChannelConfig` of the `RLC-BearerConfig`
+    /// serving it (§5.3.5.5.4). Sent before the DRB's keys, so the entity the
+    /// keys create is already the configured one.
+    ///
+    /// `None` is a field the message did not carry, which leaves that part of
+    /// the DRB's configuration as it was.
+    ConfigureDrbL2 {
+        /// `drb-Identity`, which keys the entities.
+        drb_id: i32,
+        /// The DRB part of the received `pdcp-Config`.
+        pdcp: Option<nextgsim_rrc::procedures::ReceivedPdcpConfig>,
+        /// The received `rlc-Config`.
+        rlc: Option<nextgsim_rrc::procedures::ReceivedRlcConfig>,
+        /// The uplink part of the received `mac-LogicalChannelConfig`.
+        logical_channel: Option<nextgsim_rrc::procedures::ReceivedLogicalChannelConfig>,
+    },
     /// Release every DRB's L2 entities (from RRC, #315): the RRC connection was
     /// released or lost, or a new one is being set up, and neither leaves a DRB
     /// behind (TS 38.331 §5.3.11, §5.3.3.4). The next DRB starts at COUNT 0.

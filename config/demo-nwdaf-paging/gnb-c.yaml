@@ -185,9 +185,9 @@ accept_raw_nas_on_dcch: false
 # PDU sessions whose DRB uses RLC Acknowledged Mode (TS 38.322) instead of the
 # default Unacknowledged Mode: AM adds STATUS reporting, selective
 # retransmission and the ARQ timers, at the cost of feedback traffic.
-# BOTH ENDS MUST LIST THE SAME PSIs -- the RLC mode is not signalled over RRC in
-# this simulator, so a one-sided setting has the peers parsing each other's PDUs
-# with the wrong header shape. Empty means every bearer stays on UM SN12.
+# The gNB states the mode in each DRB's rlc-Config and the UE builds its entity
+# from that (#681), so this list decides for both ends. Empty means every bearer
+# stays on UM SN12.
 rlc_am_psis: []
 
 # Rel-18 5G-Advanced features

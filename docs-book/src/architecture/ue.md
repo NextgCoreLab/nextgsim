@@ -74,7 +74,7 @@ and the crate that backs it:
 | `nas/mm/` | `nextgsim-nas`, `nextgsim-crypto` | 5GMM: `MmOrchestrator`, MM state machine, SUCI build, authentication, NAS security, deregistration/service-request/config-update/emergency/MINT procedures |
 | `nas/sm/` | `nextgsim-nas` | 5GSM: `SmOrchestrator`, PDU-session establishment/modification/release, PSI/PTI allocation, T3580/T3581/T3582, UL/DL NAS Transport wrapping |
 | `rrc/` | `nextgsim-rrc`, `nextgsim-crypto`, `nextgsim-pdcp` | The `RrcTask`: RRC state machine, cell selection (TS 38.304), measurement, handover and conditional handover, RedCap, re-establishment, RRC_INACTIVE and resume, AS security (`security.rs`), UAV RRC types |
-| `rls/` | `nextgsim-rls`, `nextgsim-rlc` | Radio Link Simulation transport: cell search over UDP, RRC + user-plane PDU transport, per-PSI RLC segmentation/reassembly (UM SN12, or AM for `rlc_am_psis`) |
+| `rls/` | `nextgsim-rls`, `nextgsim-rlc` | Radio Link Simulation transport: cell search over UDP, RRC + user-plane PDU transport, per-DRB RLC segmentation/reassembly (the entity each DRB's received `rlc-Config` names) |
 | `tun/` | `nextgsim-common`, `tun-rs` | TUN device lifecycle and IP-packet I/O for the user plane (`TunTask`, `TunInterface`, `packet.rs`) |
 | `timer.rs` | — | NAS timer constants + `NasTimerManager`, `GprsTimer2/3` decoders |
 | `daps.rs` | — | Rel-17 DAPS handover UE state (`UeDapsState`) — dual-RLC handover model |
@@ -386,8 +386,8 @@ see [The 6G / AI stack](../concepts/ai-6g-stack.md).
 Grounded in the code, these are the honest deviations from a textbook UE:
 
 - **RLS is the radio; there is no PHY/MAC.** UE↔gNB is UDP RLS
-  (`rls/task.rs`); Layer 2 on the user plane is RLC (UM SN12 by default, AM for
-  `rlc_am_psis`), plus PDCP and SDAP when built with `drb-pdcp` /
+  (`rls/task.rs`); Layer 2 on the user plane is RLC (the mode, SN length and
+  timers the gNB's `rlc-Config` states), plus PDCP and SDAP when built with `drb-pdcp` /
   `up-security` / `sdap-dataplane` — no HARQ, no scheduler.
 - **AS security is off by default.** With `as_security_enabled: false` (the
   shipped configs) SRBs are **not** integrity-protected or ciphered at the AS
