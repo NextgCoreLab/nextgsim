@@ -23511,8 +23511,8 @@ mod tests {
     ///
     /// REVERT-VERIFIED (specs/evidence-726): with the suspend handled as a
     /// release again, this fails at "precondition: RRC inactive indication";
-    /// with the uplink not recorded as held, at "a SERVICE REQUEST for the held
-    /// uplink"; with a resume asked for on every packet, at "one request for a
+    /// with the uplink not recorded as held, at "service type data, for the
+    /// held uplink" (a signalling request); with a resume asked for on every packet, at "one request for a
     /// burst".
     #[test]
     fn a_resume_that_falls_back_names_the_sessions_active_before_the_suspend_726() {
@@ -23554,7 +23554,11 @@ mod tests {
             "an initial NAS message"
         );
         let (outer, inner) = open_initial_service_request(&orch, pdu);
-        assert_eq!(outer.service_type.service_type, ServiceType::Data);
+        assert_eq!(
+            outer.service_type.service_type,
+            ServiceType::Data,
+            "service type data, for the held uplink"
+        );
         assert_eq!(
             inner.as_ref().unwrap_or(&outer).uplink_data_status,
             uplink_data_status(&[5, 6]),
