@@ -33,6 +33,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   carries configured ones. #680
 
 ### Fixed
+- With `sdap-dataplane`, bit 8 of the downlink SDAP header is RDI (TS 37.324 §6.2.2.2), not D/C.
+  The UE used to drop every downlink packet with RDI = 0, which is what a conformant gNB sends, and
+  the gNB set RDI on every downlink packet. `SdapHeader` has an `rdi` field, and the gNB sends
+  RDI = 0. The UE logs RDI and RQI but does not act on them: reflective QoS-flow-to-DRB mapping
+  (§5.3.2) is not implemented. #729
 - The agent coordinator's in-flight handover count (for a `MaxConcurrentHandovers` safety rule) is
   now the handovers its queue holds, so a blocked, superseded or failed handover no longer stays
   counted. #613

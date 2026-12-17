@@ -171,11 +171,10 @@ async fn complete_discovery(h: &mut Harness) -> i32 {
 /// in for the GTP task — it owes the same framing.
 ///
 /// Sending a bare SDU feature-on is not "testing the old path", it is sending a
-/// malformed PDU: `decode_dl_pdu` reads the payload's first octet as the header, so
-/// `large_a` (which starts `0x00`) reads as a Control PDU and is DISCARDED, while
-/// `small_a` (`0xA1`) and `small_b` (`0xB2`) happen to have bit 8 set and so decode
-/// as "valid" headers whose first payload octet the UE strips — delivering each SDU
-/// one byte short. Both failures are the UE being right, not wrong (issue #44).
+/// malformed PDU: `decode_dl_pdu` reads the payload's first octet as the header, and
+/// every octet is a valid downlink header (bit 8 is RDI, TS 37.324 §6.2.2.2, #729),
+/// so the UE strips it and delivers each SDU one byte short. That is the UE being
+/// right, not wrong (issue #44).
 ///
 /// Built with the SHIPPED encoder, so a change to the octet layout moves this helper
 /// rather than leaving it encoding a stale format.
@@ -185,7 +184,15 @@ fn framed(qfi: u8, sdu: &[u8]) -> Vec<u8> {
     // RQI clear: reflective QoS (TS 23.501 §5.7.5.3) has nothing to do with the
     // per-bearer RLC split this file is about, and setting it would have the UE log a
     // flow property the test never established.
-    build_dl_pdu(SdapHeader { qfi, rqi: false }, sdu).expect("a legal QFI")
+    build_dl_pdu(
+        SdapHeader {
+            qfi,
+            rqi: false,
+            rdi: false,
+        },
+        sdu,
+    )
+    .expect("a legal QFI")
 }
 
 /// Without the feature the field is the bare SDU, exactly as before #44 — so what

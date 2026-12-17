@@ -17,16 +17,29 @@
 //! plain:
 //!
 //! ```text
-//! Downlink SDAP Data PDU with SDAP header (§6.2.2.2):
-//!   bit 8 (MSB)  D/C   1 = Data PDU, 0 = Control PDU
+//! Downlink SDAP Data PDU with SDAP header (§6.2.2.2, Figure 6.2.2.2-1):
+//!   bit 8 (MSB)  RDI   Reflective QoS flow to DRB mapping Indication
 //!   bit 7        RQI   Reflective QoS Indication
 //!   bits 6..1    QFI   QoS Flow Identifier (6 bits)
 //!
 //! Uplink SDAP Data PDU with SDAP header (§6.2.2.3):
-//!   bit 8 (MSB)  D/C   1 = Data PDU
+//!   bit 8 (MSB)  D/C   1 = Data PDU, 0 = Control PDU
 //!   bit 7        R     Reserved, set to 0
 //!   bits 6..1    QFI   QoS Flow Identifier (6 bits)
 //! ```
+//!
+//! # Bit 8 means different things in the two directions (#729)
+//!
+//! Only the **uplink** header has `D/C`. The one SDAP Control PDU, the End-Marker
+//! (§6.2.3), is sent by the UE, so no downlink Control PDU exists for a downlink
+//! bit to mark. On the downlink, bit 8 is `RDI`. §5.3.2 has the UE update its
+//! uplink QoS-flow-to-DRB mapping for "each received DL SDAP data PDU with RDI set
+//! to 1", so `RDI = 0` is the ordinary downlink header and `RDI = 1` an explicit
+//! request. The first version of this module (#44) read bit 8 as `D/C` both ways:
+//! it set `RDI` on every downlink PDU and dropped every downlink PDU with `RDI = 0`,
+//! which is what a conformant gNB sends. Its own gNB and UE agreed, so nothing
+//! end-to-end noticed. [`decode_dl_pdu`] therefore never reports a Control PDU,
+//! and [`decode_ul_pdu`] still does.
 //!
 //! A six-bit QFI is why `QosFlowIdentifier ::= INTEGER (0..63)` in TS 38.413 and
 //! `QFI ::= INTEGER (1..maxNrofQFIs)` in TS 38.331. Implementing three bytes would
@@ -42,10 +55,11 @@ pub enum SdapError {
     /// The PDU is shorter than the one-octet header.
     #[error("SDAP PDU is {0} octets; a Data PDU with a header needs at least 1")]
     TooShort(usize),
-    /// The D/C bit says this is a Control PDU, which carries no user data.
+    /// The **uplink** D/C bit says this is a Control PDU, which carries no user data.
     ///
     /// Not an error the data path can act on: an end-marker Control PDU
-    /// (§6.2.3) has no payload to deliver.
+    /// (§6.2.3) has no payload to deliver. Never returned for a downlink PDU, whose
+    /// bit 8 is `RDI` and not `D/C` (§6.2.2.2, #729).
     #[error("SDAP Control PDU (D/C = 0) carries no user data")]
     ControlPdu,
     /// A QFI outside `INTEGER (0..63)` was offered for encoding.
@@ -56,8 +70,12 @@ pub enum SdapError {
 /// The one-octet SDAP header, TS 37.324 §6.2.2.
 pub const SDAP_HEADER_LEN: usize = 1;
 
-/// `D/C` bit mask: bit 8, the MSB. `1` is a Data PDU (§6.2.2.2).
+/// Uplink `D/C` bit mask: bit 8, the MSB. `1` is a Data PDU (§6.2.2.3).
 const DC_DATA: u8 = 0b1000_0000;
+
+/// Downlink `RDI` bit mask: bit 8, the MSB, the same position the uplink uses for
+/// `D/C` (§6.2.2.2).
+const RDI: u8 = 0b1000_0000;
 
 /// `RQI` bit mask: bit 7. On the uplink this bit is `R`, reserved and zero.
 const RQI: u8 = 0b0100_0000;
@@ -68,8 +86,10 @@ const QFI_MASK: u8 = 0b0011_1111;
 /// The largest QFI the six-bit field can carry.
 pub const MAX_QFI: u8 = 63;
 
-/// A decoded SDAP Data PDU header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A downlink SDAP Data PDU header (§6.2.2.2).
+///
+/// `Default` is QFI 0 with both indications clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SdapHeader {
     /// `QFI`: which QoS flow the SDU belongs to (0..=63).
     pub qfi: u8,
@@ -78,6 +98,11 @@ pub struct SdapHeader {
     /// Downlink only. Always `false` on an uplink header, where the bit is the
     /// reserved `R`.
     pub rqi: bool,
+    /// `RDI`: the UE is to update its uplink QoS-flow-to-DRB mapping from this PDU
+    /// (§5.3.2). `false` is the ordinary downlink header.
+    ///
+    /// Downlink only: the uplink header has `D/C` in this bit.
+    pub rdi: bool,
 }
 
 /// Encode a **downlink** SDAP Data PDU header octet (§6.2.2.2).
@@ -85,9 +110,12 @@ pub fn encode_dl_header(header: SdapHeader) -> Result<u8, SdapError> {
     if header.qfi > MAX_QFI {
         return Err(SdapError::QfiOutOfRange(header.qfi));
     }
-    let mut octet = DC_DATA | (header.qfi & QFI_MASK);
+    let mut octet = header.qfi & QFI_MASK;
     if header.rqi {
         octet |= RQI;
+    }
+    if header.rdi {
+        octet |= RDI;
     }
     Ok(octet)
 }
@@ -110,15 +138,17 @@ pub fn encode_ul_header(qfi: u8) -> Result<u8, SdapError> {
 /// remainder is returned as an empty slice rather than refused: SDAP does not
 /// constrain the SDU's length, and a receiver that rejected one would be
 /// enforcing a rule the spec does not have.
+///
+/// Every octet is a valid downlink header, so the only error is
+/// [`SdapError::TooShort`]: bit 8 is `RDI`, not `D/C`, and there is no downlink
+/// Control PDU (§6.2.2.2, §6.2.3, #729).
 pub fn decode_dl_pdu(pdu: &[u8]) -> Result<(SdapHeader, &[u8]), SdapError> {
     let &octet = pdu.first().ok_or(SdapError::TooShort(pdu.len()))?;
-    if octet & DC_DATA == 0 {
-        return Err(SdapError::ControlPdu);
-    }
     Ok((
         SdapHeader {
             qfi: octet & QFI_MASK,
             rqi: octet & RQI != 0,
+            rdi: octet & RDI != 0,
         },
         &pdu[SDAP_HEADER_LEN..],
     ))
@@ -167,50 +197,48 @@ mod tests {
     // assignment, including a wrong one.
     // ====================================================================
 
-    /// The exact octets TS 37.324 §6.2.2.2 specifies, computed by hand from the
-    /// field positions.
+    /// Shorthand for a downlink header in the hand-derived vectors below.
+    fn dl(qfi: u8, rqi: bool, rdi: bool) -> SdapHeader {
+        SdapHeader { qfi, rqi, rdi }
+    }
+
+    /// The exact octets TS 37.324 §6.2.2.2 specifies (Figure 6.2.2.2-1:
+    /// `RDI | RQI | QFI`), computed by hand from the field positions.
     #[test]
     fn the_downlink_header_octet_matches_the_hand_derived_layout() {
-        // D/C=1, RQI=0, QFI=0     -> 1 0 000000 = 0x80
+        // RDI=0, RQI=0, QFI=0     -> 0 0 000000 = 0x00
         assert_eq!(
-            encode_dl_header(SdapHeader { qfi: 0, rqi: false }),
-            Ok(0x80),
-            "D/C set, everything else clear"
+            encode_dl_header(dl(0, false, false)),
+            Ok(0x00),
+            "the ordinary downlink header has bit 8 CLEAR: it is RDI, not D/C (#729)"
         );
-        // D/C=1, RQI=1, QFI=0     -> 1 1 000000 = 0xC0
+        // RDI=0, RQI=1, QFI=0     -> 0 1 000000 = 0x40
         assert_eq!(
-            encode_dl_header(SdapHeader { qfi: 0, rqi: true }),
-            Ok(0xC0),
+            encode_dl_header(dl(0, true, false)),
+            Ok(0x40),
             "RQI is bit 7"
         );
-        // D/C=1, RQI=0, QFI=1     -> 1 0 000001 = 0x81
+        // RDI=1, RQI=0, QFI=0     -> 1 0 000000 = 0x80
         assert_eq!(
-            encode_dl_header(SdapHeader { qfi: 1, rqi: false }),
-            Ok(0x81)
+            encode_dl_header(dl(0, false, true)),
+            Ok(0x80),
+            "RDI is bit 8"
         );
-        // D/C=1, RQI=0, QFI=63    -> 1 0 111111 = 0xBF  (the six-bit maximum)
+        // RDI=0, RQI=0, QFI=1     -> 0 0 000001 = 0x01
+        assert_eq!(encode_dl_header(dl(1, false, false)), Ok(0x01));
+        // RDI=0, RQI=0, QFI=63    -> 0 0 111111 = 0x3F  (the six-bit maximum)
         assert_eq!(
-            encode_dl_header(SdapHeader {
-                qfi: MAX_QFI,
-                rqi: false
-            }),
-            Ok(0xBF),
+            encode_dl_header(dl(MAX_QFI, false, false)),
+            Ok(0x3F),
             "QFI 63 fills bits 6..1 and must NOT bleed into RQI"
         );
-        // D/C=1, RQI=1, QFI=63    -> 1 1 111111 = 0xFF
-        assert_eq!(
-            encode_dl_header(SdapHeader {
-                qfi: MAX_QFI,
-                rqi: true
-            }),
-            Ok(0xFF)
-        );
+        // RDI=1, RQI=1, QFI=63    -> 1 1 111111 = 0xFF
+        assert_eq!(encode_dl_header(dl(MAX_QFI, true, true)), Ok(0xFF));
         // QFI 9, the default non-GBR flow this simulator uses most
-        // -> 1 0 001001 = 0x89
-        assert_eq!(
-            encode_dl_header(SdapHeader { qfi: 9, rqi: false }),
-            Ok(0x89)
-        );
+        // -> 0 0 001001 = 0x09
+        assert_eq!(encode_dl_header(dl(9, false, false)), Ok(0x09));
+        // `Default` is the ordinary header: QFI 0, nothing indicated.
+        assert_eq!(encode_dl_header(SdapHeader::default()), Ok(0x00));
     }
 
     /// The uplink octet has NO RQI: bit 7 is the reserved `R` and must be zero,
@@ -237,33 +265,50 @@ mod tests {
     #[test]
     fn the_header_is_one_octet() {
         assert_eq!(SDAP_HEADER_LEN, 1, "TS 37.324 §6.2.2");
-        let pdu = build_dl_pdu(SdapHeader { qfi: 5, rqi: false }, &[0xAA, 0xBB]).expect("build");
+        let pdu = build_dl_pdu(dl(5, false, false), &[0xAA, 0xBB]).expect("build");
         assert_eq!(
             pdu.len(),
             3,
             "one header octet plus a two-octet SDU -- NOT 3 + 2"
         );
-        assert_eq!(pdu, vec![0x85, 0xAA, 0xBB]);
+        assert_eq!(pdu, vec![0x05, 0xAA, 0xBB]);
     }
 
     // ====================================================================
     // Round trips, over a spread including the six-bit boundary.
     // ====================================================================
 
-    /// Every QFI and both RQI values survive a downlink round trip, and the SDU
-    /// comes back byte-identical. 0..=63 exhaustively, so a masking error at any
-    /// bit position shows up.
+    /// Every QFI and both RQI and RDI values survive a downlink round trip, and
+    /// the SDU comes back byte-identical. 0..=63 exhaustively, so a masking error
+    /// at any bit position shows up.
     #[test]
     fn every_downlink_header_round_trips() {
         let sdu = [0xDE, 0xAD, 0xBE, 0xEF];
         for qfi in 0..=MAX_QFI {
             for rqi in [false, true] {
-                let header = SdapHeader { qfi, rqi };
-                let pdu = build_dl_pdu(header, &sdu).expect("build");
-                let (decoded, payload) = decode_dl_pdu(&pdu).expect("decode");
-                assert_eq!(decoded, header, "QFI {qfi}, RQI {rqi}");
-                assert_eq!(payload, sdu, "the SDU must survive QFI {qfi}");
+                for rdi in [false, true] {
+                    let header = dl(qfi, rqi, rdi);
+                    let pdu = build_dl_pdu(header, &sdu).expect("build");
+                    let (decoded, payload) = decode_dl_pdu(&pdu).expect("decode");
+                    assert_eq!(decoded, header, "QFI {qfi}, RQI {rqi}, RDI {rdi}");
+                    assert_eq!(payload, sdu, "the SDU must survive QFI {qfi}");
+                }
             }
+        }
+    }
+
+    /// Every one of the 256 octets is a downlink Data PDU header: there is no
+    /// downlink Control PDU (§6.2.3), so nothing a gNB can send is dropped as one.
+    #[test]
+    fn every_downlink_octet_decodes_as_data() {
+        for octet in 0..=u8::MAX {
+            let pdu = [octet, 0x42];
+            let (header, payload) = decode_dl_pdu(&pdu)
+                .unwrap_or_else(|e| panic!("DL header {octet:#04x} must decode: {e}"));
+            assert_eq!(header.qfi, octet & 0x3F, "{octet:#04x}");
+            assert_eq!(header.rqi, octet & 0x40 != 0, "{octet:#04x}");
+            assert_eq!(header.rdi, octet & 0x80 != 0, "{octet:#04x}");
+            assert_eq!(payload, [0x42]);
         }
     }
 
@@ -287,10 +332,7 @@ mod tests {
     #[test]
     fn a_qfi_past_the_six_bit_field_is_refused() {
         assert_eq!(
-            encode_dl_header(SdapHeader {
-                qfi: 64,
-                rqi: false
-            }),
+            encode_dl_header(dl(64, false, false)),
             Err(SdapError::QfiOutOfRange(64)),
             "64 is one past the field, and truncating would make it QFI 0"
         );
@@ -312,19 +354,43 @@ mod tests {
     /// SDAP does not constrain the SDU length.
     #[test]
     fn a_header_with_no_sdu_decodes_to_an_empty_payload() {
-        let (header, payload) = decode_dl_pdu(&[0x89]).expect("decode");
-        assert_eq!(header, SdapHeader { qfi: 9, rqi: false });
+        let (header, payload) = decode_dl_pdu(&[0x09]).expect("decode");
+        assert_eq!(header, dl(9, false, false));
         assert!(payload.is_empty());
     }
 
-    /// D/C = 0 is a Control PDU (§6.2.3) and carries no user data, so it is
-    /// reported rather than delivered as a zero-QFI data PDU.
+    /// On the UPLINK, D/C = 0 is a Control PDU (§6.2.3) and carries no user data,
+    /// so it is reported rather than delivered as a QFI 9 data PDU.
     #[test]
-    fn a_control_pdu_is_not_read_as_data() {
+    fn an_uplink_control_pdu_is_not_read_as_data() {
         // 0x09: D/C clear, QFI bits set -- exactly the shape that would decode as
         // "QFI 9 data" if the D/C bit were ignored.
-        assert_eq!(decode_dl_pdu(&[0x09, 0xAA]), Err(SdapError::ControlPdu));
         assert_eq!(decode_ul_pdu(&[0x09, 0xAA]), Err(SdapError::ControlPdu));
+    }
+
+    /// The same octet on the DOWNLINK is QFI 9 data with RDI = 0: the header a
+    /// conformant gNB sends for QFI 9, which #44 dropped as a "Control PDU" (#729).
+    #[test]
+    fn a_downlink_0x09_is_qfi_9_data_with_rdi_clear() {
+        let (header, payload) = decode_dl_pdu(&[0x09, 0xAA]).expect("DL data, not control");
+        assert_eq!(
+            header,
+            SdapHeader {
+                qfi: 9,
+                rqi: false,
+                rdi: false,
+            }
+        );
+        assert_eq!(payload, [0xAA], "the SDU behind the header is delivered");
+    }
+
+    /// RDI = 1 is still a Data PDU, whose SDU is delivered and whose RDI is
+    /// reported rather than lost.
+    #[test]
+    fn a_downlink_header_with_rdi_set_is_data_too() {
+        let (header, payload) = decode_dl_pdu(&[0x89, 0xAA]).expect("decode");
+        assert_eq!(header, dl(9, false, true));
+        assert_eq!(payload, [0xAA]);
     }
 
     /// The reserved `R` bit is ignored on receive, so a peer that sets it is
@@ -341,21 +407,20 @@ mod tests {
         assert_eq!(payload, [0x77]);
     }
 
-    /// The DL and UL headers for the same QFI are the same octet when RQI is
-    /// clear — which is what makes the two directions interoperable — and differ
-    /// when it is set.
+    /// The two directions share the QFI field and differ in bit 8: an uplink Data
+    /// PDU always sets it (D/C = 1), the ordinary downlink header clears it
+    /// (RDI = 0). A codec that used one layout for both would fail here (#729).
     #[test]
-    fn the_two_directions_differ_only_in_the_rqi_bit() {
+    fn bit_8_is_dc_on_the_uplink_and_rdi_on_the_downlink() {
         for qfi in 0..=MAX_QFI {
+            let ul = encode_ul_header(qfi).expect("in range");
+            let dl_plain = encode_dl_header(dl(qfi, false, false)).expect("in range");
+            assert_eq!(ul & DC_DATA, DC_DATA, "UL QFI {qfi}: D/C = 1, a Data PDU");
+            assert_eq!(dl_plain & RDI, 0, "DL QFI {qfi}: RDI = 0 unless asked for");
             assert_eq!(
-                encode_dl_header(SdapHeader { qfi, rqi: false }),
-                encode_ul_header(qfi),
-                "with RQI clear the two directions must agree for QFI {qfi}"
-            );
-            assert_ne!(
-                encode_dl_header(SdapHeader { qfi, rqi: true }),
-                encode_ul_header(qfi),
-                "with RQI set they must not, for QFI {qfi}"
+                ul & QFI_MASK,
+                dl_plain & QFI_MASK,
+                "the QFI field is the same in both directions, QFI {qfi}"
             );
         }
     }

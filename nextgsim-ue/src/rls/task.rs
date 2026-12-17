@@ -738,8 +738,8 @@ impl RlsTask {
             let sdu = match nextgsim_pdcp::sdap::decode_dl_pdu(&sdu) {
                 Ok((header, payload)) => {
                     debug!(
-                        "SDAP DL (reordered): drb_id={drb_id}, qfi={}, rqi={}",
-                        header.qfi, header.rqi
+                        "SDAP DL (reordered): drb_id={drb_id}, qfi={}, rqi={}, rdi={}",
+                        header.qfi, header.rqi, header.rdi
                     );
                     payload.to_vec()
                 }
@@ -1204,26 +1204,28 @@ impl RlsTask {
                         #[cfg(feature = "sdap-dataplane")]
                         let sdu = match nextgsim_pdcp::sdap::decode_dl_pdu(&sdu) {
                             Ok((header, payload)) => {
-                                // The QFI and RQI are logged and not acted on. The QFI
-                                // does not re-route anything -- the DRB already reached
-                                // the right entities and the PSI names the session -- and
-                                // reflective QoS (RQI, TS 23.501 §5.7.5.3) would have the
-                                // UE derive an uplink packet filter from the downlink
-                                // flow, which needs the URSP machinery this UE does not
-                                // have. Logging it is honest; silently ignoring it would
-                                // not be.
+                                // The QFI, RQI and RDI are logged and not acted on. The
+                                // QFI does not re-route anything -- the DRB already
+                                // reached the right entities and the PSI names the
+                                // session -- and reflective QoS (RQI, TS 23.501
+                                // §5.7.5.3) would have the UE derive an uplink packet
+                                // filter from the downlink flow, which needs the URSP
+                                // machinery this UE does not have. RDI asks for the
+                                // reflective QoS-flow-to-DRB mapping of TS 37.324
+                                // §5.3.2, which this UE does not implement either: its
+                                // uplink mapping comes from RRC only (#729). Logging
+                                // them is honest; silently ignoring them would not be.
                                 debug!(
-                                    "SDAP DL: drb_id={drb_id}, psi={psi}, qfi={}, rqi={}",
-                                    header.qfi, header.rqi
+                                    "SDAP DL: drb_id={drb_id}, psi={psi}, qfi={}, rqi={}, rdi={}",
+                                    header.qfi, header.rqi, header.rdi
                                 );
                                 payload.to_vec()
                             }
                             Err(e) => {
-                                // A malformed header means the peer is not speaking this
-                                // sublayer (a gNB built without the feature) or sent a
-                                // Control PDU, which carries no user data at all.
-                                // DISCARDED rather than delivered, because the
-                                // alternative is handing NAS the header octet.
+                                // Only an empty SDU fails to decode: every octet is a
+                                // downlink header, and there is no downlink Control PDU
+                                // (TS 37.324 §6.2.3, #729). DISCARDED rather than
+                                // delivered, because there is nothing to deliver.
                                 warn!(
                                     "Dropped a downlink SDU with an undecodable SDAP header on \
                                      DRB {drb_id}: {e}"
