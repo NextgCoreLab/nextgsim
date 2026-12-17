@@ -6612,7 +6612,7 @@ impl MmOrchestrator {
     /// A service request in progress is aborted, as on a release (#316): its
     /// SERVICE ACCEPT cannot arrive on a suspended connection, and a T3517 left
     /// running would hold its uplink. Its held uplink is retried
-    /// ([`Self::schedule_aborted_service_request_retry`]), and that request
+    /// (`Self::schedule_aborted_service_request_retry`), and that request
     /// resumes the connection. A registration or de-registration in progress
     /// runs on under T3510 or T3521, whose retransmission resumes it.
     pub fn on_rrc_connection_suspended(&mut self) -> Vec<MmOutput> {

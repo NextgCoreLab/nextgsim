@@ -5372,7 +5372,7 @@ impl RrcTask {
     /// - RRC_INACTIVE: resume with cause mo-data (TS 38.331 §5.3.13.2), unless a
     ///   resume is already under way (T319 running).
     /// - RRC_IDLE: the suspended connection is already gone (a resume gave up
-    ///   without telling the NAS, [`Self::leave_rrc_inactive_to_idle`]), and the
+    ///   without telling the NAS, `Self::leave_rrc_inactive_to_idle`), and the
     ///   NAS still holds it suspended. It is told the connection was released,
     ///   so it enters 5GMM-IDLE and asks for the user plane with a service
     ///   request instead.
@@ -5380,7 +5380,7 @@ impl RrcTask {
     ///   `NasMessage::RrcConnectionResumed`.
     ///
     /// A resume that cannot be performed falls back to RRC_IDLE in
-    /// [`Self::initiate_resume`]; with no NAS message pending that is silent, so
+    /// `Self::initiate_resume`; with no NAS message pending that is silent, so
     /// the NAS is told here as well.
     pub async fn handle_resume_request_from_nas(&mut self) {
         match self.state_machine.state() {
