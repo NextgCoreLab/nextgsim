@@ -28,7 +28,8 @@ use std::time::Duration;
 
 use nextgsim_pdcp::{PdcpConfig, PdcpSnSize};
 use nextgsim_rlc::{
-    RlcMode, SnSize, DEFAULT_T_POLL_RETRANSMIT, DEFAULT_T_REASSEMBLY, DEFAULT_T_STATUS_PROHIBIT,
+    RlcAmConfig, RlcMode, SnSize, DEFAULT_T_POLL_RETRANSMIT, DEFAULT_T_REASSEMBLY,
+    DEFAULT_T_STATUS_PROHIBIT,
 };
 
 use crate::codec::generated::{
@@ -394,6 +395,326 @@ pub fn drb_logical_channel_config() -> LogicalChannelConfig {
         }),
         extensions: Default::default(),
     }
+}
+
+// ── What a UE receives (issue #681) ─────────────────────────────────────────
+//
+// The inverse of the builders above: the configuration a received `PDCP-Config`,
+// `rlc-Config` and `mac-LogicalChannelConfig` give the UE's entities. TS 38.331
+// §5.3.5.6.5 has the UE "establish a PDCP entity and configure it in accordance
+// with the received pdcp-Config", and §5.3.5.5.4 "establish an RLC entity or
+// entities in accordance with the received rlc-Config" and "configure this MAC
+// entity with a logical channel in accordance with the received
+// mac-LogicalChannelConfig". A code point that is a spare, or a configuration
+// this simulator's entities cannot run, is refused with an error naming it,
+// never rounded.
+
+/// `pollPDU` in PDUs, in the order of `PollPDU ::= ENUMERATED {p4, ..., p65536,
+/// infinity, spare8, ..., spare1}`. The 24th, `infinity`, is not a count.
+const POLL_PDU: [u32; 23] = [
+    4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 6144, 8192, 12288, 16384, 20480, 24576,
+    28672, 32768, 40960, 49152, 57344, 65536,
+];
+
+/// `pollByte` in kBytes, in the order of `PollByte ::= ENUMERATED {kB1, ...,
+/// kB7500, mB8, ..., mB40, infinity, spare20, ..., spare1}`. A kByte is 1000
+/// bytes, the unit `RlcAmConfig::poll_byte` uses (TS 38.331: "Value kB25
+/// corresponds to 25 kBytes"); mB8 is 8000 kBytes.
+const POLL_BYTE_KB: [u64; 43] = [
+    1, 2, 5, 8, 10, 15, 25, 50, 75, 100, 125, 250, 375, 500, 750, 1000, 1250, 1500, 2000, 3000,
+    4000, 4500, 5000, 5500, 6000, 6500, 7000, 7500, 8000, 9000, 10000, 11000, 12000, 13000, 14000,
+    15000, 16000, 17000, 18000, 20000, 25000, 30000, 40000,
+];
+
+/// `maxRetxThreshold`, in the order of `ENUMERATED {t1, t2, t3, t4, t6, t8, t16,
+/// t32}` ("Value t1 corresponds to 1 retransmission").
+const MAX_RETX_THRESHOLD: [u8; 8] = [1, 2, 3, 4, 6, 8, 16, 32];
+
+/// `prioritisedBitRate` in kBps, in the order of `ENUMERATED {kBps0, kBps8, ...,
+/// kBps65536, infinity}`. The 16th, `infinity`, is not a rate.
+const PRIORITISED_BIT_RATE_KBPS: [u32; 15] = [
+    0, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+];
+
+/// `bucketSizeDuration` in milliseconds, in the order of `ENUMERATED {ms5, ms10,
+/// ms20, ms50, ms100, ms150, ms300, ms500, ms1000, spare7, ..., spare1}`.
+const BUCKET_SIZE_DURATION_MS: [u16; 9] = [5, 10, 20, 50, 100, 150, 300, 500, 1000];
+
+/// The value at a received code point, or an error naming the field when the
+/// code point is not one of `values` (a spare, or past the end).
+fn code_point<T: Copy>(
+    values: impl IntoIterator<Item = T>,
+    index: u8,
+    field: &str,
+) -> Result<T, RrcReconfigurationError> {
+    values.into_iter().nth(usize::from(index)).ok_or_else(|| {
+        RrcReconfigurationError::InvalidFieldValue(format!(
+            "{field} code point {index} is a spare or out of range"
+        ))
+    })
+}
+
+/// A timer received in milliseconds, as the entities hold it.
+fn received_ms(
+    values: impl IntoIterator<Item = u64>,
+    index: u8,
+    field: &str,
+) -> Result<Duration, RrcReconfigurationError> {
+    code_point(values, index, field).map(Duration::from_millis)
+}
+
+/// What a received `PDCP-Config` changes in a DRB's PDCP entity (issue #681).
+///
+/// Applied to the entity's current configuration with [`Self::apply_to`], the
+/// default one at DRB setup. A `Cond Setup` field that is absent (a
+/// modification) leaves its value as it is; `t-Reordering` is `Need S`, and
+/// "when the field is absent the UE applies the value infinity".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceivedPdcpConfig {
+    /// `discardTimer`: `Some(None)` is `infinity`, `None` absent.
+    pub discard_timer_ms: Option<Option<u64>>,
+    /// `pdcp-SN-SizeUL` / `pdcp-SN-SizeDL`, which must agree; `None` absent.
+    pub sn_size: Option<PdcpSnSize>,
+    /// `t-Reordering`: `None` when absent, which is `infinity`.
+    pub t_reordering_ms: Option<u64>,
+}
+
+impl ReceivedPdcpConfig {
+    /// `base` with the received fields applied.
+    pub fn apply_to(&self, base: PdcpConfig) -> PdcpConfig {
+        PdcpConfig {
+            sn_size: self.sn_size.unwrap_or(base.sn_size),
+            discard_timer_ms: self.discard_timer_ms.unwrap_or(base.discard_timer_ms),
+            t_reordering_ms: self.t_reordering_ms,
+        }
+    }
+}
+
+/// The DRB part of a received `PDCP-Config` (TS 38.331 §5.3.5.6.5, issue #681).
+///
+/// `Ok(None)` without the `drb` part, which a DRB's `pdcp-Config` has at setup
+/// (`Cond DRB`). Refused: a spare `t-Reordering`, and UL and DL SN lengths that
+/// differ, which this simulator's PDCP entity (one `sn_size`) cannot run.
+pub fn received_pdcp_config(
+    config: &PDCP_Config,
+) -> Result<Option<ReceivedPdcpConfig>, RrcReconfigurationError> {
+    let Some(drb) = config.drb.as_ref() else {
+        return Ok(None);
+    };
+    let discard_timer_ms = drb
+        .discard_timer
+        .as_ref()
+        .map(|t| {
+            if t.0 == PDCP_ConfigDrbDiscardTimer::INFINITY {
+                Ok(None)
+            } else {
+                code_point(DISCARD_TIMER_MS, t.0, "discardTimer").map(Some)
+            }
+        })
+        .transpose()?;
+    let sn = |len12: bool| {
+        if len12 {
+            PdcpSnSize::Sn12
+        } else {
+            PdcpSnSize::Sn18
+        }
+    };
+    let ul = drb
+        .pdcp_sn_size_ul
+        .as_ref()
+        .map(|s| sn(s.0 == PDCP_ConfigDrbPdcp_SN_SizeUL::LEN12BITS));
+    let dl = drb
+        .pdcp_sn_size_dl
+        .as_ref()
+        .map(|s| sn(s.0 == PDCP_ConfigDrbPdcp_SN_SizeDL::LEN12BITS));
+    let sn_size = match (ul, dl) {
+        (Some(ul), Some(dl)) if ul != dl => {
+            return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+                "pdcp-SN-SizeUL {ul:?} and pdcp-SN-SizeDL {dl:?} differ; this PDCP entity has \
+                 one SN length"
+            )))
+        }
+        (ul, dl) => ul.or(dl),
+    };
+    let t_reordering_ms = config
+        .t_reordering
+        .as_ref()
+        .map(|t| code_point(T_REORDERING_MS, t.0, "t-Reordering"))
+        .transpose()?;
+    Ok(Some(ReceivedPdcpConfig {
+        discard_timer_ms,
+        sn_size,
+        t_reordering_ms,
+    }))
+}
+
+/// The RLC entity a received `rlc-Config` configures, from the UE's side
+/// (TS 38.331 §5.3.5.5.4, issue #681): the UE transmits with `ul-AM-RLC`'s
+/// parameters and receives with `dl-AM-RLC`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceivedRlcConfig {
+    /// The mode: `am` or `um-Bi-Directional`.
+    pub mode: DrbRlcMode,
+    /// `sn-FieldLength`, the same in both directions; `None` when absent
+    /// (`Cond Reestab`: mandatory at RLC bearer setup).
+    pub sn_size: Option<SnSize>,
+    /// The timers and AM parameters. For UM only `t_reassembly` is received; the
+    /// other fields are the entity's defaults, which a UM entity does not use.
+    pub parameters: RlcAmConfig,
+}
+
+/// A received `rlc-Config` (TS 38.331 §6.3.2, issue #681).
+///
+/// Refused: the unidirectional UM alternatives (a DRB here is bi-directional),
+/// SN lengths that differ between the directions (one entity, one SN space) or
+/// are not valid for the mode, and spare code points.
+pub fn received_rlc_config(
+    config: &RLC_Config,
+) -> Result<ReceivedRlcConfig, RrcReconfigurationError> {
+    let am_sn = |sn: &SN_FieldLengthAM| match sn.0 {
+        SN_FieldLengthAM::SIZE12 => Ok(SnSize::Sn12),
+        SN_FieldLengthAM::SIZE18 => Ok(SnSize::Sn18),
+        other => Err(RrcReconfigurationError::InvalidFieldValue(format!(
+            "SN-FieldLengthAM code point {other}"
+        ))),
+    };
+    let um_sn = |sn: &SN_FieldLengthUM| match sn.0 {
+        SN_FieldLengthUM::SIZE6 => Ok(SnSize::Sn6),
+        SN_FieldLengthUM::SIZE12 => Ok(SnSize::Sn12),
+        other => Err(RrcReconfigurationError::InvalidFieldValue(format!(
+            "SN-FieldLengthUM code point {other}"
+        ))),
+    };
+    let one_sn = |ul: Option<SnSize>, dl: Option<SnSize>| match (ul, dl) {
+        (Some(ul), Some(dl)) if ul != dl => {
+            Err(RrcReconfigurationError::InvalidFieldValue(format!(
+                "UL sn-FieldLength {ul:?} and DL {dl:?} differ; one RLC entity has one SN length"
+            )))
+        }
+        (ul, dl) => Ok(ul.or(dl)),
+    };
+    let t_reassembly =
+        |t: &T_Reassembly| received_ms(t_reassembly_ms(), t.0, "t-Reassembly").map(Some);
+    match config {
+        RLC_Config::Am(am) => {
+            let ul = &am.ul_am_rlc;
+            let dl = &am.dl_am_rlc;
+            let sn_size = one_sn(
+                ul.sn_field_length.as_ref().map(am_sn).transpose()?,
+                dl.sn_field_length.as_ref().map(am_sn).transpose()?,
+            )?;
+            let poll_pdu = if ul.poll_pdu.0 == PollPDU::INFINITY {
+                None
+            } else {
+                std::num::NonZeroU32::new(code_point(POLL_PDU, ul.poll_pdu.0, "pollPDU")?)
+            };
+            let poll_byte = if ul.poll_byte.0 == PollByte::INFINITY {
+                None
+            } else {
+                std::num::NonZeroU64::new(
+                    code_point(POLL_BYTE_KB, ul.poll_byte.0, "pollByte")? * 1000,
+                )
+            };
+            let max_retx_threshold = std::num::NonZeroU8::new(code_point(
+                MAX_RETX_THRESHOLD,
+                ul.max_retx_threshold.0,
+                "maxRetxThreshold",
+            )?)
+            .unwrap_or(nextgsim_rlc::DEFAULT_MAX_RETX_THRESHOLD);
+            Ok(ReceivedRlcConfig {
+                mode: DrbRlcMode::Acknowledged,
+                sn_size,
+                parameters: RlcAmConfig {
+                    t_poll_retransmit: Some(received_ms(
+                        t_poll_retransmit_ms(),
+                        ul.t_poll_retransmit.0,
+                        "t-PollRetransmit",
+                    )?),
+                    poll_pdu,
+                    poll_byte,
+                    max_retx_threshold,
+                    t_reassembly: t_reassembly(&dl.t_reassembly)?,
+                    t_status_prohibit: Some(received_ms(
+                        t_status_prohibit_ms(),
+                        dl.t_status_prohibit.0,
+                        "t-StatusProhibit",
+                    )?),
+                },
+            })
+        }
+        RLC_Config::Um_Bi_Directional(um) => Ok(ReceivedRlcConfig {
+            mode: DrbRlcMode::Unacknowledged,
+            sn_size: one_sn(
+                um.ul_um_rlc
+                    .sn_field_length
+                    .as_ref()
+                    .map(um_sn)
+                    .transpose()?,
+                um.dl_um_rlc
+                    .sn_field_length
+                    .as_ref()
+                    .map(um_sn)
+                    .transpose()?,
+            )?,
+            parameters: RlcAmConfig {
+                t_reassembly: t_reassembly(&um.dl_um_rlc.t_reassembly)?,
+                ..RlcAmConfig::default()
+            },
+        }),
+        RLC_Config::Um_Uni_Directional_UL(_) | RLC_Config::Um_Uni_Directional_DL(_) => {
+            Err(RrcReconfigurationError::InvalidFieldValue(
+                "a unidirectional RLC UM configuration for a DRB; this UE's DRBs are \
+                 bi-directional"
+                    .to_string(),
+            ))
+        }
+    }
+}
+
+/// The uplink parameters of a received `mac-LogicalChannelConfig` (TS 38.321
+/// §5.4.3.1, TS 38.331 §6.3.2, issue #681).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceivedLogicalChannelConfig {
+    /// `priority`, 1 (highest) to 16.
+    pub priority: u8,
+    /// `prioritisedBitRate` in kBps; `None` is `infinity`.
+    pub prioritised_bit_rate_kbps: Option<u32>,
+    /// `bucketSizeDuration` in milliseconds.
+    pub bucket_size_duration_ms: u16,
+    /// `logicalChannelGroup`, when configured.
+    pub logical_channel_group: Option<u8>,
+}
+
+/// A received `mac-LogicalChannelConfig` (issue #681). `Ok(None)` without
+/// `ul-SpecificParameters`, which a DRB's logical channel with uplink has
+/// (`Cond UL`). Refused: a spare `bucketSizeDuration`.
+pub fn received_logical_channel_config(
+    config: &LogicalChannelConfig,
+) -> Result<Option<ReceivedLogicalChannelConfig>, RrcReconfigurationError> {
+    let Some(ul) = config.ul_specific_parameters.as_ref() else {
+        return Ok(None);
+    };
+    let prioritised_bit_rate_kbps = if ul.prioritised_bit_rate.0
+        == LogicalChannelConfigUl_SpecificParametersPrioritisedBitRate::INFINITY
+    {
+        None
+    } else {
+        Some(code_point(
+            PRIORITISED_BIT_RATE_KBPS,
+            ul.prioritised_bit_rate.0,
+            "prioritisedBitRate",
+        )?)
+    };
+    Ok(Some(ReceivedLogicalChannelConfig {
+        priority: ul.priority.0,
+        prioritised_bit_rate_kbps,
+        bucket_size_duration_ms: code_point(
+            BUCKET_SIZE_DURATION_MS,
+            ul.bucket_size_duration.0,
+            "bucketSizeDuration",
+        )?,
+        logical_channel_group: ul.logical_channel_group.as_ref().map(|g| g.0),
+    }))
 }
 
 #[cfg(test)]
@@ -792,5 +1113,174 @@ mod tests {
         assert!(ul.allowed_scs_list.is_none());
         assert!(ul.max_pusch_duration.is_none());
         assert!(ul.configured_grant_type1_allowed.is_none());
+    }
+
+    // ── Received configuration (issue #681) ───────────────────────────────
+
+    /// What the gNB states, the UE reads back as the same entity: the RLC
+    /// configuration for both modes (`RlcAmConfig::default()` is the entity
+    /// defaults the builder states), and the PDCP configuration for the default
+    /// entity and for one with every field changed.
+    #[test]
+    fn a_received_configuration_is_the_one_the_gnb_stated_681() {
+        for (mode, expected) in [
+            (DrbRlcMode::Acknowledged, DrbRlcMode::Acknowledged),
+            (DrbRlcMode::Unacknowledged, DrbRlcMode::Unacknowledged),
+        ] {
+            let received =
+                received_rlc_config(&drb_rlc_config(mode).expect("stated")).expect("received");
+            assert_eq!(
+                received,
+                ReceivedRlcConfig {
+                    mode: expected,
+                    sn_size: Some(DRB_RLC_SN_SIZE),
+                    parameters: RlcAmConfig::default(),
+                },
+                "{mode:?}"
+            );
+        }
+
+        let other = PdcpConfig {
+            sn_size: PdcpSnSize::Sn18,
+            discard_timer_ms: None,
+            t_reordering_ms: Some(100),
+        };
+        for entity in [PdcpConfig::default(), other] {
+            let stated = drb_pdcp_config(&entity, DrbIntegrityProtection::Enabled).expect("stated");
+            let received = received_pdcp_config(&stated)
+                .expect("received")
+                .expect("a DRB part");
+            // Applied to a base that differs in every field, so each one is read.
+            let base = if entity == other {
+                PdcpConfig::default()
+            } else {
+                other
+            };
+            assert_eq!(received.apply_to(base), entity);
+        }
+
+        assert_eq!(
+            received_logical_channel_config(&drb_logical_channel_config()).expect("received"),
+            Some(ReceivedLogicalChannelConfig {
+                priority: 13,
+                prioritised_bit_rate_kbps: Some(8),
+                bucket_size_duration_ms: 100,
+                logical_channel_group: Some(3),
+            })
+        );
+    }
+
+    /// The receive tables are positional too: checked against the generated
+    /// identifiers at their first, last and named entries.
+    #[test]
+    fn the_receive_tables_agree_with_the_generated_identifiers_681() {
+        let pdu = |i| code_point(POLL_PDU, i, "pollPDU").expect("a value");
+        assert_eq!(pdu(PollPDU::P4), 4);
+        assert_eq!(pdu(PollPDU::P6144), 6144);
+        assert_eq!(pdu(PollPDU::P65536), 65536);
+        assert_eq!(POLL_PDU.len(), usize::from(PollPDU::INFINITY));
+
+        let byte = |i| code_point(POLL_BYTE_KB, i, "pollByte").expect("a value");
+        assert_eq!(byte(PollByte::K_B1), 1);
+        assert_eq!(byte(PollByte::K_B25), 25);
+        assert_eq!(byte(PollByte::K_B7500), 7500);
+        assert_eq!(byte(PollByte::M_B8), 8000);
+        assert_eq!(byte(PollByte::M_B40), 40000);
+        assert_eq!(POLL_BYTE_KB.len(), usize::from(PollByte::INFINITY));
+
+        let retx = |i| code_point(MAX_RETX_THRESHOLD, i, "maxRetxThreshold").expect("a value");
+        assert_eq!(retx(UL_AM_RLCMaxRetxThreshold::T1), 1);
+        assert_eq!(retx(UL_AM_RLCMaxRetxThreshold::T6), 6);
+        assert_eq!(retx(UL_AM_RLCMaxRetxThreshold::T32), 32);
+
+        type Pbr = LogicalChannelConfigUl_SpecificParametersPrioritisedBitRate;
+        let pbr = |i| code_point(PRIORITISED_BIT_RATE_KBPS, i, "pbr").expect("a value");
+        assert_eq!(pbr(Pbr::K_BPS0), 0);
+        assert_eq!(pbr(Pbr::K_BPS65536), 65536);
+        assert_eq!(PRIORITISED_BIT_RATE_KBPS.len(), usize::from(Pbr::INFINITY));
+
+        type Bsd = LogicalChannelConfigUl_SpecificParametersBucketSizeDuration;
+        let bsd = |i| code_point(BUCKET_SIZE_DURATION_MS, i, "bsd").expect("a value");
+        assert_eq!(bsd(Bsd::MS5), 5);
+        assert_eq!(bsd(Bsd::MS1000), 1000);
+        assert_eq!(BUCKET_SIZE_DURATION_MS.len(), usize::from(Bsd::SPARE7));
+
+        let reassembly = |i| received_ms(t_reassembly_ms(), i, "t").expect("a value");
+        assert_eq!(reassembly(T_Reassembly::MS0), Duration::ZERO);
+        assert_eq!(reassembly(T_Reassembly::MS200), Duration::from_millis(200));
+        let poll = |i| received_ms(t_poll_retransmit_ms(), i, "t").expect("a value");
+        assert_eq!(poll(T_PollRetransmit::MS5), Duration::from_millis(5));
+        assert_eq!(poll(T_PollRetransmit::MS4000), Duration::from_millis(4000));
+        let prohibit = |i| received_ms(t_status_prohibit_ms(), i, "t").expect("a value");
+        assert_eq!(
+            prohibit(T_StatusProhibit::MS2400),
+            Duration::from_millis(2400)
+        );
+    }
+
+    /// A received configuration this UE cannot run, or a spare code point, is
+    /// refused with the field named, and never rounded to a neighbour.
+    #[test]
+    fn a_received_configuration_it_cannot_run_is_refused_681() {
+        let refused = |r: Result<ReceivedRlcConfig, RrcReconfigurationError>, what: &str| {
+            assert!(
+                matches!(r, Err(RrcReconfigurationError::InvalidFieldValue(_))),
+                "{what}: {r:?}"
+            );
+        };
+        let am = || match drb_rlc_config(DrbRlcMode::Acknowledged).expect("stated") {
+            RLC_Config::Am(am) => am,
+            other => panic!("{other:?}"),
+        };
+        let mut c = am();
+        c.ul_am_rlc.sn_field_length = Some(SN_FieldLengthAM(SN_FieldLengthAM::SIZE18));
+        refused(
+            received_rlc_config(&RLC_Config::Am(c)),
+            "UL and DL SN differ",
+        );
+        let mut c = am();
+        c.dl_am_rlc.t_reassembly = T_Reassembly(T_Reassembly::SPARE1);
+        refused(
+            received_rlc_config(&RLC_Config::Am(c)),
+            "spare t-Reassembly",
+        );
+        let mut c = am();
+        c.ul_am_rlc.poll_pdu = PollPDU(PollPDU::SPARE1);
+        refused(received_rlc_config(&RLC_Config::Am(c)), "spare pollPDU");
+        let mut c = am();
+        c.ul_am_rlc.poll_byte = PollByte(PollByte::SPARE1);
+        refused(received_rlc_config(&RLC_Config::Am(c)), "spare pollByte");
+        let mut c = am();
+        c.ul_am_rlc.poll_pdu = PollPDU(PollPDU::INFINITY);
+        c.ul_am_rlc.poll_byte = PollByte(PollByte::INFINITY);
+        let received = received_rlc_config(&RLC_Config::Am(c)).expect("infinity is a value");
+        assert_eq!(
+            (received.parameters.poll_pdu, received.parameters.poll_byte),
+            (None, None),
+            "infinity is no counter"
+        );
+        refused(
+            received_rlc_config(&RLC_Config::Um_Uni_Directional_UL(
+                crate::codec::generated::RLC_Config_um_Uni_Directional_UL {
+                    ul_um_rlc: UL_UM_RLC {
+                        sn_field_length: Some(SN_FieldLengthUM(SN_FieldLengthUM::SIZE12)),
+                    },
+                },
+            )),
+            "unidirectional UM",
+        );
+
+        let mut pdcp = drb_pdcp_config(&PdcpConfig::default(), DrbIntegrityProtection::Disabled)
+            .expect("stated");
+        let drb = pdcp.drb.as_mut().expect("a DRB part");
+        drb.pdcp_sn_size_dl = Some(PDCP_ConfigDrbPdcp_SN_SizeDL(
+            PDCP_ConfigDrbPdcp_SN_SizeDL::LEN18BITS,
+        ));
+        assert!(matches!(
+            received_pdcp_config(&pdcp),
+            Err(RrcReconfigurationError::InvalidFieldValue(_))
+        ));
+        pdcp.drb = None;
+        assert_eq!(received_pdcp_config(&pdcp).expect("no DRB part"), None);
     }
 }

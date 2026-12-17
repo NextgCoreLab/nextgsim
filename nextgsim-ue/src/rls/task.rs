@@ -20,14 +20,79 @@ use crate::tasks::{NasMessage, RlfCause, RlsMessage, RrcMessage, Task, TaskMessa
 /// `rrc::cell_selection::CELL_LOST_THRESHOLD_DBM`, which is what makes the cell
 /// selector drop the cell.
 const CELL_SIGNAL_LOST_DBM: i32 = i32::MIN;
+
+/// The SN length of a DRB's RLC entity when the UE received no `rlc-Config` for
+/// it: 12 bits, legal in both modes, and what this simulator's gNB states.
+const UNCONFIGURED_DRB_SN_SIZE: SnSize = SnSize::Sn12;
+
+/// Whether `sn_size` is an SN length of `mode` (TS 38.322 §6.2.3.3): UM has 6
+/// and 12 bits, AM 12 and 18. `RlcEntity::new` panics on any other pairing.
+fn sn_size_valid_for(mode: RlcMode, sn_size: SnSize) -> bool {
+    !matches!(
+        (mode, sn_size),
+        (RlcMode::UnacknowledgedMode, SnSize::Sn18) | (RlcMode::AcknowledgedMode, SnSize::Sn6)
+    )
+}
+
+/// What the network configured for one DRB's L2 entities (#681).
+#[derive(Debug, Clone, Copy, Default)]
+struct DrbL2Config {
+    /// From the DRB's `pdcp-Config`. Only a PDCP entity reads it, and there is
+    /// none without `drb-pdcp`.
+    #[cfg_attr(not(feature = "drb-pdcp"), allow(dead_code))]
+    pdcp: Option<nextgsim_pdcp::PdcpConfig>,
+    /// From the `rlc-Config` of the RLC bearer serving the DRB.
+    rlc: Option<RlcBearer>,
+}
+
+/// The RLC entity of one DRB: its mode, SN length and parameters.
+#[derive(Debug, Clone, Copy)]
+struct RlcBearer {
+    mode: RlcMode,
+    sn_size: SnSize,
+    parameters: RlcAmConfig,
+}
+
+impl RlcBearer {
+    /// The entity of a DRB whose `rlc-Config` was not received: UM, or AM when
+    /// its session is listed in `rlc_am_psis`, at 12 bits with the defaults.
+    fn unconfigured(listed_for_am: bool) -> Self {
+        Self {
+            mode: if listed_for_am {
+                RlcMode::AcknowledgedMode
+            } else {
+                RlcMode::UnacknowledgedMode
+            },
+            sn_size: UNCONFIGURED_DRB_SN_SIZE,
+            parameters: RlcAmConfig::default(),
+        }
+    }
+
+    fn new_entity(&self) -> RlcEntity {
+        let mut entity = RlcEntity::new(self.mode, self.sn_size);
+        self.apply_to(&mut entity);
+        entity
+    }
+
+    /// The parameters, to an entity of this mode. UM has only `t-Reassembly`.
+    fn apply_to(&self, entity: &mut RlcEntity) {
+        match self.mode {
+            RlcMode::AcknowledgedMode => entity.apply_am_config(self.parameters),
+            _ => entity.set_t_reassembly(self.parameters.t_reassembly),
+        }
+    }
+}
 use nextgsim_common::config::SimPosition;
 use nextgsim_common::OctetString;
 #[cfg(feature = "drb-pdcp")]
-use nextgsim_pdcp::{Pdcp, PdcpConfig};
-use nextgsim_rlc::{RlcEntity, RlcMode, SnSize};
+use nextgsim_pdcp::Pdcp;
+use nextgsim_rlc::{RlcAmConfig, RlcEntity, RlcMode, SnSize};
 use nextgsim_rls::{
     codec, CellSearchEvent, RlsMessage as RlsProtocolMessage, RlsTransport, RrcChannel, SimCoord,
     TransportEvent, UeCellSearch,
+};
+use nextgsim_rrc::procedures::{
+    ReceivedLogicalChannelConfig, ReceivedPdcpConfig, ReceivedRlcConfig,
 };
 
 use nextgsim_common::peer_addr::PeerAddr;
@@ -122,8 +187,9 @@ pub struct RlsTask {
     /// The same, for HeartbeatAcks from addresses outside the search space (#345)
     unknown_ack_sources: UnknownSourceWarner,
     sti: u64,
-    /// RLC entities keyed by DRB identity.
-    /// Each entry is a UM SN12 entity used for user-plane data on that bearer.
+    /// RLC entities keyed by DRB identity, one per bearer for its user-plane
+    /// data: built from the DRB's received `rlc-Config` (#681), or a UM SN12
+    /// entity when none was received.
     ///
     /// Keyed on the DRB identity and not the PSI since issue #44: with
     /// `sdap-dataplane` one PDU session has two DRBs, and a PSI key would make them
@@ -147,6 +213,13 @@ pub struct RlsTask {
     /// identities into 1..=32, so inverting it would take a search that can match the
     /// wrong session.
     drb_to_psi: HashMap<i32, i32>,
+    /// What the network configured for each DRB's L2 entities (#681), from
+    /// [`RlsMessage::ConfigureDrbL2`], keyed by DRB identity.
+    ///
+    /// Kept apart from the entities, because an entity is created on first use
+    /// and RLC entities are re-created after a re-establishment: each is built
+    /// from this, and the configuration has to outlive the entity to be there.
+    drb_l2: HashMap<i32, DrbL2Config>,
     /// Which DRB each PDU session's uplink leaves on, and the QFI it is stamped with
     /// (issue #44, TS 37.324 §5.1).
     ///
@@ -294,6 +367,7 @@ impl RlsTask {
             #[cfg(feature = "drb-pdcp")]
             pdcp_entities: HashMap::new(),
             drb_to_psi: HashMap::new(),
+            drb_l2: HashMap::new(),
             #[cfg(feature = "sdap-dataplane")]
             sdap_uplink: HashMap::new(),
             #[cfg(feature = "sdap-dataplane")]
@@ -459,11 +533,19 @@ impl RlsTask {
     /// and with `sdap-dataplane` a session has two of them. Sharing one would have the
     /// two bearers share a COUNT, which under `up-security` means two flows ciphered
     /// with the same keystream.
+    ///
+    /// A new entity takes the DRB's received `pdcp-Config` (TS 38.331
+    /// §5.3.5.6.5, #681), or this simulator's defaults when none was received.
     #[cfg(feature = "drb-pdcp")]
     fn pdcp_entity_for(&mut self, drb_id: i32) -> &mut Pdcp {
+        let config = self
+            .drb_l2
+            .get(&drb_id)
+            .and_then(|c| c.pdcp)
+            .unwrap_or_default();
         self.pdcp_entities
             .entry(drb_id)
-            .or_insert_with(|| Pdcp::new(PdcpConfig::default()))
+            .or_insert_with(|| Pdcp::new(config))
     }
 
     /// Install (or remove) user-plane security on one DRB (issue #32).
@@ -636,20 +718,6 @@ impl RlsTask {
         self.started_at.elapsed().as_millis() as u64
     }
 
-    /// Returns the RLC entity for one radio bearer, creating a UM SN12 entity on
-    /// first use.
-    ///
-    /// One entity per bearer (TS 38.322 §4.2.1), so each DRB has its own
-    /// sequence-number space and reassembly buffer. Keyed on `drb_id` since issue #44:
-    /// keying on the PSI interleaved a session's two DRBs into one SN counter while
-    /// the gNB demultiplexed them into per-bearer entities each expecting a contiguous
-    /// sequence, so a second bearer corrupted both rather than failing cleanly.
-    ///
-    /// `psi` comes along even though it is not the key, for two reasons. The RLC
-    /// **mode** is configured per PDU session (`rlc_am_psis` is a list of PSIs), so the
-    /// AM decision can only be made from the PSI; and a received SDU has to be handed
-    /// to NAS under its session, so [`Self::drb_to_psi`] is recorded here — the one
-    /// place every bearer passes through.
     /// Drop every DRB's L2 entities and DRB-to-session records (#315): no DRB
     /// outlives its RRC connection (TS 38.331 §5.3.11).
     fn release_drbs(&mut self) {
@@ -658,6 +726,7 @@ impl RlsTask {
         #[cfg(feature = "drb-pdcp")]
         self.pdcp_entities.clear();
         self.drb_to_psi.clear();
+        self.drb_l2.clear();
         #[cfg(feature = "sdap-dataplane")]
         {
             self.sdap_uplink.clear();
@@ -670,9 +739,9 @@ impl RlsTask {
 
     /// Re-establish every DRB (#315) after a handover: RLC entities are dropped
     /// (re-created on next use, which is RLC re-establishment for UM, TS 38.322
-    /// §5.1.2), PDCP entities re-established in place so their keys stay
-    /// (TS 38.323 §5.1.2), and the SDUs the PDCP reception buffers held are
-    /// delivered.
+    /// §5.1.2, from the DRB's stored configuration, #681), PDCP entities
+    /// re-established in place so their keys stay (TS 38.323 §5.1.2), and the
+    /// SDUs the PDCP reception buffers held are delivered.
     async fn reestablish_drbs(&mut self) {
         self.rlc_entities.clear();
         #[cfg(feature = "drb-pdcp")]
@@ -688,16 +757,121 @@ impl RlsTask {
         debug!("DRB L2 entities re-established (reconfiguration with sync)");
     }
 
+    /// Returns the RLC entity for one radio bearer, creating it on first use from
+    /// the DRB's received `rlc-Config` (TS 38.331 §5.3.5.5.4, #681).
+    ///
+    /// One entity per bearer (TS 38.322 §4.2.1), so each DRB has its own
+    /// sequence-number space and reassembly buffer. Keyed on `drb_id` since issue #44:
+    /// keying on the PSI interleaved a session's two DRBs into one SN counter while
+    /// the gNB demultiplexed them into per-bearer entities each expecting a contiguous
+    /// sequence, so a second bearer corrupted both rather than failing cleanly.
+    ///
+    /// `psi` comes along even though it is not the key, for two reasons. A DRB
+    /// whose `rlc-Config` the UE has not received (a gNB that sent none) takes
+    /// UM SN12, or AM when its session is listed in `rlc_am_psis`, which is
+    /// configured per PDU session; and a received SDU has to be handed to NAS
+    /// under its session, so [`Self::drb_to_psi`] is recorded here, the one place
+    /// every bearer passes through.
+    ///
+    /// The received configuration wins over `rlc_am_psis`: the gNB built its own
+    /// entity from what it sent, so that is the entity this one has to match.
     fn rlc_entity_for(&mut self, drb_id: i32, psi: i32) -> &mut RlcEntity {
-        let mode = if self.task_base.config.rlc_am_psis.contains(&(psi as u8)) {
-            RlcMode::AcknowledgedMode
-        } else {
-            RlcMode::UnacknowledgedMode
-        };
+        let bearer = self
+            .drb_l2
+            .get(&drb_id)
+            .and_then(|c| c.rlc)
+            .unwrap_or_else(|| {
+                RlcBearer::unconfigured(self.task_base.config.rlc_am_psis.contains(&(psi as u8)))
+            });
         self.drb_to_psi.insert(drb_id, psi);
         self.rlc_entities
             .entry(drb_id)
-            .or_insert_with(|| RlcEntity::new(mode, SnSize::Sn12))
+            .or_insert_with(|| bearer.new_entity())
+    }
+
+    /// Configure one DRB's L2 entities from what the network sent for it
+    /// (TS 38.331 §5.3.5.6.5, §5.3.5.5.4, #681).
+    ///
+    /// The configuration is stored, and an entity not yet created is built from
+    /// it. An RLC entity that exists is reconfigured in place (its timers and AM
+    /// parameters), or dropped when the mode or SN length changed, so the next use
+    /// creates the entity the configuration names: an entity of the wrong mode
+    /// would parse every PDU of its peer with the wrong header. A PDCP entity
+    /// that exists keeps running as it is (a warning names the difference): the
+    /// network does not change a running DRB's PDCP configuration in this
+    /// simulator, and replacing the entity would restart its COUNT.
+    fn configure_drb_l2(
+        &mut self,
+        drb_id: i32,
+        pdcp: Option<ReceivedPdcpConfig>,
+        rlc: Option<ReceivedRlcConfig>,
+        logical_channel: Option<ReceivedLogicalChannelConfig>,
+    ) {
+        let stored = self.drb_l2.entry(drb_id).or_default();
+        if let Some(received) = pdcp {
+            let config = received.apply_to(stored.pdcp.unwrap_or_default());
+            stored.pdcp = Some(config);
+            debug!("DRB {drb_id}: PDCP configured: {config:?}");
+            #[cfg(feature = "drb-pdcp")]
+            if let Some(entity) = self.pdcp_entities.get(&drb_id) {
+                if *entity.config() != config {
+                    warn!(
+                        "DRB {drb_id}: the running PDCP entity keeps {:?}; the received \
+                         {config:?} applies when the entity is next created",
+                        entity.config()
+                    );
+                }
+            }
+        }
+        if let Some(received) = rlc {
+            let mode = RlcMode::from(received.mode);
+            // `sn-FieldLength` is mandatory at RLC bearer setup and may be left out
+            // of a modification, which keeps the length in force.
+            let in_force = stored.rlc;
+            let sn_size = received
+                .sn_size
+                .or(in_force.map(|b| b.sn_size))
+                .unwrap_or(UNCONFIGURED_DRB_SN_SIZE);
+            if !sn_size_valid_for(mode, sn_size) {
+                warn!(
+                    "DRB {drb_id}: an {sn_size:?} SN is not valid for {mode:?} \
+                     (TS 38.322 §6.2.3.3); the RLC configuration is not applied"
+                );
+            } else {
+                let bearer = RlcBearer {
+                    mode,
+                    sn_size,
+                    parameters: received.parameters,
+                };
+                stored.rlc = Some(bearer);
+                debug!("DRB {drb_id}: RLC configured: {bearer:?}");
+                // The entity in force was built from `in_force`, or unconfigured.
+                let built_sn = in_force.map_or(UNCONFIGURED_DRB_SN_SIZE, |b| b.sn_size);
+                if let Some(entity) = self.rlc_entities.get_mut(&drb_id) {
+                    if entity.mode != mode || built_sn != sn_size {
+                        self.rlc_entities.remove(&drb_id);
+                        debug!(
+                            "DRB {drb_id}: RLC entity dropped for the new mode or SN length; \
+                             the next use creates it"
+                        );
+                    } else {
+                        bearer.apply_to(entity);
+                    }
+                }
+            }
+        }
+        // Recorded, not applied: RLS stands in for the MAC, so there is no logical
+        // channel prioritisation for these to drive.
+        if let Some(lch) = logical_channel {
+            debug!(
+                "DRB {drb_id}: logical channel priority {}, prioritisedBitRate {:?} kBps, \
+                 bucketSizeDuration {} ms, group {:?} (not applied: no MAC)",
+                lch.priority,
+                lch.prioritised_bit_rate_kbps,
+                lch.bucket_size_duration_ms,
+                lch.logical_channel_group
+            );
+        }
     }
 
     /// Drive every PDCP entity's `t-Reordering` and deliver whatever expires
@@ -1543,6 +1717,12 @@ impl RlsTask {
                 pdu,
             } => self.handle_rrc_pdu_delivery(channel, pdu_id, pdu).await,
             RlsMessage::ResetSti => self.handle_reset_sti(),
+            RlsMessage::ConfigureDrbL2 {
+                drb_id,
+                pdcp,
+                rlc,
+                logical_channel,
+            } => self.configure_drb_l2(drb_id, pdcp, rlc, logical_channel),
             RlsMessage::ReleaseDrbs => self.release_drbs(),
             RlsMessage::ReestablishDrbs => self.reestablish_drbs().await,
             RlsMessage::DataPduDelivery { psi, pdu } => {
@@ -2163,6 +2343,167 @@ mod tests {
             task.rlc_entity_for(1, 1).mode,
             RlcMode::UnacknowledgedMode,
             "an unlisted PSI keeps the UM default"
+        );
+    }
+
+    // ── DRB L2 configuration from the network (#681) ─────────────────────────
+
+    /// What the gNB's DRB setup states for a bearer, as this UE's RRC task reads
+    /// it: the gNB builder's `rlc-Config`, decoded.
+    fn stated_rlc(
+        mode: nextgsim_rrc::procedures::DrbRlcMode,
+    ) -> nextgsim_rrc::procedures::ReceivedRlcConfig {
+        use nextgsim_rrc::procedures::{drb_rlc_config, received_rlc_config};
+        received_rlc_config(&drb_rlc_config(mode).expect("stated")).expect("received")
+    }
+
+    fn configure_rlc(task: &mut RlsTask, drb_id: i32, rlc: ReceivedRlcConfig) {
+        task.configure_drb_l2(drb_id, None, Some(rlc), None);
+    }
+
+    /// #681: a gNB configured for AM on a session the UE's own configuration lists
+    /// as UM still yields matching AM entities. The UE's entity is the one the
+    /// received `rlc-Config` names, and it is the gNB's: an SDU the gNB's entity
+    /// segments arrives whole, and the UE owes the STATUS report an AM peer polls
+    /// for. Before, the UE ran UM from its own `rlc_am_psis` and read the gNB's
+    /// AMD PDUs with the UM header.
+    #[test]
+    fn a_gnb_configured_for_am_on_a_session_the_ue_lists_as_um_yields_matching_am_entities_681() {
+        use nextgsim_rrc::procedures::{DrbRlcMode, DRB_RLC_SN_SIZE};
+
+        // The UE lists no session for AM: on its own it would build UM for PSI 1.
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        configure_rlc(&mut task, 1, stated_rlc(DrbRlcMode::Acknowledged));
+
+        // The gNB's entity for the same bearer, as its RLS task builds it.
+        let mut gnb = RlcEntity::new(RlcMode::from(DrbRlcMode::Acknowledged), DRB_RLC_SN_SIZE);
+        let sdu: Vec<u8> = (0..400u32).map(|i| (i % 251) as u8).collect();
+        gnb.submit_sdu(sdu.clone());
+
+        let ue = task.rlc_entity_for(1, 1);
+        assert_eq!(
+            ue.mode,
+            RlcMode::AcknowledgedMode,
+            "the gNB's mode, not rlc_am_psis"
+        );
+        assert_eq!(
+            ue.am_config(),
+            RlcAmConfig::default(),
+            "the stated parameters"
+        );
+        // Segmented, so the SI and SO fields of the AMD header are read too.
+        while let Some(pdu) = gnb.build_pdu(150) {
+            ue.receive_pdu_checked(&pdu)
+                .expect("an AMD PDU the UE's entity parses");
+        }
+        assert_eq!(ue.poll_reassembled(), Some(sdu), "the SDU arrives whole");
+        assert!(
+            ue.build_status_pdu().is_some(),
+            "the gNB polled, so the UE owes a STATUS report"
+        );
+    }
+
+    /// #681: an entity that exists when the configuration arrives. One of another
+    /// mode is dropped, and the next use creates the configured one; one of the
+    /// same mode and SN length is kept, with the received parameters applied.
+    #[test]
+    fn a_running_rlc_entity_is_rebuilt_for_a_new_mode_and_reconfigured_otherwise_681() {
+        use nextgsim_rrc::procedures::DrbRlcMode;
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+
+        // Created before any configuration, from the UE's own defaults: UM.
+        task.rlc_entity_for(4, 1).submit_sdu(vec![1; 10]);
+        configure_rlc(&mut task, 4, stated_rlc(DrbRlcMode::Acknowledged));
+        let rebuilt = task.rlc_entity_for(4, 1);
+        assert_eq!(rebuilt.mode, RlcMode::AcknowledgedMode);
+        assert!(rebuilt.tx_buffer.is_empty(), "a new entity, not the UM one");
+
+        // The same mode again, with other timers: reconfigured in place.
+        rebuilt.submit_sdu(vec![2; 10]);
+        let mut changed = stated_rlc(DrbRlcMode::Acknowledged);
+        changed.parameters.t_status_prohibit = Some(Duration::from_millis(35));
+        changed.parameters.poll_pdu = std::num::NonZeroU32::new(64);
+        configure_rlc(&mut task, 4, changed);
+        let kept = task.rlc_entity_for(4, 1);
+        assert_eq!(kept.tx_buffer.len(), 1, "the running entity is kept");
+        assert_eq!(
+            kept.am_config(),
+            changed.parameters,
+            "with the new parameters"
+        );
+
+        // A modification without sn-FieldLength keeps the length in force; a
+        // pairing RlcEntity::new would panic on is refused, not applied.
+        let mut um = stated_rlc(DrbRlcMode::Unacknowledged);
+        um.sn_size = None;
+        task.drb_l2
+            .get_mut(&4)
+            .and_then(|c| c.rlc.as_mut())
+            .expect("stored")
+            .sn_size = SnSize::Sn18;
+        configure_rlc(&mut task, 4, um);
+        assert_eq!(
+            task.rlc_entity_for(4, 1).mode,
+            RlcMode::AcknowledgedMode,
+            "UM at 18 bits is not applied"
+        );
+    }
+
+    /// #681: the configuration outlives a re-establishment, which re-creates the
+    /// RLC entities from it, and not a release, after which a DRB is new.
+    #[tokio::test]
+    async fn the_drb_configuration_survives_a_reestablishment_and_not_a_release_681() {
+        use nextgsim_rrc::procedures::DrbRlcMode;
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        task.handle_rls_message(RlsMessage::ConfigureDrbL2 {
+            drb_id: 2,
+            pdcp: None,
+            rlc: Some(stated_rlc(DrbRlcMode::Acknowledged)),
+            logical_channel: None,
+        })
+        .await;
+        task.rlc_entity_for(2, 1);
+
+        task.handle_rls_message(RlsMessage::ReestablishDrbs).await;
+        assert_eq!(task.rlc_entity_for(2, 1).mode, RlcMode::AcknowledgedMode);
+
+        task.handle_rls_message(RlsMessage::ReleaseDrbs).await;
+        assert_eq!(
+            task.rlc_entity_for(2, 1).mode,
+            RlcMode::UnacknowledgedMode,
+            "after a release the DRB has no configuration, and PSI 1 is not in rlc_am_psis"
+        );
+    }
+
+    /// #681 with `drb-pdcp`: the DRB's PDCP entity is created from the received
+    /// `pdcp-Config`, here one that differs from the defaults in every field.
+    #[cfg(feature = "drb-pdcp")]
+    #[test]
+    fn a_drb_pdcp_entity_is_created_from_the_received_configuration_681() {
+        use nextgsim_pdcp::{PdcpConfig, PdcpSnSize};
+        use nextgsim_rrc::procedures::rrc_reconfiguration::DrbIntegrityProtection;
+        use nextgsim_rrc::procedures::{drb_pdcp_config, received_pdcp_config};
+
+        let stated = PdcpConfig {
+            sn_size: PdcpSnSize::Sn18,
+            discard_timer_ms: Some(100),
+            t_reordering_ms: Some(40),
+        };
+        let received = received_pdcp_config(
+            &drb_pdcp_config(&stated, DrbIntegrityProtection::Disabled).expect("stated"),
+        )
+        .expect("received");
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        task.configure_drb_l2(3, received, None, None);
+        assert_eq!(*task.pdcp_entity_for(3).config(), stated);
+        assert_eq!(
+            *task.pdcp_entity_for(4).config(),
+            PdcpConfig::default(),
+            "a DRB with no received configuration keeps the defaults"
         );
     }
 

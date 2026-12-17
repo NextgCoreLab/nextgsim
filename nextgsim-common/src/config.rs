@@ -437,10 +437,10 @@ pub struct GnbConfig {
     /// feedback traffic and head-of-line blocking (AM delivers in order).
     ///
     /// Empty (the default) leaves every bearer on UM SN12, byte-for-byte as
-    /// before. **Both ends must list the same PSIs**: the gNB states the mode
-    /// in each DRB's `rlc-Config` (issue #616), but the UE takes its mode from
-    /// its own `rlc_am_psis`, not from the message, so a one-sided setting has
-    /// the peers parsing each other's PDUs with the wrong header shape.
+    /// before. The gNB states the mode in each DRB's `rlc-Config` (issue #616),
+    /// and the UE builds its entity from that (#681), so only the gNB's list
+    /// decides; the UE's own `rlc_am_psis` applies only to a DRB whose
+    /// `rlc-Config` it did not receive.
     #[serde(default)]
     pub rlc_am_psis: Vec<u8>,
     /// File holding the GTP-U restart counter across restarts (TS 23.007).
@@ -2638,10 +2638,10 @@ pub struct UeConfig {
     /// feedback traffic and head-of-line blocking (AM delivers in order).
     ///
     /// Empty (the default) leaves every bearer on UM SN12, byte-for-byte as
-    /// before. **Both ends must list the same PSIs**: the gNB states the mode
-    /// in each DRB's `rlc-Config` (issue #616), but this UE takes its mode from
-    /// this list, not from the message, so a one-sided setting has the peers
-    /// parsing each other's PDUs with the wrong header shape.
+    /// before. Only a fallback: this UE builds a DRB's RLC entity from the
+    /// `rlc-Config` the gNB sends for it (issue #681), and this list applies
+    /// only to a DRB whose `rlc-Config` it did not receive. Listing the same
+    /// PSIs as the gNB keeps the two ends agreeing even then.
     #[serde(default)]
     pub rlc_am_psis: Vec<u8>,
     /// Arm conditional handover (CHO): store the candidate target
