@@ -21,6 +21,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - nr-ue writes a policy rule (priority 20039) and a route table (`0x4E470000` + the interface index)
   per PDU session into its network namespace unless `-r` / `--no-routing-config` is given (since
   #650). Where policy routing is unsupported (not Linux) it says so at debug level only. #659
+- nr-ue puts the UAV's Remote ID (`uav_config.uav_id`) in its UAV tracking report only when
+  `uav_config.remote_id_enabled` is set; off, the report carries the position alone. Before, the
+  flag was read by nothing. Direct Remote ID broadcast (ASTM F3411 over PC5) is still not
+  implemented. #599
+
+### Fixed
+- The agent coordinator's in-flight handover count (for a `MaxConcurrentHandovers` safety rule) is
+  now the handovers its queue holds, so a blocked, superseded or failed handover no longer stays
+  counted. #613
 
 ## [0.2.0] — 2026-12-10
 

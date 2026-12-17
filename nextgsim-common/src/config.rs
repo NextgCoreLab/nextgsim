@@ -1914,7 +1914,9 @@ pub struct UavConfig {
     /// Maximum flight altitude (meters)
     #[serde(default = "default_uav_alt")]
     pub max_altitude_meters: f64,
-    /// Remote identification enabled (broadcast ID)
+    /// Put the UAV's Remote ID (`uav_id`) in the UE's UAV tracking report
+    /// (#599). Off, the report carries the position alone. Direct Remote ID
+    /// broadcast (ASTM F3411 over PC5) is not implemented.
     #[serde(default)]
     pub remote_id_enabled: bool,
     /// C2 (Command and Control) link `QoS` required
