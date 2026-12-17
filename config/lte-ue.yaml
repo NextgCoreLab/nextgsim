@@ -29,4 +29,6 @@ subscriber:
 # CAP_NET_ADMIN). Remove the section to run without one.
 tun:
   # name: lteuetun5
-  configure_routing: false
+  # The PDN connection's default route and source rule (#653), on unless
+  # false: see docs/configuration.md.
+  configure_routing: true

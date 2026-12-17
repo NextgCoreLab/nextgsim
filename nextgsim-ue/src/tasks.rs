@@ -526,6 +526,24 @@ pub enum NasMessage {
     Enable5gsServices,
 }
 
+impl NasMessage {
+    /// The change of the RRC connection this message reports, if it reports
+    /// one (#642). main.rs hands it to
+    /// [`crate::nas::mm::MmOrchestrator::on_rrc_connection_event`].
+    pub fn rrc_connection_event(&self) -> Option<crate::nas::mm::RrcConnectionEvent> {
+        use crate::nas::mm::RrcConnectionEvent;
+        match self {
+            NasMessage::RrcConnectionSetup => Some(RrcConnectionEvent::Setup),
+            NasMessage::RrcConnectionResumed => Some(RrcConnectionEvent::Resumed),
+            NasMessage::RrcConnectionSuspended => Some(RrcConnectionEvent::Suspended),
+            NasMessage::RadioLinkFailure => Some(RrcConnectionEvent::RadioLinkFailure),
+            NasMessage::RrcConnectionRelease => Some(RrcConnectionEvent::Released),
+            NasMessage::RrcConnectionFallback => Some(RrcConnectionEvent::Fallback),
+            _ => None,
+        }
+    }
+}
+
 // ============================================================================
 // RRC Task Messages
 // ============================================================================

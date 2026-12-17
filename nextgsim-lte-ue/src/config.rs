@@ -43,14 +43,31 @@ pub struct LteUeConfig {
 
 /// The UE's TUN interface (as the NR UE's, `nextgsim_ue::tun`). Creating one
 /// needs `CAP_NET_ADMIN`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunSettings {
     /// Interface name; `lteuetun<EBI>` when absent.
     #[serde(default)]
     pub name: Option<String>,
-    /// Whether to install a route for the PDN address's traffic.
-    #[serde(default)]
+    /// Whether to program the PDN connection's default route and source rule
+    /// (#653, [`crate::tun`]), as the NR UE does for a PDU session. On unless
+    /// set to `false`.
+    #[serde(default = "routing_on")]
     pub configure_routing: bool,
+}
+
+fn routing_on() -> bool {
+    true
+}
+
+/// No name (`lteuetun<EBI>`), routing on: what an empty `tun:` section reads
+/// as.
+impl Default for TunSettings {
+    fn default() -> Self {
+        Self {
+            name: None,
+            configure_routing: routing_on(),
+        }
+    }
 }
 
 /// The subscription (USIM) and the UE's EPS capabilities. Field names follow
@@ -386,6 +403,38 @@ mod tests {
                 "127.0.0.1:4997".parse().unwrap(),
                 "10.0.0.1:5000".parse().unwrap()
             ]
+        );
+    }
+
+    /// **#653**: the PDN connection's routing is on unless the file says
+    /// `configure_routing: false`, as the NR UE's is unless `-r` is given; a
+    /// `tun` section built by the environment override has it on too.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-652): with the serde default back to
+    /// `false`, this fails at "an empty tun section".
+    #[test]
+    fn tun_routing_is_on_unless_turned_off_653() {
+        let head =
+            "plmn: { mcc: 999, mnc: 70, long_mnc: false }\nenb_search_list: [\"127.0.0.1\"]\n";
+        let routing = |tun: &str| {
+            let c: LteUeConfig = serde_yaml::from_str(&format!("{head}{tun}")).unwrap();
+            c.tun.map(|t| t.configure_routing)
+        };
+        assert_eq!(routing("tun: {}\n"), Some(true), "an empty tun section");
+        assert_eq!(
+            routing("tun: { name: lteuetun5 }\n"),
+            Some(true),
+            "a name only"
+        );
+        assert_eq!(
+            routing("tun: { configure_routing: false }\n"),
+            Some(false),
+            "turned off"
+        );
+        assert_eq!(routing(""), None, "no tun section: no interface");
+        assert!(
+            TunSettings::default().configure_routing,
+            "the env override's"
         );
     }
 

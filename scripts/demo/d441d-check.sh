@@ -155,7 +155,9 @@ if [ "$min_chains" -lt 1 ] || [ "$min_chains" -gt "$k" ]; then
     echo "D441D_MIN_CHAINS=$min_chains is outside 1..$k" >&2; exit 2
 fi
 # A dry run stages an empty stand-in for the library and needs no nr-cli.
-if [ "${D441D_DRY_RUN:-0}" = 1 ]; then D441D_ORT_LIB="${D441D_ORT_LIB:-/dev/null}"; nr_cli=/bin/true; fi
+# The `true` executable from PATH (`type -P`, not the builtin): /bin/true is
+# not on macOS (#654).
+if [ "${D441D_DRY_RUN:-0}" = 1 ]; then D441D_ORT_LIB="${D441D_ORT_LIB:-/dev/null}"; nr_cli="$(type -P true)"; fi
 # The d440b reference model and its manifest (#463): what the onnx arm stages.
 model_src="$sim/tools/d440b-model"
 model_pin=""
@@ -180,7 +182,7 @@ set_exactly() {
     local f="$1" re="$2" to="$3" n
     n="$(grep -cE -- "$re" "$f" || true)"
     [ "$n" = 1 ] || { demo_fail "$(basename "$f"): /$re/ matches $n line(s), expected 1"; return 1; }
-    sed -i -E "s|$re|$to|" "$f"
+    demo_sed_i -E "s|$re|$to|" "$f"
 }
 
 # stage_configs DIR SEED MODE: the three configs of one episode under DIR/config.

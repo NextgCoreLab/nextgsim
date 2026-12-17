@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use tokio::signal;
 use tokio::sync::watch;
 use tracing::{debug, error, info, trace, warn};
 
@@ -821,66 +820,34 @@ impl UeApp {
                                 warn!("NAS PDU too short: {} bytes", pdu.len());
                             }
                         }
-                        NasMessage::RrcConnectionSetup => {
-                            info!("RRC connection setup complete");
-                            orch.on_rrc_connection_setup();
-                        }
-                        NasMessage::RrcConnectionResumed => {
-                            info!("RRC connection resumed");
-                            orch.on_rrc_connection_resumed();
-                        }
-                        NasMessage::RrcConnectionFallback => {
-                            // TS 24.501 §5.3.1.2 (#669): 5GMM-IDLE, then the
-                            // message the RRCSetupComplete carries.
-                            warn!("Fallback of the RRC connection");
-                            let outs = orch.on_rrc_connection_fallback();
-                            process_mm_outputs(
-                                outs,
-                                &mut orch,
-                                &mut sm_orch,
-                                &sm_session_params,
-                                &mut plmn_selector,
-                                &task_base,
-                                &tun_tx,
-                                &mut pdu_counter,
-                            )
-                            .await;
-                        }
-                        NasMessage::RrcConnectionRelease
+                        NasMessage::RrcConnectionSetup
+                        | NasMessage::RrcConnectionResumed
+                        | NasMessage::RrcConnectionFallback
                         | NasMessage::RrcConnectionSuspended
-                        | NasMessage::RadioLinkFailure => {
-                            if matches!(msg, NasMessage::RadioLinkFailure) {
-                                warn!("Radio link failure");
-                            } else if matches!(msg, NasMessage::RrcConnectionSuspended) {
-                                info!("RRC connection suspended");
-                            } else {
-                                info!("RRC connection released");
+                        | NasMessage::RadioLinkFailure
+                        | NasMessage::RrcConnectionRelease => {
+                            // #642: the orchestrator hands each to its handler,
+                            // where a test pins the routing. A release, a radio
+                            // link failure and a suspend can start a registration
+                            // that waited for the connection to go (TS 24.501
+                            // §5.5.2.3.2, #265); a suspend keeps the secure
+                            // exchange for the resume (§5.3.1.4, #603); a
+                            // fallback enters 5GMM-IDLE and sends the message
+                            // the RRCSetupComplete carries (§5.3.1.2, #669).
+                            if let Some(event) = msg.rrc_connection_event() {
+                                let outs = orch.on_rrc_connection_event(event);
+                                process_mm_outputs(
+                                    outs,
+                                    &mut orch,
+                                    &mut sm_orch,
+                                    &sm_session_params,
+                                    &mut plmn_selector,
+                                    &task_base,
+                                    &tun_tx,
+                                    &mut pdu_counter,
+                                )
+                                .await;
                             }
-                            // CM-IDLE, plus any registration that had to wait for
-                            // the NAS signalling connection to go (TS 24.501
-                            // §5.5.2.3.2, issue #265).
-                            // A radio link failure also arms the §5.5.1.3.2 f)
-                            // recovery update on the next camp (#372).
-                            // A suspend keeps the secure exchange for the resume
-                            // (TS 24.501 §5.3.1.4, #603).
-                            let outs = match msg {
-                                NasMessage::RadioLinkFailure => orch.on_radio_link_failure(),
-                                NasMessage::RrcConnectionSuspended => {
-                                    orch.on_rrc_connection_suspended()
-                                }
-                                _ => orch.on_nas_signalling_connection_released(),
-                            };
-                            process_mm_outputs(
-                                outs,
-                                &mut orch,
-                                &mut sm_orch,
-                                &sm_session_params,
-                                &mut plmn_selector,
-                                &task_base,
-                                &tun_tx,
-                                &mut pdu_counter,
-                            )
-                            .await;
                         }
                         NasMessage::UserPlaneIndication { psi, established } => {
                             // TS 24.501 §5.6.1.1 NOTE 1 (#605): the TUN forwarder
@@ -1334,10 +1301,11 @@ impl UeApp {
             self.instance_id
         );
 
-        // Wait for shutdown signal (Ctrl+C or SIGTERM)
+        // Wait for SIGINT (Ctrl+C) or SIGTERM (a container stop, #652)
+        let mut signals = nextgsim_common::ShutdownSignals::new()?;
         tokio::select! {
-            _ = signal::ctrl_c() => {
-                info!("Received Ctrl+C, initiating shutdown...");
+            signal = signals.recv() => {
+                info!("Received {signal}, initiating shutdown...");
             }
             _ = async {
                 loop {
@@ -1545,8 +1513,9 @@ async fn process_mm_outputs(
             }
             MmOutput::NetworkPduSessionStatus { status, message } => {
                 // TS 24.501 §5.5.1.3.4 a) / §5.6.1.4.1 a) / §5.6.1.5 a): the
-                // network's PDU session status IE decides which UE-active
-                // sessions must be released locally. The SM orchestrator owns
+                // network's PDU session status IE decides which sessions in
+                // neither PDU SESSION INACTIVE nor PDU SESSION ACTIVE PENDING
+                // on the UE must be released locally. The SM orchestrator owns
                 // the session state, so it computes the diff and returns a
                 // SessionReleased per casualty, which the normal SM output path
                 // turns into a TUN teardown.
@@ -2300,11 +2269,15 @@ async fn run_ue(options: UeOptions) -> Result<()> {
         }
     }
 
+    // SIGINT (Ctrl+C) or SIGTERM: `docker stop` and a pod termination send
+    // SIGTERM, and take the same path (#652). Before, only Ctrl+C was awaited.
+    // Installed before the line below, which says the UE is ready to be told
+    // to stop.
+    let mut signals = nextgsim_common::ShutdownSignals::new()?;
     info!("All {} UE instance(s) started", ue_apps.len());
 
-    // Wait for shutdown signal
-    signal::ctrl_c().await?;
-    info!("Received Ctrl+C, shutting down all UEs...");
+    let signal = signals.recv().await;
+    info!("Received {signal}, shutting down all UEs...");
 
     // Shutdown all UE instances
     for ue_app in ue_apps {

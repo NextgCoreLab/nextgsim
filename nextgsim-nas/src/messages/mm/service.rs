@@ -931,6 +931,24 @@ mod tests {
         );
     }
 
+    /// **#709**: a SERVICE REJECT has no Extended 5GMM cause (Table
+    /// 8.2.18.1.1; §8.2.9.15 is the REGISTRATION REJECT's). An 0x62 IE in one
+    /// is an unknown IEI (§7.6.1): skipped by its length, and the forbidden-TAI
+    /// IE after it still decodes.
+    #[test]
+    fn service_reject_skips_an_extended_5gmm_cause_ie_709() {
+        let body = [
+            15u8, // 5GMM cause #15
+            0x62, 0x01, 0x01, //
+            0x1D, 7, 0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x07,
+        ];
+        let decoded = ServiceReject::decode(&mut &body[..]).unwrap();
+        assert_eq!(
+            decoded.forbidden_tais_roaming.as_deref(),
+            Some(&body[6..13])
+        );
+    }
+
     /// An unknown TLV-E IE (a CAG information list, 0x75, longer than 255
     /// octets) is skipped by its two-octet length, so an IE after it still
     /// decodes. Read as TLV, its first length octet (0x01) made the walk land

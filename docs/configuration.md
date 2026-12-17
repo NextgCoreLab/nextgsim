@@ -368,7 +368,7 @@ Example: `config/lte-ue.yaml`.
 | `sti` | u64 | No | random | RLS sender identity |
 | `position` | `[i32; 3]` | No | origin | Simulated position (signal level) |
 | `subscriber` | object | No | none | USIM and attach parameters: `imsi`, `key`, `op`, `op_type`, `sqn`, `imei_sv`, `eea`, `eia`, `apn`, `pdn_type` (`ipv4`, `ipv6`, `ipv4v6`). Without it the UE camps and never attaches |
-| `tun` | object | No | none | `name` (default `lteuetun<EBI>`) and `configure_routing`. Absent, no TUN is created |
+| `tun` | object | No | none | `name` (default `lteuetun<EBI>`) and `configure_routing` (default `true`: the PDN connection's default route in a table of its own and a rule `from <PDN address>`, as the NR UE programs for a PDU session; removed on detach and stop). Absent, no TUN is created |
 
 ### Environment overrides (LTE containers)
 

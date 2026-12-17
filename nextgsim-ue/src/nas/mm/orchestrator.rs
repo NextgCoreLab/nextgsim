@@ -176,8 +176,9 @@ pub enum MmOutput {
     /// integrity-protected SERVICE REJECT (TS 24.501 §5.5.1.3.4 a),
     /// §5.6.1.4.1 a), §5.6.1.5 a)).
     ///
-    /// The UE must locally release every session that is active on the UE and
-    /// **not** set in `status`. The diff is not computed in this orchestrator
+    /// The UE must locally release every session that is in neither PDU
+    /// SESSION INACTIVE nor PDU SESSION ACTIVE PENDING on the UE and **not**
+    /// set in `status` (#629). The diff is not computed in this orchestrator
     /// because session state lives in the SM orchestrator; the caller hands
     /// both fields to
     /// [`crate::nas::sm::SmOrchestrator::reconcile_pdu_session_status`], which
@@ -774,6 +775,7 @@ pub struct MmOrchestrator {
     /// until the next connection, its uplink sent nowhere and never asked for.
     inferred_up: u16,
     /// When the sessions in [`Self::inferred_up`] stop waiting for their DRB.
+    /// One deadline for all of them: a later Accept restarts it (#684).
     inferred_up_until: Option<std::time::Instant>,
     /// The user-plane re-establishment backoff of each PSI (#601), indexed by PSI.
     up_backoff: [UpBackoff; 16],
@@ -1013,6 +1015,31 @@ pub struct MmOrchestrator {
     /// UUAA result is *applied to*: without it the outcome would live in a
     /// private field and nothing about the aircraft would change.
     uav: Option<UavContext>,
+}
+
+/// A change of the RRC connection that RRC reports to the NAS (#642). main.rs
+/// maps each `NasMessage` that carries one
+/// ([`crate::tasks::NasMessage::rrc_connection_event`]) to
+/// [`MmOrchestrator::on_rrc_connection_event`], which hands it to its handler,
+/// so a test covers the routing: a suspend handled as a release, or a resume as
+/// a setup, sent every non-initial uplink after the resume unciphered (#603
+/// review M1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RrcConnectionEvent {
+    /// An RRC connection was set up or re-established (TS 38.331 §5.3.3,
+    /// §5.3.7)
+    Setup,
+    /// The suspended RRC connection was resumed (TS 38.331 §5.3.13.4)
+    Resumed,
+    /// The RRC connection was suspended to RRC_INACTIVE (TS 38.331 §5.3.8.3)
+    Suspended,
+    /// The lower layers reported a radio link failure
+    RadioLinkFailure,
+    /// The RRC connection was released (TS 38.331 §5.3.8)
+    Released,
+    /// An RRCSetup answered a re-establishment or a resume: fallback of the
+    /// RRC connection (TS 38.331 §5.3.3.4, #669)
+    Fallback,
 }
 
 impl MmOrchestrator {
@@ -1869,6 +1896,54 @@ impl MmOrchestrator {
         true
     }
 
+    /// RRC reported a change of the RRC connection (#642): log it and hand it to
+    /// its handler. Only a suspend, a radio link failure and a release return
+    /// outputs (a registration the end of the connection lets start).
+    ///
+    /// - a setup: [`Self::on_rrc_connection_setup`], a new connection with no
+    ///   secure exchange yet;
+    /// - a resume: [`Self::on_rrc_connection_resumed`], the same N1 NAS
+    ///   signalling connection, with the exchange it had (TS 24.501 §5.3.1.4);
+    /// - a suspend: [`Self::on_rrc_connection_suspended`], a release that keeps
+    ///   the exchange for the resume (#603);
+    /// - a radio link failure: [`Self::on_radio_link_failure`], a release that
+    ///   arms the §5.5.1.3.2 f) recovery update (#372);
+    /// - a release: [`Self::on_nas_signalling_connection_released`], CM-IDLE,
+    ///   plus any registration that had to wait for the connection to go
+    ///   (§5.5.2.3.2, #265);
+    /// - a fallback: [`Self::on_rrc_connection_fallback`], 5GMM-IDLE, then the
+    ///   NAS message the RRCSetupComplete carries (§5.3.1.2, #669).
+    pub fn on_rrc_connection_event(&mut self, event: RrcConnectionEvent) -> Vec<MmOutput> {
+        match event {
+            RrcConnectionEvent::Setup => {
+                info!("RRC connection setup complete");
+                self.on_rrc_connection_setup();
+                Vec::new()
+            }
+            RrcConnectionEvent::Resumed => {
+                info!("RRC connection resumed");
+                self.on_rrc_connection_resumed();
+                Vec::new()
+            }
+            RrcConnectionEvent::Suspended => {
+                info!("RRC connection suspended");
+                self.on_rrc_connection_suspended()
+            }
+            RrcConnectionEvent::RadioLinkFailure => {
+                warn!("Radio link failure");
+                self.on_radio_link_failure()
+            }
+            RrcConnectionEvent::Released => {
+                info!("RRC connection released");
+                self.on_nas_signalling_connection_released()
+            }
+            RrcConnectionEvent::Fallback => {
+                warn!("Fallback of the RRC connection");
+                self.on_rrc_connection_fallback()
+            }
+        }
+    }
+
     /// The lower layers reported a radio link failure (#372). The NAS
     /// signalling connection is gone, and §5.5.1.3.2 f) recovers it with a
     /// mobility registration update once the UE camps again, in the same TA or
@@ -2163,6 +2238,12 @@ impl MmOrchestrator {
     /// only RRC's indication confirms it and resets its backoff; one with no DRB
     /// by [`INFERRED_USER_PLANE_DRB_WAIT`] goes back down (`tick`). On a resumed
     /// connection the Accept decides: a kept DRB is never indicated.
+    ///
+    /// A later Accept restarts the wait for every session still waiting, not
+    /// only its own (#684): it starts another N2 request and RRC
+    /// reconfiguration on the connection (TS 23.502 §4.2.3.2 steps 12-13), so
+    /// the gNB is still setting up resources, and a session whose DRB never
+    /// comes costs at most one more wait.
     fn note_user_plane_inferred(&mut self, inferred: u16) {
         if !self.drbs_indicated {
             self.note_user_plane_restored(inferred);
@@ -3077,8 +3158,9 @@ impl MmOrchestrator {
             ));
         }
         // TS 24.501 §5.5.1.3.4 a): on a Registration Accept carrying a PDU
-        // session status IE the UE locally releases the sessions that are
-        // active on the UE but indicated as inactive by the network. Emitted BEFORE
+        // session status IE the UE locally releases the sessions that are in
+        // neither PDU SESSION INACTIVE nor PDU SESSION ACTIVE PENDING on the UE
+        // but indicated as inactive by the network. Emitted BEFORE
         // RegistrationSucceeded so the caller reconciles away the stale sessions
         // before that arm establishes the configured default ones -- otherwise
         // the establish gate (`active_sessions().is_empty()`) still sees the
@@ -3512,6 +3594,40 @@ impl MmOrchestrator {
         outs
     }
 
+    /// TS 24.501 §5.5.1.2.5 and §5.5.1.3.5 #15 1): whether a REGISTRATION
+    /// REJECT #15 stores the current TAI in the "5GS forbidden tracking areas
+    /// for roaming" list. Not when it includes ii) a valid forbidden-TAI IE
+    /// for that list (`roaming_ie`, #707), and, under integrity protection,
+    /// iii) the Extended 5GMM cause "Satellite NG-RAN not allowed in PLMN"
+    /// (#709) or iv) an access technology utilization control IE.
+    ///
+    /// The "Additionally" 1) of #15 disables the satellite NG-RAN capability
+    /// for an integrity checked Extended 5GMM cause only when the UE is
+    /// configured for "Satellite Access Disabling for 5GMM cause #15"
+    /// (TS 24.368, TS 31.102). This UE has no such configuration, so ii)
+    /// applies: beyond iii), the IE is ignored, and logged.
+    fn reject_15_stores_current_tai(
+        rej: &RegistrationReject,
+        protected: bool,
+        roaming_ie: bool,
+    ) -> bool {
+        let sat_nr_not_allowed = rej.satellite_ng_ran_not_allowed();
+        if sat_nr_not_allowed {
+            info!(
+                "Registration Reject #15 with the Extended 5GMM cause \"Satellite NG-RAN not \
+                 allowed in PLMN\" ({}): no satellite access disabling configured, the \
+                 capability is kept (TS 24.501 §5.5.1.2.5)",
+                if protected {
+                    "integrity protected: the current TAI is not stored"
+                } else {
+                    "not integrity protected: ignored"
+                }
+            );
+        }
+        let atuc = rej.access_tech_utilization_control.is_some();
+        !(roaming_ie || (protected && (sat_nr_not_allowed || atuc)))
+    }
+
     /// The handling of a REGISTRATION REJECT's 5GMM cause (TS 24.501
     /// §5.5.1.2.5, §5.5.1.3.5), once [`Self::handle_registration_reject`] has
     /// decoded it, stored its forbidden-TAI IEs and found it is not a
@@ -3627,20 +3743,17 @@ impl MmOrchestrator {
             // and 5GMM-REGISTERED.LIMITED-SERVICE, from which the UE looks for a
             // suitable cell in another TA. The current TAI is stored only
             // without a valid forbidden-TAI IE for the roaming list, and without
-            // an access technology utilization control IE under integrity
-            // protection (1) ii) and iv), #707); the Extended 5GMM cause of iii)
-            // is not decoded, so taken as absent. It is the serving cell's, as
-            // for a SERVICE REJECT #15. The 5G-GUTI and
+            // an Extended 5GMM cause "Satellite NG-RAN not allowed in PLMN" or an
+            // access technology utilization control IE under integrity
+            // protection (1) ii) to iv), #707, #709). It is the serving cell's,
+            // as for a SERVICE REJECT #15. The 5G-GUTI and
             // the security contexts stay: the UE does not leave
             // 5GMM-REGISTERED (§4.4.2.1.1 g)). Before, it entered
             // 5GMM-DEREGISTERED.LIMITED-SERVICE, as for an initial registration.
             MmCause::NoSuitableCellsInTa if self.pending_is_registration_update() => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                // ii) and iv): neither the roaming IE, nor this IE under
-                // integrity protection.
-                let atuc_protected = rej.access_tech_utilization_control.is_some() && protected;
-                let store_current = !(roaming_ie || atuc_protected);
+                let store_current = Self::reject_15_stores_current_tai(rej, protected, roaming_ie);
                 if let Some(tai) = self.current_tai_for_reject().filter(|_| store_current) {
                     self.forbid_tai(false, tai, !protected);
                     self.remove_tai_from_tai_list(&tai);
@@ -3657,14 +3770,12 @@ impl MmOrchestrator {
             // list, and (a single-access UE) the 5G-GUTI and the ngKSI deleted,
             // the current TAI forbidden for roaming, the attempt counter reset,
             // 5GMM-DEREGISTERED.LIMITED-SERVICE (#685). Before, nothing was
-            // deleted. The current TAI as for an update (1) ii) to iv), #707).
+            // deleted. The current TAI as for an update (1) ii) to iv), #707,
+            // #709).
             MmCause::NoSuitableCellsInTa => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                // ii) and iv): neither the roaming IE, nor this IE under
-                // integrity protection.
-                let atuc_protected = rej.access_tech_utilization_control.is_some() && protected;
-                let store_current = !(roaming_ie || atuc_protected);
+                let store_current = Self::reject_15_stores_current_tai(rej, protected, roaming_ie);
                 let current = self.current_tai_for_reject().filter(|_| store_current);
                 self.delete_registration_area_context();
                 if let Some(tai) = current {
@@ -5506,8 +5617,9 @@ impl MmOrchestrator {
         self.state.switch_cm_state(CmState::Connected);
 
         // TS 24.501 §5.6.1.4.1 a): the UE shall locally release every PDU
-        // session that is active on the UE but indicated as inactive in the
-        // PDU session status IE. Before this the handler took no message bytes
+        // session that is in neither PDU SESSION INACTIVE nor PDU SESSION
+        // ACTIVE PENDING on the UE but indicated as inactive in the PDU
+        // session status IE. Before this the handler took no message bytes
         // at all, so the decoded IE was discarded and a session the network had
         // released stayed up on the UE with a live TUN device, black-holing
         // whatever was written to it.
@@ -5696,6 +5808,14 @@ impl MmOrchestrator {
             }
             // #12 tracking area not allowed: the TA goes on the "regional
             // provision of service" list and the UE de-registers.
+            //
+            // #12, #13 and #15 store the current TAI memorized for T3247 when
+            // the reject is not integrity protected (§5.6.1.5, §5.3.20.2), so
+            // T3247's expiry removes it (#709). Before, it was never memorized,
+            // and a spoofed reject forbade the TA until the list overflowed.
+            // Unlike a REGISTRATION REJECT's (§5.5.1.2.5), the SERVICE REJECT's
+            // #12 and #13 store it whatever forbidden-TAI IEs the reject
+            // includes: §5.6.1.5 has no "IE is not included" condition there.
             MmCause::TrackingAreaNotAllowed => {
                 self.clear_user_plane_state();
                 self.state
@@ -5703,7 +5823,7 @@ impl MmOrchestrator {
                 let tai = self.current_tai_for_reject();
                 self.delete_registration_context();
                 if let Some(tai) = tai {
-                    tais_changed |= Self::add_forbidden_tai(&mut self.forbidden_tais_service, tai);
+                    tais_changed |= self.forbid_tai(true, tai, !protected);
                 }
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredLimitedService);
@@ -5716,7 +5836,7 @@ impl MmOrchestrator {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 if let Some(tai) = self.current_tai_for_reject() {
-                    tais_changed |= Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                    tais_changed |= self.forbid_tai(false, tai, !protected);
                     self.remove_tai_from_tai_list(&tai);
                 }
                 self.state.switch_mm_state(MmSubState::RegisteredPlmnSearch);
@@ -5731,8 +5851,7 @@ impl MmOrchestrator {
                     && !(rej.access_tech_utilization_control.is_some() && protected);
                 if store_current {
                     if let Some(tai) = self.current_tai_for_reject() {
-                        tais_changed |=
-                            Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                        tais_changed |= self.forbid_tai(false, tai, !protected);
                         self.remove_tai_from_tai_list(&tai);
                     }
                 }
@@ -6672,7 +6791,11 @@ impl MmOrchestrator {
             payload,
             &mac,
         ) {
-            // TS 24.501 4.4.4.2: discard messages failing the integrity check
+            // TS 33.501 §6.4.3.3: a message whose integrity check fails "shall
+            // be discarded" by the ME, before the secure exchange too: the
+            // §4.4.4.2 discard applies once the exchange is established, and
+            // its list admits messages without integrity protection, not ones
+            // whose MAC fails (#674).
             warn!("Downlink NAS-MAC verification failed ({e}): message discarded");
             return Vec::new();
         }
@@ -17058,6 +17181,108 @@ mod tests {
         );
     }
 
+    /// **#642** (#603 review o1): each RRC connection message main.rs receives
+    /// reaches its own handler. The RRC test proves RRC sends the messages and
+    /// the #603 tests prove the handlers; this pins the routing between them,
+    /// which main.rs now delegates (`NasMessage::rrc_connection_event`,
+    /// `on_rrc_connection_event`). A resume after a suspend keeps the secure
+    /// exchange (the uplink stays ciphered); a setup after a release or after a
+    /// suspend (a resume that fell back to a setup) does not; only a radio link
+    /// failure arms the §5.5.1.3.2 f) recovery update; each end of the
+    /// connection leaves the UE in CM-IDLE.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with the suspend routed to the
+    /// release, this fails at "a resume after a suspend"; with the resume
+    /// routed to the setup, at the same place; with the radio link failure
+    /// routed to the release, at "radio link failure".
+    #[test]
+    fn each_rrc_connection_event_reaches_its_handler_642() {
+        use crate::tasks::NasMessage;
+        for (msg, event) in [
+            (NasMessage::RrcConnectionSetup, RrcConnectionEvent::Setup),
+            (
+                NasMessage::RrcConnectionResumed,
+                RrcConnectionEvent::Resumed,
+            ),
+            (
+                NasMessage::RrcConnectionSuspended,
+                RrcConnectionEvent::Suspended,
+            ),
+            (
+                NasMessage::RadioLinkFailure,
+                RrcConnectionEvent::RadioLinkFailure,
+            ),
+            (
+                NasMessage::RrcConnectionRelease,
+                RrcConnectionEvent::Released,
+            ),
+            (
+                NasMessage::RrcConnectionFallback,
+                RrcConnectionEvent::Fallback,
+            ),
+        ] {
+            assert_eq!(msg.rrc_connection_event(), Some(event), "{msg:?}");
+        }
+        for msg in [
+            NasMessage::NasNotify,
+            NasMessage::RrcEstablishmentFailure,
+            NasMessage::UserPlaneIndication {
+                psi: 1,
+                established: true,
+            },
+        ] {
+            assert_eq!(msg.rrc_connection_event(), None, "{msg:?}");
+        }
+
+        let ciphered = u8::from(SecurityHeaderType::IntegrityProtectedAndCiphered);
+        let integrity = u8::from(SecurityHeaderType::IntegrityProtected);
+        let mut orch = registered_ue_in(CmState::Connected);
+        assert_eq!(status_uplink_603(&mut orch).0, ciphered, "precondition");
+
+        orch.on_rrc_connection_event(RrcConnectionEvent::Suspended);
+        assert!(orch.state().is_idle(), "a suspend: CM-IDLE");
+        orch.on_rrc_connection_event(RrcConnectionEvent::Resumed);
+        assert!(!orch.state().is_idle(), "a resume: CM-CONNECTED");
+        assert_eq!(
+            status_uplink_603(&mut orch).0,
+            ciphered,
+            "a resume after a suspend keeps the exchange"
+        );
+
+        orch.on_rrc_connection_event(RrcConnectionEvent::Released);
+        assert!(orch.state().is_idle(), "a release: CM-IDLE");
+        orch.on_rrc_connection_event(RrcConnectionEvent::Setup);
+        assert!(!orch.state().is_idle(), "a setup: CM-CONNECTED");
+        assert_eq!(
+            status_uplink_603(&mut orch).0,
+            integrity,
+            "a setup after a release: a new connection, no exchange yet"
+        );
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_rrc_connection_event(RrcConnectionEvent::Suspended);
+        orch.on_rrc_connection_event(RrcConnectionEvent::Setup);
+        assert_eq!(
+            status_uplink_603(&mut orch).0,
+            integrity,
+            "a setup after a suspend: the suspended exchange does not carry over"
+        );
+
+        for (event, recovery) in [
+            (RrcConnectionEvent::RadioLinkFailure, true),
+            (RrcConnectionEvent::Released, false),
+            (RrcConnectionEvent::Suspended, false),
+        ] {
+            let mut orch = registered_ue_in(CmState::Connected);
+            orch.on_rrc_connection_event(event);
+            assert!(orch.state().is_idle(), "{event:?}: CM-IDLE");
+            assert_eq!(
+                orch.connection_recovery_pending, recovery,
+                "radio link failure: only it arms the recovery update ({event:?})"
+            );
+        }
+    }
+
     // ========================================================================
     // Integrity protected downlinks before the secure exchange (#633)
     // ========================================================================
@@ -17192,14 +17417,16 @@ mod tests {
         }
     }
 
-    /// **#633**, with a bad MAC. Before the secure exchange §4.4.4.2 lets the
-    /// UE process the listed messages "without integrity protection", and says
-    /// nothing of an integrity protected one whose check fails. The AMF side
-    /// (§4.4.4.3) has a paragraph processing its listed messages "even if the
-    /// MAC included in the message fails the integrity check"; the UE side has
-    /// none. So the UE goes on discarding a message whose MAC fails, listed or
-    /// not, and its downlink COUNT does not move: the same IDENTITY REQUEST
-    /// with the right MAC at the same SQN is then processed.
+    /// **#633**, with a bad MAC. TS 33.501 §6.4.3.3: "In case of failed
+    /// integrity check (i.e. faulty or missing NAS-MAC) is detected after the
+    /// start of NAS integrity protection, the concerned message shall be
+    /// discarded"; its exceptions are the AMF's (TS 24.501 §4.4.4.3 processes
+    /// its listed messages "even if the MAC ... fails the integrity check").
+    /// §4.4.4.2 lets the UE process the listed messages "without integrity
+    /// protection", not ones whose MAC fails (#674). So the UE discards a
+    /// message whose MAC fails, listed or not, and its downlink COUNT does not
+    /// move: the same IDENTITY REQUEST with the right MAC at the same SQN is
+    /// then processed.
     ///
     /// REVERT-VERIFIED: with a message whose MAC fails handed to the allow-list
     /// like a plain one, this fails at "IDENTITY REQUEST (SUCI), bad MAC".
@@ -17230,6 +17457,69 @@ mod tests {
             vec![MmOutput::NotHandled(plain)],
             "the right MAC at the same SQN"
         );
+    }
+
+    /// **#674** (#633 review, from its probes): an integrity protected, not
+    /// ciphered (security header type 1) reject before the secure exchange is
+    /// held to §4.4.4.2's cause conditions like a plain one. A REGISTRATION
+    /// REJECT is processed unless its cause is #76, #78, #81 or #82 (e)); a
+    /// SERVICE REJECT unless it is #76 or #78 (g)). A discarded one sends
+    /// nothing and leaves T3510 / T3517 running.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with an integrity protected
+    /// message exempt from the gate, this fails at "REGISTRATION REJECT #76".
+    #[test]
+    fn an_sht1_reject_before_the_secure_exchange_is_held_to_the_cause_list_674() {
+        for (raw, processed) in [
+            (11u8, true),
+            (76, false),
+            (78, false),
+            (81, false),
+            (82, false),
+        ] {
+            let mut orch = ue_on_an_unsecured_connection_633();
+            let mut plain = build_registration_reject_pdu(MmCause::PlmnNotAllowed, None);
+            plain[3] = raw;
+            let outs = orch.handle_downlink(&integrity_only_downlink_633(&orch, &plain, 2, false));
+            let t3510 = orch.timers().t3510.is_running();
+            if processed {
+                assert!(!t3510, "REGISTRATION REJECT #{raw}: processed");
+                assert_eq!(
+                    orch.state().mm_state(),
+                    crate::nas::mm::state::MmState::Deregistered,
+                    "#{raw}"
+                );
+            } else {
+                assert!(
+                    outs.is_empty() && t3510,
+                    "REGISTRATION REJECT #{raw}: discarded: {outs:?}"
+                );
+            }
+        }
+
+        for (raw, processed) in [(22u8, true), (76, false), (78, false)] {
+            let mut orch = establish_security_context();
+            let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+            orch.handle_downlink(&acc);
+            orch.on_nas_signalling_connection_released();
+            let sr = orch.start_service_request(ServiceType::Data, uplink_data_status(&[1]));
+            assert_eq!(first_sent_pdu(&sr)[1], 1, "the SERVICE REQUEST is SHT 1");
+            orch.state_mut().switch_cm_state(CmState::Connected);
+            assert!(!orch.secure_exchange, "precondition");
+            let mut plain = Vec::new();
+            ServiceReject::new(MmCause::Congestion).encode(&mut plain);
+            plain[3] = raw;
+            let outs = orch.handle_downlink(&integrity_only_downlink_633(&orch, &plain, 2, false));
+            let t3517 = orch.timers().t3517.is_running();
+            if processed {
+                assert!(!t3517, "SERVICE REJECT #{raw}: processed");
+            } else {
+                assert!(
+                    outs.is_empty() && t3517,
+                    "SERVICE REJECT #{raw}: discarded: {outs:?}"
+                );
+            }
+        }
     }
 
     /// **#633**, the REGISTRATION ACCEPT of a mobility registration update from
@@ -21161,6 +21451,147 @@ mod tests {
         assert!(orch.uplink_user_plane_ready());
     }
 
+    /// **#684** (1, #643 review): the bundled order. A gNB that carries the
+    /// NAS-PDU in the RRCReconfiguration with the DRBs configures the radio
+    /// bearers, and so indicates them (TS 38.331 §5.3.5.6.5), before it
+    /// forwards the dedicatedNAS-MessageList (§5.3.5.3): PSI 1's DRB comes
+    /// before the SERVICE ACCEPT, PSI 2's (failed by the gNB) never. RRC
+    /// reported on PSI 1, so the Accept's inference leaves it alone (#605) and
+    /// only PSI 2 waits; when the wait ends PSI 1 stays up and PSI 2 goes down
+    /// with the backoff of a failed session.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with the wait's end taking every
+    /// active session down, this fails at "PSI 1 stays up".
+    #[test]
+    fn a_drb_indicated_before_the_accept_keeps_its_session_up_684() {
+        let (psi1, psi2) = (psi_bits_601(&[1]), psi_bits_601(&[2]));
+        let both = psi1 | psi2;
+        let mut orch = idle_with_sessions_643(&[1, 2]);
+        service_request_on_a_new_connection_643(&mut orch, &[1, 2]);
+
+        orch.on_user_plane_indication(1, true);
+        assert_eq!(orch.up_down & both, psi2, "PSI 1's DRB first");
+        let outs = accept_service_request_601(&mut orch, Some(0), 2);
+        assert_eq!(sent_service_request_601(&orch, &outs), None, "{outs:?}");
+        assert_eq!(orch.uplink_ready_psis() & both, both, "then the Accept");
+        assert_eq!(orch.inferred_up, psi2, "only PSI 2 waits for its DRB");
+
+        orch.up_clock_advance +=
+            INFERRED_USER_PLANE_DRB_WAIT + std::time::Duration::from_millis(50);
+        assert!(orch.tick().is_empty(), "no request at once");
+        assert_eq!(orch.uplink_ready_psis() & psi1, psi1, "PSI 1 stays up");
+        assert_eq!(orch.uplink_ready_psis() & psi2, 0, "PSI 2: no DRB, down");
+        assert_eq!(orch.up_backoff[1].failures, 0, "PSI 1 did not fail");
+        assert_eq!(orch.up_backoff[2].failures, 1, "PSI 2 backs off");
+    }
+
+    /// **#684** (2, #643 review): a DRB that comes after the wait still brings
+    /// its session up and resets its backoff, which the 2 s wait relies on. It
+    /// comes either inside the backoff, before anything is asked again, or
+    /// after the extra SERVICE REQUEST the backoff's end sent and before or
+    /// after that request's Accept. No further SERVICE REQUEST follows.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with RRC's indication not
+    /// resetting the backoff, this fails at "the DRB resets the backoff"
+    /// (inside the backoff).
+    #[test]
+    fn a_drb_after_the_wait_still_brings_its_session_up_684() {
+        let ms = std::time::Duration::from_millis;
+        let psi2 = psi_bits_601(&[2]);
+        for after_request in [false, true] {
+            let case = if after_request {
+                "after the extra SERVICE REQUEST"
+            } else {
+                "inside the backoff"
+            };
+            let mut orch = idle_with_sessions_643(&[1, 2]);
+            service_request_on_a_new_connection_643(&mut orch, &[1, 2]);
+            accept_service_request_601(&mut orch, Some(0), 2);
+            orch.on_user_plane_indication(1, true);
+            orch.up_clock_advance += INFERRED_USER_PLANE_DRB_WAIT + ms(50);
+            orch.tick();
+            assert_eq!(orch.uplink_ready_psis() & psi2, 0, "{case}: down");
+            assert_eq!(orch.up_backoff[2].failures, 1, "{case}: backing off");
+            assert!(
+                orch.uplink_pending(Some(2)).is_empty(),
+                "{case}: its uplink is held"
+            );
+            if after_request {
+                orch.up_clock_advance += ms(1050);
+                let outs = orch.tick();
+                assert_eq!(
+                    sent_service_request_601(&orch, &outs).map(|(initial, _)| initial),
+                    Some(false),
+                    "{case}: the backoff's end asks from CM-CONNECTED: {outs:?}"
+                );
+            }
+
+            orch.on_user_plane_indication(2, true);
+            assert_eq!(orch.uplink_ready_psis() & psi2, psi2, "{case}: up");
+            assert_eq!(orch.held_uplink_data_status, None, "{case}: none held");
+            assert_eq!(
+                orch.up_backoff[2].failures, 0,
+                "{case}: the DRB resets the backoff"
+            );
+            if after_request {
+                let outs = accept_service_request_601(&mut orch, Some(0), 3);
+                assert_eq!(sent_service_request_601(&orch, &outs), None, "{case}");
+            }
+            orch.up_clock_advance += INFERRED_USER_PLANE_DRB_WAIT * 3;
+            let outs = orch.tick();
+            assert_eq!(sent_service_request_601(&orch, &outs), None, "{case}");
+            assert_eq!(orch.uplink_ready_psis() & psi2, psi2, "{case}: stays up");
+            assert_eq!(orch.inferred_up, 0, "{case}: nothing waits");
+        }
+    }
+
+    /// **#684** (3, #643 review): a later Accept on the connection restarts the
+    /// wait for every session still waiting. One deadline serves them all
+    /// (`note_user_plane_inferred`). Chosen over a deadline per session: the
+    /// later Accept starts another N2 request and RRC reconfiguration on the
+    /// connection (TS 23.502 §4.2.3.2 steps 12-13), so the gNB is still setting
+    /// up resources, and a session whose DRB never comes costs at most one
+    /// more wait before it is down and asked for again.
+    /// Here PSI 1 waits from its Accept; 1.5 s later a SERVICE REQUEST from
+    /// CM-CONNECTED for PSI 2 is accepted. PSI 1 is still up past its own 2 s,
+    /// and both go down 2 s after the second Accept.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with the first deadline kept,
+    /// this fails at "the second Accept restarted PSI 1's wait".
+    #[test]
+    fn a_later_accept_restarts_the_wait_for_every_waiting_session_684() {
+        let ms = std::time::Duration::from_millis;
+        let (psi1, psi2) = (psi_bits_601(&[1]), psi_bits_601(&[2]));
+        let both = psi1 | psi2;
+        let mut orch = idle_with_sessions_643(&[1, 2]);
+        service_request_on_a_new_connection_643(&mut orch, &[1]);
+        accept_service_request_601(&mut orch, Some(0), 2);
+        assert_eq!(orch.inferred_up, psi1, "precondition: PSI 1 waits");
+        assert_eq!(orch.uplink_ready_psis() & psi2, 0, "precondition");
+
+        orch.up_clock_advance += ms(1500);
+        assert!(orch.tick().is_empty());
+        let outs = orch.uplink_pending(Some(2));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs).map(|(initial, _)| initial),
+            Some(false),
+            "a SERVICE REQUEST from CM-CONNECTED for PSI 2: {outs:?}"
+        );
+        accept_service_request_601(&mut orch, Some(0), 3);
+        assert_eq!(orch.inferred_up, both, "both wait");
+
+        orch.up_clock_advance += ms(1000);
+        orch.tick();
+        assert_eq!(
+            orch.uplink_ready_psis() & both,
+            both,
+            "the second Accept restarted PSI 1's wait"
+        );
+        orch.up_clock_advance += ms(1100);
+        orch.tick();
+        assert_eq!(orch.uplink_ready_psis() & both, 0, "no DRB came: both down");
+    }
+
     // ------------------------------------------------------------------
     // #644: the REGISTRATION ACCEPT log names what came back
     // ------------------------------------------------------------------
@@ -21171,7 +21602,8 @@ mod tests {
     /// released PSI 1's DRB on this connection first and none came back, so the
     /// Accept leaves it down (#605); otherwise PSI 1 went down with the last
     /// connection and the Accept brings it back.
-    fn registration_accepted_644(released_by_rrc: bool) -> MmOrchestrator {
+    /// Returns the orchestrator and what the REGISTRATION ACCEPT logged.
+    fn registration_accepted_644(released_by_rrc: bool) -> (MmOrchestrator, String) {
         let psi1 = psi_bits_601(&[1]);
         let mut orch = if released_by_rrc {
             let mut orch = connected_with_session_up_605();
@@ -21192,13 +21624,16 @@ mod tests {
         acc.pdu_session_reactivation_result = Some(0);
         let mut plain = Vec::new();
         acc.encode(&mut plain);
-        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        let pdu = protect_downlink(&orch, &plain, 2);
+        let logs = crate::test_support::capture_logs(|| {
+            orch.handle_downlink(&pdu);
+        });
         assert_eq!(
             orch.uplink_ready_psis() & psi1,
             if released_by_rrc { 0 } else { psi1 },
             "precondition: the behaviour, which #644 does not change"
         );
-        orch
+        (orch, logs)
     }
 
     /// **#644** (#605 review n2): what the REGISTRATION ACCEPT logs names the
@@ -21206,29 +21641,39 @@ mod tests {
     /// on this connection stays down when the Accept reports it re-established
     /// (#605), and the log said "re-established the user plane for held uplink"
     /// regardless. The handler logs `registration_accept_user_plane_report`;
-    /// the test reads it from the state the real REGISTRATION ACCEPT left.
-    /// Capturing the log itself flaked under the parallel test runner: 5 of 6
-    /// runs lost the line, and 7 of 20 even after an uncaptured warm-up run
-    /// (`tracing`'s process-global interest cache, `test_support` hazard 3).
+    /// the test reads it from the state the real REGISTRATION ACCEPT left, and
+    /// the log line itself (#684). Capturing the line flaked under the
+    /// parallel test runner until `capture_logs` kept lines another thread
+    /// registers first (`test_support` hazard 3b, #666).
     ///
     /// REVERT-VERIFIED (specs/evidence-643): with the old wording, this fails
     /// at "RRC released PSI 1".
     #[test]
     fn the_registration_accept_log_names_the_sessions_still_down_644() {
         let psi1 = psi_bits_601(&[1]);
-        let orch = registration_accepted_644(true);
+        let (orch, logs) = registration_accepted_644(true);
+        let report = orch.registration_accept_user_plane_report(psi1);
         assert_eq!(
-            orch.registration_accept_user_plane_report(psi1),
+            report,
             "re-established the user plane of 0x0000 for held uplink (0x0000 awaiting its \
              DRB); still down, released by RRC on this connection: 0x0002",
             "RRC released PSI 1"
         );
-        let orch = registration_accepted_644(false);
+        assert!(
+            logs.contains(&format!("Registration Accept {report}")),
+            "RRC released PSI 1: the line logged (#684): {logs:?}"
+        );
+        let (orch, logs) = registration_accepted_644(false);
+        let report = orch.registration_accept_user_plane_report(psi1);
         assert_eq!(
-            orch.registration_accept_user_plane_report(psi1),
+            report,
             "re-established the user plane of 0x0002 for held uplink (0x0000 awaiting its \
              DRB); still down, released by RRC on this connection: 0x0000",
             "PSI 1 brought back"
+        );
+        assert!(
+            logs.contains(&format!("Registration Accept {report}")),
+            "PSI 1 brought back: the line logged (#684): {logs:?}"
         );
 
         // On a connection RRC set up (#643): PSI 1's DRB came, PSI 2's is due.
@@ -22419,6 +22864,258 @@ mod tests {
         );
     }
 
+    // ------------------------------------------------------------------
+    // #709: the Extended 5GMM cause, and a SERVICE REJECT's current TAI
+    // ------------------------------------------------------------------
+
+    /// A REGISTRATION REJECT #15 with the Extended 5GMM cause value octet
+    /// `ext`.
+    fn reject_15_709(ext: Option<u8>) -> Vec<u8> {
+        let mut rej = RegistrationReject::with_cause(MmCause::NoSuitableCellsInTa);
+        rej.extended_mm_cause = ext;
+        let mut pdu = Vec::new();
+        rej.encode(&mut pdu);
+        pdu
+    }
+
+    /// **#709**, TS 24.501 §5.5.1.2.5 and §5.5.1.3.5 #15 1) iii): an integrity
+    /// protected REGISTRATION REJECT #15 with the Extended 5GMM cause
+    /// "Satellite NG-RAN not allowed in PLMN" (Sat-NR, bit 1, §9.11.3.109)
+    /// does not store the current TAI. With Sat-NR clear ("allowed"), or an
+    /// empty IE (not present, §7.7.1), it does. The spare bits are not read.
+    /// Initial registration and mobility update alike; the rest of #15 is
+    /// unchanged (5U3, LIMITED-SERVICE). Before, the IE was not decoded and
+    /// the current TAI was always stored.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with iii) dropped, this fails at
+    /// "Sat-NR not allowed, update false".
+    #[test]
+    fn a_protected_15_with_satellite_not_allowed_keeps_the_current_tai_709() {
+        let empty_ie = [reject_15_709(None), vec![0x62, 0x00]].concat();
+        for (what, pdu, stored) in [
+            ("Sat-NR not allowed", reject_15_709(Some(0x01)), false),
+            (
+                "Sat-NR not allowed, spare set",
+                reject_15_709(Some(0xFF)),
+                false,
+            ),
+            ("Sat-NR allowed", reject_15_709(Some(0x00)), true),
+            ("Sat-NR allowed, spare set", reject_15_709(Some(0xFE)), true),
+            ("empty IE", empty_ie, true),
+            ("no IE", reject_15_709(None), true),
+        ] {
+            for update in [false, true] {
+                let what = format!("{what}, update {update}");
+                let (mut orch, sqn, substate) = if update {
+                    (
+                        registered_with_update_in_flight(
+                            RegistrationType::MobilityRegistrationUpdating,
+                            TAI_NOT_IN_LIST,
+                        ),
+                        2,
+                        MmSubState::RegisteredLimitedService,
+                    )
+                } else {
+                    (
+                        registering_protected_707(),
+                        1,
+                        MmSubState::DeregisteredLimitedService,
+                    )
+                };
+                orch.handle_downlink(&protect_downlink(&orch, &pdu, sqn));
+                assert_eq!(
+                    orch.forbidden_tais_roaming().contains(&TAI_NOT_IN_LIST),
+                    stored,
+                    "{what}"
+                );
+                assert_eq!(
+                    orch.state().update_status(),
+                    UpdateStatus::RoamingNotAllowed,
+                    "{what}"
+                );
+                assert_eq!(orch.state().mm_substate(), substate, "{what}");
+            }
+        }
+    }
+
+    /// **#709**, #15 1) iii), "or the REGISTRATION REJECT message is not
+    /// integrity protected": without integrity protection the Extended 5GMM
+    /// cause does not keep the current TAI out. It is stored and memorized,
+    /// and T3247's expiry removes it (§5.3.20.2). An unprotected reject can
+    /// use the IE neither to keep a TA from being stored nor to forbid it for
+    /// good.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with iii) not checking the
+    /// protection, this fails at "stored".
+    #[test]
+    fn an_unprotected_15_with_satellite_not_allowed_stores_the_current_tai_709() {
+        let mut orch = registering_from_tai_not_in_list();
+        orch.handle_downlink(&reject_15_709(Some(0x01)));
+        assert!(t3247_started(&orch), "#15 without integrity protection");
+        assert_eq!(orch.forbidden_tais_roaming(), &[TAI_NOT_IN_LIST], "stored");
+        assert_eq!(
+            orch.unprotected_reject_tais,
+            vec![TAI_NOT_IN_LIST],
+            "memorized"
+        );
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, false, 1));
+        assert!(
+            orch.forbidden_tais_roaming().is_empty(),
+            "T3247 expiry removes it"
+        );
+    }
+
+    /// **#709**, §5.6.1.5: a SERVICE REJECT's forbidden-TAI IEs are stored
+    /// whatever its cause ("Regardless of the 5GMM cause value", #361), and,
+    /// unlike a REGISTRATION REJECT's (§5.5.1.2.5, #707), its #12 and #13
+    /// store the current TAI as well: §5.6.1.5 sets no "IE is not included"
+    /// condition for them. #15 stores it only without a valid roaming IE
+    /// (1) ii)). An IE that is not a valid TAI list (17 TAIs) is not present
+    /// (§7.7.1): none of its TAIs is stored, and #15 stores the current TAI.
+    /// Integrity protected: nothing is memorized.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with #12 storing the current TAI
+    /// only without the regional IE, as a REGISTRATION REJECT does, this fails
+    /// at "#12, regional IE".
+    #[test]
+    fn a_service_reject_stores_the_current_tai_whatever_its_ies_709() {
+        let other = tai_707(HOME_707, 9);
+        let ie = || encode_tai_list(&[other]);
+        let invalid = || Some(tai_list_707(&[other; 17]));
+        let cur = FIXTURE_TAI;
+        for (what, cause, roaming, service, want_roaming, want_service) in [
+            (
+                "#12, regional IE",
+                MmCause::TrackingAreaNotAllowed,
+                None,
+                ie(),
+                vec![],
+                vec![other, cur],
+            ),
+            (
+                "#12, both IEs",
+                MmCause::TrackingAreaNotAllowed,
+                ie(),
+                ie(),
+                vec![other],
+                vec![other, cur],
+            ),
+            (
+                "#13, roaming IE",
+                MmCause::RoamingNotAllowedInTa,
+                ie(),
+                None,
+                vec![other, cur],
+                vec![],
+            ),
+            (
+                "#15, roaming IE",
+                MmCause::NoSuitableCellsInTa,
+                ie(),
+                None,
+                vec![other],
+                vec![],
+            ),
+            (
+                "#15, invalid roaming IE",
+                MmCause::NoSuitableCellsInTa,
+                invalid(),
+                None,
+                vec![cur],
+                vec![],
+            ),
+        ] {
+            let mut orch = connected_without_user_plane_with_sr_in_flight();
+            let outs = reject_service_request_with(&mut orch, cause, 2, |r| {
+                r.forbidden_tais_roaming = roaming;
+                r.forbidden_tais_service = service;
+            });
+            assert_eq!(
+                orch.forbidden_tais_roaming(),
+                want_roaming.as_slice(),
+                "{what}"
+            );
+            assert_eq!(
+                orch.forbidden_tais_service(),
+                want_service.as_slice(),
+                "{what}"
+            );
+            assert!(orch.unprotected_reject_tais.is_empty(), "{what}: protected");
+            assert!(
+                outs.iter().any(|o| matches!(
+                    o,
+                    MmOutput::ForbiddenTaisChanged { roaming, service }
+                        if roaming == &want_roaming && service == &want_service
+                )),
+                "{what}: the lists go to RRC: {outs:?}"
+            );
+        }
+    }
+
+    /// **#709**, §5.6.1.5 #12, #13, #15 and §5.3.20.2: a SERVICE REJECT
+    /// without integrity protection starts T3247 and stores the current TAI
+    /// memorized, beside its forbidden-TAI IE's TAIs, so T3247's expiry
+    /// removes them all. A current TAI an integrity protected reject stored
+    /// before is not memorized, and stays. Before, the current TAI was never
+    /// memorized: a spoofed SERVICE REJECT #12, #13 or #15 forbade the TA
+    /// until the list overflowed.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-709): with #12, #13 or #15 storing the
+    /// current TAI unmemorized, this fails at "#12: memorized", "#13:
+    /// memorized" or "#15: memorized".
+    #[test]
+    fn an_unprotected_service_rejects_current_tai_lasts_until_t3247_709() {
+        let other = tai_707(HOME_707, 9);
+        let plain = |cause: MmCause| {
+            let mut rej = ServiceReject::new(cause);
+            rej.forbidden_tais_service = encode_tai_list(&[other]);
+            let mut pdu = Vec::new();
+            rej.encode(&mut pdu);
+            pdu
+        };
+        for (cause, regional) in [
+            (MmCause::TrackingAreaNotAllowed, true),
+            (MmCause::RoamingNotAllowedInTa, false),
+            (MmCause::NoSuitableCellsInTa, false),
+        ] {
+            let what = format!("#{}", cause as u8);
+            let mut orch = connected_without_user_plane_with_sr_in_flight();
+            orch.handle_downlink(&plain(cause));
+            assert!(t3247_started(&orch), "{what}: T3247");
+            let list = if regional {
+                orch.forbidden_tais_service()
+            } else {
+                orch.forbidden_tais_roaming()
+            };
+            assert!(list.contains(&FIXTURE_TAI), "{what}: stored: {list:02x?}");
+            assert!(
+                orch.unprotected_reject_tais.contains(&FIXTURE_TAI),
+                "{what}: memorized"
+            );
+            assert!(orch.unprotected_reject_tais.contains(&other), "{what}");
+            orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, false, 1));
+            assert!(
+                orch.forbidden_tais_roaming().is_empty()
+                    && orch.forbidden_tais_service().is_empty(),
+                "{what}: T3247 expiry removes them"
+            );
+        }
+
+        let mut orch = connected_without_user_plane_with_sr_in_flight();
+        orch.forbidden_tais_roaming.push(FIXTURE_TAI);
+        orch.handle_downlink(&plain(MmCause::RoamingNotAllowedInTa));
+        assert!(
+            !orch.unprotected_reject_tais.contains(&FIXTURE_TAI),
+            "already stored: not memorized"
+        );
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3247, false, 1));
+        assert_eq!(
+            orch.forbidden_tais_roaming(),
+            &[FIXTURE_TAI],
+            "already stored: it stays"
+        );
+    }
+
     /// What a fallback sent: the one NAS message, and whether it also asked for
     /// a local release (#669).
     fn fallback_outputs_669(outs: &[MmOutput]) -> (usize, bool) {
@@ -22452,7 +23149,8 @@ mod tests {
             if suspended {
                 orch.on_rrc_connection_suspended();
             }
-            let outs = orch.on_rrc_connection_fallback();
+            // Through main.rs's routing (#642): the event reaches the handler.
+            let outs = orch.on_rrc_connection_event(RrcConnectionEvent::Fallback);
             assert!(orch.state().is_idle(), "suspended={suspended}: 5GMM-IDLE");
             assert_eq!(
                 fallback_outputs_669(&outs),

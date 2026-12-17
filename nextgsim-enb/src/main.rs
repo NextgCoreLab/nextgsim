@@ -82,6 +82,15 @@ async fn run(cfg: nextgsim_enb::EnbConfig) -> ExitCode {
     }
     let remote = SocketAddr::new(mme.address, mme.port);
     let mut connector = KernelConnector::default();
+    // SIGINT (Ctrl+C) or SIGTERM (`docker stop`, a pod termination) stops the
+    // eNB (#652). Before, only Ctrl+C was awaited.
+    let mut signals = match nextgsim_common::ShutdownSignals::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("cannot install the SIGINT/SIGTERM handlers: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     loop {
         tokio::select! {
             (_, mut transport) = establish_s1(&cfg, &mut connector, remote) => {
@@ -94,14 +103,20 @@ async fn run(cfg: nextgsim_enb::EnbConfig) -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     }
-                    _ = tokio::signal::ctrl_c() => return ExitCode::SUCCESS,
+                    signal = signals.recv() => return stopped_by(signal),
                 }
                 // TS 36.412 §7: the eNB (re-)establishes the association.
                 tokio::time::sleep(std::time::Duration::from_secs(cfg.s1_setup_retry_secs)).await;
             }
-            _ = tokio::signal::ctrl_c() => return ExitCode::SUCCESS,
+            signal = signals.recv() => return stopped_by(signal),
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+fn stopped_by(signal: nextgsim_common::ShutdownSignal) -> ExitCode {
+    log::info!("Received {signal}, stopping");
+    ExitCode::SUCCESS
 }
 
 #[cfg(not(all(target_os = "linux", feature = "kernel-sctp")))]

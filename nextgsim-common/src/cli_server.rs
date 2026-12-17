@@ -243,17 +243,71 @@ pub struct ProcTableEntry {
     pub start_time: Option<u64>,
 }
 
-/// The start time of process `pid` (`/proc/<pid>/stat` field 22, `starttime`, in
-/// clock ticks since boot), or `None` if there is no such process or the file
-/// cannot be read (#320).
+/// The start time of process `pid`, or `None` if there is no such process or
+/// it cannot be read (#320). Only compared with a value read on the same host,
+/// so the unit is the host's own:
 ///
-/// Field 2 (`comm`) is parenthesised and may itself contain spaces and
-/// parentheses, so the fields are counted from the LAST `)`.
+/// - Linux and other hosts with `/proc`: `/proc/<pid>/stat` field 22,
+///   `starttime`, in clock ticks since boot.
+/// - macOS, which has no `/proc` (#655): the kernel's process start time
+///   (`sysctl` `KERN_PROC_PID`), in microseconds since the epoch. Before, the
+///   `/proc` read failed there, so every instance looked dead to `nr-cli`.
 pub fn process_start_time(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_start_time(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        proc_stat_start_time(pid)
+    }
+}
+
+/// `/proc/<pid>/stat` field 22. Field 2 (`comm`) is parenthesised and may
+/// itself contain spaces and parentheses, so the fields are counted from the
+/// LAST `)`.
+#[cfg(not(target_os = "macos"))]
+fn proc_stat_start_time(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = &stat[stat.rfind(')')? + 1..];
     // After `comm` come field 3 (state) onward, so field 22 is the 20th here.
     after_comm.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// `sysctl({CTL_KERN, KERN_PROC, KERN_PROC_PID, pid})` answers a `struct
+/// kinfo_proc`, or nothing (length 0) for a PID with no process. It works for
+/// another user's process too (an `nr-ue` run with `sudo`), unlike
+/// `proc_pidinfo`. `libc` has no `kinfo_proc` for Apple targets, so the start
+/// time is read from its first 16 octets: `kp_proc.p_un.__p_starttime`, a
+/// `struct timeval` (`tv_sec` i64, `tv_usec` i32), the first member of the
+/// first member (`<sys/sysctl.h>`, `<sys/proc.h>`).
+#[cfg(target_os = "macos")]
+fn macos_start_time(pid: u32) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // `struct kinfo_proc` is 648 octets on 64-bit macOS; the buffer is larger
+    // so a bigger one still fits, and the kernel says how much it wrote.
+    let mut buf = [0u8; 1024];
+    let mut len: libc::size_t = buf.len();
+    // SAFETY: `mib` holds the 4 names passed; `buf` is writable for `len`
+    // octets, and the kernel writes at most `len` and stores the count in it.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len < 16 {
+        return None;
+    }
+    let sec = i64::from_ne_bytes(buf[0..8].try_into().ok()?);
+    let usec = i32::from_ne_bytes(buf[8..12].try_into().ok()?);
+    let micros = sec.checked_mul(1_000_000)?.checked_add(i64::from(usec))?;
+    u64::try_from(micros).ok()
 }
 
 /// Whether the process that wrote `entry` is still running (#320): its PID
@@ -887,6 +941,31 @@ mod tests {
         assert!(proc_entry_is_live(&entry(None)), "legacy entry: PID only");
         assert!(!proc_entry_is_live(&entry(Some(st + 1))));
         assert!(process_start_time(u32::MAX).is_none());
+    }
+
+    /// #655: the start time is read for another process, including one of
+    /// another user (PID 1), and is gone once that process has exited, on
+    /// every host this runs on. On macOS the `/proc` read failed for all of
+    /// them, so every live instance looked dead to `nr-cli`.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-655): with the `/proc` read on macOS
+    /// (main before #655), this fails at "a child process".
+    #[test]
+    fn another_process_has_a_start_time_until_it_exits_655() {
+        let own = process_start_time(std::process::id()).expect("this process");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        let started = process_start_time(child.id());
+        assert!(
+            started.is_some_and(|st| st >= own),
+            "a child process: {started:?}, this process {own}"
+        );
+        assert!(process_start_time(1).is_some(), "PID 1, another user's");
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        assert_eq!(process_start_time(child.id()), None, "an exited process");
     }
 
     /// #320, the reported failure: a dead incarnation's entry with the same PID as
