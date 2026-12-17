@@ -91,7 +91,7 @@ pub struct DrbAllocation {
 /// so that two adjacent PDU sessions' bearers do not collide: session 1 would
 /// otherwise take DRBs 1 and 2 while session 2 took 2 and 3, and the two sessions'
 /// RLC entities would share a key. With `+ 16` a collision needs 17 sessions,
-/// which is past what this simulator runs — and [`Self::gbr_drb_id`] is checked
+/// which is past what this simulator runs — and [`DrbAllocation::gbr_drb_id`] is checked
 /// against the default so a wrap that DID collide is reported rather than silently
 /// aliasing two bearers.
 pub fn allocate_drbs(psi: u8) -> DrbAllocation {

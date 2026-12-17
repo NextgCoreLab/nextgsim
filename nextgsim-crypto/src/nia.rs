@@ -130,8 +130,8 @@ pub fn nia2_compute_mac(
 ///
 /// # Algorithm
 /// 1. Initialize ZUC with key and IV
-/// 2. Generate keystream words z[0], z[1], ..., z[L] where L = ceil(length/32) + 1
-/// 3. Compute MAC = T XOR z[L] where T is accumulated from message bits and keystream
+/// 2. Generate keystream words z\[0\], z\[1\], ..., z\[L\] where L = ceil(length/32) + 1
+/// 3. Compute MAC = T XOR z\[L\] where T is accumulated from message bits and keystream
 ///
 /// # Parameters
 /// - `count`: 32-bit counter value (NAS COUNT or PDCP COUNT)

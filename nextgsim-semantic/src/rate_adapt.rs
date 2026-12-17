@@ -5,20 +5,20 @@
 //! its PDU session. When the network lowers the session's uplink Session-AMBR
 //! (TS 24.501 §6.3.2.2, PDU SESSION MODIFICATION COMMAND), the application
 //! keeps only as many features as the new rate carries
-//! ([`keep_for_link_budget`]), most important first.
+//! ([`keep_for_link_budget`](crate::rate_adapt::keep_for_link_budget)), most important first.
 //!
 //! What is here, and what it is not:
-//! - [`FeatureGenerator`] is a **pinned synthetic task**: eight classes whose
+//! - [`FeatureGenerator`](crate::rate_adapt::FeatureGenerator) is a **pinned synthetic task**: eight classes whose
 //!   means lie along a decaying spectrum in a randomly rotated basis. Any
 //!   accuracy gap between encoders comes from that spectrum. It is ground truth
 //!   of the generator, not a semantic-communication result.
-//! - [`PcaEncoder`] is a linear PCA fitted on generator samples (the "semantic"
-//!   codec of the demo; swappable through [`RateAdaptiveEncoder`]).
-//! - [`TopVarianceRaw`] (the fair baseline: the highest-variance raw
-//!   dimensions) and [`MeanPool`] (an ablation) are scored at the **same keep,
+//! - [`PcaEncoder`](crate::rate_adapt::PcaEncoder) is a linear PCA fitted on generator samples (the "semantic"
+//!   codec of the demo; swappable through [`RateAdaptiveEncoder`](crate::rate_adapt::RateAdaptiveEncoder)).
+//! - [`TopVarianceRaw`](crate::rate_adapt::TopVarianceRaw) (the fair baseline: the highest-variance raw
+//!   dimensions) and [`MeanPool`](crate::rate_adapt::MeanPool) (an ablation) are scored at the **same keep,
 //!   hence the same bytes**.
-//! - [`NearestCentroid`] scores every encoder the same way.
-//! - The wire datagram ([`FeatureDatagram`]) carries the sample's ground-truth
+//! - [`NearestCentroid`](crate::rate_adapt::NearestCentroid) scores every encoder the same way.
+//! - The wire datagram ([`FeatureDatagram`](crate::rate_adapt::FeatureDatagram)) carries the sample's ground-truth
 //!   label so the sink can score it. That label is a scoring aid, not payload.
 //!
 //! Everything is deterministic from one seed, so the UE and the sink rebuild

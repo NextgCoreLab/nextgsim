@@ -6,14 +6,14 @@
 //! Three pieces, all behind the `demo-d445a-fl-t8` cargo feature and the
 //! `demo.d445a-fl-t8` config block (both off by default):
 //!
-//! - [`server`]: the `nr-fl-server` AF. It listens for UE FL clients (one TCP
+//! - [`server`](crate::d445a::server): the `nr-fl-server` AF. It listens for UE FL clients (one TCP
 //!   connection per UE, carried over the UE's PDU session), learns each UE's
-//!   identity from the NEF by the source address ([`nef`]), subscribes to T8
+//!   identity from the NEF by the source address ([`nef`](crate::d445a::nef)), subscribes to T8
 //!   `LOSS_OF_CONNECTIVITY` for it, runs the rounds, scores every round on the
 //!   held-out set, and scores the local-only and pooled baselines itself.
-//! - [`nef`]: the AF's NEF client (UE ID retrieval, T8 monitoring subscribe /
+//! - [`nef`](crate::d445a::nef): the AF's NEF client (UE ID retrieval, T8 monitoring subscribe /
 //!   delete) and the T8 callback listener.
-//! - [`client`]: the UE side, run inside `nr-ue` and bound to the PDU session's
+//! - [`client`](crate::d445a::client): the UE side, run inside `nr-ue` and bound to the PDU session's
 //!   TUN (`uesimtunN`).
 //!
 //! The wire is the row-free `NFL1` framing of [`crate::frame`]: Hello, GlobalModel

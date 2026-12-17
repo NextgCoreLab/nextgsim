@@ -28,6 +28,15 @@
 
 #![cfg(feature = "up-security")]
 
+// #682: `up-security` puts PDCP on the path, so this crate's `up-security` enables
+// its own `drb-pdcp` (tests/Cargo.toml). Without it src/drb_pdcp_user_plane.rs
+// compiles empty and CI passes with 0 of its tests run, which is how #682 hid.
+#[cfg(not(feature = "drb-pdcp"))]
+compile_error!(
+    "the integration crate's `up-security` must enable its `drb-pdcp`, or \
+     drb_pdcp_user_plane.rs builds empty (#682)"
+);
+
 use std::net::SocketAddr;
 use std::time::Duration;
 

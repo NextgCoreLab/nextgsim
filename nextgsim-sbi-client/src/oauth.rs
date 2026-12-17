@@ -183,7 +183,7 @@ fn write_private(path: &Path, data: &[u8]) -> SbiResult<()> {
 }
 
 /// NRF OAuth2 settings. With these set on a client, every call must name a
-/// [`Scope`](crate::Scope) and carries a token, or is not sent.
+/// [`Scope`] and carries a token, or is not sent.
 #[derive(Debug, Clone)]
 pub struct OAuth2Config {
     /// The NRF's API root, e.g. `http://172.23.0.10:7777`.

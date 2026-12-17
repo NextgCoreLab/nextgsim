@@ -46,7 +46,7 @@
 //! spec pins in step 4: "Upon receiving the security establishment procedure messages,
 //! UE-1 obtains the peer UE's Layer-2 ID for future communication". So the responder's
 //! Layer-2 ID is carried in the accept and the initiator adopts it — see
-//! [`Pc5LinkContext::peer_l2_id`]. A real TS 33.503 exchange would change which bytes
+//! [`Pc5LinkContext::peer_l2_id`](crate::sidelink::link::Pc5LinkContext::peer_l2_id). A real TS 33.503 exchange would change which bytes
 //! prove that, not whether it must happen.
 
 use std::fmt;
@@ -414,7 +414,7 @@ impl DirectCommunicationRequest {
 /// future communication" from the responder's messages, and step 5 lists `Source User
 /// Info` as a member of the accept. So an initiator that has processed an accept knows
 /// which Layer-2 ID to address — and that is the value
-/// [`Pc5LinkContext::peer_l2_id`] holds and the round-trip tests assert, because it is
+/// [`Pc5LinkContext::peer_l2_id`](crate::sidelink::link::Pc5LinkContext::peer_l2_id) holds and the round-trip tests assert, because it is
 /// reachable *only* by having decoded a real accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectCommunicationAccept {

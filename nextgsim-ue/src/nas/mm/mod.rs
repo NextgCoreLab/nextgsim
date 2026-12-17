@@ -53,7 +53,7 @@ pub use uuaa::*;
 /// reachable by starting the binary, and that is where this decision used to
 /// live implicitly (as an unconditional initial registration).
 ///
-/// [`CellCategory::None`] maps to emergency as well. It is not reachable from a
+/// [`CellCategory::None`](crate::rrc::cell_selection::CellCategory::None) maps to emergency as well. It is not reachable from a
 /// successful camp — cell selection sets a category on every cell it returns —
 /// but normal service needs POSITIVE evidence of suitability, so an unknown
 /// category must not be read as suitable.

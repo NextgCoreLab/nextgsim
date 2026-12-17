@@ -156,7 +156,7 @@ pub struct RrcReconfigurationParams {
     /// SIB7, SIB8, **SIB19**, SIB20, SIB21, SIB25, SIB26, SIB27 to the UE". So this
     /// is not a workaround for the codec gap — it is a carrier the spec designates
     /// for exactly this IE, which happens also to be reachable. The UE applies it by
-    /// "perform[ing] the action upon reception of System Information as specified in
+    /// "perform\[ing\] the action upon reception of System Information as specified in
     /// 5.2.2.4" (§5.3.5.3), i.e. the same handler the broadcast feeds, so one
     /// application path serves both.
     pub ntn_config: Option<Sib19Params>,
@@ -238,7 +238,7 @@ pub struct RrcReconfigurationData {
     /// The whole IE rather than the A3 parameters alone: a `measConfig` may carry
     /// removals, a `quantityConfig` or a periodical report, and a receiver that
     /// wanted any of those would have to re-decode the message to see them.
-    /// [`read_a3_meas_configs`] extracts the A3 bindings from it.
+    /// [`read_a3_meas_configs`](crate::procedures::meas_config::read_a3_meas_configs) extracts the A3 bindings from it.
     pub meas_config: Option<MeasConfig>,
     /// The serving cell's NTN configuration, when the message carried a
     /// `dedicatedSystemInformationDelivery` containing a SIB19 (issue #56).

@@ -896,7 +896,7 @@ impl AgentCoordinator {
     /// Processes pending intents with real execution.
     ///
     /// Returns the backward-compatible [`IntentResult`] vec.  For richer
-    /// results use [`process_intents_full`].
+    /// results use [`Self::process_intents_full`].
     pub fn process_intents(&mut self) -> Vec<IntentResult> {
         self.process_intents_full()
             .into_iter()

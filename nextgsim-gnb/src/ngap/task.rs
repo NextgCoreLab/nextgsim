@@ -1877,6 +1877,9 @@ impl NgapTask {
         };
         match encode_rrc_reconfiguration(&params) {
             Ok(pdu) => {
+                // Before the reconfiguration reaches the RRC task, so the RLS task
+                // knows the bearers' session before the UE can send on them (#683).
+                self.register_session_drbs(ue_id, psi, &specs).await;
                 let msg = RrcMessage::RrcReconfiguration {
                     ue_id,
                     pdu: OctetString::from_slice(&pdu),
@@ -2175,6 +2178,24 @@ impl NgapTask {
             );
         }
         Ok((policy, decision))
+    }
+
+    /// Tell the RLS task which PDU session each of `specs`' DRBs belongs to (#683).
+    ///
+    /// The RLS task attributes an uplink SDU to a session, and picks its RLC
+    /// entity's mode, from this record. It used to be written only by the first
+    /// downlink SDU (or, with `up-security`, the keys), so a GBR DRB whose first
+    /// packet was uplink fell back to its DRB identity as the PSI: another
+    /// session's tunnel and RLC mode.
+    async fn register_session_drbs(&self, ue_id: i32, psi: u8, specs: &[DrbSpec]) {
+        let msg = crate::tasks::RlsMessage::RegisterSessionDrbs {
+            ue_id,
+            psi: i32::from(psi),
+            drb_ids: specs.iter().map(|s| i32::from(s.drb_id)).collect(),
+        };
+        if let Err(e) = self.task_base.rls_tx.send(msg).await {
+            error!("PDU session {psi} on UE {ue_id}: failed to register its DRBs with RLS: {e}");
+        }
     }
 
     /// Hand a DRB's user-plane keys to the RLS task, which owns the PDCP entities.
@@ -5804,6 +5825,9 @@ impl NgapTask {
                 DrbIntegrityProtection::Disabled
             },
         );
+        // The RLS task learns the bearers' session now, before the command that
+        // states them can reach the UE (#683).
+        self.register_session_drbs(ue_id, psi, &specs).await;
         if let Some(session) = self
             .ue_contexts
             .get_mut(&ue_id)
@@ -9937,7 +9961,21 @@ pub(crate) mod tests {
         tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::GtpMessage>>,
         tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::SctpMessage>>,
     ) {
-        let (task_base, _app_rx, _ngap_rx, rrc_rx, gtp_rx, _rls_rx, sctp_rx) =
+        let (task, rrc_rx, gtp_rx, sctp_rx, _rls_rx) = task_with_sctp_and_rls(ue_id).await;
+        (task, rrc_rx, gtp_rx, sctp_rx)
+    }
+
+    /// [`task_with_sctp`], keeping the RLS task's receiver too (#683).
+    async fn task_with_sctp_and_rls(
+        ue_id: i32,
+    ) -> (
+        NgapTask,
+        tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::RrcMessage>>,
+        tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::GtpMessage>>,
+        tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::SctpMessage>>,
+        tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::RlsMessage>>,
+    ) {
+        let (task_base, _app_rx, _ngap_rx, rrc_rx, gtp_rx, rls_rx, sctp_rx) =
             GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
         let mut task = NgapTask::new(task_base);
         task.create_amf_context(1);
@@ -9949,7 +9987,7 @@ pub(crate) mod tests {
         if let Some(ctx) = task.find_ue_context_mut(ue_id) {
             ctx.amf_ue_ngap_id = Some(7777);
         }
-        (task, rrc_rx, gtp_rx, sctp_rx)
+        (task, rrc_rx, gtp_rx, sctp_rx, rls_rx)
     }
 
     /// #310: losing the AMF association releases every one of that AMF's UEs
@@ -10095,6 +10133,97 @@ pub(crate) mod tests {
     }
 
     /// A HANDOVER REQUEST asking this target to admit `psis`, with a security context.
+    /// The `RegisterSessionDrbs` messages queued for the RLS task, as
+    /// `(ue_id, psi, drb_ids)` (#683).
+    fn registered_drbs_683(
+        rls_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::RlsMessage>>,
+    ) -> Vec<(i32, i32, Vec<i32>)> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rls_rx.try_recv() {
+            if let TaskMessage::Message(crate::tasks::RlsMessage::RegisterSessionDrbs {
+                ue_id,
+                psi,
+                drb_ids,
+            }) = msg
+            {
+                out.push((ue_id, psi, drb_ids));
+            }
+        }
+        out
+    }
+
+    /// **#683**: a PDU session's DRB setup registers every DRB it states with the
+    /// RLS task, with the session, so an uplink SDU on any of them reaches that
+    /// session whichever direction carries the first packet. With
+    /// `sdap-dataplane` the GBR flow gets its own DRB, which is not the PSI.
+    /// Before, nothing was sent: the RLS task learnt a bearer's session from its
+    /// first downlink SDU (or, with `up-security`, from the default DRB's keys).
+    #[tokio::test]
+    async fn a_drb_setup_registers_the_sessions_drbs_with_rls_683() {
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        // A non-GBR flow (5QI 9) and a GBR one (5QI 1).
+        let flows = [(1u8, Some(9u16)), (2, Some(1))];
+        assert!(
+            task.establish_drb(1, 1, &flows, DrbIntegrityProtection::Disabled, None)
+                .await
+        );
+        let stated: Vec<i32> = task
+            .session_drb_layout(1, &flows, DrbIntegrityProtection::Disabled)
+            .iter()
+            .map(|s| i32::from(s.drb_id))
+            .collect();
+        #[cfg(feature = "sdap-dataplane")]
+        assert_eq!(
+            stated.len(),
+            2,
+            "precondition: the GBR flow has its own DRB"
+        );
+        assert_eq!(
+            registered_drbs_683(&mut rls_rx),
+            vec![(1, 1, stated)],
+            "every DRB the setup states, registered for its session"
+        );
+        assert!(
+            matches!(
+                rrc_rx.try_recv(),
+                Ok(TaskMessage::Message(RrcMessage::RrcReconfiguration { .. }))
+            ),
+            "and the setup still goes to the RRC task"
+        );
+    }
+
+    /// **#683**: a handover-in admission registers the DRBs its command states,
+    /// for each session, before the UE arrives and can send on them.
+    #[tokio::test]
+    async fn a_handover_admission_registers_the_sessions_drbs_with_rls_683() {
+        let (mut task, _rrc_rx, _gtp_rx, _sctp_rx, mut rls_rx) = task_with_sctp_and_rls(1).await;
+        let pdu = handover_request(
+            &[5, 6],
+            Some(HandoverSecurityContext {
+                next_hop_chaining_count: 2,
+                next_hop_nh: [0xA5; 32],
+            }),
+        );
+        let ho_req = nextgsim_ngap::procedures::handover::parse_handover_request(&pdu)
+            .expect("parse the request");
+        task.handle_handover_request(1, 8, ho_req).await;
+
+        let registered = registered_drbs_683(&mut rls_rx);
+        let psis: Vec<i32> = registered.iter().map(|(_, psi, _)| *psi).collect();
+        assert_eq!(psis, vec![5, 6], "one registration per admitted session");
+        for (ue_id, psi, drb_ids) in registered {
+            let session = task
+                .ue_contexts
+                .get(&ue_id)
+                .and_then(|c| c.pdu_sessions.get(&(psi as u8)))
+                .expect("the admitted session, on the UE the registration names");
+            let stated: Vec<i32> = session.drbs.iter().map(|(d, _)| i32::from(*d)).collect();
+            assert_eq!(drb_ids, stated, "PSI {psi}: the DRBs the command states");
+        }
+    }
+
     fn handover_request(psis: &[u8], security: Option<HandoverSecurityContext>) -> NGAP_PDU {
         use nextgsim_ngap::procedures::handover::{
             build_handover_request, HandoverRequestParams, HandoverRequestSetupItem,

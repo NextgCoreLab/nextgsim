@@ -83,7 +83,7 @@ const DRAIN_BUSY: Duration = Duration::from_secs(2);
 /// Draining connections held at once. Past this, the one draining longest is
 /// closed at once. With the per-source and total caps this bounds the
 /// listener's sockets at [`MAX_CALLBACK_CONNECTIONS`] live plus this many
-/// draining, each for at most [`DRAIN_BUSY`].
+/// draining, each for at most `DRAIN_BUSY`.
 pub const MAX_DRAINING: usize = 64;
 /// At most one warn summary of refused callback connections per this long.
 const REFUSAL_SUMMARY: Duration = Duration::from_secs(10);

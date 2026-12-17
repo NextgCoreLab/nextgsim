@@ -48,7 +48,7 @@ use super::SmSessionParams;
 /// TUN write yields addresses and ports but no OS App Id, while an
 /// application-level hook yields the App Id and no packet at all. A component
 /// whose corresponding field is `None` does **not** match — see
-/// [`Self::matches_component`] for why that direction is the safe one.
+/// `Self::matches_component` for why that direction is the safe one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApplicationDescriptor {
     /// OS Id (RFC 4122 UUID octets) of the running OS, if known.

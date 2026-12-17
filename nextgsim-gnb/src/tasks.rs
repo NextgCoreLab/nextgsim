@@ -964,6 +964,19 @@ pub enum RlsMessage {
         /// UE ID
         ue_id: i32,
     },
+    /// The DRBs NGAP set up for one PDU session (#683): the RLS task records the
+    /// session each bearer belongs to, so an uplink SDU finds the session's GTP-U
+    /// tunnel and its RLC entity runs the mode the DRB setup stated, whichever
+    /// direction carries the first packet. Sent before the RRCReconfiguration
+    /// (or the handover command) that tells the UE about them.
+    RegisterSessionDrbs {
+        /// UE ID
+        ue_id: i32,
+        /// PDU session ID
+        psi: i32,
+        /// The DRB identities the session's bearers were set up with
+        drb_ids: Vec<i32>,
+    },
     /// Signal detected from UE
     SignalDetected {
         /// UE ID

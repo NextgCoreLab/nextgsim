@@ -303,7 +303,7 @@ const T300_DEFAULT_MS: u64 = 1000;
 /// microseconds and the Doppler pre-compensation in Hz, alongside the
 /// `NtnServingCellConfig` they came from and the position they were computed for.
 /// [`RrcTask::ntn_timing`] is read on the uplink transmit path — see
-/// [`RrcTask::apply_ntn_precompensation`] and the `RlsMessage::ApplyNtnPrecompensation`
+/// `RrcTask::apply_ntn_precompensation` and the `RlsMessage::ApplyNtnPrecompensation`
 /// it sends — so the state is no longer stored-then-never-read at either end.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UeNtnTiming {
@@ -1767,7 +1767,7 @@ impl RrcTask {
     /// UE-to-Network relay (issue #190).
     ///
     /// The positive observable at the relay's Uu boundary: non-zero only because a SRAP PDU
-    /// reached [`Self::handle_relayed_uplink`], which requires the sidelink task to have
+    /// reached `Self::handle_relayed_uplink`, which requires the sidelink task to have
     /// adapted it, which requires a network-signalled mapping.
     #[cfg(feature = "sidelink")]
     pub fn relayed_uplink_octets(&self) -> u64 {
@@ -2924,9 +2924,9 @@ impl RrcTask {
         }
     }
 
-    /// Pins the SFN [`Self::is_own_paging_occasion`] reads.
+    /// Pins the SFN `Self::is_own_paging_occasion` reads.
     ///
-    /// A harness hook, not a production knob: see [`Self::pinned_sfn`] for why it is not
+    /// A harness hook, not a production knob: see `Self::pinned_sfn` for why it is not
     /// `#[cfg(test)]`. Nothing in production calls it, so the occasion check reads the live
     /// clock exactly as it did before.
     pub fn pin_sfn(&mut self, sfn: u16) {

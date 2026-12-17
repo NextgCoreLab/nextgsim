@@ -3220,14 +3220,14 @@ impl MmOrchestrator {
     /// procedure the network ran: a SERVICE REQUEST answering a page, which
     /// names no session; a PDU Session Resource Setup or Release the network
     /// started on its own.
-    /// - Established: the session leaves [`Self::up_down`] and its backoff
+    /// - Established: the session leaves `Self::up_down` and its backoff
     ///   resets, so its uplink is sent without another SERVICE REQUEST.
     /// - Released: an active session joins it, so its uplink is held and asks
     ///   for its user plane again with a SERVICE REQUEST (§5.6.1.1), as after a
     ///   release of the connection. A session the UE does not hold is ignored.
     ///
     /// Either way the session is now one RRC reported on, for the rest of this
-    /// connection ([`Self::lower_layer_reported`]).
+    /// connection (`Self::lower_layer_reported`).
     pub fn on_user_plane_indication(&mut self, psi: u8, established: bool) {
         let bit = uplink_data_status_bit(psi);
         self.lower_layer_reported |= bit;
@@ -5357,7 +5357,7 @@ impl MmOrchestrator {
 
     /// The PSIs whose uplink user data can be sent now, as a bitmap (bit n =
     /// PSI n, #601): a NAS signalling connection is up and the session's user
-    /// plane is established ([`Self::up_down`]).
+    /// plane is established (`Self::up_down`).
     ///
     /// From CM-IDLE the user plane comes back only once the service request
     /// procedure completes (TS 24.501 §5.6.1.2, TS 23.502 §4.2.3.2 steps
@@ -5974,7 +5974,7 @@ impl MmOrchestrator {
     ///
     /// A "switch off" de-registration is over once the request is sent: the UE
     /// starts no T3521 (§5.5.2.2.1) and the AMF sends no DEREGISTRATION ACCEPT
-    /// (§5.5.2.2.2). [`Self::end_deregistration`] ends it at once, in the state
+    /// (§5.5.2.2.2). `Self::end_deregistration` ends it at once, in the state
     /// its cause gives: 5GMM-NULL for a switch-off, 5GMM-DEREGISTERED.NO-SUPI
     /// for a USIM removal. Before #624 a USIM removal went as a normal
     /// de-registration, with T3521 and a wait for the Accept.
@@ -6542,7 +6542,7 @@ impl MmOrchestrator {
     ///
     /// A setup, from CM-IDLE, starts with no DRB (§5.3.3.4), so RRC indicates
     /// every session's user plane on the connection, and an Accept's inference
-    /// waits for it ([`Self::drbs_indicated`], #643). A re-establishment, from
+    /// waits for it (`Self::drbs_indicated`, #643). A re-establishment, from
     /// CM-CONNECTED, keeps the DRBs the connection had, indicated or not.
     pub fn on_rrc_connection_setup(&mut self) {
         if self.state.is_idle() {
