@@ -221,6 +221,20 @@ const QOUT_RSRP_DBM: i32 = -115;
 /// 5 dB above [`QOUT_RSRP_DBM`]; see that constant for why the gap exists.
 const QIN_RSRP_DBM: i32 = -110;
 
+/// A `radioBearerConfig` naming nothing: what a `fullConfig` message that
+/// carries none leaves after §5.3.5.11 (TS 38.331), every DRB released. Used
+/// for an RRCResume (#671) and a handover command (#725).
+fn no_radio_bearers() -> RadioBearerConfig {
+    RadioBearerConfig {
+        extensions: Default::default(),
+        srb_to_add_mod_list: None,
+        srb3_to_release: None,
+        drb_to_add_mod_list: None,
+        drb_to_release_list: None,
+        security_config: None,
+    }
+}
+
 /// Converts a broadcast SIB1 PLMN identity into the cell-selection PLMN type.
 ///
 /// `None` when the MCC is absent (TS 38.331 allows it to be omitted, meaning
@@ -3392,15 +3406,8 @@ impl RrcTask {
                         .await
                     }
                     None if resume.full_config => {
-                        let none = RadioBearerConfig {
-                            extensions: Default::default(),
-                            srb_to_add_mod_list: None,
-                            srb3_to_release: None,
-                            drb_to_add_mod_list: None,
-                            drb_to_release_list: None,
-                            security_config: None,
-                        };
-                        self.apply_radio_bearer_config(&none, None, true).await
+                        self.apply_radio_bearer_config(&no_radio_bearers(), None, true)
+                            .await
                     }
                     None => {}
                 }
@@ -5135,8 +5142,11 @@ impl RrcTask {
     /// or released (§5.3.5.6). With `fullConfig` the UE's DRBs are released
     /// first and the stated ones set up as new (§5.3.5.11), so a session the
     /// target did not admit loses its user plane, and a DRB the target added
-    /// is set up. Before the Complete, like an ordinary reconfiguration's: the
-    /// target may send on the DRBs as soon as it arrives.
+    /// is set up. A `fullConfig` command that states no radio bearer releases
+    /// them all (#725): every gNB in this tree restates the UE's DRBs in its
+    /// handover commands, so the UE no longer keeps DRBs §5.3.5.11 releases.
+    /// Before the Complete, like an ordinary reconfiguration's: the target may
+    /// send on the DRBs as soon as it arrives.
     ///
     /// At completion rather than on reception: T304 expiry reverts to the
     /// source's configuration (§5.3.5.8.3), and applied at completion there is
@@ -5146,8 +5156,12 @@ impl RrcTask {
             nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration(bytes)
                 .ok()
                 .and_then(|data| {
-                    let rbc =
-                        decode_rrc::<RadioBearerConfig>(data.radio_bearer_config.as_ref()?).ok()?;
+                    let rbc = match data.radio_bearer_config.as_ref() {
+                        Some(bytes) => decode_rrc::<RadioBearerConfig>(bytes).ok()?,
+                        // §5.3.5.11 with nothing restated (#725).
+                        None if data.full_config => no_radio_bearers(),
+                        None => return None,
+                    };
                     Some((rbc, data.master_cell_group, data.full_config))
                 });
         let Some((rbc, master_cell_group, full_config)) = decoded else {
@@ -13045,10 +13059,47 @@ mod tests {
         });
     }
 
-    /// #626: a handover command with no `radioBearerConfig` (the intra-gNB and
-    /// DAPS commands) keeps the UE's DRBs, as before.
+    /// #725: a handover command to the cell with PCI 2, built by the gNB's own
+    /// encoder, with `fullConfig` as given and, when `restate` is set, the DRB
+    /// `setup_and_mapping_update_701`'s setup gave the UE (PSI 7, DRB 3, LCID 6,
+    /// QFI 9, default, integrity protected) in its `radioBearerConfig`.
+    fn handover_command_725(full_config: bool, restate: bool) -> Vec<u8> {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            encode_handover_command_with_bearers, DrbIntegrityProtection, DrbRlcMode, DrbSpec,
+            HandoverBearerSession, HandoverCommandParams,
+        };
+        let sessions = [HandoverBearerSession {
+            pdu_session_id: 7,
+            specs: vec![DrbSpec {
+                drb_id: 3,
+                lcid: 6,
+                qfis: vec![9],
+                default_drb: true,
+                sdap_header: true,
+                integrity_protection: DrbIntegrityProtection::Enabled,
+            }],
+            rlc_mode: DrbRlcMode::Unacknowledged,
+        }];
+        encode_handover_command_with_bearers(
+            &HandoverCommandParams {
+                rrc_transaction_id: 0,
+                target_phys_cell_id: 2,
+                new_ue_identity: 1,
+                t304_ms: 500,
+                full_config,
+                master_key_update: None,
+            },
+            if restate { &sessions } else { &[] },
+        )
+        .expect("the gNB's own encoder")
+    }
+
+    /// #725, TS 38.331 §5.3.5.11: a `fullConfig` handover command that states
+    /// no radio bearer releases the UE's DRBs, as written, and the NAS learns
+    /// the session lost its user plane. The UE used to keep them (#626 known
+    /// limit 1), which is what let the intra-gNB and DAPS commands omit them.
     #[test]
-    fn a_handover_command_without_bearers_keeps_the_drbs_626() {
+    fn a_full_configuration_handover_command_without_bearers_releases_the_drbs_725() {
         let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
         let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
             UeTaskBase::new(test_config(), 32);
@@ -13059,7 +13110,76 @@ mod tests {
                 .await;
             task.handle_signal_changed(2, -70).await;
             while nas_rx.try_recv().is_ok() {}
-            let pdu = handover_command_pdu(2, 500);
+            while rls_rx.try_recv().is_ok() {}
+            let pdu = handover_command_725(true, false);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
+                .await;
+            assert_eq!(task.serving_cell_id, Some(2), "precondition: completed");
+            assert_eq!(task.drb_sessions.sessions(), 0, "§5.3.5.11 released DRB 3");
+            assert_eq!(user_plane_indications_626(&mut nas_rx), vec![(7, false)]);
+            #[cfg(feature = "up-security")]
+            assert!(task.keyed_drbs.is_empty(), "nothing left to key");
+            #[cfg(feature = "sdap-dataplane")]
+            assert_eq!(
+                sdap_rule_changes_704(&mut rls_rx),
+                vec![Err(None)],
+                "every SDAP entity released, none set up"
+            );
+        });
+    }
+
+    /// #725: a `fullConfig` handover command that restates the UE's DRB, as
+    /// the intra-gNB and DAPS commands now do, leaves the UE's user plane as it
+    /// was: the DRB is released and set up again (§5.3.5.11, §5.3.5.6.5), so
+    /// the NAS hears of no change, and the DRB is keyed and mapped again.
+    #[test]
+    fn a_handover_command_restating_the_drbs_keeps_the_user_plane_725() {
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            task.handle_signal_changed(2, -70).await;
+            while nas_rx.try_recv().is_ok() {}
+            while rls_rx.try_recv().is_ok() {}
+            let pdu = handover_command_725(true, true);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
+                .await;
+            assert_eq!(task.serving_cell_id, Some(2), "precondition: completed");
+            assert_eq!(task.drb_sessions.sessions(), 1 << 7, "DRB 3 is there");
+            assert!(
+                user_plane_indications_626(&mut nas_rx).is_empty(),
+                "the session's user plane never went away"
+            );
+            #[cfg(feature = "up-security")]
+            assert_eq!(task.keyed_drbs, vec![(7, 3, true)], "keyed again");
+            #[cfg(feature = "sdap-dataplane")]
+            assert_eq!(
+                sdap_rule_changes_704(&mut rls_rx),
+                vec![Err(None), Ok((7, 3, vec![9], true, vec![]))],
+                "the SDAP rules start again from the command's"
+            );
+        });
+    }
+
+    /// #725: a handover command that is a delta (no `fullConfig`) and states no
+    /// radio bearer changes no DRB: there is nothing to release.
+    #[test]
+    fn a_delta_handover_command_without_bearers_keeps_the_drbs_725() {
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            task.handle_signal_changed(2, -70).await;
+            while nas_rx.try_recv().is_ok() {}
+            let pdu = handover_command_725(false, false);
             assert!(parse_handover_command(&pdu)
                 .expect("parse")
                 .bearer_reconfiguration

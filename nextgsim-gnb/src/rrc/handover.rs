@@ -37,7 +37,8 @@ use nextgsim_rrc::procedures::measurement_report::{
     decode_measurement_report, rsrp_range_to_dbm, MeasurementReportData,
 };
 use nextgsim_rrc::procedures::rrc_reconfiguration::{
-    encode_handover_command, HandoverCommandParams, MasterKeyUpdateParams,
+    encode_handover_command_with_bearers, HandoverBearerSession, HandoverCommandParams,
+    MasterKeyUpdateParams,
 };
 use nextgsim_rrc::procedures::rrc_reestablishment::SIMULATED_C_RNTI;
 use tracing::{debug, info, warn};
@@ -265,6 +266,8 @@ impl GnbHandoverManager {
             transaction_id,
             // The caller sets the UE's current NCC (#325)
             next_hop_chaining_count: HORIZONTAL_NCC,
+            // And the UE's DRBs, from what it was told (#725)
+            bearers: Vec::new(),
         })
     }
 
@@ -620,6 +623,10 @@ pub struct DapsRrcReconfiguration {
     pub t304_daps_ms: u64,
     /// Data forwarding indicator
     pub data_forwarding_enabled: bool,
+    /// The UE's DRBs, restated in the command's `radioBearerConfig` (#725):
+    /// with `fullConfig` the UE releases every DRB the command does not name
+    /// (TS 38.331 §5.3.5.11).
+    pub bearers: Vec<HandoverBearerSession>,
 }
 
 /// Cell configuration for DAPS handover.
@@ -641,6 +648,10 @@ impl GnbHandoverManager {
     /// # Arguments
     /// * `ue_id` - UE identifier
     /// * `daps_config` - DAPS configuration with source and target cell info
+    /// * `bearers` - the UE's DRBs, as the RRC task's DRB mirror holds them
+    ///   (`DrbMirror::sessions`). The command restates them with `fullConfig`,
+    ///   so a UE applying TS 38.331 §5.3.5.11 keeps them (#725). A required
+    ///   argument rather than a default: an empty layout releases every DRB.
     ///
     /// # Returns
     /// * `DapsRrcReconfiguration` message to send to UE
@@ -648,6 +659,7 @@ impl GnbHandoverManager {
         &mut self,
         ue_id: i32,
         daps_config: DapsConfig,
+        bearers: Vec<HandoverBearerSession>,
     ) -> DapsRrcReconfiguration {
         let transaction_id = self.next_transaction_id();
 
@@ -683,6 +695,7 @@ impl GnbHandoverManager {
             },
             t304_daps_ms: 150, // Default T304daps per 3GPP TS 38.331
             data_forwarding_enabled: daps_config.data_forwarding,
+            bearers,
         }
     }
 
@@ -736,27 +749,35 @@ impl DapsRrcReconfiguration {
     /// maintains a simultaneous source link for them to describe — not because they
     /// were forgotten, and no longer because the schema lacks them. Populating them
     /// needs the dual-connectivity behaviour they signal, which is separate work.
+    ///
+    /// With `fullConfig` the command restates the UE's DRBs, [`Self::bearers`],
+    /// in its `radioBearerConfig` with their RLC bearers (#725), as the
+    /// inter-gNB command does since #626: TS 38.331 §5.3.5.11 has the UE release
+    /// every DRB the message does not name.
     pub fn encode(&self) -> Option<Vec<u8>> {
-        encode_handover_command(&HandoverCommandParams {
-            rrc_transaction_id: self.transaction_id.min(3),
-            target_phys_cell_id: (self.target_cell_config.pci % 1008) as u16,
-            new_ue_identity: self.target_cell_config.crnti,
-            t304_ms: nearest_enumerated_t304_ms(self.t304_daps_ms),
-            full_config: true,
-            // `masterKeyUpdate` with `keySetChangeIndicator: false` — a HORIZONTAL
-            // re-key from the UE's current `KgNB` (TS 38.331 §5.3.5.7, TS 33.501
-            // §6.9.2.3.1, issue #39). Horizontal because an intra-gNB handover has no
-            // fresh NH: a vertical one needs the AMF's `{NH, NCC}`, which only arrives
-            // in a HANDOVER REQUEST or a PATH SWITCH REQUEST ACKNOWLEDGE.
-            //
-            // Present rather than omitted, which is the change: omitting it leaves the
-            // UE on the source cell's keys, so a handover would silently keep a key the
-            // source gNB holds — the forward-security loss this issue reports.
-            master_key_update: Some(MasterKeyUpdateParams {
-                key_set_change_indicator: false,
-                next_hop_chaining_count: HORIZONTAL_NCC,
-            }),
-        })
+        encode_handover_command_with_bearers(
+            &HandoverCommandParams {
+                rrc_transaction_id: self.transaction_id.min(3),
+                target_phys_cell_id: (self.target_cell_config.pci % 1008) as u16,
+                new_ue_identity: self.target_cell_config.crnti,
+                t304_ms: nearest_enumerated_t304_ms(self.t304_daps_ms),
+                full_config: true,
+                // `masterKeyUpdate` with `keySetChangeIndicator: false` — a HORIZONTAL
+                // re-key from the UE's current `KgNB` (TS 38.331 §5.3.5.7, TS 33.501
+                // §6.9.2.3.1, issue #39). Horizontal because an intra-gNB handover has no
+                // fresh NH: a vertical one needs the AMF's `{NH, NCC}`, which only arrives
+                // in a HANDOVER REQUEST or a PATH SWITCH REQUEST ACKNOWLEDGE.
+                //
+                // Present rather than omitted, which is the change: omitting it leaves the
+                // UE on the source cell's keys, so a handover would silently keep a key the
+                // source gNB holds — the forward-security loss this issue reports.
+                master_key_update: Some(MasterKeyUpdateParams {
+                    key_set_change_indicator: false,
+                    next_hop_chaining_count: HORIZONTAL_NCC,
+                }),
+            },
+            &self.bearers,
+        )
         .ok()
     }
 }
@@ -809,6 +830,11 @@ pub struct HandoverCommand {
     /// had moved on to NCC 1 made it key vertically from an NH the network never
     /// used.
     pub next_hop_chaining_count: u8,
+    /// The UE's DRBs, restated in the command's `radioBearerConfig` (#725). The
+    /// caller sets them from the RRC task's DRB mirror (#671): with `fullConfig`
+    /// the UE releases every DRB the command does not name (TS 38.331
+    /// §5.3.5.11), so an empty list releases them all.
+    pub bearers: Vec<HandoverBearerSession>,
 }
 
 impl HandoverCommand {
@@ -841,29 +867,34 @@ impl HandoverCommand {
         let new_ue_identity = self
             .new_ue_id
             .map_or(SIMULATED_C_RNTI, |id| (id as u32 % 65536) as u16);
-        encode_handover_command(&HandoverCommandParams {
-            rrc_transaction_id: self.transaction_id.min(3),
-            target_phys_cell_id: (self.target_pci % 1008) as u16,
-            new_ue_identity,
-            t304_ms: DEFAULT_T304_MS,
-            // The UE releases its stored configuration: this gNB sends no
-            // per-target delta, so a delta-on-nothing would leave the UE merging
-            // into a configuration the target never described.
-            full_config: true,
-            // `masterKeyUpdate` with `keySetChangeIndicator: false` — a HORIZONTAL
-            // re-key from the UE's current `KgNB` (TS 38.331 §5.3.5.7, TS 33.501
-            // §6.9.2.3.1, issue #39). Horizontal because an intra-gNB handover has no
-            // fresh NH: a vertical one needs the AMF's `{NH, NCC}`, which only arrives
-            // in a HANDOVER REQUEST or a PATH SWITCH REQUEST ACKNOWLEDGE.
-            //
-            // Present rather than omitted, which is the change: omitting it leaves the
-            // UE on the source cell's keys, so a handover would silently keep a key the
-            // source gNB holds — the forward-security loss this issue reports.
-            master_key_update: Some(MasterKeyUpdateParams {
-                key_set_change_indicator: false,
-                next_hop_chaining_count: self.next_hop_chaining_count,
-            }),
-        })
+        encode_handover_command_with_bearers(
+            &HandoverCommandParams {
+                rrc_transaction_id: self.transaction_id.min(3),
+                target_phys_cell_id: (self.target_pci % 1008) as u16,
+                new_ue_identity,
+                t304_ms: DEFAULT_T304_MS,
+                // The UE releases its stored configuration: this gNB sends no
+                // per-target delta, so a delta-on-nothing would leave the UE merging
+                // into a configuration the target never described. The DRBs are
+                // restated beside it (`bearers`, #725), since §5.3.5.11 releases
+                // every one the command does not name.
+                full_config: true,
+                // `masterKeyUpdate` with `keySetChangeIndicator: false` — a HORIZONTAL
+                // re-key from the UE's current `KgNB` (TS 38.331 §5.3.5.7, TS 33.501
+                // §6.9.2.3.1, issue #39). Horizontal because an intra-gNB handover has no
+                // fresh NH: a vertical one needs the AMF's `{NH, NCC}`, which only arrives
+                // in a HANDOVER REQUEST or a PATH SWITCH REQUEST ACKNOWLEDGE.
+                //
+                // Present rather than omitted, which is the change: omitting it leaves the
+                // UE on the source cell's keys, so a handover would silently keep a key the
+                // source gNB holds — the forward-security loss this issue reports.
+                master_key_update: Some(MasterKeyUpdateParams {
+                    key_set_change_indicator: false,
+                    next_hop_chaining_count: self.next_hop_chaining_count,
+                }),
+            },
+            &self.bearers,
+        )
         .ok()
     }
 }
@@ -1080,6 +1111,7 @@ mod tests {
             new_ue_id: None,
             transaction_id: 5,
             next_hop_chaining_count: 0,
+            bearers: Vec::new(),
         };
 
         let pdu = cmd
@@ -1098,6 +1130,104 @@ mod tests {
         );
         assert!(decoded.full_config, "the UE applies a full configuration");
         assert_eq!(decoded.t304_ms, 1000);
+        assert!(
+            restated_725(&pdu).is_empty(),
+            "a UE with no DRB is told of none"
+        );
+    }
+
+    /// #725: two PDU sessions' DRBs, one session on RLC AM and one with two
+    /// DRBs, as the RRC task's DRB mirror holds them.
+    fn sessions_725() -> Vec<HandoverBearerSession> {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            DrbIntegrityProtection, DrbRlcMode, DrbSpec,
+        };
+        let spec = |drb_id: u8, lcid: u8, qfis: &[u8], default_drb: bool| DrbSpec {
+            drb_id,
+            lcid,
+            qfis: qfis.to_vec(),
+            default_drb,
+            sdap_header: true,
+            integrity_protection: DrbIntegrityProtection::Enabled,
+        };
+        vec![
+            HandoverBearerSession {
+                pdu_session_id: 1,
+                specs: vec![spec(1, 4, &[9], true)],
+                rlc_mode: DrbRlcMode::Acknowledged,
+            },
+            HandoverBearerSession {
+                pdu_session_id: 2,
+                specs: vec![spec(2, 5, &[1], true), spec(3, 6, &[5], false)],
+                rlc_mode: DrbRlcMode::Unacknowledged,
+            },
+        ]
+    }
+
+    /// The DRB layout a handover command leaves a UE with, read by the gNB's
+    /// own DRB mirror from an empty start: §5.3.5.11 releases every DRB, then
+    /// the `radioBearerConfig` and its RLC bearers set up the named ones. The
+    /// RLC mode is the one `sessions_725` gives each session.
+    fn restated_725(pdu: &[u8]) -> Vec<HandoverBearerSession> {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::DrbRlcMode;
+        let mut mirror = crate::rrc::drb_mirror::DrbMirror::from_sessions(&sessions_725());
+        mirror.apply_reconfiguration(pdu, |psi| {
+            if psi == 1 {
+                DrbRlcMode::Acknowledged
+            } else {
+                DrbRlcMode::Unacknowledged
+            }
+        });
+        mirror.sessions()
+    }
+
+    /// #725: the intra-gNB handover command restates the UE's DRBs beside its
+    /// `fullConfig`, so a UE applying TS 38.331 §5.3.5.11 as written (release
+    /// every DRB, set up the named ones) is left with the layout it had.
+    #[test]
+    fn the_intra_gnb_handover_command_restates_the_drbs_725() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration;
+        let cmd = HandoverCommand {
+            ue_id: 1,
+            target_cell_id: 100,
+            target_pci: 16,
+            new_ue_id: None,
+            transaction_id: 1,
+            next_hop_chaining_count: 0,
+            bearers: sessions_725(),
+        };
+        let pdu = cmd.build_rrc_pdu().expect("the command must encode");
+        let data = decode_rrc_reconfiguration(&pdu).expect("decode");
+        assert!(data.full_config, "still a full configuration");
+        assert!(
+            data.radio_bearer_config.is_some(),
+            "with a radioBearerConfig"
+        );
+        assert_eq!(
+            restated_725(&pdu),
+            sessions_725(),
+            "every DRB, LCID, QFI and default flag, after §5.3.5.11"
+        );
+    }
+
+    /// #725: the DAPS handover command restates the DRBs it is given too.
+    #[test]
+    fn the_daps_handover_command_restates_the_drbs_725() {
+        let mut manager = GnbHandoverManager::new(1);
+        let daps = manager.build_daps_handover_command(
+            1,
+            DapsConfig {
+                source_cell_id: 1,
+                target_cell_id: 21,
+                source_crnti: 0x1111,
+                target_crnti: 0x2222,
+                bearer_configs: Vec::new(),
+                data_forwarding: true,
+            },
+            sessions_725(),
+        );
+        let pdu = daps.encode().expect("the DAPS command must encode");
+        assert_eq!(restated_725(&pdu), sessions_725());
     }
 
     /// A plain (DRB-establishing) `RRCReconfiguration` must NOT be read as a
@@ -1162,6 +1292,7 @@ mod tests {
             // sooner than configured.
             t304_daps_ms: 300,
             data_forwarding_enabled: true,
+            bearers: Vec::new(),
         };
 
         let pdu = daps.encode().expect("the DAPS reconfiguration must encode");

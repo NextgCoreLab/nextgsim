@@ -3969,6 +3969,15 @@ impl RrcTask {
                 .and_then(|c| c.reestablishment_security.as_ref())
                 .map(|s| s.next_hop_chaining_count);
             command.next_hop_chaining_count = secured.unwrap_or(0);
+            // The UE's DRBs, restated with the command's fullConfig so a UE applying
+            // TS 38.331 §5.3.5.11 keeps them (#725): what this gNB told it, as a
+            // resume restates them (#671). The target is a cell of this gNB, so the
+            // layout is the same one.
+            command.bearers = self
+                .ue_manager
+                .try_find_ue(ue_id)
+                .map(|c| c.drb_mirror.sessions())
+                .unwrap_or_default();
             let Some(pdu) = command.build_rrc_pdu() else {
                 warn!("RRC: could not encode the handover command for UE {ue_id}");
                 return;
@@ -8917,6 +8926,70 @@ mod tests {
             derive_rrc_up_key(&kgnb_star, AlgorithmTypeDistinguisher::RrcInt, 2)
         );
         assert_eq!(ctx.pdcp_counts(), (0, 0), "SRB1 PDCP re-established");
+    }
+
+    /// #725: the intra-gNB handover command restates the DRBs the UE was told
+    /// (the DRB mirror, #671) beside its `fullConfig`, so a UE applying TS 38.331
+    /// §5.3.5.11 as written keeps its user plane. It used to carry none, and the
+    /// two ends agreed only because the UE kept the DRBs §5.3.5.11 releases.
+    #[test]
+    fn an_intra_gnb_handover_restates_the_ues_drbs_725() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            decode_rrc_reconfiguration, DrbIntegrityProtection, DrbRlcMode, DrbSpec,
+            HandoverBearerSession,
+        };
+        const SCELL_PCI: u16 = 21;
+        let config = GnbConfig {
+            scell_phys_cell_id: Some(SCELL_PCI),
+            ..test_config()
+        };
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        let sessions = vec![HandoverBearerSession {
+            pdu_session_id: 3,
+            specs: vec![DrbSpec {
+                drb_id: 2,
+                lcid: 5,
+                qfis: vec![9, 6],
+                default_drb: true,
+                sdap_header: true,
+                integrity_protection: DrbIntegrityProtection::Disabled,
+            }],
+            rlc_mode: DrbRlcMode::Unacknowledged,
+        }];
+        {
+            let ctx = task.ue_manager.find_or_create_ue(5);
+            ctx.on_setup_complete();
+            ctx.drb_mirror = super::super::drb_mirror::DrbMirror::from_sessions(&sessions);
+        }
+        run_async(task.execute_handover(5, i32::from(SCELL_PCI), HandoverTrigger::default()));
+        let dl = loop {
+            match rls_rx.try_recv() {
+                Ok(TaskMessage::Message(crate::tasks::RlsMessage::DownlinkRrc {
+                    ue_id: 5,
+                    data,
+                    ..
+                })) => break data,
+                Ok(_) => continue,
+                Err(e) => panic!("no handover command: {e}"),
+            }
+        };
+        let data = decode_rrc_reconfiguration(dl.data()).expect("an RRCReconfiguration");
+        assert!(data.full_config);
+        // What the command alone sets up: §5.3.5.11 released everything else.
+        let mut after = super::super::drb_mirror::DrbMirror::default();
+        after.apply_reconfiguration(dl.data(), |_| DrbRlcMode::Unacknowledged);
+        assert_eq!(after.sessions(), sessions, "the UE's DRBs, restated");
+        assert_eq!(
+            task.ue_manager
+                .try_find_ue(5)
+                .expect("ctx")
+                .drb_mirror
+                .sessions(),
+            sessions,
+            "and the mirror is unchanged: the command told the UE nothing new"
+        );
     }
 
     /// #396 review: under a secured expectation, a PLAINTEXT UL-DCCH PDU from the
