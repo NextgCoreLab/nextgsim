@@ -88,16 +88,19 @@ struct Harness {
 }
 
 async fn start_harness() -> Harness {
+    start_harness_with(gnb_config(), UeConfig::default()).await
+}
+
+async fn start_harness_with(gnb_config: GnbConfig, ue_config: UeConfig) -> Harness {
     let gnb_addr = free_loopback_addr().await;
 
     let (gnb_base, _gnb_app_rx, _gnb_ngap_rx, gnb_rrc_rx, _gnb_gtp_rx, gnb_rls_rx, _gnb_sctp_rx) =
-        GnbTaskBase::new(gnb_config(), 64);
+        GnbTaskBase::new(gnb_config, 64);
     let gnb_rls_tx = gnb_base.rls_tx.clone();
     let mut gnb_rls = GnbRlsTask::with_bind_address(gnb_base, gnb_addr);
     tokio::spawn(async move { gnb_rls.run(gnb_rls_rx).await });
 
-    let (ue_base, _ue_app_rx, ue_nas_rx, ue_rrc_rx, ue_rls_rx) =
-        UeTaskBase::new(UeConfig::default(), 64);
+    let (ue_base, _ue_app_rx, ue_nas_rx, ue_rrc_rx, ue_rls_rx) = UeTaskBase::new(ue_config, 64);
     let ue_rls_tx = ue_base.rls_tx.clone();
     let mut ue_rls = UeRlsTask::new(
         ue_base,
@@ -281,4 +284,58 @@ async fn two_pdu_sessions_carry_their_own_traffic_end_to_end() {
         vec![&small_b],
         "PSI 5 must receive exactly its own SDU and nothing from PSI 1"
     );
+}
+
+/// #681: the gNB is configured for RLC AM on a session that the UE's own
+/// configuration does not list, so on its own the UE would run UM. The UE is
+/// given the `rlc-Config` the gNB's DRB setup states for the bearer, as its RRC
+/// task passes it on from the RRCReconfiguration, and builds its entity from
+/// that: both ends run AM, and a segmented SDU arrives whole. Before, the UE ran
+/// UM from its own `rlc_am_psis` and read the gNB's AMD PDUs with the UM header.
+#[tokio::test]
+async fn a_one_sided_rlc_am_setting_still_yields_matching_entities_681() {
+    use nextgsim_rrc::procedures::{drb_rlc_config, received_rlc_config, DrbRlcMode};
+
+    let gnb_config = GnbConfig {
+        rlc_am_psis: vec![PSI_A as u8],
+        ..gnb_config()
+    };
+    let ue_config = UeConfig::default();
+    assert!(
+        ue_config.rlc_am_psis.is_empty(),
+        "the UE lists no session for AM"
+    );
+    let mut h = start_harness_with(gnb_config, ue_config).await;
+
+    // Before any traffic, as the DRB setup precedes the bearer's first PDU.
+    let rlc = received_rlc_config(&drb_rlc_config(DrbRlcMode::Acknowledged).expect("stated"))
+        .expect("received");
+    h.ue_rls_tx
+        .send(UeRlsMessage::ConfigureDrbL2 {
+            drb_id: PSI_A,
+            pdcp: None,
+            rlc: Some(rlc),
+            logical_channel: None,
+        })
+        .await
+        .expect("UE RLS task alive");
+    let ue_id = complete_discovery(&mut h).await;
+
+    let small: Vec<u8> = vec![0xA1u8; 32];
+    // Larger than the 1500-byte grant, so the AMD PDUs carry SI and SO.
+    let large: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+    for payload in [&small, &large] {
+        h.gnb_rls_tx
+            .send(GnbRlsMessage::DownlinkData {
+                ue_id,
+                psi: PSI_A,
+                drb_id: PSI_A,
+                pdu: OctetString::from_slice(&framed(QFI_NON_GBR, payload)),
+            })
+            .await
+            .expect("gNB RLS task alive");
+    }
+
+    let delivered = collect_delivered(&mut h.ue_nas_rx, 2).await;
+    assert_eq!(delivered, vec![(PSI_A, small), (PSI_A, large)]);
 }
