@@ -36,6 +36,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - The agent coordinator's in-flight handover count (for a `MaxConcurrentHandovers` safety rule) is
   now the handovers its queue holds, so a blocked, superseded or failed handover no longer stays
   counted. #613
+- An RLC AM SDU sent in segments is retransmitted from the whole SDU: a NACK, or its SOstart/SOend
+  range, resends the bytes asked for, re-segmented to the grant at that moment (TS 38.322 §5.3.2).
+  Before, only the SDU's last segment was kept, so a lost earlier segment was never recovered,
+  and a retransmission larger than the grant was held back. The receiver reassembles segments
+  whose boundaries overlap. #717
 
 ## [0.2.0] — 2026-12-10
 
