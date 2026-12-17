@@ -127,41 +127,110 @@ impl Reassembly {
         }
     }
 
-    /// Insert a segment. Returns `Err` on duplicate.
+    /// Insert a segment. Returns `Err` when every byte of it was received
+    /// before (TS 38.322 §5.2.3.2.2: such a byte segment is discarded).
+    ///
+    /// A segment may overlap ones already held: an AM retransmission is
+    /// re-segmented to the grant at that moment (§5.3.2, #717), so its
+    /// boundaries need not match the original transmission's. It is kept when
+    /// it brings any new byte; reassembly takes each byte once.
     fn insert(&mut self, seg: RlcSegment) -> Result<(), RlcError> {
-        use std::collections::btree_map::Entry;
-        match self.segments.entry(seg.offset) {
-            Entry::Vacant(e) => {
-                if seg.is_last {
-                    self.total_len = Some(seg.offset as usize + seg.data.len());
-                }
-                e.insert(seg);
-                Ok(())
-            }
-            Entry::Occupied(_) => Err(RlcError::DuplicateSegment {
+        let start = usize::from(seg.offset);
+        let end = start + seg.data.len();
+        if self.covers(start, end) {
+            return Err(RlcError::DuplicateSegment {
                 sn: 0, // caller fills in SN for the error message
                 so: seg.offset,
-            }),
+            });
         }
+        if seg.is_last {
+            self.total_len = Some(end);
+        }
+        let longer = self
+            .segments
+            .get(&seg.offset)
+            .is_none_or(|held| held.data.len() < seg.data.len());
+        if longer {
+            self.segments.insert(seg.offset, seg);
+        }
+        Ok(())
     }
 
-    /// Try to reassemble if we have a contiguous run from offset 0.
+    /// Whether bytes `[start, end)` are all held already.
+    fn covers(&self, start: usize, end: usize) -> bool {
+        let mut reached = start;
+        for (offset, held) in &self.segments {
+            let offset = usize::from(*offset);
+            if offset > reached {
+                break;
+            }
+            reached = reached.max(offset + held.data.len());
+            if reached >= end {
+                return true;
+            }
+        }
+        reached >= end && end > start
+    }
+
+    /// Try to reassemble if we have a contiguous run from offset 0, taking
+    /// each byte once where segments overlap.
     fn try_reassemble(&self) -> Option<Vec<u8>> {
         let total = self.total_len?;
         let mut sdu = Vec::with_capacity(total);
-        let mut expected = 0u16;
         for (offset, seg) in &self.segments {
-            if *offset != expected {
+            let offset = usize::from(*offset);
+            if offset > sdu.len() {
                 return None; // gap
             }
-            sdu.extend_from_slice(&seg.data);
-            expected = offset + seg.data.len() as u16;
+            let seg_end = offset + seg.data.len();
+            if seg_end > sdu.len() {
+                sdu.extend_from_slice(&seg.data[sdu.len() - offset..]);
+            }
         }
         if sdu.len() == total {
             Some(sdu)
         } else {
             None
         }
+    }
+}
+
+/// One AM RLC SDU sent and not yet acknowledged (TS 38.322 §5.3.2).
+///
+/// Kept whole, not as the PDUs it went out in: every segment of an SDU has the
+/// same SN, so a store keyed by SN that held PDUs kept only the last segment
+/// and a NACK resent only that (#717). A NACKed byte range is cut from the SDU
+/// and re-segmented to the grant in force when it is retransmitted.
+#[derive(Debug)]
+struct AmTxSdu {
+    /// The SDU
+    sdu: Vec<u8>,
+    /// How many bytes from its start have been submitted to lower layer
+    sent: usize,
+    /// Byte ranges `[start, end)` considered for retransmission and not yet
+    /// resent: sorted, disjoint and within `sent`
+    retx: Vec<(usize, usize)>,
+}
+
+impl AmTxSdu {
+    /// Adds `[start, end)`, clipped to the bytes already submitted, to the
+    /// ranges awaiting retransmission. Returns whether anything was added.
+    fn add_retx(&mut self, start: usize, end: usize) -> bool {
+        let end = end.min(self.sent);
+        if start >= end {
+            return false;
+        }
+        self.retx.push((start, end));
+        self.retx.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.retx.len());
+        for (s, e) in self.retx.drain(..) {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        self.retx = merged;
+        true
     }
 }
 
@@ -197,8 +266,8 @@ pub struct RlcEntity {
     tx_current_offset: usize,
 
     // ── AM ARQ state (TS 38.322 §7.1) ────────────────────────────────────────
-    /// PDUs that have been sent but not yet acknowledged, keyed by SN
-    am_unacked: BTreeMap<u32, Vec<u8>>,
+    /// SDUs that have been sent but not yet acknowledged, keyed by SN
+    am_unacked: BTreeMap<u32, AmTxSdu>,
     /// SNs pending retransmission (added on NACK or `t-PollRetransmit` expiry)
     am_retx_queue: VecDeque<u32>,
     /// `TX_Next_Ack`: the lowest SN still awaiting acknowledgement
@@ -824,37 +893,63 @@ impl RlcEntity {
 
     fn build_am_pdu(&mut self, max_size: usize) -> Option<Vec<u8>> {
         // Prioritise retransmissions (TS 38.322 §5.2.3.1.1)
+        let header_no_so = self.am_header_overhead(false);
+        let header_so = self.am_header_overhead(true);
         while let Some(retx_sn) = self.am_retx_queue.front().copied() {
-            let Some(orig) = self.am_unacked.get(&retx_sn) else {
+            let Some(entry) = self.am_unacked.get_mut(&retx_sn) else {
                 // SN no longer unacked (got ACKed between enqueue and now)
                 self.am_retx_queue.pop_front();
                 continue;
             };
-            if orig.len() > max_size {
-                // Re-segmentation of an oversized retransmission (§5.2.3.1.1) is
-                // not implemented; the PDU stays queued rather than being
-                // dropped, so a later, larger grant still carries it.
-                warn!(
-                    sn = retx_sn,
-                    len = orig.len(),
-                    max_size,
-                    "RLC AM: retransmission does not fit the grant, keeping it queued"
-                );
+            let Some(&(start, end)) = entry.retx.first() else {
+                self.am_retx_queue.pop_front();
+                continue;
+            };
+            // TS 38.322 §5.3.2: segment the NACKed SDU or SDU segment to fit the
+            // grant, and map only its original bytes to the new AMD PDU.
+            let hdr = if start > 0 { header_so } else { header_no_so };
+            if max_size <= hdr {
                 break;
             }
-            let mut pdu = orig.clone();
-            self.am_retx_queue.pop_front();
+            let len = (end - start).min(max_size - hdr);
+            let si = match (start == 0, start + len == entry.sdu.len()) {
+                (true, true) => SegmentationInfo::FullSdu,
+                (true, false) => SegmentationInfo::FirstSegment,
+                (false, true) => SegmentationInfo::LastSegment,
+                (false, false) => SegmentationInfo::MiddleSegment,
+            };
+            let data = entry.sdu[start..start + len].to_vec();
+            if start + len == end {
+                entry.retx.remove(0);
+            } else {
+                entry.retx[0].0 = start + len;
+            }
+            if entry.retx.is_empty() {
+                self.am_retx_queue.pop_front();
+            }
             // TS 38.322 §5.3.2: the P field of the new AMD PDU is set per §5.3.3.
             // A retransmission adds no new bytes, so the counters do not move
             // (§5.3.3.2, first paragraph); it carries a poll when it empties the
             // buffers or a t-PollRetransmit expiry asked for one (§5.3.3.4).
             let poll = self.am_poll_pending || self.am_buffers_empty();
-            set_poll_bit(&mut pdu, poll);
+            let pdu = RlcAmPdu {
+                dc: true,
+                p: poll,
+                si,
+                sn: retx_sn,
+                so: (start > 0).then_some(start as u16),
+                data,
+            };
+            let encoded = match self.sn_size {
+                SnSize::Sn12 => pdu.encode_sn12(),
+                SnSize::Sn18 => pdu.encode_sn18(),
+                SnSize::Sn6 => unreachable!(),
+            };
             if poll {
                 self.am_include_poll();
             }
-            debug!(sn = retx_sn, poll, "RLC AM retransmitting PDU");
-            return Some(pdu);
+            debug!(sn = retx_sn, so = start, len, poll, "RLC AM retransmitting");
+            return Some(encoded);
         }
 
         // New data
@@ -869,6 +964,8 @@ impl RlcEntity {
         let is_first = self.tx_current_offset == 0;
         let has_so = !is_first;
         let hdr = self.am_header_overhead(has_so);
+        // The SDU is kept whole for retransmission from its first segment on.
+        let whole = is_first.then(|| sdu.clone());
 
         if max_size <= hdr {
             return None;
@@ -923,8 +1020,21 @@ impl RlcEntity {
             SnSize::Sn6 => unreachable!(),
         };
 
-        // Store for possible retransmission
-        self.am_unacked.insert(sn, encoded.clone());
+        // Kept for possible retransmission: the whole SDU, and how much of it
+        // has been submitted.
+        if let Some(whole) = whole {
+            self.am_unacked.insert(
+                sn,
+                AmTxSdu {
+                    sdu: whole,
+                    sent: 0,
+                    retx: Vec::new(),
+                },
+            );
+        }
+        if let Some(entry) = self.am_unacked.get_mut(&sn) {
+            entry.sent = self.tx_current_offset + payload_len;
+        }
         self.am_tx_highest_sn = Some(sn);
 
         self.tx_current_offset += payload_len;
@@ -965,14 +1075,23 @@ impl RlcEntity {
         self.tx_current_sdu.is_none() && self.tx_buffer.is_empty() && self.am_retx_queue.is_empty()
     }
 
-    /// Considers `sn` for retransmission (TS 38.322 §5.3.2): `RETX_COUNT` is set
+    /// Considers bytes `[bytes.0, bytes.1)` of `sn` for retransmission
+    /// (TS 38.322 §5.3.2), clipped to the bytes submitted; `usize::MAX` as the
+    /// end means to the end of the SDU. `RETX_COUNT` is set
     /// to 0 the first time, and otherwise incremented unless the SN is already
     /// pending retransmission; reaching `maxRetxThreshold` is indicated to upper
     /// layers. The SN is then queued, once.
     ///
     /// A STATUS PDU that NACKs several segments of one SDU counts once: the
     /// first NACK queues the SN, so the others find it pending.
-    fn am_consider_for_retransmission(&mut self, sn: u32) {
+    fn am_consider_for_retransmission(&mut self, sn: u32, bytes: (usize, usize)) {
+        let added = self
+            .am_unacked
+            .get_mut(&sn)
+            .is_some_and(|entry| entry.add_retx(bytes.0, bytes.1));
+        if !added {
+            return;
+        }
         let pending = self.am_retx_queue.contains(&sn);
         match self.am_retx_count.get_mut(&sn) {
             None => {
@@ -1229,15 +1348,29 @@ impl RlcEntity {
 
         // §6.2.3.10: everything below ACK_SN is acknowledged EXCEPT the NACKed
         // SNs. Clearing them all would drop exactly the PDUs that need resending.
-        let nacked: Vec<u32> = status
-            .nacks
-            .iter()
-            .flat_map(|nack| {
-                let run = u32::from(nack.nack_range.unwrap_or(0)).max(1);
-                (0..run).map(move |offset| nack.nack_sn + offset)
-            })
-            .collect();
+        //
+        // Each NACK names an SDU, or with SOstart/SOend a byte range of it; with
+        // a NACK range, SOstart applies to the first SDU of the run and SOend to
+        // the last, and an SOend of 0xFFFF means "to the last byte"
+        // (§6.2.3.14, §6.2.3.15, §6.2.3.17).
         let modulus = self.sn_size.modulus();
+        let mut nacked: Vec<(u32, (usize, usize))> = Vec::new();
+        for nack in &status.nacks {
+            let run = u32::from(nack.nack_range.unwrap_or(0)).max(1);
+            for offset in 0..run {
+                let start = match nack.so_range {
+                    Some((so_start, _)) if offset == 0 => usize::from(so_start),
+                    _ => 0,
+                };
+                let end = match nack.so_range {
+                    Some((_, so_end)) if offset == run - 1 && so_end != u16::MAX => {
+                        usize::from(so_end) + 1
+                    }
+                    _ => usize::MAX,
+                };
+                nacked.push(((nack.nack_sn + offset) % modulus, (start, end)));
+            }
+        }
         let acked: Vec<u32> = self
             .am_unacked
             .keys()
@@ -1245,7 +1378,9 @@ impl RlcEntity {
             .filter(|sn| {
                 self.am_sn_distance(self.tx_next_ack, *sn)
                     < self.am_sn_distance(self.tx_next_ack, ack_sn)
-                    && !nacked.contains(&(sn % modulus))
+                    && !nacked
+                        .iter()
+                        .any(|(nacked_sn, _)| *nacked_sn == sn % modulus)
             })
             .collect();
         for sn in acked {
@@ -1257,14 +1392,14 @@ impl RlcEntity {
         // §5.3.2: a negative acknowledgement schedules retransmission. Nothing
         // else does: before this, `request_retransmit` had to be called by hand,
         // so a running AM bearer never retransmitted at all.
-        for sn in nacked {
-            let sn = sn % modulus;
+        for (sn, bytes) in nacked {
             if self.am_unacked.contains_key(&sn) {
                 debug!(
                     sn,
+                    so_start = bytes.0,
                     "RLC AM: NACK received, considering it for retransmission"
                 );
-                self.am_consider_for_retransmission(sn);
+                self.am_consider_for_retransmission(sn, bytes);
             }
         }
 
@@ -1317,7 +1452,7 @@ impl RlcEntity {
                         .or_else(|| self.am_unacked.keys().next_back().copied());
                     if let Some(sn) = highest {
                         debug!(sn, "RLC AM: t-PollRetransmit expired, re-offering PDU");
-                        self.am_consider_for_retransmission(sn);
+                        self.am_consider_for_retransmission(sn, (0, usize::MAX));
                     }
                 }
                 self.am_poll_pending = true;
@@ -1390,7 +1525,7 @@ impl RlcEntity {
     pub fn request_retransmit(&mut self, sn: u32) {
         if self.am_unacked.contains_key(&sn) {
             debug!(sn, "RLC AM: scheduling retransmission");
-            self.am_consider_for_retransmission(sn);
+            self.am_consider_for_retransmission(sn, (0, usize::MAX));
         }
     }
 
@@ -1450,18 +1585,6 @@ impl RlcEntity {
     /// Whether `t-PollRetransmit` is running.
     pub fn t_poll_retransmit_running(&self) -> bool {
         self.t_poll_retransmit_deadline.is_some()
-    }
-}
-
-/// Sets or clears the P field of an encoded AMD PDU (TS 38.322 §6.2.2.4: octet
-/// 1 is D/C, P, SI, then SN bits, for both SN lengths).
-fn set_poll_bit(pdu: &mut [u8], poll: bool) {
-    if let Some(first) = pdu.first_mut() {
-        if poll {
-            *first |= 0x40;
-        } else {
-            *first &= !0x40;
-        }
     }
 }
 
@@ -2317,6 +2440,171 @@ mod tests {
         };
         tx.apply_am_config(config);
         assert_eq!(tx.am_config(), config);
+    }
+
+    /// A 150-byte SDU with distinct bytes, so a segment's place shows in its data.
+    fn sdu_717() -> Vec<u8> {
+        (0..150u8).collect()
+    }
+
+    /// `(SO, SI, data)` of an encoded 12-bit-SN AMD PDU.
+    fn segment_717(pdu: &[u8]) -> (u16, SegmentationInfo, Vec<u8>) {
+        let decoded = RlcAmPdu::decode_sn12(pdu).unwrap();
+        (decoded.so.unwrap_or(0), decoded.si, decoded.data)
+    }
+
+    /// #717: a middle segment lost on the air is retransmitted, and the SDU is
+    /// delivered. Before, the store kept only the last segment, so the NACK
+    /// resent that and the SDU never completed.
+    #[test]
+    fn a_lost_middle_segment_is_retransmitted_and_the_sdu_delivered_717() {
+        let (mut tx, mut rx) = am_pair();
+        let sdu = sdu_717();
+        tx.submit_sdu(sdu.clone());
+        let pdus: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(50)).collect();
+        assert_eq!(
+            pdus.iter().map(|p| segment_717(p).0).collect::<Vec<_>>(),
+            vec![0, 48, 94, 140]
+        );
+
+        // The segment at SO 48 is lost.
+        for i in [0, 2, 3] {
+            rx.receive_pdu(&pdus[i]);
+        }
+        assert_eq!(rx.poll_reassembled(), None);
+        let _ack_only = rx.build_status_pdu();
+        assert!(rx.poll_am_timers(Instant::now()), "t-Reassembly expires");
+        let status = rx.build_status_pdu().expect("a report NACKing SN 0");
+        tx.receive_pdu(&status);
+
+        let retx: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(50)).collect();
+        assert!(
+            retx.iter()
+                .map(|p| segment_717(p))
+                .any(|(so, _, data)| so == 48 && data == sdu[48..94]),
+            "the lost middle segment is among the retransmissions"
+        );
+        for pdu in &retx {
+            rx.receive_pdu(pdu);
+        }
+        assert_eq!(
+            rx.poll_reassembled(),
+            Some(sdu),
+            "the SDU is delivered whole"
+        );
+    }
+
+    /// #717: a NACK with SOstart/SOend resends only that byte range, as a
+    /// segment with its SO; SOend 0xFFFF means to the last byte (TS 38.322
+    /// §6.2.3.15).
+    #[test]
+    fn an_so_range_nack_resends_only_that_range_717() {
+        let (mut tx, _rx) = am_pair();
+        let sdu = sdu_717();
+        tx.submit_sdu(sdu.clone());
+        let _: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(50)).collect();
+
+        let nack = |so_range| {
+            RlcStatusPdu::with_nacks(
+                1,
+                vec![RlcStatusNack {
+                    nack_sn: 0,
+                    so_range: Some(so_range),
+                    nack_range: None,
+                }],
+            )
+            .encode_sn12()
+        };
+        tx.receive_pdu(&nack((48, 93)));
+        let retx: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(64)).collect();
+        assert_eq!(retx.len(), 1);
+        assert_eq!(
+            segment_717(&retx[0]),
+            (48, SegmentationInfo::MiddleSegment, sdu[48..94].to_vec())
+        );
+
+        tx.receive_pdu(&nack((94, u16::MAX)));
+        let retx: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(64)).collect();
+        assert_eq!(retx.len(), 1);
+        assert_eq!(
+            segment_717(&retx[0]),
+            (94, SegmentationInfo::LastSegment, sdu[94..].to_vec())
+        );
+    }
+
+    /// #717: a retransmission is re-segmented to the grant at that moment
+    /// (TS 38.322 §5.3.2), so a grant smaller than the original PDU no longer
+    /// holds it back, and a receiver reassembles the pieces.
+    #[test]
+    fn a_retransmission_is_resegmented_to_a_smaller_grant_717() {
+        let (mut tx, _rx) = am_pair();
+        let sdu: Vec<u8> = (0..40u8).collect();
+        tx.submit_sdu(sdu.clone());
+        tx.build_pdu(64).expect("sent whole");
+        tx.receive_pdu(&RlcStatusPdu::with_nacks(1, vec![RlcStatusNack::sdu(0)]).encode_sn12());
+
+        let retx: Vec<Vec<u8>> = std::iter::from_fn(|| tx.build_pdu(20)).collect();
+        assert_eq!(
+            retx.iter()
+                .map(|p| {
+                    let (so, si, data) = segment_717(p);
+                    (so, si, data.len(), polled(p))
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                (0, SegmentationInfo::FirstSegment, 18, false),
+                (18, SegmentationInfo::MiddleSegment, 16, false),
+                (34, SegmentationInfo::LastSegment, 6, true),
+            ]
+        );
+        let mut rx = RlcEntity::new(RlcMode::AcknowledgedMode, SnSize::Sn12);
+        for pdu in &retx {
+            rx.receive_pdu(pdu);
+        }
+        assert_eq!(rx.poll_reassembled(), Some(sdu));
+    }
+
+    /// #717: segments whose boundaries overlap (an original and a retransmission
+    /// cut to another grant) reassemble, each byte taken once; a segment
+    /// bringing no new byte is a duplicate (TS 38.322 §5.2.3.2.2).
+    #[test]
+    fn overlapping_segments_reassemble_once_717() {
+        let sdu = sdu_717();
+        let segment = |so: usize, len: usize| {
+            let si = match (so == 0, so + len == sdu.len()) {
+                (true, true) => SegmentationInfo::FullSdu,
+                (true, false) => SegmentationInfo::FirstSegment,
+                (false, true) => SegmentationInfo::LastSegment,
+                (false, false) => SegmentationInfo::MiddleSegment,
+            };
+            RlcAmPdu {
+                dc: true,
+                p: false,
+                si,
+                sn: 0,
+                so: (so > 0).then_some(so as u16),
+                data: sdu[so..so + len].to_vec(),
+            }
+            .encode_sn12()
+        };
+        let mut rx = RlcEntity::new(RlcMode::AcknowledgedMode, SnSize::Sn12);
+        // The original transmission, without its middle segment.
+        rx.receive_pdu_checked(&segment(0, 48)).unwrap();
+        rx.receive_pdu_checked(&segment(94, 46)).unwrap();
+        rx.receive_pdu_checked(&segment(140, 10)).unwrap();
+        // A retransmission cut differently.
+        assert!(matches!(
+            rx.receive_pdu_checked(&segment(0, 30)),
+            Err(RlcError::DuplicateSegment { sn: 0, so: 0 })
+        ));
+        rx.receive_pdu_checked(&segment(30, 50)).unwrap();
+        assert_eq!(
+            rx.poll_reassembled(),
+            None,
+            "bytes 80..94 are still missing"
+        );
+        rx.receive_pdu_checked(&segment(80, 40)).unwrap();
+        assert_eq!(rx.poll_reassembled(), Some(sdu));
     }
 
     /// A pair of AM entities with instant timers, so expiry is deterministic
