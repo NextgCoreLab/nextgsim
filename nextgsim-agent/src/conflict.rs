@@ -432,6 +432,11 @@ impl IntentQueue {
         &self.conflict_log
     }
 
+    /// The intents ready for execution, in queue order.
+    pub fn ready(&self) -> impl Iterator<Item = &Intent> {
+        self.ready.iter()
+    }
+
     /// Number of intents ready for execution.
     pub fn ready_count(&self) -> usize {
         self.ready.len()

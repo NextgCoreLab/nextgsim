@@ -134,7 +134,10 @@ pub struct SafetyChecker {
     violation_log: Vec<SafetyViolation>,
     /// Tracks recent slice creations per agent: (`agent_id`, `creation_timestamp_ms`).
     recent_slice_creations: Vec<(String, u64)>,
-    /// Active handover count for `MaxConcurrentHandovers` rule.
+    /// Handovers accepted and not yet finished, for the `MaxConcurrentHandovers`
+    /// rule. [`Self::validate`] counts a handover it passes; an owner that knows
+    /// better (the coordinator's queue, #613) sets it with
+    /// [`Self::set_active_handovers`].
     active_handovers: u32,
 }
 
@@ -157,6 +160,19 @@ impl SafetyChecker {
     /// Updates the policy at runtime.
     pub fn set_policy(&mut self, policy: SafetyPolicy) {
         self.policy = policy;
+    }
+
+    /// Handovers accepted and not yet finished.
+    pub fn active_handovers(&self) -> u32 {
+        self.active_handovers
+    }
+
+    /// Sets the handovers accepted and not yet finished (#613). The
+    /// coordinator derives it from its intent queue after every change, so a
+    /// handover that was blocked, superseded or executed with any outcome no
+    /// longer counts against `MaxConcurrentHandovers`.
+    pub fn set_active_handovers(&mut self, count: u32) {
+        self.active_handovers = count;
     }
 
     /// Notify the checker that a handover completed (decrement active count).

@@ -28,7 +28,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use std::net::Ipv4Addr;
 
-use nextgsim_common::config::UeConfig;
+use nextgsim_common::config::{UavConfig, UeConfig};
 use nextgsim_ue::app::MmStatePublisher;
 use nextgsim_ue::nas::mm::registration_type_for_cell_category;
 use nextgsim_ue::tun::{psi_bit, TunAppMessage, TunMessage, TunTask, TunTaskConfig, UplinkBuffer};
@@ -233,6 +233,21 @@ fn load_and_validate_ue_config(path: &str) -> Result<UeConfig> {
 /// `<tun_name><N>` (#427 review). `configure_routing` is off under
 /// `--no-routing-config`: a session interface then gets no default route and no
 /// source rule (#650).
+/// The Remote ID the UAV tracking report carries (#599): the CAA-level UAV ID
+/// when `uav_config.remote_id_enabled` is set, otherwise an empty ID, so the
+/// report carries the position alone and the AMF geofence still runs on it.
+///
+/// This is the only thing the flag controls. Direct Remote ID broadcast (the
+/// ASTM F3411 message set over PC5, TS 23.256 §5.5.1) is not implemented: the
+/// `RemoteIdBroadcast` model in `rrc/uav.rs` has no encoder or transport.
+fn uav_report_remote_id(uav: &UavConfig) -> String {
+    if uav.remote_id_enabled {
+        uav.uav_id.clone().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 fn tun_task_config(tun_name: Option<&str>, configure_routing: bool) -> TunTaskConfig {
     let mut tun_config = TunTaskConfig {
         configure_routing,
@@ -735,14 +750,15 @@ impl UeApp {
                 // UAV tracking report (Rel-18, TS 23.256): once the aerial UE
                 // is registered, periodically report its position so the AMF
                 // can run the geofence and enforce flight authorization. The
-                // configured position is reported as a Remote ID / flight
-                // position; the gNB relays it to the AMF as Uplink NAS Transport.
+                // report carries the UAV's Remote ID only when
+                // `remote_id_enabled` is set (see `uav_report_remote_id`); the
+                // gNB relays it to the AMF as Uplink NAS Transport.
                 if let Some(uav) = task_base.config.uav_config.as_ref().filter(|u| u.is_aerial_ue) {
                     if orch.state().is_registered() {
                         uav_report_ticks += 1;
                         // Report at ~5 s cadence after registration.
                         if uav_report_ticks.is_multiple_of(5) {
-                            let caa_id = uav.uav_id.clone().unwrap_or_default();
+                            let caa_id = uav_report_remote_id(uav);
                             // Default flight position: the configured max
                             // altitude at a fixed simulated coordinate, so the
                             // report exercises the AMF geofence end to end.
@@ -2384,6 +2400,28 @@ fn increment_imsi(imsi: &str, offset: u64) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #599: `uav_config.remote_id_enabled` decides whether the UAV tracking
+    /// report carries the UAV's Remote ID (its CAA-level ID). Before, the flag
+    /// was read by nothing and the report always carried the ID.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-599): with the ID taken regardless of
+    /// the flag, this fails at "flag off".
+    #[test]
+    fn the_tracking_report_carries_the_remote_id_only_when_enabled_599() {
+        let mut uav = UavConfig {
+            is_aerial_ue: true,
+            uav_id: Some("FAA-N12345".to_string()),
+            remote_id_enabled: true,
+            ..UavConfig::default()
+        };
+        assert_eq!(uav_report_remote_id(&uav), "FAA-N12345", "flag on");
+        uav.remote_id_enabled = false;
+        assert_eq!(uav_report_remote_id(&uav), "", "flag off");
+        uav.remote_id_enabled = true;
+        uav.uav_id = None;
+        assert_eq!(uav_report_remote_id(&uav), "", "flag on, no ID configured");
+    }
 
     /// #454: a `SessionParametersChanged` from the SM orchestrator reaches the
     /// App task as a status update carrying the same Session-AMBR.

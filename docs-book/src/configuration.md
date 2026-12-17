@@ -297,7 +297,8 @@ nextgcore. Each is inert unless set.
 | `uav_config.is_aerial_ue` | bool | false | Register as an aerial UE |
 | `uav_config.uav_id`, `uav_config.uss_address` | string | none | CAA-level UAV ID; USS address |
 | `uav_config.max_altitude_meters` | f64 | see struct | Reported altitude. Above the AMF ceiling (`AMF_UAV_GEOFENCE`, default 120 m) the AMF revokes authorization |
-| `uav_config.remote_id_enabled`, `uav_config.c2_link_required` | bool | false | Remote ID in reports; request a C2 link |
+| `uav_config.remote_id_enabled` | bool | false | Put the UAV's Remote ID (its `uav_id`) in the tracking report. Off, the report carries the position alone and the AMF geofence still runs. Direct Remote ID broadcast (ASTM F3411 over PC5) is not implemented |
+| `uav_config.c2_link_required` | bool | false | Request a C2 link |
 | `uav_config.uuaa_payload_hex` | string | none | Opaque UUAA payload for the service-level authentication procedure. UUAA-MM over NAS transport needs a UE built with `--features uuaa-mm` |
 | `xr_config`, `ambient_iot_config`, `ranging_config`, `v2x_config`, `pin_role` | object | none | Rel-16/18 prototypes (XR, ambient IoT, ranging, V2X, PIN). Ranging also needs `--features sidelink` |
 | `prose_enabled` | bool | false | Run PC5 at all (needs `--features sidelink`) |

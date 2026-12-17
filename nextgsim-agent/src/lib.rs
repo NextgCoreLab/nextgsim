@@ -871,8 +871,12 @@ impl AgentCoordinator {
             return Err(format!("Safety violation: {}", msgs.join("; ")));
         }
 
-        // Conflict check via the intent queue.
-        match self.intent_queue.enqueue(intent.clone()) {
+        // Conflict check via the intent queue. Whatever it did (accepted,
+        // blocked the intent, or superseded queued ones), the in-flight
+        // handovers are the queued ones (#613).
+        let enqueued = self.intent_queue.enqueue(intent.clone());
+        self.sync_active_handovers();
+        match enqueued {
             Ok(()) => Ok(()),
             Err(notification) => {
                 self.audit_trail.record_blocked(
@@ -925,17 +929,29 @@ impl AgentCoordinator {
             self.audit_trail
                 .record_execution(&intent.agent_id, intent, &result);
 
-            // If it was a handover and it succeeded, track completion for safety.
-            if intent.intent_type == IntentType::TriggerHandover
-                && result.status == IntentStatus::Success
-            {
-                self.safety_checker.handover_completed();
-            }
-
             results.push(result);
         }
+        // Execution is synchronous, so every drained handover has finished,
+        // whatever its outcome; only the queue's still count (#613). Before,
+        // only a Success was subtracted.
+        self.sync_active_handovers();
 
         results
+    }
+
+    /// The safety checker's in-flight handovers are the handovers the queue
+    /// holds (#613). [`SafetyChecker::validate`] counts each handover it passes
+    /// before the queue decides, so without this a blocked or superseded one
+    /// stayed counted, and with `MaxConcurrentHandovers` the leaked counts
+    /// eventually blocked every later handover.
+    fn sync_active_handovers(&mut self) {
+        let queued = self
+            .intent_queue
+            .ready()
+            .filter(|i| i.intent_type == IntentType::TriggerHandover)
+            .count();
+        self.safety_checker
+            .set_active_handovers(u32::try_from(queued).unwrap_or(u32::MAX));
     }
 
     /// Gets registered agents
@@ -1739,5 +1755,117 @@ mod tests {
             .finalize_composite(&cid)
             .unwrap();
         assert_eq!(accepted.len(), 1);
+    }
+
+    // -- #613: the in-flight handover count -----------------------------------
+
+    /// A coordinator whose policy caps concurrent handovers at `limit`, with a
+    /// mobility agent "mob". `ue-ok`'s handover succeeds (a neighbour cell is
+    /// measured); any other UE's fails (no candidate cell).
+    fn capped_coordinator(limit: u32) -> AgentCoordinator {
+        let state = std::sync::Arc::new(InMemoryStateProvider::new());
+        state.insert("ue/ue-ok/serving_cell", "cell-A");
+        state.insert("cell/cell-B", "active");
+        state.insert("ue/ue-ok/rsrp/cell/cell-B", "-80.0");
+        let mut policy = SafetyPolicy::default();
+        policy.forbidden_actions.push(ForbiddenAction {
+            description: format!("at most {limit} concurrent handovers"),
+            rule: ForbiddenRule::MaxConcurrentHandovers { limit },
+        });
+        let mut coordinator =
+            AgentCoordinator::with_config(state, ResolutionStrategy::PriorityBased, policy, 100);
+        coordinator.register_agent(
+            AgentId::new("mob"),
+            AgentType::Mobility,
+            AgentCapabilities {
+                read_state: true,
+                trigger_actions: true,
+                ..Default::default()
+            },
+        );
+        coordinator
+    }
+
+    fn handover(ue: &str, priority: u8) -> Intent {
+        Intent::new(AgentId::new("mob"), IntentType::TriggerHandover)
+            .with_target(ue)
+            .with_priority(priority)
+    }
+
+    fn in_flight(coordinator: &AgentCoordinator) -> u32 {
+        coordinator.safety_checker().active_handovers()
+    }
+
+    /// #613: the cap still holds while handovers are queued.
+    #[test]
+    fn the_handover_cap_holds_while_handovers_are_queued_613() {
+        let mut c = capped_coordinator(1);
+        c.submit_intent(handover("ue-1", 5)).unwrap();
+        assert_eq!(in_flight(&c), 1);
+        let refused = c.submit_intent(handover("ue-2", 5)).unwrap_err();
+        assert!(refused.contains("Safety violation"), "{refused}");
+        assert_eq!(in_flight(&c), 1, "a refused handover is not counted");
+    }
+
+    /// #613: a handover the queue blocks (a higher-priority one holds its UE)
+    /// is not in flight, so the cap leaves room for another.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-613): without the queue-derived count,
+    /// this fails at "after the blocked enqueue" (2).
+    #[test]
+    fn a_blocked_handover_frees_its_count_613() {
+        let mut c = capped_coordinator(2);
+        c.submit_intent(handover("ue-1", 9)).unwrap();
+        let blocked = c.submit_intent(handover("ue-1", 2)).unwrap_err();
+        assert!(blocked.contains("blocked by conflict"), "{blocked}");
+        assert_eq!(in_flight(&c), 1, "after the blocked enqueue");
+        c.submit_intent(handover("ue-3", 5))
+            .expect("the cap of 2 has room for a second handover");
+    }
+
+    /// #613: a handover superseded in the queue is not in flight.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-613): without the queue-derived count,
+    /// this fails at "after the supersede" (2).
+    #[test]
+    fn a_superseded_handover_frees_its_count_613() {
+        let mut c = capped_coordinator(2);
+        c.submit_intent(handover("ue-1", 2)).unwrap();
+        c.submit_intent(handover("ue-1", 9)).unwrap();
+        assert_eq!(
+            c.intent_queue().ready_count(),
+            1,
+            "the first was superseded"
+        );
+        assert_eq!(in_flight(&c), 1, "after the supersede");
+        c.submit_intent(handover("ue-3", 5))
+            .expect("the cap of 2 has room for a second handover");
+    }
+
+    /// #613: an executed handover is no longer in flight, whatever its outcome.
+    /// Before, only a Success was subtracted, so a failed one blocked the cap
+    /// for good.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-613): with the subtraction on Success
+    /// only, this fails at "after a failed execution" (1).
+    #[test]
+    fn an_executed_handover_frees_its_count_whatever_the_outcome_613() {
+        let mut c = capped_coordinator(1);
+        c.submit_intent(handover("ue-unknown", 5)).unwrap();
+        let results = c.process_intents_full();
+        assert_ne!(
+            results[0].status,
+            IntentStatus::Success,
+            "no candidate cell"
+        );
+        assert_eq!(in_flight(&c), 0, "after a failed execution");
+
+        c.submit_intent(handover("ue-ok", 5))
+            .expect("the cap is free after the failed one");
+        let results = c.process_intents_full();
+        assert_eq!(results[0].status, IntentStatus::Success);
+        assert_eq!(in_flight(&c), 0, "after a successful execution");
+        c.submit_intent(handover("ue-ok", 5))
+            .expect("and free again after the successful one");
     }
 }
