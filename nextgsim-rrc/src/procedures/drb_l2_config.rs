@@ -233,24 +233,27 @@ impl From<DrbRlcMode> for RlcMode {
 /// `RLC-Config` states, so the two cannot drift apart.
 pub const DRB_RLC_SN_SIZE: SnSize = SnSize::Sn12;
 
-/// `pollPDU` of an AM DRB: `p4`, the smallest.
+/// `pollPDU` of an AM DRB: `p4`, the smallest, so a poll goes out at least
+/// every four new AMD PDUs (TS 38.322 §5.3.3.2).
 ///
-/// The AM entity (`nextgsim_rlc::RlcEntity`) has no PDU or byte counter: it sets
-/// the poll bit on the last PDU of every SDU. TS 38.322 §5.3.3.2 has no setting
-/// for that, so the closest is the smallest `pollPDU` and `pollByte`. A 3GPP
-/// transmitter configured with them polls after at most four PDUs or 1 kB,
-/// and whenever its buffers empty, which for IP packets is about once per SDU.
+/// The AM entity's default (`nextgsim_rlc::DEFAULT_POLL_PDU`), so the entity
+/// the gNB builds without a configuration is the one this states. A UE builds
+/// its entity from what is stated (#681).
 const DRB_POLL_PDU: u8 = PollPDU::P4;
 
-/// `pollByte` of an AM DRB: `kB1`, the smallest. See [`DRB_POLL_PDU`].
+/// `pollByte` of an AM DRB: `kB1`, the smallest, a poll at least every 1000 new
+/// data bytes. The AM entity's default (`nextgsim_rlc::DEFAULT_POLL_BYTE`); see
+/// [`DRB_POLL_PDU`].
 const DRB_POLL_BYTE: u8 = PollByte::K_B1;
 
 /// `maxRetxThreshold` of an AM DRB: `t32`, the largest.
 ///
-/// The AM entity retransmits a NACKed PDU without limit. It never indicates to
-/// upper layers "that max retransmission has been reached" (TS 38.322 §5.3.2),
-/// which a UE's RRC treats as a radio link failure (TS 38.331 §5.3.10.3), so the
-/// closest a threshold can state is the largest one.
+/// The AM entity's default (`nextgsim_rlc::DEFAULT_MAX_RETX_THRESHOLD`). When an
+/// SDU's `RETX_COUNT` reaches it the entity indicates "that max retransmission
+/// has been reached" (TS 38.322 §5.3.2, `RlcEntity::take_max_retx_reached`),
+/// which a UE's RRC treats as a radio link failure (TS 38.331 §5.3.10.3). The
+/// largest threshold leaves ARQ the most room before that. This UE's RRC does
+/// not act on the indication yet.
 const DRB_MAX_RETX_THRESHOLD: u8 = UL_AM_RLCMaxRetxThreshold::T32;
 
 /// The `rlc-Config` of a new DRB logical channel, stating the RLC entity the gNB
@@ -261,8 +264,8 @@ const DRB_MAX_RETX_THRESHOLD: u8 = UL_AM_RLCMaxRetxThreshold::T32;
 /// "mandatory present at RLC bearer setup", so all are sent. The values are the
 /// entity's: [`DRB_RLC_SN_SIZE`], and the timer defaults of `nextgsim_rlc`
 /// (`t-Reassembly` 50 ms, `t-PollRetransmit` 45 ms, `t-StatusProhibit` 10 ms).
-/// `pollPDU`, `pollByte` and `maxRetxThreshold` are what the entity's behaviour
-/// comes closest to; see `DRB_POLL_PDU` and `DRB_MAX_RETX_THRESHOLD`.
+/// `pollPDU`, `pollByte` and `maxRetxThreshold` are the entity's defaults too;
+/// see `DRB_POLL_PDU` and `DRB_MAX_RETX_THRESHOLD`.
 pub fn drb_rlc_config(mode: DrbRlcMode) -> Result<RLC_Config, RrcReconfigurationError> {
     rlc_config(
         mode,
@@ -1140,10 +1143,11 @@ mod tests {
             );
         }
 
+        // No t-Reordering: the field is left out, which the UE reads as infinity.
         let other = PdcpConfig {
             sn_size: PdcpSnSize::Sn18,
             discard_timer_ms: None,
-            t_reordering_ms: Some(100),
+            t_reordering_ms: None,
         };
         for entity in [PdcpConfig::default(), other] {
             let stated = drb_pdcp_config(&entity, DrbIntegrityProtection::Enabled).expect("stated");
