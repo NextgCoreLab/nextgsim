@@ -5365,6 +5365,60 @@ impl RrcTask {
         }
     }
 
+    /// The NAS asks for the suspended connection back (TS 24.501 §5.3.1.4 b),
+    /// nextgsim #726): uplink user data is held for a PDU session whose user
+    /// plane is suspended, and no NAS message goes with it.
+    ///
+    /// - RRC_INACTIVE: resume with cause mo-data (TS 38.331 §5.3.13.2), unless a
+    ///   resume is already under way (T319 running).
+    /// - RRC_IDLE: the suspended connection is already gone (a resume gave up
+    ///   without telling the NAS, [`Self::leave_rrc_inactive_to_idle`]), and the
+    ///   NAS still holds it suspended. It is told the connection was released,
+    ///   so it enters 5GMM-IDLE and asks for the user plane with a service
+    ///   request instead.
+    /// - RRC_CONNECTED: nothing to do; the NAS learns the resume from
+    ///   `NasMessage::RrcConnectionResumed`.
+    ///
+    /// A resume that cannot be performed falls back to RRC_IDLE in
+    /// [`Self::initiate_resume`]; with no NAS message pending that is silent, so
+    /// the NAS is told here as well.
+    pub async fn handle_resume_request_from_nas(&mut self) {
+        match self.state_machine.state() {
+            RrcState::Inactive if self.resume_proc.is_in_progress() => {
+                debug!("Resume requested by NAS: a resume is already under way");
+            }
+            RrcState::Inactive => {
+                info!("Resuming the RRC connection for uplink user data (TS 24.501 §5.3.1.4)");
+                self.initiate_resume(ResumeCause::MoData).await;
+                if self.state_machine.state() == RrcState::Idle {
+                    self.notify_nas_connection_gone().await;
+                }
+            }
+            RrcState::Idle => {
+                info!("Resume requested by NAS in RRC_IDLE: the suspended connection is gone");
+                self.notify_nas_connection_gone().await;
+            }
+            RrcState::Connected => {
+                debug!("Resume requested by NAS in RRC_CONNECTED: nothing to resume");
+            }
+        }
+    }
+
+    /// Tell the NAS its RRC connection is gone (`NasMessage::RrcConnectionRelease`).
+    async fn notify_nas_connection_gone(&self) {
+        if let Err(e) = self
+            .task_base
+            .nas_tx
+            .send(NasMessage::RrcConnectionRelease)
+            .await
+        {
+            error!(
+                "Failed to notify NAS that the RRC connection is gone: {}",
+                e
+            );
+        }
+    }
+
     /// Start RRC connection establishment using proper ASN.1 UPER encoding
     async fn start_connection_establishment(&mut self, _nas_pdu: OctetString) {
         if self.state_machine.state() != RrcState::Idle {
@@ -6271,6 +6325,9 @@ impl Task for RrcTask {
                             }
                             RrcMessage::RrcNotify => {
                                 debug!("RRC notify received");
+                            }
+                            RrcMessage::ResumeRrcConnection => {
+                                self.handle_resume_request_from_nas().await;
                             }
                             RrcMessage::SetSelectedPlmn { plmn } => {
                                 // TS 23.122 §4.4.3 (issue #49): the PLMN NAS chose
@@ -7339,6 +7396,72 @@ mod tests {
                 task.inactive.is_none(),
                 "and no I-RNTI is stored, or the UE would try to resume from IDLE"
             );
+        });
+    }
+
+    /// **#726**, TS 24.501 §5.3.1.4 b): the NAS asks for the suspended connection
+    /// back for uplink user data, with no NAS message. In RRC_INACTIVE that is one
+    /// `RRCResumeRequest1`, cause mo-Data, carrying no NAS; a second request while
+    /// the resume is under way (T319) sends nothing more. In RRC_IDLE the
+    /// suspended connection is already gone, and the NAS, which still holds it
+    /// suspended, is told it was released.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-726): with the `ResumeRrcConnection` arm
+    /// doing nothing, this fails at "one RRCResumeRequest1"; without the
+    /// in-progress guard, at "not requested again"; without the RRC_IDLE
+    /// notification, at "told the connection is gone".
+    #[test]
+    fn a_resume_request_from_nas_resumes_with_mo_data_726() {
+        use nextgsim_rrc::procedures::rrc_resume::{decode_rrc_resume_request1, ResumeCauseValue};
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+            while rls_rx.try_recv().is_ok() {}
+            while nas_rx.try_recv().is_ok() {}
+
+            task.handle_resume_request_from_nas().await;
+            let (channel, pdu) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(channel, RrcChannel::UlCcch1, "one RRCResumeRequest1");
+            let request = decode_rrc_resume_request1(pdu.data())
+                .expect("the emitted PDU must be a real UPER RRCResumeRequest1");
+            assert_eq!(request.resume_cause, ResumeCauseValue::MoData);
+            assert!(
+                task.initial_nas_pdu.is_none(),
+                "no NAS message rides the resume's RRCResumeComplete"
+            );
+
+            task.handle_resume_request_from_nas().await;
+            assert!(
+                rls_rx.try_recv().is_err(),
+                "a resume under way is not requested again"
+            );
+            assert!(nas_rx.try_recv().is_err(), "the NAS is told nothing yet");
+        });
+
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, plain_release())
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
+            while nas_rx.try_recv().is_ok() {}
+
+            task.handle_resume_request_from_nas().await;
+            assert!(
+                matches!(
+                    nas_rx.try_recv(),
+                    Ok(TaskMessage::Message(NasMessage::RrcConnectionRelease))
+                ),
+                "RRC_IDLE: the NAS is told the connection is gone"
+            );
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
         });
     }
 
