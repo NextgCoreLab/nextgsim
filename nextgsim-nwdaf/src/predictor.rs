@@ -187,7 +187,7 @@ impl OnnxPredictor {
         &self.engine
     }
 
-    /// The identity of the engine [`Self::active_engine`] routes to.
+    /// The identity of the engine `Self::active_engine` routes to.
     ///
     /// Exists because that routing is otherwise unobservable in this repo: with no
     /// `.onnx` to load, an owned engine and a registry engine are both

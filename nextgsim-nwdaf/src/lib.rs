@@ -509,8 +509,8 @@ impl NwdafManager {
     /// uses ML-based prediction. Otherwise falls back to linear extrapolation.
     ///
     /// With `model-registry`, every prediction is counted by the method that
-    /// produced it (see [`serving::ServingStats`]), and
-    /// [`NwdafManager::set_force_fallback`] skips the model.
+    /// produced it (see `serving::ServingStats`), and
+    /// `NwdafManager::set_force_fallback` skips the model.
     pub fn predict_trajectory(&self, ue_id: i32, horizon_ms: u32) -> Option<TrajectoryPrediction> {
         #[cfg(feature = "model-registry")]
         {

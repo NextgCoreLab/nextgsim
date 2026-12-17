@@ -27,7 +27,7 @@
 //!
 //! # What "the link is up" means here, and how a test can tell
 //!
-//! [`Pc5LinkState::Active`] is entered at exactly two sites, and neither can be reached
+//! [`Pc5UnicastState::Active`] is entered at exactly two sites, and neither can be reached
 //! without a decoded peer message:
 //!
 //! * the initiator, in [`Pc5LinkContext::on_accept_received`];

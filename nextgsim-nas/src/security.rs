@@ -961,7 +961,7 @@ impl NasCount {
 
     /// Convert NAS count to 32-bit value for use in crypto algorithms
     ///
-    /// Format: [0x00][overflow_high][`overflow_low`][sqn]
+    /// Format: `[0x00][overflow_high][overflow_low][sqn]`
     pub fn to_u32(&self) -> u32 {
         ((self.overflow as u32) << 8) | (self.sqn as u32)
     }

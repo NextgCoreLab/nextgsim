@@ -7,7 +7,7 @@
 //! - Every trajectory prediction is counted by the method that produced it, with
 //!   its latency, so "the model served" is a counter and not an assumption:
 //!   `onnx_inferences` only moves when the ONNX engine produced the output.
-//! - [`NwdafStatus`] is the `nwdaf-status` CLI answer: the counters, the model
+//! - [`NwdafStatus`](crate::serving::NwdafStatus) is the `nwdaf-status` CLI answer: the counters, the model
 //!   state, and an inventory shaped like TS 28.105 `MLModel-Single`.
 //!
 //! Non-normative: TS 28.105 §6.4.1.1 leaves model loading out of scope, and the

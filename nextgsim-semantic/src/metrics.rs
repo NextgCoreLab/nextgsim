@@ -8,8 +8,8 @@
 //! - **Peak Signal-to-Noise Ratio (PSNR)**: log-scale quality metric.
 //! - **Top-k accuracy**: fraction of the k most important features preserved.
 //!   It compares feature indices; it is **not** classification accuracy.
-//! - **Classification**: [`NearestCentroid`] (the #477 classifier, re-exported)
-//!   and [`ClassificationScore`] (top-1, macro and worst-class accuracy).
+//! - **Classification**: [`NearestCentroid`](crate::rate_adapt::NearestCentroid) (the #477 classifier, re-exported)
+//!   and [`ClassificationScore`](crate::metrics::ClassificationScore) (top-1, macro and worst-class accuracy).
 
 pub use crate::rate_adapt::NearestCentroid;
 
