@@ -18,8 +18,17 @@
 //!
 //! **This file only compiles under `--features drb-pdcp`**: without it there is no
 //! PDCP on the path and every assertion here would be about a sublayer that is not
-//! there. The default `cargo test --workspace` therefore skips it, and the
-//! `drb-pdcp` CI job runs it.
+//! there. The default `cargo test --workspace` therefore skips it. `up-security`
+//! enables `drb-pdcp` (#682), and CI runs it under `drb-pdcp`, `up-security`,
+//! `drb-pdcp,sdap-dataplane` and `sdap-dataplane,up-security`.
+//!
+//! **With `sdap-dataplane`** (#682) the SDU RLS takes from GTP already carries the
+//! one-octet SDAP header, which the GTP task prepends above RLS
+//! (`nextgsim_gnb`'s `gtp/task.rs`, `build_dl_pdu`; TS 37.324 §4.2: SDAP is above
+//! PDCP), and the UE strips it before NAS. This harness injects below GTP, so it
+//! prepends that header itself ([`dl_sdu`]). On the uplink the UE stamps its header
+//! only once the network has told it the session's QoS-flow-to-DRB mapping, which
+//! the harness installs as an `RRCReconfiguration` would ([`install_uplink_mapping`]).
 
 #![cfg(feature = "drb-pdcp")]
 
@@ -50,6 +59,12 @@ const PSI: i32 = 1;
 /// (`nextgsim_gtp::qfi_drb::allocate_drbs`), which is what lets this suite describe
 /// the same bearer with `sdap-dataplane` on or off (issue #44).
 const DRB_ID: i32 = PSI;
+/// The QoS flow of the session's default DRB, with `sdap-dataplane` (#682): the
+/// QFI the gNB's GTP task would put in the downlink SDAP header and the one the
+/// UE's uplink header carries once its mapping is installed. Any QFI the six-bit
+/// field holds would do: the receivers strip the header whatever its QFI.
+#[cfg(feature = "sdap-dataplane")]
+const QFI: u8 = 1;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -68,6 +83,51 @@ async fn free_loopback_addr() -> SocketAddr {
         .await
         .expect("probe socket for a free port");
     probe.local_addr().expect("probe local address")
+}
+
+/// The downlink SDU the gNB's GTP task hands RLS for `payload`, which is what
+/// `GnbRlsMessage::DownlinkData` carries: `payload` itself, or with `sdap-dataplane`
+/// `payload` behind the SDAP header GTP prepends (#682).
+fn dl_sdu(payload: &[u8]) -> OctetString {
+    #[cfg(feature = "sdap-dataplane")]
+    {
+        use nextgsim_pdcp::sdap::{build_dl_pdu, SdapHeader};
+        OctetString::from_vec(
+            build_dl_pdu(
+                SdapHeader {
+                    qfi: QFI,
+                    rqi: false,
+                },
+                payload,
+            )
+            .expect("a legal QFI"),
+        )
+    }
+    #[cfg(not(feature = "sdap-dataplane"))]
+    {
+        OctetString::from_slice(payload)
+    }
+}
+
+/// With `sdap-dataplane`, installs at the UE the QoS-flow-to-DRB mapping its RRC
+/// reads out of an `RRCReconfiguration` (`mappedQoS-FlowsToAdd`, `defaultDRB`):
+/// [`QFI`] on [`DRB_ID`], the session's default DRB. Without it the UE sends its
+/// uplink unstamped and the gNB strips the first payload octet as the header (#682).
+/// Nothing to do without the feature.
+async fn install_uplink_mapping(h: &Harness) {
+    #[cfg(feature = "sdap-dataplane")]
+    h.ue_rls_tx
+        .send(UeRlsMessage::InstallSdapMapping {
+            psi: PSI,
+            drb_id: DRB_ID,
+            qfis: vec![QFI],
+            default_drb: true,
+            released_qfis: vec![],
+        })
+        .await
+        .expect("UE RLS task alive");
+    #[cfg(not(feature = "sdap-dataplane"))]
+    let _ = h;
 }
 
 struct Harness {
@@ -145,6 +205,7 @@ async fn complete_discovery(h: &mut Harness) -> i32 {
         .send(UeRlsMessage::AssignCurrentCell { cell_id })
         .await
         .expect("UE RLS task alive");
+    install_uplink_mapping(h).await;
 
     gnb_saw_ue
 }
@@ -267,7 +328,7 @@ async fn drb_traffic_survives_the_pdcp_sublayer_in_both_directions() {
                 ue_id,
                 psi: PSI,
                 drb_id: DRB_ID,
-                pdu: OctetString::from_slice(payload),
+                pdu: dl_sdu(payload),
             })
             .await
             .expect("gNB RLS task alive");
@@ -312,7 +373,7 @@ async fn the_downlink_carries_a_decodable_pdcp_header() {
             ue_id,
             psi: PSI,
             drb_id: DRB_ID,
-            pdu: OctetString::from_slice(&payload),
+            pdu: dl_sdu(&payload),
         })
         .await
         .expect("gNB RLS task alive");
@@ -356,7 +417,7 @@ async fn a_long_downlink_burst_stays_in_order() {
                 ue_id,
                 psi: PSI,
                 drb_id: DRB_ID,
-                pdu: OctetString::from_slice(payload),
+                pdu: dl_sdu(payload),
             })
             .await
             .expect("gNB RLS task alive");
@@ -391,7 +452,7 @@ async fn drb_traffic_survives_a_new_rrc_connection_after_2048_pdus() {
                 ue_id,
                 psi: PSI,
                 drb_id: DRB_ID,
-                pdu: OctetString::from_slice(&(i as u32).to_be_bytes()),
+                pdu: dl_sdu(&(i as u32).to_be_bytes()),
             })
             .await
             .expect("gNB RLS task alive");
@@ -419,7 +480,7 @@ async fn drb_traffic_survives_a_new_rrc_connection_after_2048_pdus() {
             ue_id,
             psi: PSI,
             drb_id: DRB_ID,
-            pdu: OctetString::from_slice(&MARKER),
+            pdu: dl_sdu(&MARKER),
         })
         .await
         .expect("gNB RLS task alive");
@@ -473,6 +534,9 @@ async fn drb_traffic_survives_a_new_rrc_connection_after_2048_pdus() {
         .send(UeRlsMessage::ReleaseDrbs)
         .await
         .expect("UE RLS task alive");
+    // The release drops the UE's SDAP mapping with its DRBs; the new connection's
+    // RRCReconfiguration installs it again (#682).
+    install_uplink_mapping(&h).await;
     // Barrier: the UE task processes its channel in order, so once this probe
     // (sent after the release) reaches the gNB, the UE's entities are the new
     // ones. Without it the downlink below could reach the UE's OLD RX entity
@@ -496,7 +560,7 @@ async fn drb_traffic_survives_a_new_rrc_connection_after_2048_pdus() {
                 ue_id,
                 psi: PSI,
                 drb_id: DRB_ID,
-                pdu: OctetString::from_slice(payload),
+                pdu: dl_sdu(payload),
             })
             .await
             .expect("gNB RLS task alive");
