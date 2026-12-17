@@ -24,7 +24,7 @@
 //!   acceptable. Measurements, sensing data and analytics inputs are this.
 //!
 //! The distinction is load-bearing, because the bus **drops** rather than blocks:
-//! see [`EventBus::publish`].
+//! see [`EventBus::publish`](crate::bus::EventBus::publish).
 //!
 //! # Non-normative
 //!

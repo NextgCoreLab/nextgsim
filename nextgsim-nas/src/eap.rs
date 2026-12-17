@@ -693,7 +693,7 @@ pub fn encode_eap<B: BufMut>(buf: &mut B, eap: &Eap) {
     }
 }
 
-/// Encode an EAP message to a new Vec<u8>
+/// Encode an EAP message to a new `Vec<u8>`
 pub fn encode_eap_to_vec(eap: &Eap) -> Vec<u8> {
     let mut buf = Vec::new();
     encode_eap(&mut buf, eap);

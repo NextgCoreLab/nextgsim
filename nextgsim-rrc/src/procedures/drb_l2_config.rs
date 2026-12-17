@@ -261,7 +261,7 @@ const DRB_MAX_RETX_THRESHOLD: u8 = UL_AM_RLCMaxRetxThreshold::T32;
 /// entity's: [`DRB_RLC_SN_SIZE`], and the timer defaults of `nextgsim_rlc`
 /// (`t-Reassembly` 50 ms, `t-PollRetransmit` 45 ms, `t-StatusProhibit` 10 ms).
 /// `pollPDU`, `pollByte` and `maxRetxThreshold` are what the entity's behaviour
-/// comes closest to; see [`DRB_POLL_PDU`] and [`DRB_MAX_RETX_THRESHOLD`].
+/// comes closest to; see `DRB_POLL_PDU` and `DRB_MAX_RETX_THRESHOLD`.
 pub fn drb_rlc_config(mode: DrbRlcMode) -> Result<RLC_Config, RrcReconfigurationError> {
     rlc_config(
         mode,

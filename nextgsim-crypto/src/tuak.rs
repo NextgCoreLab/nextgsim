@@ -3,7 +3,7 @@
 //! TUAK is the second example algorithm set for the 3GPP authentication and key
 //! generation functions f1, f1*, f2, f3, f4, f5 and f5*, standing alongside
 //! MILENAGE (TS 35.206). Unlike MILENAGE (built on AES), TUAK is built on the
-//! Keccak-f[1600] permutation (the SHA-3 core).
+//! Keccak-f\[1600\] permutation (the SHA-3 core).
 //!
 //! Functions provided:
 //! - `compute_topc`: derive TOPc from the operator TOP value and the key K
@@ -21,7 +21,7 @@
 //!
 //! ## Construction (TS 35.231 §6)
 //!
-//! Each function builds a 1600-bit (200-byte) input string for the Keccak-f[1600]
+//! Each function builds a 1600-bit (200-byte) input string for the Keccak-f\[1600\]
 //! permutation Π. The bit-level layout (per TS 35.231 §6.2, as also reproduced in
 //! Mandal, Tan, Wu & Gong, "A Comprehensive Security Analysis of the TUAK Algorithm
 //! Set", CACR 2016-02) is, for f1:
@@ -96,7 +96,7 @@ pub struct TuakConfig {
     pub ck_bits: usize,
     /// IK length in bits: 128 or 256.
     pub ik_bits: usize,
-    /// Number of Keccak-f[1600] applications (normally 1; some profiles use 2).
+    /// Number of Keccak-f\[1600\] applications (normally 1; some profiles use 2).
     pub iterations: usize,
 }
 
@@ -294,7 +294,7 @@ impl Tuak {
 
 /// Derive TOPc (256-bit) from the operator TOP value and key K (TS 35.231 §6.1).
 ///
-/// `k` must be 16 or 32 bytes; `iterations` is the Keccak-f[1600] application
+/// `k` must be 16 or 32 bytes; `iterations` is the Keccak-f\[1600\] application
 /// count (matching the profile that will use the resulting TOPc).
 pub fn compute_topc(top: &[u8; 32], k: &[u8], iterations: usize) -> Result<[u8; 32], TuakError> {
     if k.len() != 16 && k.len() != 32 {
@@ -438,7 +438,7 @@ const KECCAK_PI: [usize; 24] = [
     10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
 ];
 
-/// The standard 24-round Keccak-f[1600] permutation on a 25-lane (1600-bit) state.
+/// The standard 24-round Keccak-f\[1600\] permutation on a 25-lane (1600-bit) state.
 #[allow(clippy::needless_range_loop)]
 fn keccak_f1600(a: &mut [u64; 25]) {
     for round in 0..24 {

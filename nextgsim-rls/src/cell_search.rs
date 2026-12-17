@@ -454,7 +454,7 @@ impl GnbCellTracker {
 
     /// Creates a gNB cell tracker with an injected channel model.
     ///
-    /// The way to opt into [`FreeSpaceModel`] (or a future TR 38.901 model)
+    /// The way to opt into [`FreeSpaceModel`](crate::FreeSpaceModel) (or a future TR 38.901 model)
     /// without changing what any other scenario measures.
     pub fn with_channel_model(
         sti: u64,

@@ -6,7 +6,7 @@
 //! it is not:
 //! - **Data:** D444A's pinned synthetic generator
 //!   ([`FeatureGenerator`](crate::rate_adapt::FeatureGenerator), seed
-//!   [`GENERATOR_SEED`]). The accuracy gap between arms is set by its pinned
+//!   [`GENERATOR_SEED`](crate::task_vs_raw::GENERATOR_SEED)). The accuracy gap between arms is set by its pinned
 //!   spectrum: ground truth of the generator, not a learned result.
 //! - **Arms**, all at the same `keep`, hence the same bytes:
 //!   - `task-encoder`: the fitted linear PCA of #477 (unsupervised, no labels,
@@ -20,7 +20,7 @@
 //!   symbols, SNR per transmitted vector. It is an analog-channel abstraction
 //!   with no coding and no network: a real PDU session would deliver the bytes
 //!   bit-exact or drop them.
-//! - **Classifier:** [`NearestCentroid`] fitted on the noiseless training
+//! - **Classifier:** [`NearestCentroid`](crate::rate_adapt::NearestCentroid) fitted on the noiseless training
 //!   encodings of each (arm, keep). Nothing is trained by gradient.
 //!
 //! The noise seed only drives the channel. Each sample's noise is drawn from

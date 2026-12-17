@@ -134,7 +134,7 @@ const SRS_BWP_RIV: u16 = 275 * (SRS_CARRIER_PRBS - 1);
 /// `SRSPeriodicity` value `slot20`, 10 ms at 30 kHz.
 const SRS_PERIODICITY_SLOT20: u8 = 7;
 
-/// The `pointA` of a [`SRS_CARRIER_PRBS`]-PRB, 30 kHz carrier centred on the
+/// The `pointA` of a `SRS_CARRIER_PRBS`-PRB, 30 kHz carrier centred on the
 /// NR-ARFCN `centre`. The NR-ARFCN step is 5, 15 or 60 kHz by frequency range
 /// (TS 38.104 §5.4.2.1: below 3 GHz, 3 to 24.25 GHz, above).
 #[must_use]

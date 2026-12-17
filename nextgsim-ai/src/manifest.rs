@@ -12,10 +12,10 @@
 //!   (`-1` for a symbolic dimension);
 //! - golden input/output vectors and a `tolerance`.
 //!
-//! [`check_static`] verifies the first three from the bytes alone, without ONNX
+//! [`check_static`](crate::manifest::check_static) verifies the first three from the bytes alone, without ONNX
 //! Runtime: the sha256 over the file, then the opset and the shapes parsed out of
-//! the ONNX `ModelProto` by a minimal protobuf reader ([`onnx_proto`]).
-//! [`check_golden`] then runs every golden vector through a loaded engine.
+//! the ONNX `ModelProto` by a minimal protobuf reader ([`onnx_proto`](crate::manifest::onnx_proto)).
+//! [`check_golden`](crate::manifest::check_golden) then runs every golden vector through a loaded engine.
 //! `SharedModelRegistry::register_verified` runs them in that order, and the
 //! model is activated only when all of them pass. Each failed check has its own
 //! [`RefusalReason`].

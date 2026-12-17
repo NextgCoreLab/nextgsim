@@ -256,7 +256,7 @@ impl NeuralEncoder {
         Ok(())
     }
 
-    /// The identity of the engine [`Self::active_engine`] routes to. Exists
+    /// The identity of the engine `Self::active_engine` routes to. Exists
     /// because that routing is otherwise unobservable here: with no `.onnx` to
     /// load, an owned engine and a registry engine are both not ready, so nothing
     /// in an encode result distinguishes them.
@@ -426,7 +426,7 @@ impl NeuralDecoder {
         Ok(())
     }
 
-    /// The identity of the engine [`Self::active_engine`] routes to. See
+    /// The identity of the engine `Self::active_engine` routes to. See
     /// [`NeuralEncoder::active_engine_ptr`].
     #[cfg(feature = "model-registry")]
     pub fn active_engine_ptr(&self) -> *const OnnxEngine {

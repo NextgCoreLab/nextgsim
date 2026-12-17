@@ -2474,7 +2474,7 @@ impl EpsNasUe {
     ///   with the bearer's packet filter identifiers, Required traffic flow
     ///   QoS with the bearer's QCI and MBR = GBR = the rate both ways.
     /// - [`BearerCommand::Release`]: every packet filter of the bearer deleted,
-    ///   ESM cause #36 ([`Self::start_bearer_resource_modification`]); a
+    ///   ESM cause #36 (`Self::start_bearer_resource_modification`); a
     ///   fifth T3481 expiry, or REJECT #31, then deactivates it locally
     ///   (§6.5.4.5 a), d)).
     ///

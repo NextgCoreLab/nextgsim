@@ -3,19 +3,19 @@
 //! side; the ranking is eesd's (nextgcore, `ees.edge_budget`).
 //!
 //! # What is here
-//! - [`eas`]: the `nr-she-eas` EAS sidecar. It registers at the EES over
+//! - [`eas`](crate::d443a::eas): the `nr-she-eas` EAS sidecar. It registers at the EES over
 //!   EDGE-3 (TS 29.558 `Eees_EASRegistration`, `CreateEASRegistration`) with
 //!   its `svcKpi` (`maxRespTime`, `avlComp`), checks the registration and
 //!   re-creates it if the EES lost it, merge-patches `svcKpi.avlComp` when load
 //!   is applied (`ModifyIndEASRegistration`), and deregisters on shutdown.
-//! - [`stamp`]: an RFC 8762 STAMP Session-Reflector (stateless,
+//! - [`stamp`](crate::d443a::stamp): an RFC 8762 STAMP Session-Reflector (stateless,
 //!   unauthenticated), so upfd's N6 delay measurement (TS 29.244 §5.33.8) has
 //!   a far end at the EAS's address.
-//! - [`job`]: the demo's job exchange, a fixed 64-octet UDP frame each way.
+//! - [`job`](crate::d443a::job): the demo's job exchange, a fixed 64-octet UDP frame each way.
 //!   The EAS "computes" by sleeping `ceil(reqComp / avlComp)` ms.
-//! - [`eel`]: the EDGE-1 / EDGE-3 bodies (TS 24.558 `EECRegistration`,
+//! - [`eel`](crate::d443a::eel): the EDGE-1 / EDGE-3 bodies (TS 24.558 `EECRegistration`,
 //!   TS 29.558 `EASRegistration`) and how a selection is read back.
-//! - [`eec`]: the UE's EEC client: an `Eees_EECRegistration` with
+//! - [`eec`](crate::d443a::eec): the UE's EEC client: an `Eees_EECRegistration` with
 //!   `easSelReqInd: true` and one AC profile, through the PDU session; then
 //!   the job on the first `discoveredEas`, or on-device on a 404.
 //!
@@ -23,7 +23,7 @@
 //! - The compute term is a sleep stand-in, not inference (that is #474).
 //! - `reqComp` is a string in TS 24.558; here it is an integer.
 //! - TS 29.558 `EndPoint` has no port member, so the job port is the demo's
-//!   ([`job::DEFAULT_PORT`] unless configured); `endPt` carries only
+//!   ([`job::DEFAULT_PORT`](crate::d443a::job::DEFAULT_PORT) unless configured); `endPt` carries only
 //!   `ipv4Addrs`, which is also the N6 measurement endpoint eesd falls back to.
 //! - STAMP is unauthenticated: a departure from TS 33.501 clause T.5. The
 //!   reflector and the job listener bind the `dn` (or pod) address only, never
@@ -34,7 +34,7 @@
 //!   authenticates through the ECS/EES (TS 33.558); the NRF stands in as the
 //!   token issuer.
 //! - `achievableLatency` and `budgetSrc` are read from eesd's TS 29.500 §6.6.3
-//!   vendor-specific member [`VENDOR_MEMBER`] on `DiscoveredEas`.
+//!   vendor-specific member [`VENDOR_MEMBER`](crate::d443a::VENDOR_MEMBER) on `DiscoveredEas`.
 //! - The UE's two modes behave identically: the mode is eesd's ranking. The UE
 //!   registers both so `mode: bogus` fails it too, and logs the mode with each
 //!   job.

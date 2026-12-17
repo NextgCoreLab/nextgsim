@@ -96,7 +96,7 @@ pub struct ModelFilter {
 pub struct ModelPackage {
     /// Model metadata
     pub metadata: ModelMetadata,
-    /// Serialized model weights (simplified as Vec<f32>)
+    /// Serialized model weights (simplified as `Vec<f32>`)
     pub weights: Vec<f32>,
     /// Model architecture description
     pub architecture: String,

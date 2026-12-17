@@ -1292,7 +1292,7 @@ pub struct DrbConfig {
 ///
 /// TS 36.323 §6.2.3/§6.2.4: a DRB on RLC AM uses the 12-bit PDCP SN; on RLC
 /// UM, `pdcp-SN-Size` chooses 7 or 12 bits. This eNB configures
-/// [`DrbRlc::UmSn10`] (see [`drb_to_add_mod`]); the decoder reports whatever
+/// [`DrbRlc::UmSn10`] (see `drb_to_add_mod`); the decoder reports whatever
 /// the network sent so a UE can refuse a configuration it does not support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrbRlc {
