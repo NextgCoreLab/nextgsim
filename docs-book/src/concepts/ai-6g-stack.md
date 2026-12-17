@@ -151,10 +151,8 @@ execution providers (CPU/CUDA/CoreML/DirectML/TensorRT) via `config.rs`
 The load-bearing caveat: **no trained model ships with the repository**. The
 one committed `.onnx`, the D440B reference graph (`tools/d440b-model/`), is
 written by a script and is a fixed constant-velocity step, not a trained model.
-(The crate doc still says no `.onnx` ships at all; that comment is out of date,
-NextgCoreLab/nextgsim#617.) So the engine works, but every downstream crate
-that "would use a model in production" falls back to a non-neural path when
-none is loaded. `nr_models.rs` (cited "per code comments" to TR 38.843 AI/ML for the NR
+So the engine works, but every downstream crate that "would use a model in
+production" falls back to a non-neural path when none is loaded. `nr_models.rs` (cited "per code comments" to TR 38.843 AI/ML for the NR
 air interface — CSI prediction, beam management, ML positioning) is a
 model-lifecycle bookkeeping module (`NrModelDomain`), not something wired to a
 physical layer; nextgsim has no PHY, so these are types without a live consumer.
@@ -289,9 +287,7 @@ reports `PredictionMethod::LinearExtrapolation`. It wraps the `nextgsim-ai`
 engine and runs a model only when `nwdaf_model_path` is set, reporting
 `PredictionMethod::OnnxModel`. No trained model ships: the one the opt-in D440B
 demo points it at is the committed constant-velocity graph. So
-**constant-velocity linear extrapolation is what executes** either way. (The
-header's "the simulator ships no ONNX model" is out of date,
-NextgCoreLab/nextgsim#617.)
+**constant-velocity linear extrapolation is what executes** either way.
 
 The gNB `NwdafTask` (`nextgsim-gnb/src/nwdaf/task.rs`) can emit a handover
 recommendation back to RRC (`NwdafHandoverRecommendation`); the UE
@@ -308,12 +304,11 @@ Depth: **partial** — real service structure, non-ML predictor.
 RAG context assembly (`rag.rs`), and access control (`access.rs`). Its embeddings
 are honest about themselves in `embedder.rs`: the **operational** embedder is
 `TextEmbedder`, computing **TF-IDF** vectors (no external model). The
-`OnnxEmbedder`, with no model loaded (the default), falls back to that TF-IDF
-embedder. Its `load_model` ignores the path and loads nothing, and an embedder
-marked loaded runs `mock_neural_embedding`, a deterministic hash-based mock, not
-a neural network. There is no neural embedding path (some comments in
-`embedder.rs` say otherwise: NextgCoreLab/nextgsim#617). There is **no LLM
-connection** anywhere.
+`OnnxEmbedder` always runs that TF-IDF embedder: its `load_model` returns an
+error ("ONNX embedding is not implemented") and loads nothing. Its "model loaded"
+branch holds `mock_neural_embedding`, a deterministic hash-based placeholder,
+not a neural network, which nothing reaches. There is no neural embedding path,
+and there is **no LLM connection** anywhere.
 
 The gNB `NkefTask` (`nextgsim-gnb/src/nkef/task.rs`) is off by default and is the
 sink for the gNB's "semantic" RRC routing (metadata only, as noted above). It
@@ -447,17 +442,16 @@ it as follows, all verifiable against the files above:
   absent from a default build entirely.
 - **"AI/ML" usually means a non-neural fallback.** No trained `.onnx` model
   ships (the D440B reference graph is a fixed extrapolation), so
-  semantic → mean-pooling, NWDAF → linear extrapolation, NKEF → TF-IDF/hash-mock,
+  semantic → mean-pooling, NWDAF → linear extrapolation, NKEF → TF-IDF,
   ISAC ML → kNN surrogate. The ONNX engine is real; trained models are BYO.
 - **"Secure aggregation" is a mask-cancellation demo**, explicitly not the
   Bonawitz protocol and with zero privacy against the aggregator.
 - **The crates are self-honest.** Read the crate-root and struct doc comments
   first — they carry the caveats (and one, semantic's codec, has a unit test that
-  fails if the caveat label is deleted). A few have gone stale in the other
-  direction, still saying no `.onnx` ships (NextgCoreLab/nextgsim#617). The 3GPP
-  TS/TR citations in this chapter are quoted from those comments and are
-  frequently qualified in-source (e.g. TR 22.837 "shall not be implemented";
-  TR 22.870 §9.13 used "as framing only").
+  fails if the caveat label is deleted). The 3GPP TS/TR citations in this
+  chapter are quoted from those comments and are frequently qualified in-source
+  (e.g. TR 22.837 "shall not be implemented"; TR 22.870 §9.13 used "as framing
+  only").
 - **Validation is unit-level, not conformance-level.** The channel-level
   `sixg_task_integration.rs` and the wiring-level `sixg_live_wiring.rs` prove the
   tasks spawn, exchange messages, and change state; they do not prove any 3GPP

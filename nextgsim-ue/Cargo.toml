@@ -97,8 +97,9 @@ sdap-dataplane = []
 # gate -- with the feature on but the flag off, the task registers and idles.
 #
 # What is NOT here, and is not stubbed: there is no PC5 radio (the medium is an
-# in-process channel), and no UE-to-Network relay -- that needs the TS 38.351 SRAP
-# adaptation layer, and is filed as issue #190.
+# in-process channel), and no L3 relay. L2 UE-to-Network relay is here since issue
+# #190: the RRC task keeps a TS 38.351 SRAP entity (`nextgsim_rlc::srap`), created
+# when the network configures this UE as a relay or a remote UE.
 #
 # `prose.rs` used to ride this feature; #141 removed it, because every one of its types
 # had zero consumers and the procedures it modelled are now implemented for real in

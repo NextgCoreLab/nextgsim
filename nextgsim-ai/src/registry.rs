@@ -14,10 +14,12 @@
 //! session is behind an interior `Mutex`), which is what makes sharing through an
 //! `Arc` work at all.
 //!
-//! # No model ships with this repo
+//! # No trained model ships with this repo
 //!
-//! There is no `.onnx` in the tree, so the registry must degrade rather than
-//! fail: an id with no registered path, or a registered path whose file is
+//! The one committed graph is `tools/d440b-model/nwdaf-trajectory-cv.onnx`,
+//! D440B's fixed constant-velocity reference model (built by
+//! `make_reference_model.py`, not trained). Any other id has no model, so the
+//! registry must degrade rather than fail: an id with no registered path, or a registered path whose file is
 //! absent, yields [`RegistryError::NotProvisioned`] — a **typed** error, so a
 //! caller can distinguish "no model here, use your non-neural fallback" from "the
 //! model is there and broken". Every consumer keeps its existing fallback; none of
@@ -54,7 +56,8 @@ pub enum RegistryError {
     /// No model is available for this id — either nothing was registered under
     /// it, or the registered file is not on disk.
     ///
-    /// The **expected** outcome in this repo, which ships no `.onnx`. A caller
+    /// The **expected** outcome for any model but the D440B reference graph, since
+    /// no trained model ships. A caller
     /// should fall back to its non-neural path rather than treating it as a
     /// failure.
     #[error("model {id:?}{version} is not provisioned: {reason}")]
@@ -315,8 +318,8 @@ impl SharedModelRegistry {
     /// `version`.
     ///
     /// For a caller that built an engine itself and wants the registry to share it
-    /// onward — and the only way to exercise the sharing in this repo's tests,
-    /// since no `.onnx` ships and nothing can be loaded from disk. It populates
+    /// onward — and the only way to exercise the sharing in the default test jobs,
+    /// which have no ONNX Runtime to load a model from disk with. It populates
     /// exactly the same cache slot the loading path fills, so
     /// [`Self::load_by_id`] behaves identically afterwards.
     ///
@@ -578,8 +581,8 @@ mod tests {
     }
 
     /// A registered id whose file is missing is also not provisioned, rather than
-    /// a panic or an opaque runtime error. This repo ships no `.onnx`, so this is
-    /// the normal case.
+    /// a panic or an opaque runtime error. No trained model ships (only the D440B
+    /// reference graph), so this is the normal case.
     #[test]
     fn a_registered_id_with_no_file_is_not_provisioned() {
         let reg = registry();
@@ -747,10 +750,11 @@ mod tests {
     ///
     /// **What this test does not prove**, stated because the docstring on
     /// `warmup_all` claims it: that warming does not *force* a load. That property
-    /// is unverifiable in this repo — forcing a load of an unprovisioned model is
-    /// itself a no-op, since there is no `.onnx` to load, so an implementation that
-    /// tried would leave `loaded_count` at 0 exactly as the correct one does. It
-    /// becomes observable only once a model file exists.
+    /// is unverifiable here — forcing a load of an unprovisioned model is itself a
+    /// no-op, since this test's model file does not exist, so an implementation
+    /// that tried would leave `loaded_count` at 0 exactly as the correct one does.
+    /// It becomes observable only with a real model file and ONNX Runtime (the
+    /// model-verify CI job).
     #[test]
     fn warmup_all_no_ops_cleanly_with_nothing_loaded() {
         let reg = registry();
@@ -766,7 +770,7 @@ mod tests {
     }
 
     /// Re-registering replaces the path. Asserted through the error message,
-    /// because with no `.onnx` in the tree the path is only observable there.
+    /// because with no model file at the path, the path is only observable there.
     #[test]
     fn re_registering_a_version_replaces_its_path() {
         let reg = registry();
@@ -787,10 +791,11 @@ mod tests {
     /// repeated resolution of one id returns the *same* `Arc`, so two consumers
     /// share one `ort::Session` rather than loading the file twice.
     ///
-    /// Exercised through `register_preloaded` because no `.onnx` ships with this
-    /// repo, so nothing can be loaded from disk. It populates the same cache slot
-    /// the loading path fills and `load_by_id` reads it the same way, so what is
-    /// proven is the sharing; the disk load itself is unexercisable here.
+    /// Exercised through `register_preloaded` because the default test jobs have
+    /// no ONNX Runtime, so nothing can be loaded from disk. It populates the same
+    /// cache slot the loading path fills and `load_by_id` reads it the same way, so
+    /// what is proven is the sharing; the disk load itself is the model-verify CI
+    /// job's to exercise.
     #[test]
     fn resolving_one_id_twice_returns_the_same_engine() {
         let reg = registry();

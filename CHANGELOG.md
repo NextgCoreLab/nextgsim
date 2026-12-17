@@ -36,6 +36,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - The agent coordinator's in-flight handover count (for a `MaxConcurrentHandovers` safety rule) is
   now the handovers its queue holds, so a blocked, superseded or failed handover no longer stays
   counted. #613
+- `nextgsim-nkef`'s `OnnxEmbedder::load_model` returns an error ("ONNX embedding is not
+  implemented") instead of reporting a model loaded that it never loaded; the embedder keeps its
+  TF-IDF fallback. Source comments that said no `.onnx` ships (the D440B reference graph does), that
+  the embedder's default is its hash mock (it is TF-IDF), and that the UE has no UE-to-Network relay
+  (L2 relay is there since #190) now match the code. #617
 
 ## [0.2.0] — 2026-12-10
 
