@@ -539,6 +539,14 @@ mod tests {
         })
         .expect("valid");
         assert_eq!(pdcp.submit_sdu_in_set(&[2], 11, low(1)), Some(1));
+        // Forgotten, not just ignored while released: configured again, set 1's
+        // old discard does not make its next SDU a NOTE 1 follower.
+        pdcp.configure_psi_discard(PsiDiscardConfig {
+            discard_timer_for_low_importance_ms: Some(10),
+            pdu_set_discard: true,
+        })
+        .expect("valid");
+        assert_eq!(pdcp.submit_sdu_in_set(&[3], 12, low(1)), Some(2));
     }
 
     #[test]
