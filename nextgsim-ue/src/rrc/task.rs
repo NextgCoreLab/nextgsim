@@ -7406,10 +7406,11 @@ mod tests {
     /// suspended connection is already gone, and the NAS, which still holds it
     /// suspended, is told it was released.
     ///
-    /// REVERT-VERIFIED (specs/evidence-726): with the `ResumeRrcConnection` arm
-    /// doing nothing, this fails at "one RRCResumeRequest1"; without the
-    /// in-progress guard, at "not requested again"; without the RRC_IDLE
-    /// notification, at "told the connection is gone".
+    /// REVERT-VERIFIED (specs/evidence-726): with the RRC_INACTIVE arm not
+    /// resuming, this fails at "expected an uplink RRC PDU"; without the RRC_IDLE
+    /// notification, at "told the connection is gone". The in-progress guard
+    /// only spares a warning: `ResumeProcedure::initiate` refuses a second
+    /// resume under T319 itself, so "not requested again" holds without it.
     #[test]
     fn a_resume_request_from_nas_resumes_with_mo_data_726() {
         use nextgsim_rrc::procedures::rrc_resume::{decode_rrc_resume_request1, ResumeCauseValue};

@@ -23510,8 +23510,10 @@ mod tests {
     /// REQUEST at once, and after a fallback no session counted as active.
     ///
     /// REVERT-VERIFIED (specs/evidence-726): with the suspend handled as a
-    /// release again, this fails at "a resume, no NAS message"; with the uplink
-    /// not recorded as held, at "the sessions active before".
+    /// release again, this fails at "precondition: RRC inactive indication";
+    /// with the uplink not recorded as held, at "a SERVICE REQUEST for the held
+    /// uplink"; with a resume asked for on every packet, at "one request for a
+    /// burst".
     #[test]
     fn a_resume_that_falls_back_names_the_sessions_active_before_the_suspend_726() {
         let mut orch = suspended_with_sessions_726();
@@ -23540,7 +23542,11 @@ mod tests {
             orch.state().is_idle() && !orch.is_rrc_inactive(),
             "5GMM-IDLE"
         );
-        assert_eq!(fallback_outputs_669(&outs), (1, false));
+        assert_eq!(
+            fallback_outputs_669(&outs),
+            (1, false),
+            "a SERVICE REQUEST for the held uplink: {outs:?}"
+        );
         let pdu = first_sent_pdu(&outs);
         assert_eq!(
             pdu[1],
@@ -23599,8 +23605,9 @@ mod tests {
     /// progress proceeds under T3510 instead. Outside RRC inactive indication a
     /// failure starts nothing, as before.
     ///
-    /// REVERT-VERIFIED (specs/evidence-726): with no recovery, this fails at
-    /// "uplink pending: a SERVICE REQUEST".
+    /// REVERT-VERIFIED (specs/evidence-726): with a failed resume handled as
+    /// any establishment failure (no 5GMM-IDLE, no recovery), this fails at
+    /// "5GMM-IDLE".
     #[test]
     fn a_failed_resume_enters_5gmm_idle_and_recovers_the_connection_726() {
         let mut orch = suspended_with_sessions_726();
@@ -23648,6 +23655,9 @@ mod tests {
     /// indication in 5GMM-IDLE (§5.3.1.4). The uplink held for the suspended
     /// user plane, which no resume will send now, starts a SERVICE REQUEST
     /// naming it. With no uplink held nothing is sent.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-726): without that SERVICE REQUEST, this
+    /// fails at "a SERVICE REQUEST for the held uplink".
     #[test]
     fn rrc_inactive_ending_in_rrc_idle_asks_for_the_held_uplink_726() {
         let mut orch = suspended_with_sessions_726();
@@ -23656,7 +23666,8 @@ mod tests {
         assert!(orch.state().is_idle() && !orch.is_rrc_inactive());
         assert_eq!(
             sent_service_request_601(&orch, &outs),
-            Some((true, uplink_data_status(&[6])))
+            Some((true, uplink_data_status(&[6]))),
+            "a SERVICE REQUEST for the held uplink"
         );
 
         let mut orch = suspended_with_sessions_726();
@@ -23672,6 +23683,9 @@ mod tests {
     /// suspend in 5GMM-IDLE leaves 5GMM-IDLE. A setup in RRC inactive indication
     /// (a new connection) passes through 5GMM-IDLE: every session's user plane
     /// is down, and the DRBs are awaited (#643).
+    ///
+    /// REVERT-VERIFIED (specs/evidence-726): with a setup not passing through
+    /// 5GMM-IDLE, this fails at the setup's "connected, not inactive" check.
     #[test]
     fn a_suspend_and_the_edges_of_rrc_inactive_indication_726() {
         let mut orch = connected_without_user_plane_with_sr_in_flight();
@@ -23693,7 +23707,10 @@ mod tests {
 
         let mut orch = suspended_with_sessions_726();
         orch.on_rrc_connection_setup();
-        assert!(orch.state().is_connected() && !orch.is_rrc_inactive());
+        assert!(
+            orch.state().is_connected() && !orch.is_rrc_inactive(),
+            "connected, not inactive"
+        );
         assert_eq!(
             orch.uplink_ready_psis() & uplink_data_status(&[5, 6]).unwrap(),
             0,

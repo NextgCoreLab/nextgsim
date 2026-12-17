@@ -324,8 +324,10 @@ interface; see [PDU session user plane](../concepts/pdu-session-userplane.md).
 
 1. A reader task on the TUN device emits `TunAppMessage::UplinkData { psi, data }`.
 2. The handler in `spawn_tasks` (`main.rs`) sends
-   `NasMessage::InitiateServiceRequest` with the packet's PSI (the NAS task only
-   acts on it from CM-IDLE), then forwards the packet as
+   `NasMessage::InitiateServiceRequest` with the packet's PSI (the NAS task
+   acts on it from CM-IDLE, for a session whose user plane is down, and in
+   RRC_INACTIVE, where it asks RRC to resume with no NAS message, TS 24.501
+   §5.3.1.4, nextgsim #726), then forwards the packet as
    `RlsMessage::DataPduDelivery { psi, pdu }` to the RLS task if the user plane
    is up. If it is not, the packet is **held** in an uplink buffer and sent once
    the user plane is back (TS 24.501 §5.6.1.2; nextgsim #267), so the packet
