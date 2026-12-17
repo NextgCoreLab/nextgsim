@@ -5499,8 +5499,10 @@ impl RrcTask {
     /// nextgsim #726): uplink user data is held for a PDU session whose user
     /// plane is suspended, and no NAS message goes with it.
     ///
-    /// - RRC_INACTIVE: resume with cause mo-data (TS 38.331 §5.3.13.2), unless a
-    ///   resume is already under way (T319 running).
+    /// - RRC_INACTIVE: resume with cause mo-data (TS 38.331 §5.3.13.2). A
+    ///   resume already under way (T319 running, for paging or an uplink NAS
+    ///   message) is not started again: `ResumeProcedure::initiate` refuses it,
+    ///   and the NAS learns the outcome of the one under way.
     /// - RRC_IDLE: the suspended connection is already gone (a resume gave up
     ///   without telling the NAS, `Self::leave_rrc_inactive_to_idle`), and the
     ///   NAS still holds it suspended. It is told the connection was released,
@@ -5514,11 +5516,8 @@ impl RrcTask {
     /// the NAS is told here as well.
     pub async fn handle_resume_request_from_nas(&mut self) {
         match self.state_machine.state() {
-            RrcState::Inactive if self.resume_proc.is_in_progress() => {
-                debug!("Resume requested by NAS: a resume is already under way");
-            }
             RrcState::Inactive => {
-                info!("Resuming the RRC connection for uplink user data (TS 24.501 §5.3.1.4)");
+                info!("NAS asks to resume the RRC connection for uplink user data (TS 24.501 §5.3.1.4)");
                 self.initiate_resume(ResumeCause::MoData).await;
                 if self.state_machine.state() == RrcState::Idle {
                     self.notify_nas_connection_gone().await;
@@ -7538,9 +7537,10 @@ mod tests {
     ///
     /// REVERT-VERIFIED (specs/evidence-726): with the RRC_INACTIVE arm not
     /// resuming, this fails at "expected an uplink RRC PDU"; without the RRC_IDLE
-    /// notification, at "told the connection is gone". The in-progress guard
-    /// only spares a warning: `ResumeProcedure::initiate` refuses a second
-    /// resume under T319 itself, so "not requested again" holds without it.
+    /// notification, at "told the connection is gone"; with
+    /// `ResumeProcedure::initiate` not refusing a resume under T319, at "not
+    /// requested again". There is no separate T319 guard here: one that only
+    /// spared the refusal's warning was removed (#736 review).
     #[test]
     fn a_resume_request_from_nas_resumes_with_mo_data_726() {
         use nextgsim_rrc::procedures::rrc_resume::{decode_rrc_resume_request1, ResumeCauseValue};
