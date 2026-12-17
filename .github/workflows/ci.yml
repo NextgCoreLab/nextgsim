@@ -1208,6 +1208,14 @@ jobs:
       # docker logs dies with SIGPIPE, and the pipeline reports failure -- turning
       # a real match into a false negative. nextgcore's e2e-test.sh records the
       # same rule.
+      - name: Allow the gNB's test faults (#609)
+        # The reactivation step below fails one PDU session setup on purpose with
+        # `nr-cli gnb up-setup-fail`, which a gNB refuses unless its config opts
+        # in. Only this runner's copy of the config changes; the committed
+        # config/gnb.yaml keeps test faults off.
+        run: |
+          printf '\ntest_faults: true\n' >> nextgsim/config/gnb.yaml
+
       - name: Register a real UE through this repo's gNB over N2
         run: |
           set -euo pipefail
@@ -1293,6 +1301,111 @@ jobs:
                  tail -60 /tmp/ue.log; exit 1; }
           echo "Idle-mode Service Request accepted by nextgcore."
 
+      - name: Reactivate a user plane from CM-CONNECTED (#609)
+        # TS 24.501 §5.6.1.1: a UE in 5GMM-CONNECTED whose PDU session has no
+        # user plane asks for it with a SERVICE REQUEST naming the session in its
+        # Uplink data status when uplink data comes (#601, fixed by #607). That
+        # state is reached deterministically here: the UE goes CM-IDLE, the gNB
+        # is armed to fail the session's next resource setup once
+        # (`up-setup-fail`, #609), and uplink data brings the UE back. The
+        # Initial Context Setup delivers the SERVICE ACCEPT but fails the
+        # session (TS 38.413 §8.3.1.2), the SMF marks its user plane
+        # DEACTIVATED, and no DRB follows the Accept, so the UE is CM-CONNECTED
+        # with the session's user plane down (#643). Its held uplink must then
+        # start a Service Request from CM-CONNECTED; the fault is spent, so the
+        # PDU Session Resource Setup succeeds and the session carries data.
+        # A UE without #607 never sends that request and fails this step at the
+        # wait for it. Log reads are polled, as in the steps above.
+        run: |
+          set -euo pipefail
+          cd nextgcore/docker/rust
+          docker compose logs ue > /tmp/ue.log 2>&1 || true
+          PSI=$(grep -oE 'PDU Session [0-9]+ is now ACTIVE' /tmp/ue.log | head -1 | grep -oE '[0-9]+' | head -1)
+          test -n "$PSI" || { echo "::error::no ACTIVE PDU session to reactivate"; exit 1; }
+          BIT=$(printf '0x%04x' $((1 << PSI)))
+          echo "PDU session ${PSI}, Uplink data status bit ${BIT}"
+          # 1. CM-IDLE: the Service Request above left the UE CM-CONNECTED.
+          UE_ID=$(docker compose exec -T gnb /tmp/nr-cli gnb --exec 'ue-list' \
+                  | grep -oE 'ue_id: [0-9]+' | head -1 | grep -oE '[0-9]+')
+          test -n "$UE_ID" || { echo "::error::the gNB listed no UE context"; exit 1; }
+          before=$(grep -cF 'Received RRC Release' /tmp/ue.log || true)
+          docker compose exec -T gnb /tmp/nr-cli gnb --exec "ue-release ${UE_ID}"
+          for _ in $(seq 1 30); do
+            docker compose logs ue > /tmp/ue.log 2>&1 || true
+            [ "$(grep -cF 'Received RRC Release' /tmp/ue.log || true)" -gt "$before" ] && break
+            sleep 1
+          done
+          [ "$(grep -cF 'Received RRC Release' /tmp/ue.log || true)" -gt "$before" ] \
+            || { echo "::error::the UE never received RRCRelease"; tail -40 /tmp/ue.log; exit 1; }
+          # 2. Arm the fault: the next resource setup of the session fails, once.
+          docker compose exec -T gnb /tmp/nr-cli gnb --exec "up-setup-fail ${PSI}" | tee /tmp/arm.txt
+          grep -qF 'Armed' /tmp/arm.txt \
+            || { echo "::error::the gNB refused up-setup-fail (test_faults not set?)"; exit 1; }
+          ue_mark=$(docker compose logs ue 2>&1 | wc -l)
+          gnb_mark=$(docker compose logs gnb 2>&1 | wc -l)
+          # 3. Uplink data, one packet a second for 30 s, through both Service
+          # Requests. The ping is waited for, not killed: killing `docker compose
+          # exec` would leave it running in the container, and its uplink would
+          # start a Service Request in the middle of the next step.
+          docker compose exec -T ue ping -I uesimtun0 -c 30 -i 1 -W 2 10.45.0.1 \
+            > /tmp/ping609.txt 2>&1 &
+          ping_pid=$!
+          connected_sr="Initiating Service Request (data-triggered, CM-CONNECTED without user plane), uplink data status ${BIT}"
+          established="PSI ${PSI}: user plane established (lower layers)"
+          ok=
+          for _ in $(seq 1 45); do
+            docker compose logs ue 2>&1 | tail -n +"$((ue_mark + 1))" > /tmp/ue609.log || true
+            docker compose logs gnb 2>&1 | tail -n +"$((gnb_mark + 1))" > /tmp/gnb609.log || true
+            if grep -qF "TEST FAULT fired: PDU session resource setup of PSI ${PSI}" /tmp/gnb609.log \
+               && grep -qF "$connected_sr" /tmp/ue609.log \
+               && awk -v sr="$connected_sr" 'seen || index($0, sr) { seen = 1; print }' \
+                    /tmp/ue609.log | grep -qF "$established"; then ok=1; break; fi
+            sleep 1
+          done
+          wait "$ping_pid" || true
+          cat /tmp/ping609.txt
+          grep -F 'TEST FAULT fired' /tmp/gnb609.log \
+            || { echo "::error::the gNB's fault never fired: no setup of PSI ${PSI} after the arm"; \
+                 tail -60 /tmp/gnb609.log; exit 1; }
+          grep -F "$connected_sr" /tmp/ue609.log \
+            || { echo "::error::no Service Request from CM-CONNECTED for PSI ${PSI} (#601)"; \
+                 grep -iE 'service|user plane|DRB' /tmp/ue609.log | tail -30; exit 1; }
+          test -n "$ok" \
+            || { echo "::error::the user plane of PSI ${PSI} never came back after the \
+                 connected Service Request"; \
+                 grep -iE 'service|user plane|DRB' /tmp/ue609.log | tail -30; \
+                 grep -iE 'PDU Session|GTP|setup' /tmp/gnb609.log | tail -30; exit 1; }
+          # 4. What the connected Service Request got: an Accept, the session not
+          # reported failed, its tunnel set up at the gNB.
+          after_sr=$(grep -nF "$connected_sr" /tmp/ue609.log | head -1 | cut -d: -f1)
+          tail -n +"$after_sr" /tmp/ue609.log > /tmp/ue609-after.log
+          grep -F 'Service Accept received' /tmp/ue609-after.log \
+            || { echo "::error::no Service Accept for the connected Service Request"; exit 1; }
+          result=$(grep -oE 'reactivation result: 0x[0-9a-f]+' /tmp/ue609-after.log | head -1 \
+                   | grep -oE '0x[0-9a-f]+' || true)
+          if [ -n "$result" ] && [ $((result & (1 << PSI))) -ne 0 ]; then
+            echo "::error::the Service Accept reports PSI ${PSI} not reactivated (${result})"; exit 1
+          fi
+          echo "PDU session reactivation result: ${result:-absent (none failed)}"
+          grep -F "GTP session created for PSI=${PSI}" /tmp/gnb609.log \
+            || { echo "::error::the gNB never set the session's tunnel up again"; exit 1; }
+          # 5. The session carries data, with no uplink dropped for want of a
+          # session from here on, and no second connected Service Request.
+          gnb_mark2=$(docker compose logs gnb 2>&1 | wc -l)
+          docker compose exec -T ue ping -I uesimtun0 -c 3 -W 3 10.45.0.1 | tee /tmp/ping609b.txt \
+            || true
+          grep -qE ' [1-9][0-9]* (packets )?received' /tmp/ping609b.txt \
+            || { echo "::error::the reactivated session carried no echo reply"; exit 1; }
+          docker compose logs gnb 2>&1 | tail -n +"$((gnb_mark2 + 1))" > /tmp/gnb609b.log || true
+          if grep -F 'Uplink dropped' /tmp/gnb609b.log; then
+            echo "::error::uplink dropped after the reactivation"; exit 1
+          fi
+          docker compose logs ue 2>&1 | tail -n +"$((ue_mark + 1))" > /tmp/ue609.log || true
+          n=$(grep -cF "$connected_sr" /tmp/ue609.log || true)
+          [ "$n" -eq 1 ] \
+            || { echo "::error::${n} Service Requests from CM-CONNECTED, expected 1"; exit 1; }
+          echo "PSI ${PSI}: user plane reactivated from CM-CONNECTED, and carries data."
+
       - name: Deregister the UE from 5GMM-IDLE (#600)
         # From 5GMM-IDLE the DEREGISTRATION REQUEST is an initial NAS message:
         # integrity protected, NOT ciphered, and sent as is, since all its IEs
@@ -1300,7 +1413,7 @@ jobs:
         # this UE ciphered it, amfd could not read the 5GS mobile identity
         # ("Unhandled NAS message type"), and the UE ran out T3521 while the
         # network kept its context and PDU session. Uses the gNB's nr-cli
-        # copied in by the previous step.
+        # copied in by the #252 step.
         run: |
           set -euo pipefail
           cd nextgcore/docker/rust

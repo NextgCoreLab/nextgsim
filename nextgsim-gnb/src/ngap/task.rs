@@ -322,6 +322,9 @@ pub struct NgapTask {
     /// cleared by `handle_ngap_pdu` around one dispatch; a Mutex only because the
     /// send path takes `&self`.
     pending_notify: std::sync::Mutex<Option<PendingNotify>>,
+    /// PDU sessions whose next resource setup fails once, armed by the
+    /// `up-setup-fail` test fault (nextgsim#609; `test_faults: true` only).
+    armed_up_setup_faults: std::collections::BTreeSet<u8>,
 }
 
 /// Criticality Diagnostics owed to the response of procedure `procedure_code`.
@@ -426,7 +429,37 @@ impl NgapTask {
             tnla_client_ids: HashMap::new(),
             next_dynamic_tnla_id: DYNAMIC_TNLA_CLIENT_ID_BASE,
             pending_notify: std::sync::Mutex::new(None),
+            armed_up_setup_faults: std::collections::BTreeSet::new(),
         }
+    }
+
+    /// Arm the `up-setup-fail` test fault for `psi` (nextgsim#609): its next
+    /// resource setup fails once. Refused unless the config allows test faults,
+    /// whatever the caller checked. Returns whether it was armed.
+    fn arm_up_setup_fault(&mut self, psi: u8) -> bool {
+        if !self.task_base.config.test_faults {
+            warn!("up-setup-fail for PSI {psi} refused: test_faults is not enabled");
+            return false;
+        }
+        self.armed_up_setup_faults.insert(psi);
+        warn!(
+            "TEST FAULT armed: the next PDU session resource setup of PSI {psi} fails \
+             (radio resources not available)"
+        );
+        true
+    }
+
+    /// Whether the `up-setup-fail` test fault fires for this setup of `psi`,
+    /// disarming it (nextgsim#609): it fires once.
+    fn take_up_setup_fault(&mut self, ue_id: i32, psi: u8) -> bool {
+        if !self.armed_up_setup_faults.remove(&psi) {
+            return false;
+        }
+        warn!(
+            "TEST FAULT fired: PDU session resource setup of PSI {psi} on UE {ue_id} failed \
+             (radio resources not available)"
+        );
+        true
     }
 
     /// Generates a new RAN UE NGAP ID
@@ -2261,6 +2294,19 @@ impl NgapTask {
         gnb_ip: std::net::IpAddr,
     ) -> Result<PduSessionResourceSetupResponseItem, PduSessionResourceFailedToSetupItem> {
         let psi = item.pdu_session_id;
+
+        // nextgsim#609: the `up-setup-fail` test fault, before anything is set
+        // up, so the failed session leaves no tunnel, context entry or DRB.
+        if self.take_up_setup_fault(ue_id, psi) {
+            let transfer = encode_setup_unsuccessful_transfer(&NgSetupFailureCause::RadioNetwork(
+                RadioNetworkCause::RadioResourcesNotAvailable,
+            ))
+            .unwrap_or_default();
+            return Err(PduSessionResourceFailedToSetupItem {
+                pdu_session_id: psi,
+                transfer,
+            });
+        }
 
         // Decode the APER PDUSessionResourceSetupRequestTransfer (TS 38.413 §9.3.4.1)
         let request = match decode_setup_request_transfer(&item.transfer) {
@@ -7860,6 +7906,9 @@ impl Task for NgapTask {
                         // `send_path_switch_request` never had.
                         self.send_path_switch_request(ue_id, source_amf_ue_ngap_id)
                             .await;
+                    }
+                    NgapMessage::ArmUpSetupFault { psi } => {
+                        self.arm_up_setup_fault(psi);
                     }
                     NgapMessage::SendRanConfigurationUpdate { amf_id } => {
                         // Per-association: RAN CONFIGURATION UPDATE is sent on the
@@ -17656,5 +17705,91 @@ pub(crate) mod tests {
             mapping_requests(&drain_sctp(&mut sctp_rx)),
             vec![vec![0xEE]]
         );
+    }
+
+    // -- #609: the `up-setup-fail` test fault ----------------------------------
+
+    /// A task like `task_with_live_receivers`'s, with `test_faults` as given.
+    async fn task_with_test_faults_609(
+        test_faults: bool,
+    ) -> (
+        NgapTask,
+        tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::RrcMessage>>,
+        tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::GtpMessage>>,
+    ) {
+        let mut config = test_config();
+        config.test_faults = test_faults;
+        let (task_base, _app_rx, _ngap_rx, rrc_rx, gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        task.create_amf_context(1);
+        if let Some(ctx) = task.find_amf_context_mut(1) {
+            ctx.on_association_up(100, 8, 8);
+            ctx.state = AmfState::Ready;
+        }
+        task.create_ue_context(60, 1).await.expect("ue context");
+        if let Some(ctx) = task.find_ue_context_mut(60) {
+            ctx.amf_ue_ngap_id = Some(4242);
+        }
+        key_ue(&mut task, 60, 2, 2);
+        (task, rrc_rx, gtp_rx)
+    }
+
+    /// #609: with `test_faults` off (the default) the fault cannot be armed, and
+    /// the session is set up as usual.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-609): without the NGAP-side config check,
+    /// this fails at "not armed when off".
+    #[tokio::test]
+    async fn the_up_setup_fault_is_refused_when_test_faults_is_off_609() {
+        let (mut task, _rrc_rx, _gtp_rx) = task_with_test_faults_609(false).await;
+        assert!(!task.arm_up_setup_fault(5), "not armed when off");
+        let gnb_ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        task.setup_one_pdu_session(60, &setup_item_with_policy(5, None), gnb_ip)
+            .await
+            .expect("PSI 5 set up as usual");
+    }
+
+    /// #609: armed, the fault fails the next setup of its PSI once, as radio
+    /// resources not available and before anything is set up (no GTP session, no
+    /// context entry); another PSI is untouched, and the next setup of the same
+    /// PSI succeeds.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-609): with the fault left armed after it
+    /// fires, this fails at "fires once".
+    #[tokio::test]
+    async fn the_up_setup_fault_fails_one_setup_of_its_psi_once_609() {
+        use nextgsim_ngap::procedures::transfer::decode_setup_unsuccessful_transfer;
+        let (mut task, _rrc_rx, mut gtp_rx) = task_with_test_faults_609(true).await;
+        let gnb_ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        assert!(task.arm_up_setup_fault(5));
+
+        task.setup_one_pdu_session(60, &setup_item_with_policy(4, None), gnb_ip)
+            .await
+            .expect("another PSI is untouched");
+        while gtp_rx.try_recv().is_ok() {}
+
+        let failed = task
+            .setup_one_pdu_session(60, &setup_item_with_policy(5, None), gnb_ip)
+            .await
+            .expect_err("the armed PSI fails");
+        assert_eq!(failed.pdu_session_id, 5);
+        assert_eq!(
+            decode_setup_unsuccessful_transfer(&failed.transfer).expect("transfer"),
+            NgSetupFailureCause::RadioNetwork(RadioNetworkCause::RadioResourcesNotAvailable)
+        );
+        assert!(
+            !task
+                .find_ue_context(60)
+                .unwrap()
+                .pdu_sessions
+                .contains_key(&5),
+            "no context entry"
+        );
+        assert!(gtp_rx.try_recv().is_err(), "no GTP session was created");
+
+        task.setup_one_pdu_session(60, &setup_item_with_policy(5, None), gnb_ip)
+            .await
+            .expect("fires once");
     }
 }

@@ -138,6 +138,17 @@ impl AppTask {
         // Handle the command
         let response = handler.handle_command(&command, response_addr);
 
+        // Arm the `up-setup-fail` test fault (nextgsim#609). The handler refused
+        // it unless the config allows test faults; the NGAP task checks again.
+        if let GnbCliCommandType::UpSetupFail { psi } = command {
+            if !response.is_error {
+                let msg = NgapMessage::ArmUpSetupFault { psi };
+                if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+                    error!("Failed to send the up-setup-fail fault to NGAP: {e}");
+                }
+            }
+        }
+
         // Handle a RAN Configuration Update request (issue #41): this is the
         // production caller `send_ran_configuration_update` did not have.
         if let GnbCliCommandType::RanConfigUpdate { amf_id } = command {
