@@ -38,7 +38,9 @@ pub use ai_ml_config::*;
 pub use conditional_handover::*;
 pub use dcch_dispatch::*;
 pub use drb_l2_config::{
-    drb_logical_channel_config, drb_pdcp_config, drb_rlc_config, DrbRlcMode, DRB_RLC_SN_SIZE,
+    drb_logical_channel_config, drb_pdcp_config, drb_rlc_config, received_logical_channel_config,
+    received_pdcp_config, received_rlc_config, DrbRlcMode, ReceivedLogicalChannelConfig,
+    ReceivedPdcpConfig, ReceivedRlcConfig, DRB_RLC_SN_SIZE,
 };
 pub use information_transfer::*;
 pub use isac_config::*;

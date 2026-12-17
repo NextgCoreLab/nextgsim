@@ -136,7 +136,7 @@ si_broadcast_period_ms: 80
 | `conditional_handover` | bool | false | Nominate the configured intra-frequency neighbours as conditional-handover candidates |
 | `cho_a3_offset_db` | f64 | 3.0 | CHO execution `a3-Offset` in dB |
 | `cho_hysteresis_db` | f64 | 1.0 | CHO execution hysteresis in dB |
-| `rlc_am_psis` | list of u8 | `[]` | PDU sessions whose DRB uses RLC Acknowledged Mode instead of Unacknowledged Mode. Must match the UE's value |
+| `rlc_am_psis` | list of u8 | `[]` | PDU sessions whose DRB uses RLC Acknowledged Mode instead of Unacknowledged Mode. Stated to the UE in each DRB's `rlc-Config` |
 | `ims_voice_over_nr` | bool | false | Answer the AMF's UE Radio Capability Check with "IMS voice supported" when the UE also supports it |
 | `nrppa_serving_rsrp_dbm` | i32 | -85 | SS-RSRP reported in an NRPPa E-CID measurement result (configured, not measured) |
 | `nrppa_trp_ids` | list of u16 | `[1]` | TRP identities reported for NRPPa TRP Information Exchange |
@@ -261,7 +261,7 @@ tun_name: null
 | `as_security_enabled` | bool | false | AS security on SRB1. Must match the gNB |
 | `dl_arfcn` | u32 | 632448 | Must match the gNB's (handover key derivation) |
 | `require_broadcast_sib1` | bool | false | Require a decoded broadcast SIB1 before a cell is selectable. With `false` a detected cell is selectable at once on a simulated SIB1, but an RRC re-establishment still waits for the selected cell's broadcast SIB1 (its shortMAC-I covers the broadcast cell identity, TS 38.331 §5.3.7.3-4): against a gNB that never broadcasts SIB1 the request is not sent, T311 expires and the UE recovers through RRC_IDLE and a new RRCSetup |
-| `rlc_am_psis` | list of u8 | `[]` | PDU sessions whose DRB uses RLC AM. Must match the gNB |
+| `rlc_am_psis` | list of u8 | `[]` | PDU sessions whose DRB uses RLC AM, for a DRB whose `rlc-Config` the UE did not receive; otherwise the gNB's `rlc-Config` decides |
 | `conditional_handover` | bool | false | Store CHO candidates from RRCReconfiguration and execute one when its condition holds |
 | `eutra_neighbours` | list | `[]` | E-UTRA neighbour cells the UE measures for events B1/B2 |
 | `eutra_b1_threshold_dbm` | i32 | -110 | `b1-ThresholdEUTRA` of the default B1 measurement |
@@ -404,8 +404,8 @@ The flags of every binary are listed in the [nr-cli Reference](cli-reference.md#
    SCTP over UDP. Build with `--features kernel-sctp` and set
    `sctp_backend: kernel`.
 6. **gNB not found.** `gnb_search_list` must contain the gNB's `link_ip`.
-7. **A paired setting differs.** `as_security_enabled`, `dl_arfcn`,
-   `paging_default_cycle_frames` and `rlc_am_psis` must agree between gNB and UE.
+7. **A paired setting differs.** `as_security_enabled`, `dl_arfcn`
+   and `paging_default_cycle_frames` must agree between gNB and UE.
 
 Enable debug logging with `RUST_LOG`:
 
