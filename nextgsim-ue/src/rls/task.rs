@@ -2491,6 +2491,7 @@ mod tests {
             sn_size: PdcpSnSize::Sn18,
             discard_timer_ms: Some(100),
             t_reordering_ms: Some(40),
+            sn_gap_report: true,
         };
         let received = received_pdcp_config(
             &drb_pdcp_config(&stated, DrbIntegrityProtection::Disabled).expect("stated"),

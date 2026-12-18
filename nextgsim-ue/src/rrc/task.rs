@@ -9718,6 +9718,7 @@ mod tests {
                         sn_size: nextgsim_pdcp::PdcpSnSize::Sn18,
                         discard_timer_ms: None,
                         t_reordering_ms: None,
+                        sn_gap_report: true,
                     };
                     assert_eq!(
                         pdcp.expect("a pdcp-Config").apply_to(other),
