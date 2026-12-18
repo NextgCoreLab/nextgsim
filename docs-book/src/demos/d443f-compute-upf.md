@@ -132,7 +132,7 @@ In `sessions` the expected side is upf-a and eas-a, and B4 needs at least 8 jobs
 
 ## Results
 
-One local compose run per arm on 2026-12-18, on an Apple-silicon Mac (Docker Desktop, linux/arm64 images). nextgcore at `fccc010e` (nextgcore#2458, the compose stack, before its merge), nextgsim at `11fc1272` plus this page's scripts. The lines quoted below are from those runs' `verdict.txt`, `chain.txt` and logs, with the timestamps cut.
+One local compose run per arm on 2026-12-18, on an Apple-silicon Mac (Docker Desktop, linux/arm64 images). nextgcore at `fccc010e`, the head of nextgcore#2458 (the compose stack); it differs from main `929a6439`, where #2458 merged, only in upfd's tests, nextgsim at `11fc1272` plus this page's scripts. The lines quoted below are from those runs' `verdict.txt`, `chain.txt` and logs, with the timestamps cut.
 
 | Arm | Demo UE on | Jobs on | Jobs | Verdict |
 |---|---|---|---|---|
