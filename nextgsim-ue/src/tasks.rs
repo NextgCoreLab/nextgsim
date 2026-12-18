@@ -344,6 +344,10 @@ impl AccessCategory {
     pub const MO_SIGNALLING: Self = Self(3);
     /// '7': mobile originated data.
     pub const MO_DATA: Self = Self(7);
+    /// '8': mobile originated signalling on RRC level, other than in answer
+    /// to paging (TS 24.501 table 4.5.2.1). RRC selects it for an RNA update
+    /// (TS 38.331 §5.3.13.2, nextgsim#745).
+    pub const MO_SIGNALLING_RRC: Self = Self(8);
 
     /// Whether T302 bars it: every access category except '0' and '2' (TS
     /// 38.331 §5.3.14.2).

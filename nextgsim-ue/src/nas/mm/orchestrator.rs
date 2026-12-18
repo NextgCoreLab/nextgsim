@@ -6673,7 +6673,13 @@ impl MmOrchestrator {
         );
         self.access_barred = true;
         self.abort_service_request("access barred");
-        self.abort_deregistration("access barred");
+        if self.deregistration_in_progress() {
+            // §5.5.2.2.6 b): the signalling is not started, and the UE may
+            // de-register locally at once; after that it is no longer needed
+            // at the alleviation.
+            info!("De-registration barred: local de-registration (TS 24.501 §5.5.2.2.6 b))");
+            self.end_deregistration();
+        }
         if self.state.mm_substate() == MmSubState::RegisteredInitiated {
             self.timers.stop(TIMER_T3510, true);
             self.registration_barred = true;
@@ -24515,5 +24521,30 @@ mod tests {
         let mut orch = registered_ue_in(CmState::Connected);
         assert!(orch.on_access_barred().is_empty());
         assert!(!orch.access_barred, "stale");
+    }
+
+    /// **#745 follow-up**, TS 24.501 §5.5.2.2.6 b): a de-registration whose
+    /// setup is barred is not signalled; the UE de-registers locally at once,
+    /// which the clause allows. T3521 stops, and at the alleviation nothing is
+    /// sent: the de-registration is no longer needed.
+    #[test]
+    fn a_barred_deregistration_ends_locally_745() {
+        let mut orch =
+            deregistering_ue_606(CmState::Idle, DeregistrationCause::ExplicitDeregistration);
+        assert_eq!(orch.access_category(), Some(AccessCategory::MO_SIGNALLING));
+        assert!(orch.on_access_barred().is_empty());
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::DeregisteredNormalService,
+            "local de-registration"
+        );
+        assert!(!orch.timers().t3521.is_running(), "T3521 stopped");
+        assert!(
+            !orch
+                .on_access_barring_alleviated()
+                .iter()
+                .any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+            "nothing sent at the alleviation"
+        );
     }
 }
