@@ -111,7 +111,7 @@ scripts/demo/d443f-selftest.sh                     # the verdict on canned timel
 |---|---|
 | B1 | smfd's `PFCP Session Establishment: UPF=<addr>, UE IP=<demo ip>` names upf-b, and the `select_upf` before it was a real choice: not a pool of one, not a tie-break |
 | B2 | upfd-b logged `Session established: ... UE_IP=Some(<demo ip>)`, upfd-a did not |
-| B3 | the demo UE's jobs went to eas-b, and only eas-b logged `EAS-EXEC ... src=<demo ip>` |
+| B3 | eesd selected eas-b for the demo UE's jobs (the `eas=` of its `JOB` lines), and only eas-b logged `EAS-EXEC ... src=<demo ip>`. A failure gives both EASes' `EAS-EXEC` counts, and says `no job reached an EAS` when both are 0 |
 | B4 | at least 8 of the 10 jobs `result=ok` on eas-b (8/10 tolerates jitter outliers) |
 
 In `sessions` the expected side is upf-a and eas-a, and B4 needs at least 8 jobs answered late (a numeric `rtt`, not a lost packet) and at least 8 `EAS-EXEC ... compute=20ms` on eas-a. The demo UE's address comes from its log (`PDU Session 1 established with IP`), and the check confirms it on the UE's `uesimtun0` (`ps-list-<phase>.txt`).
@@ -145,6 +145,7 @@ One local compose run per arm on 2026-12-18, on an Apple-silicon Mac (Docker Des
 | `off` | upf-a (no d443f anywhere) | eas-a | 10 ended | PASS |
 | `gates` | smfd, upfd, eesd and nr-she-eas refuse `mode: bogus` | | | PASS |
 | `caps` | no new listener, load file read-only in upfd, own uid and volume per EAS | | | PASS |
+| kind arms (`upf-pod-restart`, the 6G, 5G and EPC profiles) | nextgcore's `k8s/demo-check.sh`; they wait for a kind cluster | | | SKIPPED (environment) |
 
 ### colocated-eas: the success signal
 
@@ -180,10 +181,16 @@ Each changes the stack only, and the check is the arm's own; each must fail on i
 
 | Revert | Under | What changes | The check failed with |
 |---|---|---|---|
-| `no-edn-map` | `colocated-eas` | eesd without `ees.edn_policy` (it logs `edn filter: on, but no ees.edn_policy: every selection is unfiltered`) | `B3: the demo UE's jobs went to eas-a, expected eas-b (EAS-EXEC from 10.45.0.3: eas-a 0, eas-b 0)`: the AC profile's order picks eas-a, which upf-b cannot reach (`no answer from 10.61.0.11:9471`) |
+| `no-edn-map` | `colocated-eas` | eesd without `ees.edn_policy` (it logs `edn filter: on, but no ees.edn_policy: every selection is unfiltered`) | `B3: eesd selected eas-a for the demo UE's jobs, expected eas-b (EAS-EXEC from 10.45.0.3: eas-a 0, eas-b 0; no job reached an EAS)`: unfiltered, the AC profile's order picks eas-a |
 | `single-upf` | `colocated-eas` | the pool is upf-b alone | `B1: single UPF: the demo UE's select_upf had a pool of one, so no load decided it` |
-| `garbage-load` | `colocated-eas` | after the LCI gate, eas-a SIGSTOPped and its load file replaced by `avl_comp=five ...` | `B1: demo UE on upf-a (172.23.0.7), expected upf-b (172.23.0.8)`: upfd-a fell back to occupancy (`eas load unusable: malformed`) |
+| `garbage-load` | `colocated-eas` | after the LCI gate, eas-a SIGSTOPped and its load file replaced by `avl_comp=five ...` | `B1: demo UE on upf-a (172.23.0.7), expected upf-b (172.23.0.8)`: upfd-a fell back to occupancy (`eas load unusable: malformed`); B3 follows with `eesd selected eas-a ... eas-a 0, eas-b 0; no job reached an EAS` |
 | `no-compute-feature` | `order-flip` | smfd built without `compute-aware-upf`, no d443f block | `B1: demo UE on upf-a (172.23.0.7), expected upf-b (172.23.0.8)`: the first associated UPF of the pool |
+
+In `no-edn-map` and `garbage-load` no job executes on either EAS, by construction, not by a fault of the check:
+- **no-edn-map:** the demo UE is on upf-b, and dn-a is reachable only through upf-a, so its jobs to eas-a get no answer (`result=deadline-miss (no answer from 10.61.0.11:9471 in 1s)`).
+- **garbage-load:** eas-a is SIGSTOPped so that it cannot rewrite its load file, so it answers nothing.
+
+In `no-compute-feature` eas-a is reachable and running, so B3 reports `eas-a 10, eas-b 0`.
 
 ### off, gates, caps
 
@@ -204,7 +211,7 @@ Each changes the stack only, and the check is the arm's own; each must fail on i
 - **Start-up fallback.** Each EAS starts after its UPF (compose `depends_on`: it reaches the NRF and eesd through its UPF), so upfd's first heartbeat can find no load file yet: in every run `upf_d443f_lci_fallback_total{why="missing"}` was 1 before the load act. The plan's acceptance asked for 0 at the end of `colocated-eas`; the check asserts instead that it does not grow from the load act on (C6).
 - **RTT.** On this Mac the jobs' RTT was 4-7 ms on an idle eas-b, against D443A's 8-11 ms on devtest1 EKS (historical).
 - **A restarted EAS** gets no NRF token on this stack: its new CCA key is not among the keys the NRF loaded at start (`invalid_client`). `switch` therefore restarts neither EAS, and `caps` reads a restarted EAS's listeners only.
-- **Not run:** the kind arms (`upf-pod-restart` and the 6G, 5G and EPC profiles), which are nextgcore's `k8s/demo-check.sh`; and the compose run on Linux.
+- **Not run:** the kind arms (`upf-pod-restart` and the 6G, 5G and EPC profiles), nextgcore's `k8s/demo-check.sh`, are SKIPPED (environment): they wait for a kind cluster. The compose arms have not run on Linux.
 
 ## References
 

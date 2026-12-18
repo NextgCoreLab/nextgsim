@@ -29,7 +29,7 @@
 #       choice: not a pool of one, not a tie-break.
 #   B2  that UPF logged `Session established: ... UE_IP=Some(<demo ip>)`, the
 #       other did not.
-#   B3  the demo UE's jobs went to the expected EAS, and only it logged
+#   B3  eesd selected the expected EAS for the demo UE's jobs, and only it logged
 #       `EAS-EXEC ... src=<demo ip>`. dn-a is reachable only through upf-a and
 #       dn-b only through upf-b.
 #   B4  >= 8 of the 10 jobs ended as expected (8/10 tolerates two jitter
@@ -164,6 +164,9 @@ d443f_verdict() {
     exec_b="$(d443f_count "EAS-EXEC job=[0-9]+ src=${demo_re} eas=eas-b " "$dir/eas-b.log")"
     if [ "$exp_eas" = eas-a ]; then exec_exp="$exec_a" exec_other="$exec_b"; else exec_exp="$exec_b" exec_other="$exec_a"; fi
     local execs="EAS-EXEC from ${demo_ip:-?}: eas-a $exec_a, eas-b $exec_b"
+    # A JOB line's eas= is the EAS eesd returned, not where the job ran: say so,
+    # and say when no job reached any EAS (an unreachable or stopped EAS).
+    [ $((exec_a + exec_b)) -eq 0 ] && execs="$execs; no job reached an EAS"
     if [ -z "$demo_ip" ]; then
         bad "$B" "B3: no demo UE address"
     elif [ "$njobs" -eq 0 ]; then
@@ -171,7 +174,7 @@ d443f_verdict() {
     elif [ -z "$jobs_to" ]; then
         bad "$B" "B3: the demo UE ran its jobs on-device, expected $exp_eas ($execs)"
     elif [ "$jobs_to" != "$exp_eas" ]; then
-        bad "$B" "B3: the demo UE's jobs went to $jobs_to, expected $exp_eas ($execs)"
+        bad "$B" "B3: eesd selected $jobs_to for the demo UE's jobs, expected $exp_eas ($execs)"
     elif [ "$exec_other" -gt 0 ]; then
         bad "$B" "B3: EAS-EXEC on $other_eas for the demo UE, expected $exp_eas only ($execs)"
     elif [ "$exec_exp" -eq 0 ]; then

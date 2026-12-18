@@ -5,7 +5,7 @@
 # named B-line), not on a stack that never came up:
 #
 #   no-edn-map          colocated-eas, eesd without ees.edn_policy
-#                       -> "B3: the demo UE's jobs went to eas-a, expected eas-b"
+#                       -> "B3: eesd selected eas-a for the demo UE's jobs, expected eas-b"
 #   single-upf          colocated-eas, the pool upf-b alone
 #                       -> "B1: single UPF"
 #   garbage-load        colocated-eas, eas-a stopped and its load file malformed
@@ -30,7 +30,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 
 expect_of() {
     case "$1" in
-        no-edn-map) echo "colocated-eas|B3: the demo UE's jobs went to eas-a, expected eas-b" ;;
+        no-edn-map) echo "colocated-eas|B3: eesd selected eas-a for the demo UE's jobs, expected eas-b" ;;
         single-upf) echo "colocated-eas|B1: single UPF" ;;
         garbage-load) echo "colocated-eas|B1: demo UE on upf-a" ;;
         no-compute-feature) echo "order-flip|B1: demo UE on upf-a" ;;
