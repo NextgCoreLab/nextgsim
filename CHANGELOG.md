@@ -27,6 +27,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   EAS. `--load-file` is refused unless `demo.d443f-compute-upf` is enabled, and that demo needs
   D443A. In mode `colocated-eas` the sidecar also refuses to start without `--load-file`, rather
   than leave its upfd on session occupancy. Part of #476
+- Demo D443F's check, `scripts/demo/d443f-check.sh <arm>`, on nextgcore's
+  `docker-compose.demo-d443f.yml`: the arms `colocated-eas`, `sessions`, `order-flip`, `switch`,
+  `upf-b-down`, `off`, `gates` and `caps`, and four revert arms (`d443f-reverts.sh`). Each phase is
+  judged by `d443f-verdict.sh` on its behaviour (which UPF and EAS the demo UE got, and its jobs'
+  results) and on the evidence chain, with upfd's and smfd's LCI lines paired by equal sequence
+  number. `d443f-selftest.sh` runs that verdict on canned timelines in `test-harness.sh`. The docs
+  page `demos/d443f-compute-upf.md` reports one local compose run per arm. No CI job. Part of #476
 
 ### Changed
 - The intra-gNB and DAPS handover commands restate the UE's DRBs in a `radioBearerConfig` beside
