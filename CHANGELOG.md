@@ -72,6 +72,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   sends RAN paging. #739
 
 ### Fixed
+- nr-ue: when RRC resumes on its own (RAN paging, mt-Access, which T302 does not bar) while T302
+  still bars the resume the NAS asked for, the uplink held under the barring now asks for its
+  Service Request at once. It used to wait for the next uplink packet: the aborted request's
+  retry had been spent while barred, and the alleviation at T302's expiry was ignored once the
+  resume had ended the barring. #742
 - With `sdap-dataplane`, bit 8 of the downlink SDAP header is RDI (TS 37.324 §6.2.2.2), not D/C.
   The UE used to drop every downlink packet with RDI = 0, which is what a conformant gNB sends, and
   the gNB set RDI on every downlink packet. `SdapHeader` has an `rdi` field, and the gNB sends
