@@ -6777,6 +6777,45 @@ impl MmOrchestrator {
     /// suspended user plane, which no resume will now send, starts a service
     /// request.
     pub fn on_nas_signalling_connection_released(&mut self) -> Vec<MmOutput> {
+        self.release_nas_signalling_connection(true)
+    }
+
+    /// The lower layers indicated paging for this UE's 5G-S-TMSI (TS 38.331
+    /// §5.3.2.3), and the UE answers it with a SERVICE REQUEST, service type
+    /// "mobile terminated services" (TS 24.501 §5.6.1.1).
+    ///
+    /// In 5GMM-CONNECTED mode with RRC inactive indication this is the AMF paging
+    /// indication of §5.3.1.4 (#739): the RRC layer has gone to RRC_IDLE, so the UE
+    /// enters 5GMM-IDLE, as on a release from RRC inactive indication, and handles
+    /// the paging as in 5GMM-IDLE. The uplink held for the suspended user plane is
+    /// named in the request's Uplink data status (§5.6.1.2) rather than sent in a
+    /// data SERVICE REQUEST of its own, which would not answer the paging.
+    ///
+    /// Only a registered UE in 5GMM-IDLE answers; a registration the release
+    /// started (SERVICE REJECT #28, a deferred re-registration) goes instead.
+    pub fn on_paging(&mut self) -> Vec<MmOutput> {
+        if self.is_rrc_inactive() {
+            info!(
+                "Paged by the AMF in 5GMM-CONNECTED mode with RRC inactive indication: \
+                 5GMM-IDLE, answering as in 5GMM-IDLE (TS 24.501 §5.3.1.4)"
+            );
+            let outs = self.release_nas_signalling_connection(false);
+            if !outs.is_empty() {
+                return outs;
+            }
+        }
+        if !(self.state.is_registered() && self.state.is_idle()) {
+            debug!("Paging not answered: not registered in 5GMM-IDLE");
+            return Vec::new();
+        }
+        let uplink_data_status = self.uplink_data_status_to_request();
+        self.start_service_request(ServiceType::MobileTerminatedServices, uplink_data_status)
+    }
+
+    /// [`Self::on_nas_signalling_connection_released`]; `retry_held_uplink`
+    /// false leaves the uplink held in RRC inactive indication to the caller's
+    /// own SERVICE REQUEST ([`Self::on_paging`], #739).
+    fn release_nas_signalling_connection(&mut self, retry_held_uplink: bool) -> Vec<MmOutput> {
         let was_inactive = self.is_rrc_inactive();
         self.state.switch_cm_state(CmState::Idle);
         // TS 24.501 §5.5.2.2.6 a): so does a de-registration (#606).
@@ -6805,7 +6844,11 @@ impl MmOrchestrator {
         }
         // A registered UE: the deferred re-registration below is for a
         // de-registered one.
-        if was_inactive && self.state.is_registered() && !self.service_request_in_progress() {
+        if retry_held_uplink
+            && was_inactive
+            && self.state.is_registered()
+            && !self.service_request_in_progress()
+        {
             let outs = self.retry_held_uplink_service_request(
                 "RRC_INACTIVE ended in RRC_IDLE with uplink held (TS 24.501 §5.3.1.4)",
             );
@@ -23721,5 +23764,92 @@ mod tests {
             "a new connection: no session's user plane is up"
         );
         assert!(orch.drbs_indicated);
+    }
+
+    // ========================================================================
+    // CN paging in RRC inactive indication (#739)
+    // ========================================================================
+
+    /// The service type and Uplink data status of the initial SERVICE REQUEST in
+    /// `outs`, or `None` when `outs` sends none from 5GMM-IDLE.
+    fn initial_service_request_739(
+        orch: &MmOrchestrator,
+        outs: &[MmOutput],
+    ) -> Option<(ServiceType, Option<u16>)> {
+        let pdu = outs.iter().find_map(|o| match o {
+            MmOutput::SendNasPdu(pdu) => Some(pdu.clone()),
+            _ => None,
+        })?;
+        let (outer, inner) = open_initial_service_request(orch, &pdu);
+        let uplink_data_status = inner
+            .as_ref()
+            .map_or(outer.uplink_data_status, |i| i.uplink_data_status);
+        Some((outer.service_type.service_type, uplink_data_status))
+    }
+
+    /// **#739**, the issue's case. TS 24.501 §5.3.1.4: upon an AMF paging
+    /// indication in 5GMM-CONNECTED mode with RRC inactive indication, the UE
+    /// enters 5GMM-IDLE and handles the paging as in 5GMM-IDLE (§5.6.1): a
+    /// SERVICE REQUEST, service type "mobile terminated services", sent as an
+    /// initial NAS message. Uplink held for PSI 6 is named in its Uplink data
+    /// status (§5.6.1.2), not sent in a data SERVICE REQUEST of its own.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-739): with the paging handled only in
+    /// 5GMM-IDLE (before #739), this fails at "5GMM-IDLE"; with the release's
+    /// held-uplink retry kept, at "mobile terminated services".
+    #[test]
+    fn amf_paging_in_rrc_inactive_indication_enters_5gmm_idle_and_answers_739() {
+        let mut orch = suspended_with_sessions_726();
+        orch.uplink_pending(Some(6));
+        let outs = orch.on_paging();
+        assert!(
+            orch.state().is_idle() && !orch.is_rrc_inactive(),
+            "5GMM-IDLE"
+        );
+        assert_eq!(
+            initial_service_request_739(&orch, &outs),
+            Some((
+                ServiceType::MobileTerminatedServices,
+                uplink_data_status(&[6])
+            )),
+            "mobile terminated services, naming the held uplink"
+        );
+        assert!(orch.service_request_in_progress() && orch.timers().t3517.is_running());
+        assert_eq!(
+            orch.uplink_ready_psis() & uplink_data_status(&[5, 6]).unwrap(),
+            0,
+            "5GMM-IDLE: no session's user plane is up"
+        );
+
+        // With nothing held, the same paging sends no Uplink data status.
+        let mut orch = suspended_with_sessions_726();
+        let outs = orch.on_paging();
+        assert_eq!(
+            initial_service_request_739(&orch, &outs),
+            Some((ServiceType::MobileTerminatedServices, None))
+        );
+    }
+
+    /// **#739**: [`MmOrchestrator::on_paging`] outside RRC inactive indication.
+    /// In 5GMM-IDLE it answers as before #739; in 5GMM-CONNECTED (a paging the
+    /// AS would not deliver) and when not registered it sends nothing. A second
+    /// paging while the SERVICE REQUEST is in progress sends nothing more
+    /// (§5.6.1.2, #317).
+    #[test]
+    fn paging_outside_rrc_inactive_indication_739() {
+        let mut orch = registered_ue_in(CmState::Idle);
+        let outs = orch.on_paging();
+        assert_eq!(
+            initial_service_request_739(&orch, &outs),
+            Some((ServiceType::MobileTerminatedServices, None))
+        );
+        assert!(orch.on_paging().is_empty(), "one is already in progress");
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        assert!(orch.on_paging().is_empty());
+        assert!(orch.state().is_connected());
+
+        let mut orch = MmOrchestrator::new(test_identity());
+        assert!(orch.on_paging().is_empty());
     }
 }

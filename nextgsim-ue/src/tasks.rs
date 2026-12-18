@@ -379,6 +379,12 @@ pub enum NasMessage {
     /// message (TS 38.331 §5.3.2.2) whose `PagingRecord` matched this UE's own
     /// 5G-S-TMSI, so the UE shall start the MT service request procedure
     /// (TS 24.501 §5.6.1.1).
+    ///
+    /// Sent for CN paging only: RAN paging (the fullI-RNTI) is a resume, which
+    /// the NAS sees as `RrcConnectionResumed`. CN paging in RRC_INACTIVE also
+    /// moves RRC to RRC_IDLE, with no separate release indication: for a NAS in
+    /// 5GMM-CONNECTED mode with RRC inactive indication this is the AMF paging
+    /// indication of TS 24.501 §5.3.1.4, and it enters 5GMM-IDLE on it (#739).
     Paging {
         /// The matched 5G-S-TMSI(s), each 48 bits in the TS 23.003 §2.10.1
         /// order: AMF Set ID (10 bits) + AMF Pointer (6 bits) packed into two

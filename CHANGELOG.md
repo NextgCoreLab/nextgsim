@@ -44,6 +44,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   those sessions in the Service Request's Uplink data status as active before the fallback. A
   failed resume enters CM-IDLE and sends a Service Request for held uplink, or else a mobility
   registration update. #726
+- nr-ue tells RAN paging from CN paging in RRC_INACTIVE (TS 38.331 §5.3.2.3). A Paging record
+  that names the UE's fullI-RNTI resumes the connection (mt-Access), as any page did before. A
+  record that names its 5G-S-TMSI is CN paging: the UE discards its RRC_INACTIVE context, goes to
+  RRC_IDLE and passes the page to the NAS. The NAS enters CM-IDLE and answers with a Service
+  Request for mobile terminated services (TS 24.501 §5.3.1.4), whose Uplink data status names any
+  uplink held meanwhile. nr-gnb pages only by the 5G-S-TMSI (on the AMF's Paging), so it never
+  sends RAN paging. #739
 
 ### Fixed
 - With `sdap-dataplane`, bit 8 of the downlink SDAP header is RDI (TS 37.324 §6.2.2.2), not D/C.

@@ -87,7 +87,7 @@ use nextgsim_rrc::procedures::meas_config::read_a3_meas_configs;
 // The sidelink resource request and the grant it is answered with (issue #141).
 use nextgsim_rrc::procedures::ntn_timing::NtnServingCellConfig;
 use nextgsim_rrc::procedures::paging::{
-    decode_paging, PagedUeIdentity, FIVE_G_S_TMSI_LEN, MAX_PAGE_RECORDS,
+    decode_paging, PagedUeIdentity, FIVE_G_S_TMSI_LEN, I_RNTI_LEN, MAX_PAGE_RECORDS,
 };
 use nextgsim_rrc::procedures::paging_occasion::{
     paging_occasion, ue_id_from_s_tmsi, PagingCycleConfig, PagingOccasion,
@@ -154,6 +154,13 @@ const PAGING_OCCASION_TOLERANCE_DIVISOR: u16 = 8;
 /// non-zero value is used; it only feeds the re-establishment MAC and is never
 /// signalled on the wire.
 const AS_SECURITY_C_RNTI: u16 = 0x4601;
+
+/// The 40-bit fullI-RNTI as the five octets a PCCH `PagingRecord` carries it in
+/// (TS 38.331 `I-RNTI-Value`, most significant bit first), for RAN paging (#739).
+fn i_rnti_octets(full_i_rnti: u64) -> [u8; I_RNTI_LEN] {
+    let be = full_i_rnti.to_be_bytes();
+    [be[3], be[4], be[5], be[6], be[7]]
+}
 
 /// Map the UE's own [`ResumeCause`] onto the ASN.1 `ResumeCause` the wire carries.
 ///
@@ -3003,33 +3010,42 @@ impl RrcTask {
             }
         };
 
-        let Some(own_s_tmsi) = self.paging_s_tmsi else {
-            debug!(
-                "PCCH Paging with {} record(s) ignored: UE has no 5G-S-TMSI yet",
-                records.len()
-            );
-            return;
+        // TS 38.331 §5.3.2.3 (#739): in RRC_INACTIVE a record naming the stored
+        // fullI-RNTI is RAN paging, checked first; a record naming the identity the
+        // upper layers allocated (the 5G-S-TMSI) is CN paging. In RRC_IDLE there is
+        // no I-RNTI, so only CN paging can match.
+        let own_i_rnti = match (state, self.inactive.as_ref()) {
+            (RrcState::Inactive, Some(ctx)) => Some(i_rnti_octets(ctx.full_i_rnti())),
+            _ => None,
+        };
+        let ran_paged = own_i_rnti.is_some_and(|own| {
+            records
+                .iter()
+                .any(|record| record.ue_identity == PagedUeIdentity::FullIRnti(own))
+        });
+        let cn_matched: Vec<[u8; FIVE_G_S_TMSI_LEN]> = match self.paging_s_tmsi {
+            Some(own) => records
+                .iter()
+                .filter_map(|record| match record.ue_identity {
+                    PagedUeIdentity::FiveGSTmsi(s_tmsi) if s_tmsi == own => Some(s_tmsi),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
         };
 
-        let matched: Vec<[u8; FIVE_G_S_TMSI_LEN]> = records
-            .iter()
-            .filter_map(|record| match record.ue_identity {
-                PagedUeIdentity::FiveGSTmsi(s_tmsi) if s_tmsi == own_s_tmsi => Some(s_tmsi),
-                // A full I-RNTI is RAN paging (TS 38.331 §5.3.2.3) of a UE in
-                // RRC_INACTIVE, by the identity its suspendConfig assigned. This UE
-                // does reach RRC_INACTIVE and holds that identity (`inactive`,
-                // #38), but RAN paging is not implemented: no gNB here sends an
-                // I-RNTI record, and this UE does not match one. It is answered
-                // only when paged by its 5G-S-TMSI (CN paging).
-                _ => None,
-            })
-            .collect();
-
-        if matched.is_empty() {
-            debug!(
-                "PCCH Paging from cell {cell_id}: none of {} record(s) match this UE",
-                records.len().min(MAX_PAGE_RECORDS)
-            );
+        if !ran_paged && cn_matched.is_empty() {
+            if self.paging_s_tmsi.is_none() && own_i_rnti.is_none() {
+                debug!(
+                    "PCCH Paging with {} record(s) ignored: UE has no 5G-S-TMSI yet",
+                    records.len()
+                );
+            } else {
+                debug!(
+                    "PCCH Paging from cell {cell_id}: none of {} record(s) match this UE",
+                    records.len().min(MAX_PAGE_RECORDS)
+                );
+            }
             return;
         }
 
@@ -3037,7 +3053,8 @@ impl RrcTask {
         // record addressed to this UE arriving outside its own occasion did not
         // come from a conformant network and is not acted on (issue #99). Before
         // this the UE accepted a matching record whenever it arrived, so the
-        // occasion could not be got wrong.
+        // occasion could not be got wrong. RAN paging uses the same occasion: its
+        // UE_ID is the 5G-S-TMSI's too (§7.1).
         if !self.is_own_paging_occasion() {
             let occasion = self.paging_occasion();
             debug!(
@@ -3050,30 +3067,82 @@ impl RrcTask {
             return;
         }
 
+        if ran_paged {
+            // RAN paging: the network holds this UE's context and pages it by the
+            // I-RNTI its suspendConfig assigned. The UE resumes with mt-Access
+            // (§5.3.13.2, #38); nothing is forwarded to the NAS, which sees the
+            // resume itself (TS 24.501 §5.3.1.4).
+            info!(
+                "RAN paging by cell {cell_id}: I-RNTI {:#x}, resuming (TS 38.331 §5.3.2.3)",
+                self.inactive
+                    .as_ref()
+                    .map_or(0, InactiveContext::full_i_rnti)
+            );
+            self.initiate_resume(ResumeCause::MtAccess).await;
+            return;
+        }
+
         info!(
             "Paged by cell {cell_id} in {state}: 5G-S-TMSI {:02x?}",
-            own_s_tmsi
+            cn_matched[0]
         );
 
         if let Err(e) = self
             .task_base
             .nas_tx
             .send(NasMessage::Paging {
-                paging_s_tmsi: matched,
+                paging_s_tmsi: cn_matched,
             })
             .await
         {
             error!("Failed to deliver paging indication to NAS: {}", e);
         }
 
-        // MT trigger for a resume (TS 38.331 §5.3.13.2, issue #38). A paged UE in
-        // RRC_INACTIVE resumes on its own rather than waiting for NAS to ask for a
-        // service request: RRC_INACTIVE exists so that answering a page is a resume and
-        // not a fresh establishment, and NAS is told either way so it can carry on with
-        // whatever the page was for.
+        // CN paging of a UE in RRC_INACTIVE (§5.3.2.3, #739): the core network,
+        // not the RAN, is looking for it, so the UE goes to RRC_IDLE (§5.3.11,
+        // release cause 'other') and the NAS answers from 5GMM-IDLE with a
+        // SERVICE REQUEST (TS 24.501 §5.3.1.4). Before #739 the UE resumed here,
+        // so this path was never exercised.
         if state == RrcState::Inactive {
-            self.initiate_resume(ResumeCause::MtAccess).await;
+            self.leave_rrc_inactive_on_cn_paging().await;
         }
+    }
+
+    /// The actions upon going to RRC_IDLE from RRC_INACTIVE on CN paging
+    /// (TS 38.331 §5.3.11, release cause 'other', #739).
+    ///
+    /// The UE Inactive AS context goes, with its I-RNTI, its `t380` and its keys;
+    /// so does a resume in progress, whose T319 stops (§5.3.11 stops every timer
+    /// but a listed few), and the NAS message it carried. The gNB learns the
+    /// I-RNTI is abandoned when the SERVICE REQUEST sets up a new connection
+    /// (TS 38.300 §9.2.2.2).
+    ///
+    /// The NAS is not sent a separate release indication: the paging indication
+    /// sent just before is, for a NAS in 5GMM-CONNECTED mode with RRC inactive
+    /// indication, the AMF paging indication that moves it to 5GMM-IDLE (TS
+    /// 24.501 §5.3.1.4). A release indication arriving after it would abort the
+    /// SERVICE REQUEST the NAS has already started in answer (#316).
+    async fn leave_rrc_inactive_on_cn_paging(&mut self) {
+        if self.resume_proc.is_in_progress() {
+            info!("CN paging while a resume is in progress: the resume is abandoned");
+        }
+        self.resume_proc.reset();
+        self.inactive = None;
+        self.suspended_in_cell_identity = None;
+        self.as_security = None;
+        self.inactive_as_security = None;
+        self.initial_nas_pdu = None;
+        if let Err(e) = self.state_machine.on_rrc_release() {
+            warn!("Could not leave RRC_INACTIVE for RRC_IDLE on CN paging: {e}");
+            return;
+        }
+        // §5.3.11: the radio bearers the suspension kept for the resume are
+        // released, as on a release from RRC_CONNECTED (#315, #285).
+        self.send_rls(RlsMessage::ReleaseDrbs).await;
+        self.keyed_drbs.clear();
+        self.drb_sessions.clear();
+        self.srb1_pdcp = None;
+        info!("CN paging in RRC_INACTIVE: UE Inactive AS context discarded, RRC_IDLE (TS 38.331 §5.3.11)");
     }
 
     /// Handle DL-CCCH message (RRC Setup, RRC Reject)
@@ -3337,6 +3406,14 @@ impl RrcTask {
             "Received RRCResume from cell {} (tid {})",
             cell_id, resume.rrc_transaction_id
         );
+        // An RRCResume answers an RRCResumeRequest (§5.3.13.4). With none waiting
+        // (a resume CN paging abandoned, #739, or one T319 already failed) it is
+        // stale: acting on it would take the NAS message of the connection being
+        // set up meanwhile and report a failure that aborts its procedure.
+        if !self.resume_proc.is_in_progress() {
+            warn!("RRCResume with no resume in progress: ignored");
+            return;
+        }
 
         // The NAS that TRIGGERED the resume rides the Complete (TS 38.331
         // §5.3.13.4). `initiate_resume` stores it in `initial_nas_pdu` precisely so
@@ -7659,13 +7736,15 @@ mod tests {
         });
     }
 
-    /// A page received in RRC_INACTIVE resumes with `mt-Access`, which is what
-    /// RRC_INACTIVE exists for: answering a page is a resume, not a fresh setup.
+    /// RAN paging, a record naming the stored fullI-RNTI, in RRC_INACTIVE resumes
+    /// with `mt-Access` (TS 38.331 §5.3.2.3), which is what RRC_INACTIVE exists
+    /// for: answering a RAN page is a resume, not a fresh setup. Before #739 a page
+    /// by the 5G-S-TMSI resumed the same way; that is CN paging now (below).
     #[test]
-    fn a_page_in_rrc_inactive_emits_a_resume_request_with_mt_access() {
+    fn a_ran_page_in_rrc_inactive_emits_a_resume_request_with_mt_access() {
         use nextgsim_rrc::procedures::rrc_resume::{decode_rrc_resume_request1, ResumeCauseValue};
         let config = test_config();
-        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
             UeTaskBase::new(config.clone(), 32);
         let mut task = RrcTask::new(task_base);
         run_async(async {
@@ -7683,7 +7762,8 @@ mod tests {
             task.pin_sfn(PINNED_SFN);
             let s_tmsi = s_tmsi_paged_in_the_pinned_frame(&config);
             task.set_paging_identity(Some(s_tmsi));
-            task.handle_downlink_rrc(1, RrcChannel::Pcch, pcch_paging(&[s_tmsi]))
+            let i_rnti = own_i_rnti(&task);
+            task.handle_downlink_rrc(1, RrcChannel::Pcch, pcch_paging_of(&[i_rnti]))
                 .await;
 
             let (channel, pdu) = next_uplink_rrc(&mut rls_rx);
@@ -7694,6 +7774,153 @@ mod tests {
                     .resume_cause,
                 ResumeCauseValue::MtAccess
             );
+            assert!(
+                try_take_paging(&mut nas_rx).is_none(),
+                "RAN paging is not forwarded to the NAS"
+            );
+        });
+    }
+
+    /// **#739**, the issue's case. CN paging, a record naming the 5G-S-TMSI, of a
+    /// UE in RRC_INACTIVE (TS 38.331 §5.3.2.3): the ue-Identity is forwarded to
+    /// the NAS and the UE goes to RRC_IDLE (§5.3.11). It sends no resume
+    /// request, keeps no UE Inactive AS context, and sends the NAS no release
+    /// indication after the paging one, which would abort the SERVICE REQUEST
+    /// that answers it.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-739): with the resume on CN paging
+    /// restored (before #739), this fails at "no RRCResumeRequest1".
+    #[test]
+    fn a_cn_page_in_rrc_inactive_goes_to_rrc_idle_and_tells_the_nas_739() {
+        let config = test_config();
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(config.clone(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+                .await;
+            assert_eq!(
+                task.state_machine.state(),
+                RrcState::Inactive,
+                "precondition"
+            );
+            while rls_rx.try_recv().is_ok() {}
+            while nas_rx.try_recv().is_ok() {}
+
+            task.pin_sfn(PINNED_SFN);
+            let s_tmsi = s_tmsi_paged_in_the_pinned_frame(&config);
+            task.set_paging_identity(Some(s_tmsi));
+            // A foreign I-RNTI beside it changes nothing: it is not this UE's.
+            let foreign = PagedUeIdentity::FullIRnti([0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+            assert_ne!(foreign, own_i_rnti(&task), "precondition: foreign");
+            task.handle_downlink_rrc(
+                1,
+                RrcChannel::Pcch,
+                pcch_paging_of(&[foreign, PagedUeIdentity::FiveGSTmsi(s_tmsi)]),
+            )
+            .await;
+
+            let to_rls = rls_messages_739(&mut rls_rx);
+            assert!(!to_rls.contains(&"ul-ccch1"), "no RRCResumeRequest1");
+            assert!(
+                to_rls.contains(&"release-drbs"),
+                "the bearers kept for the resume are released (§5.3.11)"
+            );
+            assert_eq!(task.state_machine.state(), RrcState::Idle, "RRC_IDLE");
+            assert!(
+                task.inactive.is_none(),
+                "the UE Inactive AS context is discarded"
+            );
+            assert!(task.inactive_as_security.is_none() && task.as_security.is_none());
+            let to_nas = nas_messages_739(&mut nas_rx);
+            assert_eq!(
+                to_nas,
+                vec!["paging"],
+                "the paging indication, and nothing after it"
+            );
+        });
+    }
+
+    /// **#739**: a CN page that arrives while a resume is in progress (T319
+    /// running) still goes to RRC_IDLE: the resume, and the NAS message it was
+    /// carrying, are abandoned, and T319 can no longer expire into a failure
+    /// report. A record naming both the I-RNTI and the 5G-S-TMSI is RAN paging,
+    /// checked first (§5.3.2.3), so it resumes.
+    #[test]
+    fn a_cn_page_abandons_a_resume_in_progress_and_ran_paging_wins_739() {
+        use nextgsim_rrc::procedures::rrc_resume::{encode_rrc_resume, fresh_rrc_resume_params};
+        let config = test_config();
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(config.clone(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+                .await;
+            task.pin_sfn(PINNED_SFN);
+            let s_tmsi = s_tmsi_paged_in_the_pinned_frame(&config);
+            task.set_paging_identity(Some(s_tmsi));
+
+            // Both identities in one Paging: RAN paging, a resume.
+            let i_rnti = own_i_rnti(&task);
+            while rls_rx.try_recv().is_ok() {}
+            while nas_rx.try_recv().is_ok() {}
+            task.handle_downlink_rrc(
+                1,
+                RrcChannel::Pcch,
+                pcch_paging_of(&[PagedUeIdentity::FiveGSTmsi(s_tmsi), i_rnti]),
+            )
+            .await;
+            let (channel, _) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(
+                channel,
+                RrcChannel::UlCcch1,
+                "the fullI-RNTI is checked first"
+            );
+            assert!(try_take_paging(&mut nas_rx).is_none());
+            assert!(
+                task.resume_proc.is_in_progress(),
+                "precondition: T319 running"
+            );
+
+            // Then CN paging while that resume is in progress.
+            task.handle_downlink_rrc(1, RrcChannel::Pcch, pcch_paging(&[s_tmsi]))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
+            assert!(
+                !task.resume_proc.is_in_progress(),
+                "the resume is abandoned"
+            );
+            assert!(task.initial_nas_pdu.is_none());
+            assert_eq!(nas_messages_739(&mut nas_rx), vec!["paging"]);
+            task.resume_proc.expire_t319_for_test();
+            task.check_guard_timers().await;
+            assert!(
+                nas_messages_739(&mut nas_rx).is_empty(),
+                "no T319 expiry, so no failure report to the NAS"
+            );
+
+            // The NAS's SERVICE REQUEST sets up a new connection; the gNB's late
+            // RRCResume for the abandoned request is stale and changes nothing.
+            let service_request = OctetString::from_slice(&[0x7E, 0x00, 0x4C, 0x21]);
+            task.handle_uplink_nas_delivery(3, service_request.clone())
+                .await;
+            assert_eq!(task.initial_nas_pdu, Some(service_request.clone()));
+            let resume = encode_rrc_resume(&fresh_rrc_resume_params(0, None).expect("params"))
+                .expect("encode");
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&resume))
+                .await;
+            assert!(
+                nas_messages_739(&mut nas_rx).is_empty(),
+                "a stale RRCResume reports no failure to the NAS"
+            );
+            assert_eq!(
+                task.initial_nas_pdu,
+                Some(service_request),
+                "nor takes the SERVICE REQUEST the new connection carries"
+            );
+            assert_ne!(task.state_machine.state(), RrcState::Connected);
         });
     }
 
@@ -11567,6 +11794,72 @@ mod tests {
         OctetString::from_slice(&encode_paging(&records).expect("encode PCCH Paging"))
     }
 
+    /// The NAS indications RRC sent, in order, by name (#739).
+    fn nas_messages_739(rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let TaskMessage::Message(msg) = msg {
+                out.push(match msg {
+                    NasMessage::Paging { .. } => "paging",
+                    NasMessage::RrcConnectionRelease => "release",
+                    NasMessage::RrcEstablishmentFailure => "establishment-failure",
+                    NasMessage::RrcConnectionResumed => "resumed",
+                    _ => "other",
+                });
+            }
+        }
+        out
+    }
+
+    /// What RRC sent RLS, in order, by name (#739).
+    fn rls_messages_739(rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            out.push(match msg {
+                TaskMessage::Message(RlsMessage::RrcPduDelivery {
+                    channel: RrcChannel::UlCcch1,
+                    ..
+                }) => "ul-ccch1",
+                TaskMessage::Message(RlsMessage::RrcPduDelivery { .. }) => "ul-other",
+                TaskMessage::Message(RlsMessage::ReleaseDrbs) => "release-drbs",
+                _ => "other",
+            });
+        }
+        out
+    }
+
+    /// A PCCH Paging whose records name `identities`, 5G-S-TMSIs or fullI-RNTIs
+    /// (#739).
+    fn pcch_paging_of(identities: &[PagedUeIdentity]) -> OctetString {
+        let records: Vec<PagingRecordParams> = identities
+            .iter()
+            .map(|ue_identity| PagingRecordParams {
+                ue_identity: *ue_identity,
+                non_3gpp_access: false,
+            })
+            .collect();
+        OctetString::from_slice(&encode_paging(&records).expect("encode PCCH Paging"))
+    }
+
+    /// **#739**: the fullI-RNTI's five octets are its 40 bits, most significant
+    /// first, as `I-RNTI-Value` carries them; the top 24 bits of the `u64` are
+    /// not part of it.
+    #[test]
+    fn the_full_i_rnti_is_paged_as_its_40_bits_739() {
+        assert_eq!(
+            i_rnti_octets(0xAB01_2345_6789),
+            [0x01, 0x23, 0x45, 0x67, 0x89]
+        );
+        assert_eq!(i_rnti_octets(1), [0, 0, 0, 0, 1]);
+    }
+
+    /// The fullI-RNTI the stored suspendConfig assigned, as a paging identity.
+    fn own_i_rnti(task: &RrcTask) -> PagedUeIdentity {
+        PagedUeIdentity::FullIRnti(i_rnti_octets(
+            task.inactive.as_ref().expect("suspended").full_i_rnti(),
+        ))
+    }
+
     /// Pops the next paging indication the RRC layer handed to NAS.
     fn try_take_paging(
         nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
@@ -12259,10 +12552,12 @@ mod tests {
         });
     }
 
-    /// **#518 review, MINOR 2**, #514 in RRC_INACTIVE: a suspended UE answers a page
-    /// with a resume (TS 38.331 §5.3.13.2), so a neighbour's page acted on would send
-    /// an `RRCResumeRequest1` towards a cell the UE does not camp on. It must send
-    /// nothing; the camped cell's identical page must resume with `mt-Access`.
+    /// **#518 review, MINOR 2**, #514 in RRC_INACTIVE: a suspended UE answers a RAN
+    /// page with a resume (TS 38.331 §5.3.13.2), so a neighbour's page acted on would
+    /// send an `RRCResumeRequest1` towards a cell the UE does not camp on. It must send
+    /// nothing; the camped cell's identical page must resume with `mt-Access`. The page
+    /// names the fullI-RNTI: since #739 a 5G-S-TMSI page is CN paging, answered from
+    /// RRC_IDLE.
     #[test]
     fn a_neighbours_page_to_an_inactive_ue_sends_no_resume_request() {
         use nextgsim_rrc::procedures::rrc_resume::{decode_rrc_resume_request1, ResumeCauseValue};
@@ -12298,7 +12593,8 @@ mod tests {
 
             task.pin_sfn(PINNED_SFN);
             task.set_paging_identity(Some(own));
-            task.handle_downlink_rrc(NEIGHBOUR_CELL, RrcChannel::Pcch, pcch_paging(&[own]))
+            let i_rnti = own_i_rnti(&task);
+            task.handle_downlink_rrc(NEIGHBOUR_CELL, RrcChannel::Pcch, pcch_paging_of(&[i_rnti]))
                 .await;
             assert!(
                 next_uplink_rrc_opt(&mut rls_rx).is_none(),
@@ -12309,7 +12605,7 @@ mod tests {
             assert_eq!(task.state_machine.state(), RrcState::Inactive);
 
             // POSITIVE CONTROL: the camped cell's identical page resumes.
-            task.handle_downlink_rrc(PAGING_CELL, RrcChannel::Pcch, pcch_paging(&[own]))
+            task.handle_downlink_rrc(PAGING_CELL, RrcChannel::Pcch, pcch_paging_of(&[i_rnti]))
                 .await;
             let (channel, pdu) = next_uplink_rrc(&mut rls_rx);
             assert_eq!(channel, RrcChannel::UlCcch1);

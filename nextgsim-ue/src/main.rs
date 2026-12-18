@@ -468,7 +468,6 @@ impl UeApp {
         tun_tx: tokio::sync::mpsc::Sender<TunMessage>,
         up_ready_tx: watch::Sender<u16>,
     ) {
-        use nextgsim_nas::ies::ie1::ServiceType;
         use nextgsim_nas::ies::RegistrationType;
         use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
         use nextgsim_ue::nas::sm::{SmOrchestrator, SmSessionParams};
@@ -904,26 +903,22 @@ impl UeApp {
                                 paging_s_tmsi
                             );
 
-                            // If registered and CM-IDLE, run the service request
-                            // procedure (the 5G-S-TMSI is derived from the
-                            // stored 5G-GUTI by the orchestrator)
-                            if orch.state().is_registered() && orch.state().is_idle() {
-                                let outs = orch.start_service_request(
-                                    ServiceType::MobileTerminatedServices,
-                                    None,
-                                );
-                                process_mm_outputs(
-                                    outs,
-                                    &mut orch,
-                                    &mut sm_orch,
-                                    &sm_session_params,
-                                    &mut plmn_selector,
-                                    &task_base,
-                                    &tun_tx,
-                                    &mut pdu_counter,
-                                )
-                                .await;
-                            }
+                            // A registered UE in 5GMM-IDLE answers with a
+                            // SERVICE REQUEST; in RRC inactive indication the
+                            // paging moves it to 5GMM-IDLE first (TS 24.501
+                            // §5.3.1.4, #739).
+                            let outs = orch.on_paging();
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
                         }
                         NasMessage::ActiveCellChanged {
                             previous_tai,
