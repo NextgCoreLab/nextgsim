@@ -12,6 +12,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- The UE's `sim_truth_log: <path>` (off by default) writes its simulated ground truth for the
+  sensing story: one JSON line per heartbeat round, `{"t_ms":<Unix-epoch ms>,"x":..,"y":..,"z":..}`,
+  with the position that round's heartbeats carry and no UE identity. The file is mode 0600 and
+  writing stops at 10 MB. The UE refuses it for a run of more than one UE instance. Part of #469
 - nextgsim-pdcp implements the Rel-18 PDCP SN gap report (TS 38.323 §5.16, §6.2.3.5). A PDCP
   entity configured with `sn-GapReport` reports SDUs it discards (§5.3) while a later SDU is still
   held. The report goes out ahead of that later SDU. A receiving entity acts on any SN gap report it
