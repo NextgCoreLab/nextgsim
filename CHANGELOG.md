@@ -54,6 +54,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   those sessions in the Service Request's Uplink data status as active before the fallback. A
   failed resume enters CM-IDLE and sends a Service Request for held uplink, or else a mobility
   registration update. #726
+- nr-ue answers an RRCReject of a resume per TS 38.331 §5.3.15.2: T319 stops, the UE stays in
+  RRC_INACTIVE, and T302 starts with the reject's `waitTime`. For a resume the NAS asked for, the
+  NAS is told access is barred and stays in 5GMM-CONNECTED mode with RRC inactive indication
+  (TS 24.501 §5.3.1.4 a)) instead of entering CM-IDLE. While T302 runs, resumes the NAS asks for are
+  barred; its expiry alleviates the barring and the held uplink asks again. #738
 
 ### Fixed
 - With `sdap-dataplane`, bit 8 of the downlink SDAP header is RDI (TS 37.324 §6.2.2.2), not D/C.

@@ -897,6 +897,38 @@ impl UeApp {
                             )
                             .await;
                         }
+                        NasMessage::RrcResumeFailure { access_barred } => {
+                            warn!("RRC resume failure (access barred: {access_barred})");
+                            // TS 24.501 §5.3.1.4 a) (#738): with access barring
+                            // the UE stays in RRC inactive indication.
+                            let outs = orch.on_rrc_resume_failure(access_barred);
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
+                        }
+                        NasMessage::AccessBarringAlleviated => {
+                            // TS 38.331 §5.3.14.4 (#738): the held uplink asks again.
+                            let outs = orch.on_access_barring_alleviated();
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
+                        }
                         NasMessage::Paging { paging_s_tmsi } => {
                             info!(
                                 "Paging received for {} of this UE's identities: {:02x?}",

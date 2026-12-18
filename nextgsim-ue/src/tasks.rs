@@ -361,6 +361,20 @@ pub enum NasMessage {
     RrcConnectionResumed,
     /// RRC establishment failure (from RRC)
     RrcEstablishmentFailure,
+    /// The resumption of the RRC connection the NAS asked for failed and the UE
+    /// stays in RRC_INACTIVE (from RRC, TS 38.331 §5.3.15.2: an RRCReject, or a
+    /// resume refused while T302 runs). `access_barred`: the lower layers indicate
+    /// that access barring is applicable for all access categories except '0'
+    /// and '2', so the NAS stays in 5GMM-CONNECTED mode with RRC inactive
+    /// indication (TS 24.501 §5.3.1.4 a), nextgsim#738).
+    RrcResumeFailure {
+        /// Access barring is applicable for all access categories except '0'
+        /// and '2'.
+        access_barred: bool,
+    },
+    /// The barring RRC indicated to the NAS is alleviated: T302 expired or was
+    /// stopped (from RRC, TS 38.331 §5.3.14.4, nextgsim#738).
+    AccessBarringAlleviated,
     /// Radio link failure (from RRC)
     RadioLinkFailure,
     /// The user-plane resources of one PDU session were established or released
