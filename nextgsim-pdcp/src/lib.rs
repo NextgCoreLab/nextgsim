@@ -18,6 +18,11 @@
 //!   `discardTimerForLowImportance` for SDUs of low-importance PDU Sets while the
 //!   MAC has it activated, and `pdu-SetDiscard`'s whole-set discard. Off until
 //!   [`Pdcp::configure_psi_discard`] configures it; see [`psi_discard`].
+//! - **PDCP SN gap report** (Rel-18, §5.16, §6.2.3.5): with
+//!   [`PdcpConfig::sn_gap_report`], an SDU discarded per §5.3 while a later one
+//!   is still held is reported to the peer, which delivers past it instead of
+//!   waiting for `t-Reordering`. Receiving a report needs no configuration
+//!   (§5.16.2). See [`sn_gap_report`].
 //!
 //! ## What is deliberately not
 //!
@@ -51,6 +56,7 @@ pub mod lte_drb;
 pub mod lte_srb;
 pub mod psi_discard;
 pub mod sdap;
+pub mod sn_gap_report;
 pub mod srb_security;
 pub mod up_security;
 pub use lte_drb::{LteDrbPdcp, LteDrbPdcpError};
@@ -60,6 +66,7 @@ pub use psi_discard::{
     DISCARD_TIMER_FOR_LOW_IMPORTANCE_MS, PDU_SET_TABLE_CAPACITY,
 };
 pub use sdap::{SdapError, SdapHeader, SDAP_HEADER_LEN};
+pub use sn_gap_report::{SnGapReport, SnGapReportError};
 pub use srb_security::{SrbSecurity, SrbSecurityError, MAC_I_LEN};
 pub use up_security::{UpSecurity, UpSecurityError, DIRECTION_DOWNLINK, DIRECTION_UPLINK};
 
@@ -111,7 +118,8 @@ impl PdcpSnSize {
 pub enum PdcpReceiveError {
     /// The PDU is shorter than its own header, so it carries no SN.
     Truncated,
-    /// The D/C bit says this is a control PDU; this entity handles data PDUs.
+    /// The D/C bit says this is a control PDU of a type this entity does not
+    /// handle. An SN gap report (§5.16.2) is handled, not reported here.
     ///
     /// Not an error the peer made: PDCP control PDUs (status report, EHC feedback)
     /// are legitimate and simply have no place on this path yet.
@@ -151,6 +159,11 @@ pub struct PdcpConfig {
     /// reordering: a gap then waits indefinitely, which is what an unconfigured
     /// `t-Reordering` means.
     pub t_reordering_ms: Option<u64>,
+    /// `sn-GapReport` (TS 38.331 `PDCP-Config`, Rel-18): send a PDCP SN gap
+    /// report when SDUs are discarded (TS 38.323 §5.16.1). Off by default, as
+    /// the field is absent unless the network configures it. A received report
+    /// is acted on whatever this says (§5.16.2 has no condition).
+    pub sn_gap_report: bool,
 }
 
 impl Default for PdcpConfig {
@@ -171,6 +184,7 @@ impl Default for PdcpConfig {
             // ~1 s defeats AM entirely. Found by an AM bearer test failing exactly
             // that way.
             t_reordering_ms: Some(1_000),
+            sn_gap_report: false,
         }
     }
 }
@@ -234,6 +248,10 @@ pub struct Pdcp {
     /// discard. An entity that submitted straight to RLC would have no window in
     /// which a discard could happen at all.
     tx_pending: Vec<PendingSdu>,
+    /// PDCP SN gap reports (§5.16.1) compiled but not yet taken for RLC. They
+    /// leave ahead of the data PDUs.
+    tx_control: Vec<Vec<u8>>,
+    sn_gap_reports_sent: u64,
 
     // -- receive state (§5.2.2) --
     /// COUNT of the next PDCP SDU expected to be received.
@@ -245,6 +263,12 @@ pub struct Pdcp {
     rx_reord: u32,
     /// Reception buffer, keyed by COUNT so iteration is in COUNT order.
     rx_buffer: BTreeMap<u32, Vec<u8>>,
+    /// COUNTs at or above `RX_DELIV` that a received SN gap report says the
+    /// peer discarded (§5.16.2). Delivery counts them as consecutive with the
+    /// stored SDUs (§5.2.2.1, §5.2.2.2); each is dropped once `RX_DELIV`
+    /// passes it.
+    rx_discarded: BTreeSet<u32>,
+    sn_gap_reports_received: u64,
     /// When `t-Reordering` was started, if it is running.
     t_reordering_started_ms: Option<u64>,
     /// Counters, so a caller can see what was dropped rather than inferring it
@@ -273,10 +297,14 @@ impl Pdcp {
             security: None,
             tx_next: 0,
             tx_pending: Vec::new(),
+            tx_control: Vec::new(),
+            sn_gap_reports_sent: 0,
             rx_next: 0,
             rx_deliv: 0,
             rx_reord: 0,
             rx_buffer: BTreeMap::new(),
+            rx_discarded: BTreeSet::new(),
+            sn_gap_reports_received: 0,
             t_reordering_started_ms: None,
             discarded_duplicates: 0,
             discarded_out_of_window: 0,
@@ -316,6 +344,12 @@ impl Pdcp {
     pub fn reestablish(&mut self) -> Vec<Vec<u8>> {
         let delivered: Vec<Vec<u8>> = std::mem::take(&mut self.rx_buffer).into_values().collect();
         self.tx_next = 0;
+        // An SN gap report not yet sent names COUNTs from before the
+        // re-establishment; the peer's restarted entity would read them as its
+        // new COUNTs and skip SDUs that are on their way (§5.16.1 NOTE 2 leaves
+        // re-sending to the UE). Likewise discards reported to this side.
+        self.tx_control.clear();
+        self.rx_discarded.clear();
         let mut pending = std::mem::take(&mut self.tx_pending);
         pending.sort_by_key(|p| p.count);
         for p in pending {
@@ -417,6 +451,16 @@ impl Pdcp {
     /// How many SDUs are held on the transmit side, not yet taken for RLC.
     pub fn pending_len(&self) -> usize {
         self.tx_pending.len()
+    }
+
+    /// How many PDCP SN gap reports this entity compiled (§5.16.1).
+    pub fn sn_gap_reports_sent(&self) -> u64 {
+        self.sn_gap_reports_sent
+    }
+
+    /// How many PDCP SN gap reports this entity received (§5.16.2).
+    pub fn sn_gap_reports_received(&self) -> u64 {
+        self.sn_gap_reports_received
     }
 
     // ========================================================================
@@ -656,14 +700,18 @@ impl Pdcp {
 
     /// Take the PDUs ready for RLC, discarding any whose `discardTimer` expired.
     ///
-    /// Returns them in COUNT order. Expiry is evaluated here rather than on a
-    /// separate tick so a discard cannot be missed by a caller that only ever
-    /// drains.
+    /// Returns them in COUNT order, after any PDCP SN gap report (§5.16.1) the
+    /// discards triggered: the report goes first, so the peer knows not to wait
+    /// for the discarded COUNTs by the time the later ones arrive. Expiry is
+    /// evaluated here rather than on a separate tick so a discard cannot be
+    /// missed by a caller that only ever drains.
     pub fn take_transmittable(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
         self.discard_expired(now_ms);
         let mut ready: Vec<PendingSdu> = std::mem::take(&mut self.tx_pending);
         ready.sort_by_key(|pending| pending.count);
-        ready.into_iter().map(|pending| pending.pdu).collect()
+        let mut pdus = std::mem::take(&mut self.tx_control);
+        pdus.extend(ready.into_iter().map(|pending| pending.pdu));
+        pdus
     }
 
     /// Take, in the order received (COUNT order), the whole PDUs that fit in
@@ -672,21 +720,32 @@ impl Pdcp {
     /// standing in for an uplink grant at the PDCP/RLC boundary. A PDU is never
     /// split, and the drain stops at the first PDU that does not fit, so a budget
     /// smaller than the next PDU takes nothing.
+    ///
+    /// PDCP SN gap reports (§5.16.1) go first and count against the budget, as
+    /// in [`Self::take_transmittable`]: a data PDU never overtakes a report.
     pub fn take_transmittable_within(&mut self, now_ms: u64, max_bytes: usize) -> Vec<Vec<u8>> {
         self.discard_expired(now_ms);
+        // One running total for the reports and the data: once a PDU does not
+        // fit, the total is past the budget and nothing after it fits either,
+        // so a data PDU never overtakes a report.
         let mut used = 0usize;
-        let fits = self
+        let mut fits_in_budget = |len: usize| {
+            used += len;
+            used <= max_bytes
+        };
+        let control = self
+            .tx_control
+            .iter()
+            .take_while(|pdu| fits_in_budget(pdu.len()))
+            .count();
+        let data = self
             .tx_pending
             .iter()
-            .take_while(|pending| {
-                used += pending.pdu.len();
-                used <= max_bytes
-            })
+            .take_while(|pending| fits_in_budget(pending.pdu.len()))
             .count();
-        self.tx_pending
-            .drain(..fits)
-            .map(|pending| pending.pdu)
-            .collect()
+        let mut pdus: Vec<Vec<u8>> = self.tx_control.drain(..control).collect();
+        pdus.extend(self.tx_pending.drain(..data).map(|pending| pending.pdu));
+        pdus
     }
 
     /// Drop every pending SDU whose `discardTimer` or
@@ -746,6 +805,7 @@ impl Pdcp {
             return discarded;
         }
         self.discarded_on_expiry += discarded.len() as u64;
+        self.trigger_sn_gap_report(&discarded);
         match self.config.discard_timer_ms {
             Some(timer_ms) if !low_timer_expired && sets.is_empty() => {
                 debug!(
@@ -759,6 +819,39 @@ impl Pdcp {
             ),
         }
         discarded
+    }
+
+    /// Trigger and compile a PDCP SN gap report for SDUs just discarded per
+    /// §5.3 (§5.16.1), when `sn-GapReport` is configured.
+    ///
+    /// §5.16.1 triggers one when "there is at least one stored PDCP SDU(s) which
+    /// is associated with a COUNT value larger than the COUNT value associated
+    /// to the discarded PDCP SDU(s)": a later SDU the receiver would otherwise
+    /// hold behind the gap. Its third condition, that the discarded SDUs "have
+    /// not been submitted by any RLC entity to lower layers", always holds here:
+    /// a pending SDU has not even reached RLC. One report per discard (NOTE 1
+    /// leaves the frequency to the UE).
+    fn trigger_sn_gap_report(&mut self, discarded: &[u32]) {
+        if !self.config.sn_gap_report {
+            return;
+        }
+        let Some(&first) = discarded.iter().min() else {
+            return;
+        };
+        if !self.tx_pending.iter().any(|pending| pending.count > first) {
+            trace!("PDCP TX: COUNT(s) {discarded:?} discarded with no later SDU held, no SN gap report");
+            return;
+        }
+        let Some(report) = SnGapReport::compile(discarded) else {
+            return;
+        };
+        debug!(
+            "PDCP TX: SN gap report for COUNT(s) {discarded:?}: FDC {}, {}-octet Discard Bitmap",
+            report.fdc,
+            report.bitmap.len()
+        );
+        self.tx_control.push(report.encode());
+        self.sn_gap_reports_sent += 1;
     }
 
     /// Encode a data-PDU header (TS 38.323 §6.2.2.2 / §6.2.2.3).
@@ -810,16 +903,24 @@ impl Pdcp {
     /// possibly empty when the PDU filled no gap, and possibly several when it
     /// filled one.
     ///
+    /// A PDCP SN gap report (a control PDU, §6.2.3.5) is handled here too
+    /// (§5.16.2): the SDUs it releases are returned the same way.
+    ///
     /// # Errors
     /// Returns [`PdcpReceiveError`] when the PDU is not deliverable at all: it is
-    /// truncated, it is a control PDU, it is older than `RX_DELIV`, or it
-    /// duplicates one already received. Each is a *discard* in the spec's terms,
-    /// and each is reported rather than silently dropped so a caller can count it.
+    /// truncated, it is a control PDU other than an SN gap report, it is older
+    /// than `RX_DELIV`, or it duplicates one already received. Each is a
+    /// *discard* in the spec's terms, and each is reported rather than silently
+    /// dropped so a caller can count it.
     pub fn receive_pdu(
         &mut self,
         pdu: &[u8],
         now_ms: u64,
     ) -> Result<Vec<Vec<u8>>, PdcpReceiveError> {
+        if sn_gap_report::control_pdu_type(pdu) == Some(sn_gap_report::PDU_TYPE_SN_GAP_REPORT) {
+            let report = SnGapReport::decode(pdu).map_err(|_| PdcpReceiveError::Truncated)?;
+            return Ok(self.receive_sn_gap_report(&report, now_ms));
+        }
         let sn_size = self.config.sn_size;
         let rcvd_sn = Self::decode_header(sn_size, pdu)?;
         let rcvd_count = self.rcvd_count(rcvd_sn);
@@ -886,6 +987,56 @@ impl Pdcp {
         Ok(delivered)
     }
 
+    /// Act on a received PDCP SN gap report (§5.16.2); returns the SDUs it
+    /// releases, in COUNT order.
+    ///
+    /// Each reported COUNT is "considered as discarded", and only those from
+    /// `RX_DELIV` up to `RX_DELIV + Window_Size` are kept: one below `RX_DELIV`
+    /// is already behind delivery, and one past the window is no COUNT a data
+    /// PDU could arrive at (§5.2.2.1), so keeping it would only grow the set.
+    /// Then, if any remain, `RX_NEXT` moves past the last of them, and if
+    /// `RX_DELIV` is one of them, delivery runs on through the stored and the
+    /// discarded COUNTs to the first that is neither. `t-Reordering` is stopped
+    /// and restarted as after a data PDU.
+    fn receive_sn_gap_report(&mut self, report: &SnGapReport, now_ms: u64) -> Vec<Vec<u8>> {
+        self.sn_gap_reports_received += 1;
+        let window = self.config.sn_size.window_size();
+        let reported = report.discarded_counts();
+        let in_window: Vec<u32> = reported
+            .iter()
+            .copied()
+            .filter(|&count| count >= self.rx_deliv && count - self.rx_deliv < window)
+            .collect();
+        debug!(
+            "PDCP RX: SN gap report, FDC {}, {} COUNT(s) discarded, {} at or past RX_DELIV {} \
+             and in the window",
+            report.fdc,
+            reported.len(),
+            in_window.len(),
+            self.rx_deliv
+        );
+        // `in_window` is ascending, as `discarded_counts` is.
+        let Some(&largest) = in_window.last() else {
+            return Vec::new();
+        };
+        self.rx_discarded.extend(in_window);
+        if self.rx_next <= largest {
+            self.rx_next = largest.wrapping_add(1);
+        }
+        let mut delivered = Vec::new();
+        if self.rx_discarded.contains(&self.rx_deliv) {
+            delivered = self.drain_consecutive_from(self.rx_deliv);
+        }
+        if self.t_reordering_running() && self.rx_deliv >= self.rx_reord {
+            self.stop_t_reordering();
+        }
+        if !self.t_reordering_running() && self.rx_deliv < self.rx_next {
+            self.rx_reord = self.rx_next;
+            self.start_t_reordering(now_ms);
+        }
+        delivered
+    }
+
     /// Drive `t-Reordering` (§5.2.2.2).
     ///
     /// Returns the SDUs flushed by an expiry, empty when the timer is not running
@@ -915,6 +1066,8 @@ impl Pdcp {
                 delivered.push(sdu);
             }
         }
+        // Discarded COUNTs below RX_REORD are given up on with the rest.
+        self.rx_discarded = self.rx_discarded.split_off(&self.rx_reord);
         // RX_DELIV moves to the first COUNT at or after RX_REORD that is missing,
         // which `drain_consecutive_from` assigns -- it returns having set RX_DELIV
         // to the first COUNT it could not deliver, and that is exactly the spec's
@@ -939,11 +1092,22 @@ impl Pdcp {
 
     /// Deliver the consecutive run starting at `from`, advancing `RX_DELIV` to the
     /// first COUNT that is missing.
+    ///
+    /// "Consecutively associated COUNT value(s) include COUNT value(s) of both
+    /// the stored PDCP SDU(s) and PDCP SDU(s) which are considered as discarded
+    /// as specified in clause 5.16.2" (§5.2.2.1, §5.2.2.2, §5.16.2): a COUNT a
+    /// gap report named continues the run without delivering anything, and
+    /// `RX_DELIV` lands on the first COUNT neither stored nor discarded.
     fn drain_consecutive_from(&mut self, from: u32) -> Vec<Vec<u8>> {
         let mut delivered = Vec::new();
         let mut count = from;
-        while let Some(sdu) = self.rx_buffer.remove(&count) {
-            delivered.push(sdu);
+        loop {
+            let discarded = self.rx_discarded.remove(&count);
+            if let Some(sdu) = self.rx_buffer.remove(&count) {
+                delivered.push(sdu);
+            } else if !discarded {
+                break;
+            }
             count = count.wrapping_add(1);
         }
         self.rx_deliv = count;
@@ -1012,6 +1176,7 @@ impl Pdcp {
             );
         }
         self.rx_deliv = self.rx_next;
+        self.rx_discarded.clear();
         self.stop_t_reordering();
         delivered
     }
@@ -1029,6 +1194,7 @@ mod tests {
             sn_size: PdcpSnSize::Sn12,
             discard_timer_ms: Some(100),
             t_reordering_ms: Some(50),
+            sn_gap_report: false,
         })
     }
 

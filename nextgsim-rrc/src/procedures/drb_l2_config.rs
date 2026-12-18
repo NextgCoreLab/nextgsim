@@ -42,10 +42,11 @@ use crate::codec::generated::{
     LogicalChannelConfigUl_SpecificParametersPriority, PDCP_Config, PDCP_ConfigDrb,
     PDCP_ConfigDrbDiscardTimer, PDCP_ConfigDrbHeaderCompression,
     PDCP_ConfigDrbHeaderCompression_notUsed, PDCP_ConfigDrbIntegrityProtection,
-    PDCP_ConfigDrbPdcp_SN_SizeDL, PDCP_ConfigDrbPdcp_SN_SizeUL, PDCP_ConfigT_Reordering, PollByte,
-    PollPDU, RLC_Config, RLC_Config_am, RLC_Config_um_Bi_Directional, SN_FieldLengthAM,
-    SN_FieldLengthUM, T_PollRetransmit, T_Reassembly, T_StatusProhibit, UL_AM_RLCMaxRetxThreshold,
-    DL_AM_RLC, DL_UM_RLC, UL_AM_RLC, UL_UM_RLC,
+    PDCP_ConfigDrbPdcp_SN_SizeDL, PDCP_ConfigDrbPdcp_SN_SizeUL, PDCP_ConfigSn_GapReport_r18,
+    PDCP_ConfigT_Reordering, PDCP_Config_ExtAdditions, PollByte, PollPDU, RLC_Config,
+    RLC_Config_am, RLC_Config_um_Bi_Directional, SN_FieldLengthAM, SN_FieldLengthUM,
+    T_PollRetransmit, T_Reassembly, T_StatusProhibit, UL_AM_RLCMaxRetxThreshold, DL_AM_RLC,
+    DL_UM_RLC, UL_AM_RLC, UL_UM_RLC,
 };
 use crate::procedures::rrc_reconfiguration::{DrbIntegrityProtection, RrcReconfigurationError};
 
@@ -149,6 +150,10 @@ fn whole_ms(duration: Duration, field: &str) -> Result<u64, RrcReconfigurationEr
 ///   `None` there *is* infinity and is sent as absence.
 /// * `drb.integrityProtection` — `Cond ConnectedTo5GC1`, present only when the
 ///   DRB is protected (issue #32).
+/// * `sn-GapReport-r18` — `Need R`, present when `entity.sn_gap_report` is set:
+///   the UE then sends a PDCP SN gap report in the uplink when it discards SDUs
+///   (TS 38.323 §5.16, nextgsim #614). Absent otherwise, so a default entity
+///   encodes exactly as before.
 ///
 /// `statusReportRequired` (`Need R`) and `outOfOrderDelivery` (`Need R`) are left
 /// absent, which is what the entity does: it sends no PDCP status report and
@@ -180,7 +185,12 @@ pub fn drb_pdcp_config(
         .map(PDCP_ConfigT_Reordering);
 
     Ok(PDCP_Config {
-        extensions: Default::default(),
+        extensions: PDCP_Config_ExtAdditions {
+            sn_gap_report_r18: entity.sn_gap_report.then_some(PDCP_ConfigSn_GapReport_r18(
+                PDCP_ConfigSn_GapReport_r18::TRUE,
+            )),
+            ..Default::default()
+        },
         drb: Some(PDCP_ConfigDrb {
             discard_timer: Some(PDCP_ConfigDrbDiscardTimer(discard_timer)),
             pdcp_sn_size_ul: Some(PDCP_ConfigDrbPdcp_SN_SizeUL(sn_ul)),
@@ -480,6 +490,9 @@ pub struct ReceivedPdcpConfig {
     pub sn_size: Option<PdcpSnSize>,
     /// `t-Reordering`: `None` when absent, which is `infinity`.
     pub t_reordering_ms: Option<u64>,
+    /// `sn-GapReport-r18` (nextgsim #614): `Need R`, so absent is "not
+    /// configured", in a modification as at setup.
+    pub sn_gap_report: bool,
 }
 
 impl ReceivedPdcpConfig {
@@ -489,6 +502,7 @@ impl ReceivedPdcpConfig {
             sn_size: self.sn_size.unwrap_or(base.sn_size),
             discard_timer_ms: self.discard_timer_ms.unwrap_or(base.discard_timer_ms),
             t_reordering_ms: self.t_reordering_ms,
+            sn_gap_report: self.sn_gap_report,
         }
     }
 }
@@ -548,6 +562,7 @@ pub fn received_pdcp_config(
         discard_timer_ms,
         sn_size,
         t_reordering_ms,
+        sn_gap_report: config.extensions.sn_gap_report_r18.is_some(),
     }))
 }
 
@@ -828,6 +843,7 @@ mod tests {
             sn_size,
             discard_timer_ms,
             t_reordering_ms,
+            sn_gap_report: false,
         };
 
         let long = drb_pdcp_config(
@@ -1144,10 +1160,13 @@ mod tests {
         }
 
         // No t-Reordering: the field is left out, which the UE reads as infinity.
+        // sn-GapReport on (#614): the default entity's absent field, applied to
+        // this base, turns it off again (Need R).
         let other = PdcpConfig {
             sn_size: PdcpSnSize::Sn18,
             discard_timer_ms: None,
             t_reordering_ms: None,
+            sn_gap_report: true,
         };
         for entity in [PdcpConfig::default(), other] {
             let stated = drb_pdcp_config(&entity, DrbIntegrityProtection::Enabled).expect("stated");
@@ -1171,6 +1190,49 @@ mod tests {
                 bucket_size_duration_ms: 100,
                 logical_channel_group: Some(3),
             })
+        );
+    }
+
+    /// `sn-GapReport-r18` sits in an extension addition group of `PDCP-Config`
+    /// (nextgsim #614): it survives UPER encoding both ways, and a default
+    /// entity's `PDCP-Config` has no extension additions at all, so it encodes
+    /// as it did before the field existed.
+    #[test]
+    fn sn_gap_report_survives_the_wire_and_is_absent_by_default_614() {
+        use asn1_codecs::uper::UperCodec;
+        use asn1_codecs::PerCodecData;
+
+        let with = PdcpConfig {
+            sn_gap_report: true,
+            ..PdcpConfig::default()
+        };
+        let mut first_octets = Vec::new();
+        for entity in [PdcpConfig::default(), with] {
+            let stated =
+                drb_pdcp_config(&entity, DrbIntegrityProtection::Disabled).expect("stated");
+            assert_eq!(
+                stated.extensions.sn_gap_report_r18.is_some(),
+                entity.sn_gap_report
+            );
+            let mut data = PerCodecData::new_uper();
+            stated.uper_encode(&mut data).expect("encodes");
+            let bytes = data.into_bytes();
+            first_octets.push(bytes[0]);
+            let decoded = PDCP_Config::uper_decode(&mut PerCodecData::from_slice_uper(&bytes))
+                .expect("decodes");
+            assert_eq!(decoded, stated);
+            let received = received_pdcp_config(&decoded)
+                .expect("received")
+                .expect("a DRB part");
+            assert_eq!(received.sn_gap_report, entity.sn_gap_report);
+            assert_eq!(received.apply_to(PdcpConfig::default()), entity);
+        }
+        // X.691 §19.1: the extension bit leads an extensible SEQUENCE.
+        assert_eq!(first_octets[0] & 0x80, 0, "default: no extension additions");
+        assert_eq!(
+            first_octets[1] & 0x80,
+            0x80,
+            "sn-GapReport: additions present"
         );
     }
 

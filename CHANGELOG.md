@@ -12,6 +12,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- nextgsim-pdcp implements the Rel-18 PDCP SN gap report (TS 38.323 §5.16, §6.2.3.5). A PDCP
+  entity configured with `sn-GapReport` reports SDUs it discards (§5.3) while a later SDU is still
+  held. The report goes out ahead of that later SDU. A receiving entity acts on any SN gap report it
+  gets: it treats the reported COUNTs as discarded and delivers past them, where it used to hold the
+  later SDUs until `t-Reordering` expired (up to about 1.5 s here). The gNB states `sn-GapReport-r18`
+  in a DRB's `PDCP-Config` when its entity has it, and the UE builds its entity from the received
+  field. Off by default, and nothing in the gNB turns it on yet, so existing bearers behave as
+  before. (#614)
 - nextgsim-pdcp implements Rel-18 PSI-based SDU discard and PDU Set based discard on the transmit
   side (TS 38.323 §5.2.1, §5.3). `discardTimerForLowImportance` (one of the 16 TS 38.331 values,
   shorter than `discardTimer`) runs for SDUs of a low-importance PDU Set while PSI-based discard is
