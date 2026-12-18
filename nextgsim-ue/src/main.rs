@@ -207,6 +207,15 @@ fn validate_ue_config(config: &UeConfig) -> Result<()> {
         bail!("Invalid simulated motion: {e}");
     }
 
+    // nextgsim#469: a truth log needs a path.
+    if config
+        .sim_truth_log
+        .as_deref()
+        .is_some_and(|p| p.trim().is_empty())
+    {
+        bail!("sim_truth_log must be a file path, not empty");
+    }
+
     // Validate key (must not be all zeros)
     if config.key.iter().all(|&b| b == 0) {
         bail!("Subscriber key K cannot be all zeros");
@@ -2286,6 +2295,31 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Checks the `sim_truth_log` (nextgsim#469), if the config names one, by
+/// creating it, so a path that cannot be written fails start-up; the RLS task
+/// opens it again to write. One truth log is one UE's truth, so it is refused
+/// for a run of more than one UE instance (`--num-ue` above 1, or MINT
+/// secondary subscriptions), which would all write the one file.
+fn check_sim_truth_log(config: &UeConfig, instances: usize) -> Result<()> {
+    let Some(path) = config.sim_truth_log.as_deref() else {
+        return Ok(());
+    };
+    if instances != 1 {
+        bail!(
+            "sim_truth_log is one UE's truth, but this run starts {instances} UE instances; \
+             run the UE that logs its truth on its own"
+        );
+    }
+    nextgsim_ue::sim_truth::SimTruthLog::create(std::path::Path::new(path))
+        .with_context(|| format!("Cannot open sim_truth_log {path}"))?;
+    info!(
+        "sim_truth_log: one line per heartbeat round to {path} (Unix-epoch ms and the heartbeat \
+         position; mode 0600; stops at {} bytes)",
+        nextgsim_ue::sim_truth::SIM_TRUTH_LOG_CAP_BYTES
+    );
+    Ok(())
+}
+
 /// Main UE execution logic
 async fn run_ue(options: UeOptions) -> Result<()> {
     // Load and validate configuration
@@ -2332,6 +2366,7 @@ async fn run_ue(options: UeOptions) -> Result<()> {
     // Every instance's configuration first: two instances registering one
     // SUPI would take each other's registration over at the AMF (#427 review)
     let all_configs = all_ue_instance_configs(&base_config, options.num_ue)?;
+    check_sim_truth_log(&base_config, all_configs.iter().map(Vec::len).sum())?;
 
     for (i, configs) in (0..options.num_ue).zip(all_configs) {
         // Apply tempo delay between UE starts
@@ -3055,6 +3090,52 @@ mod tests {
         }
         let err = validate_ue_config(&stalled).expect_err("speed 0 must fail");
         assert!(format!("{err:#}").contains("speed_mps"), "{err:#}");
+    }
+
+    /// nextgsim#469 S1: a config without `sim_truth_log` passes; one with a
+    /// path has it created for a single UE instance, and start-up refuses more
+    /// than one instance, an empty path, and a path it cannot create.
+    #[test]
+    fn startup_checks_the_sim_truth_log_for_one_ue_only() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../config");
+        let base = load_and_validate_ue_config(&format!("{dir}/ue-d440a-m0.yaml")).expect("valid");
+        assert!(base.sim_truth_log.is_none(), "off by default");
+        check_sim_truth_log(&base, 1).expect("off is fine");
+
+        let path = std::env::temp_dir().join(format!(
+            "nextgsim-ue-main-truth-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let on = UeConfig {
+            sim_truth_log: Some(path.display().to_string()),
+            ..base.clone()
+        };
+        validate_ue_config(&on).expect("a path validates");
+        let err = check_sim_truth_log(&on, 2).expect_err("two instances");
+        assert!(format!("{err:#}").contains("2 UE instances"), "{err:#}");
+        assert!(!path.exists(), "refused before the file is created");
+
+        check_sim_truth_log(&on, 1).expect("one instance");
+        assert!(path.exists(), "created at start-up");
+        let _ = std::fs::remove_file(&path);
+
+        let empty = UeConfig {
+            sim_truth_log: Some(" ".into()),
+            ..base.clone()
+        };
+        let err = validate_ue_config(&empty).expect_err("empty path");
+        assert!(format!("{err:#}").contains("sim_truth_log"), "{err:#}");
+
+        let unwritable = UeConfig {
+            sim_truth_log: Some(path.join("no-such-dir").display().to_string()),
+            ..base
+        };
+        let err = check_sim_truth_log(&unwritable, 1).expect_err("no such directory");
+        assert!(
+            format!("{err:#}").contains("Cannot open sim_truth_log"),
+            "{err:#}"
+        );
     }
 
     #[test]

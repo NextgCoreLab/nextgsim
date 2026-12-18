@@ -18,6 +18,7 @@ pub mod demo;
 pub mod nas;
 pub mod rls;
 pub mod rrc;
+pub mod sim_truth;
 pub mod tasks;
 pub mod timer;
 pub mod tun;

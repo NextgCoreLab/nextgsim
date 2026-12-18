@@ -2536,6 +2536,13 @@ pub struct UeConfig {
     /// config that sets both. Absent: the UE does not follow a route.
     #[serde(default)]
     pub sim_route: Option<SimRoute>,
+    /// Where to write the UE's simulated ground truth (nextgsim#469): one JSON
+    /// line per heartbeat round, `{"t_ms":<Unix-epoch ms>,"x":..,"y":..,"z":..}`,
+    /// the position that round's heartbeats carry. Created with mode 0600 and
+    /// capped at 10 MB. Absent (the default): nothing is written. The UE binary
+    /// allows it only when it runs a single UE instance.
+    #[serde(default)]
+    pub sim_truth_log: Option<String>,
     /// Default PDU sessions to establish
     pub sessions: Vec<SessionConfig>,
     /// Configured NSSAI (network slices)
@@ -3125,6 +3132,7 @@ impl Default for UeConfig {
             sim_position: SimPosition::default(),
             sim_movement: None,
             sim_route: None,
+            sim_truth_log: None,
             sessions: Vec::new(),
             configured_nssai: NetworkSlice::new(),
             tun_name: None,
@@ -4404,6 +4412,7 @@ configured_nssai:
             sim_position: SimPosition::default(),
             sim_movement: None,
             sim_route: None,
+            sim_truth_log: None,
             sessions: Vec::new(),
             configured_nssai: NetworkSlice::new(),
             tun_name: None,
