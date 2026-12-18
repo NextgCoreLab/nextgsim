@@ -192,6 +192,28 @@ rc=0; wait "$rpid" || rc=$?
 [ "$rc" -eq 143 ] && clean && ok "revert-run: a TERM mid-check restores the tree (exit 143)" \
     || not_ok "TERM rc=$rc: $(cat "$work/rr.out")"
 
+# --- d442s (#451 S0): the baseline scorer and the check's dry run ---------------
+python3 -I "$here/test_d442s_baseline.py" >"$work/d442s-score.out" 2>&1 \
+    && ok "d442s_baseline.py: t_c from the truth file and each broken link (test_d442s_baseline.py)" \
+    || { cat "$work/d442s-score.out" >&2; not_ok "test_d442s_baseline.py"; }
+for path in p1 p2; do
+    out="$(D442S_DRY_RUN=1 DEMO_ARTEFACTS="$work/d442s" "$here/d442s-check.sh" baseline "$path" 2>&1)" \
+        || not_ok "d442s-check.sh baseline $path dry run: $out"
+    ue="ue-drone.yaml"; [ "$path" = p2 ] && ue="ue-drone-slow.yaml"
+    staged="$(ls "$work"/d442s/d442s/baseline-"$path"/*/ue-n2ho.yaml)"
+    case "$out" in *"UE $ue"*) ;; *) not_ok "d442s baseline $path staged the wrong UE: $out" ;; esac
+    cmp -s "$staged" "$repo/config/demo-d442s/$ue" \
+        || not_ok "d442s baseline $path: the staged ue-n2ho.yaml is not config/demo-d442s/$ue"
+done
+ok "d442s-check.sh baseline p1|p2: stages ue-drone.yaml or ue-drone-slow.yaml as ue-n2ho.yaml (dry run)"
+for args in "" "baseline" "baseline p3" "hints p1"; do
+    rc=0
+    # shellcheck disable=SC2086
+    D442S_DRY_RUN=1 DEMO_ARTEFACTS="$work/d442s" "$here/d442s-check.sh" $args >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || not_ok "d442s-check.sh '$args' exited $rc, expected the usage error 2"
+done
+ok "d442s-check.sh: no arm, no path, an unknown path or arm is a usage error (exit 2)"
+
 # --- D441D (#467): the episode scorer and the check's dry run ------------------
 python3 -I "$here/test_d441d_score.py" >"$work/d441d-score.out" 2>&1 \
     && ok "d441d_score.py: every outcome and every missing link (test_d441d_score.py)" \
