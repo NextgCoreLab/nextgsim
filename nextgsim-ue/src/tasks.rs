@@ -329,6 +329,35 @@ pub enum UeCliCommandType {
 // NAS Task Messages
 // ============================================================================
 
+/// An access category (TS 24.501 §4.5.2, table 4.5.2.2), which the NAS
+/// determines for an access attempt and gives the lower layers for the access
+/// barring check (§4.5.4, TS 38.331 §5.3.14, nextgsim#743).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessCategory(pub u8);
+
+impl AccessCategory {
+    /// '0': mobile terminated access, the response to paging.
+    pub const MT_ACCESS: Self = Self(0);
+    /// '2': emergency.
+    pub const EMERGENCY: Self = Self(2);
+    /// '3': mobile originated signalling, a registration among others.
+    pub const MO_SIGNALLING: Self = Self(3);
+    /// '7': mobile originated data.
+    pub const MO_DATA: Self = Self(7);
+
+    /// Whether T302 bars it: every access category except '0' and '2' (TS
+    /// 38.331 §5.3.14.2).
+    pub fn barred_by_t302(self) -> bool {
+        !matches!(self, Self::MT_ACCESS | Self::EMERGENCY)
+    }
+}
+
+impl std::fmt::Display for AccessCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "access category {}", self.0)
+    }
+}
+
 /// Messages for the NAS task.
 ///
 /// Based on `NmUeRrcToNas`, `NmUeAppToNas`, `NmUeNasToNas` from `src/ue/nts.hpp`.
@@ -375,6 +404,12 @@ pub enum NasMessage {
     /// The barring RRC indicated to the NAS is alleviated: T302 expired or was
     /// stopped (from RRC, TS 38.331 §5.3.14.4, nextgsim#738).
     AccessBarringAlleviated,
+    /// An access attempt from RRC_IDLE is barred, and access barring is
+    /// applicable for all access categories except '0' and '2' (from RRC,
+    /// nextgsim#743, #744): T302 is running (TS 38.331 §5.3.14.2), or an
+    /// RRCReject answered the RRCSetupRequest (§5.3.15.2). The NAS message that
+    /// asked for the connection was not sent.
+    AccessBarred,
     /// Radio link failure (from RRC)
     RadioLinkFailure,
     /// The user-plane resources of one PDU session were established or released
@@ -615,6 +650,11 @@ pub enum RrcMessage {
         pdu_id: u32,
         /// NAS PDU
         pdu: OctetString,
+        /// The access category of the access attempt this message makes, when
+        /// it is an initial NAS message from 5GMM-IDLE or 5GMM-CONNECTED mode
+        /// with RRC inactive indication (TS 24.501 §4.5.4, nextgsim#743);
+        /// `None` on a NAS signalling connection that is up.
+        access_category: Option<AccessCategory>,
     },
     /// RRC notify (from NAS)
     RrcNotify,
@@ -2624,6 +2664,7 @@ mod tests {
             .send(RrcMessage::UplinkNasDelivery {
                 pdu_id: 1,
                 pdu: OctetString::from_slice(&[0x7e, 0x00, 0x42]),
+                access_category: None,
             })
             .await
             .unwrap();

@@ -771,6 +771,7 @@ impl UeApp {
                                     .send(RrcMessage::UplinkNasDelivery {
                                         pdu_id: pdu_counter,
                                         pdu: pdu.into(),
+                                        access_category: orch.access_category(),
                                     })
                                     .await;
                             }
@@ -916,6 +917,23 @@ impl UeApp {
                         NasMessage::AccessBarringAlleviated => {
                             // TS 38.331 §5.3.14.4 (#738): the held uplink asks again.
                             let outs = orch.on_access_barring_alleviated();
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
+                        }
+                        NasMessage::AccessBarred => {
+                            // TS 24.501 §5.5.1.2.7 b), ba), §5.6.1.7 (#743, #744):
+                            // the procedure is not started; the alleviation starts it.
+                            warn!("RRC: access barred for all categories except 0 and 2");
+                            let outs = orch.on_access_barred();
                             process_mm_outputs(
                                 outs,
                                 &mut orch,
@@ -1454,6 +1472,7 @@ async fn process_mm_outputs(
                     .send(RrcMessage::UplinkNasDelivery {
                         pdu_id: *pdu_counter,
                         pdu: nas_pdu.into(),
+                        access_category: orch.access_category(),
                     })
                     .await;
             }
@@ -1688,6 +1707,7 @@ async fn process_sm_outputs(
                     .send(RrcMessage::UplinkNasDelivery {
                         pdu_id: *pdu_counter,
                         pdu: pdu.into(),
+                        access_category: orch.access_category(),
                     })
                     .await;
             }
@@ -1857,6 +1877,7 @@ async fn perform_plmn_selection(
                         .send(RrcMessage::UplinkNasDelivery {
                             pdu_id: *pdu_counter,
                             pdu: nas_pdu.into(),
+                            access_category: orch.access_category(),
                         })
                         .await;
                 }
@@ -1973,6 +1994,7 @@ async fn handle_unmanaged_mm_message(
                         .send(RrcMessage::UplinkNasDelivery {
                             pdu_id: *pdu_counter,
                             pdu: nas_pdu.into(),
+                            access_category: orch.access_category(),
                         })
                         .await;
                 }
@@ -2029,6 +2051,7 @@ async fn handle_unmanaged_mm_message(
                                     .send(RrcMessage::UplinkNasDelivery {
                                         pdu_id: *pdu_counter,
                                         pdu: nas_pdu.into(),
+                                        access_category: orch.access_category(),
                                     })
                                     .await;
                             }
@@ -2056,6 +2079,7 @@ async fn handle_unmanaged_mm_message(
                                     .send(RrcMessage::UplinkNasDelivery {
                                         pdu_id: *pdu_counter,
                                         pdu: nas_pdu.into(),
+                                        access_category: orch.access_category(),
                                     })
                                     .await;
                             }
@@ -2087,6 +2111,7 @@ async fn handle_unmanaged_mm_message(
                                     .send(RrcMessage::UplinkNasDelivery {
                                         pdu_id: *pdu_counter,
                                         pdu: nas_pdu.into(),
+                                        access_category: orch.access_category(),
                                     })
                                     .await;
                             }
@@ -2117,6 +2142,7 @@ async fn handle_unmanaged_mm_message(
                                     .send(RrcMessage::UplinkNasDelivery {
                                         pdu_id: *pdu_counter,
                                         pdu: nas_pdu.into(),
+                                        access_category: orch.access_category(),
                                     })
                                     .await;
                             }
@@ -2168,6 +2194,7 @@ async fn handle_unmanaged_mm_message(
                     .send(RrcMessage::UplinkNasDelivery {
                         pdu_id: *pdu_counter,
                         pdu: nas_pdu.into(),
+                        access_category: orch.access_category(),
                     })
                     .await;
             }
@@ -2186,6 +2213,7 @@ async fn handle_unmanaged_mm_message(
                             .send(RrcMessage::UplinkNasDelivery {
                                 pdu_id: *pdu_counter,
                                 pdu: nas_pdu.into(),
+                                access_category: orch.access_category(),
                             })
                             .await;
                     }
