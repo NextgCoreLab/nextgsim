@@ -199,3 +199,29 @@ fn route(
         _ => (StatusCode::NOT_FOUND, None, None),
     }
 }
+
+/// Whether this host has the loopback addresses a test's peers connect from,
+/// so the test can run: the AF and the T8 listener tell peers apart by source
+/// IP (the NEF maps 127.0.0.`N` to a UE, and connection limits are per
+/// source), so the tests bind 127.0.0.10 and up, never just 127.0.0.1. Probed
+/// on 127.0.0.200, one of them.
+///
+/// Linux treats every 127/8 address as local, but macOS configures only
+/// 127.0.0.1 on `lo0`, so there the bind fails with `AddrNotAvailable` and the
+/// test is skipped with a note (#732). Never on Linux: there any failure
+/// panics, so CI keeps the test.
+pub(crate) fn loopback_peers_or_skip(test: &str) -> bool {
+    match std::net::UdpSocket::bind(std::net::SocketAddr::from(([127, 0, 0, 200], 0))) {
+        Ok(_) => true,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AddrNotAvailable && !cfg!(target_os = "linux") =>
+        {
+            eprintln!(
+                "SKIPPED {test}: 127.0.0.N other than .1 is not a local address on this host \
+                 (macOS configures only 127.0.0.1 on lo0); Linux CI runs this test (#732)"
+            );
+            false
+        }
+        Err(e) => panic!("cannot bind 127.0.0.200: {e}"),
+    }
+}

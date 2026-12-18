@@ -5,7 +5,7 @@
 use super::*;
 use crate::d445a::client::{run_session, ClientParams, Trainer};
 use crate::d445a::label;
-use crate::d445a::stub_nef::{gpsi_of, loc_body, StubNef};
+use crate::d445a::stub_nef::{gpsi_of, loc_body, loopback_peers_or_skip, StubNef};
 use http::StatusCode;
 use tokio::net::TcpSocket;
 use tokio::task::JoinHandle;
@@ -131,6 +131,9 @@ async fn finish(r: Running) -> RunReport {
 /// run equals the in-process run with the same membership, bit for bit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t8_exclusion_excludes_ue3_and_readmits_it() {
+    if !loopback_peers_or_skip("t8_exclusion_excludes_ue3_and_readmits_it") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(
         &nef.api_root,
@@ -236,6 +239,9 @@ async fn t8_exclusion_excludes_ue3_and_readmits_it() {
 /// once: the round finishes with the two others far inside the deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_exclusion_mid_round_stops_the_wait() {
+    if !loopback_peers_or_skip("an_exclusion_mid_round_stops_the_wait") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(
         &nef.api_root,
@@ -272,6 +278,9 @@ async fn an_exclusion_mid_round_stops_the_wait() {
 #[cfg(feature = "revert-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_t8_the_round_waits_for_the_deadline() {
+    if !loopback_peers_or_skip("without_t8_the_round_waits_for_the_deadline") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(
         &nef.api_root,
@@ -304,6 +313,9 @@ async fn without_t8_the_round_waits_for_the_deadline() {
 #[cfg(feature = "revert-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_frozen_global_fails_the_scorecard() {
+    if !loopback_peers_or_skip("a_frozen_global_fails_the_scorecard") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(&nef.api_root, MODE_T8_EXCLUSION, "rounds: 4");
     let knobs = Knobs {
@@ -316,6 +328,12 @@ async fn a_frozen_global_fails_the_scorecard() {
         .collect();
     let report = finish(run).await;
     let arm = &report.arms[0];
+    // The members took part: with none (e.g. their binds failed in the spawned
+    // tasks) the model cannot move either, and the asserts below pass vacuously.
+    assert!(
+        !arm.rounds[0].selected.is_empty(),
+        "no member joined round 1"
+    );
     assert_eq!(arm.last().to_bits(), arm.first().to_bits());
     assert!(arm.last() > 0.5 * arm.first());
     assert!(!arm.oracle_bit_identical);
@@ -329,6 +347,9 @@ async fn a_frozen_global_fails_the_scorecard() {
 #[cfg(feature = "revert-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leaky_update_is_refused_and_its_canary_counted() {
+    if !loopback_peers_or_skip("a_leaky_update_is_refused_and_its_canary_counted") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(
         &nef.api_root,
@@ -370,6 +391,9 @@ async fn a_leaky_update_is_refused_and_its_canary_counted() {
 /// its in-process run bit for bit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_poisoned_arm_separates_the_rules() {
+    if !loopback_peers_or_skip("the_poisoned_arm_separates_the_rules") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(&nef.api_root, MODE_POISONED_UE, "");
     let run = start(cfg, MODE_POISONED_UE, Knobs::default()).await;
@@ -415,6 +439,9 @@ async fn the_poisoned_arm_separates_the_rules() {
 /// the honest in-process run, bit for bit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_huge_samples_claim_is_capped() {
+    if !loopback_peers_or_skip("a_huge_samples_claim_is_capped") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(&nef.api_root, MODE_T8_EXCLUSION, "rounds: 3");
     let run = start(cfg, MODE_T8_EXCLUSION, Knobs::default()).await;
@@ -466,6 +493,9 @@ async fn a_huge_samples_claim_is_capped() {
 /// bit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_huge_finite_delta_is_refused_and_the_af_survives() {
+    if !loopback_peers_or_skip("a_huge_finite_delta_is_refused_and_the_af_survives") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(&nef.api_root, MODE_T8_EXCLUSION, "rounds: 3");
     let run = start(cfg, MODE_T8_EXCLUSION, Knobs::default()).await;
@@ -528,6 +558,9 @@ fn impostor(octet: u8, label: u32, af: SocketAddr) -> JoinHandle<crate::d445a::c
 /// for them, and the selection never changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_identity_clash_is_refused_before_subscribing() {
+    if !loopback_peers_or_skip("an_identity_clash_is_refused_before_subscribing") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(
         &nef.api_root,
@@ -582,6 +615,9 @@ async fn an_identity_clash_is_refused_before_subscribing() {
 /// eth0".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_the_nef_cannot_identify_is_refused() {
+    if !loopback_peers_or_skip("a_peer_the_nef_cannot_identify_is_refused") {
+        return;
+    }
     let nef = StubNef::start().await;
     let cfg = yaml(
         &nef.api_root,

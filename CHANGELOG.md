@@ -41,6 +41,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `test_faults: true` (default false). The interop-e2e nightly uses it to reach CM-CONNECTED with a
   session's user plane down, and checks that the UE's Service Request from CM-CONNECTED brings it
   back (#601). #609
+- nr-ue's NAS treats an RRC suspend as 5GMM-CONNECTED mode with RRC inactive indication
+  (TS 24.501 §5.3.1.4), not as a release. The sessions' user plane is suspended, not taken down.
+  Uplink data for a suspended session asks RRC to resume (mo-Data) with no NAS message, instead
+  of sending a Service Request from CM-IDLE. A resume that falls back to an RRCSetup now names
+  those sessions in the Service Request's Uplink data status as active before the fallback. A
+  failed resume enters CM-IDLE and sends a Service Request for held uplink, or else a mobility
+  registration update. #726
 
 ### Fixed
 - With `sdap-dataplane`, bit 8 of the downlink SDAP header is RDI (TS 37.324 §6.2.2.2), not D/C.

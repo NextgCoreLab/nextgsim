@@ -574,6 +574,30 @@ async fn attach_with(
     (u32::from_be_bytes(teid.try_into().unwrap()), mme)
 }
 
+/// A stand-in SGW-U on `ip`, on the GTP-U port the eNB derives from the
+/// E-RAB's Transport Layer Address (2152, so the address has to be its own),
+/// or `None` when this host has no such address.
+///
+/// Linux treats every 127/8 address as local, but macOS configures only
+/// 127.0.0.1 on `lo0`, so there a bind to another loopback address fails with
+/// `AddrNotAvailable` and the test is skipped with a note (#732). Never on
+/// Linux: there the failure panics, so CI keeps the test.
+async fn sgw_or_skip(ip: Ipv4Addr, test: &str) -> Option<tokio::net::UdpSocket> {
+    match tokio::net::UdpSocket::bind((ip, 2152)).await {
+        Ok(sgw) => Some(sgw),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AddrNotAvailable && !cfg!(target_os = "linux") =>
+        {
+            eprintln!(
+                "SKIPPED {test}: {ip} is not a local address on this host (macOS configures \
+                 only 127.0.0.1 on lo0); Linux CI runs this test (#732)"
+            );
+            None
+        }
+        Err(e) => panic!("cannot bind the SGW-U stand-in on {ip}:2152: {e}"),
+    }
+}
+
 #[tokio::test]
 async fn the_ue_attaches_through_the_enb_with_as_security_and_initial_context_setup() {
     let mut h = start().await;
@@ -587,7 +611,14 @@ async fn ip_packets_cross_the_drb_and_s1u_in_both_directions() {
     // A stand-in SGW-U on its own loopback address, on the GTP-U port the eNB
     // derives from the E-RAB's Transport Layer Address.
     let sgw_ip = Ipv4Addr::new(127, 0, 0, 77);
-    let sgw = tokio::net::UdpSocket::bind((sgw_ip, 2152)).await.unwrap();
+    let Some(sgw) = sgw_or_skip(
+        sgw_ip,
+        "ip_packets_cross_the_drb_and_s1u_in_both_directions",
+    )
+    .await
+    else {
+        return;
+    };
     let mut h = start().await;
     let (enb_teid, _) = attach(&mut h, sgw_ip).await;
 
@@ -967,7 +998,14 @@ async fn a_dedicated_bearer_carries_the_uplink_its_tft_matches() {
     const DEFAULT_SGW_TEID: u32 = 0x1234;
     const DEDICATED_SGW_TEID: u32 = 0x5678;
     let sgw_ip = Ipv4Addr::new(127, 0, 0, 78);
-    let sgw = tokio::net::UdpSocket::bind((sgw_ip, 2152)).await.unwrap();
+    let Some(sgw) = sgw_or_skip(
+        sgw_ip,
+        "a_dedicated_bearer_carries_the_uplink_its_tft_matches",
+    )
+    .await
+    else {
+        return;
+    };
     let mut h = start().await;
     let (default_teid, mut mme) = attach(&mut h, sgw_ip).await;
     assert_eq!(
