@@ -210,7 +210,12 @@ In `no-compute-feature` eas-a is reachable and running, so B3 reports `eas-a 10,
 - **Herding.** Every session that starts within one heartbeat period (10 s) sees the same loads.
 - **Start-up fallback.** Each EAS starts after its UPF (compose `depends_on`: it reaches the NRF and eesd through its UPF), so upfd's first heartbeat can find no load file yet: in every run `upf_d443f_lci_fallback_total{why="missing"}` was 1 before the load act. The plan's acceptance asked for 0 at the end of `colocated-eas`; the check asserts instead that it does not grow from the load act on (C6).
 - **RTT.** On this Mac the jobs' RTT was 4-7 ms on an idle eas-b, against D443A's 8-11 ms on devtest1 EKS (historical).
-- **Recreating a service without `--no-deps`** re-runs the `configs` one-shot. That one-shot empties the configs volume under the running NRF, which detaches the NRF's `cca-trusted` mount, so every EAS recreated afterwards is refused `invalid_client` (NextgCoreLab/nextgcore#2463, which also records the other ways a recreated EAS is refused on this stack). The check recreates services only with `--no-deps`, and `caps` waits for both EASes to register again after its recreate.
+- **A recreated EAS can be refused a token by the NRF on this stack.** This holds until NextgCoreLab/nextgcore#2463 closes. That issue records three causes:
+  1. Recreating any service without `--no-deps` re-runs the `configs` one-shot. The one-shot empties the configs volume under the running NRF, which detaches the NRF's nested mounts (`cca-trusted`, `certs`, `hnet`). The NRF then sees no trusted keys (`invalid_client`).
+  2. The NRF does not re-read a key that was already published when it started. An EAS recreated after such an NRF start is refused (`invalid_client`).
+  3. The detached certificate mount stops eesd's stand-in registration loop. After the next NRF restart no EES producer is registered (`invalid_scope`).
+
+  The check recreates services only with `--no-deps` and never restarts the NRF. `caps` waits for both EASes to register again after its recreate.
 - **Not run:** the kind arms (`upf-pod-restart` and the 6G, 5G and EPC profiles), nextgcore's `k8s/demo-check.sh`, are SKIPPED (environment): they wait for a kind cluster. The compose arms have not run on Linux.
 
 ## References
