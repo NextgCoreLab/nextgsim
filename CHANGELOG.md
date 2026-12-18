@@ -11,6 +11,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Added
+- nextgsim-pdcp implements Rel-18 PSI-based SDU discard and PDU Set based discard on the transmit
+  side (TS 38.323 §5.2.1, §5.3). `discardTimerForLowImportance` (one of the 16 TS 38.331 values,
+  shorter than `discardTimer`) runs for SDUs of a low-importance PDU Set while PSI-based discard is
+  activated. Under `pdu-SetDiscard` an expiry discards the SDU's whole PDU Set, and later SDUs of
+  that set are discarded at reception, before they take a COUNT (§5.3 NOTE 1). Also new:
+  per-importance counters, a grant-limited drain (`take_transmittable_within`) and an optional
+  pending cap of at most Window_Size − 1. All of it is off until configured, so existing bearers
+  behave as before. Nothing in the UE or gNB configures it yet. Part of #478
+
 ### Changed
 - The intra-gNB and DAPS handover commands restate the UE's DRBs in a `radioBearerConfig` beside
   their `fullConfig`, as the inter-gNB command does since #626, and the UE applies TS 38.331

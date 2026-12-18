@@ -14,6 +14,10 @@
 //!   window, duplicate and out-of-window discard, and strictly in-order delivery.
 //! - **`t-Reordering`** (§5.2.2.2): on expiry, everything below `RX_REORD` is
 //!   delivered and the state advances.
+//! - **PSI-based SDU discard and PDU Set based discard** (Rel-18, §5.2.1, §5.3):
+//!   `discardTimerForLowImportance` for SDUs of low-importance PDU Sets while the
+//!   MAC has it activated, and `pdu-SetDiscard`'s whole-set discard. Off until
+//!   [`Pdcp::configure_psi_discard`] configures it; see [`psi_discard`].
 //!
 //! ## What is deliberately not
 //!
@@ -45,17 +49,23 @@
 pub mod algorithms;
 pub mod lte_drb;
 pub mod lte_srb;
+pub mod psi_discard;
 pub mod sdap;
 pub mod srb_security;
 pub mod up_security;
 pub use lte_drb::{LteDrbPdcp, LteDrbPdcpError};
 pub use lte_srb::{LteSrbPdcp, LteSrbPdcpError, LteSrbReceived};
+pub use psi_discard::{
+    PduSetTag, PendingCapError, PsiDiscardConfig, PsiDiscardConfigError, PsiDiscardCounters,
+    DISCARD_TIMER_FOR_LOW_IMPORTANCE_MS, PDU_SET_TABLE_CAPACITY,
+};
 pub use sdap::{SdapError, SdapHeader, SDAP_HEADER_LEN};
 pub use srb_security::{SrbSecurity, SrbSecurityError, MAC_I_LEN};
 pub use up_security::{UpSecurity, UpSecurityError, DIRECTION_DOWNLINK, DIRECTION_UPLINK};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use psi_discard::{PduSetTable, PendingSet};
 use tracing::{debug, trace, warn};
 
 /// PDCP SN length for a DRB (TS 38.331 `PDCP-Config.drb.pdcp-SN-SizeUL`/`DL`).
@@ -200,6 +210,13 @@ struct PendingSdu {
     sdu: Vec<u8>,
     pdu: Vec<u8>,
     armed_at_ms: u64,
+    /// The timer started at reception (§5.2.1): `discardTimer`, or
+    /// `discardTimerForLowImportance` when `low_timer`. `None` is no timer. Fixed
+    /// at reception, and kept across a re-establishment (§5.1.2).
+    timer_ms: Option<u64>,
+    low_timer: bool,
+    /// The PDU Set the SDU belongs to, if upper layers tagged it.
+    set: Option<PendingSet>,
 }
 
 /// A PDCP entity for one DRB (TS 38.323 §5.2).
@@ -236,6 +253,16 @@ pub struct Pdcp {
     discarded_out_of_window: u64,
     discarded_on_expiry: u64,
     discarded_integrity_failures: u64,
+
+    // -- Rel-18 PSI and PDU Set discard (§5.2.1, §5.3), off until configured --
+    psi: PsiDiscardConfig,
+    /// Whether the MAC indicated PSI-based SDU discard activated (TS 38.321
+    /// §5.18.34). Only ever true with `discardTimerForLowImportance` configured.
+    psi_active: bool,
+    pdu_sets: PduSetTable,
+    /// A non-normative bound on `tx_pending`. `None`, unbounded, unless set.
+    pending_cap: Option<usize>,
+    psi_counters: PsiDiscardCounters,
 }
 
 impl Pdcp {
@@ -255,6 +282,11 @@ impl Pdcp {
             discarded_out_of_window: 0,
             discarded_on_expiry: 0,
             discarded_integrity_failures: 0,
+            psi: PsiDiscardConfig::default(),
+            psi_active: false,
+            pdu_sets: PduSetTable::default(),
+            pending_cap: None,
+            psi_counters: PsiDiscardCounters::default(),
         }
     }
 
@@ -266,10 +298,12 @@ impl Pdcp {
     /// corresponding PDU has not previously been submitted to lower layers", the
     /// SDU is considered "as received from upper layer" and transmitted again
     /// "in ascending order of the COUNT value associated to the PDCP SDU prior to
-    /// the PDCP re-establishment without restarting the discardTimer" (§5.1.2;
-    /// discarding them is the rule for SRBs). They take new COUNTs from 0 and the
-    /// security in force, so a caller with new keys installs them with
-    /// [`Self::set_security`] first. Receive side: `t-Reordering` stopped, every SDU held in the
+    /// the PDCP re-establishment without restarting the discardTimer or the
+    /// discardTimerForLowImportance" (§5.1.2; discarding them is the rule for
+    /// SRBs). Each keeps the timer started at its first reception, and its PDU
+    /// Set. They take new COUNTs from 0 and the security in force, so a caller
+    /// with new keys installs them with [`Self::set_security`] first. Receive
+    /// side: `t-Reordering` stopped, every SDU held in the
     /// reception buffer delivered (returned here in ascending COUNT order), and
     /// `RX_NEXT`/`RX_DELIV`/`RX_REORD` back to their initial values. The keys stay
     /// as installed: §5.1.2 applies keys "provided by upper layers", and a caller
@@ -285,7 +319,7 @@ impl Pdcp {
         let mut pending = std::mem::take(&mut self.tx_pending);
         pending.sort_by_key(|p| p.count);
         for p in pending {
-            self.submit_sdu(&p.sdu, p.armed_at_ms);
+            self.associate(&p.sdu, p.armed_at_ms, p.timer_ms, p.low_timer, p.set);
         }
         self.rx_next = 0;
         self.rx_deliv = 0;
@@ -380,6 +414,116 @@ impl Pdcp {
         self.discarded_integrity_failures
     }
 
+    /// How many SDUs are held on the transmit side, not yet taken for RLC.
+    pub fn pending_len(&self) -> usize {
+        self.tx_pending.len()
+    }
+
+    // ========================================================================
+    // PSI-based SDU discard, PDU Set discard (Rel-18; see `psi_discard`)
+    // ========================================================================
+
+    /// Configure `discardTimerForLowImportance` and `pdu-SetDiscard` (TS 38.331
+    /// `PDCP-Config`); [`PsiDiscardConfig::default`] releases both.
+    ///
+    /// PSI-based SDU discard is left **deactivated**: it "is initially deactivated
+    /// upon (re-)configuration by upper layers" (TS 38.321 §5.18.34). SDUs already
+    /// pending keep the timer they were given at reception. Releasing
+    /// `pdu-SetDiscard` forgets which PDU Sets were discarded, so no later SDU is a
+    /// NOTE 1 follower. A refused configuration leaves the one in force untouched.
+    pub fn configure_psi_discard(
+        &mut self,
+        config: PsiDiscardConfig,
+    ) -> Result<(), PsiDiscardConfigError> {
+        config.validate(self.config.discard_timer_ms)?;
+        debug!("PDCP: PSI discard configured {config:?}, deactivated");
+        self.psi = config;
+        self.psi_active = false;
+        if !config.pdu_set_discard {
+            self.pdu_sets.forget_discards();
+        }
+        Ok(())
+    }
+
+    /// The PSI discard configuration in force.
+    pub fn psi_discard_config(&self) -> &PsiDiscardConfig {
+        &self.psi
+    }
+
+    /// Apply the MAC's activation or deactivation of PSI-based SDU discard (TS
+    /// 38.321 §5.18.34), from the next SDU received on (§5.2.1 chooses the timer
+    /// at reception).
+    ///
+    /// Returns `false`, and changes nothing, on an entity without
+    /// `discardTimerForLowImportance`: the MAC indicates it only "for each DRB
+    /// configured with discardTimerForLowImportance".
+    pub fn set_psi_discard_active(&mut self, active: bool) -> bool {
+        if self.psi.discard_timer_for_low_importance_ms.is_none() {
+            return false;
+        }
+        self.psi_active = active;
+        true
+    }
+
+    /// Whether PSI-based SDU discard is activated.
+    pub fn psi_discard_active(&self) -> bool {
+        self.psi_active
+    }
+
+    /// What the PSI and PDU Set discard and the pending cap did.
+    pub fn psi_discard_counters(&self) -> PsiDiscardCounters {
+        self.psi_counters
+    }
+
+    /// How many PDU Sets the entity remembers (at most
+    /// [`PDU_SET_TABLE_CAPACITY`]).
+    pub fn pdu_set_table_len(&self) -> usize {
+        self.pdu_sets.len()
+    }
+
+    /// Bound the SDUs held on the transmit side; `None` (the default) leaves them
+    /// unbounded. **Not TS 38.323:** a simulator affordance for a caller that
+    /// limits the drain ([`Self::take_transmittable_within`]).
+    ///
+    /// When the bound is reached the oldest SDU is discarded, counted in
+    /// [`PsiDiscardCounters::overflow`] and never as a PSI or PDU Set discard. The
+    /// cap is at most `Window_Size - 1`: associating more than half the SN space
+    /// with contiguous SDUs that may all be discarded "may cause HFN
+    /// desynchronization" (§5.2.1 NOTE 1). Lowering it below what is held
+    /// discards the excess at once.
+    pub fn set_pending_cap(&mut self, cap: Option<usize>) -> Result<(), PendingCapError> {
+        if let Some(cap) = cap {
+            let max = self.config.sn_size.window_size() as usize - 1;
+            if cap == 0 {
+                return Err(PendingCapError::Zero);
+            }
+            if cap > max {
+                return Err(PendingCapError::AboveHalfTheSnSpace { cap, max });
+            }
+        }
+        self.pending_cap = cap;
+        self.enforce_pending_cap();
+        Ok(())
+    }
+
+    /// The pending cap in force.
+    pub fn pending_cap(&self) -> Option<usize> {
+        self.pending_cap
+    }
+
+    fn enforce_pending_cap(&mut self) {
+        let Some(cap) = self.pending_cap else {
+            return;
+        };
+        if self.tx_pending.len() <= cap {
+            return;
+        }
+        let excess = self.tx_pending.len() - cap;
+        let dropped: Vec<u32> = self.tx_pending.drain(..excess).map(|p| p.count).collect();
+        self.psi_counters.overflow += excess as u64;
+        debug!("PDCP TX: pending cap {cap} reached, COUNT(s) {dropped:?} discarded as overflow");
+    }
+
     // ========================================================================
     // Transmit (TS 38.323 §5.2.1)
     // ========================================================================
@@ -394,7 +538,83 @@ impl Pdcp {
     /// `TX_NEXT` advances even when the SDU is later discarded, per §5.2.1's
     /// NOTE 1 — the COUNT is associated at reception from upper layers, so
     /// reusing it for the next SDU would give two SDUs one COUNT.
+    ///
+    /// Expired timers are evaluated first, at `now_ms`, as on a drain: a caller
+    /// that drains only on a coarse tick still discards on time, and a PDU Set
+    /// that expired just now catches this SDU as a NOTE 1 follower (§5.3).
     pub fn submit_sdu(&mut self, sdu: &[u8], now_ms: u64) -> u32 {
+        self.discard_expired(now_ms);
+        let timer_ms = self.config.discard_timer_ms;
+        self.associate(sdu, now_ms, timer_ms, false, None)
+    }
+
+    /// Accept an SDU of the PDU Set `tag` from upper layers (§5.2.1, §5.3).
+    /// `None` is an untagged SDU, exactly as [`Self::submit_sdu`].
+    ///
+    /// The set's importance is its first SDU's (see [`psi_discard`]). The timer
+    /// started is `discardTimerForLowImportance` when it is configured, PSI-based
+    /// SDU discard is activated, and the set is low importance; otherwise
+    /// `discardTimer`. Returns the COUNT, or `None` when the set was already
+    /// discarded under `pdu-SetDiscard` and this SDU is discarded at reception
+    /// (§5.3 NOTE 1) before any COUNT is associated with it.
+    pub fn submit_sdu_in_set(
+        &mut self,
+        sdu: &[u8],
+        now_ms: u64,
+        tag: Option<PduSetTag>,
+    ) -> Option<u32> {
+        let Some(tag) = tag else {
+            return Some(self.submit_sdu(sdu, now_ms));
+        };
+        self.discard_expired(now_ms);
+        let (set, evicted) = self
+            .pdu_sets
+            .resolve(tag.set_id, tag.low_importance, now_ms);
+        let counters = &mut self.psi_counters;
+        counters.set_table_evictions += u64::from(evicted);
+        counters.importance_conflict += u64::from(set.conflict);
+        if set.low_importance {
+            counters.submitted_low += 1;
+        } else {
+            counters.submitted_high += 1;
+        }
+        if set.discarded && self.psi.pdu_set_discard {
+            counters.followers += 1;
+            if set.low_importance {
+                counters.discarded_low += 1;
+            } else {
+                counters.discarded_high += 1;
+            }
+            trace!(
+                "PDCP TX: SDU of discarded PDU Set {} discarded at reception",
+                tag.set_id
+            );
+            return None;
+        }
+        let low_timer_ms = self
+            .psi
+            .discard_timer_for_low_importance_ms
+            .filter(|_| self.psi_active && set.low_importance);
+        let (timer_ms, low_timer) = match low_timer_ms {
+            Some(ms) => (Some(ms), true),
+            None => (self.config.discard_timer_ms, false),
+        };
+        let pending_set = PendingSet {
+            set_id: tag.set_id,
+            low_importance: set.low_importance,
+        };
+        Some(self.associate(sdu, now_ms, timer_ms, low_timer, Some(pending_set)))
+    }
+
+    /// Associate `TX_NEXT` with the SDU, form its PDU and hold it with its timer.
+    fn associate(
+        &mut self,
+        sdu: &[u8],
+        armed_at_ms: u64,
+        timer_ms: Option<u64>,
+        low_timer: bool,
+        set: Option<PendingSet>,
+    ) -> u32 {
         let count = self.tx_next;
         // The SN is the COUNT's low bits, and `encode_header`'s masks are what
         // narrow it -- the modulo `sn_modulus` would express the same thing twice,
@@ -419,7 +639,10 @@ impl Pdcp {
             count,
             sdu: sdu.to_vec(),
             pdu,
-            armed_at_ms: now_ms,
+            armed_at_ms,
+            timer_ms,
+            low_timer,
+            set,
         });
         self.tx_next = self.tx_next.wrapping_add(1);
         trace!(
@@ -427,6 +650,7 @@ impl Pdcp {
             count % self.config.sn_size.sn_modulus(),
             self.tx_pending.len()
         );
+        self.enforce_pending_cap();
         count
     }
 
@@ -442,29 +666,97 @@ impl Pdcp {
         ready.into_iter().map(|pending| pending.pdu).collect()
     }
 
-    /// Drop every pending SDU whose `discardTimer` has expired (§5.2.1).
+    /// Take, in the order received (COUNT order), the whole PDUs that fit in
+    /// `max_bytes`, after discarding any whose timer expired; the rest stay
+    /// pending, their timers running. **Not TS 38.323:** a simulator affordance
+    /// standing in for an uplink grant at the PDCP/RLC boundary. A PDU is never
+    /// split, and the drain stops at the first PDU that does not fit, so a budget
+    /// smaller than the next PDU takes nothing.
+    pub fn take_transmittable_within(&mut self, now_ms: u64, max_bytes: usize) -> Vec<Vec<u8>> {
+        self.discard_expired(now_ms);
+        let mut used = 0usize;
+        let fits = self
+            .tx_pending
+            .iter()
+            .take_while(|pending| {
+                used += pending.pdu.len();
+                used <= max_bytes
+            })
+            .count();
+        self.tx_pending
+            .drain(..fits)
+            .map(|pending| pending.pdu)
+            .collect()
+    }
+
+    /// Drop every pending SDU whose `discardTimer` or
+    /// `discardTimerForLowImportance` has expired (§5.2.1, §5.3), and under
+    /// `pdu-SetDiscard` every pending SDU of the PDU Set of such an SDU.
     ///
-    /// Returns the COUNTs discarded, so a caller can log or count them.
+    /// Returns the COUNTs discarded, in the order they were held, so a caller can
+    /// log or count them. A discarded SDU whose PDU already went to RLC would be
+    /// "indicated to lower layers" (§5.3); here none has, see [`psi_discard`].
     pub fn discard_expired(&mut self, now_ms: u64) -> Vec<u32> {
-        let Some(timer_ms) = self.config.discard_timer_ms else {
-            return Vec::new();
+        self.pdu_sets.age_out(now_ms, self.config.discard_timer_ms);
+        // `saturating_sub`, because a caller passing a `now_ms` earlier than the
+        // arming instant must not wrap into a huge elapsed time and discard
+        // everything.
+        let expired = |pending: &PendingSdu| {
+            pending
+                .timer_ms
+                .is_some_and(|timer_ms| now_ms.saturating_sub(pending.armed_at_ms) >= timer_ms)
         };
-        let mut discarded = Vec::new();
-        self.tx_pending.retain(|pending| {
-            // `saturating_sub`, because a caller passing a `now_ms` earlier than
-            // the arming instant must not wrap into a huge elapsed time and
-            // discard everything.
-            let elapsed = now_ms.saturating_sub(pending.armed_at_ms);
-            if elapsed >= timer_ms {
-                discarded.push(pending.count);
-                false
-            } else {
-                true
+        let mut sets: BTreeSet<u32> = BTreeSet::new();
+        let mut set_entries: Vec<PendingSet> = Vec::new();
+        if self.psi.pdu_set_discard {
+            for pending in self.tx_pending.iter().filter(|p| expired(p)) {
+                if let Some(set) = pending.set {
+                    if sets.insert(set.set_id) {
+                        set_entries.push(set);
+                    }
+                }
             }
+        }
+        let mut discarded = Vec::new();
+        let mut low_timer_expired = false;
+        let counters = &mut self.psi_counters;
+        self.tx_pending.retain(|pending| {
+            let own = expired(pending);
+            let with_set = pending.set.is_some_and(|set| sets.contains(&set.set_id));
+            if !(own || with_set) {
+                return true;
+            }
+            low_timer_expired |= own && pending.low_timer;
+            discarded.push(pending.count);
+            if let Some(set) = pending.set {
+                if set.low_importance {
+                    counters.discarded_low += 1;
+                } else {
+                    counters.discarded_high += 1;
+                }
+            }
+            false
         });
-        if !discarded.is_empty() {
-            self.discarded_on_expiry += discarded.len() as u64;
-            debug!("PDCP TX: discardTimer expired for COUNT(s) {discarded:?} after {timer_ms} ms");
+        for set in set_entries {
+            let evicted = self.pdu_sets.mark_discarded(set, now_ms);
+            self.psi_counters.set_table_evictions += u64::from(evicted);
+            self.psi_counters.discarded_sets += 1;
+        }
+        if discarded.is_empty() {
+            return discarded;
+        }
+        self.discarded_on_expiry += discarded.len() as u64;
+        match self.config.discard_timer_ms {
+            Some(timer_ms) if !low_timer_expired && sets.is_empty() => {
+                debug!(
+                    "PDCP TX: discardTimer expired for COUNT(s) {discarded:?} after {timer_ms} ms"
+                );
+            }
+            _ => debug!(
+                "PDCP TX: discardTimer or discardTimerForLowImportance expired, COUNT(s) \
+                 {discarded:?} discarded, {} PDU Set(s) whole",
+                sets.len()
+            ),
         }
         discarded
     }
