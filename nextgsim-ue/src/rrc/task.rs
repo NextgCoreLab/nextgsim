@@ -8432,6 +8432,82 @@ mod tests {
         });
     }
 
+    /// **#743, #744**: with T302 not running nothing changes. A setup from
+    /// RRC_IDLE and a resume from RRC_INACTIVE go for every access category,
+    /// '0', '2', '3' and '7', and for none given, and the NAS hears of no
+    /// barring. A setup that fails otherwise than by an RRCReject (T300 expiry)
+    /// is still an establishment failure, not a barring.
+    #[test]
+    fn without_t302_every_access_category_goes_743_744() {
+        let categories = [
+            Some(AccessCategory::MT_ACCESS),
+            Some(AccessCategory::EMERGENCY),
+            Some(AccessCategory::MO_SIGNALLING),
+            Some(AccessCategory::MO_DATA),
+            None,
+        ];
+        let nas = OctetString::from_slice(&[0x7E, 0x00, 0x4C, 0x01]);
+        for category in categories {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_in_rrc_idle_744(&mut task, &mut nas_rx).await;
+                while rls_rx.try_recv().is_ok() {}
+                task.deliver_uplink_nas(1, nas.clone(), category).await;
+                let (channel, _) = next_uplink_rrc(&mut rls_rx);
+                assert_eq!(channel, RrcChannel::UlCcch, "{category:?}: the setup goes");
+                assert!(barring_reports_738(&mut nas_rx).is_empty(), "{category:?}");
+
+                task.on_t300_expiry().await;
+                assert_eq!(
+                    barring_reports_738(&mut nas_rx),
+                    ["establishment failed"],
+                    "{category:?}: T300 expiry is a failed setup, not a barring"
+                );
+            });
+
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                task.handle_downlink_rrc(
+                    1,
+                    RrcChannel::DlDcch,
+                    suspending_release(Some(30), vec![1]),
+                )
+                .await;
+                while rls_rx.try_recv().is_ok() {}
+                while nas_rx.try_recv().is_ok() {}
+                task.deliver_uplink_nas(1, nas.clone(), category).await;
+                let (channel, _) = next_uplink_rrc(&mut rls_rx);
+                assert_eq!(
+                    channel,
+                    RrcChannel::UlCcch1,
+                    "{category:?}: the resume goes"
+                );
+                assert!(barring_reports_738(&mut nas_rx).is_empty(), "{category:?}");
+            });
+        }
+
+        // The resume for uplink user data (mo-data) too.
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+                .await;
+            while rls_rx.try_recv().is_ok() {}
+            while nas_rx.try_recv().is_ok() {}
+            task.handle_resume_request_from_nas().await;
+            let (channel, _) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(channel, RrcChannel::UlCcch1);
+            assert!(barring_reports_738(&mut nas_rx).is_empty());
+        });
+    }
+
     /// **#744**, TS 38.331 §5.3.15.2: an RRCReject of a setup starts T302 with
     /// its waitTime and tells the NAS access barring is applicable, not that
     /// the establishment failed; the next setup for mobile originated data is
