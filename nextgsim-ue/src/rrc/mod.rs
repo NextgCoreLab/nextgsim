@@ -89,8 +89,9 @@ pub use handover::{
     TargetCellInfo,
 };
 pub use measurement::{
-    CellMeasResult, EutraCellKey, EutraMeasResult, MeasConfig, MeasEventType, MeasQuantity,
-    MeasurementManager, MeasurementReport, ReportTriggerConfig, ReportTriggerType, TriggeringCell,
+    A3Entering, CellMeasResult, EutraCellKey, EutraMeasResult, MeasConfig, MeasEventType,
+    MeasQuantity, MeasurementManager, MeasurementReport, ReportTriggerConfig, ReportTriggerType,
+    TriggeringCell,
 };
 pub use redcap::{RedCapMeasurementRestrictions, RedCapMode, RedCapRelease, ReducedMimoMode};
 pub use reestablishment::{

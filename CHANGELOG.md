@@ -12,6 +12,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- The UE logs two more things at INFO, as base for #451 (sense-to-connect).
+  - `MEAS: A3 entering pci=<pci> serving=<dBm> neighbour=<dBm>` when an NR neighbour's A3 entering
+    condition starts to hold. The line is logged once per run: not again while timeToTrigger runs,
+    and not while the neighbour stays triggered. That means at most one line per neighbour per
+    2.5 s RRC cycle. `pci` is the cell's SIB1 PCI once known.
+  - `Received handover command: target_pci=<pci> (local cell resolved later)` now ends with
+    ` serving=<dBm> target=<dBm>`, the levels last measured (`none` if never measured). The old
+    text is a prefix of the new line, so existing greps still match. Part of #451
 - The UE's `sim_truth_log: <path>` (off by default) writes its simulated ground truth for the
   sensing story: one JSON line per heartbeat round, `{"t_ms":<Unix-epoch ms>,"x":..,"y":..,"z":..}`,
   with the position that round's heartbeats carry and no UE identity. The file is mode 0600 and

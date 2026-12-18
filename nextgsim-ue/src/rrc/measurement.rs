@@ -47,7 +47,7 @@
 //! - 3GPP TS 38.331: NR; RRC protocol specification, §5.5.4
 //! - 3GPP TS 38.215: NR; Physical layer measurements
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{btree_map, BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 /// Measurement quantity types
@@ -369,6 +369,36 @@ fn nr_condition(
     }
 }
 
+/// An NR neighbour whose A3 entering condition (TS 38.331 §5.5.4.4, A3-1)
+/// started to hold in an evaluation: the first evaluation of a run, before
+/// `timeToTrigger` has elapsed (nextgsim #451 S1).
+///
+/// One per run, not per evaluation: the run lasts while the entering
+/// condition keeps holding, and then while the cell is in
+/// `cellsTriggeredList`. That is #612's first-sight/on-change rule applied to
+/// A3. Evaluations come once per RRC cycle (2.5 s), so a neighbour gets at most
+/// one per cycle even if its runs keep breaking and restarting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct A3Entering {
+    /// The neighbour's `physCellId` once its SIB1 has given it
+    /// ([`MeasurementManager::set_phys_cell_id`]), else its local cell id.
+    pub pci: u32,
+    /// Mp, the serving cell's RSRP, in dBm.
+    pub serving_dbm: i32,
+    /// Mn, the neighbour's RSRP, in dBm.
+    pub neighbour_dbm: i32,
+}
+
+impl A3Entering {
+    /// The INFO line: `MEAS: A3 entering pci=<pci> serving=<dBm> neighbour=<dBm>`.
+    pub fn log_line(&self) -> String {
+        format!(
+            "MEAS: A3 entering pci={} serving={} neighbour={}",
+            self.pci, self.serving_dbm, self.neighbour_dbm
+        )
+    }
+}
+
 /// Event state tracking for a single event
 #[derive(Debug, Clone, Default)]
 struct EventState {
@@ -458,6 +488,8 @@ pub struct MeasurementManager {
     eutra_freq_offsets: HashMap<u32, i32>,
     /// Pending reports to be sent
     pending_reports: Vec<MeasurementReport>,
+    /// The A3 entering runs that began in the latest evaluation (#451 S1).
+    a3_entering: Vec<A3Entering>,
 }
 
 impl MeasurementManager {
@@ -471,6 +503,7 @@ impl MeasurementManager {
             eutra_measurements: HashMap::new(),
             eutra_freq_offsets: HashMap::new(),
             pending_reports: Vec::new(),
+            a3_entering: Vec::new(),
         }
     }
 
@@ -518,6 +551,23 @@ impl MeasurementManager {
     /// The last reported level for a cell, if it has been measured.
     pub fn rsrp(&self, cell_id: i32) -> Option<i32> {
         self.measurements.get(&cell_id).and_then(|m| m.rsrp)
+    }
+
+    /// The last measured RSRP of the serving cell and of the cell carrying
+    /// `target_pci`, for the handover command's INFO line (#451 S1). Either is
+    /// `None` when the UE has not measured it; a PCI that does not fit the
+    /// 10-bit `physCellId` names no cell.
+    pub fn serving_and_target_rsrp(
+        &self,
+        serving_cell_id: Option<i32>,
+        target_pci: u32,
+    ) -> (Option<i32>, Option<i32>) {
+        let serving = serving_cell_id.and_then(|id| self.rsrp(id));
+        let target = u16::try_from(target_pci)
+            .ok()
+            .and_then(|pci| self.cell_id_for_pci(pci))
+            .and_then(|id| self.rsrp(id));
+        (serving, target)
     }
 
     /// Record a measurement for an inter-RAT (E-UTRA) cell (events B1/B2).
@@ -641,6 +691,7 @@ impl MeasurementManager {
     /// its own clock (nextgsim#467 compares the gNB's A3 replica with this
     /// evaluator on a seeded series); the RRC cycle passes `Instant::now()`.
     pub fn evaluate_events_at(&mut self, now: Instant) {
+        self.a3_entering.clear();
         let serving_cell_id = match self.serving_cell_id {
             Some(id) => id,
             None => return,
@@ -657,6 +708,12 @@ impl MeasurementManager {
         for config in configs {
             self.evaluate_event(&config, serving_cell_id, serving_rsrp, now);
         }
+    }
+
+    /// The A3 entering runs that began in the latest evaluation, each already
+    /// logged at INFO (#451 S1). Empty when none began.
+    pub fn a3_entering_last_evaluation(&self) -> &[A3Entering] {
+        &self.a3_entering
     }
 
     fn evaluate_event(
@@ -682,6 +739,12 @@ impl MeasurementManager {
 
         let mut generate_report = false;
         let mut triggered_cells: Vec<TriggeringCell> = Vec::new();
+        // NR neighbours whose A3 entering run starts in this evaluation, with Mn.
+        let mut a3_runs: Vec<(i32, i32)> = Vec::new();
+        let a3 = matches!(
+            trigger.trigger_type,
+            ReportTriggerType::Event(MeasEventType::A3)
+        );
 
         {
             let state = self.event_states.entry(meas_id).or_default();
@@ -710,7 +773,17 @@ impl MeasurementManager {
                         state.leaving_since.remove(&cell);
                     }
                 } else if verdict.entering {
-                    let since = *state.entering_since.entry(cell).or_insert(now);
+                    let since = match state.entering_since.entry(cell) {
+                        btree_map::Entry::Occupied(run) => *run.get(),
+                        btree_map::Entry::Vacant(run) => {
+                            // A run starts: the entering condition did not
+                            // hold for this cell in the previous evaluation.
+                            if let (true, Some(cell_id)) = (a3, cell.nr_cell_id()) {
+                                a3_runs.push((cell_id, verdict.level));
+                            }
+                            *run.insert(now)
+                        }
+                    };
                     if now.duration_since(since) >= ttt {
                         new_triggering |= state.cells_triggered.insert(cell);
                         state.entering_since.remove(&cell);
@@ -771,6 +844,24 @@ impl MeasurementManager {
                         state.reports_sent
                     );
                 }
+            }
+        }
+
+        // A3 is written against Mp, so it has verdicts only once the PCell is
+        // measured; `serving_rsrp` is then known.
+        if let Some(serving_dbm) = serving_rsrp {
+            for (cell_id, neighbour_dbm) in a3_runs {
+                let pci = self
+                    .measurements
+                    .get(&cell_id)
+                    .map_or(cell_id as u32, |m| m.pci);
+                let entering = A3Entering {
+                    pci,
+                    serving_dbm,
+                    neighbour_dbm,
+                };
+                tracing::info!("{}", entering.log_line());
+                self.a3_entering.push(entering);
             }
         }
 
@@ -1208,6 +1299,159 @@ mod tests {
 
         // Check event state
         assert_eq!(manager.triggered_cells(1), vec![TriggeringCell::Nr(2)]);
+    }
+
+    /// An A3 config (offset 3 dB, hysteresis 0) on a manager serving cell 1
+    /// at -90 dBm, with neighbour 2 measured at `neighbour_dbm`.
+    fn a3_manager(ttt_ms: u64, neighbour_dbm: i32) -> MeasurementManager {
+        let mut manager = MeasurementManager::new();
+        manager.set_serving_cell(Some(1));
+        manager.update_measurement(1, -90);
+        manager.update_measurement(2, neighbour_dbm);
+        let mut config = MeasConfig::default();
+        config.trigger_config.trigger_type = ReportTriggerType::Event(MeasEventType::A3);
+        config.trigger_config.a3_offset = Some(6);
+        config.trigger_config.hysteresis = 0;
+        config.trigger_config.time_to_trigger = ttt_ms;
+        manager.add_config(config);
+        manager
+    }
+
+    /// The RRC cycle (`RRC_CYCLE_INTERVAL_MS`): one evaluation each.
+    const CYCLE: Duration = Duration::from_millis(2500);
+
+    /// #451 S1: one `MEAS: A3 entering` per run, carrying the PCI SIB1 gave
+    /// (`set_phys_cell_id`), and none while the run persists: neither while
+    /// timeToTrigger runs nor while the cell stays triggered. A new run after
+    /// the cell has left `cellsTriggeredList` is logged again.
+    #[test]
+    fn a3_entering_is_logged_once_per_run_with_the_real_pci_451() {
+        let mut manager = a3_manager(640, -80);
+        manager.set_phys_cell_id(2, 32);
+        let t0 = Instant::now();
+        manager.evaluate_events_at(t0);
+        let first = manager.a3_entering_last_evaluation().to_vec();
+        assert_eq!(
+            first,
+            vec![A3Entering {
+                pci: 32,
+                serving_dbm: -90,
+                neighbour_dbm: -80
+            }]
+        );
+        assert_eq!(
+            first[0].log_line(),
+            "MEAS: A3 entering pci=32 serving=-90 neighbour=-80"
+        );
+        assert!(!is_triggered(&manager, 1), "timeToTrigger has not run yet");
+
+        // Triggered on the next cycle, then held: the run persists, no line.
+        for cycle in 1..=3 {
+            manager.evaluate_events_at(t0 + CYCLE * cycle);
+            assert!(is_triggered(&manager, 1));
+            assert!(
+                manager.a3_entering_last_evaluation().is_empty(),
+                "cycle {cycle}: the run persists"
+            );
+        }
+
+        // The neighbour falls back; it leaves after timeToTrigger.
+        manager.update_measurement(2, -95);
+        manager.evaluate_events_at(t0 + CYCLE * 4);
+        manager.evaluate_events_at(t0 + CYCLE * 5);
+        assert!(!is_triggered(&manager, 1));
+        assert!(manager.a3_entering_last_evaluation().is_empty());
+
+        // And comes back: a new run, a new line, with the new level.
+        manager.update_measurement(2, -70);
+        manager.evaluate_events_at(t0 + CYCLE * 6);
+        assert_eq!(
+            manager.a3_entering_last_evaluation(),
+            [A3Entering {
+                pci: 32,
+                serving_dbm: -90,
+                neighbour_dbm: -70
+            }]
+        );
+    }
+
+    /// A run that breaks before timeToTrigger has elapsed ends there; the next
+    /// time the entering condition holds is a new run. At most one line per
+    /// neighbour per evaluation, so per RRC cycle.
+    #[test]
+    fn a3_entering_restarts_after_a_run_breaks_before_time_to_trigger_451() {
+        let mut manager = a3_manager(5_120, -80);
+        let t0 = Instant::now();
+        manager.evaluate_events_at(t0);
+        assert_eq!(manager.a3_entering_last_evaluation().len(), 1);
+        manager.evaluate_events_at(t0 + CYCLE);
+        assert!(
+            manager.a3_entering_last_evaluation().is_empty(),
+            "still entering, timeToTrigger still running"
+        );
+        manager.update_measurement(2, -95);
+        manager.evaluate_events_at(t0 + CYCLE * 2);
+        assert!(manager.a3_entering_last_evaluation().is_empty());
+        manager.update_measurement(2, -80);
+        manager.evaluate_events_at(t0 + CYCLE * 3);
+        assert_eq!(manager.a3_entering_last_evaluation().len(), 1);
+        assert!(!is_triggered(&manager, 1), "the broken run never triggered");
+    }
+
+    /// Before SIB1 the PCI is the local cell id, as in the report (#324); each
+    /// neighbour starting a run gets its own line; and only A3 logs one.
+    #[test]
+    fn a3_entering_names_each_neighbour_and_only_for_a3_451() {
+        let mut manager = a3_manager(0, -80);
+        manager.update_measurement(3, -85);
+        manager.set_phys_cell_id(3, 48);
+        let mut a5 = MeasConfig {
+            meas_id: 5,
+            ..Default::default()
+        };
+        a5.trigger_config.trigger_type = ReportTriggerType::Event(MeasEventType::A5);
+        a5.trigger_config.threshold1 = Some(-85);
+        a5.trigger_config.threshold2 = Some(-90);
+        a5.trigger_config.time_to_trigger = 0;
+        manager.add_config(a5);
+        manager.evaluate_events_at(Instant::now());
+        assert!(is_triggered(&manager, 5), "the A5 event is live too");
+        let mut lines: Vec<String> = manager
+            .a3_entering_last_evaluation()
+            .iter()
+            .map(A3Entering::log_line)
+            .collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec![
+                "MEAS: A3 entering pci=2 serving=-90 neighbour=-80",
+                "MEAS: A3 entering pci=48 serving=-90 neighbour=-85",
+            ]
+        );
+    }
+
+    /// #451 S1: the handover command line's levels: the serving cell's, and
+    /// the cell found by the command's PCI, once SIB1 has given it.
+    #[test]
+    fn the_handover_levels_are_the_serving_cell_and_the_target_pci_451() {
+        let mut manager = a3_manager(0, -64);
+        assert_eq!(
+            manager.serving_and_target_rsrp(Some(1), 32),
+            (Some(-90), None),
+            "PCI 32 names no measured cell yet"
+        );
+        manager.set_phys_cell_id(2, 32);
+        assert_eq!(
+            manager.serving_and_target_rsrp(Some(1), 32),
+            (Some(-90), Some(-64))
+        );
+        assert_eq!(manager.serving_and_target_rsrp(None, 32), (None, Some(-64)));
+        assert_eq!(
+            manager.serving_and_target_rsrp(Some(1), 70_000),
+            (Some(-90), None),
+            "a PCI past u16 names no cell"
+        );
     }
 
     /// #359: A3 and A6 offsets and the hysteresis are in the signalled 0.5 dB

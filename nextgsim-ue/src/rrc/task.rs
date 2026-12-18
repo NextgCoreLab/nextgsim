@@ -244,6 +244,24 @@ fn no_radio_bearers() -> RadioBearerConfig {
     }
 }
 
+/// The INFO line for a received handover command (#451 S1): the levels the UE
+/// last measured for its serving cell and for the target, appended to the
+/// line's old text so that greps for `Received handover command: target_pci=`
+/// still match. A level the UE has not measured is `none`.
+fn handover_command_log_line(
+    target_pci: u32,
+    serving_dbm: Option<i32>,
+    target_dbm: Option<i32>,
+) -> String {
+    let level = |dbm: Option<i32>| dbm.map_or_else(|| "none".to_string(), |d| d.to_string());
+    format!(
+        "Received handover command: target_pci={target_pci} (local cell resolved later) \
+         serving={} target={}",
+        level(serving_dbm),
+        level(target_dbm)
+    )
+}
+
 /// Converts a broadcast SIB1 PLMN identity into the cell-selection PLMN type.
 ///
 /// `None` when the MCC is absent (TS 38.331 allows it to be omitted, meaning
@@ -4413,9 +4431,14 @@ impl RrcTask {
     ) {
         // Check if this is a handover reconfiguration
         if let Some(ho_command) = parse_handover_command(bytes) {
+            // The levels the last measurement cycle saw, the same ones the A3
+            // evaluation and its `MEAS: A3 entering` line used.
+            let (serving_dbm, target_dbm) = self
+                .measurement_manager
+                .serving_and_target_rsrp(self.serving_cell_id, ho_command.target_cell.pci);
             info!(
-                "Received handover command: target_pci={} (local cell resolved later)",
-                ho_command.target_cell.pci
+                "{}",
+                handover_command_log_line(ho_command.target_cell.pci, serving_dbm, target_dbm)
             );
             self.handle_handover_command(cell_id, ho_command).await;
             return;
@@ -6941,6 +6964,26 @@ impl Task for RrcTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #451 S1: the handover command line keeps its old text as a prefix, so
+    /// existing greps still match, and appends the two levels.
+    #[test]
+    fn the_handover_command_line_appends_the_levels_to_the_old_text_451() {
+        let line = handover_command_log_line(32, Some(-71), Some(-64));
+        assert_eq!(
+            line,
+            "Received handover command: target_pci=32 (local cell resolved later) serving=-71 \
+             target=-64"
+        );
+        assert!(line
+            .starts_with("Received handover command: target_pci=32 (local cell resolved later)"));
+        assert_eq!(
+            handover_command_log_line(5, None, Some(-80)),
+            "Received handover command: target_pci=5 (local cell resolved later) serving=none \
+             target=-80",
+            "a level never measured is named, not invented"
+        );
+    }
     use nextgsim_common::config::UeConfig;
     // The pre-SIB1 defaults, named in the #176 assertions so a reader can see that the
     // fixture values are deliberately NOT them.
