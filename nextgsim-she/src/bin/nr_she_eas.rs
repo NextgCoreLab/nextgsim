@@ -24,12 +24,22 @@ use nextgsim_she::d443a::eas::{Check, EasConfig, Registrar};
 use nextgsim_she::d443a::{ees_client, job, stamp, KEY, MODES};
 use tokio::net::UdpSocket;
 
+/// The demos this sidecar knows. D443A is always registered: the binary
+/// exists only with its feature, and it is the sidecar's own demo. Every
+/// other demo pushes its [`DemoSpec`] here **only under its own cargo
+/// feature** (the toggle convention, nextgsim#458), so a block naming a demo
+/// the build does not have fails startup with `DemoConfigError::UnknownKey`
+/// (nextgsim#472 X6).
+#[allow(clippy::vec_init_then_push)] // one push per demo feature
 fn registry() -> DemoRegistry {
-    DemoRegistry::new(&[DemoSpec {
+    let mut specs: Vec<DemoSpec> = Vec::new();
+    // D443A, EES selection on a UPF-measured comm + compute budget (nextgsim#471).
+    specs.push(DemoSpec {
         key: KEY,
         modes: MODES,
         requires: &[],
-    }])
+    });
+    DemoRegistry::new(&specs)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -291,6 +301,30 @@ mod tests {
         for mode in MODES {
             let (_, _, m) = prepare(&ON.replace("measured-budget", mode)).unwrap();
             assert_eq!(m, *mode);
+        }
+    }
+
+    /// The registry is a list a demo feature can push to; a default build
+    /// holds D443A alone, and a block for any other demo, even one another
+    /// build of the sidecar knows, fails startup naming the known keys.
+    #[test]
+    fn a_demo_block_this_build_does_not_register_is_refused_472() {
+        assert_eq!(registry().keys(), vec![KEY]);
+        for (key, enabled) in [
+            ("d443f-compute-upf", true),
+            ("d443f-compute-upf", false),
+            ("no-such-demo", true),
+        ] {
+            let text = format!("{ON}  {key}:\n    enabled: {enabled}\n    mode: colocated-eas\n");
+            let err = prepare(&text).expect_err(&text);
+            assert_eq!(
+                err,
+                format!(
+                    "demo config: unknown demo key \"{key}\" (this binary knows \
+                     [\"d443a-edge-budget\"])"
+                ),
+                "{text}"
+            );
         }
     }
 
