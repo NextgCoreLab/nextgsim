@@ -352,7 +352,9 @@ pub enum NasMessage {
     RrcConnectionRelease,
     /// The RRC connection was suspended to RRC_INACTIVE (from RRC, TS 38.331
     /// §5.3.8.3). The N1 NAS signalling connection survives it (TS 24.501
-    /// §5.3.1.4), so NAS keeps its secure exchange for the resume (#603).
+    /// §5.3.1.4): NAS enters 5GMM-CONNECTED mode with RRC inactive indication,
+    /// keeping its secure exchange (#603) and the sessions' suspended user plane
+    /// (#726) for the resume.
     RrcConnectionSuspended,
     /// The suspended RRC connection was resumed (from RRC, TS 38.331
     /// §5.3.13.4): the same N1 NAS signalling connection, not a new one (#603).
@@ -596,6 +598,12 @@ pub enum RrcMessage {
     },
     /// RRC notify (from NAS)
     RrcNotify,
+    /// Resume the suspended RRC connection (from NAS, TS 24.501 §5.3.1.4 b),
+    /// nextgsim #726): uplink user data is held for a PDU session whose user
+    /// plane is suspended. RRC in RRC_INACTIVE resumes with cause mo-data and no
+    /// NAS message (TS 38.331 §5.3.13.2); RRC already back in RRC_IDLE tells
+    /// the NAS the connection is gone (`NasMessage::RrcConnectionRelease`).
+    ResumeRrcConnection,
     /// KgNB handed down from the NAS plane once NAS security is active
     /// (TS 33.501 §6.9.4.1). The RRC task stores it and derives K_RRCint/
     /// K_RRCenc when the AS SecurityModeCommand arrives (Wave-6 I5).

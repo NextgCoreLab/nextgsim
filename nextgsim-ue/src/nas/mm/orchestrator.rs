@@ -213,6 +213,12 @@ pub enum MmOutput {
         /// "5GS forbidden tracking areas for regional provision of service".
         service: Vec<[u8; 6]>,
     },
+    /// Ask the lower layers to transition to RRC_CONNECTED (TS 24.501 §5.3.1.4
+    /// b), #726): uplink user data is held for a PDU session whose user-plane
+    /// resources are suspended with the RRC connection. No NAS message goes:
+    /// the resume brings the user plane back. The caller sends RRC
+    /// `RrcMessage::ResumeRrcConnection`.
+    RequestRrcResume,
 }
 
 /// The Uplink data status bit for `psi` (TS 24.501 §9.11.3.44).
@@ -705,30 +711,36 @@ pub struct MmOrchestrator {
     ///   connection (#603).
     ///
     /// An RRC suspend does not end the N1 NAS signalling connection
-    /// (§5.3.1.4), so the exchange is set aside in
-    /// [`Self::suspended_secure_exchange`] and comes back with the resume.
+    /// (§5.3.1.4), so the exchange stays through it (#603 review M1, #726):
+    /// §4.4.5 has the UE "send all NAS messages ciphered until the N1 NAS
+    /// signalling connection is released". A release, a lower-layer failure, a
+    /// failed resume or a new RRC connection (a resume that fell back to a
+    /// setup) ends that connection, and the exchange with it.
     secure_exchange: bool,
-    /// The secure exchange of an N1 NAS signalling connection whose RRC
-    /// connection is suspended (RRC_INACTIVE, #603 review M1). TS 24.501
-    /// §5.3.1.4: the UE stays in 5GMM-CONNECTED mode with RRC inactive
-    /// indication, and §4.4.5 has it "send all NAS messages ciphered until the
-    /// N1 NAS signalling connection is released". nextgsim's NAS treats the
-    /// suspend as a release (CM-IDLE), so the exchange is kept here and only a
-    /// successful RRC resume of that connection restores it
-    /// ([`Self::on_rrc_connection_resumed`]). A release, a lower-layer failure,
-    /// a failed resume or a new RRC connection (the resume fell back to a setup)
-    /// drops it: that is a new connection with no exchange yet.
-    suspended_secure_exchange: bool,
+    /// 5GMM-CONNECTED mode with RRC inactive indication (TS 24.501 §5.3.1.4,
+    /// #726): the NAS is 5GMM-CONNECTED and RRC is in RRC_INACTIVE. Set by an
+    /// RRC suspend ([`Self::on_rrc_connection_suspended`]); cleared by the
+    /// resume ([`Self::on_rrc_connection_resumed`]) and by every way back to
+    /// 5GMM-IDLE ([`Self::enter_5gmm_idle`]). The PDU sessions' user-plane
+    /// resources are suspended, not released: [`Self::up_down`] keeps them up,
+    /// so a fallback of the resume names them as active before it (§5.3.1.2),
+    /// and their uplink is held until the resume
+    /// ([`Self::uplink_ready_psis`]). Read it through
+    /// [`Self::is_rrc_inactive`], which also requires 5GMM-CONNECTED.
+    rrc_inactive: bool,
+    /// Whether [`MmOutput::RequestRrcResume`] went out for the current
+    /// RRC_INACTIVE period, so a burst of held uplink asks RRC once (#726).
+    rrc_resume_requested: bool,
     /// The PDU sessions whose user-plane resources are not established (#288,
     /// #601), as a PDU session status bitmap (TS 24.501 §9.11.3.44, bit n = PSI
     /// n). TS 24.501 §5.6.1.1 NOTE 1 has the lower layers tell the UE that per
     /// session, and RRC does when a reconfiguration gives a session its first
     /// DRB or takes its last (nextgsim #605, [`Self::on_user_plane_indication`]):
-    /// - a release of a registered UE's connection (RRC release or radio link
-    ///   failure) sets every active session, and so does an RRC suspend
-    ///   (`NasMessage::RrcConnectionSuspended`, #603), which
-    ///   [`Self::on_rrc_connection_suspended`] handles as a release that keeps
-    ///   the secure exchange;
+    /// - a release of a registered UE's connection (RRC release, radio link
+    ///   failure, fallback, failed resume) sets every active session. An RRC
+    ///   suspend does not (#726): the user plane is suspended with the RRC
+    ///   connection, not released (TS 24.501 §5.3.1.4), and its uplink is held
+    ///   by [`Self::is_rrc_inactive`] instead;
     /// - RRC's indication clears a session ("established") or sets an active one
     ///   ("released");
     /// - a SERVICE ACCEPT or REGISTRATION ACCEPT clears the sessions the
@@ -1054,7 +1066,8 @@ impl MmOrchestrator {
             sec: NasSecurityContext::new_3gpp(),
             partial_native: None,
             secure_exchange: false,
-            suspended_secure_exchange: false,
+            rrc_inactive: false,
+            rrc_resume_requested: false,
             up_down: 0,
             lower_layer_reported: 0,
             drbs_indicated: false,
@@ -1897,15 +1910,17 @@ impl MmOrchestrator {
     }
 
     /// RRC reported a change of the RRC connection (#642): log it and hand it to
-    /// its handler. Only a suspend, a radio link failure and a release return
-    /// outputs (a registration the end of the connection lets start).
+    /// its handler. Only a radio link failure, a release and a fallback return
+    /// outputs (a registration the end of the connection lets start, or the
+    /// message the fallback's RRCSetupComplete carries).
     ///
     /// - a setup: [`Self::on_rrc_connection_setup`], a new connection with no
     ///   secure exchange yet;
     /// - a resume: [`Self::on_rrc_connection_resumed`], the same N1 NAS
     ///   signalling connection, with the exchange it had (TS 24.501 §5.3.1.4);
-    /// - a suspend: [`Self::on_rrc_connection_suspended`], a release that keeps
-    ///   the exchange for the resume (#603);
+    /// - a suspend: [`Self::on_rrc_connection_suspended`], 5GMM-CONNECTED mode
+    ///   with RRC inactive indication, the exchange and the user plane kept for
+    ///   the resume (TS 24.501 §5.3.1.4, #603, #726);
     /// - a radio link failure: [`Self::on_radio_link_failure`], a release that
     ///   arms the §5.5.1.3.2 f) recovery update (#372);
     /// - a release: [`Self::on_nas_signalling_connection_released`], CM-IDLE,
@@ -2342,6 +2357,7 @@ impl MmOrchestrator {
                 if self.pending_reg_type != RegistrationType::EmergencyRegistration {
                     info!("T3510 expired: releasing the NAS signalling connection locally");
                     self.state.switch_cm_state(CmState::Idle);
+                    self.rrc_inactive = false;
                     self.forget_secure_exchange();
                     outs.push(MmOutput::ReleaseConnectionLocally);
                 }
@@ -2508,6 +2524,7 @@ impl MmOrchestrator {
         // procedure": the connection the request opened from 5GMM-IDLE
         info!("T3517 expired on a request from 5GMM-IDLE: releasing the NAS signalling connection locally");
         self.state.switch_cm_state(CmState::Idle);
+        self.rrc_inactive = false;
         self.forget_secure_exchange();
         vec![MmOutput::ReleaseConnectionLocally]
     }
@@ -5367,8 +5384,13 @@ impl MmOrchestrator {
     /// held (issue #267), so nothing is ready while a request from 5GMM-IDLE
     /// runs. A request from CM-CONNECTED holds only the sessions it asks for: a
     /// session whose user plane is up keeps sending.
+    ///
+    /// Nothing is ready in RRC inactive indication either (TS 24.501 §5.3.1.4,
+    /// #726): the user plane is suspended with the RRC connection, and the
+    /// held uplink asks for the resume that brings it back.
     pub fn uplink_ready_psis(&self) -> u16 {
         let held_back = !self.state.is_connected()
+            || self.is_rrc_inactive()
             || (self.timers.t3517.is_running() && self.sr_from_idle)
             // §5.2.3.2.3 a): in ATTEMPTING-REGISTRATION-UPDATE the UE "shall not
             // send any user data", even over a user plane still up (#277 review).
@@ -5426,6 +5448,27 @@ impl MmOrchestrator {
             return Vec::new();
         }
         let bit = psi.map_or(0, uplink_data_status_bit);
+        if self.is_rrc_inactive() && self.up_down & bit == 0 {
+            // §5.3.1.4 b) (#726): uplink user data for a session whose user
+            // plane is suspended asks the lower layers to transition to
+            // RRC_CONNECTED, with no NAS message; the resume brings the user
+            // plane back. The session is recorded as held, so a resume that
+            // falls back starts the §5.3.1.2 service request for it. A session
+            // whose user plane was down before the suspend takes the service
+            // request below, which resumes the connection to go.
+            if bit != 0 {
+                self.held_uplink_data_status =
+                    Some(self.held_uplink_data_status.unwrap_or(0) | bit);
+            }
+            if std::mem::replace(&mut self.rrc_resume_requested, true) {
+                return Vec::new();
+            }
+            info!(
+                "Uplink data for PSI {psi:?} in RRC inactive indication: asking the lower layers \
+                 to resume the RRC connection (TS 24.501 §5.3.1.4)"
+            );
+            return vec![MmOutput::RequestRrcResume];
+        }
         if bit == 0 {
             // No session to name: from 5GMM-IDLE a request without the IE, as
             // before PSIs travelled with the trigger.
@@ -6450,19 +6493,50 @@ impl MmOrchestrator {
     }
 
     /// The lower layers failed to establish the RRC connection a NAS message
-    /// was waiting for (T300 expiry, RRC reject). A service request in progress
-    /// is aborted: T3517 stopped, 5GMM-REGISTERED (TS 24.501 §5.6.1.7 l), #316),
-    /// and so is a de-registration (§5.5.2.2.6 a), #606). A registration in
-    /// progress is left to T3510.
-    pub fn on_rrc_establishment_failure(&mut self) {
-        // A resume that failed (T319, a reject, an RRCResume the UE could not
-        // apply) ends the suspended connection (#603 review M1).
-        self.suspended_secure_exchange = false;
-        if self.abort_service_request("RRC connection establishment failed") {
+    /// was waiting for (T300 expiry, RRC reject), or to resume a suspended one
+    /// (T319 expiry, a reject, an RRCResume the UE could not apply). A service
+    /// request in progress is aborted: T3517 stopped, 5GMM-REGISTERED (TS 24.501
+    /// §5.6.1.7 l), #316), and so is a de-registration (§5.5.2.2.6 a), #606). A
+    /// registration in progress is left to T3510.
+    ///
+    /// In 5GMM-CONNECTED mode with RRC inactive indication this is the failed
+    /// resumption of §5.3.1.4 (#726): the UE enters 5GMM-IDLE and recovers the N1
+    /// NAS signalling connection, with a service request when uplink user data
+    /// is pending (§5.6.1.1 i)/j)), else with a registration for mobility and
+    /// periodic registration update (§5.5.1.3.2 f)). Unless the procedure the
+    /// resume was for is still pending: a registration proceeds under T3510,
+    /// and the aborted service request is retried for its held uplink. RRC
+    /// reports no access barring on a failed resume, so §5.3.1.4 a) (stay in
+    /// RRC inactive) is not taken.
+    pub fn on_rrc_establishment_failure(&mut self) -> Vec<MmOutput> {
+        let resume_failed = self.is_rrc_inactive();
+        let aborted_sr = self.abort_service_request("RRC connection establishment failed");
+        if aborted_sr {
             self.schedule_aborted_service_request_retry();
         }
         // A de-registration is aborted too (§5.5.2.2.6 a), #606).
         self.abort_deregistration("RRC connection establishment failed");
+        if !resume_failed {
+            return Vec::new();
+        }
+        info!("Resumption of the RRC connection failed: 5GMM-IDLE (TS 24.501 §5.3.1.4)");
+        self.enter_5gmm_idle();
+        if !self.state.is_registered()
+            || aborted_sr
+            || self.state.mm_substate() == MmSubState::RegisteredInitiated
+        {
+            return Vec::new();
+        }
+        if self.held_uplink_data_status.is_some() {
+            return self.retry_held_uplink_service_request(
+                "Failed resume with uplink data pending (TS 24.501 §5.3.1.4)",
+            );
+        }
+        info!(
+            "Failed resume: registration for mobility and periodic update to recover the N1 \
+             NAS signalling connection (TS 24.501 §5.3.1.4, §5.5.1.3.2 f))"
+        );
+        self.start_registration(RegistrationType::MobilityRegistrationUpdating)
     }
 
     /// A SERVICE REQUEST was aborted by a release or a lower-layer failure
@@ -6493,39 +6567,100 @@ impl MmOrchestrator {
         self.sr_abort_retry_at = Some(std::time::Instant::now() + wait);
     }
 
-    /// No secure exchange of NAS messages any more, on this connection or on a
-    /// suspended one (#603).
+    /// No secure exchange of NAS messages any more on this connection (#603).
     fn forget_secure_exchange(&mut self) {
         self.secure_exchange = false;
-        self.suspended_secure_exchange = false;
     }
 
-    /// The RRC connection was suspended (RRC_INACTIVE, TS 38.331 §5.3.8.3).
-    /// Handled as a release, as before, except that the secure exchange is
-    /// kept for the resume: the N1 NAS signalling connection survives the
-    /// suspend (TS 24.501 §5.3.1.4), and so does ciphering (§4.4.5). Clearing
-    /// it sent every non-initial uplink after the resume unciphered (#603
-    /// review M1). A suspend of a resumed-and-suspended connection (an RNA
-    /// update answered with another suspend) keeps it as well.
+    /// 5GMM-CONNECTED mode with RRC inactive indication (TS 24.501 §5.3.1.4,
+    /// #726): 5GMM-CONNECTED, with the RRC connection suspended.
+    pub fn is_rrc_inactive(&self) -> bool {
+        self.rrc_inactive && self.state.is_connected()
+    }
+
+    /// Enter 5GMM-IDLE: the N1 NAS signalling connection is gone, and with it
+    /// its secure exchange (§4.4.4.2), every session's user-plane resources
+    /// (#288, #601), what RRC reported about them (#605) and any DRB an Accept
+    /// inferred (#643); RRC inactive indication ends too (#726). The pending
+    /// procedures are the caller's business.
+    fn enter_5gmm_idle(&mut self) {
+        self.state.switch_cm_state(CmState::Idle);
+        self.rrc_inactive = false;
+        self.rrc_resume_requested = false;
+        self.forget_secure_exchange();
+        if self.state.is_registered() {
+            self.up_down = self.active_pdu_sessions;
+        }
+        self.lower_layer_reported = 0;
+        self.inferred_up = 0;
+    }
+
+    /// The RRC connection was suspended (RRC_INACTIVE, TS 38.331 §5.3.8.3): the
+    /// UE enters 5GMM-CONNECTED mode with RRC inactive indication (TS 24.501
+    /// §5.3.1.4, #726). It is not a release: the N1 NAS signalling connection
+    /// survives, and so do its secure exchange (§4.4.5, #603 review M1) and the
+    /// sessions' user-plane resources, which are suspended with the RRC
+    /// connection. Uplink user data is held meanwhile and asks the lower
+    /// layers to resume ([`Self::uplink_pending`]); a NAS message resumes on its
+    /// own (RRC resumes to send it). A suspend while already inactive (an RNA
+    /// update answered with another suspend) stays inactive.
+    ///
+    /// Before #726 the suspend was handled as a release (#603): CM-IDLE, the
+    /// user plane down, so a resume that fell back named no session as active
+    /// before it (§5.3.1.2).
+    ///
+    /// A service request in progress is aborted, as on a release (#316): its
+    /// SERVICE ACCEPT cannot arrive on a suspended connection, and a T3517 left
+    /// running would hold its uplink. Its held uplink is retried
+    /// (`Self::schedule_aborted_service_request_retry`), and that request
+    /// resumes the connection. A registration or de-registration in progress
+    /// runs on under T3510 or T3521, whose retransmission resumes it.
     pub fn on_rrc_connection_suspended(&mut self) -> Vec<MmOutput> {
-        let exchange = self.secure_exchange || self.suspended_secure_exchange;
-        let outs = self.on_nas_signalling_connection_released();
-        self.suspended_secure_exchange = exchange;
-        outs
+        if !self.state.is_connected() {
+            debug!(
+                "RRC connection suspended in 5GMM-IDLE: no N1 NAS signalling connection to keep"
+            );
+            return Vec::new();
+        }
+        if self.abort_service_request("RRC connection suspended") {
+            self.schedule_aborted_service_request_retry();
+        }
+        if !self.rrc_inactive {
+            info!(
+                "5GMM-CONNECTED mode with RRC inactive indication; user plane suspended for \
+                 {:#06x} (TS 24.501 §5.3.1.4)",
+                self.active_pdu_sessions & !self.up_down
+            );
+        }
+        self.rrc_inactive = true;
+        self.rrc_resume_requested = false;
+        Vec::new()
     }
 
     /// The suspended RRC connection was resumed (TS 38.331 §5.3.13.4): the UE
-    /// is CM-CONNECTED on the same N1 NAS signalling connection, with the
-    /// secure exchange it had before the suspend (#603 review M1).
+    /// leaves RRC inactive indication for 5GMM-CONNECTED mode (TS 24.501
+    /// §5.3.1.4, #726), on the same N1 NAS signalling connection and with the
+    /// secure exchange it had (#603 review M1). The suspended user plane is
+    /// back, so the uplink held for it goes ([`Self::uplink_ready_psis`]); RRC
+    /// reported any session the RRCResume released or added (#671).
+    ///
+    /// A resume the NAS did not see suspended (it entered 5GMM-IDLE meanwhile)
+    /// is a connection without a secure exchange, like a setup.
     pub fn on_rrc_connection_resumed(&mut self) {
+        let was_inactive = self.is_rrc_inactive();
         self.state.switch_cm_state(CmState::Connected);
+        self.rrc_inactive = false;
+        self.rrc_resume_requested = false;
         // #643: the DRBs came back with the resume, and RRC indicated none.
         self.drbs_indicated = false;
-        if std::mem::take(&mut self.suspended_secure_exchange) {
-            self.secure_exchange = true;
-        }
+        self.trim_held_uplink();
         debug!(
-            "RRC connection resumed: secure exchange {}",
+            "RRC connection resumed{}: secure exchange {}",
+            if was_inactive {
+                " (RRC inactive indication ends)"
+            } else {
+                ""
+            },
             if self.secure_exchange {
                 "kept"
             } else {
@@ -6544,12 +6679,19 @@ impl MmOrchestrator {
     /// every session's user plane on the connection, and an Accept's inference
     /// waits for it (`Self::drbs_indicated`, #643). A re-establishment, from
     /// CM-CONNECTED, keeps the DRBs the connection had, indicated or not.
+    ///
+    /// A setup in RRC inactive indication (a resume RRC gave up on, then a new
+    /// connection for the NAS message it held) means the suspended connection
+    /// is gone: the UE passes through 5GMM-IDLE first (#726).
     pub fn on_rrc_connection_setup(&mut self) {
+        if self.is_rrc_inactive() {
+            info!("RRC connection set up in RRC inactive indication: the suspended connection is gone");
+            self.enter_5gmm_idle();
+        }
         if self.state.is_idle() {
             self.drbs_indicated = true;
         }
         self.state.switch_cm_state(CmState::Connected);
-        self.suspended_secure_exchange = false;
     }
 
     /// The lower layers indicated a fallback of the RRC connection (#669, TS
@@ -6563,7 +6705,9 @@ impl MmOrchestrator {
     ///   update.
     ///
     /// The Uplink data status IE names the sessions whose user plane was active
-    /// before the fallback, and those with uplink data pending. The NAS message
+    /// before the fallback, and those with uplink data pending. In 5GMM-CONNECTED
+    /// mode with RRC inactive indication (a resume that fell back, §5.3.1.4) the
+    /// sessions whose user plane the suspend suspended count as active (#726). The NAS message
     /// rides the RRCSetupComplete, which RRC holds until it arrives. When there
     /// is nothing to send (not registered, or a request barred), the connection
     /// is released locally, so RRC does not wait for a message that never comes.
@@ -6580,13 +6724,7 @@ impl MmOrchestrator {
         // a) enter 5GMM-IDLE: the connection's secure exchange and user-plane
         // state go with it, as on a release. The pending procedures do not:
         // they are proceeded with.
-        self.state.switch_cm_state(CmState::Idle);
-        self.forget_secure_exchange();
-        if self.state.is_registered() {
-            self.up_down = self.active_pdu_sessions;
-        }
-        self.lower_layer_reported = 0;
-        self.inferred_up = 0;
+        self.enter_5gmm_idle();
 
         let mut outs = if self.deregistration_in_progress() {
             match self.dereg_pdu.clone() {
@@ -6630,12 +6768,16 @@ impl MmOrchestrator {
     }
 
     /// The NAS signalling connection was released (RRC release or radio link
-    /// failure; an RRC suspend comes here through
-    /// [`Self::on_rrc_connection_suspended`], #603): the UE is CM-IDLE. Starts
-    /// the initial registration a network-initiated de-registration deferred
-    /// to this point (TS 24.501 §5.5.2.3.2), unless one has already been
-    /// started.
+    /// failure): the UE is CM-IDLE. Starts the initial registration a
+    /// network-initiated de-registration deferred to this point (TS 24.501
+    /// §5.5.2.3.2), unless one has already been started.
+    ///
+    /// In RRC inactive indication this is RRC leaving RRC_INACTIVE for RRC_IDLE
+    /// (§5.3.1.4, #726): the UE enters 5GMM-IDLE, and uplink held for a
+    /// suspended user plane, which no resume will now send, starts a service
+    /// request.
     pub fn on_nas_signalling_connection_released(&mut self) -> Vec<MmOutput> {
+        let was_inactive = self.is_rrc_inactive();
         self.state.switch_cm_state(CmState::Idle);
         // TS 24.501 §5.5.2.2.6 a): so does a de-registration (#606).
         self.abort_deregistration("NAS signalling connection released");
@@ -6647,17 +6789,11 @@ impl MmOrchestrator {
         if self.abort_service_request("NAS signalling connection released") {
             self.schedule_aborted_service_request_retry();
         }
-        // A secure exchange belongs to one connection (§4.4.4.2).
-        self.forget_secure_exchange();
-        // So do the user-plane resources, of every session (#288, #601), and
-        // what RRC reported about them (#605): the next connection's RRC
-        // reports afresh.
-        if self.state.is_registered() {
-            self.up_down = self.active_pdu_sessions;
-        }
-        self.lower_layer_reported = 0;
+        // A secure exchange belongs to one connection (§4.4.4.2). So do the
+        // user-plane resources, of every session (#288, #601), and what RRC
+        // reported about them (#605): the next connection's RRC reports afresh.
         // #643: no DRB is due on a connection that is gone.
-        self.inferred_up = 0;
+        self.enter_5gmm_idle();
         if std::mem::take(&mut self.mobility_registration_on_release) && self.state.is_registered()
         {
             info!(
@@ -6666,6 +6802,16 @@ impl MmOrchestrator {
             );
             return self
                 .build_and_send_registration(RegistrationType::MobilityRegistrationUpdating);
+        }
+        // A registered UE: the deferred re-registration below is for a
+        // de-registered one.
+        if was_inactive && self.state.is_registered() && !self.service_request_in_progress() {
+            let outs = self.retry_held_uplink_service_request(
+                "RRC_INACTIVE ended in RRC_IDLE with uplink held (TS 24.501 §5.3.1.4)",
+            );
+            if !outs.is_empty() {
+                return outs;
+            }
         }
         if !std::mem::take(&mut self.reregistration_on_release) {
             return Vec::new();
@@ -17098,7 +17244,7 @@ mod tests {
     /// suspend). Before, the suspend cleared the exchange like a release did,
     /// and the uplink after the resume went out unciphered.
     ///
-    /// REVERT-VERIFIED: with the suspend handled as a release (the exchange
+    /// REVERT-VERIFIED (before #726): with the suspend handled as a release (the exchange
     /// cleared), this fails at "after the resume"; without the second-suspend
     /// carry-over, at "after a second suspend".
     #[test]
@@ -17108,9 +17254,12 @@ mod tests {
         assert_eq!(status_uplink_603(&mut orch).0, ciphered, "precondition");
 
         orch.on_rrc_connection_suspended();
-        assert!(orch.state().is_idle(), "the suspend is handled as before");
+        assert!(
+            orch.state().is_connected() && orch.is_rrc_inactive(),
+            "5GMM-CONNECTED mode with RRC inactive indication (#726)"
+        );
         orch.on_rrc_connection_resumed();
-        assert!(!orch.state().is_idle());
+        assert!(orch.state().is_connected() && !orch.is_rrc_inactive());
         assert_eq!(status_uplink_603(&mut orch).0, ciphered, "after the resume");
 
         let count = *orch.security_context().uplink_count();
@@ -17150,7 +17299,9 @@ mod tests {
             ("a radio link failure", |o| {
                 o.on_radio_link_failure();
             }),
-            ("a failed resume", |o| o.on_rrc_establishment_failure()),
+            ("a failed resume", |o| {
+                o.on_rrc_establishment_failure();
+            }),
             ("a resume that fell back to a setup", |o| {
                 o.on_rrc_connection_setup()
             }),
@@ -17240,9 +17391,15 @@ mod tests {
         assert_eq!(status_uplink_603(&mut orch).0, ciphered, "precondition");
 
         orch.on_rrc_connection_event(RrcConnectionEvent::Suspended);
-        assert!(orch.state().is_idle(), "a suspend: CM-IDLE");
+        assert!(
+            orch.state().is_connected() && orch.is_rrc_inactive(),
+            "a suspend: 5GMM-CONNECTED with RRC inactive indication (#726)"
+        );
         orch.on_rrc_connection_event(RrcConnectionEvent::Resumed);
-        assert!(!orch.state().is_idle(), "a resume: CM-CONNECTED");
+        assert!(
+            orch.state().is_connected() && !orch.is_rrc_inactive(),
+            "a resume: CM-CONNECTED"
+        );
         assert_eq!(
             status_uplink_603(&mut orch).0,
             ciphered,
@@ -17275,7 +17432,9 @@ mod tests {
         ] {
             let mut orch = registered_ue_in(CmState::Connected);
             orch.on_rrc_connection_event(event);
-            assert!(orch.state().is_idle(), "{event:?}: CM-IDLE");
+            // #726: a suspend keeps the N1 NAS signalling connection.
+            let idle = event != RrcConnectionEvent::Suspended;
+            assert_eq!(orch.state().is_idle(), idle, "{event:?}: CM-IDLE {idle}");
             assert_eq!(
                 orch.connection_recovery_pending, recovery,
                 "radio link failure: only it arms the recovery update ({event:?})"
@@ -17655,7 +17814,7 @@ mod tests {
                 o.on_radio_link_failure();
             }),
             ("RRC establishment failure", CmState::Idle, |o| {
-                o.on_rrc_establishment_failure()
+                o.on_rrc_establishment_failure();
             }),
         ];
         for (what, cm, event) in cases {
@@ -21358,41 +21517,71 @@ mod tests {
     /// reports it as a setup, from CM-CONNECTED, §5.3.7) keeps the connection
     /// and its DRBs, so it does not start the wait either.
     ///
+    /// Since #726 the suspend is RRC inactive indication, not a release: PSI 1,
+    /// whose user plane was up, is suspended, and its uplink asks for the resume
+    /// with no NAS message (TS 24.501 §5.3.1.4 b)). PSI 2, which the first
+    /// Accept reported not re-established, waits out its backoff and then asks
+    /// with a SERVICE REQUEST from 5GMM-CONNECTED, which the resume carries
+    /// (§5.3.1.4 a)); its Accept arrives on the resumed connection, where no RRC
+    /// indication follows it.
+    ///
     /// REVERT-VERIFIED (specs/evidence-643): with the resume not ending the
     /// wait for DRBs, this fails at "re-established: false"; with a
     /// re-establishment starting it, at "re-established: true".
     #[test]
     fn on_a_resumed_connection_the_accept_still_decides_643() {
         let psi1 = psi_bits_601(&[1]);
+        let psi2 = psi_bits_601(&[2]);
         for reestablished in [false, true] {
-            let mut orch = idle_with_sessions_643(&[1]);
-            service_request_on_a_new_connection_643(&mut orch, &[1]);
-            accept_service_request_601(&mut orch, Some(0), 2);
+            let mut orch = idle_with_sessions_643(&[1, 2]);
+            service_request_on_a_new_connection_643(&mut orch, &[1, 2]);
+            accept_service_request_601(&mut orch, Some(psi2), 2);
             orch.on_user_plane_indication(1, true);
-            assert_eq!(orch.uplink_ready_psis() & psi1, psi1, "precondition: up");
+            assert_eq!(
+                orch.uplink_ready_psis() & psi1,
+                psi1,
+                "precondition: PSI 1 up"
+            );
+            assert_eq!(
+                orch.uplink_ready_psis() & psi2,
+                0,
+                "precondition: PSI 2 down"
+            );
 
             // RRC suspends the connection, and resumes it for the next uplink.
             orch.on_rrc_connection_suspended();
             let outs = orch.uplink_pending(Some(1));
+            assert!(
+                matches!(outs.as_slice(), [MmOutput::RequestRrcResume]),
+                "PSI 1's suspended user plane: a resume, no NAS message: {outs:?}"
+            );
+            orch.up_clock_advance += UP_REESTABLISH_BACKOFF_BASE * 2;
+            let outs = orch.tick();
             assert_eq!(
                 sent_service_request_601(&orch, &outs),
-                Some((true, Some(psi1)))
+                Some((false, Some(psi2))),
+                "PSI 2's backoff is over: a SERVICE REQUEST from 5GMM-CONNECTED"
             );
             orch.on_rrc_connection_resumed();
             if reestablished {
                 orch.on_rrc_connection_setup();
             }
+            assert_eq!(
+                orch.uplink_ready_psis() & psi1,
+                psi1,
+                "re-established: {reestablished}: PSI 1 is back with the resume"
+            );
             let outs = accept_service_request_601(&mut orch, Some(0), 3);
             assert_eq!(sent_service_request_601(&orch, &outs), None, "{outs:?}");
             orch.up_clock_advance += INFERRED_USER_PLANE_DRB_WAIT * 2;
             assert!(orch.tick().is_empty(), "re-established: {reestablished}");
             assert_eq!(
-                orch.uplink_ready_psis() & psi1,
-                psi1,
-                "re-established: {reestablished}: the resumed DRB is never indicated, and is \
-                 not waited for"
+                orch.uplink_ready_psis() & (psi1 | psi2),
+                psi1 | psi2,
+                "re-established: {reestablished}: the resumed DRBs are never indicated, and \
+                 are not waited for"
             );
-            assert!(orch.uplink_pending(Some(1)).is_empty());
+            assert!(orch.uplink_pending(Some(2)).is_empty());
         }
     }
 
@@ -23167,13 +23356,11 @@ mod tests {
                 full.registration_type.registration_type,
                 RegistrationType::MobilityRegistrationUpdating
             );
-            let expected = if suspended {
-                // The suspend took the user plane down with the connection
-                // (#603): nothing was up when the resume fell back.
-                None
-            } else {
-                uplink_data_status(&[5])
-            };
+            // #726: the suspend suspends PSI 5's user plane rather than
+            // releasing it, so a resume that falls back names it as active before
+            // the fallback, as a fallback from CM-CONNECTED does (§5.3.1.4).
+            // Before, the suspend took it down (#603) and this was `None`.
+            let expected = uplink_data_status(&[5]);
             assert_eq!(full.uplink_data_status, expected, "suspended={suspended}");
             assert_eq!(orch.registration_uplink_data_status, expected);
             assert_eq!(orch.state().mm_substate(), MmSubState::RegisteredInitiated);
@@ -23290,5 +23477,249 @@ mod tests {
             orch.fallback_active_psis, 0,
             "the unsent update's sessions do not reach a later one"
         );
+    }
+
+    // ========================================================================
+    // 5GMM-CONNECTED mode with RRC inactive indication (#726)
+    // ========================================================================
+
+    /// A registered UE, 5GMM-CONNECTED, with PDU sessions 5 and 6 whose user
+    /// plane is up, whose RRC connection is then suspended (#726).
+    fn suspended_with_sessions_726() -> MmOrchestrator {
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_pdu_session_established(5);
+        orch.on_pdu_session_established(6);
+        orch.on_rrc_connection_suspended();
+        assert!(
+            orch.is_rrc_inactive(),
+            "precondition: RRC inactive indication"
+        );
+        orch
+    }
+
+    /// **#726**, the issue's case. TS 24.501 §5.3.1.4: a suspend puts the UE in
+    /// 5GMM-CONNECTED mode with RRC inactive indication, so its sessions' user
+    /// plane is suspended, not released. Uplink data for PSI 5 is held and asks
+    /// the lower layers to resume, with no NAS message, once for the burst. The
+    /// resume falls back to an RRCSetup: the UE enters 5GMM-IDLE, and the
+    /// SERVICE REQUEST (§5.3.1.2, §5.3.1.4) names in its Uplink data status the
+    /// sessions whose user plane was active before the fallback, 5 and 6. It is
+    /// an initial NAS message on the new connection.
+    ///
+    /// Before, the suspend was a release (#603): the uplink sent a SERVICE
+    /// REQUEST at once, and after a fallback no session counted as active.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-726): with the suspend handled as a
+    /// release again, this fails at "precondition: RRC inactive indication";
+    /// with the uplink not recorded as held, at "service type data, for the
+    /// held uplink" (a signalling request); with a resume asked for on every packet, at "one request for a
+    /// burst".
+    #[test]
+    fn a_resume_that_falls_back_names_the_sessions_active_before_the_suspend_726() {
+        let mut orch = suspended_with_sessions_726();
+        assert_eq!(
+            orch.uplink_ready_psis(),
+            0,
+            "the suspended user plane sends nothing"
+        );
+        let outs = orch.uplink_pending(Some(5));
+        assert!(
+            matches!(outs.as_slice(), [MmOutput::RequestRrcResume]),
+            "a resume, no NAS message: {outs:?}"
+        );
+        assert!(
+            orch.uplink_pending(Some(5)).is_empty(),
+            "one request for a burst"
+        );
+        assert!(
+            orch.uplink_pending(Some(6)).is_empty(),
+            "one request for a burst"
+        );
+        assert!(!orch.service_request_in_progress());
+
+        let outs = orch.on_rrc_connection_event(RrcConnectionEvent::Fallback);
+        assert!(
+            orch.state().is_idle() && !orch.is_rrc_inactive(),
+            "5GMM-IDLE"
+        );
+        assert_eq!(
+            fallback_outputs_669(&outs),
+            (1, false),
+            "a SERVICE REQUEST for the held uplink: {outs:?}"
+        );
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(
+            pdu[1],
+            u8::from(SecurityHeaderType::IntegrityProtected),
+            "an initial NAS message"
+        );
+        let (outer, inner) = open_initial_service_request(&orch, pdu);
+        assert_eq!(
+            outer.service_type.service_type,
+            ServiceType::Data,
+            "service type data, for the held uplink"
+        );
+        assert_eq!(
+            inner.as_ref().unwrap_or(&outer).uplink_data_status,
+            uplink_data_status(&[5, 6]),
+            "the sessions active before the fallback"
+        );
+    }
+
+    /// **#726**: the resume brings the suspended user plane back (the DRBs were
+    /// kept, TS 38.331 §5.3.13.4), so the held uplink goes with no SERVICE
+    /// REQUEST, and its held record is cleared: a later fallback must not name
+    /// it as pending. A second suspend asks for its own resume.
+    #[test]
+    fn the_resume_brings_the_suspended_user_plane_back_without_a_service_request_726() {
+        let both = uplink_data_status(&[5, 6]).unwrap();
+        let mut orch = suspended_with_sessions_726();
+        orch.uplink_pending(Some(5));
+        assert_eq!(orch.held_uplink_data_status, uplink_data_status(&[5]));
+
+        orch.on_rrc_connection_event(RrcConnectionEvent::Resumed);
+        assert!(orch.state().is_connected() && !orch.is_rrc_inactive());
+        assert_eq!(
+            orch.uplink_ready_psis() & both,
+            both,
+            "the user plane is back"
+        );
+        assert_eq!(orch.held_uplink_data_status, None, "nothing held any more");
+        assert!(
+            orch.uplink_pending(Some(5)).is_empty(),
+            "the forwarder sends it"
+        );
+        assert!(!orch.service_request_in_progress());
+
+        orch.on_rrc_connection_suspended();
+        assert!(
+            matches!(
+                orch.uplink_pending(Some(6)).as_slice(),
+                [MmOutput::RequestRrcResume]
+            ),
+            "a second suspend asks for its own resume"
+        );
+    }
+
+    /// **#726**, TS 24.501 §5.3.1.4: a failed resumption (T319, a reject, an
+    /// RRCResume the UE cannot apply) enters 5GMM-IDLE and recovers the N1 NAS
+    /// signalling connection: with uplink data pending, a SERVICE REQUEST naming
+    /// it (§5.6.1.1); else a registration for mobility and periodic registration
+    /// update (§5.5.1.3.2 f)). Both initial NAS messages. A registration in
+    /// progress proceeds under T3510 instead. Outside RRC inactive indication a
+    /// failure starts nothing, as before.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-726): with a failed resume handled as
+    /// any establishment failure (no 5GMM-IDLE, no recovery), this fails at
+    /// "5GMM-IDLE".
+    #[test]
+    fn a_failed_resume_enters_5gmm_idle_and_recovers_the_connection_726() {
+        let mut orch = suspended_with_sessions_726();
+        orch.uplink_pending(Some(5));
+        let outs = orch.on_rrc_establishment_failure();
+        assert!(
+            orch.state().is_idle() && !orch.is_rrc_inactive(),
+            "5GMM-IDLE"
+        );
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((true, uplink_data_status(&[5]))),
+            "uplink pending: a SERVICE REQUEST from 5GMM-IDLE naming it"
+        );
+
+        let mut orch = suspended_with_sessions_726();
+        let outs = orch.on_rrc_establishment_failure();
+        assert!(orch.state().is_idle(), "no uplink pending: 5GMM-IDLE");
+        let pdu = first_sent_pdu(&outs);
+        assert_eq!(pdu[1], u8::from(SecurityHeaderType::IntegrityProtected));
+        let (_outer, full) = open_registration_request(&orch, pdu);
+        assert_eq!(
+            full.registration_type.registration_type,
+            RegistrationType::MobilityRegistrationUpdating,
+            "no uplink pending: a mobility registration update"
+        );
+
+        let mut orch = suspended_with_sessions_726();
+        orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        assert!(
+            orch.on_rrc_establishment_failure().is_empty(),
+            "a registration in progress proceeds"
+        );
+        assert!(orch.timers().t3510.is_running());
+
+        let mut orch = registered_ue_in(CmState::Idle);
+        assert!(
+            orch.on_rrc_establishment_failure().is_empty(),
+            "not in RRC inactive indication: nothing new"
+        );
+    }
+
+    /// **#726**: RRC leaving RRC_INACTIVE for RRC_IDLE (a release, or a resume
+    /// RRC gave up on, `RrcMessage::ResumeRrcConnection`) ends RRC inactive
+    /// indication in 5GMM-IDLE (§5.3.1.4). The uplink held for the suspended
+    /// user plane, which no resume will send now, starts a SERVICE REQUEST
+    /// naming it. With no uplink held nothing is sent.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-726): without that SERVICE REQUEST, this
+    /// fails at "a SERVICE REQUEST for the held uplink".
+    #[test]
+    fn rrc_inactive_ending_in_rrc_idle_asks_for_the_held_uplink_726() {
+        let mut orch = suspended_with_sessions_726();
+        orch.uplink_pending(Some(6));
+        let outs = orch.on_rrc_connection_event(RrcConnectionEvent::Released);
+        assert!(orch.state().is_idle() && !orch.is_rrc_inactive());
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((true, uplink_data_status(&[6]))),
+            "a SERVICE REQUEST for the held uplink"
+        );
+
+        let mut orch = suspended_with_sessions_726();
+        assert!(orch
+            .on_rrc_connection_event(RrcConnectionEvent::Released)
+            .is_empty());
+        assert!(orch.state().is_idle());
+    }
+
+    /// **#726**: what a suspend does to procedures in progress, and the edges of
+    /// RRC inactive indication. A SERVICE REQUEST in progress is aborted as on a
+    /// release (T3517 stopped, #316); a de-registration runs on under T3521. A
+    /// suspend in 5GMM-IDLE leaves 5GMM-IDLE. A setup in RRC inactive indication
+    /// (a new connection) passes through 5GMM-IDLE: every session's user plane
+    /// is down, and the DRBs are awaited (#643).
+    ///
+    /// REVERT-VERIFIED (specs/evidence-726): with a setup not passing through
+    /// 5GMM-IDLE, this fails at the setup's "connected, not inactive" check.
+    #[test]
+    fn a_suspend_and_the_edges_of_rrc_inactive_indication_726() {
+        let mut orch = connected_without_user_plane_with_sr_in_flight();
+        orch.on_rrc_connection_suspended();
+        assert!(orch.is_rrc_inactive());
+        assert!(!orch.service_request_in_progress() && !orch.timers().t3517.is_running());
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.start_deregistration(false);
+        orch.on_rrc_connection_suspended();
+        assert!(
+            orch.deregistration_in_progress() && orch.timers().t3521.is_running(),
+            "the de-registration runs on"
+        );
+
+        let mut orch = registered_ue_in(CmState::Idle);
+        orch.on_rrc_connection_suspended();
+        assert!(orch.state().is_idle() && !orch.is_rrc_inactive());
+
+        let mut orch = suspended_with_sessions_726();
+        orch.on_rrc_connection_setup();
+        assert!(
+            orch.state().is_connected() && !orch.is_rrc_inactive(),
+            "connected, not inactive"
+        );
+        assert_eq!(
+            orch.uplink_ready_psis() & uplink_data_status(&[5, 6]).unwrap(),
+            0,
+            "a new connection: no session's user plane is up"
+        );
+        assert!(orch.drbs_indicated);
     }
 }

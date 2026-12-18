@@ -967,9 +967,15 @@ mod tests {
             NgapMessage::SctpAssociationUp { client_id: 0, .. }
         ));
 
-        // The AMF restarts elsewhere: A is gone, the name now points at B.
+        // The AMF restarts elsewhere: B comes up, A is gone, and the name now
+        // points at B. B is another port on 127.0.0.1 rather than another
+        // loopback IP: re-resolution compares whole socket addresses and a
+        // connection uses the resolved one as is, so a new port is a new address
+        // to the code under test, and macOS has no 127.0.0.2 (#711). B binds
+        // while A still holds its port, so the two cannot coincide.
+        let (b, _b_task) = amf_stand_in("127.0.0.1:0".parse().unwrap()).await;
+        assert_ne!(a, b, "the AMF's new address differs from its old one");
         a_task.abort();
-        let (b, _b_task) = amf_stand_in("127.0.0.2:0".parse().unwrap()).await;
         *dns.lock().unwrap() = vec![b];
 
         assert!(matches!(
@@ -1060,8 +1066,11 @@ mod tests {
     /// with no close, leaving the old association up at the AMF.
     #[tokio::test]
     async fn a_new_connection_request_closes_the_association_it_replaces() {
+        // Two AMFs on 127.0.0.1, told apart by port: the second request only has
+        // to name a different target, and macOS has no 127.0.0.2 (#711).
         let (a, _a_task) = amf_stand_in("127.0.0.1:0".parse().unwrap()).await;
-        let (b, _b_task) = amf_stand_in("127.0.0.2:0".parse().unwrap()).await;
+        let (b, _b_task) = amf_stand_in("127.0.0.1:0".parse().unwrap()).await;
+        assert_ne!(a, b);
         let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
         let task = SctpTask::new(task_base);

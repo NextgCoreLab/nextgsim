@@ -843,11 +843,13 @@ impl UeApp {
                         | NasMessage::RadioLinkFailure
                         | NasMessage::RrcConnectionRelease => {
                             // #642: the orchestrator hands each to its handler,
-                            // where a test pins the routing. A release, a radio
-                            // link failure and a suspend can start a registration
-                            // that waited for the connection to go (TS 24.501
-                            // §5.5.2.3.2, #265); a suspend keeps the secure
-                            // exchange for the resume (§5.3.1.4, #603); a
+                            // where a test pins the routing. A release and a
+                            // radio link failure can start a registration that
+                            // waited for the connection to go (TS 24.501
+                            // §5.5.2.3.2, #265); a suspend is 5GMM-CONNECTED with
+                            // RRC inactive indication, the secure exchange and
+                            // user plane kept for the resume (§5.3.1.4, #603,
+                            // #726); a
                             // fallback enters 5GMM-IDLE and sends the message
                             // the RRCSetupComplete carries (§5.3.1.2, #669).
                             if let Some(event) = msg.rrc_connection_event() {
@@ -879,7 +881,21 @@ impl UeApp {
                             warn!("RRC establishment failure");
                             // A lower-layer failure before the service request
                             // completed aborts it (TS 24.501 §5.6.1.7 l), #316).
-                            orch.on_rrc_establishment_failure();
+                            // A failed resume in RRC inactive indication enters
+                            // 5GMM-IDLE and recovers the connection (§5.3.1.4,
+                            // #726).
+                            let outs = orch.on_rrc_establishment_failure();
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
                         }
                         NasMessage::Paging { paging_s_tmsi } => {
                             info!(
@@ -1554,6 +1570,11 @@ async fn process_mm_outputs(
                     );
                     process_sm_outputs(sm_outs, orch, task_base, tun_tx, pdu_counter).await;
                 }
+            }
+            MmOutput::RequestRrcResume => {
+                // TS 24.501 §5.3.1.4 b) (#726): uplink user data for a suspended
+                // user plane; RRC resumes the connection (TS 38.331 §5.3.13.2).
+                let _ = task_base.rrc_tx.send(RrcMessage::ResumeRrcConnection).await;
             }
             MmOutput::ReleaseConnectionLocally => {
                 // TS 24.501 §5.5.1.2.7 c) / §5.5.1.3.7 c) (nextgsim #275): drop the

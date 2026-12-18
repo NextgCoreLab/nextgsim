@@ -95,6 +95,30 @@ fn gnb_config(octet: u8) -> GnbConfig {
     }
 }
 
+/// Whether this host has the gNB's loopback address `ip`, for a test whose
+/// gNB binds its sockets there: the RLS port 4997 and the GTP-U port 2152 are
+/// fixed, so each test's gNB needs an address of its own.
+///
+/// Linux treats every 127/8 address as local, but macOS configures only
+/// 127.0.0.1 on `lo0`, so there a bind to another loopback address fails with
+/// `AddrNotAvailable` and the test is skipped with a note (#732). Never on
+/// Linux: there the failure panics, so CI keeps the test.
+fn loopback_or_skip(ip: IpAddr, test: &str) -> bool {
+    match std::net::UdpSocket::bind((ip, 0)) {
+        Ok(_) => true,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AddrNotAvailable && !cfg!(target_os = "linux") =>
+        {
+            eprintln!(
+                "SKIPPED {test}: {ip} is not a local address on this host (macOS configures \
+                 only 127.0.0.1 on lo0); Linux CI runs this test (#732)"
+            );
+            false
+        }
+        Err(e) => panic!("cannot bind {ip}: {e}"),
+    }
+}
+
 /// A UDP heartbeat from a UE, as the UE RLS task sends it.
 fn heartbeat_bytes(sti: u64) -> Bytes {
     let msg =
@@ -109,6 +133,12 @@ fn heartbeat_bytes(sti: u64) -> Bytes {
 #[tokio::test]
 async fn an_rls_heartbeat_reaches_the_gnb_nwdaf_task() {
     let config = gnb_config(2);
+    if !loopback_or_skip(
+        config.link_ip,
+        "an_rls_heartbeat_reaches_the_gnb_nwdaf_task",
+    ) {
+        return;
+    }
     let rls_addr = SocketAddr::new(config.link_ip, DEFAULT_RLS_PORT);
 
     let mut wiring = GnbWiring::new(config, DEFAULT_CHANNEL_CAPACITY);
@@ -264,6 +294,9 @@ async fn ue_shutdown_reaches_the_6g_tasks() {
 async fn the_ue_rrc_cycle_feeds_the_ue_nwdaf_reporter() {
     let gnb_config = gnb_config(4);
     let gnb_ip = gnb_config.link_ip;
+    if !loopback_or_skip(gnb_ip, "the_ue_rrc_cycle_feeds_the_ue_nwdaf_reporter") {
+        return;
+    }
     let gnb_manager = GnbWiring::new(gnb_config, DEFAULT_CHANNEL_CAPACITY).spawn(true);
 
     let ue_config = UeConfig {
@@ -304,6 +337,9 @@ async fn the_rls_tick_feeds_the_gnb_agent() {
         nwdaf_enabled: false,
         ..gnb_config(6)
     };
+    if !loopback_or_skip(config.link_ip, "the_rls_tick_feeds_the_gnb_agent") {
+        return;
+    }
     let mut wiring = GnbWiring::new(config, DEFAULT_CHANNEL_CAPACITY);
     let sixg = wiring
         .sixg
