@@ -108,10 +108,12 @@ pub struct HandoverCommand {
     /// path was the one that lost it.
     pub t304_ms: u16,
     /// The whole `RRCReconfiguration`, when it carried a `radioBearerConfig`
-    /// (nextgsim #626): the DRBs the UE runs on the target. Applied when the
-    /// handover completes (TS 38.331 §5.3.5.3, §5.3.5.6, §5.3.5.11), so a T304
-    /// expiry has no bearer configuration to revert. `None` keeps the UE's DRBs
-    /// as they are, which is what a command naming no radio bearer did before.
+    /// (nextgsim #626) or `fullConfig` (#725): the DRBs the UE runs on the
+    /// target. Applied when the handover completes (TS 38.331 §5.3.5.3,
+    /// §5.3.5.6, §5.3.5.11), so a T304 expiry has no bearer configuration to
+    /// revert. With `fullConfig` and no `radioBearerConfig` that releases every
+    /// DRB, as §5.3.5.11 says. `None`, a delta command naming no radio bearer,
+    /// keeps the UE's DRBs as they are.
     pub bearer_reconfiguration: Option<Vec<u8>>,
 }
 
@@ -189,7 +191,8 @@ impl HandoverManager {
     }
 
     /// The `RRCReconfiguration` of the handover in progress, when it states radio
-    /// bearers (#626), see [`HandoverCommand::bearer_reconfiguration`].
+    /// bearers (#626) or `fullConfig` (#725), see
+    /// [`HandoverCommand::bearer_reconfiguration`].
     pub fn bearer_reconfiguration(&self) -> Option<&[u8]> {
         self.command
             .as_ref()
@@ -407,10 +410,12 @@ pub fn parse_handover_command(pdu: &[u8]) -> Option<HandoverCommand> {
         // field's own doc for what running on the wrong T304 cost.
         t304_ms: decoded.t304_ms,
         // #626: kept whole, for the completion to apply with the same functions an
-        // ordinary reconfiguration's radio bearers go through.
+        // ordinary reconfiguration's radio bearers go through. A `fullConfig`
+        // command naming no radio bearer is kept too (#725): §5.3.5.11 releases
+        // the UE's DRBs.
         bearer_reconfiguration: decode_rrc_reconfiguration(pdu)
             .ok()
-            .filter(|data| data.radio_bearer_config.is_some())
+            .filter(|data| data.radio_bearer_config.is_some() || data.full_config)
             .map(|_| pdu.to_vec()),
     })
 }

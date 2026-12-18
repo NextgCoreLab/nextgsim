@@ -22,6 +22,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   behave as before. Nothing in the UE or gNB configures it yet. Part of #478
 
 ### Changed
+- The intra-gNB and DAPS handover commands restate the UE's DRBs in a `radioBearerConfig` beside
+  their `fullConfig`, as the inter-gNB command does since #626, and the UE applies TS 38.331
+  §5.3.5.11 as written. A `fullConfig` handover command that names no DRB now releases the UE's
+  DRBs; before, the UE kept them. #725
 - nr-ue, nr-gnb, lte-ue and lte-enb take their shutdown path on SIGTERM as on Ctrl+C, so
   `docker stop`, `docker compose down` and a pod termination stop them cleanly instead of killing
   them (or, as PID 1, waiting out the grace period). #652
