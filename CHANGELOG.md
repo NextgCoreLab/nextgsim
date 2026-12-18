@@ -71,6 +71,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   uplink held meanwhile. nr-gnb pages only by the 5G-S-TMSI (on the AMF's Paging), so it never
   sends RAN paging. #739
 
+- nr-ue applies access barring by access category (TS 24.501 §4.5, TS 38.331 §5.3.14.2). The NAS
+  gives RRC the access category of each initial NAS message (0 for a paging response, 2 for
+  emergency, 7 for data, 3 otherwise), and while T302 runs RRC bars every access attempt except
+  categories 0 and 2: a setup from RRC_IDLE as well as a resume from RRC_INACTIVE, where an
+  emergency resume now goes. An RRCReject of a setup tells the NAS access barring applies instead
+  of reporting a failed establishment. A barred service request or registration from 5GMM-IDLE is
+  not started: the uplink stays held, a registration update waits in
+  5GMM-REGISTERED.UPDATE-NEEDED, and both start when the barring is alleviated. #743 #744
+
 ### Fixed
 - nr-ue: when RRC resumes on its own (RAN paging, mt-Access, which T302 does not bar) while T302
   still bars the resume the NAS asked for, the uplink held under the barring now asks for its
