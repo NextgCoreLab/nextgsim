@@ -314,6 +314,7 @@ mod tests {
             sn_size: PdcpSnSize::Sn12,
             discard_timer_ms: Some(100),
             t_reordering_ms: Some(50),
+            sn_gap_report: false,
         });
         pdcp.configure_psi_discard(PsiDiscardConfig {
             discard_timer_for_low_importance_ms: Some(10),

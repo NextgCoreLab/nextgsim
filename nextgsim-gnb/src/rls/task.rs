@@ -2981,6 +2981,77 @@ mod tests {
         }
     }
 
+    /// #614: a UE PDCP entity configured with `sn-GapReport` discards COUNT 0
+    /// while COUNT 1 is held, and sends a PDCP SN gap report (TS 38.323 §5.16.1)
+    /// ahead of COUNT 1. The gNB delivers COUNT 1 to GTP as it arrives (§5.16.2)
+    /// rather than after `t-Reordering`, the ~1.5 s the test above waits.
+    #[cfg(feature = "drb-pdcp")]
+    #[tokio::test]
+    async fn an_sn_gap_report_releases_the_sdu_behind_a_ue_discard_at_once_614() {
+        let ue = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
+        let gnb_addr = {
+            let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
+            probe.local_addr().unwrap()
+        };
+
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, mut gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut task = RlsTask::with_bind_address(task_base, gnb_addr);
+        tokio::spawn(async move { task.run(rls_rx).await });
+
+        let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
+            sti: 0x0C0F_FEE0,
+            sim_pos: SimCoord::new(0, 0, 0),
+        }));
+        ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
+
+        let payload = vec![0x6E; 16];
+        #[cfg(feature = "sdap-dataplane")]
+        let sdu = nextgsim_pdcp::sdap::build_ul_pdu(TEST_QFI, &payload)
+            .expect("a test QFI must fit the 6-bit SDAP field");
+        #[cfg(not(feature = "sdap-dataplane"))]
+        let sdu = payload.clone();
+        let mut ue_pdcp = nextgsim_pdcp::Pdcp::new(nextgsim_pdcp::PdcpConfig {
+            discard_timer_ms: Some(10),
+            sn_gap_report: true,
+            ..nextgsim_pdcp::PdcpConfig::default()
+        });
+        ue_pdcp.submit_sdu(b"discarded", 0);
+        ue_pdcp.submit_sdu(&sdu, 5);
+        let sent = ue_pdcp.take_transmittable(10);
+        assert_eq!(sent.len(), 2, "the gap report, then COUNT 1");
+
+        for (sn, pdcp_pdu) in (0u16..).zip(sent) {
+            let rlc = nextgsim_rlc::RlcUmPdu {
+                si: nextgsim_rlc::SegmentationInfo::FullSdu,
+                sn,
+                so: None,
+                data: pdcp_pdu,
+            }
+            .encode_sn12();
+            let framed = codec::encode(&RlsProtocolMessage::PduTransmission(RlsPduTransmission {
+                sti: 0x0C0F_FEE0,
+                pdu_type: PduType::Data,
+                pdu_id: u32::from(sn),
+                payload: 1, // PSI 1
+                pdu: Bytes::from(rlc),
+                c_rnti: None,
+            }));
+            ue.send_to(&framed, gnb_addr).await.expect("an uplink PDU");
+        }
+
+        // Well inside t-Reordering (1 s) and the 500 ms tick.
+        let delivered = tokio::time::timeout(Duration::from_millis(300), gtp_rx.recv())
+            .await
+            .expect("COUNT 1 must reach GTP on arrival, not after t-Reordering");
+        match delivered {
+            Some(TaskMessage::Message(GtpMessage::DataPduDelivery { pdu, .. })) => {
+                assert_eq!(pdu.data(), &payload[..], "delivered intact");
+            }
+            other => panic!("expected COUNT 1 at GTP, got {other:?}"),
+        }
+    }
+
     /// The uplink direction keys the same way, so two sessions reassembling at
     /// once do not share one buffer: both hold their own SN 0 partial SDU.
     #[tokio::test]
