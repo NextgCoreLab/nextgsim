@@ -240,6 +240,10 @@ pub struct RlsTask {
     started_at: std::time::Instant,
     /// Whether `Simulated motion started` was logged (#462): once per run.
     motion_started: bool,
+    /// The `sim_truth_log` (nextgsim#469): one line per heartbeat round with
+    /// the position the heartbeats carry. Opened by [`Self::from_ue_config`]
+    /// when the config names one; `None` otherwise.
+    truth_log: Option<crate::sim_truth::SimTruthLog>,
     /// The NTN uplink pre-compensation in force, derived from SIB19
     /// (TS 38.300 §16.14.2.2, issue #56).
     ///
@@ -373,6 +377,7 @@ impl RlsTask {
             #[cfg(feature = "sdap-dataplane")]
             sdap_rules: HashMap::new(),
             started_at: std::time::Instant::now(),
+            truth_log: None,
             motion_started: false,
             // No pre-compensation until a SIB19 says otherwise (issue #56). A
             // terrestrial UE never leaves this state, which is what keeps every
@@ -413,7 +418,18 @@ impl RlsTask {
             gnb_search_hosts,
             ..Default::default()
         };
-        Self::new(task_base, config)
+        // nextgsim#469: the UE binary has already created this file once at
+        // start-up, so a path it cannot write fails there; this second open
+        // (truncating the still-empty file) can only fail if the path changed
+        // in between, and then the UE runs on without a truth log.
+        let truth_log = task_base.config.sim_truth_log.as_deref().and_then(|path| {
+            crate::sim_truth::SimTruthLog::create(std::path::Path::new(path))
+                .map_err(|e| error!("sim_truth_log {path}: cannot open ({e}); no truth lines"))
+                .ok()
+        });
+        let mut task = Self::new(task_base, config);
+        task.truth_log = truth_log;
+        task
     }
 
     /// The literal addresses plus the latest resolution of every hostname.
@@ -1025,6 +1041,16 @@ impl RlsTask {
         let pos = self.motion_position(self.started_at.elapsed());
         self.cell_search
             .set_position(SimCoord::new(pos.x, pos.y, pos.z));
+        // nextgsim#469: the truth a sensing demo scores against, once per
+        // round, whatever the number of cells this round reaches.
+        if let Some(log) = self.truth_log.as_mut() {
+            log.record(
+                crate::sim_truth::unix_ms(std::time::SystemTime::now()),
+                pos.x,
+                pos.y,
+                pos.z,
+            );
+        }
         for (addr, heartbeat) in self.cell_search.create_heartbeats() {
             self.send_rls_message(addr, &RlsProtocolMessage::Heartbeat(heartbeat))
                 .await;
@@ -2053,6 +2079,85 @@ mod tests {
             "the route, not the start"
         );
         assert!(task.motion_started);
+    }
+
+    /// nextgsim#469 S1, off: a config without `sim_truth_log` gives the task
+    /// no truth log, so heartbeat rounds write nothing.
+    #[tokio::test]
+    async fn no_truth_log_by_default() {
+        let config = test_config();
+        assert!(config.sim_truth_log.is_none());
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(config, 16);
+        let mut task = RlsTask::from_ue_config(task_base);
+        assert!(task.truth_log.is_none());
+        task.send_heartbeats().await;
+        assert!(task.truth_log.is_none());
+    }
+
+    /// nextgsim#469 S1, on: each heartbeat round writes one line with the
+    /// round's Unix-epoch ms and the position the heartbeats carry.
+    #[tokio::test]
+    async fn each_heartbeat_round_writes_one_truth_line() {
+        use nextgsim_common::config::{SimPosition, SimRoute};
+        let path = std::env::temp_dir().join(format!(
+            "nextgsim-rls-truth-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let config = UeConfig {
+            sim_position: SimPosition { x: 15, y: 0, z: 30 },
+            sim_route: Some(SimRoute {
+                waypoints: vec![SimPosition {
+                    x: 105,
+                    y: 0,
+                    z: 30,
+                }],
+                speed_mps: 1.0,
+                start_after_secs: 20.0,
+            }),
+            sim_truth_log: Some(path.display().to_string()),
+            ..test_config()
+        };
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(config, 16);
+        let mut task = RlsTask::from_ue_config(task_base);
+        assert!(task.truth_log.is_some(), "the config's path is opened");
+        let before = crate::sim_truth::unix_ms(std::time::SystemTime::now());
+        task.send_heartbeats().await;
+        task.send_heartbeats().await;
+        let after = crate::sim_truth::unix_ms(std::time::SystemTime::now());
+        let text = std::fs::read_to_string(&path).expect("read");
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("JSON"))
+            .collect();
+        assert_eq!(lines.len(), 2, "one line per round: {text}");
+        for line in &lines {
+            let t = line["t_ms"].as_u64().expect("t_ms");
+            assert!(
+                (before..=after).contains(&t),
+                "{t} not in {before}..={after}"
+            );
+            assert_eq!(
+                (&line["x"], &line["y"], &line["z"]),
+                (&15.into(), &0.into(), &30.into())
+            );
+            let keys: Vec<&String> = line.as_object().expect("object").keys().collect();
+            assert_eq!(
+                keys.len(),
+                4,
+                "t_ms and the position only, no identity: {line}"
+            );
+        }
+        let carried = task.cell_search.create_heartbeats();
+        assert!(!carried.is_empty(), "test_config searches one gNB");
+        for (_, hb) in carried {
+            assert_eq!(
+                (hb.sim_pos.x, hb.sim_pos.y, hb.sim_pos.z),
+                (15, 0, 30),
+                "the line is what the heartbeats carry"
+            );
+        }
     }
 
     #[test]

@@ -12,6 +12,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- The UE's `sim_truth_log: <path>` (off by default) writes its simulated ground truth for the
+  sensing story: one JSON line per heartbeat round, `{"t_ms":<Unix-epoch ms>,"x":..,"y":..,"z":..}`,
+  with the position that round's heartbeats carry and no UE identity. The file is mode 0600 and
+  writing stops at 10 MB. The UE refuses it for a run of more than one UE instance. Part of #469
 - nextgsim-pdcp implements Rel-18 PSI-based SDU discard and PDU Set based discard on the transmit
   side (TS 38.323 §5.2.1, §5.3). `discardTimerForLowImportance` (one of the 16 TS 38.331 values,
   shorter than `discardTimer`) runs for SDUs of a low-importance PDU Set while PSI-based discard is
