@@ -731,6 +731,14 @@ pub struct MmOrchestrator {
     /// Whether [`MmOutput::RequestRrcResume`] went out for the current
     /// RRC_INACTIVE period, so a burst of held uplink asks RRC once (#726).
     rrc_resume_requested: bool,
+    /// The lower layers reported the resumption of the RRC connection failed
+    /// with access barring applicable for all access categories except '0' and
+    /// '2' (TS 38.331 §5.3.15.2), and the UE stayed in RRC inactive indication
+    /// (TS 24.501 §5.3.1.4 a), nextgsim#738). Until RRC reports the barring
+    /// alleviated (T302, §5.3.14.4) the held uplink does not ask for another
+    /// resume and only the exempt service requests may start. Cleared with RRC
+    /// inactive indication.
+    resume_barred: bool,
     /// The PDU sessions whose user-plane resources are not established (#288,
     /// #601), as a PDU session status bitmap (TS 24.501 §9.11.3.44, bit n = PSI
     /// n). TS 24.501 §5.6.1.1 NOTE 1 has the lower layers tell the UE that per
@@ -1068,6 +1076,7 @@ impl MmOrchestrator {
             secure_exchange: false,
             rrc_inactive: false,
             rrc_resume_requested: false,
+            resume_barred: false,
             up_down: 0,
             lower_layer_reported: 0,
             drbs_indicated: false,
@@ -5559,6 +5568,12 @@ impl MmOrchestrator {
         if exempt {
             return None;
         }
+        // TS 24.501 §5.3.1.4 a) (#738): the resume was rejected with access
+        // barring for every access category except '0' and '2'; a request would
+        // only ask RRC for the barred resume again.
+        if self.resume_barred && self.is_rrc_inactive() {
+            return Some("access barred: the RRC resume was rejected (T302)");
+        }
         // §5.6.1.7 a): no service request until T3525 expires. The exempt
         // requests above (paging response, emergency, emergency services
         // fallback, high priority access) are not held.
@@ -6539,6 +6554,66 @@ impl MmOrchestrator {
         self.start_registration(RegistrationType::MobilityRegistrationUpdating)
     }
 
+    /// RRC reports that the resumption of the RRC connection the NAS asked for
+    /// failed, and that it stays in RRC_INACTIVE (TS 38.331 §5.3.15.2: an
+    /// RRCReject, or a resume refused while T302 runs).
+    ///
+    /// TS 24.501 §5.3.1.4 a) (#738): with access barring applicable for all
+    /// access categories except '0' and '2', the UE stays in 5GMM-CONNECTED mode
+    /// with RRC inactive indication. The procedure the resume was for cannot
+    /// complete: a service request in progress is aborted and its held uplink
+    /// retried after its backoff, a de-registration is aborted (§5.5.2.2.6 a),
+    /// #606), a registration is left to T3510, as on any establishment failure.
+    /// The held uplink waits for the barring to be alleviated
+    /// ([`Self::on_access_barring_alleviated`]).
+    ///
+    /// Without the barring indication, or outside RRC inactive indication, this
+    /// is §5.3.1.4 b): [`Self::on_rrc_establishment_failure`].
+    pub fn on_rrc_resume_failure(&mut self, access_barred: bool) -> Vec<MmOutput> {
+        if !access_barred || !self.is_rrc_inactive() {
+            return self.on_rrc_establishment_failure();
+        }
+        info!(
+            "Resumption of the RRC connection failed with access barring: staying in \
+             5GMM-CONNECTED mode with RRC inactive indication (TS 24.501 §5.3.1.4 a))"
+        );
+        if self.abort_service_request("RRC connection resume barred") {
+            self.schedule_aborted_service_request_retry();
+        }
+        self.abort_deregistration("RRC connection resume barred");
+        self.resume_barred = true;
+        // Held uplink must not ask for the barred resume again; the alleviation
+        // asks for it.
+        self.rrc_resume_requested = true;
+        Vec::new()
+    }
+
+    /// RRC reports that the barring it indicated is alleviated (T302 expired or
+    /// stopped, TS 38.331 §5.3.14.4, #738). In RRC inactive indication the held
+    /// uplink asks again: a service request for sessions whose user plane is down
+    /// (it resumes the connection to go), else the resume itself for the
+    /// suspended user plane (§5.3.1.4 b)).
+    pub fn on_access_barring_alleviated(&mut self) -> Vec<MmOutput> {
+        if !std::mem::take(&mut self.resume_barred) {
+            return Vec::new();
+        }
+        self.rrc_resume_requested = false;
+        if !self.is_rrc_inactive() {
+            return Vec::new();
+        }
+        info!("Access barring alleviated in RRC inactive indication (TS 38.331 §5.3.14.4)");
+        let outs = self.retry_held_uplink_service_request("Access barring alleviated");
+        if !outs.is_empty() {
+            return outs;
+        }
+        let held = self.held_uplink_data_status.unwrap_or(0);
+        if held & self.active_pdu_sessions & !self.up_down == 0 {
+            return Vec::new();
+        }
+        self.rrc_resume_requested = true;
+        vec![MmOutput::RequestRrcResume]
+    }
+
     /// A SERVICE REQUEST was aborted by a release or a lower-layer failure
     /// (§5.6.1.7 l)) while uplink is held. The spec does not ask for a retry, but the
     /// uplink that triggered it is still held, and a one-shot sender (a single
@@ -6587,6 +6662,7 @@ impl MmOrchestrator {
         self.state.switch_cm_state(CmState::Idle);
         self.rrc_inactive = false;
         self.rrc_resume_requested = false;
+        self.resume_barred = false;
         self.forget_secure_exchange();
         if self.state.is_registered() {
             self.up_down = self.active_pdu_sessions;
@@ -6651,6 +6727,7 @@ impl MmOrchestrator {
         self.state.switch_cm_state(CmState::Connected);
         self.rrc_inactive = false;
         self.rrc_resume_requested = false;
+        self.resume_barred = false;
         // #643: the DRBs came back with the resume, and RRC indicated none.
         self.drbs_indicated = false;
         self.trim_held_uplink();
@@ -23721,5 +23798,118 @@ mod tests {
             "a new connection: no session's user plane is up"
         );
         assert!(orch.drbs_indicated);
+    }
+
+    // ========================================================================
+    // A resume that fails with access barring (#738)
+    // ========================================================================
+
+    /// **#738**, TS 24.501 §5.3.1.4 a): a resume that fails with access barring
+    /// applicable for all access categories except '0' and '2' leaves the UE in
+    /// 5GMM-CONNECTED mode with RRC inactive indication: no 5GMM-IDLE, no
+    /// recovery registration. Held uplink does not ask for the barred resume
+    /// again; when RRC reports the barring alleviated (T302, TS 38.331
+    /// §5.3.14.4) it asks once, and a second alleviation asks nothing.
+    ///
+    /// Before, every failed resume took b): 5GMM-IDLE and a recovery message,
+    /// which made RRC resume again into the barring.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-738): see the spec note's table.
+    #[test]
+    fn a_barred_resume_failure_stays_in_rrc_inactive_indication_738() {
+        let mut orch = suspended_with_sessions_726();
+        assert!(matches!(
+            orch.uplink_pending(Some(5)).as_slice(),
+            [MmOutput::RequestRrcResume]
+        ));
+        assert!(
+            orch.on_rrc_resume_failure(true).is_empty(),
+            "nothing is sent"
+        );
+        assert!(
+            orch.state().is_connected() && orch.is_rrc_inactive(),
+            "stays in RRC inactive indication"
+        );
+        assert!(
+            orch.uplink_pending(Some(6)).is_empty(),
+            "barred: the held uplink does not ask again"
+        );
+        assert_eq!(orch.held_uplink_data_status, uplink_data_status(&[5, 6]));
+
+        assert!(
+            matches!(
+                orch.on_access_barring_alleviated().as_slice(),
+                [MmOutput::RequestRrcResume]
+            ),
+            "alleviated: the held uplink asks for the resume"
+        );
+        assert!(orch.on_access_barring_alleviated().is_empty(), "once");
+    }
+
+    /// **#738**: a service request in progress when the resume is barred is
+    /// aborted (T3517 stopped). While barred, a new one is not started for a
+    /// session whose user plane is down, uplink for a suspended session does
+    /// not ask for the resume either, and the alleviation starts the request,
+    /// from 5GMM-CONNECTED.
+    #[test]
+    fn a_barred_resume_holds_the_service_request_until_alleviated_738() {
+        let psi6 = psi_bits_601(&[6]);
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.on_pdu_session_established(5);
+        orch.on_pdu_session_established(6);
+        orch.on_user_plane_indication(6, false);
+        orch.on_rrc_connection_suspended();
+        let outs = orch.uplink_pending(Some(6));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi6)))
+        );
+
+        assert!(orch.on_rrc_resume_failure(true).is_empty());
+        assert!(!orch.service_request_in_progress() && !orch.timers().t3517.is_running());
+        let outs = orch.uplink_pending(Some(6));
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            None,
+            "barred: no service request"
+        );
+        assert!(
+            orch.uplink_pending(Some(5)).is_empty(),
+            "barred: the suspended session's uplink does not ask for the resume"
+        );
+
+        let outs = orch.on_access_barring_alleviated();
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi6))),
+            "alleviated: the service request for the held uplink"
+        );
+    }
+
+    /// **#738**: §5.3.1.4 b) still applies without the barring indication (5GMM-
+    /// IDLE and a mobility registration update). A barred failure outside RRC
+    /// inactive indication is an establishment failure. Leaving RRC inactive
+    /// indication ends the barring: an alleviation afterwards does nothing.
+    #[test]
+    fn the_edges_of_a_barred_resume_failure_738() {
+        let mut orch = suspended_with_sessions_726();
+        let outs = orch.on_rrc_resume_failure(false);
+        assert!(orch.state().is_idle(), "no barring: 5GMM-IDLE");
+        let (_outer, full) = open_registration_request(&orch, first_sent_pdu(&outs));
+        assert_eq!(
+            full.registration_type.registration_type,
+            RegistrationType::MobilityRegistrationUpdating
+        );
+
+        let mut orch = registered_ue_in(CmState::Connected);
+        assert!(orch.on_rrc_resume_failure(true).is_empty());
+        assert!(orch.state().is_connected() && !orch.resume_barred);
+
+        let mut orch = suspended_with_sessions_726();
+        orch.uplink_pending(Some(5));
+        orch.on_rrc_resume_failure(true);
+        orch.on_rrc_connection_event(RrcConnectionEvent::Released);
+        assert!(orch.state().is_idle() && !orch.resume_barred);
+        assert!(orch.on_access_barring_alleviated().is_empty());
     }
 }

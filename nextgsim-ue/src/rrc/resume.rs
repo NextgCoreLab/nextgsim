@@ -86,6 +86,17 @@ pub enum ResumeCause {
     McsPriorityAccess,
 }
 
+impl ResumeCause {
+    /// Whether the upper layers triggered a resume with this cause, rather than
+    /// the AS (TS 38.331 §5.3.13.2): RAN paging (mt-Access) and an RNA update are
+    /// the AS's own triggers. Only a resume the upper layers asked for is
+    /// reported to them when it fails (§5.3.15.2), and only that one is subject
+    /// to T302 (nextgsim#738).
+    pub fn is_triggered_by_upper_layers(self) -> bool {
+        !matches!(self, Self::MtAccess | Self::RnaUpdate)
+    }
+}
+
 impl std::fmt::Display for ResumeCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -426,6 +437,19 @@ impl ResumeProcedure {
         self.t319_deadline = None;
         self.state = ResumeProcedureState::Failed;
         let _ = rrc_sm.on_rrc_release();
+    }
+
+    /// Handles an `RRCReject` received in response to `RRCResumeRequest1`
+    /// (TS 38.331 §5.3.15.2): T319 stops and the attempt fails, but unlike a
+    /// release or a T319 expiry the UE stays in RRC_INACTIVE, keeping its UE
+    /// Inactive AS context for a later resume. Returns the cause the resume was
+    /// initiated with, so the caller knows whether to inform the upper layers
+    /// (nextgsim#738).
+    pub fn on_reject_received(&mut self) -> Option<ResumeCause> {
+        tracing::info!("RRCReject received during resume: staying in RRC_INACTIVE");
+        self.t319_deadline = None;
+        self.state = ResumeProcedureState::Failed;
+        self.last_request.take().map(|request| request.cause)
     }
 
     // ========================================================================

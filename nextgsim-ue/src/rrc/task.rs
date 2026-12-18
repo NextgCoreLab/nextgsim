@@ -590,6 +590,14 @@ pub struct RrcTask {
     /// RRCSetup must arrive after an RRCSetupRequest. `Some` while establishment
     /// is in flight; cleared on RRCSetup reception or on expiry.
     t300_deadline: Option<tokio::time::Instant>,
+    /// T302 (TS 38.331 §5.3.15.2): started by an RRCReject's `waitTime`. While
+    /// it runs, access is barred for every access category except '0' and '2'
+    /// (§5.3.14.2), so a resume the upper layers ask for is refused; its expiry
+    /// alleviates the barring (§5.3.14.4, nextgsim#738).
+    t302_deadline: Option<tokio::time::Instant>,
+    /// Whether the upper layers were told access is barred while T302 runs, so
+    /// its expiry tells them it is alleviated (§5.3.14.4).
+    t302_barring_informed: bool,
     /// T300 duration in force (ms): the serving cell's broadcast value once one has been
     /// read, [`T300_DEFAULT_MS`] before that. T300 is owned by the task rather than by a
     /// procedure module, so this field is its home; see
@@ -860,6 +868,8 @@ impl RrcTask {
             srb1_config: None,
             rrc_setup_transaction_id: None,
             t300_deadline: None,
+            t302_deadline: None,
+            t302_barring_informed: false,
             t300_duration_ms: T300_DEFAULT_MS,
             fallback_nas_deadline: None,
             cells_with_broadcast_si: std::collections::HashSet::new(),
@@ -3115,9 +3125,12 @@ impl RrcTask {
                 // (§5.3.3.4, #669): `handle_rrc_setup` tells them apart.
                 self.handle_rrc_setup(cell_id, Some(&setup)).await;
             }
-            Ok(DlCcchMessage::RrcReject) => {
-                warn!("Received RRC Reject from cell {}", cell_id);
-                self.handle_rrc_reject(cell_id).await;
+            Ok(DlCcchMessage::RrcReject { wait_time_s }) => {
+                warn!(
+                    "Received RRC Reject from cell {} (waitTime {:?} s)",
+                    cell_id, wait_time_s
+                );
+                self.handle_rrc_reject(cell_id, wait_time_s).await;
             }
             Ok(DlCcchMessage::Unsupported) => {
                 debug!(
@@ -3755,12 +3768,43 @@ impl RrcTask {
     }
 
     /// Handle RRC Reject message
-    async fn handle_rrc_reject(&mut self, _cell_id: i32) {
+    ///
+    /// TS 38.331 §5.3.15.2: T300 and T319 stop, T302 starts with the
+    /// `waitTime`, and the upper layers are told access barring is applicable
+    /// for all access categories except '0' and '2'. A reject of a resume
+    /// leaves the UE in RRC_INACTIVE (nextgsim#738); the NAS is told the resume
+    /// failed only when it asked for the resume (§5.3.13.2 upper-layer
+    /// triggers), not for a RAN-paging or RNA-update resume.
+    async fn handle_rrc_reject(&mut self, _cell_id: i32, wait_time_s: Option<u8>) {
         // RRCReject ends the establishment attempt: stop T300 (TS 38.331
         // §5.3.3.2 stops it on RRCReject, not only on RRCSetup) and drop the
         // pending initial NAS so a later spurious expiry can't fire.
         self.stop_t300();
         self.initial_nas_pdu = None;
+        match wait_time_s {
+            Some(secs) => self.start_t302(secs),
+            // §6.2.2: "The field is always included." Without it there is no
+            // T302, so nothing bars the next attempt.
+            None => warn!("RRCReject without waitTime: T302 not started"),
+        }
+
+        if self.state_machine.state() == RrcState::Inactive && self.resume_proc.is_in_progress() {
+            let cause = self.resume_proc.on_reject_received();
+            if !cause.is_some_and(ResumeCause::is_triggered_by_upper_layers) {
+                info!(
+                    "RRCReject of a {} resume: staying in RRC_INACTIVE; the NAS did not ask \
+                     for it and is not told",
+                    cause.map_or_else(|| "?".to_string(), |c| c.to_string())
+                );
+                return;
+            }
+            self.report_resume_failure_barred().await;
+            if self.t302_deadline.is_none() {
+                // No T302 runs, so the barring is alleviated at once (§5.3.14.4).
+                self.alleviate_barring().await;
+            }
+            return;
+        }
 
         // Notify NAS of establishment failure
         if let Err(e) = self
@@ -5485,6 +5529,14 @@ impl RrcTask {
             // the point of RRC_INACTIVE. The NAS PDU is kept so it can ride the
             // `RRCResumeComplete` once the resume lands -- dropping it would lose the
             // very message that caused the resume.
+            if self.access_barred_by_t302() {
+                // §5.3.13.2: the unified access control check bars the attempt
+                // while T302 runs, and the procedure ends (nextgsim#738). The
+                // NAS message is not sent; the NAS's procedure fails with it.
+                info!("Resume for an uplink NAS message barred: T302 is running");
+                self.report_resume_failure_barred().await;
+                return;
+            }
             self.initial_nas_pdu = Some(pdu);
             self.initiate_resume(ResumeCause::MoData).await;
         } else if self.state_machine.state() == RrcState::Connected {
@@ -5530,6 +5582,10 @@ impl RrcTask {
     /// the NAS is told here as well.
     pub async fn handle_resume_request_from_nas(&mut self) {
         match self.state_machine.state() {
+            RrcState::Inactive if self.access_barred_by_t302() => {
+                info!("Resume for uplink user data barred: T302 is running (TS 38.331 §5.3.14.2)");
+                self.report_resume_failure_barred().await;
+            }
             RrcState::Inactive => {
                 info!("NAS asks to resume the RRC connection for uplink user data (TS 24.501 §5.3.1.4)");
                 self.initiate_resume(ResumeCause::MoData).await;
@@ -5688,6 +5744,62 @@ impl RrcTask {
     #[cfg(test)]
     fn t300_running(&self) -> bool {
         self.t300_deadline.is_some()
+    }
+
+    /// Starts T302 with the `waitTime` of an RRCReject (TS 38.331 §5.3.15.2).
+    fn start_t302(&mut self, wait_time_s: u8) {
+        self.t302_deadline =
+            Some(tokio::time::Instant::now() + Duration::from_secs(u64::from(wait_time_s)));
+        info!("T302 started ({wait_time_s} s): access barred except categories 0 and 2");
+    }
+
+    /// True while T302 runs: access is barred for every access category except
+    /// '0' and '2' (TS 38.331 §5.3.14.2).
+    fn access_barred_by_t302(&self) -> bool {
+        self.t302_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+    }
+
+    /// Tells the NAS that the resume it asked for failed with access barring
+    /// applicable for all access categories except '0' and '2' (TS 38.331
+    /// §5.3.15.2), so it stays in 5GMM-CONNECTED mode with RRC inactive
+    /// indication (TS 24.501 §5.3.1.4 a), nextgsim#738).
+    async fn report_resume_failure_barred(&mut self) {
+        self.t302_barring_informed = true;
+        if let Err(e) = self
+            .task_base
+            .nas_tx
+            .send(NasMessage::RrcResumeFailure {
+                access_barred: true,
+            })
+            .await
+        {
+            error!("Failed to notify NAS of the failed resume: {e}");
+        }
+    }
+
+    /// T302 expired or stopped: the barring is alleviated, and the NAS is told
+    /// if it was told of the barring (TS 38.331 §5.3.14.4).
+    async fn alleviate_barring(&mut self) {
+        self.t302_deadline = None;
+        if !std::mem::take(&mut self.t302_barring_informed) {
+            return;
+        }
+        info!("Access barring alleviated (TS 38.331 §5.3.14.4)");
+        if let Err(e) = self
+            .task_base
+            .nas_tx
+            .send(NasMessage::AccessBarringAlleviated)
+            .await
+        {
+            error!("Failed to notify NAS of barring alleviation: {e}");
+        }
+    }
+
+    /// Handles T302 expiry (TS 38.331 §5.3.14.4).
+    async fn on_t302_expiry(&mut self) {
+        debug!("T302 expired");
+        self.alleviate_barring().await;
     }
 
     /// Handles T300 expiry (TS 38.331 §5.3.3.2): the RRC connection
@@ -6432,9 +6544,9 @@ impl RrcTask {
 /// timing across two modules.
 const GUARD_TIMER_POLL_MS: u64 = 100;
 
-/// Resolves when the T300 deadline is reached; pends forever when T300 is not
+/// Resolves when a timer deadline (T300, T302) is reached; pends forever when it is not
 /// running, so the RRC run loop's `select!` arm only fires on a real expiry.
-async fn wait_t300(deadline: Option<tokio::time::Instant>) {
+async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(d) => tokio::time::sleep_until(d).await,
         None => std::future::pending::<()>().await,
@@ -6612,8 +6724,11 @@ impl Task for RrcTask {
                 _ = cycle_timer.tick() => {
                     self.perform_cycle().await;
                 }
-                _ = wait_t300(self.t300_deadline) => {
+                _ = wait_deadline(self.t300_deadline) => {
                     self.on_t300_expiry().await;
+                }
+                _ = wait_deadline(self.t302_deadline) => {
+                    self.on_t302_expiry().await;
                 }
                 _ = guard_timer_poll.tick() => {
                     self.check_guard_timers().await;
@@ -7607,6 +7722,159 @@ mod tests {
                 "RRC_IDLE: the NAS is told the connection is gone"
             );
             assert_eq!(task.state_machine.state(), RrcState::Idle);
+        });
+    }
+
+    /// What RRC told the NAS about a failed resume and its barring (#738).
+    fn barring_reports_738(
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        while let Ok(msg) = nas_rx.try_recv() {
+            out.push(match msg {
+                TaskMessage::Message(NasMessage::RrcResumeFailure {
+                    access_barred: true,
+                }) => "resume failed, barred",
+                TaskMessage::Message(NasMessage::RrcResumeFailure {
+                    access_barred: false,
+                }) => "resume failed",
+                TaskMessage::Message(NasMessage::AccessBarringAlleviated) => "alleviated",
+                TaskMessage::Message(NasMessage::RrcEstablishmentFailure) => "establishment failed",
+                _ => "other",
+            });
+        }
+        out
+    }
+
+    /// A suspended UE whose resume, asked for by the NAS for uplink user data,
+    /// is under way (T319 running) (#738).
+    async fn resuming_for_the_nas_738(
+        task: &mut RrcTask,
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) {
+        camped_connected_and_keyed(task, rls_rx).await;
+        task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+            .await;
+        task.handle_resume_request_from_nas().await;
+        assert!(task.resume_proc.is_in_progress(), "precondition: resuming");
+        while rls_rx.try_recv().is_ok() {}
+        while nas_rx.try_recv().is_ok() {}
+    }
+
+    /// **#738**, TS 38.331 §5.3.15.2 and TS 24.501 §5.3.1.4 a): an RRCReject of
+    /// a resume the NAS asked for stops T319 and keeps the UE in RRC_INACTIVE,
+    /// with its UE Inactive AS context. T302 starts with the `waitTime`, and the
+    /// NAS is told the resume failed with access barring applicable. While T302
+    /// runs, a resume the NAS asks for, for user data or for a NAS message, is
+    /// barred (§5.3.14.2): nothing goes on the air and the NAS is told again. At
+    /// T302's expiry the NAS is told the barring is alleviated (§5.3.14.4), and
+    /// the next request resumes.
+    ///
+    /// Before, the reject left T319 running and the resume "in progress", and
+    /// the NAS was told an establishment failed, which took it to 5GMM-IDLE.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-738): see the spec note's table.
+    #[test]
+    fn a_rejected_resume_stays_inactive_and_bars_until_t302_expires_738() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            resuming_for_the_nas_738(&mut task, &mut rls_rx, &mut nas_rx).await;
+            let reject = nextgsim_rrc::procedures::encode_rrc_reject(Some(5)).expect("encodes");
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, OctetString::from_slice(&reject))
+                .await;
+
+            assert_eq!(
+                task.state_machine.state(),
+                RrcState::Inactive,
+                "stays inactive"
+            );
+            assert!(
+                task.inactive.is_some(),
+                "the UE Inactive AS context is kept"
+            );
+            assert!(!task.resume_proc.is_in_progress(), "T319 stopped");
+            assert!(task.access_barred_by_t302(), "T302 runs");
+            assert_eq!(barring_reports_738(&mut nas_rx), ["resume failed, barred"]);
+
+            task.handle_resume_request_from_nas().await;
+            task.handle_uplink_nas_delivery(3, OctetString::from_slice(&[0x7E, 0x00, 0x4C]))
+                .await;
+            assert!(rls_rx.try_recv().is_err(), "barred: nothing on the air");
+            assert!(
+                task.initial_nas_pdu.is_none(),
+                "the barred NAS message is not kept"
+            );
+            assert_eq!(
+                barring_reports_738(&mut nas_rx),
+                ["resume failed, barred", "resume failed, barred"],
+                "each barred request is reported"
+            );
+
+            task.on_t302_expiry().await;
+            assert_eq!(barring_reports_738(&mut nas_rx), ["alleviated"]);
+            task.on_t302_expiry().await;
+            assert!(
+                barring_reports_738(&mut nas_rx).is_empty(),
+                "alleviated once"
+            );
+
+            task.handle_resume_request_from_nas().await;
+            let (channel, _) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(channel, RrcChannel::UlCcch1, "alleviated: the resume goes");
+        });
+    }
+
+    /// **#738**: the NAS is told only about a resume it asked for (TS 38.331
+    /// §5.3.15.2 "if resume is triggered by upper layers"). A RAN-paging resume
+    /// (mt-Access) that is rejected keeps the UE in RRC_INACTIVE and starts T302,
+    /// but the NAS hears nothing, so it hears no alleviation either. A reject
+    /// without `waitTime` (non-conformant, §6.2.2) starts no T302: the barring
+    /// it reports is alleviated at once.
+    #[test]
+    fn only_a_resume_the_nas_asked_for_is_reported_738() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+                .await;
+            task.initiate_resume(ResumeCause::MtAccess).await;
+            assert!(task.resume_proc.is_in_progress(), "precondition: resuming");
+            while nas_rx.try_recv().is_ok() {}
+            let reject = nextgsim_rrc::procedures::encode_rrc_reject(Some(2)).expect("encodes");
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, OctetString::from_slice(&reject))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+            assert!(task.access_barred_by_t302());
+            assert!(
+                barring_reports_738(&mut nas_rx).is_empty(),
+                "paging resume: NAS not told"
+            );
+            task.on_t302_expiry().await;
+            assert!(
+                barring_reports_738(&mut nas_rx).is_empty(),
+                "nor of an alleviation"
+            );
+        });
+
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            resuming_for_the_nas_738(&mut task, &mut rls_rx, &mut nas_rx).await;
+            let reject = nextgsim_rrc::procedures::encode_rrc_reject(None).expect("encodes");
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, OctetString::from_slice(&reject))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+            assert!(!task.access_barred_by_t302(), "no waitTime: no T302");
+            assert_eq!(
+                barring_reports_738(&mut nas_rx),
+                ["resume failed, barred", "alleviated"]
+            );
         });
     }
 
