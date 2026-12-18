@@ -6727,7 +6727,13 @@ impl MmOrchestrator {
         self.state.switch_cm_state(CmState::Connected);
         self.rrc_inactive = false;
         self.rrc_resume_requested = false;
-        self.resume_barred = false;
+        // A resume RRC made on its own (RAN paging, mt-Access, which T302 does
+        // not bar) ends a barring of the NAS's own (#738), whose alleviation
+        // then changes nothing. The uplink held under it, whose aborted
+        // SERVICE REQUEST's retry was spent while barred, asks at the next tick.
+        if std::mem::take(&mut self.resume_barred) && self.held_uplink_data_status.is_some() {
+            self.sr_abort_retry_at = Some(std::time::Instant::now());
+        }
         // #643: the DRBs came back with the resume, and RRC indicated none.
         self.drbs_indicated = false;
         self.trim_held_uplink();
@@ -24041,5 +24047,113 @@ mod tests {
         orch.on_rrc_connection_event(RrcConnectionEvent::Released);
         assert!(orch.state().is_idle() && !orch.resume_barred);
         assert!(orch.on_access_barring_alleviated().is_empty());
+    }
+
+    // ========================================================================
+    // Paging while a resume is barred (#738 with #739)
+    // ========================================================================
+
+    /// A UE in RRC inactive indication whose SERVICE REQUEST for uplink held for
+    /// PSI 6 (user plane down) asked for a resume that RRC rejected with access
+    /// barring (T302 running): it stays in RRC inactive indication with the
+    /// service request aborted (#738).
+    fn barred_with_uplink_held_for_psi6_738_739() -> MmOrchestrator {
+        let mut orch = suspended_with_sessions_726();
+        orch.on_user_plane_indication(6, false);
+        let outs = orch.uplink_pending(Some(6));
+        assert!(
+            sent_service_request_601(&orch, &outs).is_some(),
+            "precondition: a SERVICE REQUEST asks for the resume"
+        );
+        assert!(orch.on_rrc_resume_failure(true).is_empty());
+        assert!(
+            orch.is_rrc_inactive() && orch.resume_barred && !orch.service_request_in_progress(),
+            "precondition: barred in RRC inactive indication"
+        );
+        orch
+    }
+
+    /// **#738 with #739**: CN paging while the resume is barred. The paging takes
+    /// the UE to 5GMM-IDLE (TS 24.501 §5.3.1.4), which ends the barring of the
+    /// resume, and the SERVICE REQUEST answering it goes. Its service type,
+    /// "mobile terminated services", is access category 0 (TS 24.501 §4.5.2,
+    /// table 4.5.2.2), which T302 would not bar anyway (TS 38.331 §5.3.14.2).
+    /// Its Uplink data status names the uplink held under the barring. The
+    /// alleviation RRC sends when T302 expires later (T302 keeps running in
+    /// RRC_IDLE, §5.3.11) and a retry of the aborted SERVICE REQUEST falling due
+    /// change nothing: the paging's request is in progress.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-742): with 5GMM-IDLE keeping the barring
+    /// flag, this fails at "5GMM-IDLE ends the barred resume".
+    #[test]
+    fn a_cn_page_while_the_resume_is_barred_is_answered_738_739() {
+        let mut orch = barred_with_uplink_held_for_psi6_738_739();
+        let outs = orch.on_paging();
+        assert!(
+            orch.state().is_idle() && !orch.is_rrc_inactive(),
+            "5GMM-IDLE"
+        );
+        assert!(!orch.resume_barred, "5GMM-IDLE ends the barred resume");
+        assert_eq!(
+            initial_service_request_739(&orch, &outs),
+            Some((
+                ServiceType::MobileTerminatedServices,
+                uplink_data_status(&[6])
+            )),
+            "the paging is answered, not barred, naming the held uplink"
+        );
+        assert!(orch.service_request_in_progress());
+
+        assert!(
+            orch.on_access_barring_alleviated().is_empty(),
+            "T302's later expiry changes nothing"
+        );
+        orch.sr_abort_retry_at = Some(std::time::Instant::now());
+        let outs = orch.tick();
+        assert!(
+            !outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+            "nor does the aborted request's retry: {outs:?}"
+        );
+        assert!(orch.service_request_in_progress() && orch.timers().t3517.is_running());
+    }
+
+    /// **#742**, #738 with #739: RAN paging while the resume is barred. RRC
+    /// resumes with mt-Access on its own (TS 38.331 §5.3.13.2: access category
+    /// 0, which T302 does not bar), and the NAS sees only the resume: RRC
+    /// inactive indication and the barring end, so the alleviation at T302's
+    /// later expiry changes nothing. The uplink held under the barring, whose
+    /// aborted SERVICE REQUEST's retry fell due (and was barred) while T302 ran,
+    /// asks at the next tick.
+    ///
+    /// Before #742 it waited for the next uplink packet: the retry was spent
+    /// and the alleviation ignored.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-742): see the spec note's table.
+    #[test]
+    fn a_ran_page_while_the_resume_is_barred_resumes_738_739() {
+        let psi6 = psi_bits_601(&[6]);
+        let mut orch = barred_with_uplink_held_for_psi6_738_739();
+        // The aborted SERVICE REQUEST's retry falls due while T302 runs: barred.
+        orch.sr_abort_retry_at = Some(std::time::Instant::now());
+        let outs = orch.tick();
+        assert_eq!(sent_service_request_601(&orch, &outs), None, "barred");
+        assert!(
+            orch.sr_abort_retry_at.is_none(),
+            "precondition: retry spent"
+        );
+
+        orch.on_rrc_connection_resumed();
+        assert!(orch.state().is_connected() && !orch.is_rrc_inactive());
+        assert!(!orch.resume_barred && !orch.rrc_resume_requested);
+        let outs = orch.tick();
+        assert_eq!(
+            sent_service_request_601(&orch, &outs),
+            Some((false, Some(psi6))),
+            "the uplink held under the barring asks once resumed"
+        );
+        assert!(
+            orch.on_access_barring_alleviated().is_empty(),
+            "T302's later expiry changes nothing"
+        );
     }
 }

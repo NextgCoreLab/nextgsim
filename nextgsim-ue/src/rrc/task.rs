@@ -8192,6 +8192,115 @@ mod tests {
         });
     }
 
+    /// A UE whose resume for the NAS was rejected (T302 running, #738), with
+    /// the PINNED SFN and the 5G-S-TMSI that is paged in it, ready to be paged.
+    async fn barred_and_pageable_738_739(
+        task: &mut RrcTask,
+        config: &UeConfig,
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> [u8; FIVE_G_S_TMSI_LEN] {
+        resuming_for_the_nas_738(task, rls_rx, nas_rx).await;
+        let reject = nextgsim_rrc::procedures::encode_rrc_reject(Some(5)).expect("encodes");
+        task.handle_downlink_rrc(1, RrcChannel::DlCcch, OctetString::from_slice(&reject))
+            .await;
+        assert!(
+            task.state_machine.state() == RrcState::Inactive && task.access_barred_by_t302(),
+            "precondition: barred in RRC_INACTIVE"
+        );
+        assert_eq!(barring_reports_738(nas_rx), ["resume failed, barred"]);
+        while rls_rx.try_recv().is_ok() {}
+        task.pin_sfn(PINNED_SFN);
+        let s_tmsi = s_tmsi_paged_in_the_pinned_frame(config);
+        task.set_paging_identity(Some(s_tmsi));
+        s_tmsi
+    }
+
+    /// **#738 with #739**: CN paging while T302 bars the NAS's resume. The UE
+    /// goes to RRC_IDLE as on any CN paging (§5.3.11) and passes the page to the
+    /// NAS. T302 keeps running there (§5.3.11 stops every timer but T302 and a
+    /// few others), but the SERVICE REQUEST answering the page is access
+    /// category 0 (TS 24.501 §4.5.2), which T302 does not bar (§5.3.14.2): its
+    /// RRCSetupRequest goes. The NAS, in 5GMM-IDLE by then, is told of the
+    /// alleviation at T302's expiry, and ignores it.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-742): with a setup from RRC_IDLE gated
+    /// on T302, no RRCSetupRequest goes; with T302 stopped on CN paging, this
+    /// fails at "T302 keeps running".
+    #[test]
+    fn a_cn_page_while_t302_runs_goes_to_rrc_idle_and_sets_up_738_739() {
+        let config = test_config();
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(config.clone(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            let s_tmsi =
+                barred_and_pageable_738_739(&mut task, &config, &mut rls_rx, &mut nas_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::Pcch, pcch_paging(&[s_tmsi]))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Idle, "RRC_IDLE");
+            assert!(task.inactive.is_none());
+            assert!(!rls_messages_739(&mut rls_rx).contains(&"ul-ccch1"));
+            assert_eq!(nas_messages_739(&mut nas_rx), vec!["paging"]);
+            assert!(task.access_barred_by_t302(), "T302 keeps running");
+
+            let service_request = OctetString::from_slice(&[0x7E, 0x00, 0x4C, 0x21]);
+            task.handle_uplink_nas_delivery(3, service_request.clone())
+                .await;
+            let (channel, _) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(
+                channel,
+                RrcChannel::UlCcch,
+                "the paging's SERVICE REQUEST sets up, not barred"
+            );
+            assert_eq!(task.initial_nas_pdu, Some(service_request));
+            assert!(
+                barring_reports_738(&mut nas_rx).is_empty(),
+                "nothing barred"
+            );
+
+            task.on_t302_expiry().await;
+            assert_eq!(barring_reports_738(&mut nas_rx), ["alleviated"]);
+        });
+    }
+
+    /// **#738 with #739**: RAN paging while T302 bars the NAS's resume. The
+    /// resume RAN paging triggers is mt-Access, access category 0 (§5.3.13.2),
+    /// which T302 does not bar (§5.3.14.2), so its RRCResumeRequest1 goes. Only
+    /// resumes the NAS asks for are gated on T302, which stays running. The NAS
+    /// is told nothing of the page; it sees the resume when it completes.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-742): with the RAN-paging resume gated
+    /// on T302, no RRCResumeRequest1 goes.
+    #[test]
+    fn a_ran_page_while_t302_runs_resumes_with_mt_access_738_739() {
+        use nextgsim_rrc::procedures::rrc_resume::{decode_rrc_resume_request1, ResumeCauseValue};
+        let config = test_config();
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(config.clone(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            barred_and_pageable_738_739(&mut task, &config, &mut rls_rx, &mut nas_rx).await;
+            let i_rnti = own_i_rnti(&task);
+            task.handle_downlink_rrc(1, RrcChannel::Pcch, pcch_paging_of(&[i_rnti]))
+                .await;
+            let (channel, pdu) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(channel, RrcChannel::UlCcch1, "not barred: the resume goes");
+            assert_eq!(
+                decode_rrc_resume_request1(pdu.data())
+                    .expect("real UPER")
+                    .resume_cause,
+                ResumeCauseValue::MtAccess
+            );
+            assert!(task.resume_proc.is_in_progress());
+            assert!(task.access_barred_by_t302(), "T302 keeps running");
+            assert!(
+                nas_messages_739(&mut nas_rx).is_empty(),
+                "RAN paging is not passed to the NAS"
+            );
+        });
+    }
+
     /// #38, criterion 8: reselecting a cell outside the RAN Notification Area triggers
     /// an RNAU with `rna-Update`, through the production `perform_cycle` tick.
     #[test]
