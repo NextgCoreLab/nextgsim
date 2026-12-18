@@ -220,7 +220,14 @@ expect both compute upf-b,upf-a "B2: demo UE's session (10.45.0.3) established o
 timeline "$work/eas-a" compute
 edit 's/JOB job=\([0-9]*\) eas=eas-b rtt=5 predicted=10 src=static deadline=15 mode=static result=ok/JOB job=\1 eas=eas-a rtt=? deadline=15 mode=static result=deadline-miss (no answer)/' "$work/eas-a/ue.log"
 edit '/EAS-EXEC/d' "$work/eas-a/eas-b.log"
-expect eas-a compute upf-b,upf-a "B3: the demo UE's jobs went to eas-a, expected eas-b (EAS-EXEC from 10.45.0.3: eas-a 0, eas-b 0)"
+expect eas-a compute upf-b,upf-a "B3: eesd selected eas-a for the demo UE's jobs, expected eas-b (EAS-EXEC from 10.45.0.3: eas-a 0, eas-b 0; no job reached an EAS)"
+# The wrong EAS, reached: the counts say so, and nothing claims that no job ran.
+cp -R "$work/eas-a" "$work/eas-a-ran"
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    sim eas-a "[demo:d443a-edge-budget] EAS-EXEC job=$i src=10.45.0.3 eas=eas-a reqComp=100 avlComp=5 compute=20ms"
+done >> "$work/eas-a-ran/eas-a.log"
+expect eas-a-ran compute upf-b,upf-a "B3: eesd selected eas-a for the demo UE's jobs, expected eas-b (EAS-EXEC from 10.45.0.3: eas-a 10, eas-b 0)"
+expect_not eas-a-ran compute upf-b,upf-a "no job reached an EAS"
 timeline "$work/exec-other" compute
 echo "eas-a-1  | 2026-12-18T11:50:00.000Z  INFO nextgsim: [demo:d443a-edge-budget] EAS-EXEC job=3 src=10.45.0.3 eas=eas-a reqComp=100 avlComp=5 compute=20ms" >> "$work/exec-other/eas-a.log"
 expect exec-other compute upf-b,upf-a "B3: EAS-EXEC on eas-a for the demo UE, expected eas-b only"
