@@ -73,6 +73,8 @@ pub mod autoscale;
 /// Demo D443A (nextgsim#471): the EAS sidecar and the UE's EEC client.
 #[cfg(feature = "demo-d443a-edge-budget")]
 pub mod d443a;
+#[cfg(feature = "demo-d443f-compute-upf")]
+pub mod d443f;
 pub mod error;
 pub mod messages;
 pub mod resource;

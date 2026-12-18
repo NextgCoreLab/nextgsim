@@ -6,6 +6,8 @@
 //! nr-she-eas -c eas.yaml --load 10                     # the load act: on SIGUSR1, avlComp -> 10
 //! nr-she-eas -c eas.yaml --load 10 --load-after 30     # ... or 30 s after the first registration
 //! nr-she-eas -c eas.yaml --load 10 --no-kpi-patch      # revert arm: load applied, the EES not told
+//! nr-she-eas -c eas.yaml --load 5 --load-file /run/d443f/eas-load [--refresh-s 5]
+//!                                                      # D443F: export the load to the co-located upfd
 //! ```
 //!
 //! The sidecar is demo-only: it refuses to start unless the demo is enabled,
@@ -13,6 +15,11 @@
 //! UDP listeners, the STAMP Session-Reflector and the job listener, both on
 //! the configured `address` only (loopback by default; the `dn` address in
 //! the demo), and no published port. It listens for no HTTP.
+//!
+//! `--load-file` (demo D443F, nextgsim#476, feature `demo-d443f-compute-upf`)
+//! writes the EAS's load for its co-located upfd; see `nextgsim_she::d443f`.
+//! It is refused unless `demo.d443f-compute-upf` is enabled, which in turn
+//! needs D443A.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -23,6 +30,7 @@ use nextgsim_demo::{demo_log, DemoRegistry, DemoRuntime, DemoSpec};
 use nextgsim_she::d443a::eas::{Check, EasConfig, Registrar};
 use nextgsim_she::d443a::{ees_client, job, stamp, KEY, MODES};
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 
 /// The demos this sidecar knows. D443A is always registered: the binary
 /// exists only with its feature, and it is the sidecar's own demo. Every
@@ -39,6 +47,14 @@ fn registry() -> DemoRegistry {
         modes: MODES,
         requires: &[],
     });
+    // D443F, compute-aware UPF selection with a co-located EAS (nextgsim#476):
+    // the sidecar exports its load to its upfd.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    specs.push(DemoSpec {
+        key: nextgsim_she::d443f::KEY,
+        modes: nextgsim_she::d443f::MODES,
+        requires: &[KEY],
+    });
     DemoRegistry::new(&specs)
 }
 
@@ -48,10 +64,12 @@ struct Args {
     load: Option<u32>,
     load_after_s: Option<u64>,
     no_kpi_patch: bool,
+    load_file: Option<String>,
+    refresh_s: Option<u64>,
 }
 
-const USAGE: &str =
-    "usage: nr-she-eas -c <eas.yaml> [--load <avlComp> [--load-after <s>] [--no-kpi-patch]]";
+const USAGE: &str = "usage: nr-she-eas -c <eas.yaml> [--load <avlComp> [--load-after <s>] \
+                     [--no-kpi-patch]] [--load-file <path> [--refresh-s <s>]]";
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
@@ -59,6 +77,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         load: None,
         load_after_s: None,
         no_kpi_patch: false,
+        load_file: None,
+        refresh_s: None,
     };
     let mut config = None;
     let mut it = args.iter().skip(1);
@@ -83,6 +103,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 );
             }
             "--no-kpi-patch" => a.no_kpi_patch = true,
+            "--load-file" => a.load_file = Some(value()?),
+            "--refresh-s" => {
+                let v = value()?;
+                a.refresh_s = Some(v.parse().map_err(|_| format!("--refresh-s {v}: seconds"))?);
+            }
             _ => return Err(USAGE.to_string()),
         }
     }
@@ -90,6 +115,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err(format!(
             "--load-after and --no-kpi-patch need --load; {USAGE}"
         ));
+    }
+    if a.load_file.is_none() && a.refresh_s.is_some() {
+        return Err(format!("--refresh-s needs --load-file; {USAGE}"));
     }
     a.config = config.ok_or(USAGE)?;
     Ok(a)
@@ -107,6 +135,51 @@ fn prepare(text: &str) -> Result<(EasConfig, DemoRuntime, String), String> {
         ));
     };
     Ok((config, runtime, mode))
+}
+
+/// D443F's load export: the file and its refresh period.
+#[cfg(feature = "demo-d443f-compute-upf")]
+type Export = (nextgsim_she::d443f::LoadFile, Duration);
+/// No load export in a build without D443F.
+#[cfg(not(feature = "demo-d443f-compute-upf"))]
+type Export = std::convert::Infallible;
+
+/// Check `--load-file` against the demo gate: it is refused unless D443F is
+/// enabled, and its directory must exist.
+#[cfg(feature = "demo-d443f-compute-upf")]
+fn load_export(args: &Args, runtime: &DemoRuntime) -> Result<Option<Export>, String> {
+    use nextgsim_she::d443f;
+    match (&args.load_file, runtime.mode(d443f::KEY)) {
+        (Some(_), None) => Err(format!(
+            "--load-file runs only with demo {k} enabled (demo.enabled and demo.{k}.enabled)",
+            k = d443f::KEY
+        )),
+        (Some(path), Some(_)) => Ok(Some((
+            d443f::LoadFile::new(path)?,
+            d443f::refresh_period(args.refresh_s)?,
+        ))),
+        (None, Some(mode)) => {
+            demo_log!(
+                warn,
+                d443f::KEY,
+                "enabled (mode {mode}) without --load-file: this EAS exports no load, so its \
+                 upfd falls back to session occupancy"
+            );
+            Ok(None)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// `--load-file` in a build without D443F is refused, not ignored.
+#[cfg(not(feature = "demo-d443f-compute-upf"))]
+fn load_export(args: &Args, _runtime: &DemoRuntime) -> Result<Option<Export>, String> {
+    if args.load_file.is_some() {
+        return Err(
+            "--load-file needs nr-she-eas built with feature demo-d443f-compute-upf".to_string(),
+        );
+    }
+    Ok(None)
 }
 
 #[tokio::main]
@@ -132,6 +205,7 @@ async fn run() -> Result<(), String> {
     let path = &args.config;
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let (config, runtime, mode) = prepare(&text).map_err(|e| format!("{path}: {e}"))?;
+    let export = load_export(&args, &runtime).map_err(|e| format!("{path}: {e}"))?;
     nextgsim_demo::install(runtime).map_err(|e| format!("{path}: {e}"))?;
 
     let reflector = bind_when_available(config.stamp_addr()).await?;
@@ -153,6 +227,20 @@ async fn run() -> Result<(), String> {
         avl.clone(),
         Arc::default(),
     ));
+    let load_changed = Arc::new(Notify::new());
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    if let Some((file, refresh)) = export {
+        use nextgsim_she::d443f;
+        tokio::spawn(d443f::run(
+            d443f::LoadExport::new(file, config.eas_id.clone(), config.avl_comp),
+            avl.clone(),
+            load_changed.clone(),
+            refresh,
+            d443f::unix_now,
+        ));
+    }
+    #[cfg(not(feature = "demo-d443f-compute-upf"))]
+    let _: Option<Export> = export;
 
     let client = ees_client(config.ees.oauth2.as_ref(), None, Duration::from_secs(3)).await?;
     let mut reg = Registrar::new(client, &config.ees.api_root, config.ad())
@@ -188,7 +276,7 @@ async fn run() -> Result<(), String> {
             }
             _ = usr1.recv() => {
                 if let Some(l) = load_pending.take() {
-                    apply_load(&mut reg, &avl, l, args.no_kpi_patch).await;
+                    apply_load(&mut reg, &avl, &load_changed, l, args.no_kpi_patch).await;
                 } else {
                     demo_log!(info, KEY, "SIGUSR1: no --load pending");
                 }
@@ -196,7 +284,7 @@ async fn run() -> Result<(), String> {
             () = load_due => {
                 load_at = None;
                 if let Some(l) = load_pending.take() {
-                    apply_load(&mut reg, &avl, l, args.no_kpi_patch).await;
+                    apply_load(&mut reg, &avl, &load_changed, l, args.no_kpi_patch).await;
                 }
             }
             _ = term.recv() => break,
@@ -210,9 +298,17 @@ async fn run() -> Result<(), String> {
 }
 
 /// The load act: the EAS has less compute from now on; unless
-/// `no_kpi_patch`, the EES is told (merge-patch of `svcKpi.avlComp`).
-async fn apply_load(reg: &mut Registrar, avl: &AtomicU32, load: u32, no_kpi_patch: bool) {
-    let old = avl.swap(load, Ordering::Relaxed);
+/// `no_kpi_patch`, the EES is told (merge-patch of `svcKpi.avlComp`). The
+/// load export (D443F), if any, writes the change at once either way: the
+/// compute is gone whether or not the EES hears of it.
+async fn apply_load(
+    reg: &mut Registrar,
+    avl: &AtomicU32,
+    load_changed: &Notify,
+    load: u32,
+    no_kpi_patch: bool,
+) {
+    let old = set_avl(avl, load_changed, load);
     if no_kpi_patch {
         demo_log!(
             warn,
@@ -240,6 +336,14 @@ async fn apply_load(reg: &mut Registrar, avl: &AtomicU32, load: u32, no_kpi_patc
             reg.ad().eas_id
         );
     }
+}
+
+/// Set the EAS's compute to `load` and wake the load export, if any, to
+/// write it now; return the old value.
+fn set_avl(avl: &AtomicU32, load_changed: &Notify, load: u32) -> u32 {
+    let old = avl.swap(load, Ordering::Relaxed);
+    load_changed.notify_one();
+    old
 }
 
 /// Bind `addr`, waiting up to [`BIND_WAIT`] for it to appear (a `dn` address
@@ -309,23 +413,137 @@ mod tests {
     /// build of the sidecar knows, fails startup naming the known keys.
     #[test]
     fn a_demo_block_this_build_does_not_register_is_refused_472() {
-        assert_eq!(registry().keys(), vec![KEY]);
-        for (key, enabled) in [
-            ("d443f-compute-upf", true),
-            ("d443f-compute-upf", false),
-            ("no-such-demo", true),
-        ] {
+        #[cfg(not(feature = "demo-d443f-compute-upf"))]
+        let (known, unknown) = (
+            vec![KEY],
+            vec![
+                ("d443f-compute-upf", true),
+                ("d443f-compute-upf", false),
+                ("no-such-demo", true),
+            ],
+        );
+        #[cfg(feature = "demo-d443f-compute-upf")]
+        let (known, unknown) = (
+            vec![KEY, "d443f-compute-upf"],
+            vec![("no-such-demo", true), ("no-such-demo", false)],
+        );
+        assert_eq!(registry().keys(), known);
+        for (key, enabled) in unknown {
             let text = format!("{ON}  {key}:\n    enabled: {enabled}\n    mode: colocated-eas\n");
             let err = prepare(&text).expect_err(&text);
             assert_eq!(
                 err,
-                format!(
-                    "demo config: unknown demo key \"{key}\" (this binary knows \
-                     [\"d443a-edge-budget\"])"
-                ),
+                format!("demo config: unknown demo key \"{key}\" (this binary knows {known:?})"),
                 "{text}"
             );
         }
+    }
+
+    /// The load act wakes the load export, so the change is written at once
+    /// rather than at the next refresh.
+    #[tokio::test]
+    async fn the_load_act_wakes_the_load_export_476() {
+        let avl = AtomicU32::new(50);
+        let changed = Notify::new();
+        assert_eq!(set_avl(&avl, &changed, 5), 50);
+        assert_eq!(avl.load(Ordering::Relaxed), 5);
+        tokio::time::timeout(Duration::from_millis(100), changed.notified())
+            .await
+            .expect("the export is woken");
+    }
+
+    /// `--load-file` and `--refresh-s` parse; a refresh needs a file.
+    #[test]
+    fn the_load_file_knobs_parse_and_a_refresh_needs_a_file_476() {
+        let a = parse_args(&argv(
+            "-c e.yaml --load 5 --load-file /run/d443f/eas-load --refresh-s 3",
+        ))
+        .unwrap();
+        assert_eq!(a.load_file.as_deref(), Some("/run/d443f/eas-load"));
+        assert_eq!(a.refresh_s, Some(3));
+        assert_eq!(parse_args(&argv("-c e.yaml")).unwrap().load_file, None);
+        assert!(parse_args(&argv("-c e.yaml --refresh-s 3")).is_err());
+        assert!(parse_args(&argv("-c e.yaml --load-file f --refresh-s x")).is_err());
+        assert!(parse_args(&argv("-c e.yaml --load-file")).is_err());
+    }
+
+    /// A build without D443F refuses `--load-file` rather than ignore it.
+    #[cfg(not(feature = "demo-d443f-compute-upf"))]
+    #[test]
+    fn the_load_file_needs_the_d443f_build_476() {
+        let (_, runtime, _) = prepare(ON).unwrap();
+        let args = parse_args(&argv("-c e.yaml --load-file /tmp/eas-load")).unwrap();
+        let err = load_export(&args, &runtime).expect_err("no d443f");
+        assert!(err.contains("feature demo-d443f-compute-upf"), "{err}");
+        assert!(
+            load_export(&parse_args(&argv("-c e.yaml")).unwrap(), &runtime)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    fn with_d443f(enabled: bool, mode: &str) -> String {
+        format!("{ON}  d443f-compute-upf:\n    enabled: {enabled}\n    mode: {mode}\n")
+    }
+
+    /// `--load-file` is refused unless D443F is enabled; D443F needs D443A and
+    /// a known mode; with both enabled the file's directory must exist and the
+    /// refresh is bounded.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[test]
+    fn the_load_file_is_refused_unless_the_demo_is_enabled_476() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let file = format!("{dir}/nr-she-eas-476-load");
+        let args = parse_args(&argv(&format!("-c e.yaml --load-file {file}"))).unwrap();
+
+        for text in [ON.to_string(), with_d443f(false, "colocated-eas")] {
+            let (_, runtime, _) = prepare(&text).unwrap();
+            let err = load_export(&args, &runtime).expect_err(&text);
+            assert!(
+                err.contains("--load-file runs only with demo d443f-compute-upf enabled"),
+                "{err}"
+            );
+        }
+
+        let err = prepare(&with_d443f(true, "colocated-eas").replace(
+            "  d443a-edge-budget:\n    enabled: true",
+            "  d443a-edge-budget:\n    enabled: false",
+        ))
+        .expect_err("d443f without d443a");
+        assert!(
+            err.contains("demo \"d443f-compute-upf\" requires demo \"d443a-edge-budget\""),
+            "{err}"
+        );
+        let err = prepare(&with_d443f(true, "bogus")).expect_err("bogus");
+        assert!(
+            err.contains("unknown mode \"bogus\" for demo \"d443f-compute-upf\""),
+            "{err}"
+        );
+
+        for mode in nextgsim_she::d443f::MODES {
+            let (_, runtime, _) = prepare(&with_d443f(true, mode)).unwrap();
+            let (f, refresh) = load_export(&args, &runtime).unwrap().expect("exported");
+            assert_eq!(f.path(), std::path::Path::new(&file));
+            assert_eq!(refresh, Duration::from_secs(5));
+            assert!(
+                load_export(&parse_args(&argv("-c e.yaml")).unwrap(), &runtime)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let (_, runtime, _) = prepare(&with_d443f(true, "colocated-eas")).unwrap();
+        let slow = parse_args(&argv(&format!(
+            "-c e.yaml --load-file {file} --refresh-s 11"
+        )))
+        .unwrap();
+        assert!(load_export(&slow, &runtime)
+            .unwrap_err()
+            .contains("--refresh-s 11"));
+        let nodir = parse_args(&argv("-c e.yaml --load-file /nonexistent-476/eas-load")).unwrap();
+        assert!(load_export(&nodir, &runtime)
+            .unwrap_err()
+            .contains("does not exist"));
     }
 
     /// Without `address:` both listeners bind loopback; a wildcard address is
@@ -352,6 +570,8 @@ mod tests {
                 load: Some(10),
                 load_after_s: Some(30),
                 no_kpi_patch: true,
+                load_file: None,
+                refresh_s: None,
             }
         );
         assert!(parse_args(&argv("-c e.yaml --no-kpi-patch")).is_err());

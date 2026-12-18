@@ -18,6 +18,10 @@ demo-d443a-edge-budget = [
     "dep:serde_yaml",
     "dep:tracing-subscriber",
 ]
+# Demo D443F (nextgsim#476): `nr-she-eas --load-file`, the EAS's compute
+# load exported to its co-located upfd (`d443f` module). Needs D443A, whose
+# sidecar it is; the sidecar refuses `--load-file` unless the demo is enabled.
+demo-d443f-compute-upf = ["demo-d443a-edge-budget"]
 
 [[bin]]
 name = "nr-she-eas"

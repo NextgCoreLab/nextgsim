@@ -610,10 +610,12 @@ jobs:
       # Demo d443a-edge-budget (#471): the nr-she-eas EAS sidecar (EDGE-3
       # registration, STAMP Session-Reflector, job listener) and the UE EEC
       # client + `she-offload` are behind `demo-d443a-edge-budget`. The tests
-      # run them over loopback against a stub eesd over h2c.
-      - name: cargo test (demo-d443a-edge-budget)
+      # run them over loopback against a stub eesd over h2c. Demo
+      # d443f-compute-upf (#476) adds the sidecar's `--load-file` export.
+      - name: cargo test (demo-d443a-edge-budget, demo-d443f-compute-upf)
         run: |
           cargo test -p nextgsim-she --features demo-d443a-edge-budget
+          cargo test -p nextgsim-she --features demo-d443f-compute-upf
           cargo test -p nextgsim-ue --features demo-d443a-edge-budget
       - name: cargo test (6g end to end)
         run: cargo test -p nextgsim-integration-tests --features 6g
