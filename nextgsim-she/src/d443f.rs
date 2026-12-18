@@ -41,7 +41,16 @@ use tokio::sync::Notify;
 pub const KEY: &str = "d443f-compute-upf";
 /// `colocated-eas` (the demo: upfd folds the EAS load into its LCI) and
 /// `sessions` (the baseline: session occupancy only), as upfd's.
-pub const MODES: &[&str] = &["colocated-eas", "sessions"];
+pub const MODES: &[&str] = &[MODE_COLOCATED_EAS, "sessions"];
+/// The mode in which upfd reads the load file.
+pub const MODE_COLOCATED_EAS: &str = "colocated-eas";
+
+/// Whether `mode` needs the EAS's load file: `colocated-eas` does, and without
+/// it upfd would quietly fall back to session occupancy, so the sidecar
+/// refuses to start; `sessions` (occupancy only) does not.
+pub fn mode_needs_load_file(mode: &str) -> bool {
+    mode == MODE_COLOCATED_EAS
+}
 
 /// `--refresh-s` when not given.
 pub const DEFAULT_REFRESH_S: u64 = 5;

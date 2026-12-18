@@ -19,7 +19,8 @@
 //! `--load-file` (demo D443F, nextgsim#476, feature `demo-d443f-compute-upf`)
 //! writes the EAS's load for its co-located upfd; see `nextgsim_she::d443f`.
 //! It is refused unless `demo.d443f-compute-upf` is enabled, which in turn
-//! needs D443A.
+//! needs D443A; in mode `colocated-eas`, whose upfd reads the file, the
+//! sidecar refuses to start without it.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -145,7 +146,8 @@ type Export = (nextgsim_she::d443f::LoadFile, Duration);
 type Export = std::convert::Infallible;
 
 /// Check `--load-file` against the demo gate: it is refused unless D443F is
-/// enabled, and its directory must exist.
+/// enabled, and its directory must exist. D443F in mode `colocated-eas`
+/// without it is refused too; `sessions` needs no file and gets a WARN.
 #[cfg(feature = "demo-d443f-compute-upf")]
 fn load_export(args: &Args, runtime: &DemoRuntime) -> Result<Option<Export>, String> {
     use nextgsim_she::d443f;
@@ -158,6 +160,11 @@ fn load_export(args: &Args, runtime: &DemoRuntime) -> Result<Option<Export>, Str
             d443f::LoadFile::new(path)?,
             d443f::refresh_period(args.refresh_s)?,
         ))),
+        (None, Some(mode)) if d443f::mode_needs_load_file(&mode) => Err(format!(
+            "demo {k} mode {mode} needs --load-file: without it upfd falls back to session \
+             occupancy and the demo's selection is never compute-aware",
+            k = d443f::KEY
+        )),
         (None, Some(mode)) => {
             demo_log!(
                 warn,
@@ -439,6 +446,25 @@ mod tests {
         }
     }
 
+    /// D443F enabled without `--load-file`: `colocated-eas`, whose upfd reads
+    /// the file, refuses to start (it would silently degrade to occupancy
+    /// only); `sessions`, which reads none, starts and exports nothing.
+    #[cfg(feature = "demo-d443f-compute-upf")]
+    #[test]
+    fn colocated_eas_needs_the_load_file_and_sessions_does_not_476() {
+        let no_file = parse_args(&argv("-c e.yaml")).unwrap();
+        let (_, runtime, _) = prepare(&with_d443f(true, "colocated-eas")).unwrap();
+        let err = load_export(&no_file, &runtime).expect_err("colocated-eas without a file");
+        assert!(
+            err.contains("demo d443f-compute-upf mode colocated-eas needs --load-file"),
+            "{err}"
+        );
+        let (_, runtime, _) = prepare(&with_d443f(true, "sessions")).unwrap();
+        assert!(load_export(&no_file, &runtime).unwrap().is_none());
+        assert!(nextgsim_she::d443f::mode_needs_load_file("colocated-eas"));
+        assert!(!nextgsim_she::d443f::mode_needs_load_file("sessions"));
+    }
+
     /// The load act wakes the load export, so the change is written at once
     /// rather than at the next refresh.
     #[tokio::test]
@@ -526,11 +552,6 @@ mod tests {
             let (f, refresh) = load_export(&args, &runtime).unwrap().expect("exported");
             assert_eq!(f.path(), std::path::Path::new(&file));
             assert_eq!(refresh, Duration::from_secs(5));
-            assert!(
-                load_export(&parse_args(&argv("-c e.yaml")).unwrap(), &runtime)
-                    .unwrap()
-                    .is_none()
-            );
         }
         let (_, runtime, _) = prepare(&with_d443f(true, "colocated-eas")).unwrap();
         let slow = parse_args(&argv(&format!(
