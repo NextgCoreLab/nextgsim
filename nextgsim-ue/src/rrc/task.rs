@@ -607,6 +607,16 @@ pub struct RrcTask {
     /// Whether the upper layers were told access is barred while T302 runs, so
     /// its expiry tells them it is alleviated (§5.3.14.4).
     t302_barring_informed: bool,
+    /// Whether the upper layers were told that the resume they asked for is
+    /// barred (§5.3.15.2). At the alleviation they ask for it again, and a
+    /// pending RNA update leaves the resumption to them (§5.3.13.8,
+    /// nextgsim#745).
+    nas_resume_barred: bool,
+    /// `pendingRNA-Update` (TS 38.331 §5.3.13.2, §5.3.15.2): an RNA update that
+    /// was barred or rejected is owed, and is performed when the barring is
+    /// alleviated (§5.3.13.8). Cleared when a resume is initiated (§5.3.13.2)
+    /// and on going to RRC_IDLE (§5.3.11) (nextgsim#745).
+    pending_rna_update: bool,
     /// T300 duration in force (ms): the serving cell's broadcast value once one has been
     /// read, [`T300_DEFAULT_MS`] before that. T300 is owned by the task rather than by a
     /// procedure module, so this field is its home; see
@@ -879,6 +889,8 @@ impl RrcTask {
             t300_deadline: None,
             t302_deadline: None,
             t302_barring_informed: false,
+            nas_resume_barred: false,
+            pending_rna_update: false,
             t300_duration_ms: T300_DEFAULT_MS,
             fallback_nas_deadline: None,
             cells_with_broadcast_si: std::collections::HashSet::new(),
@@ -3154,6 +3166,8 @@ impl RrcTask {
         }
         self.resume_proc.reset();
         self.inactive = None;
+        // §5.3.11: going to RRC_IDLE clears pendingRNA-Update (nextgsim#745).
+        self.pending_rna_update = false;
         self.suspended_in_cell_identity = None;
         self.as_security = None;
         self.inactive_as_security = None;
@@ -3869,6 +3883,11 @@ impl RrcTask {
 
         if self.state_machine.state() == RrcState::Inactive && self.resume_proc.is_in_progress() {
             let cause = self.resume_proc.on_reject_received();
+            if cause == Some(ResumeCause::RnaUpdate) {
+                // §5.3.15.2: the RNA update is still owed (nextgsim#745).
+                info!("RRCReject of an RNA update: pendingRNA-Update set");
+                self.pending_rna_update = true;
+            }
             if !cause.is_some_and(ResumeCause::is_triggered_by_upper_layers) {
                 info!(
                     "RRCReject of a {} resume: staying in RRC_INACTIVE; the NAS did not ask \
@@ -4153,6 +4172,24 @@ impl RrcTask {
         // carry the same cause on the wire, and the log line is the only place the two
         // can be told apart.
         debug!("RNAU cause is rna-Update for both triggers; this one was {trigger}");
+        // §5.3.13.2: an RNA update selects access category '8' for the unified
+        // access control check. Barred, it sets pendingRNA-Update and the
+        // procedure ends, until the barring is alleviated (§5.3.13.8,
+        // nextgsim#745). How RRC knows of an ongoing emergency service, for
+        // which it would select '2', is left to the implementation (NOTE 1);
+        // this RRC does not, so it always selects '8'. An RNA crossing fires
+        // on every cycle while the UE is outside its area, so only the first
+        // barred one is logged.
+        if self.t302_bars(AccessCategory::MO_SIGNALLING_RRC) {
+            if !self.pending_rna_update {
+                info!(
+                    "RNA update barred ({}): T302 is running; pendingRNA-Update set",
+                    AccessCategory::MO_SIGNALLING_RRC
+                );
+            }
+            self.pending_rna_update = true;
+            return;
+        }
         self.initiate_resume(ResumeCause::RnaUpdate).await;
     }
 
@@ -4216,6 +4253,9 @@ impl RrcTask {
                 return;
             }
         };
+        // §5.3.13.2: with T319 started, whatever the resume cause, the pending
+        // RNA update is no longer owed (nextgsim#745).
+        self.pending_rna_update = false;
 
         let request_params = RrcResumeRequest1Params {
             resume_identity: ctx.full_i_rnti(),
@@ -4270,6 +4310,8 @@ impl RrcTask {
     /// gNB's context is then discarded whenever that trigger arrives.
     async fn leave_rrc_inactive_to_idle(&mut self) {
         self.inactive = None;
+        // §5.3.11: going to RRC_IDLE clears pendingRNA-Update (nextgsim#745).
+        self.pending_rna_update = false;
         self.suspended_in_cell_identity = None;
         if let Err(e) = self.state_machine.on_rrc_release() {
             warn!("Could not leave RRC_INACTIVE for RRC_IDLE: {e}");
@@ -5885,6 +5927,7 @@ impl RrcTask {
     /// indication (TS 24.501 §5.3.1.4 a), nextgsim#738).
     async fn report_resume_failure_barred(&mut self) {
         self.t302_barring_informed = true;
+        self.nas_resume_barred = true;
         if let Err(e) = self
             .task_base
             .nas_tx
@@ -5901,18 +5944,43 @@ impl RrcTask {
     /// if it was told of the barring (TS 38.331 §5.3.14.4).
     async fn alleviate_barring(&mut self) {
         self.t302_deadline = None;
-        if !std::mem::take(&mut self.t302_barring_informed) {
+        let nas_resumes = std::mem::take(&mut self.nas_resume_barred);
+        if std::mem::take(&mut self.t302_barring_informed) {
+            info!("Access barring alleviated (TS 38.331 §5.3.14.4)");
+            if let Err(e) = self
+                .task_base
+                .nas_tx
+                .send(NasMessage::AccessBarringAlleviated)
+                .await
+            {
+                error!("Failed to notify NAS of barring alleviation: {e}");
+            }
+        }
+        self.perform_pending_rna_update(nas_resumes).await;
+    }
+
+    /// TS 38.331 §5.3.13.8 (nextgsim#745): when the barring of access category
+    /// '8' is alleviated, a pending RNA update is performed with resumeCause
+    /// rna-Update, unless the upper layers ask for the resumption. They do
+    /// when they were told the resume they asked for was barred
+    /// (`nas_resumes`): at the alleviation the NAS asks again for its held
+    /// uplink (TS 24.501 §5.3.1.4, nextgsim#742). That resume clears the
+    /// pending RNA update when it is initiated (§5.3.13.2).
+    async fn perform_pending_rna_update(&mut self, nas_resumes: bool) {
+        if !self.pending_rna_update {
             return;
         }
-        info!("Access barring alleviated (TS 38.331 §5.3.14.4)");
-        if let Err(e) = self
-            .task_base
-            .nas_tx
-            .send(NasMessage::AccessBarringAlleviated)
-            .await
-        {
-            error!("Failed to notify NAS of barring alleviation: {e}");
+        if self.state_machine.state() != RrcState::Inactive || self.inactive.is_none() {
+            // §5.3.11 cleared it on going to RRC_IDLE; this is a safety net.
+            self.pending_rna_update = false;
+            return;
         }
+        if nas_resumes {
+            info!("Barring alleviated: the NAS resumes the connection, which also reports the UE's RNA");
+            return;
+        }
+        info!("Barring alleviated: performing the pending RNA update (TS 38.331 §5.3.13.8)");
+        self.initiate_resume(ResumeCause::RnaUpdate).await;
     }
 
     /// Handles T302 expiry (TS 38.331 §5.3.14.4).
@@ -6333,6 +6401,8 @@ impl RrcTask {
 
         // Transition to idle
         let _ = self.state_machine.on_rrc_release();
+        // §5.3.11: going to RRC_IDLE clears pendingRNA-Update (nextgsim#745).
+        self.pending_rna_update = false;
         self.serving_cell_id = None;
 
         // Reset STI in RLS
@@ -8566,6 +8636,209 @@ mod tests {
             assert_eq!(task.initial_nas_pdu, Some(nas), "carrying the NAS message");
             assert!(barring_reports_738(&mut nas_rx).is_empty());
         });
+    }
+
+    /// A UE suspended in an RNA holding its serving cell, `t380` 5 minutes, so
+    /// only the timer triggers an RNA update; uplink and NAS drained (#745).
+    async fn suspended_745(
+        task: &mut RrcTask,
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) {
+        camped_connected_and_keyed(task, rls_rx).await;
+        let serving = task.serving_cell_identity();
+        task.handle_downlink_rrc(
+            1,
+            RrcChannel::DlDcch,
+            suspending_release(Some(5), vec![serving]),
+        )
+        .await;
+        assert_eq!(task.state_machine.state(), RrcState::Inactive);
+        while rls_rx.try_recv().is_ok() {}
+        while nas_rx.try_recv().is_ok() {}
+    }
+
+    /// The resume cause of the next uplink RRCResumeRequest1 (#745).
+    fn next_resume_cause_745(
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) -> nextgsim_rrc::procedures::rrc_resume::ResumeCauseValue {
+        let (channel, pdu) = next_uplink_rrc(rls_rx);
+        assert_eq!(channel, RrcChannel::UlCcch1, "a resume");
+        nextgsim_rrc::procedures::rrc_resume::decode_rrc_resume_request1(pdu.data())
+            .expect("real UPER")
+            .resume_cause
+    }
+
+    fn t380_expired_745() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(5 * 60)
+    }
+
+    /// **#745**, TS 38.331 §5.3.13.2: an RNA update selects access category
+    /// '8', which T302 bars. The barred update sets pendingRNA-Update and goes
+    /// nowhere; at T302's expiry the barring is alleviated and the pending
+    /// update is performed with rna-Update (§5.3.13.8). The NAS asked for
+    /// neither and hears of neither.
+    ///
+    /// Before, an RNA update ignored T302 and went on the air.
+    #[test]
+    fn a_barred_rna_update_is_performed_at_the_alleviation_745() {
+        use nextgsim_rrc::procedures::rrc_resume::ResumeCauseValue;
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+            task.start_t302(30);
+
+            task.check_rnau(t380_expired_745()).await;
+            assert!(rls_rx.try_recv().is_err(), "barred: nothing on the air");
+            assert!(task.pending_rna_update, "pendingRNA-Update set");
+            assert!(!task.resume_proc.is_in_progress());
+
+            task.on_t302_expiry().await;
+            assert_eq!(
+                next_resume_cause_745(&mut rls_rx),
+                ResumeCauseValue::RnaUpdate,
+                "alleviated: the pending RNA update goes"
+            );
+            assert!(!task.pending_rna_update, "cleared when the resume starts");
+            assert!(
+                barring_reports_738(&mut nas_rx).is_empty(),
+                "the NAS hears nothing"
+            );
+        });
+    }
+
+    /// **#745**, TS 38.331 §5.3.15.2: an RRCReject of an RNA-update resume
+    /// sets pendingRNA-Update, and the update goes again at T302's expiry. A
+    /// rejected RAN-paging resume (mt-Access) owes no RNA update.
+    #[test]
+    fn a_rejected_rna_update_goes_again_at_the_alleviation_745() {
+        use nextgsim_rrc::procedures::rrc_resume::ResumeCauseValue;
+        let reject = nextgsim_rrc::procedures::encode_rrc_reject(Some(5)).expect("encodes");
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+            task.check_rnau(t380_expired_745()).await;
+            assert_eq!(
+                next_resume_cause_745(&mut rls_rx),
+                ResumeCauseValue::RnaUpdate
+            );
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, OctetString::from_slice(&reject))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+            assert!(task.access_barred_by_t302(), "T302 runs");
+            assert!(
+                task.pending_rna_update,
+                "pendingRNA-Update set by the reject"
+            );
+            assert!(rls_rx.try_recv().is_err());
+
+            task.on_t302_expiry().await;
+            assert_eq!(
+                next_resume_cause_745(&mut rls_rx),
+                ResumeCauseValue::RnaUpdate,
+                "alleviated: the RNA update goes again"
+            );
+            assert!(barring_reports_738(&mut nas_rx).is_empty());
+        });
+
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+            task.initiate_resume(ResumeCause::MtAccess).await;
+            let _ = next_uplink_rrc(&mut rls_rx);
+            task.handle_downlink_rrc(1, RrcChannel::DlCcch, OctetString::from_slice(&reject))
+                .await;
+            assert!(
+                !task.pending_rna_update,
+                "a paging resume owes no RNA update"
+            );
+            task.on_t302_expiry().await;
+            assert!(
+                rls_rx.try_recv().is_err(),
+                "nothing goes at the alleviation"
+            );
+        });
+    }
+
+    /// **#745**, TS 38.331 §5.3.13.8: "if upper layers do not request RRC the
+    /// resumption". The NAS was told its resume was barred, so at the
+    /// alleviation it asks again (nextgsim#742). The pending RNA update waits
+    /// for that resume, which clears it when it starts (§5.3.13.2), rather
+    /// than taking T319 from it.
+    #[test]
+    fn a_pending_rna_update_leaves_the_resume_to_the_nas_745() {
+        use nextgsim_rrc::procedures::rrc_resume::ResumeCauseValue;
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+            task.start_t302(30);
+            task.check_rnau(t380_expired_745()).await;
+            task.handle_resume_request_from_nas().await;
+            assert_eq!(barring_reports_738(&mut nas_rx), ["resume failed, barred"]);
+            assert!(task.pending_rna_update);
+
+            task.on_t302_expiry().await;
+            assert_eq!(barring_reports_738(&mut nas_rx), ["alleviated"]);
+            assert!(
+                rls_rx.try_recv().is_err(),
+                "the RNA update leaves it to the NAS"
+            );
+            assert!(task.pending_rna_update, "still owed until a resume starts");
+
+            task.handle_resume_request_from_nas().await;
+            assert_eq!(next_resume_cause_745(&mut rls_rx), ResumeCauseValue::MoData);
+            assert!(!task.pending_rna_update, "the NAS's resume clears it");
+        });
+    }
+
+    /// **#745**, TS 38.331 §5.3.11: going to RRC_IDLE clears pendingRNA-Update,
+    /// whichever way: a resume that cannot be performed, CN paging, or a local
+    /// release. Nothing then goes at the alleviation.
+    #[test]
+    fn going_to_rrc_idle_clears_a_pending_rna_update_745() {
+        type Leave = for<'a> fn(
+            &'a mut RrcTask,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+        let cases: [(&str, Leave); 3] = [
+            ("leave to RRC_IDLE", |t| {
+                Box::pin(t.leave_rrc_inactive_to_idle())
+            }),
+            ("CN paging", |t| {
+                Box::pin(t.leave_rrc_inactive_on_cn_paging())
+            }),
+            ("local release", |t| {
+                Box::pin(t.handle_local_release_connection(false))
+            }),
+        ];
+        for (what, leave) in cases {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+                task.start_t302(30);
+                task.check_rnau(t380_expired_745()).await;
+                assert!(task.pending_rna_update, "{what}: precondition");
+                leave(&mut task).await;
+                assert_eq!(task.state_machine.state(), RrcState::Idle, "{what}");
+                assert!(!task.pending_rna_update, "{what}: cleared");
+                while rls_rx.try_recv().is_ok() {}
+                task.on_t302_expiry().await;
+                assert!(
+                    rls_rx.try_recv().is_err(),
+                    "{what}: nothing at the alleviation"
+                );
+            });
+        }
     }
 
     /// #38, criterion 8: reselecting a cell outside the RAN Notification Area triggers

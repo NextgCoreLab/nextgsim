@@ -79,6 +79,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   of reporting a failed establishment. A barred service request or registration from 5GMM-IDLE is
   not started: the uplink stays held, a registration update waits in
   5GMM-REGISTERED.UPDATE-NEEDED, and both start when the barring is alleviated. #743 #744
+- nr-ue keeps a pendingRNA-Update (TS 38.331 §5.3.13.2, §5.3.13.8, §5.3.15.2). An RNA update
+  (T380 expiry or leaving the RAN Notification Area) is access category 8, so T302 now bars it.
+  A barred RNA update, or a rejected RNA-update resume, is owed and goes when the barring is
+  alleviated, unless the NAS resumes the connection itself. Any resume, or going to RRC_IDLE,
+  clears it. #745
 
 ### Fixed
 - nr-ue: when RRC resumes on its own (RAN paging, mt-Access, which T302 does not bar) while T302
