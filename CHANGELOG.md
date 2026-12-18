@@ -25,7 +25,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   replaced atomically whenever `avlComp` changes, and its `ts` is refreshed every `--refresh-s`
   seconds (default 5, at most 10) while the EAS is alive, so upfd can tell a stale file from an idle
   EAS. `--load-file` is refused unless `demo.d443f-compute-upf` is enabled, and that demo needs
-  D443A. Part of #476
+  D443A. In mode `colocated-eas` the sidecar also refuses to start without `--load-file`, rather
+  than leave its upfd on session occupancy. Part of #476
 
 ### Changed
 - The intra-gNB and DAPS handover commands restate the UE's DRBs in a `radioBearerConfig` beside
