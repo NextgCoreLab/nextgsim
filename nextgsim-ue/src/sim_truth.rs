@@ -55,28 +55,20 @@ impl SimTruthLog {
     }
 
     fn create_with_cap(path: &Path, cap: u64) -> io::Result<Self> {
-        // Checked before opening: opening a FIFO for writing would block, and
-        // a symbolic link would send the truth somewhere else.
+        // Checked before opening, for a clear error: a symbolic link would send
+        // the truth somewhere else, and opening a FIFO for writing would block.
+        // The open itself refuses both too ([`open_restricted`]), so a link or
+        // FIFO planted after this check gains nothing.
         match std::fs::symlink_metadata(path) {
             Ok(meta) if !meta.file_type().is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{} exists and is not a regular file", path.display()),
-                ));
+                return Err(not_a_regular_file(path));
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(path)?;
-        // `mode` applies only to a file this call creates: an existing file
+        let file = open_restricted(path)?;
+        // `mode` applies only to a file the open creates: an existing file
         // keeps its permissions unless they are set here.
         #[cfg(unix)]
         {
@@ -136,6 +128,38 @@ impl SimTruthLog {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+fn not_a_regular_file(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} exists and is not a regular file", path.display()),
+    )
+}
+
+/// Opens `path` for writing, created or truncated, and only as a regular file.
+///
+/// On unix a file this creates is mode 0600 from the start, so no other user
+/// can open it in the moment before [`SimTruthLog::create`] sets the mode
+/// (an fd opened then would read every later line). `O_NOFOLLOW` refuses a
+/// symbolic link at `path` and `O_NONBLOCK` makes a FIFO with no reader fail
+/// rather than block; a FIFO that has a reader opens, and is refused by the
+/// regular-file check on the opened fd.
+fn open_restricted(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(not_a_regular_file(path));
+    }
+    Ok(file)
 }
 
 /// Milliseconds since the Unix epoch at `now` (0 before the epoch).
@@ -237,6 +261,69 @@ mod tests {
         let err = SimTruthLog::create(&link.0).expect_err("a symlink must be refused");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read_to_string(&target.0).expect("read"), "keep\n");
+    }
+
+    /// The mode a new file has straight from the open, before `create` sets
+    /// it: 0600, so it is never readable by others, even for a moment.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_is_0600_from_the_open_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempPath::new("open-mode");
+        let file = open_restricted(&tmp.0).expect("open");
+        let mode = file.metadata().expect("fstat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// The open refuses a symbolic link itself (`O_NOFOLLOW`), so one planted
+    /// after `create`'s pre-check is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn the_open_itself_refuses_a_symlink() {
+        let target = TempPath::new("nofollow-target");
+        std::fs::write(&target.0, "keep\n").expect("seed");
+        let link = TempPath::new("nofollow-link");
+        std::os::unix::fs::symlink(&target.0, &link.0).expect("symlink");
+        assert!(
+            open_restricted(&link.0).is_err(),
+            "the link must not be followed"
+        );
+        assert_eq!(std::fs::read_to_string(&target.0).expect("read"), "keep\n");
+    }
+
+    /// The open neither blocks on a FIFO without a reader (`O_NONBLOCK`) nor
+    /// accepts one that has a reader (the fd's type is checked).
+    #[cfg(unix)]
+    #[test]
+    fn the_open_itself_refuses_a_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let fifo = TempPath::new("fifo");
+        let c_path = std::ffi::CString::new(fifo.0.as_os_str().as_bytes()).expect("c path");
+        // SAFETY: `c_path` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+
+        let path = fifo.0.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_restricted(&path).map(|_| ()));
+        });
+        let no_reader = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the open must not block on a FIFO with no reader");
+        assert!(no_reader.is_err(), "a FIFO with no reader is refused");
+
+        // With a reader the open succeeds, so the type check must refuse it.
+        let reader = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .expect("a non-blocking reader opens at once")
+        };
+        let err = open_restricted(&fifo.0).expect_err("a FIFO with a reader is refused too");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        drop(reader);
     }
 
     #[test]

@@ -156,6 +156,10 @@ serde_json.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 socket2.workspace = true
 
+# `O_NOFOLLOW` / `O_NONBLOCK` for the sim_truth_log open (nextgsim#469).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The rtnetlink constants checked against libc's (#659, tun/routing.rs tests).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
