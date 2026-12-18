@@ -20,6 +20,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   per-importance counters, a grant-limited drain (`take_transmittable_within`) and an optional
   pending cap of at most Window_Size − 1. All of it is off until configured, so existing bearers
   behave as before. Nothing in the UE or gNB configures it yet. Part of #478
+- Demo D443F (`demo-d443f-compute-upf`, off by default): `nr-she-eas --load-file <path>` writes the
+  EAS's compute load for its co-located upfd as `avl_comp=<n> capacity=<n> ts=<unix>`. The file is
+  replaced atomically whenever `avlComp` changes, and its `ts` is refreshed every `--refresh-s`
+  seconds (default 5, at most 10) while the EAS is alive, so upfd can tell a stale file from an idle
+  EAS. `--load-file` is refused unless `demo.d443f-compute-upf` is enabled, and that demo needs
+  D443A. Part of #476
 
 ### Changed
 - The intra-gNB and DAPS handover commands restate the UE's DRBs in a `radioBearerConfig` beside
