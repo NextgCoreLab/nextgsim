@@ -43,7 +43,7 @@
 //! `RRCReconfiguration` at tid 3.
 
 use crate::codec::generated::*;
-use crate::codec::{decode_rrc, RrcCodecError};
+use crate::codec::{decode_rrc, encode_rrc, RrcCodecError};
 
 /// Simulator-private DL-DCCH framing code for an `RRCReconfiguration` carrying a
 /// conditional-reconfiguration container: `[0x8D][transaction id][container]`.
@@ -296,7 +296,12 @@ pub enum DlCcchMessage {
     RrcSetup(RrcSetupData),
     /// `rrcReject` (c1 index 0). No `rrc-TransactionIdentifier`: TS 38.331
     /// §6.2.2 gives `RRCReject` only `criticalExtensions`.
-    RrcReject,
+    RrcReject {
+        /// `waitTime` (`RejectWaitTime`, 1..16 s), the T302 value the UE starts
+        /// (TS 38.331 §5.3.15.2); `None` when absent or in a
+        /// `criticalExtensionsFuture` (nextgsim#738).
+        wait_time_s: Option<u8>,
+    },
     /// A well-formed DL-CCCH-Message the UE does not dispatch on (a spare, or
     /// `messageClassExtension`).
     Unsupported,
@@ -317,11 +322,32 @@ pub fn dispatch_dl_ccch(bytes: &[u8]) -> Result<DlCcchMessage, RrcCodecError> {
         DL_CCCH_MessageType_c1::RrcSetup(_) => {
             DlCcchMessage::RrcSetup(parse_error(parse_rrc_setup(&msg))?)
         }
-        DL_CCCH_MessageType_c1::RrcReject(_) => DlCcchMessage::RrcReject,
+        DL_CCCH_MessageType_c1::RrcReject(reject) => DlCcchMessage::RrcReject {
+            wait_time_s: match &reject.critical_extensions {
+                RRCRejectCriticalExtensions::RrcReject(ies) => ies.wait_time.as_ref().map(|w| w.0),
+                _ => None,
+            },
+        },
         _ => DlCcchMessage::Unsupported,
     };
 
     Ok(dispatched)
+}
+
+/// Encode an `RRCReject` (TS 38.331 §6.2.2) with an optional `waitTime` in
+/// seconds (1..16), as a DL-CCCH-Message. nextgsim's gNB does not reject yet;
+/// this is the wire form UE tests answer a resume or a setup with (#738).
+pub fn encode_rrc_reject(wait_time_s: Option<u8>) -> Result<Vec<u8>, RrcCodecError> {
+    let msg = DL_CCCH_Message {
+        message: DL_CCCH_MessageType::C1(DL_CCCH_MessageType_c1::RrcReject(RRCReject {
+            critical_extensions: RRCRejectCriticalExtensions::RrcReject(RRCReject_IEs {
+                wait_time: wait_time_s.map(RejectWaitTime),
+                late_non_critical_extension: None,
+                non_critical_extension: None,
+            }),
+        })),
+    };
+    encode_rrc(&msg)
 }
 
 /// Maps any per-procedure parse error into a codec decode error so the caller
@@ -892,10 +918,27 @@ mod tests {
         assert!(
             matches!(
                 dispatch_dl_ccch(&reject).expect("decodes"),
-                DlCcchMessage::RrcReject
+                DlCcchMessage::RrcReject { wait_time_s: None }
             ),
             "a real RRCReject must dispatch as a reject, not as a setup"
         );
+    }
+
+    /// #738: the `waitTime` reaches the UE, which starts T302 with it (TS
+    /// 38.331 §5.3.15.2). It used to be dropped at dispatch.
+    #[test]
+    fn an_rrc_reject_carries_its_wait_time_738() {
+        for wait in [None, Some(1u8), Some(16)] {
+            let bytes = encode_rrc_reject(wait).expect("encodes");
+            assert!(
+                matches!(
+                    dispatch_dl_ccch(&bytes).expect("decodes"),
+                    DlCcchMessage::RrcReject { wait_time_s } if wait_time_s == wait
+                ),
+                "waitTime {wait:?}"
+            );
+        }
+        assert_eq!(encode_rrc_reject(None).expect("encodes"), vec![0x00]);
     }
 
     /// `RRCSetup` dispatches for every legal tid. Two of the four (1 and 3) have
