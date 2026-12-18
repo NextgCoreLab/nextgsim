@@ -23848,8 +23848,9 @@ mod tests {
 
     /// **#738**: a service request in progress when the resume is barred is
     /// aborted (T3517 stopped). While barred, a new one is not started for a
-    /// session whose user plane is down, and the alleviation starts it, from
-    /// 5GMM-CONNECTED.
+    /// session whose user plane is down, uplink for a suspended session does
+    /// not ask for the resume either, and the alleviation starts the request,
+    /// from 5GMM-CONNECTED.
     #[test]
     fn a_barred_resume_holds_the_service_request_until_alleviated_738() {
         let psi6 = psi_bits_601(&[6]);
@@ -23871,6 +23872,10 @@ mod tests {
             sent_service_request_601(&orch, &outs),
             None,
             "barred: no service request"
+        );
+        assert!(
+            orch.uplink_pending(Some(5)).is_empty(),
+            "barred: the suspended session's uplink does not ask for the resume"
         );
 
         let outs = orch.on_access_barring_alleviated();
