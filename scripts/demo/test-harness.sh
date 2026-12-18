@@ -10,7 +10,8 @@
 # dirty tree, a TERM in the middle of the check), D441D's episode scorer and the
 # staging of every d441d-check.sh arm (dry run), its check that both gNBs run
 # the same shadowing seed, its check that the onnx arm's model is the pinned one,
-# and that every committed patch under reverts/ still applies to this tree.
+# that every committed patch under reverts/ still applies to this tree, and
+# D443F's verdict on canned timelines (d443f-selftest.sh) and its refusals.
 # `cond && ok ... || not_ok ...` throughout: ok only prints and cannot fail.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -467,6 +468,23 @@ for p in "$here"/reverts/*.patch; do
     n=$((n + 1))
 done
 [ "$n" -gt 0 ] && ok "every patch under reverts/ applies ($n)" || not_ok "no revert patch found"
+
+# --- D443F's verdict on canned timelines, and its refusals (#476 P7) ---------
+"$here/d443f-selftest.sh" > "$work/d443f-selftest.out" 2>&1 \
+    || { cat "$work/d443f-selftest.out" >&2; not_ok "d443f-selftest.sh failed"; }
+ok "d443f-selftest.sh: $(tail -1 "$work/d443f-selftest.out")"
+# Refused before any docker call. The stderr is kept (stdout is dropped).
+# shellcheck disable=SC2069
+d443f() { "$here/d443f-check.sh" "$@" 2>&1 >/dev/null; }
+for bad in "|bogus|usage:" "single-upf|sessions|runs under colocated-eas, not sessions" \
+    "no-compute-feature|order-flip|needs D443F_REVERT_SMF_IMAGE" "bogus|colocated-eas|unknown D443F_REVERT 'bogus'"; do
+    r="${bad%%|*}" rest="${bad#*|}"
+    a="${rest%%|*}" want="${rest#*|}"
+    if err="$(D443F_REVERT="$r" D443F_REVERT_SMF_IMAGE='' d443f "$a")"; then not_ok "d443f-check.sh $a (revert '$r') passed"; fi
+    case "$err" in *"$want"*) ok "d443f-check.sh $a (revert '$r'): refused ($want)" ;; *) not_ok "d443f-check.sh $a (revert '$r'): $err" ;; esac
+done
+err="$("$here/d443f-reverts.sh" sideways 2>&1)" && not_ok "d443f-reverts.sh sideways passed" || true
+case "$err" in *"unknown revert arm 'sideways'"*) ok "d443f-reverts.sh: an unknown arm is refused" ;; *) not_ok "d443f-reverts.sh sideways: $err" ;; esac
 
 # --- d440a-check.sh refuses a bad run before it touches docker (#462 PR 3c) ---
 # Only the refusal on stderr is kept (stdout is dropped), hence the order.
