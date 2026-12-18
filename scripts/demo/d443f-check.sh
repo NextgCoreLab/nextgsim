@@ -397,8 +397,8 @@ ues_and_jobs() {
 }
 # One verdict phase. With carry-load, eas-a's LOAD line and eesd's banner of an
 # earlier phase are this phase's too (switch restarts neither: eas-a's load
-# stands, load-switch.txt shows the file still at avl_comp=5, and eesd behaves
-# the same in both modes).
+# must stand into phase 2, as load-switch.txt shows, avl_comp=5, and eesd
+# behaves the same in both modes).
 #                           SINCE KIND TAG DIR [carry-load]
 verdict() {
     local t="$1" kind="$2" tag="$3" dir="$4"
@@ -505,15 +505,19 @@ caps)
     listeners on
     export D443F_MODE=off
     t1="$(now)"
-    act "caps: the d443f NFs recreated with no d443f block" up -d smf upf-a upf-b ees eas-a eas-b
-    # Associations only: a restarted EAS gets no NRF token until the NRF
-    # restarts (its new CCA key is not among the keys the NRF loaded, D443A), and
-    # its listeners are up before it registers.
+    # --no-deps: without it compose re-runs the configs one-shot, which empties
+    # the configs volume under the running NRF and so detaches the NRF's
+    # cca-trusted mount; every EAS recreated after that is refused
+    # invalid_client (NextgCoreLab/nextgcore#2463).
+    act "caps: the d443f NFs recreated with no d443f block" up -d --no-deps --force-recreate smf upf-a upf-b ees eas-a eas-b
     for p in "${pool[@]}"; do
         ip="$(d443f_ere "$(d443f_upf_ip "$p")")"
         gate "$t1" smf "PFCP association established with ${ip}:8805" 120 "smfd re-associated with $p (off)"
     done
-    for s in eas-a eas-b; do gate "$t1" "$s" 'job listener on' 60 "$s is listening (off)"; done
+    for s in eas-a eas-b; do
+        gate "$t1" "$s" 'job listener on' 60 "$s is listening (off)"
+        gate "$t1" "$s" "EAS-REG eas=$s registrationId=" 60 "$s registered again (off)"
+    done
     listeners off
     for s in smf upf-a upf-b ees eas-a eas-b; do
         if [ -s "$A/listeners-on-$s.txt" ] && diff "$A/listeners-off-$s.txt" "$A/listeners-on-$s.txt" > "$A/listeners-diff-$s.txt"; then

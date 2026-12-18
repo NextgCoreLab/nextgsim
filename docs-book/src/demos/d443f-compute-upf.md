@@ -132,7 +132,7 @@ In `sessions` the expected side is upf-a and eas-a, and B4 needs at least 8 jobs
 
 ## Results
 
-One local compose run per arm on 2026-12-18, on an Apple-silicon Mac (Docker Desktop, linux/arm64 images). nextgcore at `fccc010e`, the head of nextgcore#2458 (the compose stack); it differs from main `929a6439`, where #2458 merged, only in upfd's tests, nextgsim at `11fc1272` plus this page's scripts. The lines quoted below are from those runs' `verdict.txt`, `chain.txt` and logs, with the timestamps cut.
+One local compose run per arm on 2026-12-18, on an Apple-silicon Mac (Docker Desktop, linux/arm64 images). nextgcore at `fccc010e`, the head of nextgcore#2458 (the compose stack); it differs from main `929a6439`, where it merged, only in upfd's test code, so the images were not rebuilt. nextgsim was at `11fc1272` plus this page's scripts. The lines quoted below are from those runs' `verdict.txt`, `chain.txt` and logs, with the timestamps cut.
 
 | Arm | Demo UE on | Jobs on | Jobs | Verdict |
 |---|---|---|---|---|
@@ -144,7 +144,7 @@ One local compose run per arm on 2026-12-18, on an Apple-silicon Mac (Docker Des
 | `upf-b-down` | upf-a, `only-associated` | eas-a | 10/10 late, rtt 22-25 ms | PASS |
 | `off` | upf-a (no d443f anywhere) | eas-a | 10 ended | PASS |
 | `gates` | smfd, upfd, eesd and nr-she-eas refuse `mode: bogus` | | | PASS |
-| `caps` | no new listener, load file read-only in upfd, own uid and volume per EAS | | | PASS |
+| `caps` | no new listener, load file read-only in upfd, own uid and volume per EAS; both EASes register again after the recreate (a later run, with the `--no-deps` recreate) | | | PASS |
 | kind arms (`upf-pod-restart`, the 6G, 5G and EPC profiles) | nextgcore's `k8s/demo-check.sh`; they wait for a kind cluster | | | SKIPPED (environment) |
 
 ### colocated-eas: the success signal
@@ -171,7 +171,7 @@ smfd: `select_upf pool=2 candidates=[upf-b load=10 assoc=true, upf-a load=0 asso
 
 ### switch, upf-b-down, order-flip
 
-- **switch:** after phase 1, the UEs are removed, both UPFs and smfd are restarted in `sessions`, eas-a keeps its load (`avl_comp=5` in `load-switch.txt`), and the UEs start again. Phase 2's demo UE went to upf-a and eas-a. eesd and the EASes are not restarted: eesd behaves the same in both modes, and a restarted EAS gets no NRF token on this stack (limitations).
+- **switch:** after phase 1, the UEs are removed, both UPFs and smfd are restarted in `sessions`, eas-a keeps its load (`avl_comp=5` in `load-switch.txt`), and the UEs start again. Phase 2's demo UE went to upf-a and eas-a. eesd and the EASes are not restarted: eesd behaves the same in both modes, and eas-a's load must stand into phase 2.
 - **upf-b-down:** smfd logged `Marking PFCP association with 172.23.0.8:8805 as DOWN` within the 60 s gate, then `select_upf pool=2 candidates=[upf-b load=0 assoc=false, upf-a load=90 assoc=true] chosen=upf-a mode=colocated-eas reason=only-associated`. upf-b's stored load stays at its last value while it is down; the selection skips it on `assoc=false`.
 - **order-flip:** `candidates=[upf-a load=90 assoc=true, upf-b load=10 assoc=true] chosen=upf-b`: the pool order does not decide.
 
@@ -196,7 +196,7 @@ In `no-compute-feature` eas-a is reachable and running, so B3 reports `eas-a 10,
 
 - **off** (`D443F_MODE=off`: no d443f block anywhere, no load file): no `d443f-compute-upf` line in any NF's log, no d443f series in any `/metrics`, eesd's banner `d443a-edge-budget=static` alone, eas-a writes no load file; both UEs got sessions and the 10 jobs ended. The demo UE went to upf-a: the 6G build still selects on the occupancy LCI.
 - **gates:** each of smfd, upfd, eesd and nr-she-eas, run alone with `mode: bogus`, exits with `demo config: unknown mode "bogus" for demo "d443f-compute-upf" (known modes ["colocated-eas", "sessions"])`.
-- **caps:** `touch` in upf-a's and upf-b's `/run/d443f` fails (read-only file system); eas-a runs as uid 65531 and eas-b as 65532, each owning its 0644 load file; each EAS and each UPF mounts only its own load volume. Every NF's `ss -ltnu` is the same with d443f on and off, for example upfd `127.0.0.1:9090`, `:2152`, `:8805`; eesd `:7777`, `:9090`.
+- **caps:** `touch` in upf-a's and upf-b's `/run/d443f` fails (read-only file system); eas-a runs as uid 65531 and eas-b as 65532, each owning its 0644 load file; each EAS and each UPF mounts only its own load volume. Recreated with no d443f block (`--no-deps`), both EASes register with the NRF again. Every NF's `ss -ltnu` is the same with d443f on and off, for example upfd `127.0.0.1:9090`, `:2152`, `:8805`; eesd `:7777`, `:9090`.
 
 ## Honesty labels and limitations
 
@@ -210,7 +210,7 @@ In `no-compute-feature` eas-a is reachable and running, so B3 reports `eas-a 10,
 - **Herding.** Every session that starts within one heartbeat period (10 s) sees the same loads.
 - **Start-up fallback.** Each EAS starts after its UPF (compose `depends_on`: it reaches the NRF and eesd through its UPF), so upfd's first heartbeat can find no load file yet: in every run `upf_d443f_lci_fallback_total{why="missing"}` was 1 before the load act. The plan's acceptance asked for 0 at the end of `colocated-eas`; the check asserts instead that it does not grow from the load act on (C6).
 - **RTT.** On this Mac the jobs' RTT was 4-7 ms on an idle eas-b, against D443A's 8-11 ms on devtest1 EKS (historical).
-- **A restarted EAS** gets no NRF token on this stack: its new CCA key is not among the keys the NRF loaded at start (`invalid_client`). `switch` therefore restarts neither EAS, and `caps` reads a restarted EAS's listeners only.
+- **Recreating a service without `--no-deps`** re-runs the `configs` one-shot. That one-shot empties the configs volume under the running NRF, which detaches the NRF's `cca-trusted` mount, so every EAS recreated afterwards is refused `invalid_client` (NextgCoreLab/nextgcore#2463, which also records the other ways a recreated EAS is refused on this stack). The check recreates services only with `--no-deps`, and `caps` waits for both EASes to register again after its recreate.
 - **Not run:** the kind arms (`upf-pod-restart` and the 6G, 5G and EPC profiles), nextgcore's `k8s/demo-check.sh`, are SKIPPED (environment): they wait for a kind cluster. The compose arms have not run on Linux.
 
 ## References
