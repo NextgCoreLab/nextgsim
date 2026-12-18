@@ -4544,4 +4544,73 @@ configured_nssai:
         );
         assert_eq!(mint.supi_for_index("999700000000001", 2), None);
     }
+
+    /// #451 S0: the d442s drone UEs fly the plan's §5 route, are the n2ho UE in
+    /// everything else, and log their ground truth.
+    ///
+    /// - A 30 s hover at (35,-30,40), then 2.5 m/s (P1) or 1.5 m/s (P2).
+    /// - The point equidistant from gnb-west (0,0,0) and gnb-east (120,0,0) is
+    ///   crossed at t_c = 44.25 s (P1) or 53.74 s (P2) after start-up.
+    /// - The flight ends at (85,0,40).
+    ///
+    /// Positions are whole metres, so the crossing is checked 1 s either side.
+    #[test]
+    fn the_d442s_drone_configs_fly_the_plan_route_451() {
+        use serde_yaml::Value;
+        use std::time::Duration;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../config");
+        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
+        let dist = |p: SimPosition, gx: f64| {
+            let (x, y, z) = (f64::from(p.x) - gx, f64::from(p.y), f64::from(p.z));
+            (x * x + y * y + z * z).sqrt()
+        };
+        // d_west - d_east: negative while west is nearer.
+        let lead = |p: SimPosition| dist(p, 0.0) - dist(p, 120.0);
+        let at = |cfg: &UeConfig, secs: f64| cfg.sim_position_at(Duration::from_secs_f64(secs));
+        let motionless = |mut v: Value| {
+            let m = v.as_mapping_mut().unwrap();
+            for key in ["sim_position", "sim_movement", "sim_route", "sim_truth_log"] {
+                m.remove(key);
+            }
+            v
+        };
+        let base: Value = serde_yaml::from_str(&read("ue-n2ho.yaml")).unwrap();
+        for (file, speed, t_c) in [
+            ("demo-d442s/ue-drone.yaml", 2.5, 44.25),
+            ("demo-d442s/ue-drone-slow.yaml", 1.5, 53.74),
+        ] {
+            let text = read(file);
+            let cfg: UeConfig = serde_yaml::from_str(&text).unwrap();
+            let route = cfg.sim_route.as_ref().expect(file);
+            route.validate().unwrap();
+            assert_eq!(
+                (route.speed_mps, route.start_after_secs),
+                (speed, 30.0),
+                "{file}"
+            );
+            assert_eq!(
+                cfg.sim_truth_log.as_deref(),
+                Some("/tmp/d442s-truth.jsonl"),
+                "{file}"
+            );
+            let hover = SimPosition {
+                x: 35,
+                y: -30,
+                z: 40,
+            };
+            assert_eq!((at(&cfg, 0.0), at(&cfg, 29.9)), (hover, hover), "{file}");
+            assert!(lead(at(&cfg, t_c - 1.0)) < 0.0, "{file}: west still nearer");
+            assert!(lead(at(&cfg, t_c + 1.0)) > 0.0, "{file}: east nearer");
+            assert_eq!(
+                at(&cfg, 200.0),
+                SimPosition { x: 85, y: 0, z: 40 },
+                "{file}"
+            );
+            assert_eq!(
+                motionless(serde_yaml::from_str(&text).unwrap()),
+                motionless(base.clone()),
+                "{file} differs from ue-n2ho.yaml only in its motion and truth log"
+            );
+        }
+    }
 }
