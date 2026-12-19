@@ -21,7 +21,7 @@ pub struct AgentTask {
     d446a: Option<super::d446a::D446a>,
     /// Where D446A's audit lives.
     #[cfg(feature = "demo-d446a-agent-conflict")]
-    d446a_audit: super::d446a::Audit,
+    d446a_audit: super::audit::Audit,
     /// Reads D446A's current mode; `None` when the demo is not active.
     #[cfg(feature = "demo-d446a-agent-conflict")]
     d446a_mode: fn() -> Option<String>,
@@ -39,7 +39,7 @@ fn installed_d446a_mode() -> Option<String> {
 impl AgentTask {
     pub fn new(task_base: GnbTaskBase) -> Self {
         #[cfg(feature = "demo-d446a-agent-conflict")]
-        let d446a_audit = super::d446a::Audit::default();
+        let d446a_audit = super::audit::Audit::default();
         #[allow(unused_mut)]
         let mut task = Self {
             #[cfg(feature = "demo-d446a-agent-conflict")]
@@ -76,7 +76,7 @@ impl AgentTask {
     /// (production wiring only; nextgsim#483).
     pub fn install_cli(&self) {
         #[cfg(feature = "demo-d446a-agent-conflict")]
-        super::d446a::D446a::install_cli_audit(&self.d446a_audit);
+        super::audit::install_cli(&self.d446a_audit);
     }
 
     /// Overrides where D446A's mode is read (tests).
