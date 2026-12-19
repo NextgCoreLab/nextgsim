@@ -20,7 +20,8 @@ pub struct AuditRecord {
     pub seq: u64,
     /// `IntentSubmitted`, `InboundIntent`, `ConflictDetected`, `Resolved`,
     /// `Deferred`, `GuardrailHold`, `PolicyChanged`, `Executed`,
-    /// `ActuationSucceeded` or `ActuationFailed`.
+    /// `ActuationSucceeded` or `ActuationFailed`; D446B adds `Superseded`,
+    /// `Blocked`, `Rejected`, `Failed` and `ActuationUnknown`.
     pub event: String,
     /// The agent (or `lb-1@gnb-2` for an inbound one) the entry is about.
     pub agent: String,

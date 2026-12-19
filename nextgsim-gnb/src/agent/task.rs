@@ -19,9 +19,9 @@ pub struct AgentTask {
     /// Demo D446A's agents (nextgsim#483), when the config names any.
     #[cfg(feature = "demo-d446a-agent-conflict")]
     d446a: Option<super::d446a::D446a>,
-    /// Where D446A's audit lives.
-    #[cfg(feature = "demo-d446a-agent-conflict")]
-    d446a_audit: super::audit::Audit,
+    /// The agent demos' audit, shared by D446A and D446B (#484 A1).
+    #[cfg(feature = "agent-demo")]
+    audit: super::audit::Audit,
     /// Reads D446A's current mode; `None` when the demo is not active.
     #[cfg(feature = "demo-d446a-agent-conflict")]
     d446a_mode: fn() -> Option<String>,
@@ -29,6 +29,18 @@ pub struct AgentTask {
     /// them (`AgentMessage::ConnectedUes`): the energy guardrail's input.
     #[cfg(feature = "demo-d446a-agent-conflict")]
     d446a_connected: Vec<i32>,
+    /// Demo D446B's agents (nextgsim#484), when the config names them.
+    #[cfg(feature = "demo-d446b-agent-mbr")]
+    d446b: Option<super::d446b::D446b>,
+    /// Reads D446B's current mode; `None` when the demo is not active.
+    #[cfg(feature = "demo-d446b-agent-mbr")]
+    d446b_mode: fn() -> Option<String>,
+    /// The client D446B's POST goes through: no OAuth2 (a trusted AF), h2c.
+    #[cfg(feature = "demo-d446b-agent-mbr")]
+    d446b_client: std::sync::Arc<nextgsim_sbi_client::SbiClient>,
+    /// This task's own handle, where a POST's result comes back.
+    #[cfg(feature = "demo-d446b-agent-mbr")]
+    agent_tx: Option<crate::tasks::TaskHandle<AgentMessage>>,
 }
 
 #[cfg(feature = "demo-d446a-agent-conflict")]
@@ -36,16 +48,35 @@ fn installed_d446a_mode() -> Option<String> {
     nextgsim_demo::active_mode(crate::demo::D446A_KEY)
 }
 
+#[cfg(feature = "demo-d446b-agent-mbr")]
+fn installed_d446b_mode() -> Option<String> {
+    nextgsim_demo::active_mode(crate::demo::D446B_KEY)
+}
+
 impl AgentTask {
     pub fn new(task_base: GnbTaskBase) -> Self {
-        #[cfg(feature = "demo-d446a-agent-conflict")]
-        let d446a_audit = super::audit::Audit::default();
+        #[cfg(feature = "agent-demo")]
+        let audit = super::audit::Audit::default();
         #[allow(unused_mut)]
         let mut task = Self {
             #[cfg(feature = "demo-d446a-agent-conflict")]
-            d446a: super::d446a::D446a::from_config(&task_base.config.agents, d446a_audit.clone()),
-            #[cfg(feature = "demo-d446a-agent-conflict")]
-            d446a_audit,
+            d446a: super::d446a::D446a::from_config(&task_base.config.agents, audit.clone()),
+            #[cfg(feature = "demo-d446b-agent-mbr")]
+            d446b: super::d446b::D446b::from_config(
+                &task_base.config.agents,
+                task_base.config.policy_authorization.as_ref(),
+                audit.clone(),
+            ),
+            #[cfg(feature = "demo-d446b-agent-mbr")]
+            d446b_mode: installed_d446b_mode,
+            #[cfg(feature = "demo-d446b-agent-mbr")]
+            d446b_client: std::sync::Arc::new(nextgsim_sbi_client::SbiClient::new(
+                super::d446b::client_config(super::d446b::POST_TIMEOUT),
+            )),
+            #[cfg(feature = "demo-d446b-agent-mbr")]
+            agent_tx: task_base.sixg.as_ref().map(|s| s.agent_tx.clone()),
+            #[cfg(feature = "agent-demo")]
+            audit,
             #[cfg(feature = "demo-d446a-agent-conflict")]
             d446a_mode: installed_d446a_mode,
             #[cfg(feature = "demo-d446a-agent-conflict")]
@@ -72,11 +103,66 @@ impl AgentTask {
         task
     }
 
-    /// Makes this task's D446A audit the one `nr-cli agent-audit` shows
-    /// (production wiring only; nextgsim#483).
+    /// Makes this task's agent-demo audit the one `nr-cli agent-audit` shows
+    /// (production wiring only; nextgsim#483, #484).
     pub fn install_cli(&self) {
-        #[cfg(feature = "demo-d446a-agent-conflict")]
-        super::audit::install_cli(&self.d446a_audit);
+        #[cfg(feature = "agent-demo")]
+        super::audit::install_cli(&self.audit);
+    }
+
+    /// Overrides where D446B's mode is read and the client it POSTs with
+    /// (tests).
+    #[cfg(all(test, feature = "demo-d446b-agent-mbr"))]
+    fn with_d446b(
+        mut self,
+        mode: fn() -> Option<String>,
+        client: nextgsim_sbi_client::SbiClient,
+    ) -> Self {
+        self.d446b_mode = mode;
+        self.d446b_client = std::sync::Arc::new(client);
+        self
+    }
+
+    /// The agent demos' audit (tests).
+    #[cfg(all(test, feature = "demo-d446b-agent-mbr"))]
+    fn audit(&self) -> Vec<super::audit::AuditRecord> {
+        self.audit.lock().unwrap().clone()
+    }
+
+    /// D446B's tick (nextgsim#484): the contest at the first tick that finds a
+    /// UE served, then the POST, or a retry; the POST runs in a spawned task, so
+    /// the agent loop never waits on the PCF.
+    #[cfg(feature = "demo-d446b-agent-mbr")]
+    fn d446b_tick(&mut self, served: bool) {
+        let mode = (self.d446b_mode)();
+        let Some(d) = self.d446b.as_mut() else {
+            return;
+        };
+        let Some(post) = d.on_tick(&mut self.coordinator, served, mode.as_deref()) else {
+            return;
+        };
+        let client = self.d446b_client.clone();
+        let tx = self.agent_tx.clone();
+        tokio::spawn(async move {
+            let res = client.post_json(&post.uri, &post.body, None).await;
+            let (success, signalled, detail) =
+                super::d446b::PostOutcome::from_response(&res).actuation();
+            let msg = AgentMessage::ActuationResult {
+                intent_id: post.intent_id,
+                ue_id: -1,
+                success,
+                signalled,
+                detail,
+            };
+            match tx {
+                Some(tx) => {
+                    if let Err(e) = tx.send(msg).await {
+                        warn!("Agent: D446B POST result not delivered: {e}");
+                    }
+                }
+                None => warn!("Agent: D446B POST result has no Agent task to go to"),
+            }
+        });
     }
 
     /// Overrides where D446A's mode is read (tests).
@@ -289,6 +375,8 @@ impl Task for AgentTask {
                             served_ue_ids,
                         } => {
                             self.record_cell_observation(cell_id, connected_ues, throughput_mbps);
+                            #[cfg(feature = "demo-d446b-agent-mbr")]
+                            self.d446b_tick(!served_ue_ids.is_empty());
                             #[cfg(feature = "demo-d446a-agent-conflict")]
                             self.d446a_tick(&served_ue_ids).await;
                             #[cfg(not(feature = "demo-d446a-agent-conflict"))]
@@ -357,6 +445,14 @@ impl Task for AgentTask {
                             signalled,
                             detail,
                         } => {
+                            // Routed by owner (#484): D446B's POST is D446B's; any
+                            // other result is D446A's handover.
+                            #[cfg(feature = "demo-d446b-agent-mbr")]
+                            if let Some(d) = self.d446b.as_mut() {
+                                if d.on_actuation(&intent_id, success, signalled, &detail) {
+                                    continue;
+                                }
+                            }
                             #[cfg(feature = "demo-d446a-agent-conflict")]
                             if let Some(d) = self.d446a.as_mut() {
                                 // Nothing reached the network: lb-1 may try the UE
@@ -528,3 +624,6 @@ mod tests {
         assert!(trigger.agent_intent_id.is_some());
     }
 }
+
+#[cfg(all(test, feature = "demo-d446b-agent-mbr"))]
+mod d446b_tests;

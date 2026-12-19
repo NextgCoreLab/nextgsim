@@ -74,6 +74,10 @@ impl GnbApp {
         // block are required; an unusable config fails here.
         nextgsim_gnb::demo::d442a_startup(&config)
             .with_context(|| format!("Invalid D442A configuration in {config_path}"))?;
+        // Demo D446B (#484): with the demo active, both agents need an MBR above
+        // zero and the policy_authorization block must name a usable PCF.
+        nextgsim_gnb::demo::d446b_startup(&config)
+            .with_context(|| format!("Invalid D446B configuration in {config_path}"))?;
         // Demo D441A (#465): with the demo active, the congestion_export block
         // must name a capacity and an NRF, and the exporter (its CCA key and
         // JWK) must build, or startup fails.

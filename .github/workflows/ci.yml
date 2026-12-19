@@ -633,6 +633,13 @@ jobs:
       # the rest of its tests ran in no job.
       - name: cargo test (demo-d446a-agent-conflict)
         run: cargo test -p nextgsim-gnb --features demo-d446a-agent-conflict
+      # Demo d446b-agent-mbr (#484): the QoS contest, the PCF POST against an
+      # in-process fake pcfd, and, with D446A on the same gNB, the routing of
+      # each ActuationResult to the demo that owns it.
+      - name: cargo test (demo-d446b-agent-mbr)
+        run: |
+          cargo test -p nextgsim-gnb --features demo-d446b-agent-mbr
+          cargo test -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr --lib agent::
       # Every feature the tests above enable is linted too, alone and in the
       # combinations they are tested in. D446A was tested only together with
       # D441D and linted nowhere, so its lib stopped compiling under -D warnings
@@ -649,6 +656,8 @@ jobs:
           cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho,demo-d446a-agent-conflict --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d446b-agent-mbr --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g,demo-d444a-ambr-adapt --all-targets -- -D warnings
           cargo clippy -p nextgsim-semantic --features demo-d444a-ambr-adapt --all-targets -- -D warnings
