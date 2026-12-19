@@ -669,6 +669,130 @@ mod tests {
         ));
     }
 
+    /// A committed config/demo-d442a file (nextgsim#469 S3), with the AF
+    /// instance id its start script (gnb-start.sh) writes in for the
+    /// placeholder, as text and as YAML.
+    fn d442a_shipped(name: &str) -> (String, serde_yaml::Value) {
+        let path = format!("{}/../config/demo-d442a/{name}", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path).expect("read").replace(
+            "\"@D442A_SEN2_NF_INSTANCE_ID@\"",
+            "\"6b1d7e3c-0000-4000-8000-0000000713a1\"",
+        );
+        let yaml = serde_yaml::from_str(&text).expect(name);
+        (text, yaml)
+    }
+
+    /// nextgsim#469 S3: each config/demo-d442a file is its base config with
+    /// only the D442A changes: the gNBs' ISAC on, their position, the sen2 and
+    /// demo blocks; the UE's motion and truth log. Each gNB file holds the id
+    /// placeholder exactly once, for gnb-start.sh.
+    #[test]
+    fn the_d442a_configs_change_only_what_the_demo_needs() {
+        use serde_yaml::Value;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../config");
+        let load = |f: &str| -> Value {
+            serde_yaml::from_str(&std::fs::read_to_string(format!("{dir}/{f}")).unwrap()).unwrap()
+        };
+        for (demo, base) in [
+            ("gnb-west.yaml", "gnb.yaml"),
+            ("gnb-east.yaml", "gnb-n2ho-target.yaml"),
+        ] {
+            let raw = std::fs::read_to_string(format!("{dir}/demo-d442a/{demo}")).unwrap();
+            assert_eq!(
+                raw.matches("nf_instance_id: \"@D442A_SEN2_NF_INSTANCE_ID@\"")
+                    .count(),
+                1,
+                "{demo}"
+            );
+            let (_, mut d) = d442a_shipped(demo);
+            let m = d.as_mapping_mut().unwrap();
+            assert_eq!(m.get("isac_enabled"), Some(&Value::Bool(true)), "{demo}");
+            m.insert("isac_enabled".into(), Value::Bool(false));
+            for key in ["demo", "sen2", "sim_position"] {
+                assert!(m.remove(key).is_some(), "{demo}: {key}");
+            }
+            let mut b = load(base);
+            b.as_mapping_mut().unwrap().remove("sim_position");
+            assert_eq!(d, b, "{demo} must be {base} plus the D442A changes");
+        }
+        let (_, mut ue) = d442a_shipped("ue.yaml");
+        let mut base = load("ue-n2ho.yaml");
+        for key in ["sim_position", "sim_movement", "sim_route", "sim_truth_log"] {
+            ue.as_mapping_mut().unwrap().remove(key);
+            base.as_mapping_mut().unwrap().remove(key);
+        }
+        assert_eq!(
+            ue, base,
+            "the D442A UE differs from ue-n2ho.yaml only in its motion and truth log"
+        );
+    }
+
+    /// nextgsim#469 S3: the drone's route is the plan's (hover at (15, 0, 30)
+    /// for 20 s, then 1 m/s to (105, 0, 30)), it is a valid route and not a
+    /// movement too, and its truth log is where C7 mounts the AF's volume.
+    #[test]
+    fn the_d442a_drone_flies_the_plan_route() {
+        use nextgsim_common::config::{SimPosition, UeConfig};
+        let (_, yaml) = d442a_shipped("ue.yaml");
+        let ue: UeConfig = serde_yaml::from_value(yaml).unwrap();
+        assert_eq!(ue.sim_position, SimPosition { x: 15, y: 0, z: 30 });
+        assert!(ue.sim_movement.is_none());
+        let route = ue.sim_route.expect("sim_route");
+        route.validate().unwrap();
+        assert_eq!(
+            route.waypoints,
+            [SimPosition {
+                x: 105,
+                y: 0,
+                z: 30
+            }]
+        );
+        assert_eq!((route.speed_mps, route.start_after_secs), (1.0, 20.0));
+        assert_eq!(
+            ue.sim_truth_log.as_deref(),
+            Some("/var/lib/nextgsim/d442a/truth.jsonl")
+        );
+        assert_eq!(ue.gnb_search_list, ["172.23.0.100", "172.23.0.102"]);
+    }
+
+    /// nextgsim#469 S3: the committed gNB configs start D442A in mode honest,
+    /// pass its startup check (the SenE senses from where the gNB stands), and
+    /// carry what C7's override needs: senf at senf:7820, the NRF over TLS,
+    /// sene ids west and east, the CCA key directory C7 mounts, R = 90 m.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    #[test]
+    fn the_d442a_configs_start_in_honest() {
+        use nextgsim_common::config::GnbConfig;
+        for (name, sene, pos, nci) in [
+            ("gnb-west.yaml", "west", [0.0, 22.0, 10.0], 0x10),
+            ("gnb-east.yaml", "east", [120.0, -22.0, 10.0], 0x20),
+        ] {
+            let (text, yaml) = d442a_shipped(name);
+            let config: GnbConfig = serde_yaml::from_str(&text).expect(name);
+            assert_eq!(config.nci, nci, "{name}");
+            let rt = DemoRuntime::from_root(&yaml, registry()).unwrap();
+            assert_eq!(rt.mode(D442A_KEY).as_deref(), Some("honest"), "{name}");
+            let line = d442a_check_config(&config, rt.mode(D442A_KEY).as_deref())
+                .unwrap()
+                .unwrap();
+            assert!(line.contains(&format!("sene={sene} at (")), "{line}");
+            let sen2 = config.sen2.as_ref().unwrap();
+            assert_eq!(sen2.position_enu_m, pos, "{name}");
+            assert_eq!(sen2.senf_uri.as_deref(), Some("http://senf:7820"));
+            assert_eq!(sen2.nrf_uri, "https://nrf:7777");
+            assert_eq!(sen2.sene_id, sene);
+            assert_eq!(sen2.sensing_range_m, 90.0);
+            assert_eq!(
+                sen2.cca_public_jwk_dir.as_deref(),
+                Some(std::path::Path::new("/var/lib/nextgsim/cca-public"))
+            );
+            assert_eq!(
+                (sen2.model.ghost_rate, sen2.model.ghost_extra_range_m),
+                (0.05, 4.0)
+            );
+        }
+    }
+
     /// nextgsim#488: an `nkef-sba` build knows d447a-nkef-live with its two
     /// modes, and an unknown mode fails startup with no fallback.
     #[test]

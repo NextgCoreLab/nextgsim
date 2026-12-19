@@ -1,0 +1,17 @@
+Revert arm 442a-echo (nextgsim#469 S3): the RLS stops offering the Echo of an
+acknowledged heartbeat to the ISAC task, so no SEN2 report senses the drone.
+  revert-run.sh --expect 'first echo from RLS' scripts/demo/reverts/442a-echo.patch \
+    -- scripts/demo/d442a-check.sh story
+--- a/nextgsim-gnb/src/rls/task.rs
++++ b/nextgsim-gnb/src/rls/task.rs
+@@ -736,9 +736,8 @@
+ 
+         // Send heartbeat acknowledgment
+         if let Some(ack) = ack {
+-            // Demo D442A (#469): where and when, not who.
+             #[cfg(feature = "demo-d442a-senf-tracking")]
+-            self.offer_echo(&heartbeat.sim_pos);
++            let _ = Self::offer_echo;
+             self.forward_measurement_to_nwdaf(sti, &ack, heartbeat)
+                 .await;
+             self.send_heartbeat_ack(source, &ack).await;
