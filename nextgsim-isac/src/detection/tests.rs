@@ -206,8 +206,9 @@ fn points_beyond_the_range_or_at_the_sensor_are_not_detected() {
     assert!(s.detect(origin(), &[nan]).is_empty());
 }
 
-/// A seed and a scene sequence give byte-identical detections; another seed
-/// gives other detections.
+/// On one platform, a seed and a scene sequence give byte-identical
+/// detections; another seed gives other detections. (Across platforms only
+/// the draws match: the values can differ in the last bit, see the module doc.)
 #[test]
 fn a_seed_and_a_scene_give_byte_identical_detections() {
     let scenes: Vec<Vec<ScenePoint>> = (0..50)

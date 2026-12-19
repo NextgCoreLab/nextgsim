@@ -25,9 +25,16 @@
 //!
 //! The stage holds one [`ChaCha8Rng`], seeded once in [`DetectionStage::new`].
 //! ChaCha8's output stream is value-stable across `rand_chacha` versions and
-//! platforms (unlike `StdRng`), so a seed and a sequence of scenes give
-//! byte-identical detections. Each [`DetectionStage::detect`] call draws in
-//! this fixed order:
+//! platforms (unlike `StdRng`), so a seed and a sequence of scenes give the
+//! same draws everywhere: the same detections, false alarms and ghosts, in the
+//! same order. The values are not bit-identical across platforms. The noise
+//! and geometry go through `ln`, `cos`, `atan2`, `asin` and `cbrt`, which the
+//! platform's libm does not round correctly, so a value can differ in the last
+//! bit (one ulp in a Doppler, between macOS arm64 and x86_64 glibc). Compare
+//! values across platforms with a tolerance. A value that lands exactly on an
+//! edge, such as a noisy range at `max_range_m`, could in principle be kept on
+//! one platform and dropped on another. On one platform a run repeats bit for
+//! bit. Each [`DetectionStage::detect`] call draws in this fixed order:
 //!
 //! 1. **Targets**, in scene order. A point beyond `max_range_m`, or within
 //!    1 mm of the sensor (no defined angle), is skipped with no draw. For each
