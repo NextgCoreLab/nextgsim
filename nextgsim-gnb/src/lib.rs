@@ -94,6 +94,10 @@ pub mod isac;
 pub mod nkef;
 #[cfg(feature = "nextgsim-nwdaf")]
 pub mod nwdaf;
+// The gNB as a SEN2 Sensing Entity (nextgsim#713): the ISAC engine plus the
+// SBI client; run only with a `sen2` block.
+#[cfg(all(feature = "nextgsim-isac", feature = "sbi-client"))]
+pub mod sene;
 #[cfg(feature = "nextgsim-she")]
 pub mod she;
 

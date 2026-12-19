@@ -78,6 +78,20 @@ impl GnbApp {
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("Invalid congestion_export block in {config_path}"))?;
 
+        // SEN2 (#713): a `sen2` block must validate and its client (its CCA key
+        // and JWK) must build, or startup fails. A block this build or config
+        // cannot run is reported once and ignored.
+        #[cfg(all(feature = "nextgsim-isac", feature = "sbi-client"))]
+        nextgsim_gnb::sene::prepare_startup(&config)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("Invalid sen2 block in {config_path}"))?;
+        #[cfg(not(all(feature = "nextgsim-isac", feature = "sbi-client")))]
+        if config.sen2.is_some() {
+            tracing::warn!(
+                "sen2 block ignored: this gNB was built without nextgsim-isac and sbi-client"
+            );
+        }
+
         info!(
             "Configuration loaded: NCI={:#x}, PLMN={}-{}, TAC={}",
             config.nci, config.plmn.mcc, config.plmn.mnc, config.tac
@@ -167,6 +181,9 @@ impl GnbApp {
     /// Performs graceful shutdown of all tasks
     async fn shutdown(mut self) -> Result<()> {
         info!("Initiating graceful shutdown...");
+        // SEN2 (#713): deregister the AF profile, if the gNB made one.
+        #[cfg(all(feature = "nextgsim-isac", feature = "sbi-client"))]
+        nextgsim_gnb::sene::shutdown().await;
 
         match self.task_manager.shutdown().await {
             Ok(()) => {

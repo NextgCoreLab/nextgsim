@@ -277,6 +277,22 @@ impl AppTask {
             return;
         }
 
+        // `sen2-status` and `isac-config <enable|disable>` (nextgsim#713): the
+        // SEN2 client's status cell and control channel.
+        #[cfg(all(feature = "nextgsim-isac", feature = "sbi-client"))]
+        if let Some(result) = crate::sene::route_cli(&cmd.command) {
+            if let Some(server) = &self.cli_server {
+                let sent = match result {
+                    Ok(out) => server.send_result(cmd.client_addr, out).await,
+                    Err(e) => server.send_error(cmd.client_addr, e).await,
+                };
+                if let Err(e) = sent {
+                    warn!("Failed to send CLI response: {}", e);
+                }
+            }
+            return;
+        }
+
         // `congestion-status` (nextgsim#465, demo d441a-congestion-loop): the
         // exporter's state, read from its status cell.
         #[cfg(feature = "demo-d441a-congestion-loop")]

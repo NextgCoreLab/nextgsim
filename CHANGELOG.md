@@ -12,6 +12,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- The gNB can act as a TS 23.137 Sensing Entity: with a `sen2` block (off by default; `6g` and
+  `sbi-client` builds, `isac_enabled`), it registers at the NRF as an AF, sets up at a SenF over
+  nextgcore's non-normative `/sen2/v0`, and posts one report of polar detections per period with an
+  NRF token for SENF/`sen2`. The SenF's answers set the state (ACTIVE, or IDLE where the gNB only
+  polls) and the period, and carry ACTIVATE, DEACTIVATE and PARAMS. Reports
+  carry no UE identity. `nr-cli` gains `sen2-status`, and `isac-config enable|disable` now resumes
+  or withdraws the reports; the unused `isac-sense` help line is gone. The ISAC engine gains the
+  seeded detection stage behind it (`nextgsim_isac::detection`: range, angle and Doppler noise,
+  Pd, Poisson false alarms over the coverage volume, multipath ghosts, a value-stable ChaCha8
+  stream). Part of #713
 - gNB config for demo D446B (#484): the agent kinds `fair-share` and `premium-qos`, with the
   downlink bit rate each asks for (`mar_bw_dl`, a TS 29.571 BitRate such as `"1 Mbps"`), and a
   `policy_authorization:` block (`pcf_uri`, `ue_ipv4`, `flow_description`, `notif_uri`) naming the
