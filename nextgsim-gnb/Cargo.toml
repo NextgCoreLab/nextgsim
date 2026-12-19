@@ -49,10 +49,15 @@ up-security = ["drb-pdcp"]
 # is numbered identically either way.
 sdap-dataplane = []
 
+# The scaffold the gNB's agent demos share (nextgsim#484 A1): their audit and
+# `nr-cli agent-audit`. Internal: enabled by each agent demo's feature, never on
+# its own in a release build.
+agent-demo = ["nextgsim-agent"]
+
 # Demo D446A (nextgsim#483, convention #458): load-balancing vs energy-saving
 # agents arbitrated over a booster cell. Off by default; demo-only code, and it
 # needs the Agent task. Active only with the demo: block on as well.
-demo-d446a-agent-conflict = ["nextgsim-agent"]
+demo-d446a-agent-conflict = ["agent-demo"]
 
 # Demo D440A (nextgsim#462, convention #458): model-predicted paging. Off by
 # default; demo-only code, inert unless the config's `demo:` block also enables

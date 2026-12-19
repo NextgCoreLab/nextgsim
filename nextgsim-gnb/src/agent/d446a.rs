@@ -27,21 +27,23 @@
 //!   demo's policy, **non-normative**: TS 38.300 §15.4.2.1 lets a booster refuse
 //!   incoming handovers only during the switch-off time period.
 //!
-//! Every step is audited ([`AuditRecord`], `nr-cli <gnb> agent-audit [--json]`)
+//! Every step is audited ([`super::audit`], `nr-cli <gnb> agent-audit [--json]`)
 //! and logged with the `[demo:d446a-agent-conflict]` prefix. Nothing here runs
 //! unless the demo is active: [`D446a::on_tick`] and [`D446a::arbitrate`] take
 //! the current mode, and do nothing without one.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nextgsim_agent::{AgentId, ConflictDetector, Intent, IntentType};
 use nextgsim_common::config::{AgentRuleConfig, AgentRuleKind};
-use serde::Serialize;
 
 use crate::demo::D446A_KEY;
 use crate::tasks::InboundHandoverVerdict;
+
+use super::audit::Audit;
+#[cfg(test)]
+use super::audit::{render, route_cli};
 
 /// How often lb-1 tries a UE again after a failure that signalled nothing.
 /// The race this covers (a UE served before its PDU session resources are set
@@ -50,28 +52,6 @@ pub const MAX_UNSIGNALLED_RETRIES: u32 = 3;
 
 /// The `cause` parameter value of a load-balancing intent.
 pub const CAUSE_REDUCE_LOAD: &str = "reduce-load-in-serving-cell";
-
-/// One audit entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AuditRecord {
-    /// Position in the audit, from 1.
-    pub seq: u64,
-    /// `IntentSubmitted`, `InboundIntent`, `ConflictDetected`, `Resolved`,
-    /// `Deferred`, `GuardrailHold`, `PolicyChanged`, `Executed`,
-    /// `ActuationSucceeded` or `ActuationFailed`.
-    pub event: String,
-    /// The agent (or `lb-1@gnb-2` for an inbound one) the entry is about.
-    pub agent: String,
-    /// What happened.
-    pub detail: String,
-}
-
-/// A shared, append-only audit.
-pub type Audit = Arc<Mutex<Vec<AuditRecord>>>;
-
-/// The audit `nr-cli agent-audit` reads: the production Agent task's, installed
-/// once. Tests use their own [`Audit`] and never touch it.
-static CLI_AUDIT: OnceLock<Audit> = OnceLock::new();
 
 /// What the Agent task has to do after a decision.
 #[derive(Debug, Clone)]
@@ -146,11 +126,6 @@ impl D446a {
         })
     }
 
-    /// Makes `audit` the one `nr-cli agent-audit` shows. Production only.
-    pub fn install_cli_audit(audit: &Audit) {
-        let _ = CLI_AUDIT.set(audit.clone());
-    }
-
     /// The configured agents, as `nextgsim_agent` registrations: id, type and
     /// the capabilities the kind needs.
     pub fn registrations(&self) -> Vec<(String, nextgsim_agent::AgentCapabilities)> {
@@ -184,18 +159,7 @@ impl D446a {
     }
 
     fn record(&self, event: &str, agent: &str, detail: String) {
-        let mut audit = self
-            .audit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let seq = audit.len() as u64 + 1;
-        nextgsim_demo::demo_log!(info, D446A_KEY, "audit #{seq}: {event} ({agent}) {detail}");
-        audit.push(AuditRecord {
-            seq,
-            event: event.to_string(),
-            agent: agent.to_string(),
-            detail,
-        });
+        super::audit::record(&self.audit, D446A_KEY, event, agent, detail);
     }
 
     /// One Agent tick, at `now`, in demo `mode` (`None` when the demo is not
@@ -501,41 +465,6 @@ impl D446a {
             format!("intent {intent_id} ue={ue_id}: {detail}{retry}"),
         );
     }
-}
-
-/// `nr-cli <gnb> agent-audit [--json]`: the demo's audit, or `None` when the
-/// command is not one of these.
-pub fn route_cli(command: &str) -> Option<Result<String, String>> {
-    let mut words = command.split_whitespace();
-    if words.next() != Some("agent-audit") {
-        return None;
-    }
-    let json = match words.next() {
-        None => false,
-        Some("--json") => true,
-        Some(other) => return Some(Err(format!("agent-audit: unknown argument {other:?}"))),
-    };
-    let Some(audit) = CLI_AUDIT.get() else {
-        return Some(Err(
-            "agent-audit: no agent demo is running on this gNB".to_string()
-        ));
-    };
-    let audit = audit
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Some(Ok(render(&audit, json)))
-}
-
-/// The audit as JSON, or one line per entry.
-pub fn render(audit: &[AuditRecord], json: bool) -> String {
-    if json {
-        return serde_json::to_string_pretty(audit).unwrap_or_else(|_| "[]".to_string());
-    }
-    audit
-        .iter()
-        .map(|r| format!("{:>3} {} ({}) {}", r.seq, r.event, r.agent, r.detail))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]

@@ -406,6 +406,66 @@ fn a_persistently_unsignalled_ue_is_retried_a_bounded_number_of_times() {
     );
 }
 
+/// nextgsim#484 A1: the audit a D446A run leaves, as `agent-audit` and `agent-audit
+/// --json` render it, pinned byte for byte, so that moving the audit into the
+/// shared agent-demo scaffold changes neither output.
+#[test]
+fn the_audit_renders_byte_identically_484_a1() {
+    let (mut b, audit) = booster();
+    let now = Instant::now();
+    b.on_tick(now, &[], &[], Some(LB));
+    let (_verdict, _actions) = b.arbitrate(now, &inbound_lb(), Some(LB));
+    let records = audit.lock().unwrap().clone();
+    assert_eq!(render(&records, true), GOLDEN_JSON);
+    assert_eq!(render(&records, false), GOLDEN_TEXT);
+}
+
+const GOLDEN_JSON: &str = r#"[
+  {
+    "seq": 1,
+    "event": "IntentSubmitted",
+    "agent": "energy-1",
+    "detail": "OptimizeResources target=16 status=inactive: switch-off Pending (grace 20 s)"
+  },
+  {
+    "seq": 2,
+    "event": "InboundIntent",
+    "agent": "lb-1@gnb-2",
+    "detail": "TriggerHandover target_cell=16 cause=RadioNetwork(ReduceLoadInServingCell)"
+  },
+  {
+    "seq": 3,
+    "event": "ConflictDetected",
+    "agent": "lb-1@gnb-2",
+    "detail": "lb-1@gnb-2 vs energy-1 on Cell:16"
+  },
+  {
+    "seq": 4,
+    "event": "Resolved",
+    "agent": "lb-1@gnb-2",
+    "detail": "winner lb-1@gnb-2 (policy load-balancing)"
+  },
+  {
+    "seq": 5,
+    "event": "Deferred",
+    "agent": "energy-1",
+    "detail": "switch-off of cell 16 deferred 20 s"
+  },
+  {
+    "seq": 6,
+    "event": "Executed",
+    "agent": "lb-1@gnb-2",
+    "detail": "admitted on cell 16"
+  }
+]"#;
+
+const GOLDEN_TEXT: &str = "  1 IntentSubmitted (energy-1) OptimizeResources target=16 status=inactive: switch-off Pending (grace 20 s)
+  2 InboundIntent (lb-1@gnb-2) TriggerHandover target_cell=16 cause=RadioNetwork(ReduceLoadInServingCell)
+  3 ConflictDetected (lb-1@gnb-2) lb-1@gnb-2 vs energy-1 on Cell:16
+  4 Resolved (lb-1@gnb-2) winner lb-1@gnb-2 (policy load-balancing)
+  5 Deferred (energy-1) switch-off of cell 16 deferred 20 s
+  6 Executed (lb-1@gnb-2) admitted on cell 16";
+
 /// nextgsim#484 S484-1: D446A takes only its own kinds from the `agents:` list; a
 /// D446B `fair-share` or `premium-qos` entry is neither of its agents.
 #[test]
