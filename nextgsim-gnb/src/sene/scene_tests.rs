@@ -292,3 +292,38 @@ fn the_process_client_senses_the_shared_scene() {
     let process = super::super::for_process(own);
     assert!(Arc::ptr_eq(&process.echo_scene(), &shared()));
 }
+
+/// Demo D442S (nextgsim#451): a source remembers the UE its Echoes came from;
+/// an Echo naming no UE keeps the link; a second UE's Echo joining it makes
+/// it ambiguous (no UE) until it goes stale, and a fresh source starts clean.
+/// Each point's link is in the order of `at`'s points.
+#[test]
+fn a_source_links_to_the_one_ue_its_echoes_came_from() {
+    let mut s = EchoScene::new();
+    s.echo_from(1_000, Vector3::new(0.0, 0.0, 10.0), Some(7));
+    s.echo_from(1_000, Vector3::new(100.0, 0.0, 10.0), None);
+    s.echo_from(1_100, Vector3::new(0.5, 0.0, 10.0), None);
+    let (points, links) = s.at_linked(1_100);
+    assert_eq!(points.len(), 2);
+    assert_eq!(links, [Some(7), None]);
+    assert_eq!(points, s.at(1_100), "the same points as `at`");
+
+    // UE 8 heard where UE 7 is: the source is ambiguous.
+    s.echo_from(1_200, Vector3::new(1.0, 0.0, 10.0), Some(8));
+    assert_eq!(s.at_linked(1_200).1, [None, None]);
+    s.echo_from(1_300, Vector3::new(1.5, 0.0, 10.0), Some(7));
+    assert_eq!(
+        s.at_linked(1_300).1,
+        [None, None],
+        "ambiguous stays ambiguous"
+    );
+
+    // Stale, then heard again: a new source, linked afresh.
+    let later = 1_300 + STALE_MS + 1;
+    assert!(s.at_linked(later).1.is_empty());
+    s.echo_from(later, Vector3::new(1.5, 0.0, 10.0), Some(7));
+    assert_eq!(s.at_linked(later).1, [Some(7)]);
+    // `echo` is `echo_from` with no UE.
+    s.echo(later + 100, Vector3::new(2.0, 0.0, 10.0));
+    assert_eq!(s.at_linked(later + 100).1, [Some(7)]);
+}

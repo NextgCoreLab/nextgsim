@@ -293,6 +293,28 @@ impl AppTask {
             return;
         }
 
+        // `isac-consent <ue> on|off` and `isac-hints` (nextgsim#451, demo
+        // d442s-sense-to-connect): the shared consent and hint state. Refused,
+        // with an audit line, while the demo is not active.
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        if let Some(result) = crate::sensing_hints::route_cli(
+            &cmd.command,
+            &self.task_base.sensing_hints,
+            crate::demo::d442s_active(),
+            "nr-cli",
+        ) {
+            if let Some(server) = &self.cli_server {
+                let sent = match result {
+                    Ok(out) => server.send_result(cmd.client_addr, out).await,
+                    Err(e) => server.send_error(cmd.client_addr, e).await,
+                };
+                if let Err(e) = sent {
+                    warn!("Failed to send CLI response: {}", e);
+                }
+            }
+            return;
+        }
+
         // `congestion-status` (nextgsim#465, demo d441a-congestion-loop): the
         // exporter's state, read from its status cell.
         #[cfg(feature = "demo-d441a-congestion-loop")]
@@ -677,6 +699,8 @@ mod tests {
             sixg: None,
             rel18: None,
             ue_distances: crate::tasks::UeDistances::default(),
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            sensing_hints: crate::sensing_hints::SensingHints::default(),
         }
     }
 

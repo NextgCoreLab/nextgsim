@@ -217,11 +217,21 @@ impl Task for IsacTask {
                         }
                         // Demo D442A (#469): an Echo joins the SEN2 scene. The
                         // engine records nothing of it.
+                        // D442S (#451): with the UE it came from, kept in the
+                        // gNB.
                         #[cfg(feature = "demo-d442a-senf-tracking")]
-                        IsacMessage::Echo { t_ms, sim_pos } => {
-                            crate::sene::scene::echo(
+                        IsacMessage::Echo {
+                            t_ms,
+                            sim_pos,
+                            #[cfg(feature = "demo-d442s-sense-to-connect")]
+                            ue_id,
+                        } => {
+                            #[cfg(not(feature = "demo-d442s-sense-to-connect"))]
+                            let ue_id = None;
+                            crate::sene::scene::echo_from(
                                 t_ms,
                                 Vector3::new(sim_pos.0, sim_pos.1, sim_pos.2),
+                                ue_id,
                             );
                         }
                     }

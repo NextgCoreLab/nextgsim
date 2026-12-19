@@ -18,6 +18,14 @@
 //! describe where the target was up to a second earlier. A source no Echo has
 //! refreshed for [`STALE_MS`] has gone and is dropped.
 //!
+//! **The link (demo D442S, nextgsim#451).** With `d442s-sense-to-connect`
+//! also active, an Echo carries the gNB-internal id of the UE it came from,
+//! and a source remembers it, for [`EchoScene::at_linked`]. A source two UEs'
+//! Echoes joined is *ambiguous* and links to no UE until it goes stale, so two
+//! UEs flying close together are never confused. The id never leaves the gNB:
+//! the scene's points carry none, and what the SEN2 client sends is built from
+//! the points alone.
+//!
 //! **The modes.** They perturb what the encoder sends, never the detection
 //! stage or anything it records ([`perturb`]): `honest` sends the stage's
 //! output, `biased` adds [`BIAS_M`] to every `rangeM`, and `overconfident`
@@ -53,9 +61,43 @@ pub const MAX_SOURCES: usize = 16;
 /// `biased`'s range offset (m), the plan's 2 m.
 pub const BIAS_M: f64 = 2.0;
 
+/// The UE a source's Echoes came from (demo D442S).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    /// No Echo of it named a UE (D442S off).
+    None,
+    /// Every Echo that named a UE named this one.
+    Ue(i32),
+    /// Echoes of two different UEs joined it.
+    Ambiguous,
+}
+
+impl Link {
+    fn of(ue: Option<i32>) -> Self {
+        ue.map_or(Self::None, Self::Ue)
+    }
+
+    fn join(self, ue: Option<i32>) -> Self {
+        match (self, ue) {
+            (l, None) => l,
+            (Self::None, Some(u)) => Self::Ue(u),
+            (Self::Ue(a), Some(u)) if a == u => self,
+            _ => Self::Ambiguous,
+        }
+    }
+
+    fn ue(self) -> Option<i32> {
+        match self {
+            Self::Ue(u) => Some(u),
+            _ => None,
+        }
+    }
+}
+
 /// One target the scene has heard from.
 #[derive(Debug, Clone, PartialEq)]
 struct Source {
+    link: Link,
     t_ms: u64,
     position: Vector3,
     velocity: Option<Vector3>,
@@ -65,8 +107,9 @@ struct Source {
 }
 
 impl Source {
-    fn new(t_ms: u64, position: Vector3) -> Self {
+    fn new(t_ms: u64, position: Vector3, ue: Option<i32>) -> Self {
         Self {
+            link: Link::of(ue),
             t_ms,
             position,
             velocity: None,
@@ -127,6 +170,12 @@ impl EchoScene {
     /// source it could join is ignored (a late one must not move a source
     /// back in time).
     pub fn echo(&mut self, t_ms: u64, position: Vector3) {
+        self.echo_from(t_ms, position, None);
+    }
+
+    /// [`Self::echo`], from UE `ue` when demo D442S named one: the source it
+    /// joins or starts remembers it (see the module docs).
+    pub fn echo_from(&mut self, t_ms: u64, position: Vector3, ue: Option<i32>) {
         if !(position.x.is_finite() && position.y.is_finite() && position.z.is_finite()) {
             return;
         }
@@ -144,12 +193,13 @@ impl EchoScene {
         match best {
             Some((i, _)) => {
                 let s = &mut self.sources[i];
+                s.link = s.link.join(ue);
                 if t_ms >= s.t_ms {
                     s.update(t_ms, position);
                 }
             }
             None => {
-                let new = Source::new(t_ms, position);
+                let new = Source::new(t_ms, position, ue);
                 if self.sources.len() < MAX_SOURCES {
                     self.sources.push(new);
                 } else if let Some(oldest) = self.sources.iter_mut().min_by_key(|s| s.t_ms) {
@@ -163,6 +213,21 @@ impl EchoScene {
     /// moved on from its last Echo at its velocity (not moved back for a
     /// `t_ms` before it). Stale sources are dropped.
     pub fn at(&mut self, t_ms: u64) -> Vec<ScenePoint> {
+        self.at_linked(t_ms).0
+    }
+
+    /// [`Self::at`], and for each point the UE its source links to (demo
+    /// D442S): `None` for a source no Echo named a UE for, or an ambiguous one.
+    pub fn at_linked(&mut self, t_ms: u64) -> (Vec<ScenePoint>, Vec<Option<i32>>) {
+        let links = {
+            self.sources
+                .retain(|s| t_ms.saturating_sub(s.t_ms) <= STALE_MS);
+            self.sources.iter().map(|s| s.link.ue()).collect()
+        };
+        (self.points_at(t_ms), links)
+    }
+
+    fn points_at(&mut self, t_ms: u64) -> Vec<ScenePoint> {
         self.sources
             .retain(|s| t_ms.saturating_sub(s.t_ms) <= STALE_MS);
         self.sources
@@ -202,8 +267,13 @@ pub fn shared() -> Arc<Mutex<EchoScene>> {
 
 /// Give this process's scene one Echo (the ISAC task's `Echo` handler).
 pub fn echo(t_ms: u64, position: Vector3) {
+    echo_from(t_ms, position, None);
+}
+
+/// [`echo`] from UE `ue` (demo D442S; see [`EchoScene::echo_from`]).
+pub fn echo_from(t_ms: u64, position: Vector3, ue: Option<i32>) {
     if let Ok(mut s) = shared().lock() {
-        s.echo(t_ms, position);
+        s.echo_from(t_ms, position, ue);
     }
 }
 
@@ -211,6 +281,14 @@ pub fn echo(t_ms: u64, position: Vector3) {
 /// has come, as in a gNB with the demo off.
 pub fn scene_at(scene: &Mutex<EchoScene>, t_ms: u64) -> Vec<ScenePoint> {
     scene.lock().map(|mut s| s.at(t_ms)).unwrap_or_default()
+}
+
+/// [`scene_at`] with each point's UE link ([`EchoScene::at_linked`]).
+pub fn scene_at_linked(scene: &Mutex<EchoScene>, t_ms: u64) -> (Vec<ScenePoint>, Vec<Option<i32>>) {
+    scene
+        .lock()
+        .map(|mut s| s.at_linked(t_ms))
+        .unwrap_or_default()
 }
 
 /// What a mode did to one report.

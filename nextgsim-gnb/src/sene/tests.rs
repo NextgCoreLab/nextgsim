@@ -34,6 +34,9 @@ fn fixture(name: &str) -> Value {
         "directive-unknown-commands" => {
             include_str!("fixtures/sen2-v0/directive-unknown-commands.json")
         }
+        // NextgCoreLab/nextgcore#2500 at 8514b7b5 (sen2/v0 §5.4, open when
+        // vendored): re-vendor when it merges.
+        "directive-hint" => include_str!("fixtures/sen2-v0/directive-hint.json"),
         "error-409-setup-required" => {
             include_str!("fixtures/sen2-v0/error-409-setup-required.json")
         }
@@ -263,6 +266,7 @@ fn config(nrf: &str, senf: Option<&str>, key_dir: &std::path::Path) -> GnbConfig
             seed: 469,
             cca_key_file: key_dir.join("sen2.key"),
             cca_public_jwk_dir: None,
+            link_consent: None,
         }),
         ..GnbConfig::default()
     }
@@ -471,7 +475,12 @@ fn the_directive_fixtures_decode() {
     assert_eq!(
         d.commands,
         [
-            Command::Hint {},
+            Command::Hint {
+                body: json!({"reservedFor": "nextgsim-451"})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            },
             Command::Unknown,
             Command::Activate {
                 report_period_ms: Some(100)
@@ -1319,6 +1328,8 @@ async fn an_echo_through_the_isac_task_is_sensed() {
             .send(TaskMessage::Message(IsacMessage::Echo {
                 t_ms: t0 - 1_000 + dt,
                 sim_pos: (0.0, y, 10.0),
+                #[cfg(feature = "demo-d442s-sense-to-connect")]
+                ue_id: Some(7),
             }))
             .await
             .unwrap();
@@ -1348,6 +1359,9 @@ async fn an_echo_through_the_isac_task_is_sensed() {
         d.get("dopplerMps").is_some(),
         "the second Echo gave a velocity"
     );
+    // D442S (#451): the ISAC task kept the UE the Echoes came from.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    assert_eq!(scene::scene_at_linked(&scene::shared(), t_ms).1, [Some(7)]);
 
     drop(ctl_tx);
     drop(isac_tx);
@@ -1356,4 +1370,458 @@ async fn an_echo_through_the_isac_task_is_sensed() {
         .unwrap()
         .unwrap();
     isac_task.await.unwrap();
+}
+
+// ---- demo D442S, sense-to-connect (nextgsim#451 S2) ------------------------
+
+/// A D442S client in `mode` against a fresh stub, with the neighbour NCI 0x20
+/// (`gnb-east`), every UE consenting by default, UE 7 linkable, and the RRC
+/// queue it hands UEs over on.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+struct D442sRig {
+    c: Sen2Client,
+    stub: Stub,
+    _dir: tempfile::TempDir,
+    hints: crate::sensing_hints::SensingHints,
+    rrc_rx: mpsc::Receiver<crate::tasks::TaskMessage<crate::tasks::RrcMessage>>,
+}
+
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+async fn d442s_rig(senf: SenF, demo: Option<&'static nextgsim_demo::DemoRuntime>) -> D442sRig {
+    use crate::tasks::GnbTaskBase;
+    let stub = Stub::start(senf.handler()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&stub.base, Some(&stub.base), dir.path());
+    cfg.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
+        nci: 0x20,
+        tac: 1,
+        gnb_id_length: None,
+        position: None,
+    }];
+    let (task_base, _app_rx, _ngap_rx, rrc_rx, ..) = GnbTaskBase::new(cfg.clone(), 4);
+    let hints = crate::sensing_hints::SensingHints::new(true);
+    hints.refresh_linkable([7]);
+    let mut c = Sen2Client::new(&cfg).unwrap();
+    c.set_d442a_demo(demo);
+    c.set_d442s(hints.clone(), task_base.rrc_tx.clone());
+    D442sRig {
+        c,
+        stub,
+        _dir: dir,
+        hints,
+        rrc_rx,
+    }
+}
+
+/// senfd's HINT naming detections `ids` of report `seq`, crossing in
+/// `in_ms`, as #2500's example otherwise.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+fn hint_cmd(seq: u64, ids: &[u32], in_ms: i64) -> Value {
+    let mut h = fixture("directive-hint")["commands"][0].clone();
+    h["reportSeq"] = json!(seq);
+    h["detectionIds"] = json!(ids);
+    h["crossingInMs"] = json!(in_ms);
+    h
+}
+
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+fn rrc_hints(
+    rx: &mut mpsc::Receiver<crate::tasks::TaskMessage<crate::tasks::RrcMessage>>,
+) -> Vec<(i32, i32, String, i64)> {
+    use crate::tasks::{RrcMessage, TaskMessage};
+    let mut out = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        if let TaskMessage::Message(RrcMessage::SensingHandoverHint {
+            ue_id,
+            target_cell,
+            object_id,
+            crossing_in_ms,
+        }) = m
+        {
+            out.push((ue_id, target_cell, object_id, crossing_in_ms));
+        }
+    }
+    out
+}
+
+/// The row's core: a report senses the drone whose Echoes came from UE 7;
+/// senfd's HINT in the response to the next report names that detection and
+/// the next SenE `000000020`; the gNB asks RRC to hand UE 7 over to cell 32,
+/// once, and the ledger says `sent`. The report itself never named the UE.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[tokio::test]
+async fn a_linked_hint_asks_rrc_for_the_handover() {
+    let senf = SenF::new().setup_answers(&[active_setup()]);
+    let reports = senf.reports.clone();
+    let mut r = d442s_rig(senf, Some(crate::demo::d442s_test_runtime("act"))).await;
+    assert_eq!(r.c.step(&[], 0).await, Outcome::SetUp);
+    r.c.set_scene_links(vec![Some(7)]);
+    r.c.step(&[drone(0.0)], 100).await;
+    assert_eq!(r.c.linked_reports(), 1);
+    let first = &r.stub.reports()[0];
+    let seq = first["seq"].as_u64().unwrap();
+    assert_eq!(first["detections"].as_array().unwrap().len(), 1);
+    reports.lock().unwrap().push_back((
+        200,
+        directive("ACTIVE", 100, json!([hint_cmd(seq, &[0], 850)])),
+    ));
+    r.c.step(&[drone(0.0)], 200).await;
+    assert_eq!(rrc_hints(&mut r.rrc_rx), [(7, 32, "42".to_string(), 850)]);
+    let rec = r.hints.record("42").unwrap();
+    assert_eq!(rec.decision, crate::sensing_hints::Decision::Sent);
+    assert_eq!((rec.ue_id, rec.target_cell), (Some(7), Some(32)));
+    for body in r.stub.reports() {
+        let text = body.to_string().to_lowercase();
+        for banned in ["ue_id", "ueid", "supi", "imsi", "source"] {
+            assert!(!text.contains(banned), "{banned} on the wire: {text}");
+        }
+    }
+}
+
+/// Mode `observe`: everything passes, the ledger says `observed`, and RRC is
+/// asked for nothing.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[tokio::test]
+async fn observe_mode_hands_nothing_over() {
+    let senf = SenF::new().setup_answers(&[active_setup()]);
+    let reports = senf.reports.clone();
+    let mut r = d442s_rig(senf, Some(crate::demo::d442s_test_runtime("observe"))).await;
+    r.c.step(&[], 0).await;
+    r.c.set_scene_links(vec![Some(7)]);
+    r.c.step(&[drone(0.0)], 100).await;
+    let seq = r.stub.reports()[0]["seq"].as_u64().unwrap();
+    reports.lock().unwrap().push_back((
+        200,
+        directive("ACTIVE", 100, json!([hint_cmd(seq, &[0], 850)])),
+    ));
+    r.c.step(&[drone(0.0)], 200).await;
+    assert!(rrc_hints(&mut r.rrc_rx).is_empty());
+    assert_eq!(
+        r.hints.record("42").unwrap().decision,
+        crate::sensing_hints::Decision::Observed
+    );
+}
+
+/// An unlinked detection, one outside the lead, and a malformed HINT next to
+/// an ACTIVATE: none reaches RRC, each is recorded with its reason, and the
+/// ACTIVATE still applies (a bad HINT never costs the session).
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[tokio::test]
+async fn refused_hints_reach_no_one_and_a_bad_one_spares_the_directive() {
+    use crate::sensing_hints::{Decision, Refusal};
+    let senf = SenF::new();
+    let reports = senf.reports.clone();
+    let mut r = d442s_rig(senf, Some(crate::demo::d442s_test_runtime("act"))).await;
+    assert_eq!(r.c.step(&[], 0).await, Outcome::SetUp);
+    assert_eq!(r.c.state(), Some(SeneState::Idle));
+    let mut malformed = hint_cmd(0, &[0], 850);
+    malformed["objectId"] = json!(43);
+    reports.lock().unwrap().push_back((
+        200,
+        directive(
+            "ACTIVE",
+            100,
+            json!([malformed, {"type": "ACTIVATE", "reportPeriodMs": 100}]),
+        ),
+    ));
+    r.c.step(&[], 50).await;
+    assert_eq!(r.c.state(), Some(SeneState::Active), "the ACTIVATE applied");
+    assert_eq!(
+        r.hints.record("?").unwrap().decision,
+        Decision::Refused(Refusal::Malformed)
+    );
+
+    // A drone no UE's Echoes made (a non-UE target), and UE 8 (no link to a
+    // linkable UE).
+    r.c.set_scene_links(vec![None]);
+    r.c.step(&[drone(0.0)], 100).await;
+    r.c.set_scene_links(vec![Some(8)]);
+    r.c.step(&[drone(0.0)], 200).await;
+    r.c.set_scene_links(vec![Some(7)]);
+    r.c.step(&[drone(0.0)], 300).await;
+    let seqs: Vec<u64> = r
+        .stub
+        .reports()
+        .iter()
+        .skip(1)
+        .map(|b| b["seq"].as_u64().unwrap())
+        .collect();
+    let mut cmds = Vec::new();
+    for (obj, seq, in_ms) in [
+        ("1", seqs[0], 850),
+        ("2", seqs[1], 850),
+        ("3", seqs[2], 2_500),
+    ] {
+        let mut h = hint_cmd(seq, &[0], in_ms);
+        h["objectId"] = json!(obj);
+        cmds.push(h);
+    }
+    reports
+        .lock()
+        .unwrap()
+        .push_back((200, directive("ACTIVE", 100, Value::Array(cmds))));
+    r.c.step(&[], 400).await;
+    assert!(rrc_hints(&mut r.rrc_rx).is_empty());
+    assert_eq!(
+        r.hints.record("1").unwrap().decision,
+        Decision::Refused(Refusal::Unlinked)
+    );
+    assert_eq!(
+        r.hints.record("2").unwrap().decision,
+        Decision::Refused(Refusal::Unlinked)
+    );
+    assert_eq!(r.hints.record("3").unwrap().decision, Decision::Waiting);
+    let c = r.hints.counters();
+    assert_eq!((c.received, c.waiting, c.sent), (4, 1, 0));
+}
+
+/// `seq` starts again at every setup, so a new setup forgets the links: a
+/// HINT naming the old session's report then links nothing.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[tokio::test]
+async fn a_new_setup_forgets_the_links() {
+    let senf = SenF::new().setup_answers(&[active_setup(), active_setup()]);
+    let reports = senf.reports.clone();
+    let mut r = d442s_rig(senf, Some(crate::demo::d442s_test_runtime("act"))).await;
+    r.c.step(&[], 0).await;
+    r.c.set_scene_links(vec![Some(7)]);
+    r.c.step(&[drone(0.0)], 100).await;
+    assert_eq!(r.c.linked_reports(), 1);
+    reports
+        .lock()
+        .unwrap()
+        .push_back((409, json!({"cause": wire::SETUP_REQUIRED})));
+    assert_eq!(r.c.step(&[drone(0.0)], 200).await, Outcome::SetupRequired);
+    assert_eq!(r.c.step(&[], 300).await, Outcome::SetUp);
+    assert_eq!(r.c.linked_reports(), 0, "cleared at the setup");
+}
+
+/// Mixed enablement: D442A on and D442S off. A HINT is counted and ignored,
+/// with one INFO line however many come; no link is kept, RRC is asked for
+/// nothing, and nothing is noted.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[tokio::test]
+async fn with_d442s_off_a_hint_is_counted_and_nothing_is_linked() {
+    let senf = SenF::new().setup_answers(&[active_setup()]);
+    let reports = senf.reports.clone();
+    let mut r = d442s_rig(senf, Some(crate::demo::d442a_test_runtime(true, "honest"))).await;
+    r.c.step(&[], 0).await;
+    r.c.set_scene_links(vec![Some(7)]);
+    r.c.step(&[drone(0.0)], 100).await;
+    assert_eq!(r.c.linked_reports(), 0, "D442S off: no link map");
+    for t in [200, 300] {
+        reports.lock().unwrap().push_back((
+            200,
+            directive("ACTIVE", 100, json!([hint_cmd(0, &[0], 850)])),
+        ));
+        r.c.step(&[drone(0.0)], t).await;
+    }
+    assert_eq!(r.c.status().lock().unwrap().hints_ignored, 2);
+    assert!(r.c.hint_ignored_logged, "the INFO line, once");
+    assert!(rrc_hints(&mut r.rrc_rx).is_empty());
+    assert_eq!(r.hints.counters().received, 0);
+    assert!(r.hints.record("42").is_none());
+}
+
+/// D442A's `biased` mode drops and renumbers detections, and the detection
+/// stage shuffles them: each detection's link is still its own scene
+/// point's. Two points (UE 7 near, UE 8 at the range's edge) over many
+/// reports; the link of each posted detection is the UE of the point its range
+/// says it is.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[tokio::test]
+async fn the_link_travels_with_the_detection() {
+    use crate::demo::D442A_KEY;
+    let rt = crate::demo::d442s_test_runtime("act");
+    let senf = SenF::new().setup_answers(&[active_setup()]);
+    let r = &mut d442s_rig(senf, Some(rt)).await;
+    r.hints.refresh_linkable([7, 8]);
+    r.c.step(&[], 0).await;
+    // The sensor is at (-60, 0, 10); the near point is ~63 m away, the far one
+    // 88.5 m, whose biased range can pass 90 m and be dropped.
+    let far = ScenePoint {
+        position: Vector3::new(28.5, 0.0, 10.0),
+        velocity: None,
+    };
+    let mut checked = 0;
+    for (i, mode) in ["honest", "biased"].iter().cycle().take(20).enumerate() {
+        rt.set_mode(D442A_KEY, mode, "test").unwrap();
+        r.c.set_scene_links(vec![Some(7), Some(8)]);
+        r.c.step(&[drone(0.0), far], 100 * (i as u64 + 1)).await;
+        let body = &r.stub.reports()[i];
+        let seq = body["seq"].as_u64().unwrap();
+        for d in body["detections"].as_array().unwrap() {
+            let id = d["detectionId"].as_u64().unwrap() as u32;
+            let want = if d["rangeM"].as_f64().unwrap() > 80.0 {
+                8
+            } else {
+                7
+            };
+            assert_eq!(
+                r.c.d442s
+                    .links
+                    .link(seq, &[id], tokio::time::Instant::now(), |_| true),
+                Ok(want),
+                "report {i} ({mode}) detection {id}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 20, "{checked}");
+}
+
+/// With no HINT `NO_HINT_AFTER` after the first sensing report, the client
+/// says so once; a HINT seen before then keeps it quiet.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[tokio::test]
+async fn no_hint_after_a_minute_is_said_once() {
+    let rt = crate::demo::d442s_test_runtime("act");
+    let mut r = d442s_rig(SenF::new(), Some(rt)).await;
+    r.c.d442s_no_hint_check();
+    assert!(!r.c.d442s.no_hint_logged, "the clock starts");
+    r.c.d442s.first_report_at =
+        Some(tokio::time::Instant::now() - crate::sensing_hints::NO_HINT_AFTER);
+    r.c.d442s_no_hint_check();
+    assert!(r.c.d442s.no_hint_logged);
+
+    let mut q = d442s_rig(SenF::new(), Some(rt)).await;
+    q.c.d442s.hint_seen = true;
+    q.c.d442s.first_report_at =
+        Some(tokio::time::Instant::now() - crate::sensing_hints::NO_HINT_AFTER);
+    q.c.d442s_no_hint_check();
+    assert!(!q.c.d442s.no_hint_logged);
+}
+
+/// `sen2.link_consent` without D442S active (as in every test process) is
+/// ignored with a WARN, not a start-up error; unset, nothing is said.
+#[test]
+fn link_consent_without_d442s_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config("http://nrf", None, dir.path());
+    assert!(!link_consent_check(&cfg));
+    cfg.sen2.as_mut().unwrap().link_consent =
+        Some(nextgsim_common::config::Sen2LinkConsent { default: true });
+    assert!(link_consent_check(&cfg));
+    assert!(prepare_startup(&cfg).is_ok(), "not a start-up error");
+}
+
+/// The no-UE guarantee: every SEN2 wire type, built with D442S on and a
+/// detection that carries its scene-point source, serializes with no UE
+/// identity (`ue_id`, `supi`, `imsi`) and no `source`, and round-trips.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[test]
+fn no_sen2_wire_type_carries_a_ue() {
+    fn check<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(
+        what: &str,
+        v: &T,
+        same: impl Fn(&T, &T) -> bool,
+    ) {
+        let text = serde_json::to_string(v).unwrap();
+        let lower = text.to_lowercase();
+        for banned in ["ue_id", "ueid", "supi", "imsi", "source"] {
+            assert!(!lower.contains(banned), "{what}: {banned} in {text}");
+        }
+        let back: T = serde_json::from_str(&text).unwrap();
+        assert!(same(v, &back), "{what}: {v:?} vs {back:?}");
+    }
+    let det = detection(30.0, Some(100.0));
+    let mut report = Report::new("gnb-west", 3, 1_000, &[det.clone(), det], 3.5e9);
+    for (i, d) in report.detections.iter_mut().enumerate() {
+        d.source = Some(i as u32);
+    }
+    check("Report", &report, |a, b| {
+        // `source` never leaves the gNB: it comes back unset.
+        a.detections.len() == b.detections.len()
+            && b.detections.iter().all(|d| d.source.is_none())
+            && a.detections.iter().zip(&b.detections).all(|(x, y)| {
+                WireDetection {
+                    source: None,
+                    ..x.clone()
+                } == *y
+            })
+    });
+    check("WireDetection", &report.detections[0], |a, b| {
+        WireDetection {
+            source: None,
+            ..a.clone()
+        } == *b
+    });
+    let setup: SetupRequest = serde_json::from_value(fixture("setup-request")).unwrap();
+    check("SetupRequest", &setup, PartialEq::eq);
+    for name in [
+        "setup-response-idle",
+        "setup-response-restart-active",
+        "directive-activate",
+        "directive-deactivate",
+        "directive-params",
+        "directive-hint",
+    ] {
+        let d: Directive = serde_json::from_value(fixture(name)).unwrap();
+        check(name, &d, PartialEq::eq);
+    }
+    check("EnuM", &setup.position_enu_m, PartialEq::eq);
+    check("Sigma", &setup.sigma, PartialEq::eq);
+    check("SeneState", &SeneState::Active, PartialEq::eq);
+}
+
+/// A UE that did not consent when the report was made is not linked to it,
+/// even if it consents by the time the HINT arrives: consent covers the
+/// report, not only the HINT.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[tokio::test]
+async fn consent_at_report_time_is_what_links() {
+    use crate::sensing_hints::{Decision, Refusal};
+    let senf = SenF::new().setup_answers(&[active_setup()]);
+    let reports = senf.reports.clone();
+    let mut r = d442s_rig(senf, Some(crate::demo::d442s_test_runtime("act"))).await;
+    r.c.step(&[], 0).await;
+    r.hints.set_consent(7, false);
+    r.c.set_scene_links(vec![Some(7)]);
+    r.c.step(&[drone(0.0)], 100).await;
+    let seq = r.stub.reports()[0]["seq"].as_u64().unwrap();
+    r.hints.set_consent(7, true);
+    r.hints.refresh_linkable([7]);
+    reports.lock().unwrap().push_back((
+        200,
+        directive("ACTIVE", 100, json!([hint_cmd(seq, &[0], 850)])),
+    ));
+    r.c.step(&[], 200).await;
+    assert!(rrc_hints(&mut r.rrc_rx).is_empty());
+    assert_eq!(
+        r.hints.record("42").unwrap().decision,
+        Decision::Refused(Refusal::Unlinked)
+    );
+}
+
+/// A full RRC queue drops the HINT and counts it; the client does not wait.
+/// The rig's queue holds 4, and nothing drains it here.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[tokio::test]
+async fn a_full_rrc_queue_drops_the_hint() {
+    use crate::sensing_hints::Decision;
+    let senf = SenF::new().setup_answers(&[active_setup()]);
+    let reports = senf.reports.clone();
+    let mut r = d442s_rig(senf, Some(crate::demo::d442s_test_runtime("act"))).await;
+    r.c.step(&[], 0).await;
+    r.c.set_scene_links(vec![Some(7)]);
+    r.c.step(&[drone(0.0)], 100).await;
+    let seq = r.stub.reports()[0]["seq"].as_u64().unwrap();
+    let cmds: Vec<Value> = (1..=6)
+        .map(|obj| {
+            let mut h = hint_cmd(seq, &[0], 850);
+            h["objectId"] = json!(obj.to_string());
+            h
+        })
+        .collect();
+    reports
+        .lock()
+        .unwrap()
+        .push_back((200, directive("ACTIVE", 100, Value::Array(cmds))));
+    tokio::time::timeout(Duration::from_secs(5), r.c.step(&[], 200))
+        .await
+        .expect("the client never waits on RRC");
+    assert_eq!(rrc_hints(&mut r.rrc_rx).len(), 4);
+    let c = r.hints.counters();
+    assert_eq!((c.sent, c.dropped), (4, 2));
+    assert_eq!(r.hints.record("6").unwrap().decision, Decision::Dropped);
 }

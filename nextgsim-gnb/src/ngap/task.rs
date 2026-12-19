@@ -245,6 +245,11 @@ pub struct NgapTask {
     /// Source side: the agent intent each UE's pending handover preparation
     /// actuates, reported back to the Agent task when the AMF answers (nextgsim#483).
     agent_handover_intents: HashMap<i32, String>,
+    /// Demo D442S (nextgsim#451): the senfd Object Id whose HINT started each
+    /// UE's pending handover preparation, whose outcome goes to the shared
+    /// `isac-hints` ledger when the AMF answers (as `agent_handover_intents`).
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    sensing_hint_handovers: HashMap<i32, String>,
     /// Whether an inbound HANDOVER REQUEST is arbitrated by the Agent task
     /// (nextgsim#483): D446A active and the Agent task on. A field so a test can
     /// drive the wiring without installing the process-global demo state.
@@ -409,6 +414,8 @@ impl NgapTask {
             ran_ue_ngap_id_counter: 0,
             next_handover_ue_id: FIRST_HANDOVER_UE_ID,
             agent_handover_intents: HashMap::new(),
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            sensing_hint_handovers: HashMap::new(),
             inbound_arbitration: |config| crate::demo::d446a_active() && config.agent_enabled,
             #[cfg(feature = "demo-d440a-ai-paging")]
             d440a_mode: || nextgsim_demo::active_mode(crate::demo::D440A_KEY),
@@ -712,6 +719,14 @@ impl NgapTask {
     /// from here means no route can leave a released UE's ID on offer to
     /// `ue-suspend` (issue #199).
     async fn delete_ue_context(&mut self, ue_id: i32) {
+        // D442S (#451): every release route converges here, and ids are reused:
+        // a released UE takes its pending hint outcome, hold-off and consent
+        // override with it.
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        {
+            self.sensing_hint_handovers.remove(&ue_id);
+            self.task_base.sensing_hints.forget_ue(ue_id);
+        }
         if let Some(ctx) = self.ue_contexts.remove(&ue_id) {
             // A released UE no longer waits on any RACS mapping, nor has a
             // capability check or capability info request outstanding.
@@ -4348,6 +4363,11 @@ impl NgapTask {
                     );
                     self.send_handover_cancel(ue_id, RadioNetworkCause::TngrelocPrepExpiry)
                         .await;
+                    #[cfg(feature = "demo-d442s-sense-to-connect")]
+                    self.d442s_outcome(
+                        ue_id,
+                        crate::sensing_hints::Outcome::Failed("tngrelocprep-expiry".into()),
+                    );
                     if let Some(intent) = self.agent_handover_intents.remove(&ue_id) {
                         self.report_agent_actuation(
                             intent,
@@ -5360,6 +5380,14 @@ impl NgapTask {
                 }
             };
             let intent = self.agent_handover_intents.remove(&ue_id);
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            self.d442s_outcome(
+                ue_id,
+                match &refused {
+                    None => crate::sensing_hints::Outcome::Acted,
+                    Some((_, why)) => crate::sensing_hints::Outcome::Failed((*why).to_string()),
+                },
+            );
             let Some((cause, why)) = refused else {
                 // TS 38.413 §8.4.1.2: "Upon reception of the HANDOVER COMMAND message
                 // the source NG-RAN node shall stop the timer TNGRELOCprep and start
@@ -5871,6 +5899,46 @@ impl NgapTask {
         })
     }
 
+    /// Demo D442S: how the preparation of `ue_id`'s hinted handover ended, if
+    /// a HINT started it.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    fn d442s_outcome(&mut self, ue_id: i32, outcome: crate::sensing_hints::Outcome) {
+        if let Some(obj) = self.sensing_hint_handovers.remove(&ue_id) {
+            self.d442s_outcome_for(ue_id, obj, outcome);
+        }
+    }
+
+    /// Demo D442S: log `outcome` for object `obj`'s hinted handover of
+    /// `ue_id`, and record it (a failed or superseded one ends the UE's
+    /// hold-off, so its A3 can still hand it over).
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    fn d442s_outcome_for(
+        &mut self,
+        ue_id: i32,
+        obj: String,
+        outcome: crate::sensing_hints::Outcome,
+    ) {
+        use crate::sensing_hints::Outcome;
+        let key = crate::demo::D442S_KEY;
+        match &outcome {
+            Outcome::Acted => {
+                nextgsim_demo::demo_log!(info, key, "ISAC: SEN2 hint obj={obj} acted (UE {ue_id})");
+            }
+            Outcome::Failed(cause) => nextgsim_demo::demo_log!(
+                info,
+                key,
+                "ISAC: SEN2 hint obj={obj} failed ({cause}) (UE {ue_id})"
+            ),
+            Outcome::Superseded => nextgsim_demo::demo_log!(
+                info,
+                key,
+                "ISAC: SEN2 hint obj={obj} superseded: a preparation of UE {ue_id} was already \
+                 running"
+            ),
+        }
+        self.task_base.sensing_hints.outcome(ue_id, &obj, outcome);
+    }
+
     /// `NgapMessage::InitiateHandover`: the production caller `initiate_handover`
     /// never had (issue #39).
     ///
@@ -5888,15 +5956,37 @@ impl NgapTask {
                 "UE[{}]: handover preparation already in progress; not repeated",
                 request.ue_id
             );
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            if let Some(obj) = &request.trigger.sensing_object_id {
+                self.d442s_outcome_for(
+                    request.ue_id,
+                    obj.clone(),
+                    crate::sensing_hints::Outcome::Superseded,
+                );
+            }
             return;
         }
         let ue_id = request.ue_id;
         let intent = request.trigger.agent_intent_id.clone();
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        let hint = request.trigger.sensing_object_id.clone();
         if self.initiate_handover(request).await {
             if let Some(intent) = intent {
                 self.agent_handover_intents.insert(ue_id, intent);
             }
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            if let Some(obj) = hint {
+                self.sensing_hint_handovers.insert(ue_id, obj);
+            }
         } else {
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            if let Some(obj) = hint {
+                self.d442s_outcome_for(
+                    ue_id,
+                    obj,
+                    crate::sensing_hints::Outcome::Failed("HANDOVER REQUIRED not sent".into()),
+                );
+            }
             // Reported rather than swallowed: a handover that did not start must
             // not look like one that did.
             warn!("Handover initiation did not send a HANDOVER REQUIRED");
@@ -6313,6 +6403,13 @@ impl NgapTask {
             info!("Handover preparation failed for UE[{ue_id}], staying on source cell");
             self.guard_timers
                 .cancel(GuardTimer::HandoverPreparation { ue_id });
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            self.d442s_outcome(
+                ue_id,
+                crate::sensing_hints::Outcome::Failed(crate::sensing_hints::ngap_cause_name(
+                    &ho_fail.cause,
+                )),
+            );
             if let Some(intent) = self.agent_handover_intents.remove(&ue_id) {
                 self.report_agent_actuation(
                     intent,
@@ -10825,6 +10922,219 @@ pub(crate) mod tests {
         assert_eq!(order, vec![("context", ue_id), ("session", ue_id)]);
     }
 
+    /// Demo D442S (nextgsim#451): UE `ue_id` with a PDU session (a HANDOVER
+    /// REQUIRED needs one), and RRC's side of a HINT for object `obj`: the
+    /// ledger entry and the hold-off.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    async fn d442s_task(
+        ue_id: i32,
+        obj: &str,
+    ) -> (
+        NgapTask,
+        tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::SctpMessage>>,
+        crate::sensing_hints::SensingHints,
+    ) {
+        let (mut task, rrc_rx, _gtp_rx, sctp_rx) = task_with_sctp(ue_id).await;
+        std::mem::forget(rrc_rx);
+        if let Some(ctx) = task.find_ue_context_mut(ue_id) {
+            ctx.add_pdu_session(NgapPduSession {
+                psi: 5,
+                qfi: Some(9),
+                uplink_teid: 1,
+                downlink_teid: 2,
+                upf_address: "10.45.0.1".parse().unwrap(),
+                up_security_policy: UpSecurityPolicy::locally_configured_default(),
+                up_security: DrbSecurityDecision::default(),
+                drbs: Vec::new(),
+                drb_specs: Vec::new(),
+            });
+        }
+        let hints = task.task_base.sensing_hints.clone();
+        hints.note(
+            obj,
+            Some(ue_id),
+            Some(0x20),
+            Some(850),
+            crate::sensing_hints::Decision::Sent,
+        );
+        hints.start_holdoff(ue_id, obj, tokio::time::Instant::now());
+        (task, sctp_rx, hints)
+    }
+
+    /// Demo D442S: the `InitiateHandover` RRC sends for UE `ue_id` (a HINT's
+    /// for object `obj`, or an A3's).
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    fn d442s_initiation(ue_id: i32, obj: Option<&str>) -> HandoverInitiation {
+        HandoverInitiation {
+            ue_id,
+            target_gnb_id: 0x2,
+            target_tac: 1,
+            target_cell_identity: 0x20,
+            ue_nr_capability: None,
+            time_in_source_cell_s: 1,
+            trigger: crate::tasks::HandoverTrigger {
+                sensing_object_id: obj.map(str::to_string),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// How many HANDOVER REQUIRED went to the SCTP task since the last drain.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    fn handovers_required(
+        sctp_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::SctpMessage>>,
+    ) -> usize {
+        drain_sctp(sctp_rx)
+            .iter()
+            .filter(|bytes| {
+                nextgsim_ngap::codec::decode_ngap_pdu(bytes)
+                    .ok()
+                    .is_some_and(|pdu| {
+                        nextgsim_ngap::procedures::handover::parse_handover_required(&pdu).is_ok()
+                    })
+            })
+            .count()
+    }
+
+    /// Demo D442S: a hinted preparation answered with an executable HANDOVER
+    /// COMMAND is `acted`, and the UE's hold-off stands.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[tokio::test]
+    async fn a_hinted_handover_command_is_acted() {
+        use crate::sensing_hints::Outcome;
+        let (mut task, mut sctp_rx, hints) = d442s_task(3, "42").await;
+        task.handle_initiate_handover(d442s_initiation(3, Some("42")))
+            .await;
+        assert_eq!(handovers_required(&mut sctp_rx), 1);
+        let ran_ue_ngap_id = task.find_ue_context(3).unwrap().ran_ue_ngap_id as u32;
+        task.handle_handover_command(
+            1,
+            0,
+            HandoverCommandData {
+                amf_ue_ngap_id: 7777,
+                ran_ue_ngap_id,
+                handover_type: HandoverTypeValue::Intra5gs,
+                target_to_source_transparent_container: executable_container(),
+                pdu_session_resource_handover_list: None,
+                pdu_session_resource_to_release_list: None,
+            },
+        )
+        .await;
+        assert_eq!(hints.record("42").unwrap().outcome, Some(Outcome::Acted));
+        assert_eq!(hints.counters().acted, 1);
+        assert!(hints.holdoff(3, tokio::time::Instant::now()).is_some());
+        assert!(task.sensing_hint_handovers.is_empty());
+    }
+
+    /// Demo D442S: a HANDOVER PREPARATION FAILURE fails the hinted handover
+    /// with the AMF's cause and ends the hold-off; the UE's next A3 starts a
+    /// new preparation, which is no hint's.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[tokio::test]
+    async fn a_failed_hinted_preparation_clears_the_hold_off() {
+        use crate::sensing_hints::Outcome;
+        use nextgsim_ngap::procedures::handover::HandoverCause;
+        use nextgsim_ngap::procedures::ng_setup::RadioNetworkCause;
+        let (mut task, mut sctp_rx, hints) = d442s_task(3, "42").await;
+        task.handle_initiate_handover(d442s_initiation(3, Some("42")))
+            .await;
+        assert_eq!(handovers_required(&mut sctp_rx), 1);
+        let ran_ue_ngap_id = task.find_ue_context(3).unwrap().ran_ue_ngap_id as u32;
+        task.handle_handover_preparation_failure(
+            1,
+            0,
+            HandoverPreparationFailureData {
+                amf_ue_ngap_id: 7777,
+                ran_ue_ngap_id,
+                cause: HandoverCause::RadioNetwork(RadioNetworkCause::UnknownTargetId),
+            },
+        )
+        .await;
+        assert_eq!(
+            hints.record("42").unwrap().outcome,
+            Some(Outcome::Failed("unknown-targetID".into()))
+        );
+        assert_eq!(hints.holdoff(3, tokio::time::Instant::now()), None);
+
+        task.handle_initiate_handover(d442s_initiation(3, None))
+            .await;
+        assert_eq!(handovers_required(&mut sctp_rx), 1, "the A3 prepares again");
+        assert!(task.sensing_hint_handovers.is_empty());
+        assert_eq!(hints.counters().failed, 1);
+    }
+
+    /// Demo D442S: an unanswered hinted preparation (TNGRELOCprep expiry) fails
+    /// with that cause and ends the hold-off.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[tokio::test]
+    async fn an_unanswered_hinted_preparation_fails_at_tngreloc_prep() {
+        use crate::sensing_hints::Outcome;
+        let (mut task, mut sctp_rx, hints) = d442s_task(3, "42").await;
+        task.handle_initiate_handover(d442s_initiation(3, Some("42")))
+            .await;
+        assert_eq!(handovers_required(&mut sctp_rx), 1);
+        let deadline = task
+            .guard_timers
+            .deadline(GuardTimer::HandoverPreparation { ue_id: 3 })
+            .expect("TNGRELOCprep is armed");
+        task.process_expired_guard_timers(deadline).await;
+        assert_eq!(
+            hints.record("42").unwrap().outcome,
+            Some(Outcome::Failed("tngrelocprep-expiry".into()))
+        );
+        assert_eq!(hints.holdoff(3, tokio::time::Instant::now()), None);
+    }
+
+    /// Demo D442S: a HINT for a UE whose A3 preparation is already running
+    /// starts none: it is `superseded`, and its hold-off ends so a later HINT
+    /// or A3 is not blocked by a handover that never started. The running
+    /// preparation's answer is no hint's.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[tokio::test]
+    async fn a_hint_during_a_running_preparation_is_superseded() {
+        use crate::sensing_hints::Outcome;
+        let (mut task, mut sctp_rx, hints) = d442s_task(3, "42").await;
+        task.handle_initiate_handover(d442s_initiation(3, None))
+            .await;
+        task.handle_initiate_handover(d442s_initiation(3, Some("42")))
+            .await;
+        assert_eq!(handovers_required(&mut sctp_rx), 1);
+        assert_eq!(
+            hints.record("42").unwrap().outcome,
+            Some(Outcome::Superseded)
+        );
+        assert_eq!(hints.holdoff(3, tokio::time::Instant::now()), None);
+        assert!(task.sensing_hint_handovers.is_empty());
+        assert_eq!(hints.counters().superseded, 1);
+    }
+
+    /// Demo D442S: a UE released mid-preparation takes its pending hint, its
+    /// hold-off and its consent override with it, so a reused id inherits
+    /// none of them, and a late answer for the old preparation records no
+    /// outcome.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[tokio::test]
+    async fn a_release_mid_preparation_forgets_the_hint() {
+        let (mut task, mut sctp_rx, hints) = d442s_task(3, "42").await;
+        hints.set_consent(3, true);
+        task.handle_initiate_handover(d442s_initiation(3, Some("42")))
+            .await;
+        assert_eq!(handovers_required(&mut sctp_rx), 1);
+        assert_eq!(
+            task.sensing_hint_handovers.get(&3).map(String::as_str),
+            Some("42")
+        );
+        task.delete_ue_context(3).await;
+        assert!(task.sensing_hint_handovers.is_empty());
+        assert!(!hints.holds_anything_for(3));
+        assert_eq!(hints.record("42").unwrap().ue_id, None);
+
+        task.create_ue_context(3, 1).await.expect("the id reused");
+        task.d442s_outcome(3, crate::sensing_hints::Outcome::Acted);
+        assert_eq!(hints.record("42").unwrap().outcome, None);
+        assert_eq!(hints.counters().acted, 0);
+    }
+
     /// #324, TS 38.413 §8.4.1.2: one HANDOVER REQUIRED per UE while TNGRELOCprep
     /// runs. The UE reports the better neighbour every interval until it moves, and
     /// each report used to start another preparation.
@@ -11267,6 +11577,7 @@ pub(crate) mod tests {
                         nextgsim_ngap::procedures::ng_setup::RadioNetworkCause::ReduceLoadInServingCell,
                     ),
                     agent_intent_id: Some("i-1".into()),
+                    sensing_object_id: None,
                 },
             })
             .await

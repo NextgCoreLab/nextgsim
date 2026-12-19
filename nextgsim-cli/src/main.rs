@@ -193,6 +193,8 @@ fn print_help(node_name: &str) {
         println!("    she-status                      - Show edge computing status");
         println!("    sen2-status                     - Show the SEN2 sensing client (6g + sbi-client builds, sen2 block)");
         println!("    isac-config <enable|disable>    - Withdraw or resume SEN2 sensing reports (as above)");
+        println!("    isac-consent <ue> <on|off>      - Allow or refuse linking a UE's detections (demo-d442s-sense-to-connect builds)");
+        println!("    isac-hints                      - Show the SEN2 HINTs and their outcomes (as above)");
         println!("    semantic-status                 - Show semantic codec status");
     } else {
         println!("  status, info");

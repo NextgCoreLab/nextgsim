@@ -100,6 +100,18 @@ demo-d440c-nwdaf-paging = ["6g"]
 # `isac_enabled` and a `sen2` block.
 demo-d442a-senf-tracking = ["6g", "sbi-client"]
 
+# Demo D442S (nextgsim#451 S2, convention #458): sense-to-connect. senfd's SEN2
+# HINT for a tracked object hands over the UE the gNB links it to: each Echo
+# also carries the gNB-internal id of the UE heard (never sent), the SEN2
+# client links a report's detections to consenting UEs (sen2.link_consent,
+# nr-cli isac-consent), checks the HINT (validation PASS, a configured
+# neighbour, the hold-off, a 1 s lead) and asks RRC for an N2 handover with the
+# radio cause; NGAP records how it ended (nr-cli isac-hints). Modes act and
+# observe. Needs D442A, and is one of the handover demos (one per gNB). Off by
+# default; inert unless the config's demo: block also enables
+# d442s-sense-to-connect.
+demo-d442s-sense-to-connect = ["demo-d442a-senf-tracking"]
+
 # Umbrella feature enabling the five optional 6G / AI-native research crates at
 # once. (The gNB FL aggregator was removed in nextgsim#480: federated learning
 # is an application-layer AF, `nr-fl-server`, on the N6 side, not a gNB task.)

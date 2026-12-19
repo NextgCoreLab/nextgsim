@@ -225,7 +225,12 @@ fn spawn_6g_tasks(task_base: &GnbTaskBase, sixg: GnbSixgReceivers) {
         #[cfg(feature = "sbi-client")]
         if config.sen2.is_some() {
             match crate::sene::Sen2Client::new(config) {
-                Ok(client) => {
+                #[allow(unused_mut)] // given D442S's handles only in its build
+                Ok(mut client) => {
+                    // Demo D442S (#451): the shared hint state, and RRC for an
+                    // acted-on HINT.
+                    #[cfg(feature = "demo-d442s-sense-to-connect")]
+                    client.set_d442s(task_base.sensing_hints.clone(), task_base.rrc_tx.clone());
                     crate::sene::spawn(client);
                     info!("SEN2 client spawned");
                 }
