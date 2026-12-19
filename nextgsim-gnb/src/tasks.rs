@@ -1437,6 +1437,16 @@ pub enum IsacMessage {
         /// Velocity estimate (vx, vy, vz)
         velocity: (f32, f32, f32),
     },
+    /// Demo D442A (nextgsim#469): a UE heartbeat the RLS acknowledged, as a
+    /// target for the SEN2 scene. Identity-free by construction: no STI, UE id,
+    /// RNTI or address, only where and when.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    Echo {
+        /// When the gNB heard it, Unix ms.
+        t_ms: u64,
+        /// The UE's simulated position (m).
+        sim_pos: (f64, f64, f64),
+    },
 }
 
 /// Messages for the AI Agent Framework (AAF) task.

@@ -215,6 +215,15 @@ impl Task for IsacTask {
                         } => {
                             self.handle_tracking_update(object_id, position);
                         }
+                        // Demo D442A (#469): an Echo joins the SEN2 scene. The
+                        // engine records nothing of it.
+                        #[cfg(feature = "demo-d442a-senf-tracking")]
+                        IsacMessage::Echo { t_ms, sim_pos } => {
+                            crate::sene::scene::echo(
+                                t_ms,
+                                Vector3::new(sim_pos.0, sim_pos.1, sim_pos.2),
+                            );
+                        }
                     }
                 }
                 Some(TaskMessage::Shutdown) => break,
