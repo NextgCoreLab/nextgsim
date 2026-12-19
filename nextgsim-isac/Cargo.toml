@@ -16,6 +16,10 @@ async-trait = { workspace = true }
 nextgsim-ai = { workspace = true }
 nextgsim-common = { workspace = true }
 ndarray = { workspace = true }
+# The detection stage's seeded random stream (#713): ChaCha8 is value-stable
+# across versions, so a seed and a scene give byte-identical detections.
+rand = { workspace = true }
+rand_chacha = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }

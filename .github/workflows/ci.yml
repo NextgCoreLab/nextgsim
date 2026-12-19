@@ -551,6 +551,10 @@ jobs:
       # are behind `nkef-sba`, which no other job enables.
       - name: cargo test (6g + nkef-sba)
         run: cargo test -p nextgsim-gnb --features 6g,nkef-sba
+      # The gNB's SEN2 client (#713): the ISAC detection stage plus the SBI
+      # client, against an in-process NRF and SenF stub.
+      - name: cargo test (6g + sbi-client, SEN2)
+        run: cargo test -p nextgsim-gnb --features 6g,sbi-client --lib sene
       # Demo d441a-congestion-loop (#465): the downlink queue at C, the OLS
       # predictor and the cell-report exporter are behind their own feature.
       - name: cargo test (demo-d441a-congestion-loop)
@@ -633,6 +637,7 @@ jobs:
         run: |
           cargo clippy -p nextgsim-gnb --features 6g --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features 6g,nkef-sba --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features 6g,sbi-client --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d440a-ai-paging --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d440c-nwdaf-paging --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d441a-congestion-loop --all-targets -- -D warnings

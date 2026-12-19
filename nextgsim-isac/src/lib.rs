@@ -63,6 +63,7 @@
 //! └─────────────────────────────────────────────────────────────────────────┘
 //! ```
 
+pub mod detection;
 pub mod mapping;
 pub mod ml_sensing;
 pub mod saas;

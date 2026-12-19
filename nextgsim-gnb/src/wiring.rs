@@ -221,6 +221,17 @@ fn spawn_6g_tasks(task_base: &GnbTaskBase, sixg: GnbSixgReceivers) {
     if config.isac_enabled {
         spawn_task(crate::isac::IsacTask::new(task_base.clone()), isac_rx);
         info!("ISAC task spawned");
+        // SEN2 (#713): only with a `sen2` block; startup has already checked it.
+        #[cfg(feature = "sbi-client")]
+        if config.sen2.is_some() {
+            match crate::sene::Sen2Client::new(config) {
+                Ok(client) => {
+                    crate::sene::spawn(client);
+                    info!("SEN2 client spawned");
+                }
+                Err(e) => warn!("SEN2 client not started: {e}"),
+            }
+        }
     }
 
     #[cfg(feature = "nextgsim-agent")]

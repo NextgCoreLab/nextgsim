@@ -646,6 +646,12 @@ pub struct GnbConfig {
     /// `(0,0,10)`, `(100,0,10)`, `(50,87,10)`.
     #[serde(default = "default_isac_anchors")]
     pub isac_anchors: Vec<[f64; 3]>,
+    /// The gNB as a Sensing Entity reporting to a SenF over SEN2 (nextgsim#713,
+    /// TS 23.137 §4.3.2). `None`, the default: no SEN2 client, and the gNB's
+    /// behaviour and logs are unchanged. Read only by a gNB built with `6g` and
+    /// `sbi-client`, with `isac_enabled` set.
+    #[serde(default)]
+    pub sen2: Option<Sen2Config>,
     /// AI Agent Framework task enabled (Rel-20)
     #[serde(default)]
     pub agent_enabled: bool,
@@ -756,6 +762,95 @@ fn default_tngreloc_prep_secs() -> u64 {
     10
 }
 
+/// The gNB's SEN2 client: the gNB as a Sensing Entity (SenE) sending
+/// detections to a SenF (TS 23.137 §4.3.2) over nextgcore's `/sen2/v0`
+/// (nextgsim#713).
+///
+/// **SEN2 is non-normative.** TS 23.137 names the reference point and leaves its
+/// definition to RAN3; the routes and JSON are nextgcore's versioned stand-in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sen2Config {
+    /// The NRF's SBI root: registration, discovery and access tokens.
+    pub nrf_uri: String,
+    /// The SenF's SBI root. Unset: discovered at the NRF (nfType `SENF`).
+    #[serde(default)]
+    pub senf_uri: Option<String>,
+    /// The AF instance id the gNB registers at the NRF.
+    #[serde(default = "default_sen2_nf_instance_id")]
+    pub nf_instance_id: String,
+    /// This SenE's id on SEN2. It names the gNB, never a UE.
+    pub sene_id: String,
+    /// Where the sensor stands, local ENU metres `[x, y, z]`.
+    pub position_enu_m: [f64; 3],
+    /// How far the sensor sees, metres: nothing beyond it is detected.
+    pub sensing_range_m: f64,
+    /// The detection stage's noise and detection model.
+    #[serde(default)]
+    pub model: Sen2ModelConfig,
+    /// XORed with the NCI to seed the detection stage, so two gNBs with one
+    /// config draw different streams and a rerun draws the same.
+    #[serde(default)]
+    pub seed: u64,
+    /// The AF's CCA signing key file (created `0600` when absent).
+    #[serde(default = "default_sen2_cca_key_file")]
+    pub cca_key_file: std::path::PathBuf,
+    /// Where to publish the public JWK, if anywhere.
+    #[serde(default)]
+    pub cca_public_jwk_dir: Option<std::path::PathBuf>,
+}
+
+/// The SEN2 detection stage's model (`nextgsim_isac::detection`). Every rate is
+/// per report period.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Sen2ModelConfig {
+    /// Range noise standard deviation, metres.
+    pub sigma_range_m: f64,
+    /// Azimuth noise standard deviation, degrees.
+    pub sigma_az_deg: f64,
+    /// Elevation noise standard deviation, degrees.
+    pub sigma_el_deg: f64,
+    /// Radial-velocity (Doppler) noise standard deviation, m/s.
+    pub sigma_doppler_mps: f64,
+    /// Carrier frequency the Doppler is computed at, Hz.
+    pub carrier_hz: f64,
+    /// Probability of detecting an in-range target.
+    pub pd: f64,
+    /// Mean number of false alarms.
+    pub fa_rate: f64,
+    /// Probability of a multipath ghost per target detection.
+    pub ghost_rate: f64,
+    /// A ghost's extra path length is this times `1 + U`, metres.
+    pub ghost_extra_range_m: f64,
+}
+
+impl Default for Sen2ModelConfig {
+    /// The #469 plan's figures: σ_r 0.5 m, σ_az = σ_el 0.3°, Pd 0.98, a 2 %
+    /// false-alarm rate, no ghosts; Doppler at 3.5 GHz with σ 0.2 m/s.
+    fn default() -> Self {
+        Self {
+            sigma_range_m: 0.5,
+            sigma_az_deg: 0.3,
+            sigma_el_deg: 0.3,
+            sigma_doppler_mps: 0.2,
+            carrier_hz: 3.5e9,
+            pd: 0.98,
+            fa_rate: 0.02,
+            ghost_rate: 0.0,
+            ghost_extra_range_m: 5.0,
+        }
+    }
+}
+
+fn default_sen2_nf_instance_id() -> String {
+    "6b1d7e3c-0000-4000-8000-000000000713".to_string()
+}
+
+fn default_sen2_cca_key_file() -> std::path::PathBuf {
+    std::path::PathBuf::from("/tmp/nextgsim-sen2-cca.key")
+}
+
 fn default_isac_anchors() -> Vec<[f64; 3]> {
     // 100 m equilateral triangle at 10 m height
     vec![[0.0, 0.0, 10.0], [100.0, 0.0, 10.0], [50.0, 87.0, 10.0]]
@@ -823,6 +918,7 @@ impl Default for GnbConfig {
             isac_ekf_tracking: false,
             isac_ekf_process_noise_accel: None,
             isac_anchors: default_isac_anchors(),
+            sen2: None,
             agent_enabled: false,
             agents: Vec::new(),
             paging_grid: Vec::new(),

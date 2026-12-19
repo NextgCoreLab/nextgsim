@@ -181,7 +181,6 @@ fn print_help(node_name: &str) {
         println!("    nwdaf-query <analytics-id>     - Query NWDAF analytics");
         println!("    she-offload job [count=<n>] [interval-ms=<ms>] - Run D443A edge jobs via the EES (demo-d443a-edge-budget builds)");
         println!("    she-offload status              - Show the D443A EEC client (demo-d443a-edge-budget builds)");
-        println!("    isac-sense <mode>               - Perform ISAC sensing");
         println!("    fl-train                        - Start the D445A FL client (demo-d445a-fl-t8 builds)");
         println!("    fl-status                       - Show the D445A FL client (demo-d445a-fl-t8 builds)");
         println!("    semantic-encode <modality>      - Encode data semantically");
@@ -192,7 +191,8 @@ fn print_help(node_name: &str) {
         println!("    nwdaf-status                    - Show NWDAF analytics status");
         println!("    congestion-status               - Show the D441A cell-report exporter (demo-d441a-congestion-loop builds)");
         println!("    she-status                      - Show edge computing status");
-        println!("    isac-config <enable|disable>    - Configure ISAC sensing");
+        println!("    sen2-status                     - Show the SEN2 sensing client (6g + sbi-client builds, sen2 block)");
+        println!("    isac-config <enable|disable>    - Withdraw or resume SEN2 sensing reports (as above)");
         println!("    semantic-status                 - Show semantic codec status");
     } else {
         println!("  status, info");
