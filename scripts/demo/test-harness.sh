@@ -19,7 +19,7 @@ set -euo pipefail
 # (the demo-d441d job sets D441D_SEEDS from its dispatch input) must not leak
 # into it: with D441D_SEEDS=1, the staging check found no seed-24 and failed
 # (dispatch 44348931667).
-while read -r v; do unset "$v"; done < <(compgen -e | grep '^D441D_' || true)
+while read -r v; do unset "$v"; done < <(compgen -e | grep -E '^(D441D|D442A)_' || true)
 
 # The d440a cases read the live seeds with PyYAML, as d440a-check.sh does.
 # Without it the seed loop ran over nothing and still passed (#654).
@@ -530,5 +530,114 @@ for seed in $live_seeds; do
     case "$err" in *"no nr-cli at /nonexistent"*) ;; *) not_ok "d440a-check.sh ct $seed: $err" ;; esac
 done
 ok "d440a-check.sh: every live seed resolves to its release and page times"
+
+# --- d442a (nextgsim#469 S3) ---------------------------------------------------
+python3 -I "$here/test_d442a_score.py" >"$work/d442a-score.out" 2>&1 \
+    && ok "d442a_score.py: the healthy story, every planted failure and each arm's signature (test_d442a_score.py)" \
+    || { cat "$work/d442a-score.out" >&2; not_ok "test_d442a_score.py"; }
+# A stand-in nextgcore with C7's senf.yaml shape (NextgCoreLab/nextgcore#2497):
+# its demo block last, its mode on the one `    mode: honest` line.
+mkdir -p "$work/d442a-core/docker/rust/configs/demo-d442a"
+cat > "$work/d442a-core/docker/rust/configs/demo-d442a/senf.yaml" <<'YAML'
+# senfd for demo d442a-senf-tracking (stand-in)
+senf:
+  sen2:
+    sene_ids: [west, east]
+    capture_path: /var/lib/nextgcore/sen2.jsonl
+demo:
+  enabled: true
+  d442a-senf-tracking:
+    enabled: true
+    mode: honest
+YAML
+d442a() {
+    D442A_DRY_RUN=1 DEMO_SEED=17 NEXTGCORE_DIR="$work/d442a-core" DEMO_ARTEFACTS="$work/d442a" \
+        "$here/d442a-check.sh" "$@"
+}
+# arm|what its staged files must say (grep -F on the dry-run output)
+while IFS='|' read -r args want; do
+    # shellcheck disable=SC2086  # the arm's words
+    out="$(d442a $args 2>&1)" || not_ok "d442a-check.sh $args dry run: $out"
+    case "$out" in *"$want"*) ;; *) not_ok "d442a-check.sh $args dry run lacks '$want': $out" ;; esac
+done <<'ARMS'
+story|gnb-east.yaml:  sene_id: east  seed: 17  enabled: true  enabled: true  mode: honest
+biased|scored as biased
+overconfident|scored as overconfident
+runtime-switch|scored as runtime-switch
+per-sene|senf mode per-sene
+static-selection|senf mode static-selection
+hold|senf mode hold
+one-of-one|senf mode one-of-one
+no-assistance|scored as no-assistance
+senf-restart|scored as senf-restart
+east-restart|scored as east-restart
+unlisted|sene_id: east-unlisted
+switch|scored as switch
+invalid|gnb-east.yaml:  sene_id: east  seed: 17  enabled: true  enabled: true  mode: bogus
+off-gnb|gnb-west.yaml:  sene_id: west  seed: 17  enabled: false  enabled: true  mode: honest
+off-senf|senf mode off, scored as off
+off-both|gnb-east.yaml:  sene_id: east  seed: 17  enabled: false
+off gnb demo-disabled|gnb-west.yaml:  sene_id: west  seed: 17  enabled: false  enabled: true
+off gnb key-disabled|gnb-west.yaml:  sene_id: west  seed: 17  enabled: true  enabled: false
+off gnb key-absent|gnb-west.yaml:  sene_id: west  seed: 17  enabled: true
+off senf demo-disabled|senf.yaml: demo:  enabled: false  d442a-senf-tracking:
+off senf key-disabled|senf.yaml: demo:  enabled: true  d442a-senf-tracking:  enabled: false
+off senf key-absent|senf.yaml: demo:  enabled: true
+ARMS
+ok "d442a-check.sh: every arm and off shape stages (dry run), the seed on both gNBs"
+absent="$work/d442a/d442a/off-gnb-key-absent/staged/config/demo-d442a/gnb-east.yaml"
+grep -q '"@D442A_SEN2_NF_INSTANCE_ID@"' "$absent" && ! grep -qE '^ +(d442a-senf-tracking:|mode: )' "$absent" \
+    && ok "d442a-check.sh: key-absent drops the key and keeps the id placeholder" \
+    || not_ok "d442a key-absent staging"
+for args in "" "bogus" "off" "off gnb" "off gnb nope" "off x demo-disabled" "story extra"; do
+    rc=0
+    # shellcheck disable=SC2086  # the arm's words
+    d442a $args >/dev/null 2>&1 || rc=$?
+    [ "$rc" = 2 ] || not_ok "d442a-check.sh '$args': exit $rc, expected 2 (usage)"
+done
+ok "d442a-check.sh: a bad arm or off shape is a usage error (exit 2)"
+# A drifted config (a second seed line) fails staging, never runs unedited.
+mkdir -p "$work/d442a-drift/scripts/demo" "$work/d442a-drift/config"
+cp "$here"/d442a-check.sh "$here"/lib.sh "$work/d442a-drift/scripts/demo/"
+cp -R "$repo/config/demo-d442a" "$work/d442a-drift/config/"
+printf '  seed: 3\n' >> "$work/d442a-drift/config/demo-d442a/gnb-west.yaml"
+if D442A_DRY_RUN=1 NEXTGCORE_DIR="$work/d442a-core" DEMO_ARTEFACTS="$work/d442a-drift/out" \
+    "$work/d442a-drift/scripts/demo/d442a-check.sh" story >"$work/d442a-dry.out" 2>&1; then
+    not_ok "d442a-check.sh staged a config with two seed lines"
+fi
+grep -qF 'gnb-west.yaml: /^  seed: [0-9]+$/ matches 2 line(s), expected 1' "$work/d442a-dry.out" \
+    && ok "d442a-check.sh: a drifted config fails staging" || not_ok "d442a drift: $(cat "$work/d442a-dry.out")"
+# The gNB start script (config/demo-d442a/gnb-start.sh) with a stand-in nr-gnb.
+start="$repo/config/demo-d442a/gnb-start.sh"
+printf '#!/bin/sh\necho "nr-gnb $*"\n' > "$work/nr-gnb-stub"
+chmod +x "$work/nr-gnb-stub"
+gstart() {
+    D442A_GNB_BIN="$work/nr-gnb-stub" D442A_GNB_OUT="$work/gnb-started.yaml" sh "$start" "$@"
+}
+uuid=6b1d7e3c-0000-4000-8000-0000000713a2
+east_cfg="$repo/config/demo-d442a/gnb-east.yaml"
+out="$(D442A_SEN2_NF_INSTANCE_ID="$uuid" gstart "$east_cfg" 2>&1)" || not_ok "gnb-start.sh with a good id: $out"
+case "$out" in *"nr-gnb -c $work/gnb-started.yaml"*) ;; *) not_ok "gnb-start.sh did not exec nr-gnb: $out" ;; esac
+grep -qx "  nf_instance_id: \"$uuid\"" "$work/gnb-started.yaml" \
+    && [ "$(diff "$east_cfg" "$work/gnb-started.yaml" | grep -c '^[<>]')" = 2 ] \
+    && ok "gnb-start.sh: writes the id into sen2.nf_instance_id, nothing else, and execs nr-gnb" \
+    || not_ok "gnb-start.sh output: $(diff "$east_cfg" "$work/gnb-started.yaml")"
+grep -v 'nf_instance_id' "$east_cfg" > "$work/no-placeholder.yaml"
+cat "$east_cfg" "$east_cfg" > "$work/two-placeholders.yaml"
+while IFS='|' read -r id cfg want; do
+    rc=0
+    out="$(D442A_SEN2_NF_INSTANCE_ID="$id" gstart "$cfg" 2>&1)" || rc=$?
+    [ "$rc" = 64 ] || not_ok "gnb-start.sh (id '$id', $cfg): exit $rc, expected 64: $out"
+    case "$out" in *"$want"*) ;; *) not_ok "gnb-start.sh (id '$id'): '$out' lacks '$want'" ;; esac
+    case "$out" in *"nr-gnb -c"*) not_ok "gnb-start.sh started nr-gnb on a refusal" ;; esac
+done <<REFUSALS
+|$east_cfg|unset or empty
+not-a-uuid|$east_cfg|is not a lowercase UUID
+6B1D7E3C-0000-4000-8000-0000000713A2|$east_cfg|is not a lowercase UUID
+$uuid|$work/no-placeholder.yaml|found 0
+$uuid|$work/two-placeholders.yaml|found 2
+$uuid|$work/absent.yaml|no config at
+REFUSALS
+ok "gnb-start.sh: refuses an empty or non-UUID id and a config without exactly one placeholder (exit 64)"
 
 echo "all ${pass} harness checks passed"

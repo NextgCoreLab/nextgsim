@@ -1,0 +1,37 @@
+# Override used by scripts/demo/d442a-check.sh (nextgsim#469 S3, demo
+# d442a-senf-tracking, Act 1), after nextgcore's docker/rust/
+# docker-compose.demo-n2ho.yml and docker-compose.demo-d442a.yml (C7, which
+# adds senf and the AF and gives each gNB its NRF client certificate, its AF
+# instance id and the CCA public-key volume). This file only points the two
+# gNBs and the UE at config/demo-d442a/ and runs the gNBs on the d442a image:
+#
+#   service   config (config/demo-d442a/)  SenE   position (m)     address
+#   gnb-west  gnb-west.yaml                west   (0, 22, 10)      <net>.100
+#   gnb-east  gnb-east.yaml                east   (120, -22, 10)   <net>.102
+#   ue        ue.yaml, the drone                                   <net>.101
+#
+# Each gNB starts through config/demo-d442a/gnb-start.sh, which writes C7's
+# D442A_SEN2_NF_INSTANCE_ID into the config's sen2.nf_instance_id and refuses
+# to start without a UUID there.
+#
+# Image (built by the check's caller): nr-gnb with demo-d442a-senf-tracking
+# (which brings 6g and sbi-client), tagged ${D442A_TAG}; the UE from the n2ho
+# stack's. Publishes nothing (the check asserts the merged model has no
+# published port). The addresses are on the n2ho stack's /24, DEMO_N2HO_NET
+# (NextgCoreLab/nextgcore#2337); the configs come from its configs-nextgsim
+# volume, nextgsim's config/ rendered onto it.
+x-gnb-d442a: &gnb-d442a
+  image: nextgsim-gnb:${D442A_TAG:-d442a}
+  entrypoint: ["/bin/sh"]
+
+services:
+  gnb-west:
+    <<: *gnb-d442a
+    command: ["/etc/nextgsim/demo-d442a/gnb-start.sh", "/etc/nextgsim/demo-d442a/gnb-west.yaml"]
+
+  gnb-east:
+    <<: *gnb-d442a
+    command: ["/etc/nextgsim/demo-d442a/gnb-start.sh", "/etc/nextgsim/demo-d442a/gnb-east.yaml"]
+
+  ue:
+    command: ["-c", "/etc/nextgsim/demo-d442a/ue.yaml"]

@@ -1,0 +1,29 @@
+Revert arm 442a-frame (nextgsim#469 S3): gnb-east's startup no longer holds
+sen2.position_enu_m to sim_position, and its config senses from 3 m north of
+where it stands. The SEN2 geometry stays self-consistent (senfd rebuilds each
+detection from the setup's positionEnuM), so only the scorer's frame check,
+which compares each setup with the gNB's sim_position, can catch it.
+  revert-run.sh --expect 'frame: sene=east' scripts/demo/reverts/442a-frame.patch \
+    -- scripts/demo/d442a-check.sh story
+--- a/nextgsim-gnb/src/demo.rs
++++ b/nextgsim-gnb/src/demo.rs
+@@ -481,7 +481,7 @@
+     // config, so any difference is a config error, not rounding.
+     let p = config.sim_position;
+     let sim = [f64::from(p.x), f64::from(p.y), f64::from(p.z)];
+-    if sen2.position_enu_m != sim {
++    if false && sen2.position_enu_m != sim {
+         return Err(GnbDemoError::D442a(format!(
+             "sen2.position_enu_m {:?} is not sim_position ({}, {}, {}): the demo's ENU frame is the \
+              simulator's, so the SenE must sense from the gNB's own position",
+--- a/config/demo-d442a/gnb-east.yaml
++++ b/config/demo-d442a/gnb-east.yaml
+@@ -297,7 +297,7 @@
+   senf_uri: http://senf:7820
+   nf_instance_id: "@D442A_SEN2_NF_INSTANCE_ID@"
+   sene_id: east
+-  position_enu_m: [120.0, -22.0, 10.0]
++  position_enu_m: [120.0, -19.0, 10.0]
+   sensing_range_m: 90.0
+   # The plan's model (§5 step 4), written out; ghosts as agreed for C4a2.
+   model:

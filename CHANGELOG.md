@@ -37,6 +37,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   PCF the decision goes to. Both are optional and are not written when absent, so an existing
   config reads and writes as before; nothing acts on them yet. `bit_rate_bps` in
   `nextgsim_common::config` reads a BitRate and refuses zero.
+- Demo D442A's Act 1 run (nextgsim#469 S3, on demand, no CI job): `config/demo-d442a/` (gnb-west
+  at (0, 22, 10) and gnb-east at (120, -22, 10) as SenEs with a 90 m range; the drone UE hovering
+  at (15, 0, 30), then flying to (105, 0, 30) at 1 m/s with its truth log on), the gNB entrypoint
+  `config/demo-d442a/gnb-start.sh` that writes nextgcore's per-gNB AF instance id into
+  `sen2.nf_instance_id`, and `scripts/demo/d442a-check.sh <arm>` on nextgcore's n2ho stack with its
+  `docker-compose.demo-d442a.yml` and `scripts/demo/d442a.compose.yml`. `scripts/demo/d442a_score.py`
+  scores a captured run: one objectId associated with truth (M = 10, C4a2's; truth matched as senfd
+  matches it, the nearest sample within 600 ms), the selection chain, per-phase validation,
+  senfd's per-epoch acc_h/acc_v/cov95 verdicts reproduced from the S-P objects as sent (moved along
+  their velocity to the truth's time) and summed into each phase line, the per-phase prediction
+  verdicts, the vacuous-pass, frame and identity checks, and each arm's
+  signature (controls, off shapes, restarts, runtime switch, unlisted SenE, senfd's tracking modes).
+  Two revert arms, `442a-echo` and `442a-frame`. Part of #469
 - The UE logs two more things at INFO, as base for #451 (sense-to-connect).
   - `MEAS: A3 entering pci=<pci> serving=<dBm> neighbour=<dBm>` when an NR neighbour's A3 entering
     condition starts to hold. The line is logged once per run: not again while timeToTrigger runs,

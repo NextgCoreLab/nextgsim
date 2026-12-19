@@ -358,7 +358,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck -x scripts/demo/*.sh
+        run: shellcheck -x scripts/demo/*.sh config/demo-d442a/*.sh
       - name: Checkout nextgcore (pinned)
         uses: actions/checkout@v4
         with:
