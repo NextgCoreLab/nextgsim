@@ -126,6 +126,17 @@ class Capture:
         # The validation-epoch lines: (k -> dict of overrides), and k to drop.
         self.epoch_edit = {}
         self.epoch_drop = set()
+        # The phase lines are the sums of the epoch lines (C5b2c); a test
+        # overrides a field with phase_edit {phase: {field: value}}.
+        self.phase_edit = {}
+        # The prediction line per phase: (n, within, floor, verdict).
+        self.predictions = {"{west}": (24, 24, 19, "PASS"), "{west,east}": (46, 45, 41, "PASS"),
+                            "{east}": (20, 20, 15, "PASS")}
+        # "acc" (biased) or "cov" (overconfident): east's first 20 epochs are
+        # estimated off by 2.3 m with 6 m axes, or 0.36 m off with 0.25 m axes.
+        self.east_bad = None
+        # senf's demo off: no validation line of any kind.
+        self.no_validation = False
         self.build()
 
     def build(self):
@@ -148,9 +159,6 @@ class Capture:
         self.senf.append((T0 + 90_000, E + f"nextgcore_senfd: SENF selection active={{west,east}}->{{east}} obj={OID} reason=exit"))
         self.af.append((T0 + 30_000, f"AF: EVENT ENTERING obj={OID} sub=se-1"))
         self.af.append((T0 + 50_000, f"AF: EVENT LEAVING obj={OID} sub=se-1"))
-        for phase, n, t in (("{west}", 39, 43_400), ("{west,east}", 46, 90_000), ("{east}", 40, 130_000)):
-            self.senf.append((T0 + t, E + f"nextgcore_senfd: SENF validation phase={phase} n={n} acc_h={n}/{n} acc_v={n}/{n} cov95={n - 1}/{n} floor={n - 4} verdict=PASS"))
-        self.senf.append((T0 + 130_100, E + "nextgcore_senfd: SENF validation prediction n=46 within=45/46 floor=41 verdict=PASS"))
         for sene, nci, (e, n, u) in (("west", 16, (0, 22, 10)), ("east", 32, (120, -22, 10))):
             self.sen2.append({"arrivalMs": T0 - 19_000, "endpoint": "setup",
                               "request": {"seneId": sene, "nci": nci, "positionEnuM": {"e": e, "n": n, "u": u}},
@@ -161,24 +169,35 @@ class Capture:
             yield T0 + k * 1000, drone_at(k)
 
     def write(self, d):
+        epoch_lines = []
         for t, p in self.epochs():
             self.truth.append({"t_ms": t, "x": int(round(p[0])), "y": int(p[1]), "z": int(p[2])})
         for k, (t, p) in enumerate(self.epochs()):
             objs = []
             moving = 20 <= k < 110
             vel = {"h_speed": 3.6 if moving else 0.0, "bearing": 90 if moving else 0}
-            if k >= 4:
+            bad = self.east_bad if 90 <= k < 110 else None
+            if k >= 4 and bad == "acc":
+                objs.append(wire_object(OID, (p[0] + 2.3, p[1] - 0.2, p[2]), t, a=6.0, b=6.0, h=6.0, **vel))
+            elif k >= 4 and bad == "cov":
+                objs.append(wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t, a=0.25, b=0.25, **vel))
+            elif k >= 4:
                 objs.append(wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t, **vel))
             if self.ghost_epochs and 10 <= k < 10 + self.ghost_epochs:
                 objs.append(wire_object(8, (p[0] + 1.0, p[1], p[2]), t, **vel))
             if self.extra_track_epochs and 60 <= k < 60 + self.extra_track_epochs:
                 objs.append(wire_object(9, (p[0], p[1] + 1.5, p[2]), t, **vel))
-            if k not in self.epoch_drop:
+            if k not in self.epoch_drop and not self.no_validation:
                 line = {"sub": "sp-1", "phase": phase_at(k), "t": rfc3339(t), "drone": OID if k >= 4 else "-",
                         "truth_t": rfc3339(t) if k >= 4 else "-", "err_h": "0.361" if k >= 4 else "-",
                         "err_v": "0.000" if k >= 4 else "-", "acc_h": "1" if k >= 4 else "-",
                         "acc_v": "1" if k >= 4 else "-", "cov95": "1" if k >= 4 else "-"}
+                if bad == "acc":
+                    line.update({"err_h": "2.309", "acc_h": "0"})
+                elif bad == "cov":
+                    line["cov95"] = "0"
                 line.update(self.epoch_edit.get(k, {}))
+                epoch_lines.append(line)
                 self.senf.append((t + 40, E + "nextgcore_senfd: SENF validation-epoch " + " ".join(
                     f"{key}={line[key]}" for key in ("sub", "phase", "t", "drone", "truth_t", "err_h", "err_v",
                                                      "acc_h", "acc_v", "cov95"))))
@@ -198,6 +217,21 @@ class Capture:
                 self.sen2.append({"arrivalMs": t + 5, "endpoint": "reports",
                                   "request": {"seneId": sene, "seq": k, "tMs": t, "detections": dets},
                                   "response": {"state": "ACTIVE"}})
+        for phase, at in (("{west}", 43_400), ("{west,east}", 90_000), ("{east}", 130_500)):
+            if self.no_validation:
+                break
+            mine = [ln for ln in epoch_lines if ln["phase"] == phase and ln["acc_h"] != "-"]
+            v = {"n": len(mine)}
+            v.update({key: sum(1 for ln in mine if ln[key] == "1") for key in ("acc_h", "acc_v", "cov95")})
+            v["floor"] = v["n"] - 4
+            v["verdict"] = "PASS" if min(v["acc_h"], v["acc_v"], v["cov95"]) >= v["floor"] else "FAIL"
+            v.update(self.phase_edit.get(phase, {}))
+            self.senf.append((T0 + at, E + f"nextgcore_senfd: SENF validation phase={phase} n={v['n']} "
+                              f"acc_h={v['acc_h']}/{v['n']} acc_v={v['acc_v']}/{v['n']} "
+                              f"cov95={v['cov95']}/{v['n']} floor={v['floor']} verdict={v['verdict']}"))
+            n, w, fl, verdict = self.predictions[phase]
+            self.senf.append((T0 + at + 50, E + f"nextgcore_senfd: SENF validation-prediction phase={phase} "
+                              f"n={n} within={w}/{n} floor={fl} verdict={verdict}"))
         self.actions.append({"action": "assistance", "sub": "sp-1", "n": 10, "tMs": T0 + 2000})
         os.makedirs(os.path.join(d, "sen2"), exist_ok=True)
         for name, lines in (("senf", self.senf), ("gnb-west", self.west), ("gnb-east", self.east),
@@ -251,7 +285,7 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual((rc, got["verdict"]), (0, "PASS"), got)
         self.assertEqual(got["facts"]["associated"], [OID])
         phases = text(os.path.join(self.d, "phases.txt"))
-        for part in ("phase {west} n=39", "late_dropped 0", "ghosts 0", "t_subscribe_minus_t_ue_start_ms -9000"):
+        for part in ("phase {west} n=40", "late_dropped 0", "ghosts 0", "t_subscribe_minus_t_ue_start_ms -9000"):
             self.assertIn(part, phases)
 
     def test_ghosts_below_m_are_counted_and_pass(self):
@@ -316,17 +350,16 @@ class ScoreTest(unittest.TestCase):
         self.assertFailsWith("selection chain: ->{east} obj=7 reason=exit seen 2 times")
 
     def test_a_validation_with_n_below_30_fails(self):
-        self.c.senf = [(ms, t.replace("phase={east} n=40", "phase={east} n=29")) for ms, t in self.c.senf]
+        self.c.epoch_drop = set(range(90, 102))
         self.assertFailsWith("validation {east}: n=29 < 30")
 
     def test_late_drops_are_named_as_the_cause(self):
-        self.c.senf = [(ms, t.replace("phase={east} n=40", "phase={east} n=29")) for ms, t in self.c.senf]
+        self.c.epoch_drop = set(range(90, 102))
         self.c.metrics = "senf_sen2_late_dropped_total 12\n"
         self.assertFailsWith("validation {east}: n=29 < 30 (late drops 12)")
 
     def test_a_failed_phase_is_named(self):
-        self.c.senf = [(ms, t.replace("{east} n=40 acc_h=40/40", "{east} n=40 acc_h=20/40").replace(
-            "floor=36 verdict=PASS", "floor=36 verdict=FAIL")) for ms, t in self.c.senf]
+        self.c.east_bad = "acc"
         self.assertFailsWith("validation {east}: FAIL")
 
     def test_an_identity_in_the_capture_fails(self):
@@ -387,15 +420,9 @@ class ScoreTest(unittest.TestCase):
     # ---- the controls --------------------------------------------------------
 
     def _east_fail(self, acc=None, cov=None):
-        def edit(t):
-            if "phase={east}" not in t:
-                return t
-            if acc:
-                t = t.replace("acc_h=40/40", f"acc_h={acc}/40")
-            if cov:
-                t = t.replace("cov95=39/40", f"cov95={cov}/40")
-            return t.replace("verdict=PASS", "verdict=FAIL")
-        self.c.senf = [(ms, edit(t)) for ms, t in self.c.senf]
+        # East's first 20 epochs are off (acc) or overconfident (cov), so its
+        # phase line FAILs with 21 of 41 hits against a floor of 37.
+        self.c.east_bad = "acc" if acc else "cov"
 
     def test_biased_needs_an_acc_failure_in_east(self):
         self._east_fail(acc=20)
@@ -436,10 +463,10 @@ class ScoreTest(unittest.TestCase):
         self.assertFailsWith("runtime-switch: east's median range error", arm="runtime-switch")
 
     def test_hold_needs_a_prediction_failure(self):
-        self.assertFailsWith("validation prediction: PASS, expected FAIL", arm="hold")
+        self.assertFailsWith("validation prediction: {west} PASS, {west,east} PASS, {east} PASS, expected a FAIL",
+                             arm="hold")
         self.c = Capture()
-        self.c.senf = [(ms, t.replace("prediction n=46 within=45/46 floor=41 verdict=PASS",
-                                      "prediction n=46 within=12/46 floor=41 verdict=FAIL")) for ms, t in self.c.senf]
+        self.c.predictions["{west,east}"] = (46, 12, 41, "FAIL")
         self.c.senf.append((T0 - 29_000, W + "nextgcore_senfd: Tracking: mode Hold (a demo arm, not the story)"))
         rc, got = self.run_arm("hold")
         self.assertEqual(rc, 0, got)
@@ -492,6 +519,7 @@ class ScoreTest(unittest.TestCase):
             c.no_capture = True
             c.sen2 = []
             c.senf = [x for x in c.senf if "SENF validation" not in x[1]]
+            c.no_validation = True
         orig = c.write
 
         def write(d):
@@ -599,7 +627,9 @@ class ScoreTest(unittest.TestCase):
     def test_off_senf_with_a_validation_or_demo_line_fails(self):
         for line in ("nextgcore_senfd: SENF validation phase={west} n=39 acc_h=39/39 acc_v=39/39 "
                      "cov95=38/39 floor=35 verdict=PASS",
-                     "nextgcore_senfd: SENF validation prediction n=46 within=45/46 floor=41 verdict=PASS",
+                     "nextgcore_senfd: SENF validation-prediction phase={west} n=24 within=24/24 floor=19 verdict=PASS",
+                     f"nextgcore_senfd: SENF validation-epoch sub=sp-1 phase={{west}} t={rfc3339(T0 + 50_000)} "
+                     f"drone=- truth_t=- err_h=- err_v=- acc_h=- acc_v=- cov95=-",
                      "nextgcore_senfd: [demo:d442a-senf-tracking] mode honest",
                      "nextgcore_demo: DEMO MODE ACTIVE: d442a-senf-tracking=honest"):
             with self.subTest(line=line):
@@ -671,8 +701,7 @@ class ScoreTest(unittest.TestCase):
     def test_a_searching_selection_and_an_unknown_verdict_are_read(self):
         m = s.SELECTION.search("SENF selection active={east}->searching obj=- reason=track-lost")
         self.assertEqual((m.group(1), m.group(2), m.group(3)), ("{east}", "searching", "-"))
-        self.c.senf = [(ms, t.replace("phase={east} n=40", "phase={east} n=40").replace(
-            "floor=36 verdict=PASS", "floor=36 verdict=UNKNOWN")) for ms, t in self.c.senf]
+        self.c.phase_edit["{east}"] = {"verdict": "UNKNOWN"}
         self.assertFailsWith("validation {east}: UNKNOWN")
 
     # ---- the per-epoch check against senfd (2026-12-18) -----------------------
@@ -705,6 +734,44 @@ class ScoreTest(unittest.TestCase):
         for k in (60, 61):
             self.c.epoch_edit[k] = {"truth_t": rfc3339(T0 + k * 1000 - 1000)}
         self.assertFailsWith("validation-epoch: unpaired epochs {west,east} 2 > 1")
+
+    def test_a_phase_line_that_is_not_the_sum_of_its_epoch_lines_fails(self):
+        self.c.phase_edit["{west}"] = {"n": 39, "acc_h": 39}
+        self.assertFailsWith("validation: phase line and epoch lines disagree: {west} says n=39 acc_h=39 "
+                             "acc_v=40 cov95=40, its epoch lines n=40 acc_h=40 acc_v=40 cov95=40")
+        self.c = Capture()
+        self.c.epoch_edit[50] = {"acc_v": "0"}
+        self.c.phase_edit["{west,east}"] = {"acc_v": 46}
+        self.assertFailsWith("{west,east} says n=46 acc_h=46 acc_v=46 cov95=46, its epoch lines n=46 "
+                             "acc_h=46 acc_v=45 cov95=46")
+
+    # ---- the prediction lines (C5b2c's final grammar) -------------------------
+
+    def test_the_prediction_line_is_read_per_phase(self):
+        m = s.PREDICTION.search("nextgcore_senfd: SENF validation-prediction phase={west,east} n=46 "
+                                "within=45/46 floor=41 verdict=UNKNOWN")
+        self.assertEqual((m.group(1), m.group(2), m.group(3), m.group(5), m.group(6)),
+                         ("{west,east}", "46", "45", "41", "UNKNOWN"))
+        self.assertIsNone(s.PREDICTION.search("SENF validation prediction n=46 within=45/46 floor=41 verdict=PASS"))
+        for line in ("SENF validation-prediction phase={east} n=1 within=1/1 floor=0 verdict=PASS",
+                     "SENF validation-epoch sub=sp-1 phase={east} t=x drone=- truth_t=-",
+                     "SENF validation phase={east} n=1"):
+            self.assertIsNotNone(s.SENF_VALIDATION.search(line), line)
+
+    def test_the_story_needs_no_prediction_fail_and_a_pass(self):
+        self.c.predictions["{east}"] = (20, 3, 15, "FAIL")
+        self.assertFailsWith("validation prediction: {west} PASS, {west,east} PASS, {east} FAIL, "
+                             "expected no FAIL and a PASS")
+        self.c = Capture()
+        for ph in self.c.predictions:
+            self.c.predictions[ph] = (0, 0, 0, "UNKNOWN")
+        self.assertFailsWith("validation prediction: {west} UNKNOWN, {west,east} UNKNOWN, {east} UNKNOWN, "
+                             "expected no FAIL and a PASS")
+        self.c = Capture()
+        self.c.predictions["{west}"] = (3, 3, 0, "UNKNOWN")
+        rc, got = self.run_arm()
+        self.assertEqual(rc, 0, got)
+        self.assertEqual(got["facts"]["prediction"], "{west} UNKNOWN, {west,east} PASS, {east} PASS")
 
     # ---- the truth rule and the alignment (the C5b2c golden rows) -------------
 
@@ -744,7 +811,7 @@ class ScoreTest(unittest.TestCase):
         kw.update(over)
         return s.decode_object(wire_object("1", (10.0, 20.0, 30.0), T0, **kw))
 
-    def test_builder_pcc_golden_rows(self):
+    def test_the_golden_rows_g1_to_g8(self):
         for row, (over, dtm, truth, eh, ev, grown, q, ah, av, cov) in self.GOLDEN.items():
             with self.subTest(row=row):
                 obj = self._golden_object(over)
@@ -759,6 +826,26 @@ class ScoreTest(unittest.TestCase):
                 for k, want in zip(("a", "b", "h"), grown):
                     self.assertAlmostEqual(got[k], want, delta=1e-9)
                 self.assertEqual((got["acc_h"], got["acc_v"], got["cov95"]), (ah, av, cov))
+
+    def test_the_geodetic_golden_row_g9(self):
+        # C5b2c's G9 (specs/evidence-469-c5b2c/golden_g9.py): a wire object
+        # about the demo's origin, decoded from its own lat/lon/alt.
+        o = wire_object("1", (0.0, 0.0, 0.0), T0, a=1.8, b=0.9, theta=80, h=2.5, h_speed=3.6, bearing=90,
+                        v_speed=0.72, v_dir="DOWNWARD", s_mps=0.3)
+        o["location"]["point"] = {"lat": 37.56646305866772, "lon": 126.97839842700748}
+        o["location"]["altitude"] = 30.000098331831396
+        obj = s.decode_object(o)
+        for got, want in zip(obj["p"], (35.2, -4.1, 30.0)):
+            self.assertAlmostEqual(got, want, delta=2e-9)
+        got = s.align_check(obj, T0 + 600, (36.0, -3.9, 29.5))
+        self.assertAlmostEqual(got["err_h"], 0.28284271415025114, delta=1e-9)
+        self.assertAlmostEqual(got["err_v"], 0.3799999994969987, delta=1e-9)
+        self.assertEqual((got["acc_h"], got["acc_v"], got["cov95"]), (True, True, True))
+        # The test's own inverse lands on the same point.
+        lat, lon, alt = enu_to_geo((35.2, -4.1, 30.0))
+        self.assertAlmostEqual(lat, 37.56646305866772, delta=1e-12)
+        self.assertAlmostEqual(lon, 126.97839842700748, delta=1e-12)
+        self.assertAlmostEqual(alt, 30.000098331831396, delta=1e-6)
 
     def test_g2_without_the_alignment_is_out(self):
         obj = self._golden_object({})

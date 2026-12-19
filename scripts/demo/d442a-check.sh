@@ -9,7 +9,8 @@
 # ARM, each with its positive signature (d442a_score.py names every failure):
 #   story             one truth-associated objectId ($OID), the selection chain
 #                     {west} -> {west,east} -> {east} once each, validation PASS
-#                     with n >= 30 per phase and the prediction PASS, S-P notifies
+#                     with n >= 30 per phase and its sums matching the epoch
+#                     lines, a prediction PASS and none FAIL, S-P notifies
 #                     with $OID >= E - 5, one ENTERING and one LEAVING, east's
 #                     ACTIVATE before its first report, no UE identity in senf's
 #                     log, the SEN2 capture or the Nsenf bodies.

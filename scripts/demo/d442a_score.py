@@ -43,11 +43,12 @@ its ellipse and altitude uncertainty grown by velocityAccuracyMps x |dt|,
 and judged for acc_h, acc_v and cov95. On every epoch senfd and the scorer
 both matched to one truth sample, the three verdicts must equal senfd's
 `SENF validation-epoch` line; per phase, at most one epoch may be matched by
-one side only.
+one side only. Each phase line's n and hits must be the sums of its epoch
+lines.
 
 **Provisional strings.** senfd's selection line is C5b2a's (NextgCoreLab/
-nextgcore#2502); the validation, validation-epoch and prediction lines are
-C5b2c's (before its PR); the Tracking WARN is C4b3's (#2509);
+nextgcore#2502); the validation, validation-epoch and validation-prediction
+lines are C5b2c's final grammar (before its PR); the Tracking WARN is C4b3's (#2509);
 the "no track state" line is the plan's text (specs/demo-plans/
 469-sensing-story.md §7-§8). Each is one constant below and is re-verified
 against the merged senfd before the demo's first run. objects_of() also reads
@@ -126,8 +127,16 @@ VALIDATION_EPOCH = re.compile(
 )
 # C4b3 (#2509): exactly one at senfd's start-up in a tracking arm.
 TRACKING_MODE = re.compile(r"Tracking: mode (PerSene|Hold|OneOfOne) \(a demo arm, not the story\)")
-PREDICTION = re.compile(r"SENF validation prediction\b.*\bverdict=(PASS|FAIL)")
-SENF_VALIDATION = re.compile(r"SENF validation ")
+# C5b2c (final grammar, 2026-12-19): one line per phase, verdict last; it
+# counts the drone's 5 s predictions made at >= 0.5 m/s, each scored after the
+# same velocity shift (3-D error <= 3 m). The predictions are not on the S-P
+# wire, so the scorer reads the verdicts and does not re-score them.
+PREDICTION = re.compile(
+    r"SENF validation-prediction phase=" + STATE + r" n=(\d+) within=(\d+)/(\d+) floor=(\d+) "
+    r"verdict=(PASS|FAIL|UNKNOWN)"
+)
+# Any of senfd's validation lines: per phase, per epoch or the prediction.
+SENF_VALIDATION = re.compile(r"SENF validation[ -]")
 NO_TRACK_STATE = re.compile(r"SENF started with no track state")
 GNB_SETUP = re.compile(r"SEN2 setup sene=(\S+) state=(\S+)")
 GNB_SETUP_FAILED = re.compile(r"SEN2 setup failed sene=(\S+): (.*)")
@@ -732,6 +741,7 @@ def check_epochs(run, s):
                 disagree.append(f"{k} at t={ln['t']} obj={ln['drone']}: scorer {int(got[k])}, "
                                 f"senf {'-' if ln[k] is None else int(ln[k])}")
     s.facts["epochs"] = counts
+    check_phase_sums(run, s, lines)
     s.check(not disagree, f"validation-epoch: senfd's per-epoch verdicts reproduced "
                           f"({sum(c['reported'] for c in counts.values())} lines)",
             "validation-epoch: scorer and senf disagree: " + "; ".join(disagree[:3])
@@ -755,12 +765,38 @@ def check_tracking_mode(run, s, want):
 
 
 def check_prediction(run, s, want):
-    p = first(run.senf, PREDICTION)
-    if p is None:
-        s.fail("validation prediction: no line")
+    """senfd's per-phase prediction verdicts. want "PASS": no phase FAILs and
+    at least one PASSes (a phase without enough >= 0.5 m/s predictions, such
+    as the hover, may be UNKNOWN). want "FAIL": at least one phase FAILs."""
+    lines = [(m.group(1), m.group(6)) for _, m in every(run.senf, PREDICTION)]
+    if not lines:
+        s.fail("validation prediction: no SENF validation-prediction line")
+        return
+    verdicts = [v for _, v in lines]
+    desc = ", ".join(f"{ph} {v}" for ph, v in lines)
+    s.facts["prediction"] = desc
+    if want == "PASS":
+        s.check("FAIL" not in verdicts and "PASS" in verdicts, f"validation prediction: PASS ({desc})",
+                f"validation prediction: {desc}, expected no FAIL and a PASS")
     else:
-        s.check(p[1].group(1) == want, f"validation prediction: {want}",
-                f"validation prediction: {p[1].group(1)}, expected {want}")
+        s.check("FAIL" in verdicts, f"validation prediction: a FAIL ({desc})",
+                f"validation prediction: {desc}, expected a FAIL")
+
+
+def check_phase_sums(run, s, lines):
+    """C5b2c: a phase line's n and hits are the sums of that phase's epoch
+    lines, n counting the lines with values and each hit count their 1s."""
+    bad = []
+    for phase, v in validations(run).items():
+        mine = [ln for ln in lines if ln["phase"] == phase and ln["acc_h"] is not None]
+        sums = {"n": len(mine)}
+        sums.update({k: sum(1 for ln in mine if ln[k]) for k in ("acc_h", "acc_v", "cov95")})
+        if any(v[k] != sums[k] for k in sums):
+            bad.append(f"{phase} says n={v['n']} acc_h={v['acc_h']} acc_v={v['acc_v']} cov95={v['cov95']}, "
+                       f"its epoch lines n={sums['n']} acc_h={sums['acc_h']} acc_v={sums['acc_v']} "
+                       f"cov95={sums['cov95']}")
+    s.check(not bad, "validation: each phase line is the sum of its epoch lines",
+            "validation: phase line and epoch lines disagree: " + "; ".join(bad))
 
 
 def check_vacuous(run, s, oid):

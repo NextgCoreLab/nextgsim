@@ -46,7 +46,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   scores a captured run: one objectId associated with truth (M = 10, C4a2's; truth matched as senfd
   matches it, the nearest sample within 600 ms), the selection chain, per-phase validation,
   senfd's per-epoch acc_h/acc_v/cov95 verdicts reproduced from the S-P objects as sent (moved along
-  their velocity to the truth's time), the vacuous-pass, frame and identity checks, and each arm's
+  their velocity to the truth's time) and summed into each phase line, the per-phase prediction
+  verdicts, the vacuous-pass, frame and identity checks, and each arm's
   signature (controls, off shapes, restarts, runtime switch, unlisted SenE, senfd's tracking modes).
   Two revert arms, `442a-echo` and `442a-frame`. Part of #469
 - The UE logs two more things at INFO, as base for #451 (sense-to-connect).
