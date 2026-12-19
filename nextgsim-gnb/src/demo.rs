@@ -1397,6 +1397,63 @@ mod tests {
         fails(c, "notif_uri is empty");
     }
 
+    /// #484 S484-3: config/demo-agent-mbr/gnb.yaml passes D446B's startup
+    /// check in both modes, and is config/gnb-n2ho-target.yaml with only the
+    /// demo's keys changed; its flow description ends at the address the POST
+    /// names. ue.yaml is D446A's UE below its own header, so the UE camps on
+    /// this gNB (gnb-east) as D446A's does.
+    #[test]
+    fn the_shipped_d446b_configs_pass_the_check_and_change_only_the_demo_keys() {
+        use nextgsim_common::config::GnbConfig;
+        use serde_yaml::Value;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../config");
+        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).expect(f);
+        let text = read("demo-agent-mbr/gnb.yaml");
+        let config: GnbConfig = serde_yaml::from_str(&text).expect("gnb.yaml");
+        for mode in ["arbitrated", "no-agents"] {
+            let line = d446b_check_config(&config, Some(mode)).unwrap().unwrap();
+            assert!(
+                line.starts_with(&format!(
+                    "agent MBR mode={mode}: fair-1 (fair-share, priority 8, marBwDl 1 Mbps) vs \
+                     premium-1 (premium-qos, priority 5, marBwDl 100 Mbps) on \
+                     QosFlow:ue:10.45.0.2/dl; PCF http://172.23.0.13:7777;"
+                )),
+                "{line}"
+            );
+        }
+        let pa = config.policy_authorization.as_ref().unwrap();
+        assert!(
+            pa.flow_description
+                .ends_with(&format!(" to {}", pa.ue_ipv4)),
+            "{}",
+            pa.flow_description
+        );
+        let mut demo: Value = serde_yaml::from_str(&text).unwrap();
+        let mut base: Value = serde_yaml::from_str(&read("gnb-n2ho-target.yaml")).unwrap();
+        assert_eq!(
+            demo["demo"]["d446b-agent-mbr"]["mode"],
+            Value::from("arbitrated")
+        );
+        for key in ["agent_enabled", "agents", "policy_authorization", "demo"] {
+            demo.as_mapping_mut().unwrap().remove(key);
+            base.as_mapping_mut().unwrap().remove(key);
+        }
+        assert_eq!(
+            demo, base,
+            "gnb.yaml differs from its base beyond the demo's keys"
+        );
+        let body = |t: String| {
+            t[t.find("\n#\n# UE of the N2-handover scenario")
+                .expect("base header")..]
+                .to_string()
+        };
+        assert_eq!(
+            body(read("demo-agent-mbr/ue.yaml")),
+            body(read("demo-agent-energy/ue.yaml")),
+            "ue.yaml is D446A's UE"
+        );
+    }
+
     /// A default build knows no demo, so a `demo.<key>` block cannot switch
     /// anything on: it fails startup instead.
     #[cfg(not(any(

@@ -1,0 +1,33 @@
+--- a/nextgsim-gnb/src/agent/task.rs
++++ b/nextgsim-gnb/src/agent/task.rs
+@@ -146,28 +146,8 @@ impl AgentTask {
+         let Some(post) = d.on_tick(&mut self.coordinator, now, served, mode.as_deref()) else {
+             return;
+         };
+-        let client = self.d446b_client.clone();
+-        let tx = self.agent_tx.clone();
+-        tokio::spawn(async move {
+-            let res = client.post_json(&post.uri, &post.body, None).await;
+-            let (success, signalled, detail) =
+-                super::d446b::PostOutcome::from_response(&res).actuation();
+-            let msg = AgentMessage::ActuationResult {
+-                intent_id: post.intent_id,
+-                ue_id: -1,
+-                success,
+-                signalled,
+-                detail,
+-            };
+-            match tx {
+-                Some(tx) => {
+-                    if let Err(e) = tx.send(msg).await {
+-                        warn!("Agent: D446B POST result not delivered: {e}");
+-                    }
+-                }
+-                None => warn!("Agent: D446B POST result has no Agent task to go to"),
+-            }
+-        });
++        // 446b-post revert: the decision is never sent to the PCF.
++        let _ = (post, self.d446b_client.clone(), self.agent_tx.clone());
+     }
+ 
+     /// Overrides where D446A's mode is read (tests).
