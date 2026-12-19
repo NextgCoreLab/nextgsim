@@ -365,7 +365,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck -x scripts/demo/*.sh config/demo-d442a/*.sh
+        run: shellcheck -x scripts/demo/*.sh config/demo-d442a/*.sh docker/demo/*.sh
       - name: Checkout nextgcore (pinned)
         uses: actions/checkout@v4
         with:
@@ -1082,6 +1082,17 @@ jobs:
           fi
           echo "All expected images present (nr-gnb, nr-ue, lte-enb, lte-ue)."
           docker images | grep nextgsim
+
+      # #484: demo D446B's UE image, the stock UE image above plus a pinned
+      # iperf3 (docker/demo/Dockerfile.ue-iperf). Demo-only: release-images.json
+      # excludes it and nothing pushes it. The helper refuses a base that is not
+      # local, proves the base's layers were reused, and checks iperf3's version
+      # against the Dockerfile's pin. Nightly, not per PR: it needs the release
+      # nr-ue this job builds, and when Debian supersedes the pinned iperf3
+      # version, one nightly fails with apt's "Version ... was not found" (bump
+      # IPERF3_VERSION) rather than every PR.
+      - name: Build the demo-only UE iperf image (D446B, not published)
+        run: docker/demo/build-ue-iperf.sh nextgsim/nr-ue:latest nextgsim-ue-iperf:ci
 
   # ====================================================================
   # #206: the INTEROP nightly. Does THIS repo's HEAD still register a UE

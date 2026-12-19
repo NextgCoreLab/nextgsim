@@ -106,6 +106,14 @@
       "local_names": [
         "nextgsim/nr-semantic-demo"
       ]
+    },
+    {
+      "path": "docker/demo/Dockerfile.ue-iperf",
+      "image": "nextgsim-ue-iperf",
+      "reason": "demo-only: the UE image of demo D446B (#484), the stock UE image plus a pinned iperf3, run as the UE and as the iperf3 downlink sender in the UPF's network namespace; built from a local UE image by docker/demo/build-ue-iperf.sh, never published",
+      "local_names": [
+        "nextgsim-ue-iperf"
+      ]
     }
   ]
 }
