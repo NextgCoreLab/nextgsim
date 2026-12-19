@@ -127,6 +127,13 @@ pub struct RlsTask {
     off_air: bool,
     /// Heartbeats dropped while off the air.
     off_air_dropped: u64,
+    /// Demo D442A's state (nextgsim#469): while it is active, each
+    /// acknowledged heartbeat sends the ISAC task an identity-free Echo.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    d442a_demo: Option<&'static nextgsim_demo::DemoRuntime>,
+    /// Demo D442A: Echoes the ISAC task's full queue turned away.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    echo_dropped: u64,
     /// When an Agent drop was last logged, for rate limiting.
     agent_drop_logged_at: Option<Instant>,
     /// The MAC grant ceiling in force for one UE, in octets, for those UEs whose
@@ -230,6 +237,10 @@ impl RlsTask {
             agent_dropped: 0,
             off_air: false,
             off_air_dropped: 0,
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            d442a_demo: nextgsim_demo::installed(),
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            echo_dropped: 0,
             agent_drop_logged_at: None,
             ue_grant_ceiling: HashMap::new(),
             ue_alias: HashMap::new(),
@@ -270,6 +281,10 @@ impl RlsTask {
             agent_dropped: 0,
             off_air: false,
             off_air_dropped: 0,
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            d442a_demo: nextgsim_demo::installed(),
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            echo_dropped: 0,
             agent_drop_logged_at: None,
             ue_grant_ceiling: HashMap::new(),
             ue_alias: HashMap::new(),
@@ -721,9 +736,43 @@ impl RlsTask {
 
         // Send heartbeat acknowledgment
         if let Some(ack) = ack {
+            // Demo D442A (#469): where and when, not who.
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            self.offer_echo(&heartbeat.sim_pos);
             self.forward_measurement_to_nwdaf(sti, &ack, heartbeat)
                 .await;
             self.send_heartbeat_ack(source, &ack).await;
+        }
+    }
+
+    /// Demo D442A (nextgsim#469 S2b): while the demo is active, give the ISAC
+    /// task an Echo of the position `sim_pos` an acknowledged heartbeat
+    /// carried, for the SEN2 scene. It is built from the position and the
+    /// clock alone, so it carries no STI, UE id or address, and it is offered
+    /// with `try_send`: a full ISAC queue drops it (counted, DEBUG) and the
+    /// RLS loop never waits on sensing.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    fn offer_echo(&mut self, sim_pos: &SimCoord) {
+        if !crate::demo::d442a_active_in(self.d442a_demo) {
+            return;
+        }
+        let Some(sixg) = &self.task_base.sixg else {
+            return;
+        };
+        let msg = crate::tasks::IsacMessage::Echo {
+            t_ms: crate::sene::unix_ms(),
+            sim_pos: (
+                f64::from(sim_pos.x),
+                f64::from(sim_pos.y),
+                f64::from(sim_pos.z),
+            ),
+        };
+        if sixg.isac_tx.try_send(msg).is_err() {
+            self.echo_dropped += 1;
+            debug!(
+                "[demo:d442a-senf-tracking] Echo dropped: the ISAC queue is full ({} so far)",
+                self.echo_dropped
+            );
         }
     }
 
@@ -2431,6 +2480,70 @@ mod tests {
             "off the air: no new UE detected"
         );
         assert_eq!(task.off_air_dropped, 2);
+    }
+
+    /// Demo D442A (nextgsim#469 S2b): an acknowledged heartbeat gives the
+    /// ISAC task an Echo of where the UE is and when, and nothing else, only
+    /// while the demo is active (both gates on): none with no demo state, with
+    /// the kill switch off, or off the air.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    #[tokio::test]
+    async fn an_acknowledged_heartbeat_echoes_only_while_d442a_is_active() {
+        use crate::tasks::IsacMessage;
+        let (mut task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut sixg = task_base.init_6g_tasks(32);
+        let mut task = RlsTask::new(task_base);
+        let hb = |sti| nextgsim_rls::RlsHeartbeat {
+            sti,
+            sim_pos: SimCoord::new(30, -40, 25),
+        };
+        let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
+
+        task.d442a_demo = None;
+        task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
+        task.d442a_demo = Some(crate::demo::d442a_test_runtime(false, "honest"));
+        task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
+        assert!(sixg.isac_rx.try_recv().is_err(), "demo off: no Echo");
+
+        task.d442a_demo = Some(crate::demo::d442a_test_runtime(true, "biased"));
+        let before = crate::sene::unix_ms();
+        task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
+        let after = crate::sene::unix_ms();
+        match sixg.isac_rx.try_recv() {
+            Ok(TaskMessage::Message(IsacMessage::Echo { t_ms, sim_pos })) => {
+                assert_eq!(sim_pos, (30.0, -40.0, 25.0));
+                assert!((before..=after).contains(&t_ms), "{t_ms}");
+            }
+            other => panic!("expected one Echo, got {other:?}"),
+        }
+        assert!(sixg.isac_rx.try_recv().is_err(), "one Echo per heartbeat");
+
+        task.off_air = true;
+        task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
+        assert!(sixg.isac_rx.try_recv().is_err(), "off the air: no Echo");
+    }
+
+    /// Demo D442A: a full ISAC queue drops the Echo and counts it; the
+    /// heartbeat is still answered (the RLS never waits on sensing).
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    #[tokio::test]
+    async fn a_full_isac_queue_drops_the_echo() {
+        let (mut task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let _sixg = task_base.init_6g_tasks(1);
+        let mut task = RlsTask::new(task_base);
+        task.d442a_demo = Some(crate::demo::d442a_test_runtime(true, "honest"));
+        let hb = nextgsim_rls::RlsHeartbeat {
+            sti: 0xA1,
+            sim_pos: SimCoord::new(1, 2, 3),
+        };
+        let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
+        for _ in 0..3 {
+            task.handle_heartbeat(0xA1, src, &hb).await;
+        }
+        assert_eq!(task.echo_dropped, 2);
+        assert_eq!(task.ue_addresses.len(), 1);
     }
 
     #[tokio::test]
