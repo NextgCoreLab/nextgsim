@@ -20,6 +20,7 @@ fn energy_rule() -> AgentRuleConfig {
             gnb_id: 2,
             agent: "lb-1".into(),
         }],
+        mar_bw_dl: None,
     }
 }
 
@@ -33,6 +34,7 @@ fn lb_rule() -> AgentRuleConfig {
         grace_s: 20,
         handback_hold_s: 60,
         peers: vec![],
+        mar_bw_dl: None,
     }
 }
 
@@ -402,4 +404,25 @@ fn a_persistently_unsignalled_ue_is_retried_a_bounded_number_of_times() {
         "{}",
         last.detail
     );
+}
+
+/// nextgsim#484 S484-1: D446A takes only its own kinds from the `agents:` list; a
+/// D446B `fair-share` or `premium-qos` entry is neither of its agents.
+#[test]
+fn d446a_ignores_the_d446b_agent_kinds() {
+    let d446b = |id: &str, kind| AgentRuleConfig {
+        id: id.into(),
+        kind,
+        mar_bw_dl: Some("1 Mbps".into()),
+        ..lb_rule()
+    };
+    let only_d446b = [
+        d446b("fair-1", AgentRuleKind::FairShare),
+        d446b("premium-1", AgentRuleKind::PremiumQos),
+    ];
+    assert!(D446a::from_config(&only_d446b, Audit::default()).is_none());
+    let mixed = [only_d446b[0].clone(), lb_rule(), only_d446b[1].clone()];
+    let d = D446a::from_config(&mixed, Audit::default()).unwrap();
+    let ids: Vec<String> = d.registrations().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["lb-1"]);
 }

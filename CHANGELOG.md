@@ -12,6 +12,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- gNB config for demo D446B (#484): the agent kinds `fair-share` and `premium-qos`, with the
+  downlink bit rate each asks for (`mar_bw_dl`, a TS 29.571 BitRate such as `"1 Mbps"`), and a
+  `policy_authorization:` block (`pcf_uri`, `ue_ipv4`, `flow_description`, `notif_uri`) naming the
+  PCF the decision goes to. Both are optional and are not written when absent, so an existing
+  config reads and writes as before; nothing acts on them yet. `bit_rate_bps` in
+  `nextgsim_common::config` reads a BitRate and refuses zero.
 - The UE logs two more things at INFO, as base for #451 (sense-to-connect).
   - `MEAS: A3 entering pci=<pci> serving=<dBm> neighbour=<dBm>` when an NR neighbour's A3 entering
     condition starts to hold. The line is logged once per run: not again while timeToTrigger runs,
