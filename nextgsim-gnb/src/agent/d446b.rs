@@ -21,9 +21,24 @@
 //! - **Retries.** Only when nothing can have taken effect: the PCF was not
 //!   reachable, or it answered 500 `PDU_SESSION_NOT_AVAILABLE` (the UE's session
 //!   is not bound yet, TS 29.514 §4.2.2.2). Then the same request goes again at
-//!   a later tick while a UE is served, [`MAX_POST_ATTEMPTS`] in all. A
-//!   timeout, another 5xx or a 2xx other than 201 may have taken effect: final,
-//!   `ActuationUnknown`. A 4xx is final, `ActuationFailed`.
+//!   the first tick at least [`RETRY_BACKOFF`] after the failure that finds a
+//!   UE served, [`MAX_POST_ATTEMPTS`] in all. A retry still pending when the
+//!   mode leaves `arbitrated` is cancelled (audited `Cancelled`) and never
+//!   fires, not even after a switch back. A timeout, another 5xx or a 2xx other
+//!   than 201 may have taken effect: final, `ActuationUnknown`. A 4xx is final,
+//!   `ActuationFailed`.
+//! - **A switch while a POST is out.** The POST completes; its result is
+//!   audited `ActuationLate` with the mode it arrived in, never as a success or
+//!   failure of a demo that is no longer arbitrating, and nothing follows it.
+//!
+//! **Stated limits.**
+//! - The UE is matched by "the cell serves a UE", not by `ue_ipv4`: the gNB
+//!   cannot see the NAS-assigned address. A session not yet bound at the PCF is
+//!   covered by pcfd's 500 `PDU_SESSION_NOT_AVAILABLE`, which is retried.
+//! - Nothing deletes the app session: not a switch to `no-agents`, and not a
+//!   gNB shutdown (no Npcf_PolicyAuthorization_Delete). It lives until the PDU
+//!   session is released; a second run against the same core creates a second
+//!   app session.
 //!
 //! Every step is audited in the agent demos' shared audit ([`super::audit`],
 //! `nr-cli <gnb> agent-audit [--json]`) with the `[demo:d446b-agent-mbr]`
@@ -41,6 +56,9 @@ use serde_json::{json, Value};
 use crate::demo::D446B_KEY;
 
 use super::audit::Audit;
+
+/// The least time between a failure that signalled nothing and its retry.
+pub const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The mode in which the agents run.
 pub const MODE_ARBITRATED: &str = "arbitrated";
@@ -208,6 +226,8 @@ pub struct D446b {
     attempts: u32,
     done: bool,
     seen_conflicts: usize,
+    retry_backoff: std::time::Duration,
+    retry_at: Option<std::time::Instant>,
 }
 
 impl D446b {
@@ -232,6 +252,8 @@ impl D446b {
             attempts: 0,
             done: false,
             seen_conflicts: 0,
+            retry_backoff: RETRY_BACKOFF,
+            retry_at: None,
         })
     }
 
@@ -261,16 +283,52 @@ impl D446b {
     pub fn on_tick(
         &mut self,
         coordinator: &mut AgentCoordinator,
+        now: std::time::Instant,
         served: bool,
         mode: Option<&str>,
     ) -> Option<Post> {
-        if mode != Some(MODE_ARBITRATED) || self.done || self.in_flight.is_some() || !served {
+        if mode != Some(MODE_ARBITRATED) {
+            self.cancel_retry(mode);
+            return None;
+        }
+        if self.done || self.in_flight.is_some() || !served {
+            return None;
+        }
+        if self.retry_at.is_some_and(|at| now < at) {
             return None;
         }
         if self.decision.is_none() {
             self.arbitrate(coordinator, false);
         }
         self.next_post()
+    }
+
+    /// Overrides [`RETRY_BACKOFF`] (tests).
+    #[cfg(test)]
+    pub fn set_retry_backoff(&mut self, backoff: std::time::Duration) {
+        self.retry_backoff = backoff;
+    }
+
+    /// A retry pending when the mode leaves `arbitrated` never fires.
+    fn cancel_retry(&mut self, mode: Option<&str>) {
+        if self.done || self.in_flight.is_some() || self.retry_at.is_none() {
+            return;
+        }
+        self.done = true;
+        self.retry_at = None;
+        let agent = self
+            .decision
+            .as_ref()
+            .map_or_else(|| "-".to_string(), |d| d.agent.clone());
+        self.record(
+            "Cancelled",
+            &agent,
+            format!(
+                "retry {}/{MAX_POST_ATTEMPTS} cancelled: mode {}",
+                self.attempts + 1,
+                mode.unwrap_or("off")
+            ),
+        );
     }
 
     /// The contest: both agents submit, in the configured order (premium
@@ -405,6 +463,7 @@ impl D446b {
 
     fn next_post(&mut self) -> Option<Post> {
         let d = self.decision.clone()?;
+        self.retry_at = None;
         self.attempts += 1;
         self.in_flight = Some(d.intent_id.clone());
         let uri = format!(
@@ -429,14 +488,18 @@ impl D446b {
         })
     }
 
-    /// Audits the outcome of this demo's POST `intent_id` (the caller checked
-    /// [`Self::owns`]). Returns `false`, auditing nothing, for any other intent.
+    /// Audits the outcome of this demo's POST `intent_id`, arriving at `now` in
+    /// demo `mode`. Returns `false`, auditing nothing, for any other intent.
+    /// A result arriving after the mode left `arbitrated` is late: audited as
+    /// such and final.
     pub fn on_actuation(
         &mut self,
         intent_id: &str,
         success: bool,
         signalled: bool,
         detail: &str,
+        now: std::time::Instant,
+        mode: Option<&str>,
     ) -> bool {
         if !self.owns(intent_id) {
             return false;
@@ -447,14 +510,36 @@ impl D446b {
             .as_ref()
             .map_or_else(|| "-".to_string(), |d| d.agent.clone());
         let n = self.attempts;
+        if mode != Some(MODE_ARBITRATED) {
+            self.done = true;
+            let mode = mode.unwrap_or("off");
+            nextgsim_demo::demo_log!(
+                warn,
+                D446B_KEY,
+                "late result for intent {intent_id} after the switch to mode {mode}: {detail}"
+            );
+            self.record(
+                "ActuationLate",
+                &agent,
+                format!(
+                    "intent {intent_id} attempt {n}/{MAX_POST_ATTEMPTS} answered in mode {mode}: \
+                     {detail}"
+                ),
+            );
+            return true;
+        }
         let (event, note) = if success {
             self.done = true;
             ("ActuationSucceeded", String::new())
         } else if !signalled {
             if n < MAX_POST_ATTEMPTS {
+                self.retry_at = Some(now + self.retry_backoff);
                 (
                     "ActuationFailed",
-                    "; not signalled, retried at a later tick".to_string(),
+                    format!(
+                        "; not signalled, retried in {} ms or later",
+                        self.retry_backoff.as_millis()
+                    ),
                 )
             } else {
                 self.done = true;

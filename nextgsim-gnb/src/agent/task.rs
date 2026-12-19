@@ -117,9 +117,13 @@ impl AgentTask {
         mut self,
         mode: fn() -> Option<String>,
         client: nextgsim_sbi_client::SbiClient,
+        retry_backoff: std::time::Duration,
     ) -> Self {
         self.d446b_mode = mode;
         self.d446b_client = std::sync::Arc::new(client);
+        if let Some(d) = self.d446b.as_mut() {
+            d.set_retry_backoff(retry_backoff);
+        }
         self
     }
 
@@ -138,7 +142,8 @@ impl AgentTask {
         let Some(d) = self.d446b.as_mut() else {
             return;
         };
-        let Some(post) = d.on_tick(&mut self.coordinator, served, mode.as_deref()) else {
+        let now = std::time::Instant::now();
+        let Some(post) = d.on_tick(&mut self.coordinator, now, served, mode.as_deref()) else {
             return;
         };
         let client = self.d446b_client.clone();
@@ -449,7 +454,15 @@ impl Task for AgentTask {
                             // other result is D446A's handover.
                             #[cfg(feature = "demo-d446b-agent-mbr")]
                             if let Some(d) = self.d446b.as_mut() {
-                                if d.on_actuation(&intent_id, success, signalled, &detail) {
+                                let mode = (self.d446b_mode)();
+                                if d.on_actuation(
+                                    &intent_id,
+                                    success,
+                                    signalled,
+                                    &detail,
+                                    std::time::Instant::now(),
+                                    mode.as_deref(),
+                                ) {
                                     continue;
                                 }
                             }

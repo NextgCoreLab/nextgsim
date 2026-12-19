@@ -18,8 +18,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   downlink flow. The agent coordinator keeps the higher priority (fair-share, 8 against 5:
   configured policy) and executes it once. Its `mar_bw_dl` becomes one Npcf_PolicyAuthorization
   Create to the configured PCF, as a trusted AF with the UE address from config. The POST is
-  retried, three attempts in all, only when nothing can have taken effect (no connection, or 500
-  `PDU_SESSION_NOT_AVAILABLE`); a timeout or another 5xx is final and audited `ActuationUnknown`.
+  retried, three attempts in all and at least 2 s apart, only when nothing can have taken effect
+  (no connection, or 500 `PDU_SESSION_NOT_AVAILABLE`); a timeout or another 5xx is final and
+  audited `ActuationUnknown`. Leaving `arbitrated` cancels a pending retry (`Cancelled`), and a
+  POST already out when it does is audited `ActuationLate`. Stated limits: the UE is matched by
+  "the cell serves a UE", not by its address, and nothing deletes the app session afterwards.
   Every step goes to the shared `agent-audit`, and an `ActuationResult` now goes to the demo that
   owns the intent, so D446A and D446B can run on one gNB. Startup fails, naming the field, when the
   demo is active without `agent_enabled`, both agents with an MBR above zero, or a usable

@@ -37,6 +37,14 @@ struct Pcf {
 
 impl Pcf {
     async fn start(reply: impl Fn(usize) -> Option<(u16, String)> + Send + Sync + 'static) -> Self {
+        Self::start_delayed(Duration::ZERO, reply).await
+    }
+
+    /// Answers each request `delay` after it arrived.
+    async fn start_delayed(
+        delay: Duration,
+        reply: impl Fn(usize) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(StdMutex::new(Vec::new()));
@@ -72,6 +80,7 @@ impl Pcf {
                                 });
                                 seen.len() - 1
                             };
+                            tokio::time::sleep(delay).await;
                             let Some((status, body)) = reply(n) else {
                                 // Accepted, never answered: hold the stream.
                                 std::future::pending::<()>().await;
@@ -174,7 +183,7 @@ async fn run(
         GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
     let rx = task_base.init_6g_tasks(DEFAULT_CHANNEL_CAPACITY).agent_rx;
     let tx = task_base.sixg.as_ref().unwrap().agent_tx.clone();
-    let mut task = AgentTask::new(task_base).with_d446b(mode, client(timeout));
+    let mut task = AgentTask::new(task_base).with_d446b(mode, client(timeout), Duration::ZERO);
     let handle = tokio::spawn(async move {
         task.run(rx).await;
         task
@@ -371,7 +380,11 @@ async fn a_runtime_switch_to_arbitrated_acts_at_the_next_tick() {
     let (mut task_base, ..) = GnbTaskBase::new(config(&pcf.base), DEFAULT_CHANNEL_CAPACITY);
     let rx = task_base.init_6g_tasks(DEFAULT_CHANNEL_CAPACITY).agent_rx;
     let tx = task_base.sixg.as_ref().unwrap().agent_tx.clone();
-    let mut task = AgentTask::new(task_base).with_d446b(switched, client(Duration::from_secs(5)));
+    let mut task = AgentTask::new(task_base).with_d446b(
+        switched,
+        client(Duration::from_secs(5)),
+        Duration::ZERO,
+    );
     let handle = tokio::spawn(async move {
         task.run(rx).await;
         task
@@ -388,6 +401,113 @@ async fn a_runtime_switch_to_arbitrated_acts_at_the_next_tick() {
     let task = handle.await.unwrap();
     assert_eq!(pcf.seen().len(), 1);
     assert_eq!(count(&task, "ActuationSucceeded"), 1);
+}
+
+/// Starts the Agent task on its own 6G channel with D446B in `mode` and a
+/// retry backoff of `backoff`; returns the sender and the running task.
+async fn start_task(
+    config: GnbConfig,
+    mode: fn() -> Option<String>,
+    backoff: Duration,
+) -> (
+    crate::tasks::TaskHandle<AgentMessage>,
+    tokio::task::JoinHandle<AgentTask>,
+) {
+    let (mut task_base, ..) = GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
+    let rx = task_base.init_6g_tasks(DEFAULT_CHANNEL_CAPACITY).agent_rx;
+    let tx = task_base.sixg.as_ref().unwrap().agent_tx.clone();
+    let mut task =
+        AgentTask::new(task_base).with_d446b(mode, client(Duration::from_secs(5)), backoff);
+    let handle = tokio::spawn(async move {
+        task.run(rx).await;
+        task
+    });
+    (tx, handle)
+}
+
+static AWAY_IN_BACKOFF: AtomicBool = AtomicBool::new(false);
+fn away_in_backoff() -> Option<String> {
+    if AWAY_IN_BACKOFF.load(Ordering::SeqCst) {
+        off()
+    } else {
+        arbitrated()
+    }
+}
+
+/// The mode leaves `arbitrated` (here the demo goes off) while a retry waits
+/// out its backoff: the retry is cancelled and no further POST goes out, not
+/// even after the mode comes back.
+#[tokio::test]
+async fn a_switch_off_during_the_backoff_sends_no_further_post() {
+    let pcf = Pcf::start(|_| {
+        Some((
+            500,
+            r#"{"status":500,"cause":"PDU_SESSION_NOT_AVAILABLE"}"#.into(),
+        ))
+    })
+    .await;
+    let (tx, handle) = start_task(
+        config(&pcf.base),
+        away_in_backoff,
+        Duration::from_millis(400),
+    )
+    .await;
+    tx.send(observation(&[1])).await.unwrap();
+    tokio::time::sleep(TICK).await;
+    assert_eq!(pcf.seen().len(), 1, "the first POST");
+    AWAY_IN_BACKOFF.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        tx.send(observation(&[1])).await.unwrap();
+        tokio::time::sleep(TICK).await;
+    }
+    AWAY_IN_BACKOFF.store(false, Ordering::SeqCst);
+    for _ in 0..4 {
+        tx.send(observation(&[1])).await.unwrap();
+        tokio::time::sleep(TICK).await;
+    }
+    tx.shutdown().await.unwrap();
+    let task = handle.await.unwrap();
+    assert_eq!(pcf.seen().len(), 1, "no retry after the switch");
+    let last = task.audit().last().cloned().unwrap();
+    assert_eq!(
+        (last.event.as_str(), last.detail.as_str()),
+        ("Cancelled", "retry 2/3 cancelled: mode off")
+    );
+}
+
+static AWAY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+fn away_in_flight() -> Option<String> {
+    if AWAY_IN_FLIGHT.load(Ordering::SeqCst) {
+        no_agents()
+    } else {
+        arbitrated()
+    }
+}
+
+/// The mode switches to `no-agents` while the POST is out: it completes, and
+/// its 201 is audited `ActuationLate`, not as the demo's success.
+#[tokio::test]
+async fn a_post_out_at_a_switch_completes_and_is_audited_late() {
+    let pcf = Pcf::start_delayed(Duration::from_millis(400), |_| Some((201, "{}".into()))).await;
+    let (tx, handle) = start_task(config(&pcf.base), away_in_flight, Duration::ZERO).await;
+    tx.send(observation(&[1])).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    AWAY_IN_FLIGHT.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    tx.send(observation(&[1])).await.unwrap();
+    tokio::time::sleep(TICK).await;
+    tx.shutdown().await.unwrap();
+    let task = handle.await.unwrap();
+    assert_eq!(pcf.seen().len(), 1);
+    assert_eq!(count(&task, "ActuationSucceeded"), 0);
+    let last = task.audit().last().cloned().unwrap();
+    assert_eq!(last.event, "ActuationLate");
+    assert!(
+        last.detail
+            .ends_with("answered in mode no-agents: 201 Created, appSessionId=42"),
+        "{}",
+        last.detail
+    );
 }
 
 /// D446A and D446B on one gNB share the audit, and each `ActuationResult`
@@ -409,7 +529,7 @@ async fn with_d446a_each_result_goes_to_its_owner() {
     let tx = task_base.sixg.as_ref().unwrap().agent_tx.clone();
     let mut task = AgentTask::new(task_base)
         .with_d446a_mode(load_balancing)
-        .with_d446b(arbitrated, client(Duration::from_secs(5)));
+        .with_d446b(arbitrated, client(Duration::from_secs(5)), Duration::ZERO);
     let handle = tokio::spawn(async move {
         task.run(rx).await;
         task

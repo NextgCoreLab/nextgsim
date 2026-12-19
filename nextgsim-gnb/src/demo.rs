@@ -647,7 +647,8 @@ pub fn d446b_check_config(
     Ok(Some(format!(
         "agent MBR mode={mode}: {} (fair-share, priority {}, marBwDl {}) vs {} (premium-qos, \
          priority {}, marBwDl {}) on QosFlow:ue:{}/dl; PCF {}; UE address from config; \
-         notifUri {} (not served)",
+         notifUri {} (not served); UE match by served-any, not by ue_ipv4; the app session is \
+         not deleted when the demo stops",
         fair.0,
         fair.1,
         fair.2,
@@ -890,7 +891,8 @@ mod tests {
             "agent MBR mode=arbitrated: fair-1 (fair-share, priority 8, marBwDl 1 Mbps) vs \
              premium-1 (premium-qos, priority 5, marBwDl 100 Mbps) on QosFlow:ue:10.45.0.2/dl; \
              PCF http://10.33.0.13:7777; UE address from config; notifUri \
-             http://10.33.0.20:9/af-notify (not served)"
+             http://10.33.0.20:9/af-notify (not served); UE match by served-any, not by ue_ipv4; \
+             the app session is not deleted when the demo stops"
         );
         let fails = |c: GnbConfig, want: &str| {
             let e = d446b_check_config(&c, Some("no-agents"))

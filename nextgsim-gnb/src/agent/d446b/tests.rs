@@ -1,7 +1,7 @@
 //! D446B's contest, request body, outcome classification and retry rules.
 
 use std::net::Ipv4Addr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nextgsim_agent::AgentCoordinator;
@@ -225,6 +225,8 @@ fn the_outcome_of_a_post_is_classified_by_what_may_have_taken_effect() {
     );
 }
 
+const ARB: Option<&str> = Some(MODE_ARBITRATED);
+
 /// Nothing happens, and no agent is registered, unless the demo is active in
 /// `arbitrated` and a UE is served; then one POST, and none while it is in
 /// flight.
@@ -232,13 +234,10 @@ fn the_outcome_of_a_post_is_classified_by_what_may_have_taken_effect() {
 fn only_an_arbitrated_tick_with_a_served_ue_posts_and_one_at_a_time() {
     let (mut d, audit) = demo();
     let mut coord = AgentCoordinator::new();
-    assert_eq!(d.on_tick(&mut coord, true, None), None, "demo off");
-    assert_eq!(d.on_tick(&mut coord, true, Some("no-agents")), None);
-    assert_eq!(
-        d.on_tick(&mut coord, false, Some(MODE_ARBITRATED)),
-        None,
-        "no UE"
-    );
+    let t = Instant::now();
+    assert_eq!(d.on_tick(&mut coord, t, true, None), None, "demo off");
+    assert_eq!(d.on_tick(&mut coord, t, true, Some("no-agents")), None);
+    assert_eq!(d.on_tick(&mut coord, t, false, ARB), None, "no UE");
     assert_eq!(
         coord.agent_count(),
         0,
@@ -246,7 +245,7 @@ fn only_an_arbitrated_tick_with_a_served_ue_posts_and_one_at_a_time() {
     );
     assert!(audit.lock().unwrap().is_empty());
 
-    let post = d.on_tick(&mut coord, true, Some(MODE_ARBITRATED)).unwrap();
+    let post = d.on_tick(&mut coord, t, true, ARB).unwrap();
     assert_eq!(coord.agent_count(), 2);
     assert_eq!(
         post.uri,
@@ -255,20 +254,18 @@ fn only_an_arbitrated_tick_with_a_served_ue_posts_and_one_at_a_time() {
     assert_eq!(post.body, af_request_json(&pa("http://pcf:7777"), "1 Mbps"));
     assert_eq!(post.attempt, 1);
     assert!(d.owns(&post.intent_id));
-    assert_eq!(
-        d.on_tick(&mut coord, true, Some(MODE_ARBITRATED)),
-        None,
-        "in flight"
-    );
+    assert_eq!(d.on_tick(&mut coord, t, true, ARB), None, "in flight");
 }
 
-/// A POST that signalled nothing goes again at a later tick, the same
-/// request, [`MAX_POST_ATTEMPTS`] in all, and only while a UE is served.
+/// A POST that signalled nothing goes again, the same request, at the first
+/// tick at least [`RETRY_BACKOFF`] later that finds a UE served,
+/// [`MAX_POST_ATTEMPTS`] in all.
 #[test]
-fn an_unsignalled_failure_is_retried_up_to_three_attempts() {
+fn an_unsignalled_failure_is_retried_after_the_backoff_up_to_three_attempts() {
     let (mut d, audit) = demo();
     let mut coord = AgentCoordinator::new();
-    let first = d.on_tick(&mut coord, true, Some(MODE_ARBITRATED)).unwrap();
+    let mut t = Instant::now();
+    let first = d.on_tick(&mut coord, t, true, ARB).unwrap();
     let mut posts = vec![first.clone()];
     loop {
         let last = posts.last().unwrap().clone();
@@ -276,14 +273,19 @@ fn an_unsignalled_failure_is_retried_up_to_three_attempts() {
             &last.intent_id,
             false,
             false,
-            "500 PDU_SESSION_NOT_AVAILABLE"
+            "500 PDU_SESSION_NOT_AVAILABLE",
+            t,
+            ARB
         ));
+        let early = t + RETRY_BACKOFF - Duration::from_millis(1);
         assert_eq!(
-            d.on_tick(&mut coord, false, Some(MODE_ARBITRATED)),
+            d.on_tick(&mut coord, early, true, ARB),
             None,
-            "no UE"
+            "inside the backoff"
         );
-        match d.on_tick(&mut coord, true, Some(MODE_ARBITRATED)) {
+        t += RETRY_BACKOFF;
+        assert_eq!(d.on_tick(&mut coord, t, false, ARB), None, "no UE");
+        match d.on_tick(&mut coord, t, true, ARB) {
             Some(p) => posts.push(p),
             None => break,
         }
@@ -305,7 +307,7 @@ fn an_unsignalled_failure_is_retried_up_to_three_attempts() {
     assert_eq!(failed.len(), 3);
     assert!(
         failed[0].ends_with(
-            "attempt 1/3: 500 PDU_SESSION_NOT_AVAILABLE; not signalled, retried at a later tick"
+            "attempt 1/3: 500 PDU_SESSION_NOT_AVAILABLE; not signalled, retried in 2000 ms or later"
         ),
         "{}",
         failed[0]
@@ -317,6 +319,82 @@ fn an_unsignalled_failure_is_retried_up_to_three_attempts() {
         "{}",
         failed[2]
     );
+}
+
+/// A retry pending when the mode leaves `arbitrated` is cancelled, audited,
+/// and never fires, not even after a switch back.
+#[test]
+fn a_retry_pending_at_a_switch_away_never_fires() {
+    for away in [None, Some("no-agents")] {
+        let (mut d, audit) = demo();
+        let mut coord = AgentCoordinator::new();
+        let t = Instant::now();
+        let post = d.on_tick(&mut coord, t, true, ARB).unwrap();
+        assert!(d.on_actuation(&post.intent_id, false, false, "connect refused", t, ARB));
+        assert_eq!(d.on_tick(&mut coord, t + RETRY_BACKOFF, true, away), None);
+        assert_eq!(
+            d.on_tick(&mut coord, t + RETRY_BACKOFF * 2, true, ARB),
+            None,
+            "{away:?}"
+        );
+        assert!(d.is_done());
+        let last = audit.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            (last.event.as_str(), last.agent.as_str()),
+            ("Cancelled", "fair-1")
+        );
+        assert_eq!(
+            last.detail,
+            format!("retry 2/3 cancelled: mode {}", away.unwrap_or("off"))
+        );
+    }
+}
+
+/// A POST already out when the mode leaves `arbitrated` completes; its result
+/// is audited `ActuationLate`, never as the demo's success, and nothing
+/// follows it.
+#[test]
+fn a_result_after_a_switch_away_is_late_and_final() {
+    for (success, signalled, detail) in [
+        (true, true, "201 Created, appSessionId=42"),
+        (false, false, "500 PDU_SESSION_NOT_AVAILABLE"),
+    ] {
+        let (mut d, audit) = demo();
+        let mut coord = AgentCoordinator::new();
+        let t = Instant::now();
+        let post = d.on_tick(&mut coord, t, true, ARB).unwrap();
+        assert!(d.on_actuation(
+            &post.intent_id,
+            success,
+            signalled,
+            detail,
+            t,
+            Some("no-agents")
+        ));
+        let last = audit.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            (last.event.as_str(), last.agent.as_str()),
+            ("ActuationLate", "fair-1")
+        );
+        assert_eq!(
+            last.detail,
+            format!(
+                "intent {} attempt 1/3 answered in mode no-agents: {detail}",
+                post.intent_id
+            )
+        );
+        assert!(d.is_done());
+        assert_eq!(d.on_tick(&mut coord, t + RETRY_BACKOFF, true, ARB), None);
+        assert_eq!(
+            audit
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.event.starts_with("Actuation"))
+                .count(),
+            1
+        );
+    }
 }
 
 /// A 201 ends the demo; a final failure is `ActuationFailed` when refused and
@@ -335,10 +413,11 @@ fn a_final_outcome_is_audited_and_never_retried() {
     ] {
         let (mut d, audit) = demo();
         let mut coord = AgentCoordinator::new();
-        let post = d.on_tick(&mut coord, true, Some(MODE_ARBITRATED)).unwrap();
-        assert!(d.on_actuation(&post.intent_id, success, true, detail));
+        let t = Instant::now();
+        let post = d.on_tick(&mut coord, t, true, ARB).unwrap();
+        assert!(d.on_actuation(&post.intent_id, success, true, detail, t, ARB));
         assert_eq!(
-            d.on_tick(&mut coord, true, Some(MODE_ARBITRATED)),
+            d.on_tick(&mut coord, t + RETRY_BACKOFF, true, ARB),
             None,
             "{detail}"
         );
@@ -359,9 +438,17 @@ fn a_final_outcome_is_audited_and_never_retried() {
 fn a_result_for_another_intent_is_not_d446bs() {
     let (mut d, audit) = demo();
     let mut coord = AgentCoordinator::new();
-    let post = d.on_tick(&mut coord, true, Some(MODE_ARBITRATED)).unwrap();
+    let t = Instant::now();
+    let post = d.on_tick(&mut coord, t, true, ARB).unwrap();
     let before = audit.lock().unwrap().len();
-    assert!(!d.on_actuation("lb-1-intent", false, true, "HANDOVER PREPARATION FAILURE"));
+    assert!(!d.on_actuation(
+        "lb-1-intent",
+        false,
+        true,
+        "HANDOVER PREPARATION FAILURE",
+        t,
+        ARB
+    ));
     assert_eq!(audit.lock().unwrap().len(), before);
     assert!(d.owns(&post.intent_id), "still in flight");
 }
