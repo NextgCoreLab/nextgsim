@@ -1208,3 +1208,152 @@ async fn the_af_profile_is_deregistered() {
         );
     }
 }
+
+// ---- demo D442A (nextgsim#469 S2b) -------------------------------------------
+
+/// The mode shapes what the client posts, and a runtime switch applies to the
+/// next report: against a twin client with no demo state (same seed, same
+/// scene, so the same draws), `honest` is identical, `biased` is 2 m long on
+/// every range, and `overconfident` has every sigma halved. A biased range
+/// beyond `sensingRangeM` is dropped and counted in `sen2-status`.
+#[cfg(feature = "demo-d442a-senf-tracking")]
+#[tokio::test]
+async fn the_d442a_mode_shapes_the_posted_report() {
+    use crate::demo::{d442a_test_runtime, D442A_KEY};
+    let rt = d442a_test_runtime(true, "honest");
+    let (mut c, stub, _dir) = client(SenF::new().setup_answers(&[active_setup()]), true).await;
+    let (mut twin, twin_stub, _dir2) =
+        client(SenF::new().setup_answers(&[active_setup()]), true).await;
+    c.set_d442a_demo(Some(rt));
+    twin.set_d442a_demo(None);
+    assert_eq!(c.step(&[], 0).await, Outcome::SetUp);
+    assert_eq!(twin.step(&[], 0).await, Outcome::SetUp);
+    // The drone, and a point 88.5 m from the sensor (-60, 0, 10), whose
+    // biased range can fall beyond 90 m.
+    let edge = ScenePoint {
+        position: Vector3::new(28.5, 0.0, 10.0),
+        velocity: None,
+    };
+    let scene = [drone(0.0), edge];
+    let modes = ["honest", "biased", "overconfident", "biased", "honest"];
+    let mut beyond = 0;
+    for (i, mode) in modes.iter().enumerate() {
+        if i > 0 {
+            rt.set_mode(D442A_KEY, mode, "test").unwrap();
+        }
+        let t = 100 * (i as u64 + 1);
+        c.step(&scene, t).await;
+        twin.step(&scene, t).await;
+        let got = &stub.reports()[i];
+        let want = &twin_stub.reports()[i];
+        let gd = got["detections"].as_array().unwrap();
+        let wd = want["detections"].as_array().unwrap();
+        match *mode {
+            "honest" => assert_eq!(got, want, "report {i}"),
+            "biased" => {
+                let kept: Vec<&Value> = wd
+                    .iter()
+                    .filter(|d| d["rangeM"].as_f64().unwrap() + 2.0 <= 90.0)
+                    .collect();
+                beyond += wd.len() - kept.len();
+                assert_eq!(gd.len(), kept.len(), "report {i}");
+                for (g, w) in gd.iter().zip(kept) {
+                    let (gr, wr) = (g["rangeM"].as_f64().unwrap(), w["rangeM"].as_f64().unwrap());
+                    assert!((gr - wr - 2.0).abs() < 1e-9, "{gr} vs {wr}");
+                    assert_eq!(
+                        (&g["azDeg"], &g["elDeg"], &g["sigma"]),
+                        (&w["azDeg"], &w["elDeg"], &w["sigma"])
+                    );
+                }
+            }
+            _ => {
+                assert_eq!(gd.len(), wd.len());
+                for (g, w) in gd.iter().zip(wd) {
+                    assert_eq!(
+                        (&g["rangeM"], &g["azDeg"], &g["elDeg"]),
+                        (&w["rangeM"], &w["azDeg"], &w["elDeg"])
+                    );
+                    for k in ["rangeM", "azDeg", "elDeg", "dopplerMps"] {
+                        let (gs, ws) = (&g["sigma"][k], &w["sigma"][k]);
+                        match (gs.as_f64(), ws.as_f64()) {
+                            (Some(a), Some(b)) => assert!((a * 2.0 - b).abs() < 1e-12, "{k}"),
+                            (None, None) => {}
+                            other => panic!("{k}: {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(beyond > 0, "the edge point was dropped at least once");
+    assert_eq!(c.status().lock().unwrap().d442a_bias_dropped, beyond as u64);
+    assert_eq!(twin.status().lock().unwrap().d442a_bias_dropped, 0);
+}
+
+/// End to end in the process: an Echo given to the ISAC task joins the
+/// process's scene, and a SEN2 run loop given that scene (as `spawn` gives it)
+/// senses it, moved on to each report's time, with nothing on the client's own
+/// scene channel. The only test that uses the process's Echo scene; every
+/// other client has its own, empty.
+#[cfg(feature = "demo-d442a-senf-tracking")]
+#[tokio::test]
+async fn an_echo_through_the_isac_task_is_sensed() {
+    use crate::tasks::{GnbTaskBase, IsacMessage, Task, TaskMessage};
+    let (task_base, ..) = GnbTaskBase::new(GnbConfig::default(), 4);
+    let (isac_tx, isac_rx) = mpsc::channel(4);
+    let mut isac = crate::isac::IsacTask::new(task_base);
+    let isac_task = tokio::spawn(async move { isac.run(isac_rx).await });
+
+    let senf = SenF::new().setup_answers(&[(200, directive("ACTIVE", 50, json!([])))]);
+    let (mut c, stub, _dir) = client(senf, true).await;
+    c.set_echo_scene(scene::shared());
+    let (_scene_tx, scene_rx) = watch::channel(Vec::new());
+    let (ctl_tx, ctl_rx) = mpsc::channel(4);
+    let run = tokio::spawn(c.run(scene_rx, ctl_rx));
+
+    // Two Echoes 1 s apart (in Echo time) moving 1 m/s north, 60 m from the
+    // sensor at (-60, 0, 10).
+    let t0 = unix_ms();
+    for (dt, y) in [(0, 0.0), (1_000, 1.0)] {
+        isac_tx
+            .send(TaskMessage::Message(IsacMessage::Echo {
+                t_ms: t0 - 1_000 + dt,
+                sim_pos: (0.0, y, 10.0),
+            }))
+            .await
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let found = loop {
+        let hit = stub
+            .reports()
+            .into_iter()
+            .find(|r| r["detections"].as_array().is_some_and(|d| !d.is_empty()));
+        if let Some(r) = hit {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "no detection reported");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let d = &found["detections"][0];
+    let t_ms = found["tMs"].as_u64().unwrap();
+    // The target moved on to the report's time: y = 1 + (t - t0) / 1000.
+    let y = 1.0 + (t_ms - t0) as f64 / 1000.0;
+    let range = (60.0_f64.powi(2) + y * y).sqrt();
+    assert!(
+        (d["rangeM"].as_f64().unwrap() - range).abs() < 5.0 * 0.5,
+        "{d} vs {range}"
+    );
+    assert!(
+        d.get("dopplerMps").is_some(),
+        "the second Echo gave a velocity"
+    );
+
+    drop(ctl_tx);
+    drop(isac_tx);
+    tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .unwrap()
+        .unwrap();
+    isac_task.await.unwrap();
+}

@@ -22,6 +22,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   seeded detection stage behind it (`nextgsim_isac::detection`: range, angle and Doppler noise,
   Pd, Poisson false alarms over the coverage volume, multipath ghosts, a value-stable ChaCha8
   stream). Part of #713
+- Demo D442A `d442a-senf-tracking` on the gNB (`--features demo-d442a-senf-tracking`, off by
+  default; needs `isac_enabled` and a `sen2` block whose `position_enu_m` is the gNB's
+  `sim_position`, or startup is refused): each acknowledged UE heartbeat sends the ISAC
+  task an identity-free Echo of the UE's simulated position, and the Echoes make the scene the SEN2
+  client senses (one source per target by nearest-neighbour association, a velocity over the last
+  five Echoes, moved on to each report's time, dropped after 3 s unheard). Modes `honest`, `biased`
+  (+2 m on every reported range) and `overconfident` (every reported sigma halved) change only
+  what is encoded. The demo's runs set `sen2.model.ghost_rate: 0.05` and
+  `ghost_extra_range_m: 4.0`. Part of #469
 - The UE logs two more things at INFO, as base for #451 (sense-to-connect).
   - `MEAS: A3 entering pci=<pci> serving=<dBm> neighbour=<dBm>` when an NR neighbour's A3 entering
     condition starts to hold. The line is logged once per run: not again while timeToTrigger runs,

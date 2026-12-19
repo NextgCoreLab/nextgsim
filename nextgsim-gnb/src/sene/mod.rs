@@ -42,6 +42,9 @@
 
 pub mod wire;
 
+#[cfg(feature = "demo-d442a-senf-tracking")]
+pub mod scene;
+
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -249,6 +252,10 @@ pub struct Status {
     pub max_detections: usize,
     /// The last failure, if any.
     pub last_error: Option<String>,
+    /// Demo D442A `biased`: detections whose biased range fell beyond
+    /// `sensingRangeM` and were dropped.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    pub d442a_bias_dropped: u64,
 }
 
 /// What one report period came to.
@@ -301,6 +308,14 @@ pub struct Sen2Client {
     client: SbiClient,
     senf: Option<String>,
     registration: Arc<Mutex<Option<Registration>>>,
+    /// Demo D442A's state, read at each report so a mode switch applies to
+    /// the next one.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    d442a_demo: Option<&'static nextgsim_demo::DemoRuntime>,
+    /// Demo D442A's Echo scene this client senses: its own, empty, until
+    /// [`spawn`] gives it the process's ([`scene::shared`]).
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    echo_scene: Arc<Mutex<scene::EchoScene>>,
     state: Option<SeneState>,
     period_ms: u64,
     seq: u64,
@@ -378,6 +393,10 @@ impl Sen2Client {
             base,
             client,
             registration: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            d442a_demo: nextgsim_demo::installed(),
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            echo_scene: Arc::new(Mutex::new(scene::EchoScene::new())),
             state: None,
             period_ms: DEFAULT_REPORT_PERIOD_MS,
             seq: 0,
@@ -473,6 +492,25 @@ impl Sen2Client {
             _ => {}
         }
         self.publish_state();
+    }
+
+    /// Read demo D442A's mode from `demo` instead of the installed state (a
+    /// test's own runtime).
+    /// The Echo scene this client senses.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    pub fn echo_scene(&self) -> Arc<Mutex<scene::EchoScene>> {
+        self.echo_scene.clone()
+    }
+
+    /// Sense `scene` as demo D442A's Echo scene.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    pub fn set_echo_scene(&mut self, scene: Arc<Mutex<scene::EchoScene>>) {
+        self.echo_scene = scene;
+    }
+
+    #[cfg(all(test, feature = "demo-d442a-senf-tracking"))]
+    pub(crate) fn set_d442a_demo(&mut self, demo: Option<&'static nextgsim_demo::DemoRuntime>) {
+        self.d442a_demo = demo;
     }
 
     /// The NRF registration, once made: [`deregister`] takes it.
@@ -718,13 +756,16 @@ impl Sen2Client {
             Ok(s) => s,
             Err(e) => return self.not_sent(e),
         };
-        let report = Report::new(
+        #[allow(unused_mut)] // perturbed only by demo D442A
+        let mut report = Report::new(
             &self.cfg.sene_id,
             self.seq,
             t_ms,
             &detections,
             self.cfg.model.carrier_hz,
         );
+        #[cfg(feature = "demo-d442a-senf-tracking")]
+        self.d442a_perturb(&mut report);
         self.seq += 1;
         let uri = format!("{senf}{}", wire::REPORTS_PATH);
         let scope = Scope::new(TARGET_NF_TYPE, SERVICE);
@@ -792,6 +833,23 @@ impl Sen2Client {
         Outcome::NotSent(why)
     }
 
+    /// Demo D442A's mode, applied to the report as encoded: the detection
+    /// stage's output and the engine are left as they are (nextgsim#469).
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    fn d442a_perturb(&mut self, report: &mut Report) {
+        let Some(mode) = self.d442a_demo.and_then(|d| d.mode(crate::demo::D442A_KEY)) else {
+            return;
+        };
+        let p = scene::perturb(report, &mode, self.cfg.sensing_range_m);
+        if p.dropped > 0 {
+            debug!(
+                "SEN2 {mode}: {} biased detection(s) beyond sensingRangeM dropped sene={}",
+                p.dropped, self.cfg.sene_id
+            );
+            self.set_status(|s| s.d442a_bias_dropped += p.dropped as u64);
+        }
+    }
+
     /// One report period with the targets `scene`, sensed at `t_ms`.
     pub async fn step(&mut self, scene: &[ScenePoint], t_ms: u64) -> Outcome {
         if self.withdrawn {
@@ -831,8 +889,13 @@ impl Sen2Client {
                         debug!("SEN2 skipped {missed} periods sene={}", self.cfg.sene_id);
                     }
                     last = Instant::now();
-                    let targets = scene.borrow().clone();
-                    let _ = self.step(&targets, unix_ms()).await;
+                    let t_ms = unix_ms();
+                    #[allow(unused_mut)] // extended only by demo D442A
+                    let mut targets = scene.borrow().clone();
+                    // Demo D442A: the Echo scene, moved on to this report's time.
+                    #[cfg(feature = "demo-d442a-senf-tracking")]
+                    targets.extend(scene::scene_at(&self.echo_scene, t_ms));
+                    let _ = self.step(&targets, t_ms).await;
                     if self.period_ms != period {
                         period = self.period_ms;
                         tick = interval(period);
@@ -1006,9 +1069,11 @@ struct Handle {
 static HANDLE: OnceLock<Handle> = OnceLock::new();
 
 /// Start `client` on its own task and install it as this process's SEN2
-/// client. The scene starts empty: S2a has no source, so its reports carry no
-/// detections until a source ([`set_scene`]) feeds it.
+/// client. The scene starts empty, so its reports carry no detections until a
+/// source ([`set_scene`]) feeds it; with demo D442A built in, the client also
+/// senses the process's Echo scene (the UEs this gNB hears).
 pub fn spawn(client: Sen2Client) {
+    let client = for_process(client);
     let (scene_tx, scene_rx) = watch::channel(Vec::new());
     let (control_tx, control_rx) = mpsc::channel(4);
     let _ = HANDLE.set(Handle {
@@ -1018,6 +1083,14 @@ pub fn spawn(client: Sen2Client) {
         scene: scene_tx,
     });
     tokio::spawn(client.run(scene_rx, control_rx));
+}
+
+/// `client` as this process's SEN2 client: with demo D442A built in, it
+/// senses the process's Echo scene ([`scene::shared`]).
+fn for_process(#[allow(unused_mut)] mut client: Sen2Client) -> Sen2Client {
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    client.set_echo_scene(scene::shared());
+    client
 }
 
 /// Replace the scene the SEN2 client senses next period. A no-op without a

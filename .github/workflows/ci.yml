@@ -555,6 +555,10 @@ jobs:
       # client, against an in-process NRF and SenF stub.
       - name: cargo test (6g + sbi-client, SEN2)
         run: cargo test -p nextgsim-gnb --features 6g,sbi-client --lib sene
+      # Demo d442a-senf-tracking (#469): the heartbeat Echo, the Echo scene and
+      # the biased/overconfident modes on the SEN2 encoder.
+      - name: cargo test (demo-d442a-senf-tracking)
+        run: cargo test -p nextgsim-gnb --features demo-d442a-senf-tracking
       # Demo d441a-congestion-loop (#465): the downlink queue at C, the OLS
       # predictor and the cell-report exporter are behind their own feature.
       - name: cargo test (demo-d441a-congestion-loop)
@@ -641,6 +645,7 @@ jobs:
           cargo clippy -p nextgsim-gnb --features demo-d440a-ai-paging --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d440c-nwdaf-paging --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d441a-congestion-loop --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d442a-senf-tracking --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho,demo-d446a-agent-conflict --all-targets -- -D warnings

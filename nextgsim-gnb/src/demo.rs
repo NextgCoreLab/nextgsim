@@ -102,6 +102,18 @@ pub const D440C_KEY: &str = "d440c-nwdaf-paging";
 /// so it is not here either (no mode is accepted before it does what it names).
 pub const D440C_MODES: &[&str] = &["nwdaf-mobility", "registration-area"];
 
+/// D442A, the gNB as a SEN2 Sensing Entity whose detections senfd tracks
+/// (nextgsim#469 S2b). Registered under the `demo-d442a-senf-tracking` cargo
+/// feature; it needs the `sen2` block and `isac_enabled`.
+pub const D442A_KEY: &str = "d442a-senf-tracking";
+
+/// D442A's gNB modes. Each perturbs only what the SEN2 encoder sends, after the
+/// detection stage, never the stage or the engine:
+/// - `honest`: the detection stage's output as it is;
+/// - `biased`: every `rangeM` 2 m long (validation's accuracy checks fail);
+/// - `overconfident`: every sigma halved (validation's coverage check fails).
+pub const D442A_MODES: &[&str] = &["honest", "biased", "overconfident"];
+
 /// The demos compiled into this binary.
 #[allow(clippy::vec_init_then_push)] // one push per demo feature
 pub fn registry() -> DemoRegistry {
@@ -153,6 +165,12 @@ pub fn registry() -> DemoRegistry {
         modes: D440C_MODES,
         requires: &[],
     });
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    specs.push(DemoSpec {
+        key: D442A_KEY,
+        modes: D442A_MODES,
+        requires: &[],
+    });
     DemoRegistry::new(&specs)
 }
 
@@ -176,6 +194,9 @@ pub enum GnbDemoError {
     /// D441D is active but the gNB config cannot run it.
     #[error("demo d441d-predictive-ho cannot start: {0}")]
     D441d(String),
+    /// D442A is active but the gNB config cannot run it.
+    #[error("demo d442a-senf-tracking cannot start: {0}")]
+    D442a(String),
 }
 
 /// D440A's `onnx` mode needs `d440b-model-verify` active in mode `verify` on
@@ -423,6 +444,82 @@ pub fn d441d_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), 
     Ok(())
 }
 
+/// Whether D442A is active in `demo` (its feature compiled in, and both gates
+/// on). Always false in a build without `demo-d442a-senf-tracking`.
+pub fn d442a_active_in(demo: Option<&nextgsim_demo::DemoRuntime>) -> bool {
+    cfg!(feature = "demo-d442a-senf-tracking") && demo.is_some_and(|d| d.mode(D442A_KEY).is_some())
+}
+
+/// What D442A needs of the gNB config, and the startup line it logs
+/// (nextgsim#469 S2b): `isac_enabled` (the Echo goes to the ISAC task) and a
+/// `sen2` block (the SEN2 client that senses the Echo scene) whose
+/// `position_enu_m` is the gNB's `sim_position`, the demo's ENU frame being
+/// the simulator's (e = x, n = y, u = z). The needs are
+/// the same in every mode, so a runtime switch cannot break them. `Ok(None)`
+/// when the demo is not active.
+pub fn d442a_check_config(
+    config: &nextgsim_common::config::GnbConfig,
+    mode: Option<&str>,
+) -> Result<Option<String>, GnbDemoError> {
+    let Some(mode) = mode else {
+        return Ok(None);
+    };
+    if !config.isac_enabled {
+        return Err(GnbDemoError::D442a(
+            "isac_enabled is false: the Echo scene is fed through the ISAC task".into(),
+        ));
+    }
+    let Some(sen2) = &config.sen2 else {
+        return Err(GnbDemoError::D442a(
+            "no sen2 block: the SEN2 client is what senses the Echo scene".into(),
+        ));
+    };
+    // The deployment's ENU frame is the simulator's (e = x, n = y, u = z, one
+    // origin; #469): the SenE must sense from where the gNB stands, or truth
+    // and tracks disagree by the difference. Compared exactly, after the
+    // whole-metre sim_position is converted to f64: both come from the same
+    // config, so any difference is a config error, not rounding.
+    let p = config.sim_position;
+    let sim = [f64::from(p.x), f64::from(p.y), f64::from(p.z)];
+    if sen2.position_enu_m != sim {
+        return Err(GnbDemoError::D442a(format!(
+            "sen2.position_enu_m {:?} is not sim_position ({}, {}, {}): the demo's ENU frame is the \
+             simulator's, so the SenE must sense from the gNB's own position",
+            sen2.position_enu_m, p.x, p.y, p.z
+        )));
+    }
+    let m = &sen2.model;
+    let [e, n, u] = sen2.position_enu_m;
+    Ok(Some(format!(
+        "SEN2 sensing mode={mode}: sene={} at ({e}, {n}, {u}) range {} m; sigma range {} m \
+         az {} deg el {} deg doppler {} m/s; pd {} fa_rate {} ghost_rate {} ghost_extra_range {} \
+         m; seed {} xor nci {:#x}",
+        sen2.sene_id,
+        sen2.sensing_range_m,
+        m.sigma_range_m,
+        m.sigma_az_deg,
+        m.sigma_el_deg,
+        m.sigma_doppler_mps,
+        m.pd,
+        m.fa_rate,
+        m.ghost_rate,
+        m.ghost_extra_range_m,
+        sen2.seed,
+        config.nci
+    )))
+}
+
+/// D442A's startup check and line, against the installed demo state. An error
+/// fails startup. Silent and `Ok` when the demo is off.
+pub fn d442a_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), GnbDemoError> {
+    if let Some(line) =
+        d442a_check_config(config, nextgsim_demo::active_mode(D442A_KEY).as_deref())?
+    {
+        nextgsim_demo::demo_log!(info, D442A_KEY, "{line}");
+    }
+    Ok(())
+}
+
 /// D440C's gNB line for a PAGING's Assistance Data for Paging (nextgsim#464):
 /// `PAGING assistance: cells=[0x20,0x10] attempt 1/5 next-scope=changed`.
 ///
@@ -472,9 +569,105 @@ pub fn d446a_active() -> bool {
     cfg!(feature = "demo-d446a-agent-conflict") && nextgsim_demo::active_mode(D446A_KEY).is_some()
 }
 
+/// A D442A runtime of its own for a test: the kill switch `on`, the key
+/// enabled in `mode`.
+#[cfg(all(test, feature = "demo-d442a-senf-tracking"))]
+pub(crate) fn d442a_test_runtime(on: bool, mode: &str) -> &'static DemoRuntime {
+    let yaml =
+        format!("demo:\n  enabled: {on}\n  {D442A_KEY}:\n    enabled: true\n    mode: {mode}\n");
+    let rt = DemoRuntime::from_root(&serde_yaml::from_str(&yaml).unwrap(), registry()).unwrap();
+    Box::leak(Box::new(rt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nextgsim#469 S2b: a D442A build knows d442a-senf-tracking with its
+    /// three modes; a default build does not, so its block fails startup.
+    #[test]
+    fn d442a_is_registered_only_in_its_build() {
+        let known = registry().keys().contains(&D442A_KEY);
+        assert_eq!(known, cfg!(feature = "demo-d442a-senf-tracking"));
+        let root: serde_yaml::Value = serde_yaml::from_str(&format!(
+            "demo:\n  enabled: true\n  {D442A_KEY}:\n    enabled: true\n    mode: biased\n"
+        ))
+        .unwrap();
+        let rt = DemoRuntime::from_root(&root, registry());
+        if known {
+            let rt = rt.unwrap();
+            assert_eq!(rt.mode(D442A_KEY).as_deref(), Some("biased"));
+            assert!(d442a_active_in(Some(&rt)));
+            for mode in ["honest", "overconfident", "biased"] {
+                rt.set_mode(D442A_KEY, mode, "test").unwrap();
+            }
+            assert!(rt.set_mode(D442A_KEY, "bogus", "test").is_err());
+        } else {
+            assert!(rt.is_err(), "a default build has no d442a");
+        }
+        assert!(!d442a_active_in(None));
+    }
+
+    /// D442A needs isac_enabled and a sen2 block; with both, its startup line
+    /// carries the mode, the SenE, the model (the demo's ghost values
+    /// included) and the seed. Off: nothing is checked and nothing logged.
+    #[test]
+    fn d442a_needs_isac_and_a_sen2_block_at_the_gnb() {
+        use nextgsim_common::config::{GnbConfig, Sen2Config};
+        let sen2: Sen2Config = serde_yaml::from_str(
+            "{nrf_uri: 'http://nrf', sene_id: gnb-west, position_enu_m: [-60, 0, 10], \
+             sensing_range_m: 90, seed: 7, model: {ghost_rate: 0.05, ghost_extra_range_m: 4.0}}",
+        )
+        .unwrap();
+        let mut config = GnbConfig {
+            nci: 0x10,
+            isac_enabled: true,
+            sen2: Some(sen2),
+            sim_position: nextgsim_common::config::SimPosition {
+                x: -60,
+                y: 0,
+                z: 10,
+            },
+            ..GnbConfig::default()
+        };
+        let line = d442a_check_config(&config, Some("honest"))
+            .unwrap()
+            .unwrap();
+        for part in [
+            "mode=honest",
+            "sene=gnb-west at (-60, 0, 10) range 90 m",
+            "ghost_rate 0.05 ghost_extra_range 4 m",
+            "seed 7 xor nci 0x10",
+        ] {
+            assert!(line.contains(part), "{part:?} in {line}");
+        }
+        assert_eq!(
+            d442a_check_config(&GnbConfig::default(), None).unwrap(),
+            None
+        );
+        // The SenE elsewhere than the gNB: refused (the frames would split).
+        config.sim_position.z = 11;
+        assert!(matches!(
+            d442a_check_config(&config, Some("honest")),
+            Err(GnbDemoError::D442a(m))
+                if m.contains("sen2.position_enu_m [-60.0, 0.0, 10.0] is not sim_position (-60, 0, 11)")
+        ));
+        // Demo off: no check (the base SEN2 client may place its antenna
+        // anywhere).
+        assert_eq!(d442a_check_config(&config, None).unwrap(), None);
+        config.sim_position.z = 10;
+        config.isac_enabled = false;
+        assert!(matches!(
+            d442a_check_config(&config, Some("honest")),
+            Err(GnbDemoError::D442a(m)) if m.contains("isac_enabled")
+        ));
+        config.isac_enabled = true;
+        config.sen2 = None;
+        assert!(matches!(
+            d442a_check_config(&config, Some("biased")),
+            Err(GnbDemoError::D442a(m)) if m.contains("sen2")
+        ));
+    }
 
     /// nextgsim#488: an `nkef-sba` build knows d447a-nkef-live with its two
     /// modes, and an unknown mode fails startup with no fallback.
@@ -511,7 +704,8 @@ mod tests {
         feature = "model-registry",
         feature = "nkef-sba",
         feature = "demo-d441a-congestion-loop",
-        feature = "demo-d440c-nwdaf-paging"
+        feature = "demo-d440c-nwdaf-paging",
+        feature = "demo-d442a-senf-tracking"
     )))]
     #[test]
     fn a_default_build_rejects_every_demo_key() {
