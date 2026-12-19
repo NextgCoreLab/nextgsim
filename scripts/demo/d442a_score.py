@@ -49,10 +49,10 @@ lines.
 **senfd's strings.** The selection line is C5b2a's (NextgCoreLab/
 nextgcore#2502); the validation, validation-epoch and validation-prediction
 lines are C5b2c's (NextgCoreLab/nextgcore#2517); the Tracking WARN is C4b3's
-(#2509). Each is one constant below, checked against senfd at the pinned
-nextgcore (37360df9, C5b2c's merge). The "no track state" line is still the
-plan's text (specs/demo-plans/469-sensing-story.md §7-§8): no senfd logs it
-yet, and only the senf-restart arm reads it. objects_of() also reads
+(#2509); the "no track state" line is #2519's (NextgCoreLab/nextgcore#2520,
+`SENF started with no track state mode=<m> origin=<set|none>`). Each is one
+constant below, checked against senfd at the pinned nextgcore
+(1b8be27e, #2520's merge). objects_of() also reads
 the plan's `positionEnuM` form.
 
 Standard library only; run it with `python3 -I`.
