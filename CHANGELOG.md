@@ -12,6 +12,22 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- Demo D446B on the gNB (#484, feature `demo-d446b-agent-mbr`, key `d446b-agent-mbr`, modes
+  `arbitrated` and `no-agents`). In `arbitrated`, at the first tick that finds the cell serving a
+  UE, a `premium-qos` and a `fair-share` agent each submit `AdjustQos` on the configured UE's
+  downlink flow. The agent coordinator keeps the higher priority (fair-share, 8 against 5:
+  configured policy) and executes it once. Its `mar_bw_dl` becomes one Npcf_PolicyAuthorization
+  Create to the configured PCF, as a trusted AF with the UE address from config. The POST is
+  retried, three attempts in all and at least 2 s apart, only when nothing can have taken effect
+  (no connection, or 500 `PDU_SESSION_NOT_AVAILABLE`); a timeout or another 5xx is final and
+  audited `ActuationUnknown`. Leaving `arbitrated` cancels a pending retry (`Cancelled`), and a
+  POST already out when it does is audited `ActuationLate`. Stated limits: the UE is matched by
+  "the cell serves a UE", not by its address, and nothing deletes the app session afterwards.
+  Every step goes to the shared `agent-audit`, and an `ActuationResult` now goes to the demo that
+  owns the intent, so D446A and D446B can run on one gNB. Startup fails, naming the field, when the
+  demo is active without `agent_enabled`, both agents with an MBR above zero, or a usable
+  `policy_authorization:` block. Off by default; nothing changes without the feature and the
+  `demo:` block.
 - The gNB can act as a TS 23.137 Sensing Entity: with a `sen2` block (off by default; `6g` and
   `sbi-client` builds, `isac_enabled`), it registers at the NRF as an AF, sets up at a SenF over
   nextgcore's non-normative `/sen2/v0`, and posts one report of polar detections per period with an

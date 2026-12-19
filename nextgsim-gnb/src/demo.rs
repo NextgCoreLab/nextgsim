@@ -17,6 +17,16 @@ pub const D446A_KEY: &str = "d446a-agent-conflict";
 /// D446A's modes: which agent wins a `Cell:<booster>` contest.
 pub const D446A_MODES: &[&str] = &["load-balancing", "energy-saving"];
 
+/// D446B, an agent conflict resolved into one Npcf_PolicyAuthorization that
+/// upfd enforces as an MBR (nextgsim#484). Registered under the
+/// `demo-d446b-agent-mbr` cargo feature. It triggers no handover, so it is not
+/// in [`HANDOVER_DEMOS`] and may run beside D446A on one gNB.
+pub const D446B_KEY: &str = "d446b-agent-mbr";
+/// D446B's modes. `arbitrated`: fair-share and premium-qos contest the UE's
+/// downlink QoS flow, and the winner's MBR is requested from the PCF.
+/// `no-agents`: neither agent runs and nothing is requested (the baseline).
+pub const D446B_MODES: &[&str] = &["arbitrated", "no-agents"];
+
 /// The handover-triggering demos (#467 D441D, #483 D446A, #486 D446D, #487
 /// D446E). At most one of them may be active on one gNB: two would each drive
 /// handovers of the same UEs and neither demo's chain would mean anything.
@@ -159,6 +169,12 @@ pub fn registry() -> DemoRegistry {
         modes: D441D_MODES,
         requires: &[],
     });
+    #[cfg(feature = "demo-d446b-agent-mbr")]
+    specs.push(DemoSpec {
+        key: D446B_KEY,
+        modes: D446B_MODES,
+        requires: &[],
+    });
     #[cfg(feature = "demo-d440c-nwdaf-paging")]
     specs.push(DemoSpec {
         key: D440C_KEY,
@@ -197,6 +213,9 @@ pub enum GnbDemoError {
     /// D442A is active but the gNB config cannot run it.
     #[error("demo d442a-senf-tracking cannot start: {0}")]
     D442a(String),
+    /// D446B is active but the gNB config cannot run it.
+    #[error("demo d446b-agent-mbr cannot start: {0}")]
+    D446b(String),
 }
 
 /// D440A's `onnx` mode needs `d440b-model-verify` active in mode `verify` on
@@ -563,6 +582,99 @@ pub fn d440c_assistance_line(
     format!("PAGING assistance: cells=[{}] {attempt}", cells.join(","))
 }
 
+/// What D446B needs of the gNB config, and the startup line it logs
+/// (nextgsim#484). The same in every mode, so a runtime switch cannot
+/// invalidate it. `Ok(None)` when the demo is off.
+///
+/// - The Agent task runs (`agent_enabled`).
+/// - A `fair-share` and a `premium-qos` agent, each with a `mar_bw_dl` that
+///   [`bit_rate_bps`](nextgsim_common::config::bit_rate_bps) reads as above zero
+///   (an MBR of 0 would black-hole the flow).
+/// - A `policy_authorization:` block with an `http://` PCF (h2c; this demo
+///   configures no TLS), a `notif_uri`, and a downlink flow description
+///   (`permit out ...`; a `permit in` names the uplink).
+pub fn d446b_check_config(
+    config: &nextgsim_common::config::GnbConfig,
+    mode: Option<&str>,
+) -> Result<Option<String>, GnbDemoError> {
+    use nextgsim_common::config::{bit_rate_bps, AgentRuleKind};
+    let Some(mode) = mode else {
+        return Ok(None);
+    };
+    let err = |m: String| GnbDemoError::D446b(m);
+    if !config.agent_enabled {
+        return Err(err(
+            "agent_enabled is false: the agents run in the Agent task".into(),
+        ));
+    }
+    let agent = |kind: AgentRuleKind, name: &str| {
+        let a = config
+            .agents
+            .iter()
+            .find(|a| a.kind == kind)
+            .ok_or_else(|| err(format!("agents: no {name} agent")))?;
+        let rate = a
+            .mar_bw_dl
+            .as_deref()
+            .ok_or_else(|| err(format!("agents[{}].mar_bw_dl is required", a.id)))?;
+        bit_rate_bps(rate).map_err(|e| err(format!("agents[{}].mar_bw_dl: {e}", a.id)))?;
+        Ok::<_, GnbDemoError>((a.id.clone(), a.priority(), rate.to_string()))
+    };
+    let fair = agent(AgentRuleKind::FairShare, "fair-share")?;
+    let premium = agent(AgentRuleKind::PremiumQos, "premium-qos")?;
+    let pa = config.policy_authorization.as_ref().ok_or_else(|| {
+        err("policy_authorization: is required (the PCF the decision goes to)".into())
+    })?;
+    match pa.pcf_uri.strip_prefix("http://") {
+        Some(rest) if !rest.is_empty() && !rest.starts_with('/') => {}
+        _ => {
+            return Err(err(format!(
+                "policy_authorization.pcf_uri {:?}: an http:// URI with a host (h2c)",
+                pa.pcf_uri
+            )))
+        }
+    }
+    if pa.notif_uri.trim().is_empty() {
+        return Err(err("policy_authorization.notif_uri is empty".into()));
+    }
+    if !pa.flow_description.starts_with("permit out ") {
+        return Err(err(format!(
+            "policy_authorization.flow_description {:?}: a downlink \"permit out ...\" \
+             IPFilterRule (TS 29.214 Flow-Description) is required",
+            pa.flow_description
+        )));
+    }
+    Ok(Some(format!(
+        "agent MBR mode={mode}: {} (fair-share, priority {}, marBwDl {}) vs {} (premium-qos, \
+         priority {}, marBwDl {}) on QosFlow:ue:{}/dl; PCF {}; UE address from config; \
+         notifUri {} (not served); UE match by served-any, not by ue_ipv4; the app session is \
+         not deleted when the demo stops",
+        fair.0,
+        fair.1,
+        fair.2,
+        premium.0,
+        premium.1,
+        premium.2,
+        pa.ue_ipv4,
+        pa.pcf_uri,
+        pa.notif_uri
+    )))
+}
+
+/// D446B's startup check and line, against the installed demo state. An error
+/// fails startup. Silent and `Ok` when the demo is off.
+pub fn d446b_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), GnbDemoError> {
+    #[cfg(feature = "demo-d446b-agent-mbr")]
+    if let Some(line) =
+        d446b_check_config(config, nextgsim_demo::active_mode(D446B_KEY).as_deref())?
+    {
+        nextgsim_demo::demo_log!(info, D446B_KEY, "{line}");
+    }
+    #[cfg(not(feature = "demo-d446b-agent-mbr"))]
+    let _ = config;
+    Ok(())
+}
+
 /// Whether D446A is active in this process (its feature compiled in, and both
 /// gates on). Always false in a build without `demo-d446a-agent-conflict`.
 pub fn d446a_active() -> bool {
@@ -819,12 +931,139 @@ mod tests {
         assert_eq!(rt.mode(D447A_KEY), None);
     }
 
+    /// #484: the D446B build registers its key and two modes; `mode: bogus`
+    /// fails startup, and D446B with D446A on one gNB is no handover conflict.
+    #[cfg(feature = "demo-d446b-agent-mbr")]
+    #[test]
+    fn the_d446b_build_registers_its_key_and_modes() {
+        let block = |on: bool, mode: &str| {
+            format!(
+                "demo:\n  enabled: {on}\n  d446b-agent-mbr:\n    enabled: true\n    mode: {mode}\n"
+            )
+        };
+        let rt =
+            |yaml: &str| DemoRuntime::from_root(&serde_yaml::from_str(yaml).unwrap(), registry());
+        for mode in D446B_MODES {
+            assert_eq!(
+                rt(&block(true, mode)).unwrap().mode(D446B_KEY).as_deref(),
+                Some(*mode)
+            );
+        }
+        assert!(matches!(
+            rt(&block(true, "bogus")),
+            Err(DemoConfigError::UnknownMode { demo, mode, .. })
+                if demo == D446B_KEY && mode == "bogus"
+        ));
+        assert_eq!(
+            rt(&block(false, "arbitrated")).unwrap().mode(D446B_KEY),
+            None,
+            "kill switch"
+        );
+        assert!(!HANDOVER_DEMOS.contains(&D446B_KEY));
+        #[cfg(feature = "demo-d446a-agent-conflict")]
+        {
+            let both = format!(
+                "{}  d446a-agent-conflict:\n    enabled: true\n    mode: load-balancing\n",
+                block(true, "arbitrated")
+            );
+            check_handover_demo_exclusive(&rt(&both).unwrap().snapshot()).unwrap();
+        }
+    }
+
+    /// #484: D446B's startup check names what is missing or unusable, and an
+    /// MBR of zero or a malformed one fails it, naming the agent's field.
+    #[test]
+    fn d446b_startup_check_names_the_field() {
+        use nextgsim_common::config::{
+            AgentRuleConfig, AgentRuleKind, GnbConfig, PolicyAuthorizationConfig,
+        };
+        let rule = |id: &str, kind, mbr: Option<&str>| AgentRuleConfig {
+            id: id.into(),
+            kind,
+            cell: 0x10,
+            priority: None,
+            load_threshold_ues: 1,
+            grace_s: 20,
+            handback_hold_s: 60,
+            peers: vec![],
+            mar_bw_dl: mbr.map(str::to_string),
+        };
+        let good = || GnbConfig {
+            agent_enabled: true,
+            agents: vec![
+                rule("fair-1", AgentRuleKind::FairShare, Some("1 Mbps")),
+                rule("premium-1", AgentRuleKind::PremiumQos, Some("100 Mbps")),
+            ],
+            policy_authorization: Some(PolicyAuthorizationConfig {
+                pcf_uri: "http://10.33.0.13:7777".into(),
+                ue_ipv4: "10.45.0.2".parse().unwrap(),
+                flow_description: "permit out 17 from 10.45.0.1 to 10.45.0.2".into(),
+                notif_uri: "http://10.33.0.20:9/af-notify".into(),
+            }),
+            ..GnbConfig::default()
+        };
+        assert_eq!(
+            d446b_check_config(&good(), None).unwrap(),
+            None,
+            "off: no check"
+        );
+        let line = d446b_check_config(&good(), Some("arbitrated"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            line,
+            "agent MBR mode=arbitrated: fair-1 (fair-share, priority 8, marBwDl 1 Mbps) vs \
+             premium-1 (premium-qos, priority 5, marBwDl 100 Mbps) on QosFlow:ue:10.45.0.2/dl; \
+             PCF http://10.33.0.13:7777; UE address from config; notifUri \
+             http://10.33.0.20:9/af-notify (not served); UE match by served-any, not by ue_ipv4; \
+             the app session is not deleted when the demo stops"
+        );
+        let fails = |c: GnbConfig, want: &str| {
+            let e = d446b_check_config(&c, Some("no-agents"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.starts_with("demo d446b-agent-mbr cannot start: "), "{e}");
+            assert!(e.contains(want), "{e} lacks {want}");
+        };
+        for (mbr, want) in [
+            (Some("0 bps"), "agents[fair-1].mar_bw_dl: "),
+            (Some("fast"), "agents[fair-1].mar_bw_dl: "),
+            (None, "agents[fair-1].mar_bw_dl is required"),
+        ] {
+            let mut c = good();
+            c.agents[0].mar_bw_dl = mbr.map(str::to_string);
+            fails(c, want);
+        }
+        let mut c = good();
+        c.agents.remove(1);
+        fails(c, "no premium-qos agent");
+        let mut c = good();
+        c.agent_enabled = false;
+        fails(c, "agent_enabled is false");
+        let mut c = good();
+        c.policy_authorization = None;
+        fails(c, "policy_authorization: is required");
+        for uri in ["https://10.33.0.13:7777", "10.33.0.13:7777", "http://"] {
+            let mut c = good();
+            c.policy_authorization.as_mut().unwrap().pcf_uri = uri.into();
+            fails(c, "pcf_uri");
+        }
+        let mut c = good();
+        c.policy_authorization.as_mut().unwrap().flow_description =
+            "permit in 17 from 10.45.0.2 to 10.45.0.1".into();
+        fails(c, "flow_description");
+        let mut c = good();
+        c.policy_authorization.as_mut().unwrap().notif_uri = " ".into();
+        fails(c, "notif_uri is empty");
+    }
+
     /// A default build knows no demo, so a `demo.<key>` block cannot switch
     /// anything on: it fails startup instead.
     #[cfg(not(any(
         feature = "demo-d441d-predictive-ho",
         feature = "demo-d440a-ai-paging",
         feature = "demo-d446a-agent-conflict",
+        feature = "demo-d446b-agent-mbr",
         feature = "model-registry",
         feature = "nkef-sba",
         feature = "demo-d441a-congestion-loop",

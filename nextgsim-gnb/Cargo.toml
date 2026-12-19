@@ -59,6 +59,13 @@ agent-demo = ["nextgsim-agent"]
 # needs the Agent task. Active only with the demo: block on as well.
 demo-d446a-agent-conflict = ["agent-demo"]
 
+# Demo D446B (nextgsim#484, convention #458): a fair-share and a premium-qos
+# agent contest one UE's downlink QoS flow; the winner's MBR goes to the PCF as
+# one Npcf_PolicyAuthorization_Create, and the core enforces it at the UPF. Off
+# by default; demo-only code, inert unless the config's `demo:` block also
+# enables `d446b-agent-mbr`. Needs the Agent task.
+demo-d446b-agent-mbr = ["agent-demo", "sbi-client"]
+
 # Demo D440A (nextgsim#462, convention #458): model-predicted paging. Off by
 # default; demo-only code, inert unless the config's `demo:` block also enables
 # `d440a-ai-paging`. At UE CONTEXT RELEASE the NWDAF task predicts the UE's next
