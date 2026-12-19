@@ -99,6 +99,15 @@ scripts/demo/d443f-selftest.sh                     # the verdict on canned timel
   A gate that times out is a failure, but the run goes on, so the verdict still says what happened.
 - **Timeouts:** the stack 180 s, an LCI gate 30 s, an attach 60 s, a job batch 60 s.
 - **Evidence:** `$DEMO_ARTEFACTS/<arm>[+<revert>]/` (default `/tmp/demo-artefacts`): `logs/`, the phase's logs, `metrics/` (smf, upf-a, upf-b and ees before the load act, after it and at the end), `load-<act>.txt` (eas-a's load file as the EAS and as upf-a read it), `ps-list-<phase>.txt`, `rtt.csv`, `behaviour.txt`, `chain.txt`, `verdict.txt`, `meta.txt` (commits, image ids).
+- **On kind:** nextgcore's `k8s/demo-check.sh` deploys the `demo-d443f-compute-upf` overlay, runs the base e2e, then the overlay's `scenario.sh`, which drives the same acts as the compose check. `deploy/eks/overlays/demo-d443f-compute-upf/verdict.sh` judges each phase with the B1-B4 and C1-C7 messages below (NextgCoreLab/nextgcore#2470):
+
+  ```bash
+  k8s/demo-check.sh d443f-compute-upf colocated-eas      # or sessions, off
+  DEMO_VARIANT=upf-pod-restart \
+    k8s/demo-check.sh d443f-compute-upf colocated-eas    # phase 1, delete upf-b's pod, phase 2
+  ```
+
+  Under Docker Desktop add `KIND_SKIP_INTERNET_TCP=true` (see the kind notes in Results). The artefacts go to `$OUT_ROOT/d443f-compute-upf/<mode>[+<variant>]/<UTC>/` (default `/tmp/eks-val/demos`): `verdict.txt`, `run.log`, `scenario.log`, `logs/`, and per phase `scenario/phase<n>/` with `behaviour.txt`, `chain.txt`, `verdict.txt`, `upf-map.txt`, the `/metrics` scrapes and, after the restart, `restart.txt`.
 - **CI:** there is no demo job (operator decision, 2026-12-08). `d443f-selftest.sh` and the refusals of `d443f-check.sh` run in `test-harness.sh` on every PR.
 
 ### The verdict
@@ -145,7 +154,37 @@ One local compose run per arm on 2026-12-18, on an Apple-silicon Mac (Docker Des
 | `off` | upf-a (no d443f anywhere) | eas-a | 10 ended | PASS |
 | `gates` | smfd, upfd, eesd and nr-she-eas refuse `mode: bogus` | | | PASS |
 | `caps` | no new listener, load file read-only in upfd, own uid and volume per EAS; both EASes register again after the recreate (a later run, with the `--no-deps` recreate) | | | PASS |
-| kind arms (`upf-pod-restart`, the 6G, 5G and EPC profiles) | nextgcore's `k8s/demo-check.sh`; they wait for a kind cluster | | | SKIPPED (environment) |
+
+### On kind
+
+One run per arm, plus a repeat of `off`, `colocated-eas` and `upf-pod-restart`, on 2026-12-18 by NextgCoreLab/nextgcore#2466, on its PR head `fd6c28f6` (NextgCoreLab/nextgcore#2470).
+
+- **Cluster:** kind `kind-nextg-demo`, kindest/node v1.34.0, one node, under Docker Desktop on a Mac (8 CPU, 16 GB).
+- **Images:** the core images were built at nextgcore `9e139f69`, main with NextgCoreLab/nextgcore#2464; the sim images were built at nextgsim `99a60949`.
+
+| Run | What the phase shows | Verdict |
+|---|---|---|
+| base 6G, 5G, EPC profiles | the base e2e of each profile | PASS, PASS, PASS |
+| `sessions` | B1-B4 and C1-C7: the demo UE on upf-a; 10/10 jobs answered late by eas-a, each `compute=20ms` | PASS |
+| `colocated-eas`, run 1 | B1-B4 and C1-C7 passed: the demo UE on upf-b; 10/10 jobs `result=ok` on eas-b. The base e2e before the scenario lost 1 of 10 pings | FAIL (base e2e, NextgCoreLab/nextgcore#2477) |
+| `colocated-eas`, run 2 | the same | PASS |
+| `off`, run 1 | the 15 off checks passed; the base e2e lost 1 of 10 pings | FAIL (base e2e, NextgCoreLab/nextgcore#2477) |
+| `off`, run 2 | the 15 off checks | PASS |
+| `colocated-eas` + `upf-pod-restart`, twice | phase 1, then upf-b's pod is deleted, then phase 2 on the new pod, both with B1-B4 and C1-C7 | PASS, PASS |
+
+**upf-pod-restart.** In both runs the new upf-b pod came up at a new address (10.244.0.118 to 10.244.0.122, then 10.244.0.189 to 10.244.0.193).
+- eesd re-resolved it 2.3 s and 1.6 s after the pod was Ready, for example `edn_policy source upf-b-pods.nextg-demo.svc.cluster.local -> {10.244.0.122}`.
+- smfd re-resolved the UPF hostname and associated with the new pod.
+- The new eas-b's key was accepted, and it registered.
+- Nothing fell back. eesd's `eees_d443f_edn_total{edn="unmapped"}` stayed 0 and upf-a's `upf_d443f_lci_fallback_total` stayed 15; the new upf-b's was 0.
+
+**Kind notes:**
+- **Kind's `off` is not compose's `off`.** The overlay adds D443A's block only when the mode is not `off`, so on kind `off` means no demo anywhere: nr-she-eas refuses to run without the demo, no NF logs a d443f line or serves a d443f series, the UE runs no EEC, and eesd serves no `/metrics` at all. Compose's `off` keeps D443A on.
+- **The UPFs are pods.** smfd names them `upf-a-pods` and `upf-b-pods.nextg-demo.svc.cluster.local`. The verdict reads their pod addresses and those names from each phase's `upf-map.txt`, and a map that does not name both UPFs fails the verdict.
+- **The deploy-time UE is released first.** The base UE attaches at deploy, before any load act, and smfd places it on upf-b (a tie-break at load 0). The scenario deregisters it, waits for upf-b's LCI to fall to 0, and scales it to 0 before anything else.
+- **Phase 2 of `upf-pod-restart` does no load act.** eas-a's load lives in another pod and outlasts upf-b's restart. Phase 2 checks that the load still reads `avl_comp=5` and that smfd's gauge for upf-a is still 90; C4 shows `upf-a load=90` at the demo UE's selection.
+- **Environment, outside every verdict:** under Docker Desktop the base e2e's `curl https` over the UE's interface fails, because inbound internet TCP arrives with bad checksums (NextgCoreLab/nextgcore#2325). With `KIND_SKIP_INTERNET_TCP=true`, `demo-check.sh` records it as SKIPPED (environment) and leaves it out of the verdict. It skips only when the curl is the e2e's only failure, so the two runs that also lost a ping still failed.
+- **Open: the ping loss.** In 3 of 20 runs the base e2e's `ping -I uesimtun0` lost 1 of 10 echoes. The cause is unknown (NextgCoreLab/nextgcore#2477). The base e2e's 0 % loss rule is kept, so such a run fails, and both arms passed on their repeat.
 
 ### colocated-eas: the success signal
 
@@ -210,13 +249,13 @@ In `no-compute-feature` eas-a is reachable and running, so B3 reports `eas-a 10,
 - **Herding.** Every session that starts within one heartbeat period (10 s) sees the same loads.
 - **Start-up fallback.** Each EAS starts after its UPF (compose `depends_on`: it reaches the NRF and eesd through its UPF), so upfd's first heartbeat can find no load file yet: in every run `upf_d443f_lci_fallback_total{why="missing"}` was 1 before the load act. The plan's acceptance asked for 0 at the end of `colocated-eas`; the check asserts instead that it does not grow from the load act on (C6).
 - **RTT.** On this Mac the jobs' RTT was 4-7 ms on an idle eas-b, against D443A's 8-11 ms on devtest1 EKS (historical).
-- **A recreated EAS can be refused a token by the NRF on this stack.** This holds until NextgCoreLab/nextgcore#2463 closes. That issue records three causes:
-  1. Recreating any service without `--no-deps` re-runs the `configs` one-shot. The one-shot empties the configs volume under the running NRF, which detaches the NRF's nested mounts (`cca-trusted`, `certs`, `hnet`). The NRF then sees no trusted keys (`invalid_client`).
-  2. The NRF does not re-read a key that was already published when it started. An EAS recreated after such an NRF start is refused (`invalid_client`).
-  3. The detached certificate mount stops eesd's stand-in registration loop. After the next NRF restart no EES producer is registered (`invalid_scope`).
+- **A recreated EAS was refused a token by the NRF before NextgCoreLab/nextgcore#2463 closed.** The three causes were:
+  1. Recreating a service without `--no-deps` re-ran the `configs` one-shot, which detached the NRF's nested mounts (`invalid_client`).
+  2. The NRF did not re-read a key that was already published when it started (`invalid_client`).
+  3. The detached certificate mount stopped eesd's stand-in registration loop (`invalid_scope` after the next NRF restart).
 
-  The check recreates services only with `--no-deps` and never restarts the NRF. `caps` waits for both EASes to register again after its recreate.
-- **Not run:** the kind arms (`upf-pod-restart` and the 6G, 5G and EPC profiles), nextgcore's `k8s/demo-check.sh`, are SKIPPED (environment): they wait for a kind cluster. The compose arms have not run on Linux.
+  NextgCoreLab/nextgcore#2465 fixes causes 1 and 3, and NextgCoreLab/nextgcore#2464 fixes cause 2; kind's `upf-pod-restart` relies on NextgCoreLab/nextgcore#2464 for the new eas-b's key. The compose results above predate both fixes, and the check still recreates services only with `--no-deps` and never restarts the NRF.
+- **Not run:** the compose arms have not run on Linux. On kind, `switch`, `upf-b-down`, `order-flip`, `gates`, `caps` and the revert arms have no counterpart; they run on compose only.
 
 ## References
 
@@ -228,5 +267,6 @@ In `no-compute-feature` eas-a is reachable and running, so B3 reports `eas-a 10,
 
 ### Tickets and pull requests
 - Demo ticket: NextgCoreLab/nextgsim#476; program anchor NextgCoreLab/nextgsim#458.
-- Built by: NextgCoreLab/nextgcore#2444 (the request's peer address, nextgcore#2321), NextgCoreLab/nextgcore#2451 (upfd), NextgCoreLab/nextgcore#2452 (smfd), NextgCoreLab/nextgcore#2450 and NextgCoreLab/nextgcore#2454 (eesd), NextgCoreLab/nextgcore#2456 and NextgCoreLab/nextgcore#2457 (upfd's session ceiling), NextgCoreLab/nextgcore#2458 (the compose stack and kind overlay), NextgCoreLab/nextgsim#749, NextgCoreLab/nextgsim#750 and NextgCoreLab/nextgsim#751 (nr-she-eas's load file).
+- Built by: NextgCoreLab/nextgcore#2444 (the request's peer address, nextgcore#2321), NextgCoreLab/nextgcore#2451 (upfd), NextgCoreLab/nextgcore#2452 (smfd), NextgCoreLab/nextgcore#2450 and NextgCoreLab/nextgcore#2454 (eesd), NextgCoreLab/nextgcore#2456 and NextgCoreLab/nextgcore#2457 (upfd's session ceiling), NextgCoreLab/nextgcore#2458 (the compose stack and kind overlay), NextgCoreLab/nextgcore#2470 (the kind scenario and verdict, NextgCoreLab/nextgcore#2466), NextgCoreLab/nextgsim#749, NextgCoreLab/nextgsim#750 and NextgCoreLab/nextgsim#751 (nr-she-eas's load file).
+- Fixed for this demo: NextgCoreLab/nextgcore#2463, by NextgCoreLab/nextgcore#2464 (nrfd re-reads a rotated key) and NextgCoreLab/nextgcore#2465 (the compose configs re-run and the EES stand-in loop). Environment: NextgCoreLab/nextgcore#2325 (kind's internet TCP under Docker Desktop). Open: NextgCoreLab/nextgcore#2477 (the base e2e's ping loss on kind).
 - Builds on D443A: [D443A](d443a-edge-budget.md), NextgCoreLab/nextgsim#471.
