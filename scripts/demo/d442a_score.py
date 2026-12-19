@@ -113,24 +113,34 @@ TRACK_CONFIRMED = re.compile(r"track obj=(\S+) confirmed")
 STATE = r"(\{[^}]*\}|searching)"
 SELECTION = re.compile(r"SENF selection active=" + STATE + "->" + STATE + r" obj=(\S+) reason=([a-z-]+)")
 STATIC_SELECTION = re.compile(r"SENF selection mode=static-selection: every SenE stays active")
-# C5b2c (provisional until its PR): one line per phase.
+# C5b2c (final grammar, 2026-12-19): one line per phase segment, searching
+# included. n counts the epochs with values; no_drone, no_truth and
+# no_velocity count the others, so the four add up to the phase's epoch
+# lines. floor is senfd's binomial k(n) (validation.rs binomial_floor), read
+# from the line, never recomputed here.
 VALIDATION = re.compile(
     r"SENF validation phase=" + STATE + r" n=(\d+) acc_h=(\d+)/(\d+) acc_v=(\d+)/(\d+) "
-    r"cov95=(\d+)/(\d+) floor=(\d+) verdict=(PASS|FAIL|UNKNOWN)"
+    r"cov95=(\d+)/(\d+) no_drone=(\d+) no_truth=(\d+) no_velocity=(\d+) floor=(\d+) "
+    r"verdict=(PASS|FAIL|UNKNOWN)"
 )
-# C5b2c (2026-12-18): one line per S-P Notify with truth, INFO
-# while the demo is active; `-` after drone= when unmatched; err_* are 3 dp
-# for reading only, the 0/1 verdicts are what is compared.
+# C5b2c: one line per S-P Notify, INFO while the demo is active, written when
+# the epoch settles (the AF's truth reaches t + 600 ms, or 10 s stale).
+# drone=- (no_drone): every value after it is `-`; drone=<id> truth_t=-
+# (no_truth); a truth_t with err_h=- (no_velocity: the object came without a
+# velocity member, never taken as still). err_* are 3 dp for reading only;
+# the 0/1 verdicts are what is compared.
 VALIDATION_EPOCH = re.compile(
     r"SENF validation-epoch sub=(\S+) phase=" + STATE + r" t=(\S+) drone=(\S+) truth_t=(\S+) "
     r"err_h=(\S+) err_v=(\S+) acc_h=([01-]) acc_v=([01-]) cov95=([01-])\s*$"
 )
 # C4b3 (#2509): exactly one at senfd's start-up in a tracking arm.
 TRACKING_MODE = re.compile(r"Tracking: mode (PerSene|Hold|OneOfOne) \(a demo arm, not the story\)")
-# C5b2c (final grammar, 2026-12-19): one line per phase, verdict last; it
-# counts the drone's 5 s predictions made at >= 0.5 m/s, each scored after the
-# same velocity shift (3-D error <= 3 m). The predictions are not on the S-P
-# wire, so the scorer reads the verdicts and does not re-score them.
+# C5b2c (final grammar, 2026-12-19): one line per phase segment, verdict last,
+# once the phase's predictions have settled (>= 5.6 s after its phase line).
+# It counts the drone's predictedLocations made at >= 0.5 m/s, each scored
+# against the truth nearest t + 5 s after the same velocity shift (3-D error
+# <= 3 m); UNKNOWN below n = 30. The scorer reads the verdicts and does not
+# re-score them.
 PREDICTION = re.compile(
     r"SENF validation-prediction phase=" + STATE + r" n=(\d+) within=(\d+)/(\d+) floor=(\d+) "
     r"verdict=(PASS|FAIL|UNKNOWN)"
@@ -380,7 +390,8 @@ def decode_object(o):
     p, a, b, theta, h, v, s}, or None when it is not the wire form (a GAD
     location and timestampOfLocationEstimate). Only bearing and
     orientationMajor are whole degrees on the wire; hSpeed and vSpeed are
-    km/h floats. No velocity member: v = 0. No velocityAccuracyMps: s = 0."""
+    km/h floats. No velocity member: v = 0 and has_v False (senfd then
+    leaves the epoch unmatched as no_velocity). No velocityAccuracyMps: s = 0."""
     if not isinstance(o, dict):
         return None
     g = o.get("location", o.get("geographicArea"))
@@ -405,7 +416,7 @@ def decode_object(o):
     spp = o.get("reportedSpp")
     sacc = spp.get("velocityAccuracyMps", 0.0) if isinstance(spp, dict) else 0.0
     sacc = float(sacc) if _num(sacc) else 0.0
-    return dict(w, t=t, v=v, s=sacc)
+    return dict(w, t=t, v=v, s=sacc, has_v=isinstance(vel, dict))
 
 
 def align_check(obj, t_truth_ms, truth):
@@ -644,7 +655,8 @@ def validations(run):
     for ms, m in every(run.senf, VALIDATION):
         out[m.group(1)] = {
             "t_ms": ms, "n": int(m.group(2)), "acc_h": int(m.group(3)), "acc_v": int(m.group(5)),
-            "cov95": int(m.group(7)), "floor": int(m.group(9)), "verdict": m.group(10),
+            "cov95": int(m.group(7)), "no_drone": int(m.group(9)), "no_truth": int(m.group(10)),
+            "no_velocity": int(m.group(11)), "floor": int(m.group(12)), "verdict": m.group(13),
         }
     return out
 
@@ -687,7 +699,9 @@ def check_phases(run, s, want):
 
 def epoch_lines(run):
     """senfd's validation-epoch lines: [{sub, phase, t, drone, truth_t,
-    acc_h, acc_v, cov95}] with times in Unix ms (None for `-`)."""
+    values, acc_h, acc_v, cov95}] with times in Unix ms (None for `-`);
+    values is whether err_h has one (False on no_drone, no_truth and
+    no_velocity)."""
     out = []
     for _, m in every(run.senf, VALIDATION_EPOCH):
         t = parse_rfc3339_ms(m.group(3))
@@ -697,6 +711,7 @@ def epoch_lines(run):
         bits = [None if m.group(i) == "-" else m.group(i) == "1" for i in (8, 9, 10)]
         out.append({"sub": m.group(1), "phase": m.group(2), "t": t,
                     "drone": None if m.group(4) == "-" else m.group(4), "truth_t": tt,
+                    "values": m.group(6) != "-",
                     "acc_h": bits[0], "acc_v": bits[1], "cov95": bits[2]})
     return out
 
@@ -734,6 +749,13 @@ def check_epochs(run, s):
             continue
         if mine is None or ln["truth_t"] is None or mine[0] != ln["truth_t"]:
             unpaired[ln["phase"]] = unpaired.get(ln["phase"], 0) + 1
+            continue
+        if obj["has_v"] != ln["values"]:
+            disagree.append(f"no_velocity at t={ln['t']} obj={ln['drone']}: scorer "
+                            f"{'values' if obj['has_v'] else 'no_velocity'}, "
+                            f"senf {'values' if ln['values'] else 'no_velocity'}")
+            continue
+        if not obj["has_v"]:
             continue
         got = align_check(obj, mine[0], mine[1])
         for k in ("acc_h", "acc_v", "cov95"):
@@ -783,18 +805,25 @@ def check_prediction(run, s, want):
                 f"validation prediction: {desc}, expected a FAIL")
 
 
+PHASE_SUM_KEYS = ("n", "acc_h", "acc_v", "cov95", "no_drone", "no_truth", "no_velocity")
+
+
 def check_phase_sums(run, s, lines):
-    """C5b2c: a phase line's n and hits are the sums of that phase's epoch
-    lines, n counting the lines with values and each hit count their 1s."""
+    """C5b2c: a phase line is the sum of that phase's epoch lines. n counts
+    the lines with values and each hit count their 1s; no_drone, no_truth and
+    no_velocity count the rest by reason."""
     bad = []
     for phase, v in validations(run).items():
-        mine = [ln for ln in lines if ln["phase"] == phase and ln["acc_h"] is not None]
-        sums = {"n": len(mine)}
-        sums.update({k: sum(1 for ln in mine if ln[k]) for k in ("acc_h", "acc_v", "cov95")})
-        if any(v[k] != sums[k] for k in sums):
-            bad.append(f"{phase} says n={v['n']} acc_h={v['acc_h']} acc_v={v['acc_v']} cov95={v['cov95']}, "
-                       f"its epoch lines n={sums['n']} acc_h={sums['acc_h']} acc_v={sums['acc_v']} "
-                       f"cov95={sums['cov95']}")
+        mine = [ln for ln in lines if ln["phase"] == phase]
+        vals = [ln for ln in mine if ln["values"]]
+        sums = {"n": len(vals)}
+        sums.update({k: sum(1 for ln in vals if ln[k]) for k in ("acc_h", "acc_v", "cov95")})
+        sums["no_drone"] = sum(1 for ln in mine if ln["drone"] is None)
+        sums["no_truth"] = sum(1 for ln in mine if ln["drone"] is not None and ln["truth_t"] is None)
+        sums["no_velocity"] = sum(1 for ln in mine if ln["truth_t"] is not None and not ln["values"])
+        if any(v[k] != sums[k] for k in PHASE_SUM_KEYS):
+            bad.append(f"{phase} says " + " ".join(f"{k}={v[k]}" for k in PHASE_SUM_KEYS)
+                       + ", its epoch lines " + " ".join(f"{k}={sums[k]}" for k in PHASE_SUM_KEYS))
     s.check(not bad, "validation: each phase line is the sum of its epoch lines",
             "validation: phase line and epoch lines disagree: " + "; ".join(bad))
 
@@ -1024,6 +1053,7 @@ def score(arm, d, off_side=None):
         if arm == "one-of-one":
             s.check(len(ghosts) >= 1, f"one-of-one: {len(ghosts)} ghost(s) confirmed",
                     "one-of-one: no ghost confirmed")
+            check_epochs(run, s)
             return finish(s, d, run)
         check_phases(run, s, {"{east}": "FAIL-cov"})
         check_epochs(run, s)
@@ -1057,7 +1087,7 @@ def score(arm, d, off_side=None):
     if arm == "no-assistance":
         s.check(not any(a.get("action") == "assistance" for a in run.actions),
                 "no-assistance: the AF sent no truth", "no-assistance: the AF sent assistance")
-        s.check(not any(m.group(10) == "PASS" for _, m in every(run.senf, VALIDATION)),
+        s.check(not any(v["verdict"] == "PASS" for v in validations(run).values()),
                 "no-assistance: no validation PASS without truth",
                 "no-assistance: validation passed without truth")
         return finish(s, d, run)
@@ -1103,6 +1133,7 @@ def write_phases(s, d, v):
         x = v.get(phase)
         lines.append(f"phase {phase} " + ("no line" if x is None else
                      f"n={x['n']} acc_h={x['acc_h']} acc_v={x['acc_v']} cov95={x['cov95']} "
+                     f"no_drone={x['no_drone']} no_truth={x['no_truth']} no_velocity={x['no_velocity']} "
                      f"floor={x['floor']} verdict={x['verdict']}"))
     for phase, c in sorted(s.facts.get("epochs", {}).items()):
         lines.append(f"epochs {phase} reported={c['reported']} scorer_matched={c['scorer_matched']} "

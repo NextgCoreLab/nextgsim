@@ -130,11 +130,16 @@ class Capture:
         # overrides a field with phase_edit {phase: {field: value}}.
         self.phase_edit = {}
         # The prediction line per phase: (n, within, floor, verdict).
-        self.predictions = {"{west}": (24, 24, 19, "PASS"), "{west,east}": (46, 45, 41, "PASS"),
+        self.predictions = {"searching": (0, 0, 0, "UNKNOWN"), "{west}": (24, 24, 19, "PASS"), "{west,east}": (46, 45, 41, "PASS"),
                             "{east}": (20, 20, 15, "PASS")}
         # "acc" (biased) or "cov" (overconfident): east's first 20 epochs are
         # estimated off by 2.3 m with 6 m axes, or 0.36 m off with 0.25 m axes.
         self.east_bad = None
+        # Epochs whose object comes without a velocity member (no_velocity).
+        self.no_velocity_ks = set()
+        # (k_from, k_to, oid): senf's per-phase drone choice names oid for
+        # these epochs (a split control), its object 1.5 m north of truth.
+        self.split = None
         # senf's demo off: no validation line of any kind.
         self.no_validation = False
         self.build()
@@ -182,6 +187,8 @@ class Capture:
             elif k >= 4 and bad == "cov":
                 objs.append(wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t, a=0.25, b=0.25, **vel))
             elif k >= 4:
+                if k in self.no_velocity_ks:
+                    vel = {"h_speed": None}
                 objs.append(wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t, **vel))
             if self.ghost_epochs and 10 <= k < 10 + self.ghost_epochs:
                 objs.append(wire_object(8, (p[0] + 1.0, p[1], p[2]), t, **vel))
@@ -192,6 +199,14 @@ class Capture:
                         "truth_t": rfc3339(t) if k >= 4 else "-", "err_h": "0.361" if k >= 4 else "-",
                         "err_v": "0.000" if k >= 4 else "-", "acc_h": "1" if k >= 4 else "-",
                         "acc_v": "1" if k >= 4 else "-", "cov95": "1" if k >= 4 else "-"}
+                if k in self.no_velocity_ks:
+                    line.update({"err_h": "-", "err_v": "-", "acc_h": "-", "acc_v": "-", "cov95": "-"})
+                if self.split and self.split[0] <= k < self.split[1]:
+                    line.update({"drone": str(self.split[2]), "err_h": "1.500", "acc_h": "0"})
+                elif self.split and phase_at(k) == phase_at(self.split[0]):
+                    # The phase's drone is the split id; this epoch has no such object.
+                    line.update({k2: "-" for k2 in ("drone", "truth_t", "err_h", "err_v", "acc_h", "acc_v",
+                                                     "cov95")})
                 if bad == "acc":
                     line.update({"err_h": "2.309", "acc_h": "0"})
                 elif bad == "cov":
@@ -217,20 +232,26 @@ class Capture:
                 self.sen2.append({"arrivalMs": t + 5, "endpoint": "reports",
                                   "request": {"seneId": sene, "seq": k, "tMs": t, "detections": dets},
                                   "response": {"state": "ACTIVE"}})
-        for phase, at in (("{west}", 43_400), ("{west,east}", 90_000), ("{east}", 130_500)):
+        for phase, at in (("searching", 3_500), ("{west}", 43_400), ("{west,east}", 90_000), ("{east}", 130_500)):
             if self.no_validation:
                 break
-            mine = [ln for ln in epoch_lines if ln["phase"] == phase and ln["acc_h"] != "-"]
+            every_line = [ln for ln in epoch_lines if ln["phase"] == phase]
+            mine = [ln for ln in every_line if ln["err_h"] != "-"]
             v = {"n": len(mine)}
             v.update({key: sum(1 for ln in mine if ln[key] == "1") for key in ("acc_h", "acc_v", "cov95")})
+            v["no_drone"] = sum(1 for ln in every_line if ln["drone"] == "-")
+            v["no_truth"] = sum(1 for ln in every_line if ln["drone"] != "-" and ln["truth_t"] == "-")
+            v["no_velocity"] = sum(1 for ln in every_line if ln["truth_t"] != "-" and ln["err_h"] == "-")
             v["floor"] = v["n"] - 4
-            v["verdict"] = "PASS" if min(v["acc_h"], v["acc_v"], v["cov95"]) >= v["floor"] else "FAIL"
+            v["verdict"] = ("UNKNOWN" if v["n"] < 30 else
+                            "PASS" if min(v["acc_h"], v["acc_v"], v["cov95"]) >= v["floor"] else "FAIL")
             v.update(self.phase_edit.get(phase, {}))
             self.senf.append((T0 + at, E + f"nextgcore_senfd: SENF validation phase={phase} n={v['n']} "
                               f"acc_h={v['acc_h']}/{v['n']} acc_v={v['acc_v']}/{v['n']} "
-                              f"cov95={v['cov95']}/{v['n']} floor={v['floor']} verdict={v['verdict']}"))
+                              f"cov95={v['cov95']}/{v['n']} no_drone={v['no_drone']} no_truth={v['no_truth']} "
+                              f"no_velocity={v['no_velocity']} floor={v['floor']} verdict={v['verdict']}"))
             n, w, fl, verdict = self.predictions[phase]
-            self.senf.append((T0 + at + 50, E + f"nextgcore_senfd: SENF validation-prediction phase={phase} "
+            self.senf.append((T0 + at + 5_700, E + f"nextgcore_senfd: SENF validation-prediction phase={phase} "
                               f"n={n} within={w}/{n} floor={fl} verdict={verdict}"))
         self.actions.append({"action": "assistance", "sub": "sp-1", "n": 10, "tMs": T0 + 2000})
         os.makedirs(os.path.join(d, "sen2"), exist_ok=True)
@@ -463,7 +484,8 @@ class ScoreTest(unittest.TestCase):
         self.assertFailsWith("runtime-switch: east's median range error", arm="runtime-switch")
 
     def test_hold_needs_a_prediction_failure(self):
-        self.assertFailsWith("validation prediction: {west} PASS, {west,east} PASS, {east} PASS, expected a FAIL",
+        self.assertFailsWith("validation prediction: searching UNKNOWN, {west} PASS, {west,east} PASS, {east} PASS, "
+                             "expected a FAIL",
                              arm="hold")
         self.c = Capture()
         self.c.predictions["{west,east}"] = (46, 12, 41, "FAIL")
@@ -738,12 +760,67 @@ class ScoreTest(unittest.TestCase):
     def test_a_phase_line_that_is_not_the_sum_of_its_epoch_lines_fails(self):
         self.c.phase_edit["{west}"] = {"n": 39, "acc_h": 39}
         self.assertFailsWith("validation: phase line and epoch lines disagree: {west} says n=39 acc_h=39 "
-                             "acc_v=40 cov95=40, its epoch lines n=40 acc_h=40 acc_v=40 cov95=40")
+                             "acc_v=40 cov95=40 no_drone=0 no_truth=0 no_velocity=0, its epoch lines n=40 "
+                             "acc_h=40 acc_v=40 cov95=40 no_drone=0 no_truth=0 no_velocity=0")
         self.c = Capture()
         self.c.epoch_edit[50] = {"acc_v": "0"}
         self.c.phase_edit["{west,east}"] = {"acc_v": 46}
-        self.assertFailsWith("{west,east} says n=46 acc_h=46 acc_v=46 cov95=46, its epoch lines n=46 "
-                             "acc_h=46 acc_v=45 cov95=46")
+        self.assertFailsWith("{west,east} says n=46 acc_h=46 acc_v=46 cov95=46 no_drone=0 no_truth=0 "
+                             "no_velocity=0, its epoch lines n=46 acc_h=46 acc_v=45 cov95=46")
+        for key, line in (("no_drone", {"drone": "-", "truth_t": "-"}), ("no_truth", {"truth_t": "-"}),
+                          ("no_velocity", {})):
+            with self.subTest(reason=key):
+                # The epoch becomes unmatched for this reason; the phase line
+                # keeps counting it as matched.
+                self.c = Capture()
+                self.c.epoch_edit[20] = dict(line, err_h="-", err_v="-", acc_h="-", acc_v="-", cov95="-")
+                self.c.phase_edit["{west}"] = {"n": 40, "acc_h": 40, "acc_v": 40, "cov95": 40, key: 0}
+                self.assertFailsWith(f"{{west}} says n=40 acc_h=40 acc_v=40 cov95=40")
+        self.c = Capture()
+        rc, got = self.run_arm()
+        self.assertEqual(rc, 0, got)
+        self.assertIn("phase {west} n=40 acc_h=40 acc_v=40 cov95=40 no_drone=0 no_truth=0 no_velocity=0",
+                      text(os.path.join(self.d, "phases.txt")))
+
+    def test_a_no_velocity_epoch_is_left_unmatched_on_both_sides(self):
+        self.c.no_velocity_ks = {20, 21, 22}
+        rc, got = self.run_arm()
+        self.assertEqual(rc, 0, got)
+        self.assertIn("phase {west} n=37 acc_h=37 acc_v=37 cov95=37 no_drone=0 no_truth=0 no_velocity=3",
+                      text(os.path.join(self.d, "phases.txt")))
+        # senf scored an epoch whose object has no velocity: a disagreement.
+        self.c = Capture()
+        self.c.no_velocity_ks = {20}
+        self.c.epoch_edit[20] = {"err_h": "0.361", "err_v": "0.000", "acc_h": "1", "acc_v": "1", "cov95": "1"}
+        self.assertFailsWith(f"no_velocity at t={T0 + 20_000} obj={OID}: scorer no_velocity, senf values")
+        # senf left an epoch with a velocity unmatched as no_velocity.
+        self.c = Capture()
+        self.c.epoch_edit[20] = {"err_h": "-", "err_v": "-", "acc_h": "-", "acc_v": "-", "cov95": "-"}
+        self.assertFailsWith(f"no_velocity at t={T0 + 20_000} obj={OID}: scorer values, senf no_velocity")
+
+    def test_the_split_arms_score_with_senfs_per_phase_drone(self):
+        # senf's cumulative association picks the split id 9 for {west,east}:
+        # its epochs name 9 where 9 is present and drone=- elsewhere.
+        self._east_fail(cov=20)
+        self.c.extra_track_epochs = s.TRUTH_ASSOCIATION_M
+        self.c.split = (60, 60 + s.TRUTH_ASSOCIATION_M, 9)
+        rc, got = self.run_arm("overconfident")
+        self.assertEqual(rc, 0, got)
+        self.assertTrue(got["facts"]["split"])
+        self.assertIn(f"phase {{west,east}} n={s.TRUTH_ASSOCIATION_M} acc_h=0", text(os.path.join(self.d, "phases.txt")))
+        # A wrong verdict on the split id is still caught, in both split arms.
+        for arm, mode in (("overconfident", None), ("one-of-one", "OneOfOne")):
+            with self.subTest(arm=arm):
+                self.c = Capture()
+                self._east_fail(cov=20)
+                self.c.extra_track_epochs = s.TRUTH_ASSOCIATION_M
+                self.c.split = (60, 60 + s.TRUTH_ASSOCIATION_M, 9)
+                self.c.ghost_epochs = s.TRUTH_ASSOCIATION_M
+                self.c.epoch_edit[61] = {"acc_h": "1"}
+                if mode:
+                    self.c.senf.append((T0 - 29_000, W + f"nextgcore_senfd: Tracking: mode {mode} (a demo arm, "
+                                                         "not the story)"))
+                self.assertFailsWith(f"acc_h at t={T0 + 61_000} obj=9: scorer 0, senf 1", arm=arm)
 
     # ---- the prediction lines (C5b2c's final grammar) -------------------------
 
@@ -760,18 +837,18 @@ class ScoreTest(unittest.TestCase):
 
     def test_the_story_needs_no_prediction_fail_and_a_pass(self):
         self.c.predictions["{east}"] = (20, 3, 15, "FAIL")
-        self.assertFailsWith("validation prediction: {west} PASS, {west,east} PASS, {east} FAIL, "
+        self.assertFailsWith("validation prediction: searching UNKNOWN, {west} PASS, {west,east} PASS, {east} FAIL, "
                              "expected no FAIL and a PASS")
         self.c = Capture()
         for ph in self.c.predictions:
             self.c.predictions[ph] = (0, 0, 0, "UNKNOWN")
-        self.assertFailsWith("validation prediction: {west} UNKNOWN, {west,east} UNKNOWN, {east} UNKNOWN, "
-                             "expected no FAIL and a PASS")
+        self.assertFailsWith("validation prediction: searching UNKNOWN, {west} UNKNOWN, {west,east} UNKNOWN, "
+                             "{east} UNKNOWN, expected no FAIL and a PASS")
         self.c = Capture()
         self.c.predictions["{west}"] = (3, 3, 0, "UNKNOWN")
         rc, got = self.run_arm()
         self.assertEqual(rc, 0, got)
-        self.assertEqual(got["facts"]["prediction"], "{west} UNKNOWN, {west,east} PASS, {east} PASS")
+        self.assertEqual(got["facts"]["prediction"], "searching UNKNOWN, {west} UNKNOWN, {west,east} PASS, {east} PASS")
 
     # ---- the truth rule and the alignment (the C5b2c golden rows) -------------
 
