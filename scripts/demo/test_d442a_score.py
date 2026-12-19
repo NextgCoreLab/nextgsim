@@ -434,6 +434,90 @@ class ScoreTest(unittest.TestCase):
             f.write("nci: 0x20\nsim_position: { x: 120, y: -19, z: 10 }\n")
         self.assertFailsWith("its gNB stands at (120.0, -19.0, 10.0)")
 
+    def test_the_shipped_gnb_configs_name_the_built_in_positions(self):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "config", "demo-d442a")
+        for sene in ("west", "east"):
+            with open(os.path.join(root, f"gnb-{sene}.yaml")) as f:
+                self.assertEqual(s.sim_position(f.read()), s.SENES[sene], sene)
+
+    def test_sim_position_reads_the_flow_and_block_forms(self):
+        cases = {
+            "sim_position: { x: 120, y: -22, z: 10 }\n": (120.0, -22.0, 10.0),
+            "sim_position: {z: 10,x: 120 , y: -22}\n": (120.0, -22.0, 10.0),
+            # A k8s ConfigMap's data block: everything indented, block form.
+            "data:\n  gnb.yaml: |\n    nci: 0x20\n    sim_position:   # metres\n      x: 120\n"
+            "      # the y axis\n      y: -22\n\n      z: 10\n    tac: 1\n": (120.0, -22.0, 10.0),
+            # A nested one (a neighbour's) does not win over the gNB's own.
+            "handover_neighbours:\n  - nci: 1\n    sim_position: { x: 9, y: 9, z: 9 }\n"
+            "sim_position:\n  x: 0\n  y: 22\n  z: 10\n": (0.0, 22.0, 10.0),
+            "sim_position:\n  x: 0\n  y: 22\ntac: 1\n  z: 10\n": None,
+            "sim_position: { x: 0, y: 22 }\n": None,
+            "# sim_position: { x: 0, y: 22, z: 10 }\n": None,
+            "nci: 0x20\n": None,
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(s.sim_position(text), want)
+
+    def _write_east_config(self, text):
+        orig = self.c.write
+
+        def write(d):
+            orig(d)
+            os.makedirs(os.path.join(d, "config"), exist_ok=True)
+            with open(os.path.join(d, "config", "gnb-east.yaml"), "w") as f:
+                f.write(text)
+        self.c.write = write
+
+    def test_the_frame_reads_a_k8s_block_form_config(self):
+        # C8 (NextgCoreLab/nextgcore#2511) copies each gNB's YAML as mounted
+        # (the ConfigMap's data key): the block form at column 0.
+        orig = self.c.write
+
+        def write(d):
+            orig(d)
+            os.makedirs(os.path.join(d, "config"), exist_ok=True)
+            for sene, (x, y, z) in (("west", (0, 22, 10)), ("east", (120, -22, 10))):
+                with open(os.path.join(d, "config", f"gnb-{sene}.yaml"), "w") as f:
+                    f.write(f"nci: 0x10\nsim_position:\n  x: {x}\n  y: {y}\n  z: {z}\ntac: 1\n")
+        self.c.write = write
+        rc, got = self.run_arm()
+        self.assertEqual(rc, 0, got)
+        self.assertEqual(got["facts"]["gnb_positions_from"], {"west": "config", "east": "config"})
+        shutil.rmtree(self.d)
+        self.d = tempfile.mkdtemp(prefix="d442a-score-")
+        self.c = Capture()
+        self._write_east_config("data:\n  gnb.yaml: |\n    sim_position:\n      x: 120\n      y: -22\n"
+                                "      z: 10\n")
+        rc, got = self.run_arm()
+        self.assertEqual(rc, 0, got)
+        self.assertEqual(got["facts"]["gnb_positions_from"], {"west": "built-in", "east": "config"})
+        self.c = Capture()
+        self._write_east_config("sim_position:\n  x: 120\n  y: -19\n  z: 10\n")
+        self.assertFailsWith("its gNB stands at (120.0, -19.0, 10.0)")
+
+    def test_an_unreadable_gnb_config_is_a_harness_error(self):
+        self._write_east_config("nci: 0x20\nsim_position: somewhere\n")
+        rc, got = self.run_arm()
+        self.assertEqual(rc, 3, got)
+        self.assertIn("config/gnb-east.yaml names no sim_position the scorer can read", got["harness"])
+
+    def test_run_json_sim_positions_win(self):
+        # C8's run.json: whole metres as ints, read from each deployed config.
+        self.c.facts["sim_positions"] = {"west": [0, 22, 10], "east": [120, -22, 10]}
+        self._write_east_config("sim_position: { x: 1, y: 2, z: 3 }\n")
+        rc, got = self.run_arm()
+        self.assertEqual(rc, 0, got)
+        self.assertEqual(got["facts"]["gnb_positions_from"], {"west": "run.json", "east": "run.json"})
+        self.c = Capture()
+        self.c.facts["sim_positions"] = {"east": [120, -19, 10]}
+        self.assertFailsWith("its gNB stands at (120.0, -19.0, 10.0)")
+        self.c = Capture()
+        self.c.facts["sim_positions"] = {"east": [120, -22]}
+        rc, got = self.run_arm()
+        self.assertEqual(rc, 3, got)
+        self.assertIn("run.json sim_positions.east is not [x, y, z]: [120, -22]", got["harness"])
+
     def test_a_missing_setup_in_the_capture_fails_the_frame(self):
         del self.c.sen2[1]
         self.assertFailsWith("frame: no SEN2 setup from sene=east in the capture")
