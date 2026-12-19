@@ -655,13 +655,20 @@ pub struct GnbConfig {
     /// AI Agent Framework task enabled (Rel-20)
     #[serde(default)]
     pub agent_enabled: bool,
-    /// The rule-based agents the Agent task runs (nextgsim#483, demo D446A).
+    /// The rule-based agents the Agent task runs (nextgsim#483, demo D446A;
+    /// nextgsim#484, demo D446B).
     ///
-    /// Read only by a gNB built with the `demo-d446a-agent-conflict` feature and
-    /// with that demo active (`demo.enabled` and `demo.d446a-agent-conflict.enabled`);
-    /// otherwise the list is ignored. Empty by default.
+    /// Each demo reads only its own kinds (`load-balancing` and `energy-saving`
+    /// for D446A, `fair-share` and `premium-qos` for D446B), and only in a gNB
+    /// built with its feature and with it active (`demo.enabled` and
+    /// `demo.<key>.enabled`); otherwise the list is ignored. Empty by default.
     #[serde(default)]
     pub agents: Vec<AgentRuleConfig>,
+    /// Demo D446B's Npcf_PolicyAuthorization target (nextgsim#484). Read only by
+    /// a gNB built with the `demo-d446b-agent-mbr` feature and with that demo
+    /// active; otherwise ignored. Absent by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_authorization: Option<PolicyAuthorizationConfig>,
     /// The neighbouring gNBs' cells a D440A paging recommendation may name, with
     /// where each stands (nextgsim#462): the "grid map" a trajectory prediction
     /// is resolved against, since [`Self::handover_neighbours`] carries no
@@ -921,6 +928,7 @@ impl Default for GnbConfig {
             sen2: None,
             agent_enabled: false,
             agents: Vec::new(),
+            policy_authorization: None,
             paging_grid: Vec::new(),
             federated_learning_enabled: false,
             quic_enabled: false,
@@ -1230,6 +1238,12 @@ pub enum AgentRuleKind {
     /// Switches this gNB's own `cell` off the air once it has carried no UE for
     /// `grace_s` (TS 38.300 §15.4.2.1 context; the policy is non-normative).
     EnergySaving,
+    /// Demo D446B (nextgsim#484): asks for the configured UE's downlink to be
+    /// capped at `mar_bw_dl`, so that the cell's UEs share it.
+    FairShare,
+    /// Demo D446B (nextgsim#484): asks for the configured UE's downlink at
+    /// `mar_bw_dl`, more than its fair share.
+    PremiumQos,
 }
 
 /// A remote agent whose inbound handovers this gNB can name in its audit
@@ -1272,6 +1286,11 @@ pub struct AgentRuleConfig {
     /// `energy-saving`: remote agents its inbound handovers come from.
     #[serde(default)]
     pub peers: Vec<AgentPeerConfig>,
+    /// `fair-share` and `premium-qos` (D446B, nextgsim#484): the downlink bit rate
+    /// the agent asks for, as a TS 29.571 `BitRate` (`"1 Mbps"`); see
+    /// [`bit_rate_bps`]. Absent for the other kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mar_bw_dl: Option<String>,
 }
 
 fn default_agent_load_threshold_ues() -> u32 {
@@ -1288,10 +1307,66 @@ impl AgentRuleConfig {
     /// The intent priority: the configured one, else the kind's default.
     pub fn priority(&self) -> u8 {
         self.priority.unwrap_or(match self.kind {
-            AgentRuleKind::LoadBalancing => 8,
-            AgentRuleKind::EnergySaving => 5,
+            AgentRuleKind::LoadBalancing | AgentRuleKind::FairShare => 8,
+            AgentRuleKind::EnergySaving | AgentRuleKind::PremiumQos => 5,
         })
     }
+}
+
+/// Where demo D446B's agents send their decision (nextgsim#484): the PCF's
+/// Npcf_PolicyAuthorization service, for one UE's downlink flow. The gNB acts as
+/// a trusted AF; the UE's address comes from this config, not from the network.
+///
+/// Read only by a gNB built with the `demo-d446b-agent-mbr` feature and with that
+/// demo active; otherwise ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyAuthorizationConfig {
+    /// The PCF's apiRoot, e.g. `http://pcf.nextgcore:7777`; the request goes to
+    /// `{pcf_uri}/npcf-policyauthorization/v1/app-sessions`.
+    pub pcf_uri: String,
+    /// The UE's IPv4 address on its PDU session (`ueIpv4`, TS 29.514).
+    pub ue_ipv4: std::net::Ipv4Addr,
+    /// The IPFilterRule of the media sub-component (`fDescs`, TS 29.514), e.g.
+    /// `permit out 17 from 10.45.0.1 to 10.45.0.2`: downlink only.
+    pub flow_description: String,
+    /// The AF's notification URI (`notifUri`), mandatory in the request. The gNB
+    /// serves nothing there; the PCF's notifications to it fail and are logged.
+    pub notif_uri: String,
+}
+
+/// A TS 29.571 `BitRate` (`"<number> <unit>"`, the unit one of bps, Kbps, Mbps,
+/// Gbps or Tbps, the number with at most one decimal point) in bit/s. Zero and a
+/// rate past `u64::MAX` are refused: a zero MBR would black-hole the flow.
+pub fn bit_rate_bps(rate: &str) -> Result<u64, String> {
+    let bad = || format!("{rate:?} is not a BitRate such as \"1 Mbps\" (TS 29.571)");
+    let (number, unit) = rate.split_once(' ').ok_or_else(bad)?;
+    let scale: u64 = match unit {
+        "bps" => 1,
+        "Kbps" => 1_000,
+        "Mbps" => 1_000_000,
+        "Gbps" => 1_000_000_000,
+        "Tbps" => 1_000_000_000_000,
+        _ => return Err(bad()),
+    };
+    let (whole, frac) = number.split_once('.').unwrap_or((number, ""));
+    let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || (number.contains('.') && !digits(frac)) {
+        return Err(bad());
+    }
+    let whole: u64 = whole.parse().map_err(|_| bad())?;
+    let mut bps = whole.checked_mul(scale).ok_or_else(bad)?;
+    let mut place = scale;
+    for d in frac.bytes() {
+        place /= 10;
+        bps = bps
+            .checked_add(u64::from(d - b'0') * place)
+            .ok_or_else(bad)?;
+    }
+    if bps == 0 {
+        return Err(format!("{rate:?} is zero: an MBR of 0 would carry nothing"));
+    }
+    Ok(bps)
 }
 
 /// One neighbouring gNB cell of the D440A paging grid (nextgsim#462).
@@ -4707,6 +4782,116 @@ configured_nssai:
                 motionless(base.clone()),
                 "{file} differs from ue-n2ho.yaml only in its motion and truth log"
             );
+        }
+    }
+
+    // ---- nextgsim#484 S484-1: demo D446B's config ----
+
+    const D446B_GNB: &str = r#"
+agents:
+  - { id: fair-1, kind: fair-share, cell: 16, mar_bw_dl: "1 Mbps" }
+  - { id: premium-1, kind: premium-qos, cell: 16, mar_bw_dl: "100 Mbps" }
+policy_authorization:
+  pcf_uri: http://pcf.nextgcore:7777
+  ue_ipv4: 10.45.0.2
+  flow_description: permit out 17 from 10.45.0.1 to 10.45.0.2
+  notif_uri: http://10.100.200.11:9/npcf-af
+"#;
+
+    fn d446b_part() -> GnbConfig {
+        let base = serde_yaml::to_value(GnbConfig::default()).unwrap();
+        let mut map = base.as_mapping().unwrap().clone();
+        let part: serde_yaml::Value = serde_yaml::from_str(D446B_GNB).unwrap();
+        for (k, v) in part.as_mapping().unwrap() {
+            map.insert(k.clone(), v.clone());
+        }
+        serde_yaml::from_value(serde_yaml::Value::Mapping(map)).unwrap()
+    }
+
+    #[test]
+    fn the_d446b_agents_and_policy_authorization_parse_484() {
+        let c = d446b_part();
+        assert_eq!(c.agents[0].kind, AgentRuleKind::FairShare);
+        assert_eq!(c.agents[0].mar_bw_dl.as_deref(), Some("1 Mbps"));
+        assert_eq!(c.agents[0].priority(), 8);
+        assert_eq!(c.agents[1].kind, AgentRuleKind::PremiumQos);
+        assert_eq!(c.agents[1].priority(), 5);
+        let pa = c.policy_authorization.as_ref().unwrap();
+        assert_eq!(pa.ue_ipv4, Ipv4Addr::new(10, 45, 0, 2));
+        assert_eq!(pa.pcf_uri, "http://pcf.nextgcore:7777");
+        // And back: the same config after a round trip.
+        let again: GnbConfig = serde_yaml::from_str(&c.to_yaml().unwrap()).unwrap();
+        assert_eq!(again.agents, c.agents);
+        assert_eq!(again.policy_authorization, c.policy_authorization);
+    }
+
+    /// A config without D446B writes neither key, so its YAML is as before.
+    #[test]
+    fn a_config_without_d446b_serialises_as_before_484() {
+        let yaml = GnbConfig::default().to_yaml().unwrap();
+        assert!(!yaml.contains("policy_authorization"), "{yaml}");
+        let lb = AgentRuleConfig {
+            id: "lb-1".into(),
+            kind: AgentRuleKind::LoadBalancing,
+            cell: 16,
+            priority: None,
+            load_threshold_ues: 1,
+            grace_s: 20,
+            handback_hold_s: 60,
+            peers: vec![],
+            mar_bw_dl: None,
+        };
+        let yaml = serde_yaml::to_string(&lb).unwrap();
+        assert!(!yaml.contains("mar_bw_dl"), "{yaml}");
+        assert_eq!(serde_yaml::from_str::<AgentRuleConfig>(&yaml).unwrap(), lb);
+    }
+
+    #[test]
+    fn the_policy_authorization_block_refuses_unknown_and_bad_fields_484() {
+        let ok = "pcf_uri: x\nue_ipv4: 10.45.0.2\nflow_description: f\nnotif_uri: n\n";
+        assert!(serde_yaml::from_str::<PolicyAuthorizationConfig>(ok).is_ok());
+        let unknown = format!("{ok}oauth2: true\n");
+        let e = serde_yaml::from_str::<PolicyAuthorizationConfig>(&unknown).unwrap_err();
+        assert!(e.to_string().contains("unknown field `oauth2`"), "{e}");
+        let bad_ip = ok.replace("10.45.0.2", "10.45.0");
+        assert!(serde_yaml::from_str::<PolicyAuthorizationConfig>(&bad_ip).is_err());
+        let missing = ok.replace("notif_uri: n\n", "");
+        let e = serde_yaml::from_str::<PolicyAuthorizationConfig>(&missing).unwrap_err();
+        assert!(e.to_string().contains("notif_uri"), "{e}");
+        let kind = "id: a\nkind: fairshare\ncell: 1\n";
+        assert!(serde_yaml::from_str::<AgentRuleConfig>(kind).is_err());
+    }
+
+    #[test]
+    fn a_bit_rate_is_read_as_ts_29_571_writes_it_484() {
+        for (rate, bps) in [
+            ("1 Mbps", 1_000_000),
+            ("1.5 Mbps", 1_500_000),
+            ("100 Kbps", 100_000),
+            ("2 Gbps", 2_000_000_000),
+            ("1 Tbps", 1_000_000_000_000),
+            ("64 bps", 64),
+            ("0.25 Kbps", 250),
+            ("18446744073709551615 bps", u64::MAX),
+        ] {
+            assert_eq!(bit_rate_bps(rate), Ok(bps), "{rate}");
+        }
+        for rate in [
+            "0 bps",
+            "0.0 Mbps",
+            "fast",
+            "1Mbps",
+            "1 mbps",
+            "1  Mbps",
+            "1. Mbps",
+            ".5 Mbps",
+            "-1 Mbps",
+            "1 Mbps ",
+            "18446744073709551616 bps",
+            "20000000 Tbps",
+            "",
+        ] {
+            assert!(bit_rate_bps(rate).is_err(), "{rate:?} accepted");
         }
     }
 }

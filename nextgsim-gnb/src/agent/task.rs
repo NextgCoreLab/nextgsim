@@ -490,6 +490,7 @@ mod tests {
                 grace_s: 20,
                 handback_hold_s: 60,
                 peers: vec![],
+                mar_bw_dl: None,
             }],
             ..GnbConfig::default()
         };
