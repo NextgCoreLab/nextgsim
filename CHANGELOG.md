@@ -56,6 +56,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   page `demos/d443f-compute-upf.md` reports one local compose run per arm. No CI job. Part of #476
 
 ### Changed
+- The gNB's agent-demo audit, which `nr-cli <gnb> agent-audit [--json]` shows, now keeps its newest
+  1024 entries. Past that the oldest are dropped, and `seq` keeps counting, so a dropped range shows
+  as a gap; the `[demo:<key>] audit #N` log lines still record every step. Before, it grew without
+  bound. The audit and the command move from D446A's module into one the agent demos share, under
+  the internal cargo feature `agent-demo`, which `demo-d446a-agent-conflict` enables. D446A's
+  output is unchanged byte for byte. #484
 - The intra-gNB and DAPS handover commands restate the UE's DRBs in a `radioBearerConfig` beside
   their `fullConfig`, as the inter-gNB command does since #626, and the UE applies TS 38.331
   §5.3.5.11 as written. A `fullConfig` handover command that names no DRB now releases the UE's

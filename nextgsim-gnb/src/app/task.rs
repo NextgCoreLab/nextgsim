@@ -246,9 +246,9 @@ impl AppTask {
             return;
         }
 
-        // `agent-audit [--json]` (nextgsim#483): the D446A demo's agent audit.
-        #[cfg(feature = "demo-d446a-agent-conflict")]
-        if let Some(result) = crate::agent::d446a::route_cli(&cmd.command) {
+        // `agent-audit [--json]` (nextgsim#483): the agent demos' audit (#484 A1).
+        #[cfg(feature = "agent-demo")]
+        if let Some(result) = crate::agent::audit::route_cli(&cmd.command) {
             if let Some(server) = &self.cli_server {
                 let sent = match result {
                     Ok(out) => server.send_result(cmd.client_addr, out).await,
