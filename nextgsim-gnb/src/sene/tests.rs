@@ -1,0 +1,1210 @@
+//! The SEN2 client against an in-process h2c stub standing in for the NRF (NF
+//! management, discovery, the token endpoint) and a SenF's `/sen2/v0` routes,
+//! and the wire types against nextgcore's sen2/v0 golden fixtures.
+
+use std::collections::VecDeque;
+use std::sync::Mutex as StdMutex;
+
+use bytes::{Bytes, BytesMut};
+use nextgsim_common::config::Sen2ModelConfig;
+use nextgsim_isac::detection::{Detection, DetectionKind};
+use serde_json::json;
+use tokio::net::TcpListener;
+
+use super::*;
+use wire::{WireDetection, MAX_DOPPLER_MPS};
+
+/// nextgcore's sen2/v0 fixtures (`src/bins/nextgcore-senfd/tests/fixtures/
+/// sen2-v0/`), vendored byte for byte from NextgCoreLab/nextgcore at
+/// fd1908b0 (the sen2/v0 schema, nextgcore#2486): the valid messages a gNB
+/// sends or reads, the error bodies it handles, and the polar and Doppler
+/// conventions.
+fn fixture(name: &str) -> Value {
+    let text = match name {
+        "setup-request" => include_str!("fixtures/sen2-v0/setup-request.json"),
+        "setup-response-idle" => include_str!("fixtures/sen2-v0/setup-response-idle.json"),
+        "setup-response-restart-active" => {
+            include_str!("fixtures/sen2-v0/setup-response-restart-active.json")
+        }
+        "report" => include_str!("fixtures/sen2-v0/report.json"),
+        "report-poll" => include_str!("fixtures/sen2-v0/report-poll.json"),
+        "directive-activate" => include_str!("fixtures/sen2-v0/directive-activate.json"),
+        "directive-deactivate" => include_str!("fixtures/sen2-v0/directive-deactivate.json"),
+        "directive-params" => include_str!("fixtures/sen2-v0/directive-params.json"),
+        "directive-unknown-commands" => {
+            include_str!("fixtures/sen2-v0/directive-unknown-commands.json")
+        }
+        "error-409-setup-required" => {
+            include_str!("fixtures/sen2-v0/error-409-setup-required.json")
+        }
+        "error-429-report-rate-exceeded" => {
+            include_str!("fixtures/sen2-v0/error-429-report-rate-exceeded.json")
+        }
+        "error-413-max-json-size-exceeded" => {
+            include_str!("fixtures/sen2-v0/error-413-max-json-size-exceeded.json")
+        }
+        "error-500-insufficient-resources" => {
+            include_str!("fixtures/sen2-v0/error-500-insufficient-resources.json")
+        }
+        "report-after-gap" => include_str!("fixtures/sen2-v0/report-after-gap.json"),
+        "conventions/polar-doppler" => {
+            include_str!("fixtures/sen2-v0/conventions/polar-doppler.json")
+        }
+        other => panic!("no fixture {other}"),
+    };
+    serde_json::from_str(text).unwrap()
+}
+
+#[derive(Debug, Clone)]
+struct Seen {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    body: Bytes,
+}
+
+type Handler = Arc<dyn Fn(&Seen, &str) -> (u16, String) + Send + Sync>;
+
+/// One stub on 127.0.0.1:0 answering every request through `handler`, which is
+/// also told the stub's own base URI (for the discovery answer).
+struct Stub {
+    base: String,
+    seen: Arc<StdMutex<Vec<Seen>>>,
+}
+
+impl Stub {
+    async fn start(handler: impl Fn(&Seen, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let handler: Handler = Arc::new(handler);
+        let (seen2, base2) = (seen.clone(), base.clone());
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let (handler, seen, base) = (handler.clone(), seen2.clone(), base2.clone());
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(sock).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let (handler, seen, base) = (handler.clone(), seen.clone(), base.clone());
+                        tokio::spawn(async move {
+                            let (parts, mut body) = req.into_parts();
+                            let mut buf = BytesMut::new();
+                            while let Some(Ok(c)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(c.len());
+                                buf.extend_from_slice(&c);
+                            }
+                            let s = Seen {
+                                method: parts.method.to_string(),
+                                path: parts
+                                    .uri
+                                    .path_and_query()
+                                    .map_or_else(String::new, |p| p.as_str().to_string()),
+                                auth: parts
+                                    .headers
+                                    .get("authorization")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_string),
+                                body: buf.freeze(),
+                            };
+                            seen.lock().unwrap().push(s.clone());
+                            let (status, body) = handler(&s, &base);
+                            let resp = http::Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(Bytes::from(body), true);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        Self { base, seen }
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn on(&self, path: &str) -> Vec<Seen> {
+        self.seen().into_iter().filter(|s| s.path == path).collect()
+    }
+
+    fn reports(&self) -> Vec<Value> {
+        self.on(wire::REPORTS_PATH)
+            .iter()
+            .map(|s| serde_json::from_slice(&s.body).unwrap())
+            .collect()
+    }
+}
+
+const TOKEN: &str = "tok-sen2";
+
+/// A scripted SenF behind a conformant NRF. Each setup and each report takes
+/// the next scripted answer; once a script runs out, the answer is 200 with
+/// the last directive's state and period and no commands (setup: IDLE at
+/// 500 ms).
+#[derive(Clone)]
+struct SenF {
+    setup: Arc<StdMutex<VecDeque<(u16, Value)>>>,
+    reports: Arc<StdMutex<VecDeque<(u16, Value)>>>,
+    last: Arc<StdMutex<Value>>,
+    token_status: u16,
+}
+
+impl SenF {
+    fn new() -> Self {
+        Self {
+            setup: Arc::new(StdMutex::new(VecDeque::new())),
+            reports: Arc::new(StdMutex::new(VecDeque::new())),
+            last: Arc::new(StdMutex::new(directive("IDLE", 500, json!([])))),
+            token_status: 200,
+        }
+    }
+
+    fn setup_answers(self, a: &[(u16, Value)]) -> Self {
+        self.setup.lock().unwrap().extend(a.iter().cloned());
+        self
+    }
+
+    fn report_answers(self, a: &[(u16, Value)]) -> Self {
+        self.reports.lock().unwrap().extend(a.iter().cloned());
+        self
+    }
+
+    /// `answer`, remembered as the last directive when it is one.
+    fn answer(&self, answer: (u16, Value)) -> (u16, String) {
+        if answer.0 == 200 && answer.1.get("state").is_some() {
+            let mut d = answer.1.clone();
+            d["commands"] = json!([]);
+            *self.last.lock().unwrap() = d;
+        }
+        (answer.0, answer.1.to_string())
+    }
+
+    fn handler(self) -> impl Fn(&Seen, &str) -> (u16, String) + Send + Sync + 'static {
+        move |s, base| {
+            if s.path.starts_with("/nnrf-nfm/v1/nf-instances/") {
+                (201, "{}".into())
+            } else if s.path.starts_with("/nnrf-disc/v1/nf-instances") {
+                let (host, port) = base.trim_start_matches("http://").split_once(':').unwrap();
+                (
+                    200,
+                    json!({"nfInstances": [{"nfType": "SENF", "nfServices": [
+                        {"serviceName": "nsenf-sensing"},
+                        {"serviceName": "sen2", "scheme": "http",
+                         "ipEndPoints": [{"ipv4Address": host, "port": port.parse::<u16>().unwrap()}]}]}]})
+                    .to_string(),
+                )
+            } else if s.path == nextgsim_sbi_client::TOKEN_PATH {
+                if self.token_status != 200 {
+                    return (self.token_status, r#"{"error":"invalid_scope"}"#.into());
+                }
+                (
+                    200,
+                    format!(
+                        r#"{{"access_token":"{TOKEN}","token_type":"Bearer","expires_in":3600,"scope":"sen2"}}"#
+                    ),
+                )
+            } else if s.path == wire::SETUP_PATH {
+                let next = self.setup.lock().unwrap().pop_front();
+                self.answer(next.unwrap_or((200, directive("IDLE", 500, json!([])))))
+            } else if s.path == wire::REPORTS_PATH {
+                let next = self.reports.lock().unwrap().pop_front();
+                let last = self.last.lock().unwrap().clone();
+                self.answer(next.unwrap_or((200, last)))
+            } else {
+                (404, String::new())
+            }
+        }
+    }
+}
+
+fn directive(state: &str, period: u64, commands: Value) -> Value {
+    json!({"state": state, "reportPeriodMs": period, "commands": commands})
+}
+
+fn activate() -> (u16, Value) {
+    (
+        200,
+        directive(
+            "ACTIVE",
+            500,
+            json!([{"type": "ACTIVATE", "reportPeriodMs": 500}]),
+        ),
+    )
+}
+
+fn active_setup() -> (u16, Value) {
+    (200, directive("ACTIVE", 100, json!([])))
+}
+
+fn config(nrf: &str, senf: Option<&str>, key_dir: &std::path::Path) -> GnbConfig {
+    GnbConfig {
+        nci: 0x10,
+        isac_enabled: true,
+        sen2: Some(Sen2Config {
+            nrf_uri: nrf.to_string(),
+            senf_uri: senf.map(str::to_string),
+            nf_instance_id: "6b1d7e3c-0000-4000-8000-000000000713".into(),
+            sene_id: "gnb-west".into(),
+            position_enu_m: [-60.0, 0.0, 10.0],
+            sensing_range_m: 90.0,
+            model: Sen2ModelConfig {
+                pd: 1.0,
+                fa_rate: 0.0,
+                ..Sen2ModelConfig::default()
+            },
+            seed: 469,
+            cca_key_file: key_dir.join("sen2.key"),
+            cca_public_jwk_dir: None,
+        }),
+        ..GnbConfig::default()
+    }
+}
+
+/// A drone 40 m up, `x` m east of the origin, flying west at 5 m/s.
+fn drone(x: f64) -> ScenePoint {
+    ScenePoint {
+        position: Vector3::new(x, 20.0, 40.0),
+        velocity: Some(Vector3::new(-5.0, 0.0, 0.0)),
+    }
+}
+
+/// A client against a fresh stub, and the stub. `configured_senf`: the stub is
+/// named as the SenF; otherwise it is discovered at the NRF.
+async fn client(senf: SenF, configured_senf: bool) -> (Sen2Client, Stub, tempfile::TempDir) {
+    let stub = Stub::start(senf.handler()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let senf_uri = configured_senf.then(|| stub.base.clone());
+    let c = Sen2Client::new(&config(&stub.base, senf_uri.as_deref(), dir.path())).unwrap();
+    (c, stub, dir)
+}
+
+#[derive(Debug)]
+struct Deny;
+
+impl SensingPolicy for Deny {
+    fn authorize(&self, _: &SensingConsumer, _: &SensingApiRequest) -> PolicyDecision {
+        PolicyDecision::Deny {
+            reason: "no consent".into(),
+        }
+    }
+}
+
+const FC: f64 = 3.5e9;
+
+fn detection(az_engine_deg: f64, doppler_hz: Option<f64>) -> Detection {
+    Detection {
+        range_m: 63.21,
+        az_deg: az_engine_deg,
+        el_deg: 12.4,
+        doppler_hz,
+        sigma_range_m: 0.5,
+        sigma_az_deg: 0.3,
+        sigma_el_deg: 0.3,
+        sigma_doppler_hz: doppler_hz.map(|_| wire::sigma_mps_to_hz(0.2, FC)),
+        kind: DetectionKind::Ghost,
+    }
+}
+
+// ---- the wire, against the fixtures ----------------------------------------
+
+/// The encoder produces `report.json` member for member: a bearing from the
+/// engine's east-based azimuth, a receding-positive `dopplerMps` from the
+/// engine's approaching-positive Hz, `sigma.dopplerMps` exactly when there is
+/// a Doppler, and no kind.
+#[test]
+fn the_encoder_produces_the_report_fixture() {
+    // report.json: azDeg 47.9 (bearing) is engine 42.1; dopplerMps -4.1 m/s
+    // (approaching) is +2 * 4.1 * fc / c Hz.
+    let f_hz = 2.0 * 4.1 * FC / 299_792_458.0;
+    let first = detection(90.0 - 47.9, Some(f_hz));
+    let second = Detection {
+        range_m: 81.7,
+        el_deg: 2.1,
+        ..detection(90.0 - -133.0, None)
+    };
+    let r = Report::new("gnb-west", 42, 1_797_595_200_000, &[first, second], FC);
+    let got = serde_json::to_value(&r).unwrap();
+    let want = fixture("report");
+    assert_json_near(&got, &want, "");
+    // A poll.
+    let poll =
+        serde_json::to_value(Report::new("gnb-west", 43, 1_797_595_201_000, &[], FC)).unwrap();
+    assert_eq!(poll, fixture("report-poll"));
+}
+
+/// `got` equals `want` member for member, numbers within 1e-9.
+fn assert_json_near(got: &Value, want: &Value, at: &str) {
+    match (got, want) {
+        (Value::Object(g), Value::Object(w)) => {
+            let mut gk: Vec<&String> = g.keys().collect();
+            let mut wk: Vec<&String> = w.keys().collect();
+            gk.sort();
+            wk.sort();
+            assert_eq!(gk, wk, "members at {at:?}");
+            for k in wk {
+                assert_json_near(&g[k], &w[k], &format!("{at}/{k}"));
+            }
+        }
+        (Value::Array(g), Value::Array(w)) => {
+            assert_eq!(g.len(), w.len(), "length at {at:?}");
+            for (i, (a, b)) in g.iter().zip(w).enumerate() {
+                assert_json_near(a, b, &format!("{at}/{i}"));
+            }
+        }
+        (Value::Number(g), Value::Number(w)) => {
+            let (g, w) = (g.as_f64().unwrap(), w.as_f64().unwrap());
+            assert!((g - w).abs() < 1e-9, "{at}: {g} != {w}");
+        }
+        (g, w) => assert_eq!(g, w, "at {at:?}"),
+    }
+}
+
+/// The setup the client sends for the fixture's SenE is `setup-request.json`.
+#[test]
+fn the_setup_request_is_the_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Sen2Client::new(&config("http://127.0.0.1:1", None, dir.path())).unwrap();
+    assert_json_near(
+        &serde_json::to_value(c.setup_request()).unwrap(),
+        &fixture("setup-request"),
+        "",
+    );
+    // And the fixture parses as the request type (no member the gNB lacks).
+    let _: SetupRequest = serde_json::from_value(fixture("setup-request")).unwrap();
+    let _: Report = serde_json::from_value(fixture("report")).unwrap();
+    // A gap in seq is valid (sen2/v0 §4.1): the client moves seq on for
+    // every report posted, answered or not.
+    let gap: Report = serde_json::from_value(fixture("report-after-gap")).unwrap();
+    assert_eq!(gap.seq, 47);
+}
+
+/// sen2/v0 §2's conventions, end to end through the engine and the encoder:
+/// for each truth case in `conventions/polar-doppler.json`, a noise-free
+/// detection stage at the fixture's SenE position, encoded, gives the
+/// expected rangeM, azDeg (the bearing from north, clockwise, -180 not 180),
+/// elDeg and dopplerMps (dr/dt, positive receding).
+#[test]
+fn the_polar_doppler_conventions_hold() {
+    let conv = fixture("conventions/polar-doppler");
+    let enu = |v: &Value| {
+        Vector3::new(
+            v["e"].as_f64().unwrap(),
+            v["n"].as_f64().unwrap(),
+            v["u"].as_f64().unwrap(),
+        )
+    };
+    let sensor = enu(&conv["senePositionEnuM"]);
+    let model = DetectionModel {
+        sigma_range_m: 0.0,
+        sigma_az_deg: 0.0,
+        sigma_el_deg: 0.0,
+        // Above zero, or the encoder omits the Doppler; 1e-9 Hz is 4e-11 m/s.
+        sigma_doppler_hz: 1e-9,
+        carrier_hz: FC,
+        pd: 1.0,
+        fa_rate: 0.0,
+        ghost_rate: 0.0,
+        ghost_extra_range_m: 0.0,
+        max_range_m: 1_000.0,
+    };
+    let cases = conv["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 6);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let point = ScenePoint {
+            position: enu(&case["positionEnuM"]),
+            velocity: Some(enu(&case["velocityEnuMps"])),
+        };
+        let mut stage = DetectionStage::new(model.clone(), 1).unwrap();
+        let d = stage.detect(sensor, &[point]);
+        assert_eq!(d.len(), 1, "{name}");
+        let report = serde_json::to_value(Report::new("g", 0, 0, &d, FC)).unwrap();
+        let got = &report["detections"][0];
+        let want = &case["expected"];
+        for k in ["rangeM", "azDeg", "elDeg", "dopplerMps"] {
+            let (g, w) = (got[k].as_f64(), want[k].as_f64().unwrap());
+            assert!(
+                g.is_some_and(|g| (g - w).abs() < 1e-6),
+                "{name}: {k} {g:?}, want {w}"
+            );
+        }
+    }
+}
+
+/// Every directive fixture decodes: unknown commands, HINT and unknown members
+/// inside a command are ignored.
+#[test]
+fn the_directive_fixtures_decode() {
+    let d: Directive = serde_json::from_value(fixture("setup-response-idle")).unwrap();
+    assert_eq!(
+        (d.state, d.report_period_ms, d.commands.len()),
+        (SeneState::Idle, 1000, 0)
+    );
+    let d: Directive = serde_json::from_value(fixture("setup-response-restart-active")).unwrap();
+    assert_eq!(d.state, SeneState::Active);
+    assert_eq!(
+        d.commands,
+        [Command::Activate {
+            report_period_ms: Some(100)
+        }]
+    );
+    let d: Directive = serde_json::from_value(fixture("directive-deactivate")).unwrap();
+    assert_eq!(d.state, SeneState::Idle);
+    assert_eq!(d.commands, [Command::Deactivate {}]);
+    let d: Directive = serde_json::from_value(fixture("directive-params")).unwrap();
+    assert_eq!(
+        d.commands,
+        [Command::Params {
+            report_period_ms: Some(200),
+            max_detections: Some(16)
+        }]
+    );
+    let d: Directive = serde_json::from_value(fixture("directive-unknown-commands")).unwrap();
+    assert_eq!(
+        d.commands,
+        [
+            Command::Hint {},
+            Command::Unknown,
+            Command::Activate {
+                report_period_ms: Some(100)
+            }
+        ]
+    );
+    let _: Directive = serde_json::from_value(fixture("directive-activate")).unwrap();
+    assert!(wire::directive_of(b"").is_err());
+    assert!(wire::directive_of(br#"{"state":"SLEEPING","reportPeriodMs":1}"#).is_err());
+    let body = fixture("error-409-setup-required").to_string();
+    assert_eq!(
+        wire::cause_of(body.as_bytes()).as_deref(),
+        Some(wire::SETUP_REQUIRED)
+    );
+    assert_eq!(wire::cause_of(b"not json"), None);
+}
+
+/// Bearings: engine east (0) is 90, north (90) is 0, west is -90, south is
+/// -180 (the range is [-180, 180)).
+#[test]
+fn engine_azimuths_become_bearings() {
+    assert!((wire::bearing_deg(0.0) - 90.0).abs() < 1e-12);
+    assert!(wire::bearing_deg(90.0).abs() < 1e-12);
+    assert!((wire::bearing_deg(180.0) + 90.0).abs() < 1e-12);
+    assert!((wire::bearing_deg(-180.0) + 90.0).abs() < 1e-12);
+    assert!((wire::bearing_deg(-90.0) + 180.0).abs() < 1e-12);
+    assert!((wire::bearing_deg(-170.0) + 100.0).abs() < 1e-12);
+    for a in [-180.0, -90.5, 0.0, 33.3, 179.99] {
+        let b = wire::bearing_deg(a);
+        assert!((-180.0..180.0).contains(&b), "{a} -> {b}");
+    }
+}
+
+/// A Doppler senfd would refuse is omitted with its sigma; the rest of the
+/// detection is kept.
+#[test]
+fn an_out_of_range_doppler_is_omitted() {
+    let too_fast = 2.0 * (MAX_DOPPLER_MPS + 1.0) * FC / 299_792_458.0;
+    let w = WireDetection::from_detection(3, &detection(10.0, Some(too_fast)), FC);
+    assert_eq!((w.doppler_mps, w.sigma.doppler_mps), (None, None));
+    assert_eq!(w.detection_id, 3);
+    let at_limit = 2.0 * MAX_DOPPLER_MPS * FC / 299_792_458.0;
+    let w = WireDetection::from_detection(0, &detection(10.0, Some(at_limit)), FC);
+    assert!((w.doppler_mps.unwrap() + MAX_DOPPLER_MPS).abs() < 1e-9);
+    let mut zero_sigma = detection(10.0, Some(1.0));
+    zero_sigma.sigma_doppler_hz = Some(0.0);
+    let w = WireDetection::from_detection(0, &zero_sigma, FC);
+    assert_eq!((w.doppler_mps, w.sigma.doppler_mps), (None, None));
+    let w = WireDetection::from_detection(0, &detection(10.0, Some(f64::NAN)), FC);
+    assert_eq!(w.doppler_mps, None);
+    let all = [
+        detection(10.0, Some(too_fast)),
+        detection(10.0, Some(at_limit)),
+        zero_sigma,
+        detection(10.0, Some(f64::NAN)),
+        detection(10.0, None),
+    ];
+    assert_eq!(wire::doppler_omitted(&all, FC), 3);
+}
+
+/// sen2/v0 §4.2: what the SenE drops (a range beyond sensingRangeM) or trims
+/// (a Doppler beyond ±300 m/s) rather than send is counted in `sen2-status`.
+/// With Pd 1 and no false alarms or ghosts, each report's two targets are
+/// either posted or counted as dropped.
+#[tokio::test]
+async fn range_drops_and_doppler_omissions_are_counted() {
+    let senf = SenF::new().setup_answers(&[active_setup()]);
+    let (mut c, stub, _dir) = client(senf, true).await;
+    c.step(&[], 0).await;
+    // 89.9 m from the sensor at (-60, 0, 10): sigma 0.5 puts it past 90
+    // often. And a fast drone (400 m/s radial), in range.
+    let edge = ScenePoint {
+        position: Vector3::new(29.9, 0.0, 10.0),
+        velocity: None,
+    };
+    let fast = ScenePoint {
+        position: Vector3::new(-60.0, 30.0, 10.0),
+        velocity: Some(Vector3::new(0.0, 400.0, 0.0)),
+    };
+    let mut posted = 0;
+    for i in 0..40 {
+        c.step(&[edge, fast], 100 * (i + 1)).await;
+    }
+    let mut fast_seen = 0;
+    for r in stub.reports() {
+        for d in r["detections"].as_array().unwrap() {
+            posted += 1;
+            assert!(d.get("dopplerMps").is_none() && d["sigma"].get("dopplerMps").is_none());
+            if (d["rangeM"].as_f64().unwrap() - 30.0).abs() < 5.0 {
+                fast_seen += 1;
+            }
+        }
+    }
+    let s = c.status().lock().unwrap().clone();
+    assert_eq!(posted + s.dropped_beyond_range, 80, "{s:?}");
+    assert!(
+        s.dropped_beyond_range > 0,
+        "the edge point fell past 90 at least once"
+    );
+    assert_eq!(s.doppler_omitted, fast_seen);
+    assert_eq!(fast_seen, 40);
+}
+
+#[test]
+fn the_senf_is_found_by_its_sen2_service() {
+    let r = json!({"nfInstances": [
+        {"nfType": "SENF", "ipv4Addresses": ["10.0.0.1"],
+         "nfServices": [{"serviceName": "nsenf-sensing"}]},
+        {"nfType": "SENF", "nfServices": [{"serviceName": "sen2", "scheme": "https",
+            "ipEndPoints": [{"ipv4Address": "10.0.0.2", "port": 8443}]}]}]});
+    assert_eq!(
+        senf_from_search_result(&r).as_deref(),
+        Some("https://10.0.0.2:8443")
+    );
+    let r = json!({"nfInstances": [{"ipv4Addresses": ["10.0.0.3"],
+        "nfServices": [{"serviceName": "sen2"}]}]});
+    assert_eq!(
+        senf_from_search_result(&r).as_deref(),
+        Some("http://10.0.0.3:7777")
+    );
+    let r = json!({"nfInstances": [{"ipv4Addresses": ["10.0.0.4"],
+        "nfServices": [{"serviceName": "nsenf-sensing"}]}]});
+    assert_eq!(senf_from_search_result(&r), None);
+    assert_eq!(senf_from_search_result(&json!({})), None);
+}
+
+#[test]
+fn every_sen2_field_is_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = config("http://nrf", None, dir.path()).sen2.unwrap();
+    assert!(validate_config(&good).is_ok());
+    type Mutate = fn(&mut Sen2Config);
+    let cases: [(&str, Mutate); 16] = [
+        ("sen2.nrf_uri", |c| c.nrf_uri = " ".into()),
+        ("sen2.senf_uri", |c| c.senf_uri = Some(String::new())),
+        ("sen2.sene_id", |c| c.sene_id = String::new()),
+        ("sen2.sene_id", |c| c.sene_id = "a".repeat(65)),
+        ("sen2.sene_id", |c| c.sene_id = "gnb west".into()),
+        ("sen2.sene_id", |c| c.sene_id = "gnb/west".into()),
+        ("sen2.nf_instance_id", |c| c.nf_instance_id = String::new()),
+        ("sen2.position_enu_m", |c| c.position_enu_m[1] = f64::NAN),
+        ("sen2.position_enu_m", |c| c.position_enu_m[2] = 100_001.0),
+        ("sen2.sensing_range_m", |c| c.sensing_range_m = 0.0),
+        ("sen2.sensing_range_m", |c| c.sensing_range_m = 10_001.0),
+        ("sen2.model.sigma_range_m", |c| c.model.sigma_range_m = 0.0),
+        ("sen2.model.sigma_az_deg", |c| c.model.sigma_az_deg = 91.0),
+        ("sen2.model.sigma_el_deg", |c| c.model.sigma_el_deg = -1.0),
+        ("sen2.model.sigma_doppler_mps", |c| {
+            c.model.sigma_doppler_mps = 101.0
+        }),
+        ("sen2: pd", |c| c.model.pd = 2.0),
+    ];
+    for (want, mutate) in cases {
+        let mut c = good.clone();
+        mutate(&mut c);
+        let err = validate_config(&c).expect_err(want);
+        assert!(err.starts_with(want), "{want}: {err}");
+    }
+    let mut edge = good.clone();
+    edge.sene_id = format!("{}.-_9", "Z".repeat(60));
+    edge.position_enu_m = [100_000.0, -100_000.0, 0.0];
+    edge.sensing_range_m = 10_000.0;
+    assert!(validate_config(&edge).is_ok());
+}
+
+#[test]
+fn startup_accepts_no_block_and_ignores_one_with_isac_off() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(prepare_startup(&GnbConfig::default()).is_ok());
+    let mut off = config("http://nrf", None, dir.path());
+    off.isac_enabled = false;
+    off.sen2.as_mut().unwrap().sene_id = String::new();
+    assert!(prepare_startup(&off).is_ok(), "ignored, so not validated");
+    assert!(!dir.path().join("sen2.key").exists(), "and no key made");
+    let mut bad = config("http://nrf", None, dir.path());
+    bad.sen2.as_mut().unwrap().sensing_range_m = -1.0;
+    assert!(prepare_startup(&bad).is_err());
+    assert!(prepare_startup(&config("http://nrf", None, dir.path())).is_ok());
+    assert!(dir.path().join("sen2.key").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_file_others_can_read_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config("http://nrf", None, dir.path());
+    let key = dir.path().join("sen2.key");
+    std::fs::write(&key, b"x").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = Sen2Client::new(&cfg).err().expect("refused");
+    assert!(err.contains("mode 644"), "{err}");
+}
+
+#[test]
+fn periods_are_clamped_and_the_cell_id_is_nine_hex_digits() {
+    assert_eq!(clamp_period(0), MIN_REPORT_PERIOD_MS);
+    assert_eq!(clamp_period(49), 50);
+    assert_eq!(clamp_period(200), 200);
+    assert_eq!(clamp_period(u64::MAX), MAX_REPORT_PERIOD_MS);
+    assert_eq!(nr_cell_id(0x10), "000000010");
+    assert_eq!(nr_cell_id(u64::MAX), "FFFFFFFFF");
+}
+
+#[test]
+fn the_backoff_jitter_adds_at_most_a_quarter() {
+    for _ in 0..100 {
+        let j = jittered(Duration::from_secs(8));
+        assert!(
+            j >= Duration::from_secs(8) && j < Duration::from_secs(10),
+            "{j:?}"
+        );
+    }
+    assert_eq!(jittered(Duration::from_millis(3)), Duration::from_millis(3));
+}
+
+#[test]
+fn cli_without_a_client_says_so_and_leaves_other_commands() {
+    assert!(route_cli("status").is_none());
+    assert!(route_cli("").is_none());
+    let err = route_cli("isac-config sideways").unwrap().unwrap_err();
+    assert!(err.starts_with("usage:"), "{err}");
+    // No client in a unit-test process (HANDLE is set only by `spawn`).
+    if HANDLE.get().is_none() {
+        assert!(route_cli("sen2-status").unwrap().is_err());
+        assert!(route_cli("isac-config enable").unwrap().is_err());
+    }
+}
+
+// ---- the client against the stub -----------------------------------------
+
+/// Registration, discovery and a token for SENF/sen2, then setup in IDLE; IDLE
+/// polls carry nothing until a directive ACTIVATEs; ACTIVE reports carry the
+/// scene's detections with the bearer token.
+#[tokio::test]
+async fn setup_then_idle_then_activate_then_report() {
+    let senf = SenF::new().report_answers(&[activate()]);
+    let (mut c, stub, _dir) = client(senf, false).await;
+    let scene = [drone(0.0)];
+
+    assert_eq!(c.step(&scene, 1000).await, Outcome::SetUp);
+    assert_eq!(c.state(), Some(SeneState::Idle));
+    assert_eq!(c.period_ms(), 500);
+    let seen = stub.seen();
+    let reg = seen
+        .iter()
+        .find(|s| s.method == "PUT")
+        .expect("registration");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reg.body).unwrap()["nfType"],
+        "AF"
+    );
+    let disc = seen
+        .iter()
+        .find(|s| s.path.starts_with("/nnrf-disc/"))
+        .expect("discovery");
+    assert!(
+        disc.path.contains("target-nf-type=SENF") && disc.path.contains("service-names=sen2"),
+        "{}",
+        disc.path
+    );
+    let form =
+        String::from_utf8_lossy(&stub.on(nextgsim_sbi_client::TOKEN_PATH)[0].body).to_string();
+    assert!(
+        form.contains("scope=sen2") && form.contains("targetNfType=SENF"),
+        "{form}"
+    );
+    let setup = &stub.on(wire::SETUP_PATH)[0];
+    assert_eq!(setup.auth.as_deref(), Some(&*format!("Bearer {TOKEN}")));
+
+    // IDLE: a poll, whose directive activates.
+    assert_eq!(
+        c.step(&scene, 1500).await,
+        Outcome::Sent {
+            status: 200,
+            detections: 0
+        }
+    );
+    assert_eq!(c.state(), Some(SeneState::Active));
+    // ACTIVE: the drone, detected (pd 1).
+    assert_eq!(
+        c.step(&scene, 2000).await,
+        Outcome::Sent {
+            status: 200,
+            detections: 1
+        }
+    );
+    let reports = stub.reports();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0]["detections"], json!([]));
+    assert_eq!(
+        (reports[0]["seq"].as_u64(), reports[1]["seq"].as_u64()),
+        (Some(0), Some(1))
+    );
+    assert_eq!(reports[1]["tMs"], 2000);
+    let det = &reports[1]["detections"][0];
+    // The drone is at (0, 20, 40) and the sensor at (-60, 0, 10).
+    let (de, dn, du) = (60.0f64, 20.0f64, 30.0f64);
+    let true_range = (de * de + dn * dn + du * du).sqrt();
+    assert!(
+        (det["rangeM"].as_f64().unwrap() - true_range).abs() < 3.0,
+        "{det}"
+    );
+    let bearing = de.atan2(dn).to_degrees();
+    assert!(
+        (det["azDeg"].as_f64().unwrap() - bearing).abs() < 2.0,
+        "{det} vs bearing {bearing}"
+    );
+    // The drone is east of the sensor and flies west: the range shrinks.
+    assert!(det["dopplerMps"].as_f64().unwrap() < 0.0, "{det}");
+    // The configured 0.2 m/s survives the engine's Hz and back.
+    assert!(
+        (det["sigma"]["dopplerMps"].as_f64().unwrap() - 0.2).abs() < 1e-9,
+        "{det}"
+    );
+    assert!((det["sigma"]["rangeM"].as_f64().unwrap() - 0.5).abs() < 1e-12);
+    for r in stub.on(wire::REPORTS_PATH) {
+        assert_eq!(r.auth.as_deref(), Some(&*format!("Bearer {TOKEN}")));
+    }
+    let s = c.status().lock().unwrap().clone();
+    assert_eq!(
+        (s.state.as_str(), s.setups, s.reports_sent, s.reports_failed),
+        ("ACTIVE", 1, 2, 0)
+    );
+    assert_eq!(s.senf.as_deref(), Some(&*stub.base));
+}
+
+/// A restarted gNB's setup answer can carry ACTIVE and an ACTIVATE: the first
+/// period after it reports at once.
+#[tokio::test]
+async fn a_setup_can_start_active() {
+    let senf = SenF::new().setup_answers(&[(200, fixture("setup-response-restart-active"))]);
+    let (mut c, stub, _dir) = client(senf, true).await;
+    assert_eq!(c.step(&[], 0).await, Outcome::SetUp);
+    assert_eq!((c.state(), c.period_ms()), (Some(SeneState::Active), 100));
+    assert!(matches!(
+        c.step(&[drone(0.0)], 100).await,
+        Outcome::Sent { detections: 1, .. }
+    ));
+    assert_eq!(stub.reports()[0]["seq"], 0);
+}
+
+/// Nothing in a report names a UE: only the contract's members, at every
+/// level. A configured SenF is not discovered.
+#[tokio::test]
+async fn reports_carry_only_the_contract_keys() {
+    let senf = SenF::new().setup_answers(&[active_setup()]);
+    let (mut c, stub, _dir) = client(senf, true).await;
+    c.step(&[], 0).await;
+    for i in 0..20u32 {
+        c.step(
+            &[drone(-50.0 + f64::from(i)), drone(-100.0)],
+            100 * u64::from(i),
+        )
+        .await;
+    }
+    let keys = |v: &Value| -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    let reports = stub.reports();
+    assert_eq!(reports.len(), 20);
+    for r in reports {
+        assert_eq!(keys(&r), ["detections", "seneId", "seq", "tMs"]);
+        for d in r["detections"].as_array().unwrap() {
+            for k in keys(d) {
+                assert!(
+                    [
+                        "azDeg",
+                        "detectionId",
+                        "dopplerMps",
+                        "elDeg",
+                        "rangeM",
+                        "sigma"
+                    ]
+                    .contains(&k.as_str()),
+                    "{k}"
+                );
+            }
+            assert!(d["rangeM"].as_f64().unwrap() <= 90.0);
+            assert_eq!(
+                d.get("dopplerMps").is_some(),
+                d["sigma"].get("dopplerMps").is_some()
+            );
+        }
+    }
+    assert!(!stub
+        .seen()
+        .iter()
+        .any(|s| s.path.starts_with("/nnrf-disc/")));
+}
+
+/// A 409 SETUP_REQUIRED drops the session; the next period sets up again and
+/// seq restarts at 0.
+#[tokio::test]
+async fn a_409_sets_up_again() {
+    let senf = SenF::new()
+        .setup_answers(&[active_setup(), active_setup()])
+        .report_answers(&[(409, fixture("error-409-setup-required"))]);
+    let (mut c, stub, _dir) = client(senf, true).await;
+    assert_eq!(c.step(&[], 0).await, Outcome::SetUp);
+    assert_eq!(c.step(&[], 100).await, Outcome::SetupRequired);
+    assert_eq!(c.state(), None);
+    assert_eq!(c.status().lock().unwrap().state, "NOT_SET_UP");
+    assert_eq!(c.step(&[], 200).await, Outcome::SetUp);
+    c.step(&[], 300).await;
+    assert_eq!(stub.on(wire::SETUP_PATH).len(), 2);
+    let seqs: Vec<u64> = stub
+        .reports()
+        .iter()
+        .map(|r| r["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, [0, 0]);
+    let s = c.status().lock().unwrap().clone();
+    assert_eq!((s.setups, s.reports_failed), (2, 1));
+}
+
+/// A refused or failed report is dropped, never retried, the session stands,
+/// and seq moves on (a gap, never a repeat of a report senfd may hold).
+#[tokio::test]
+async fn a_refused_report_is_dropped_and_seq_moves_on() {
+    let senf = SenF::new()
+        .setup_answers(&[active_setup()])
+        .report_answers(&[
+            (429, fixture("error-429-report-rate-exceeded")),
+            (413, fixture("error-413-max-json-size-exceeded")),
+        ]);
+    let (mut c, stub, _dir) = client(senf, true).await;
+    c.step(&[], 0).await;
+    assert!(matches!(
+        c.step(&[drone(0.0)], 100).await,
+        Outcome::Sent { status: 429, .. }
+    ));
+    assert!(matches!(
+        c.step(&[drone(0.0)], 200).await,
+        Outcome::Sent { status: 413, .. }
+    ));
+    assert!(matches!(
+        c.step(&[drone(0.0)], 300).await,
+        Outcome::Sent { status: 200, .. }
+    ));
+    let seqs: Vec<u64> = stub
+        .reports()
+        .iter()
+        .map(|r| r["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, [0, 1, 2]);
+    assert_eq!(stub.on(wire::SETUP_PATH).len(), 1, "no re-setup");
+    assert_eq!(c.state(), Some(SeneState::Active));
+    let s = c.status().lock().unwrap().clone();
+    assert_eq!((s.reports_failed, s.reports_sent), (2, 1));
+    assert!(
+        s.last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("report: status 413")),
+        "{:?}",
+        s.last_error
+    );
+}
+
+/// A failed setup backs off: the next period does not try again.
+#[tokio::test]
+async fn a_failed_setup_backs_off() {
+    // The SenF's session cap (sen2/v0: 500 INSUFFICIENT_RESOURCES).
+    let senf = SenF::new().setup_answers(&[(500, fixture("error-500-insufficient-resources"))]);
+    let (mut c, stub, _dir) = client(senf, true).await;
+    match c.step(&[], 0).await {
+        Outcome::SetupFailed(why) => {
+            assert!(why.contains("500 INSUFFICIENT_RESOURCES"), "{why}")
+        }
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(c.step(&[], 100).await, Outcome::Backoff);
+    assert_eq!(stub.on(wire::SETUP_PATH).len(), 1);
+    assert_eq!(c.backoff, SETUP_BACKOFF_MIN * 2);
+    assert!(c
+        .status()
+        .lock()
+        .unwrap()
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("500")));
+}
+
+/// The backoff doubles to its cap and no further.
+#[tokio::test]
+async fn the_backoff_is_capped() {
+    let senf = SenF::new().setup_answers(&vec![(503, json!({})); 8]);
+    let (mut c, _stub, _dir) = client(senf, true).await;
+    for _ in 0..8 {
+        c.next_setup_at = None;
+        assert!(matches!(c.step(&[], 0).await, Outcome::SetupFailed(_)));
+    }
+    assert_eq!(c.backoff, SETUP_BACKOFF_MAX);
+}
+
+/// An unparseable setup answer is a failed setup, not a state.
+#[tokio::test]
+async fn a_bad_setup_answer_is_a_failure() {
+    let senf = SenF::new().setup_answers(&[(200, json!({"state": "SLEEPING"}))]);
+    let (mut c, _stub, _dir) = client(senf, true).await;
+    assert!(matches!(c.step(&[], 0).await, Outcome::SetupFailed(_)));
+    assert_eq!(c.state(), None);
+}
+
+/// No token, no SEN2 request: the NRF refuses the scope and nothing reaches
+/// the SenF's routes.
+#[tokio::test]
+async fn no_token_no_sen2_request() {
+    let mut senf = SenF::new();
+    senf.token_status = 400;
+    let (mut c, stub, _dir) = client(senf, true).await;
+    assert!(matches!(c.step(&[], 0).await, Outcome::SetupFailed(_)));
+    assert!(stub.on(wire::SETUP_PATH).is_empty());
+    assert!(stub.on(wire::REPORTS_PATH).is_empty());
+}
+
+/// The consent gate runs before anything is sensed or encoded.
+#[tokio::test]
+async fn a_denying_policy_sends_nothing() {
+    let senf = SenF::new().setup_answers(&[active_setup()]);
+    let stub = Stub::start(senf.handler()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Sen2Client::with_policy(
+        &config(&stub.base, Some(&stub.base), dir.path()),
+        Arc::new(Deny),
+    )
+    .unwrap();
+    assert_eq!(c.step(&[], 0).await, Outcome::SetUp);
+    assert_eq!(
+        c.step(&[drone(20.0)], 100).await,
+        Outcome::ConsentDenied("no consent".into())
+    );
+    assert!(stub.on(wire::REPORTS_PATH).is_empty());
+    assert_eq!(c.status().lock().unwrap().consent_denied, 1);
+}
+
+/// DEACTIVATE returns to IDLE (polls only); PARAMS changes the period
+/// (clamped) and the detection limit, and the cut is counted.
+#[tokio::test]
+async fn deactivate_and_params_apply() {
+    let senf = SenF::new()
+        .setup_answers(&[(200, directive("ACTIVE", 1, json!([])))])
+        .report_answers(&[
+            (
+                200,
+                directive(
+                    "ACTIVE",
+                    250,
+                    json!([{"type": "PARAMS", "reportPeriodMs": 250, "maxDetections": 1}]),
+                ),
+            ),
+            (200, directive("ACTIVE", 250, json!([]))),
+            (200, fixture("directive-deactivate")),
+        ]);
+    let (mut c, stub, _dir) = client(senf, true).await;
+    c.step(&[], 0).await;
+    assert_eq!(c.period_ms(), MIN_REPORT_PERIOD_MS, "1 ms clamped");
+    let five: Vec<ScenePoint> = (0..5).map(|i| drone(-40.0 + 10.0 * f64::from(i))).collect();
+    c.step(&five, 50).await;
+    assert_eq!(c.period_ms(), 250);
+    assert!(matches!(
+        c.step(&five, 300).await,
+        Outcome::Sent { detections: 1, .. }
+    ));
+    let s = c.status().lock().unwrap().clone();
+    assert_eq!((s.max_detections, s.detections_cut), (1, 4));
+    c.step(&five, 550).await;
+    assert_eq!(c.state(), Some(SeneState::Idle));
+    c.step(&five, 800).await;
+    let reports = stub.reports();
+    assert_eq!(reports.len(), 4);
+    assert_eq!(reports[0]["detections"].as_array().unwrap().len(), 5);
+    assert_eq!(reports[1]["detections"].as_array().unwrap().len(), 1);
+    assert_eq!(reports[3]["detections"], json!([]), "IDLE senses nothing");
+    let s = c.status().lock().unwrap().clone();
+    assert_eq!((s.state.as_str(), s.report_period_ms), ("IDLE", 1000));
+}
+
+/// `state` is authoritative: a directive that says IDLE with no command (its
+/// DEACTIVATE was in a lost answer) still moves the SenE to IDLE.
+#[tokio::test]
+async fn the_directive_state_rules_without_a_command() {
+    let senf = SenF::new()
+        .setup_answers(&[active_setup()])
+        .report_answers(&[(200, directive("IDLE", 1000, json!([])))]);
+    let (mut c, _stub, _dir) = client(senf, true).await;
+    c.step(&[], 0).await;
+    c.step(&[drone(0.0)], 100).await;
+    assert_eq!((c.state(), c.period_ms()), (Some(SeneState::Idle), 1000));
+}
+
+/// Withdraw stops all SEN2 traffic; enable sets up again.
+#[tokio::test]
+async fn withdraw_then_enable() {
+    let (mut c, stub, _dir) = client(SenF::new(), true).await;
+    c.step(&[], 0).await;
+    c.control(Control::Withdraw);
+    assert_eq!(c.status().lock().unwrap().state, "WITHDRAWN");
+    let before = stub.seen().len();
+    for t in 0..5 {
+        assert_eq!(c.step(&[drone(20.0)], t).await, Outcome::Withdrawn);
+    }
+    assert_eq!(stub.seen().len(), before);
+    c.control(Control::Enable);
+    assert_eq!(c.status().lock().unwrap().state, "NOT_SET_UP");
+    assert_eq!(c.step(&[], 10).await, Outcome::SetUp);
+    assert_eq!(stub.on(wire::SETUP_PATH).len(), 2);
+}
+
+/// A discovered SenF that stops answering is forgotten and discovered again.
+#[tokio::test]
+async fn an_unreachable_senf_is_rediscovered() {
+    let stub = Stub::start(SenF::new().handler()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Sen2Client::new(&config(&stub.base, None, dir.path())).unwrap();
+    c.senf = Some("http://127.0.0.1:1".into());
+    assert!(matches!(c.step(&[], 0).await, Outcome::SetupFailed(_)));
+    assert_eq!(c.senf, None, "forgotten");
+    c.next_setup_at = None;
+    assert_eq!(c.step(&[], 1).await, Outcome::SetUp);
+    assert_eq!(c.senf.as_deref(), Some(&*stub.base));
+}
+
+/// The same seed, NCI and scenes give the same reports.
+#[tokio::test]
+async fn reports_are_reproducible() {
+    async fn run() -> Vec<Value> {
+        let senf = SenF::new().setup_answers(&[active_setup()]);
+        let (mut c, stub, _dir) = client(senf, true).await;
+        c.step(&[], 0).await;
+        for i in 0..10u32 {
+            c.step(&[drone(f64::from(i)), drone(-30.0)], u64::from(i))
+                .await;
+        }
+        stub.reports()
+    }
+    let (a, b) = (run().await, run().await);
+    assert_eq!(a.len(), 10);
+    assert_eq!(a, b);
+}
+
+/// The run loop: a scene fed through the watch channel reaches the reports,
+/// and a Withdraw control stops them.
+#[tokio::test]
+async fn the_run_loop_reports_the_latest_scene_until_withdrawn() {
+    let senf = SenF::new().setup_answers(&[(200, directive("ACTIVE", 50, json!([])))]);
+    let (c, stub, _dir) = client(senf, true).await;
+    let (scene_tx, scene_rx) = watch::channel(Vec::new());
+    let (ctl_tx, ctl_rx) = mpsc::channel(4);
+    let task = tokio::spawn(c.run(scene_rx, ctl_rx));
+    scene_tx.send_replace(vec![drone(0.0)]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stub.reports().len() < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reports = stub.reports();
+    assert!(reports.len() >= 3, "{}", reports.len());
+    assert_eq!(
+        reports.last().unwrap()["detections"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    ctl_tx.send(Control::Withdraw).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let n = stub.reports().len();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(stub.reports().len(), n, "no reports once withdrawn");
+    drop(ctl_tx);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("the loop ends when its control channel closes")
+        .unwrap();
+}
+
+/// The AF profile is deregistered (DELETE) once, its heart-beat stopped; a
+/// client that never registered deregisters nothing.
+#[tokio::test]
+async fn the_af_profile_is_deregistered() {
+    // An NRF that answers a 1 s heartBeatTimer, so the heart-beat would run
+    // (and re-register a deleted profile) within the test if not stopped.
+    let inner = SenF::new().handler();
+    let stub = Stub::start(move |s, base| {
+        if s.method == "PUT" {
+            (201, json!({"heartBeatTimer": 1}).to_string())
+        } else if s.method == "PATCH" {
+            (404, String::new())
+        } else {
+            inner(s, base)
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Sen2Client::new(&config(&stub.base, Some(&stub.base), dir.path())).unwrap();
+    assert!(
+        !deregister(&c.registration()).await,
+        "nothing registered yet"
+    );
+    assert!(
+        stub.seen().is_empty(),
+        "no NRF contact before the first period"
+    );
+    c.step(&[], 0).await;
+    let reg = c.registration();
+    assert!(reg.lock().unwrap().is_some());
+    assert!(deregister(&reg).await);
+    let id = "6b1d7e3c-0000-4000-8000-000000000713";
+    let deletes: Vec<Seen> = stub
+        .seen()
+        .into_iter()
+        .filter(|s| s.method == "DELETE")
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].path, format!("/nnrf-nfm/v1/nf-instances/{id}"));
+    assert!(reg.lock().unwrap().is_none());
+    assert!(!deregister(&reg).await, "once");
+    // The heart-beat is stopped: no beat, and no re-registration, after it.
+    let after = stub.seen().len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let late: Vec<String> = stub.seen()[after..]
+        .iter()
+        .map(|s| format!("{} {}", s.method, s.path))
+        .collect();
+    assert!(late.is_empty(), "{late:?}");
+    if HANDLE.get().is_none() {
+        shutdown().await;
+        assert_eq!(
+            stub.seen().iter().filter(|s| s.method == "DELETE").count(),
+            1,
+            "no client in this process: shutdown deregisters nothing"
+        );
+    }
+}
