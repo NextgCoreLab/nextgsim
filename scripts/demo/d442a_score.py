@@ -46,12 +46,13 @@ both matched to one truth sample, the three verdicts must equal senfd's
 one side only. Each phase line's n and hits must be the sums of its epoch
 lines.
 
-**Provisional strings.** senfd's selection line is C5b2a's (NextgCoreLab/
+**senfd's strings.** The selection line is C5b2a's (NextgCoreLab/
 nextgcore#2502); the validation, validation-epoch and validation-prediction
-lines are C5b2c's final grammar (before its PR); the Tracking WARN is C4b3's (#2509);
-the "no track state" line is the plan's text (specs/demo-plans/
-469-sensing-story.md §7-§8). Each is one constant below and is re-verified
-against the merged senfd before the demo's first run. objects_of() also reads
+lines are C5b2c's (NextgCoreLab/nextgcore#2517); the Tracking WARN is C4b3's
+(#2509); the "no track state" line is #2519's (NextgCoreLab/nextgcore#2520,
+`SENF started with no track state mode=<m> origin=<set|none>`). Each is one
+constant below, checked against senfd at the pinned nextgcore
+(1b8be27e, #2520's merge). objects_of() also reads
 the plan's `positionEnuM` form.
 
 Standard library only; run it with `python3 -I`.
@@ -96,7 +97,13 @@ KMH_PER_MPS = 3.6
 # Where each gNB stands, its sim_position (config/demo-d442a/); the staged
 # copy in DIR/config overrides these when present.
 SENES = {"west": (0.0, 22.0, 10.0), "east": (120.0, -22.0, 10.0)}
-SIM_POSITION = re.compile(r"^sim_position: \{ x: (-?\d+), y: (-?\d+), z: (-?\d+) \}", re.M)
+# A gNB config's sim_position, at any indentation (the compose stack mounts
+# config/demo-d442a/; a k8s run copies what it deployed): the flow form
+# `sim_position: { x: 0, y: 22, z: 10 }` (any spacing or key order), or the
+# block form with x, y and z each on its own deeper-indented line.
+SIM_POSITION_FLOW = re.compile(r"^[ \t]*sim_position:[ \t]*\{([^}\n]*)\}", re.M)
+SIM_POSITION_BLOCK = re.compile(r"^([ \t]*)sim_position:[ \t]*(?:#.*)?$", re.M)
+SIM_AXIS = re.compile(r"^[ \t]*([xyz])[ \t]*:[ \t]*(-?\d+(?:\.\d+)?)[ \t]*(?:#.*)?$")
 # An echo near the drone: within this of the truth at the report's time.
 ECHO_NEAR_M = 5.0
 # The demo's bias (S2b `biased`: +2 m on every range).
@@ -467,6 +474,67 @@ def dist(a, b):
 # ---- the run -------------------------------------------------------------------
 
 
+def sim_position(text):
+    """(x, y, z) of a gNB config's sim_position, flow or block form; None
+    when there is none or it is incomplete. With several (a key nested in
+    some other block), the least-indented one is the gNB's, the first on a
+    tie."""
+    found = []
+    for m in SIM_POSITION_FLOW.finditer(text):
+        axes = {}
+        for part in m.group(1).split(","):
+            k, _, v = part.partition(":")
+            k, v = k.strip(), v.strip()
+            if k in ("x", "y", "z") and re.fullmatch(r"-?\d+(?:\.\d+)?", v):
+                axes[k] = float(v)
+        indent = len(m.group(0)) - len(m.group(0).lstrip(" \t"))
+        found.append((indent, m.start(), axes))
+    for m in SIM_POSITION_BLOCK.finditer(text):
+        indent, axes = len(m.group(1).expandtabs()), {}
+        for line in text[m.end():].split("\n")[1:]:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if len(line.expandtabs()) - len(line.expandtabs().lstrip()) <= indent:
+                break
+            a = SIM_AXIS.match(line)
+            if a:
+                axes[a.group(1)] = float(a.group(2))
+        found.append((indent, m.start(), axes))
+    if not found:
+        return None
+    _, _, axes = min(found, key=lambda x: (x[0], x[1]))
+    return tuple(axes[k] for k in "xyz") if len(axes) == 3 else None
+
+
+def gnb_positions(d, facts):
+    """Where each gNB stands, and where that came from: run.json's
+    sim_positions {sene: [x, y, z]} when present, else the run's
+    config/gnb-<sene>.yaml, else SENES. A config that is there but names no
+    sim_position is an error (the run's frame would be unchecked)."""
+    stands, src, errors = dict(SENES), {}, []
+    given = facts.get("sim_positions") if isinstance(facts.get("sim_positions"), dict) else {}
+    for sene in ("west", "east"):
+        v = given.get(sene)
+        if isinstance(v, list) and len(v) == 3 and all(_num(x) for x in v):
+            stands[sene], src[sene] = tuple(float(x) for x in v), "run.json"
+            continue
+        if v is not None:
+            errors.append(f"run.json sim_positions.{sene} is not [x, y, z]: {v!r}")
+            continue
+        p = os.path.join(d, "config", f"gnb-{sene}.yaml")
+        if not os.path.exists(p):
+            src[sene] = "built-in"
+            continue
+        with open(p, encoding="utf-8") as f:
+            pos = sim_position(f.read())
+        if pos is None:
+            errors.append(f"config/gnb-{sene}.yaml names no sim_position the scorer can read")
+            src[sene] = "built-in"
+        else:
+            stands[sene], src[sene] = pos, "config"
+    return stands, src, errors
+
+
 class Run:
     def __init__(self, d):
         self.dir = d
@@ -494,14 +562,7 @@ class Run:
             with open(p, encoding="utf-8") as f:
                 self.facts = json.load(f)
         self.gnb = {"west": self.west, "east": self.east}
-        self.stands = dict(SENES)
-        for sene in ("west", "east"):
-            p = os.path.join(d, "config", f"gnb-{sene}.yaml")
-            if os.path.exists(p):
-                with open(p, encoding="utf-8") as f:
-                    m = SIM_POSITION.search(f.read())
-                if m:
-                    self.stands[sene] = tuple(float(m.group(i)) for i in (1, 2, 3))
+        self.stands, self.stands_from, self.stands_errors = gnb_positions(d, self.facts)
 
     def reports(self):
         """The S-P report epochs: (t_ms, body)."""
@@ -560,6 +621,9 @@ class Score:
 
 
 def harness_checks(run, s, arm):
+    s.facts["gnb_positions_from"] = run.stands_from
+    for e in run.stands_errors:
+        s.harness.append(e)
     """What makes a run unscorable: a late AF, no metrics, no capture."""
     subs = every(run.af, AF_SUBSCRIBED)
     ue_up = run.ue[0][0] if run.ue else run.facts.get("ue_up_ms")

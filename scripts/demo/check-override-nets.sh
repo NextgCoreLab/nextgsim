@@ -31,7 +31,9 @@ core="$(cd "${NEXTGCORE_DIR:-$sim/../nextgcore}" && pwd)"
 RE='(^|[^0-9.])(172\.23\.0|10\.60\.0)(\.[0-9]|[^.0-9]|$)'
 
 # The compose sets the demo checks run: name, the nextgcore file, then the
-# overrides (relative to DIR, this repo or a copy of it).
+# overrides (relative to DIR, this repo or a copy of it). An override written
+# core:<file> is another nextgcore file (docker/rust/<file>), as C7's
+# docker-compose.demo-d442a.yml is for d442a (nextgsim#469).
 sets() {
     cat <<'EOF'
 n2ho docker-compose.demo-n2ho.yml
@@ -42,6 +44,7 @@ d446a docker-compose.demo-n2ho.yml scripts/demo/d446a.compose.yml
 semantic docker-compose.demo-n2ho.yml config/demo-semantic/compose.override.yml
 nkef docker-compose.demo-n2ho.yml config/demo-nkef/compose.override.yml
 d443a docker-compose.demo-d443a.yml
+d442a docker-compose.demo-n2ho.yml core:docker-compose.demo-d442a.yml scripts/demo/d442a.compose.yml
 EOF
 }
 
@@ -56,11 +59,16 @@ check() {
     while read -r name base rest; do
         k=$((k + 1))
         files=(-f "$core/docker/rust/$base")
-        for f in $rest; do files+=(-f "$dir/$f"); done
+        for f in $rest; do
+            case "$f" in
+                core:*) files+=(-f "$core/docker/rust/${f#core:}") ;;
+                *) files+=(-f "$dir/$f") ;;
+            esac
+        done
         for copy in a b; do
             local n=$((10 * k + $([ "$copy" = a ] && echo 1 || echo 2)))
             local envs=(DEMO_N2HO_NET="10.79.$n" DEMO_D443A_NET="10.79.$n" DEMO_D443A_DN_NET="10.80.$n"
-                        NEXTGCORE_TAG="t$copy$k" NEXTGSIM_TAG="t$copy$k" D440C_TAG="t$copy$k")
+                        NEXTGCORE_TAG="t$copy$k" NEXTGSIM_TAG="t$copy$k" D440C_TAG="t$copy$k" D442A_TAG="t$copy$k")
             model="$T/$name-$copy.json"
             if ! env "${envs[@]}" NEXTGSIM_DIR="$dir" docker compose -p "ovr-$name-$copy" "${files[@]}" \
                     config --format json >"$model" 2>"$T/cerr"; then
@@ -124,7 +132,10 @@ for d in demo-semantic demo-nkef; do
 done
 reset() {
     local f
-    for f in $(sets | cut -d' ' -f3-); do rm -f "$copy/$f"; cp "$sim/$f" "$copy/$f"; done
+    for f in $(sets | cut -d' ' -f3-); do
+        case "$f" in core:*) continue ;; esac
+        rm -f "${copy:?}/${f:?}"; cp "$sim/$f" "$copy/$f"
+    done
 }
 bad=0
 # plant FILE PYTHON-EXPR WANT NAME
@@ -155,6 +166,11 @@ plant scripts/demo/d440a-m0.compose.yml 's.replace("/etc/nextgsim/ue-d440a-m0.ya
 # shellcheck disable=SC2016
 plant scripts/demo/d440c.compose.yml 's.replace("--nrf-uri http://${DEMO_N2HO_NET:-172.23.0}.10:7777", "--nrf-uri http://172.23.0.10:7777", 1)' \
     "d440c-a still names a default /24" "d440c: nwdafd's NRF URI at a literal address"
+# shellcheck disable=SC2016
+plant scripts/demo/d442a.compose.yml 's.replace("nextgsim-gnb:${D442A_TAG:-d442a}", "nextgsim-gnb:d442a", 1)' \
+    "runs nextgsim-gnb:d442a, not at tag" "d442a: the SenE gNBs at a hard-coded :d442a"
+plant scripts/demo/d442a.compose.yml 's.replace("/etc/nextgsim/demo-d442a/gnb-east.yaml", "/etc/nextgsim/demo-d442a/gnb-nope.yaml", 1)' \
+    "reads /etc/nextgsim/demo-d442a/gnb-nope.yaml, not in config/" "d442a: gnb-east reading a config that does not exist"
 reset
 rc=0; check "$copy" "$WORK/check" >"$WORK/out" 2>&1 || rc=$?
 if [ "$rc" = 0 ]; then echo "ok   the files as they are pass"
