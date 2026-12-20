@@ -145,6 +145,7 @@ class Capture:
         self.build()
 
     def build(self):
+        self.senf.append((T0 - 31_000, E + "nextgcore_senfd: SENF started with no track state mode=Honest origin=set"))
         self.senf.append((T0 - 30_000, E + "nextgcore_senfd: SENF registered with NRF (nfType SENF, id=6b1d)"))
         for sene, log in (("west", self.west), ("east", self.east)):
             log.append((T0 - 20_000, E + "nextgsim_gnb::sene: SEN2 registered at the NRF as AF 6b1d7e3c"))
@@ -592,8 +593,19 @@ class ScoreTest(unittest.TestCase):
         self.assertFailsWith("objectIds associated with truth: 1", arm="per-sene")
 
     def test_senf_restart_needs_its_line_and_two_ids(self):
+        # Every start logs the line (nextgcore #2520): the healthy run's one
+        # start line is not a restart, even with two truth-associated ids.
         self.c.extra_track_epochs = s.TRUTH_ASSOCIATION_M
-        self.assertFailsWith("senf-restart: no 'SENF started with no track state'", arm="senf-restart")
+        self.assertFailsWith("senf-restart: 1 'SENF started with no track state' line(s), one per life expected (2)",
+                             arm="senf-restart")
+        self.c = Capture()
+        self.c.extra_track_epochs = s.TRUTH_ASSOCIATION_M
+        self.c.senf.append((T0 + 60_000, E + "nextgcore_senfd: SENF started with no track state mode=Honest origin=set"))
+        rc, got = self.run_arm("senf-restart")
+        self.assertEqual(rc, 0, got)
+        self.c = Capture()
+        self.c.senf.append((T0 + 60_000, E + "nextgcore_senfd: SENF started with no track state mode=Honest origin=set"))
+        self.assertFailsWith("objectIds associated with truth: 1", arm="senf-restart")
 
     def test_no_assistance_refuses_assistance_and_a_pass(self):
         self.assertFailsWith("no-assistance: the AF sent assistance", arm="no-assistance")

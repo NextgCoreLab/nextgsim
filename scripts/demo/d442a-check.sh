@@ -24,8 +24,9 @@
 #                     no predicted-entry/exit; prediction FAIL; a ghost confirmed.
 #   no-assistance     the AF without --truth: no assistance, no validation PASS,
 #                     tracking unchanged.
-#   senf-restart      senf restarted mid-flight: `SENF started with no track
-#                     state` and two truth-associated objectIds.
+#   senf-restart      senf restarted mid-flight: a second `SENF started with no
+#                     track state` (senfd logs one at every start) and two
+#                     truth-associated objectIds.
 #   east-restart      gnb-east restarted inside {west,east}: a second east setup
 #                     there and still one truth-associated objectId.
 #   unlisted          gnb-east as sene_id east-unlisted: 403 SENE_NOT_ALLOWED,

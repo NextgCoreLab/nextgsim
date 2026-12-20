@@ -154,6 +154,8 @@ PREDICTION = re.compile(
 )
 # Any of senfd's validation lines: per phase, per epoch or the prediction.
 SENF_VALIDATION = re.compile(r"SENF validation[ -]")
+# nextgcore #2520: `SENF started with no track state mode=<m> origin=<set|none>`,
+# once at every start.
 NO_TRACK_STATE = re.compile(r"SENF started with no track state")
 GNB_SETUP = re.compile(r"SEN2 setup sene=(\S+) state=(\S+)")
 GNB_SETUP_FAILED = re.compile(r"SEN2 setup failed sene=(\S+): (.*)")
@@ -1100,8 +1102,12 @@ def score(arm, d, off_side=None):
                 f"objectIds associated with truth: {len(associated)}")
         return finish(s, d, run)
     if arm == "senf-restart":
-        s.check(first(run.senf, NO_TRACK_STATE) is not None, "senf-restart: started with no track state",
-                "senf-restart: no 'SENF started with no track state'")
+        # nextgcore #2520: senfd logs the line at every start, and senf.log
+        # keeps both lives (the restarted container's log keeps its earlier
+        # run), so one line is any run; the restart is the second.
+        starts = len(every(run.senf, NO_TRACK_STATE))
+        s.check(starts >= 2, f"senf-restart: started with no track state in each life ({starts})",
+                f"senf-restart: {starts} 'SENF started with no track state' line(s), one per life expected (2)")
         s.check(len(associated) == 2, "senf-restart: two truth-associated objectIds in sequence",
                 f"objectIds associated with truth: {len(associated)}")
         return finish(s, d, run)
