@@ -12,6 +12,22 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- Demo D446B on the gNB (#484, feature `demo-d446b-agent-mbr`, key `d446b-agent-mbr`, modes
+  `arbitrated` and `no-agents`). In `arbitrated`, at the first tick that finds the cell serving a
+  UE, a `premium-qos` and a `fair-share` agent each submit `AdjustQos` on the configured UE's
+  downlink flow. The agent coordinator keeps the higher priority (fair-share, 8 against 5:
+  configured policy) and executes it once. Its `mar_bw_dl` becomes one Npcf_PolicyAuthorization
+  Create to the configured PCF, as a trusted AF with the UE address from config. The POST is
+  retried, three attempts in all and at least 2 s apart, only when nothing can have taken effect
+  (no connection, or 500 `PDU_SESSION_NOT_AVAILABLE`); a timeout or another 5xx is final and
+  audited `ActuationUnknown`. Leaving `arbitrated` cancels a pending retry (`Cancelled`), and a
+  POST already out when it does is audited `ActuationLate`. Stated limits: the UE is matched by
+  "the cell serves a UE", not by its address, and nothing deletes the app session afterwards.
+  Every step goes to the shared `agent-audit`, and an `ActuationResult` now goes to the demo that
+  owns the intent, so D446A and D446B can run on one gNB. Startup fails, naming the field, when the
+  demo is active without `agent_enabled`, both agents with an MBR above zero, or a usable
+  `policy_authorization:` block. Off by default; nothing changes without the feature and the
+  `demo:` block.
 - The gNB can act as a TS 23.137 Sensing Entity: with a `sen2` block (off by default; `6g` and
   `sbi-client` builds, `isac_enabled`), it registers at the NRF as an AF, sets up at a SenF over
   nextgcore's non-normative `/sen2/v0`, and posts one report of polar detections per period with an
@@ -37,6 +53,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   PCF the decision goes to. Both are optional and are not written when absent, so an existing
   config reads and writes as before; nothing acts on them yet. `bit_rate_bps` in
   `nextgsim_common::config` reads a BitRate and refuses zero.
+- Demo D442A's Act 1 run (nextgsim#469 S3, on demand, no CI job): `config/demo-d442a/` (gnb-west
+  at (0, 22, 10) and gnb-east at (120, -22, 10) as SenEs with a 90 m range; the drone UE hovering
+  at (15, 0, 30), then flying to (105, 0, 30) at 1 m/s with its truth log on), the gNB entrypoint
+  `config/demo-d442a/gnb-start.sh` that writes nextgcore's per-gNB AF instance id into
+  `sen2.nf_instance_id`, and `scripts/demo/d442a-check.sh <arm>` on nextgcore's n2ho stack with its
+  `docker-compose.demo-d442a.yml` and `scripts/demo/d442a.compose.yml`. `scripts/demo/d442a_score.py`
+  scores a captured run: one objectId associated with truth (M = 10, C4a2's; truth matched as senfd
+  matches it, the nearest sample within 600 ms), the selection chain, per-phase validation,
+  senfd's per-epoch acc_h/acc_v/cov95 verdicts reproduced from the S-P objects as sent (moved along
+  their velocity to the truth's time) and summed into each phase line, the per-phase prediction
+  verdicts, the vacuous-pass, frame and identity checks, and each arm's
+  signature (controls, off shapes, restarts, runtime switch, unlisted SenE, senfd's tracking modes).
+  Two revert arms, `442a-echo` and `442a-frame`. Part of #469
 - Demo D442S `d442s-sense-to-connect` on the gNB (`--features demo-d442s-sense-to-connect`, off
   by default; needs D442A on the same gNB and a `handover_neighbours` entry, and is one of the
   handover demos, at most one per gNB). senfd's SEN2 `HINT` (nextgcore sen2/v0 §5.4) names a

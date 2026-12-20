@@ -1299,6 +1299,95 @@ async fn the_d442a_mode_shapes_the_posted_report() {
     assert_eq!(twin.status().lock().unwrap().d442a_bias_dropped, 0);
 }
 
+/// nextgsim#469 S3, the path d442a-check.sh drives: `nr-cli <gnb> demo
+/// d442a-senf-tracking set mode=biased` applies from the next report (the one
+/// before is honest), a bogus mode is refused and leaves biased in force, and
+/// a restart (a runtime built again from the same config) is honest: the
+/// runtime change is not kept.
+#[cfg(feature = "demo-d442a-senf-tracking")]
+#[tokio::test]
+async fn an_nr_cli_switch_applies_from_the_next_report_and_a_restart_loses_it() {
+    use crate::demo::{d442a_test_runtime, D442A_KEY};
+    let rt = d442a_test_runtime(true, "honest");
+    let (mut c, stub, _dir) = client(SenF::new().setup_answers(&[active_setup()]), true).await;
+    let (mut twin, twin_stub, _dir2) =
+        client(SenF::new().setup_answers(&[active_setup()]), true).await;
+    c.set_d442a_demo(Some(rt));
+    twin.set_d442a_demo(None);
+    assert_eq!(c.step(&[], 0).await, Outcome::SetUp);
+    assert_eq!(twin.step(&[], 0).await, Outcome::SetUp);
+    let scene = [drone(0.0)];
+    let ranges = |r: &Value| -> Vec<f64> {
+        r["detections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["rangeM"].as_f64().unwrap())
+            .collect()
+    };
+    // Report i's ranges less the twin's: 0 honest, +2 m biased.
+    let report = |i: usize| {
+        let (got, want) = (ranges(&stub.reports()[i]), ranges(&twin_stub.reports()[i]));
+        assert!(!want.is_empty(), "report {i}: the drone is in range");
+        assert_eq!(got.len(), want.len(), "report {i}");
+        got.iter()
+            .zip(&want)
+            .map(|(g, w)| g - w)
+            .collect::<Vec<f64>>()
+    };
+    let mut t = 0;
+    macro_rules! step {
+        () => {
+            t += 100;
+            c.step(&scene, t).await;
+            twin.step(&scene, t).await;
+        };
+    }
+
+    step!();
+    assert!(
+        report(0).iter().all(|d| *d == 0.0),
+        "honest before the switch"
+    );
+
+    let said = rt
+        .handle_cli(&format!("{D442A_KEY} set mode=biased"), "nr-cli")
+        .unwrap();
+    assert_eq!(
+        said,
+        "demo=d442a-senf-tracking mode=biased (was honest; applies to the next decision)"
+    );
+    step!();
+    assert!(
+        report(1).iter().all(|d| (d - 2.0).abs() < 1e-9),
+        "biased from the next report"
+    );
+
+    let err = rt
+        .handle_cli(&format!("{D442A_KEY} set mode=bogus"), "nr-cli")
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown mode \"bogus\""), "{err}");
+    let show = rt
+        .handle_cli(&format!("{D442A_KEY} show"), "nr-cli")
+        .unwrap();
+    assert!(show.contains("active=true mode=biased "), "{show}");
+    step!();
+    assert!(
+        report(2).iter().all(|d| (d - 2.0).abs() < 1e-9),
+        "a refused set changes nothing"
+    );
+
+    // The restart: the demo state is built again from the config, honest.
+    let restarted = d442a_test_runtime(true, "honest");
+    assert_eq!(restarted.mode(D442A_KEY).as_deref(), Some("honest"));
+    c.set_d442a_demo(Some(restarted));
+    step!();
+    assert!(
+        report(3).iter().all(|d| *d == 0.0),
+        "honest after a restart"
+    );
+}
+
 /// End to end in the process: an Echo given to the ISAC task joins the
 /// process's scene, and a SEN2 run loop given that scene (as `spawn` gives it)
 /// senses it, moved on to each report's time, with nothing on the client's own

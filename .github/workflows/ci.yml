@@ -352,13 +352,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the demo
-      # stacks on /24s of their own and nextgsim's config/ rendered onto them.
-      NEXTGCORE_DEMO_REF: '14b3ed96649feca7d2b118f9926b762d926aa6ce'
+      # nextgcore main at NextgCoreLab/nextgcore#2520's merge, after C5b2c
+      # (#2517), with C7's docker-compose.demo-d442a.yml (#2497) for
+      # check-override-nets.sh's d442a set (nextgsim#469, #765). The pin
+      # before that: nextgcore main at #2420's
+      # merge (NextgCoreLab/nextgcore#2337), the demo stacks on /24s of their
+      # own and nextgsim's config/ rendered onto them.
+      NEXTGCORE_DEMO_REF: '1b8be27eefc231c050f65afd8c09eaab32d30e08'
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck -x scripts/demo/*.sh
+        run: shellcheck -x scripts/demo/*.sh config/demo-d442a/*.sh
       - name: Checkout nextgcore (pinned)
         uses: actions/checkout@v4
         with:
@@ -637,6 +641,13 @@ jobs:
       # the rest of its tests ran in no job.
       - name: cargo test (demo-d446a-agent-conflict)
         run: cargo test -p nextgsim-gnb --features demo-d446a-agent-conflict
+      # Demo d446b-agent-mbr (#484): the QoS contest, the PCF POST against an
+      # in-process fake pcfd, and, with D446A on the same gNB, the routing of
+      # each ActuationResult to the demo that owns it.
+      - name: cargo test (demo-d446b-agent-mbr)
+        run: |
+          cargo test -p nextgsim-gnb --features demo-d446b-agent-mbr
+          cargo test -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr --lib agent::
       # Every feature the tests above enable is linted too, alone and in the
       # combinations they are tested in. D446A was tested only together with
       # D441D and linted nowhere, so its lib stopped compiling under -D warnings
@@ -654,6 +665,8 @@ jobs:
           cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho,demo-d446a-agent-conflict --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d446b-agent-mbr --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g,demo-d444a-ambr-adapt --all-targets -- -D warnings
           cargo clippy -p nextgsim-semantic --features demo-d444a-ambr-adapt --all-targets -- -D warnings
@@ -1988,11 +2001,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
-      # renders nextgsim's config/ into configs-nextgsim, which the overrides
-      # and staged configs here rely on. The pin before that:
+      # nextgcore main at NextgCoreLab/nextgcore#2520's merge (senfd's "no track
+      # state" line, #2519), after C5b2c's final validation lines (#2517) and
+      # C7's docker-compose.demo-d442a.yml (#2497); nextgsim#469, #765. The pin
+      # before that: nextgcore main at #2420's
+      # merge (NextgCoreLab/nextgcore#2337): the stack renders nextgsim's
+      # config/ into configs-nextgsim, which the overrides and staged configs
+      # here rely on. Before that:
       # nextgcore main at #1414's merge: the first commit with docker/rust/docker-compose.demo-n2ho.yml.
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '1b8be27eefc231c050f65afd8c09eaab32d30e08' }}
     steps:
       - name: Checkout nextgsim
         uses: actions/checkout@v4
@@ -2168,12 +2185,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
-      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
-      # renders nextgsim's config/ into configs-nextgsim, which the overrides
-      # and staged configs here rely on. The pin before that:
+      # nextgcore main at NextgCoreLab/nextgcore#2520's merge (senfd's "no track
+      # state" line, #2519), after C5b2c's final validation lines (#2517) and
+      # C7's docker-compose.demo-d442a.yml (#2497); nextgsim#469, #765. The pin
+      # before that: nextgcore main at #2420's
+      # merge (NextgCoreLab/nextgcore#2337): the stack renders nextgsim's
+      # config/ into configs-nextgsim, which the overrides and staged configs
+      # here rely on. Before that:
       # nextgcore main at #1418's merge (the amfd HandoverRequired source_gnb_id/cause and
       # HandoverFailure gnb_id log lines this demo asserts).
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '1b8be27eefc231c050f65afd8c09eaab32d30e08' }}
     steps:
       - name: Checkout nextgsim
         uses: actions/checkout@v4
@@ -2372,12 +2393,16 @@ jobs:
       matrix:
         arm: [a3, lsq, onnx, arms]
     env:
-      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
-      # renders nextgsim's config/ into configs-nextgsim, which the overrides
-      # and staged configs here rely on. The pin before that:
+      # nextgcore main at NextgCoreLab/nextgcore#2520's merge (senfd's "no track
+      # state" line, #2519), after C5b2c's final validation lines (#2517) and
+      # C7's docker-compose.demo-d442a.yml (#2497); nextgsim#469, #765. The pin
+      # before that: nextgcore main at #2420's
+      # merge (NextgCoreLab/nextgcore#2337): the stack renders nextgsim's
+      # config/ into configs-nextgsim, which the overrides and staged configs
+      # here rely on. Before that:
       # nextgcore main at #1772's merge (the stack with the SBI dev PKI); amfd's
       # HandoverNotify line is the #1414 one n2ho-check.sh asserts.
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '1b8be27eefc231c050f65afd8c09eaab32d30e08' }}
       D441D_SEEDS: ${{ inputs.d441d_seeds || '1-24' }}
     steps:
       - name: Checkout nextgsim
@@ -2595,12 +2620,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
-      # renders nextgsim's config/ into configs-nextgsim, which the overrides
-      # and staged configs here rely on. The pin before that:
+      # nextgcore main at NextgCoreLab/nextgcore#2520's merge (senfd's "no track
+      # state" line, #2519), after C5b2c's final validation lines (#2517) and
+      # C7's docker-compose.demo-d442a.yml (#2497); nextgsim#469, #765. The pin
+      # before that: nextgcore main at #2420's
+      # merge (NextgCoreLab/nextgcore#2337): the stack renders nextgsim's
+      # config/ into configs-nextgsim, which the overrides and staged configs
+      # here rely on. Before that:
       # nextgcore main at #1448's merge (amfd paging.strategy, which #462's later
       # arms use; the default strategy this gate runs is today's paging).
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '1b8be27eefc231c050f65afd8c09eaab32d30e08' }}
     steps:
       - name: Checkout nextgsim
         uses: actions/checkout@v4
@@ -2851,13 +2880,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      # nextgcore main at #2420's merge (NextgCoreLab/nextgcore#2337): the stack
-      # renders nextgsim's config/ into configs-nextgsim, which the overrides
-      # and staged configs here rely on. The pin before that:
+      # nextgcore main at NextgCoreLab/nextgcore#2520's merge (senfd's "no track
+      # state" line, #2519), after C5b2c's final validation lines (#2517) and
+      # C7's docker-compose.demo-d442a.yml (#2497); nextgsim#469, #765. The pin
+      # before that: nextgcore main at #2420's
+      # merge (NextgCoreLab/nextgcore#2337): the stack renders nextgsim's
+      # config/ into configs-nextgsim, which the overrides and staged configs
+      # here rely on. Before that:
       # nextgcore main at #2307's merge (nextgsim#580): the compose stack's
       # routable dn, the EAS healthcheck, configs/demo-d443a/netem-preflight.sh
       # and the EES instance id the EAS and EEC token requests name (#596).
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '14b3ed96649feca7d2b118f9926b762d926aa6ce' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '1b8be27eefc231c050f65afd8c09eaab32d30e08' }}
       D443A_CORE_FEATURES: >-
         --features nextgcore-amfd/ntn --features nextgcore-smfd/compute-aware-upf
         --features nextgcore-upfd/compute-aware-upf --features nextgcore-pcfd/intent-loop
