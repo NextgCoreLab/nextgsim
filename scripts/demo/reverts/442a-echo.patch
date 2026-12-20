@@ -4,13 +4,13 @@ acknowledged heartbeat to the ISAC task, so no SEN2 report senses the drone.
     -- scripts/demo/d442a-check.sh story
 --- a/nextgsim-gnb/src/rls/task.rs
 +++ b/nextgsim-gnb/src/rls/task.rs
-@@ -736,9 +736,8 @@
+@@ -737,9 +737,8 @@
  
          // Send heartbeat acknowledgment
          if let Some(ack) = ack {
 -            // Demo D442A (#469): where and when, not who.
              #[cfg(feature = "demo-d442a-senf-tracking")]
--            self.offer_echo(&heartbeat.sim_pos);
+-            self.offer_echo(sti, &heartbeat.sim_pos);
 +            let _ = Self::offer_echo;
              self.forward_measurement_to_nwdaf(sti, &ack, heartbeat)
                  .await;
