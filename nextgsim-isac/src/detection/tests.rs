@@ -427,6 +427,48 @@ fn the_target_is_not_always_first() {
     assert!(first > 0 && later > 0, "first {first}, later {later}");
 }
 
+/// nextgsim#451: each detection's scene point follows it through the shuffle
+/// and the cut. A target names the point it detected (noiseless here, so its
+/// range is that point's exact range); a false alarm or a ghost names none.
+#[test]
+fn each_target_names_its_scene_point_through_the_shuffle_and_the_cut() {
+    let model = DetectionModel {
+        fa_rate: 2.0,
+        ghost_rate: 0.5,
+        ..exact()
+    };
+    let scene: Vec<ScenePoint> = (0..6)
+        .map(|i| at(10.0 + 10.0 * f64::from(i), 0.0, 0.0))
+        .collect();
+    let mut s = stage(model, 11);
+    let mut moved = false;
+    for round in 0..200 {
+        if round == 100 {
+            s.set_max_detections(3);
+        }
+        let dets = s.detect(origin(), &scene);
+        let sources = s.last_sources().to_vec();
+        assert_eq!(sources.len(), dets.len(), "round {round}");
+        for (i, (d, src)) in dets.iter().zip(&sources).enumerate() {
+            match (d.kind, src) {
+                (DetectionKind::Target, Some(k)) => {
+                    assert!(
+                        (d.range_m - scene[*k].position.x).abs() < 1e-9,
+                        "round {round}"
+                    );
+                    moved |= *k != i;
+                }
+                (DetectionKind::FalseAlarm | DetectionKind::Ghost, None) => {}
+                other => panic!("round {round}: {other:?}"),
+            }
+        }
+    }
+    assert!(
+        moved,
+        "the shuffle moved a target away from its scene index"
+    );
+}
+
 #[test]
 fn a_report_is_cut_at_its_bound() {
     let model = DetectionModel {

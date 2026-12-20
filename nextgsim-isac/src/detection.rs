@@ -277,6 +277,7 @@ pub struct DetectionStage {
     last_cut: usize,
     cut_total: u64,
     last_range_dropped: usize,
+    last_sources: Vec<Option<usize>>,
 }
 
 impl DetectionStage {
@@ -294,6 +295,7 @@ impl DetectionStage {
             last_cut: 0,
             cut_total: 0,
             last_range_dropped: 0,
+            last_sources: Vec::new(),
         })
     }
 
@@ -326,6 +328,15 @@ impl DetectionStage {
         self.last_range_dropped
     }
 
+    /// For each detection the last call returned, in order, the index in its
+    /// `scene` of the point it detected: `Some` for a target, `None` for a
+    /// false alarm or a ghost. Kept beside the detections, never in them, so
+    /// nothing about where a detection came from is serialised; it costs no
+    /// draw.
+    pub fn last_sources(&self) -> &[Option<usize>] {
+        &self.last_sources
+    }
+
     /// How many detections every call so far has cut.
     pub fn cut_total(&self) -> u64 {
         self.cut_total
@@ -335,10 +346,11 @@ impl DetectionStage {
     pub fn detect(&mut self, sensor: Vector3, scene: &[ScenePoint]) -> Vec<Detection> {
         let model = self.model.clone();
         let mut out: Vec<Detection> = Vec::new();
+        let mut sources: Vec<Option<usize>> = Vec::new();
         self.last_range_dropped = 0;
 
         // 1. Targets.
-        for point in scene {
+        for (index, point) in scene.iter().enumerate() {
             let d = Vector3::new(
                 point.position.x - sensor.x,
                 point.position.y - sensor.y,
@@ -376,6 +388,7 @@ impl DetectionStage {
                 sigma_doppler_hz: doppler_hz.map(|_| model.sigma_doppler_hz),
                 kind: DetectionKind::Target,
             });
+            sources.push(Some(index));
         }
 
         // 2. False alarms.
@@ -395,6 +408,7 @@ impl DetectionStage {
                 sigma_doppler_hz: None,
                 kind: DetectionKind::FalseAlarm,
             });
+            sources.push(None);
         }
 
         // 3. Ghosts, of the target detections only.
@@ -418,16 +432,20 @@ impl DetectionStage {
                 kind: DetectionKind::Ghost,
                 ..det
             });
+            sources.push(None);
         }
 
         // 4. Shuffle, then cut.
         for i in (1..out.len()).rev() {
             let j = self.rng.gen_range(0..=i);
             out.swap(i, j);
+            sources.swap(i, j);
         }
         self.last_cut = out.len().saturating_sub(self.max_detections);
         self.cut_total += self.last_cut as u64;
         out.truncate(self.max_detections);
+        sources.truncate(self.max_detections);
+        self.last_sources = sources;
         out
     }
 

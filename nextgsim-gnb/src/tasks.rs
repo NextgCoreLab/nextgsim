@@ -357,6 +357,9 @@ pub struct HandoverTrigger {
     /// The agent intent this handover actuates, whose outcome is reported back
     /// to the Agent task. `None` for a measurement- or NWDAF-driven handover.
     pub agent_intent_id: Option<String>,
+    /// Demo D442S (nextgsim#451): the senfd Object Id whose HINT started this
+    /// handover, whose outcome NGAP records for `isac-hints`. `None` otherwise.
+    pub sensing_object_id: Option<String>,
 }
 
 impl Default for HandoverTrigger {
@@ -366,6 +369,7 @@ impl Default for HandoverTrigger {
                 nextgsim_ngap::procedures::ng_setup::RadioNetworkCause::HandoverDesirableForRadioReason,
             ),
             agent_intent_id: None,
+            sensing_object_id: None,
         }
     }
 }
@@ -813,6 +817,20 @@ pub enum RrcMessage {
         target_cell: i32,
         /// Confidence score (0.0 - 1.0)
         confidence: f32,
+    },
+    /// Demo D442S (nextgsim#451): senfd's HINT for a tracked object the SEN2
+    /// client linked to `ue_id`, checked and due within the lead: hand the UE
+    /// over to `target_cell` (an NCI that names a handover neighbour).
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    SensingHandoverHint {
+        /// The UE the object's detections link to (gNB-internal).
+        ue_id: i32,
+        /// The target cell's NR Cell Identity.
+        target_cell: i32,
+        /// senfd's Object Id.
+        object_id: String,
+        /// When the nearest SenE changes, ms after senfd sent the HINT.
+        crossing_in_ms: i64,
     },
     /// An agent's handover intent to actuate (from the Agent task, nextgsim#483).
     AgentHandover {
@@ -1446,6 +1464,11 @@ pub enum IsacMessage {
         t_ms: u64,
         /// The UE's simulated position (m).
         sim_pos: (f64, f64, f64),
+        /// Demo D442S (nextgsim#451): the gNB-internal id of the UE heard, set
+        /// only while D442S is active, so the scene can link a detection to a
+        /// consenting UE. Never leaves the gNB.
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        ue_id: Option<i32>,
     },
 }
 
@@ -1666,6 +1689,10 @@ pub struct GnbTaskBase {
     /// How far each UE the RLS hears is from this gNB (written by RLS, read by
     /// NGAP for the NRPPa gNB Rx-Tx measurement, #347).
     pub ue_distances: UeDistances,
+    /// Demo D442S (nextgsim#451): consent, the linkable UEs, the hold-offs and
+    /// the hint ledger, shared by the SEN2 client, RRC, NGAP and the CLI.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    pub sensing_hints: crate::sensing_hints::SensingHints,
 }
 
 /// The distance in metres between this gNB and each UE the RLS hears, keyed by
@@ -1765,6 +1792,12 @@ impl GnbTaskBase {
         let (gtp_tx, gtp_rx) = mpsc::channel(channel_capacity);
         let (rls_tx, rls_rx) = mpsc::channel(channel_capacity);
         let (sctp_tx, sctp_rx) = mpsc::channel(channel_capacity);
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        let consent_default = config
+            .sen2
+            .as_ref()
+            .and_then(|s| s.link_consent)
+            .is_some_and(|c| c.default);
 
         let base = Self {
             config: Arc::new(config),
@@ -1777,6 +1810,8 @@ impl GnbTaskBase {
             sixg: None,
             rel18: None,
             ue_distances: UeDistances::default(),
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            sensing_hints: crate::sensing_hints::SensingHints::new(consent_default),
         };
 
         (base, app_rx, ngap_rx, rrc_rx, gtp_rx, rls_rx, sctp_rx)

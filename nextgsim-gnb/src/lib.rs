@@ -81,6 +81,8 @@ pub mod ngap;
 pub mod rls;
 pub mod rrc;
 pub mod sctp;
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+pub mod sensing_hints;
 pub mod tasks;
 pub mod wiring;
 

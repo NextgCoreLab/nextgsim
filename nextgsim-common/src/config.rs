@@ -805,6 +805,22 @@ pub struct Sen2Config {
     /// Where to publish the public JWK, if anywhere.
     #[serde(default)]
     pub cca_public_jwk_dir: Option<std::path::PathBuf>,
+    /// Demo D442S (nextgsim#451): whether a UE's detections may be linked to
+    /// it for a sensing-hinted handover. A gNB-local stand-in for the
+    /// TS 33.501 Annex V consent the UDM/UDR stores. Read only while demo
+    /// `d442s-sense-to-connect` is active; otherwise ignored with a WARN.
+    #[serde(default)]
+    pub link_consent: Option<Sen2LinkConsent>,
+}
+
+/// `sen2.link_consent` (demo D442S, nextgsim#451): the consent every UE has
+/// until `nr-cli <gnb> isac-consent <ue> on|off` overrides it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sen2LinkConsent {
+    /// The consent of a UE with no override. Off unless set.
+    #[serde(default)]
+    pub default: bool,
 }
 
 /// The SEN2 detection stage's model (`nextgsim_isac::detection`). Every rate is

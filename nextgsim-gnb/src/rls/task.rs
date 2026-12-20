@@ -738,7 +738,7 @@ impl RlsTask {
         if let Some(ack) = ack {
             // Demo D442A (#469): where and when, not who.
             #[cfg(feature = "demo-d442a-senf-tracking")]
-            self.offer_echo(&heartbeat.sim_pos);
+            self.offer_echo(sti, &heartbeat.sim_pos);
             self.forward_measurement_to_nwdaf(sti, &ack, heartbeat)
                 .await;
             self.send_heartbeat_ack(source, &ack).await;
@@ -751,8 +751,13 @@ impl RlsTask {
     /// clock alone, so it carries no STI, UE id or address, and it is offered
     /// with `try_send`: a full ISAC queue drops it (counted, DEBUG) and the
     /// RLS loop never waits on sensing.
+    ///
+    /// With demo D442S also active (nextgsim#451), the Echo carries the
+    /// gNB-internal id of the UE `sti` names, so a detection can be linked to
+    /// a consenting UE. The id stays in the gNB: nothing the SEN2 client sends
+    /// is built from it.
     #[cfg(feature = "demo-d442a-senf-tracking")]
-    fn offer_echo(&mut self, sim_pos: &SimCoord) {
+    fn offer_echo(&mut self, sti: u64, sim_pos: &SimCoord) {
         if !crate::demo::d442a_active_in(self.d442a_demo) {
             return;
         }
@@ -766,7 +771,15 @@ impl RlsTask {
                 f64::from(sim_pos.y),
                 f64::from(sim_pos.z),
             ),
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            ue_id: if crate::demo::d442s_active_in(self.d442a_demo) {
+                self.sti_to_ue_id.get(&sti).copied()
+            } else {
+                None
+            },
         };
+        #[cfg(not(feature = "demo-d442s-sense-to-connect"))]
+        let _ = sti;
         if sixg.isac_tx.try_send(msg).is_err() {
             self.echo_dropped += 1;
             debug!(
@@ -2511,9 +2524,16 @@ mod tests {
         task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
         let after = crate::sene::unix_ms();
         match sixg.isac_rx.try_recv() {
-            Ok(TaskMessage::Message(IsacMessage::Echo { t_ms, sim_pos })) => {
+            Ok(TaskMessage::Message(IsacMessage::Echo {
+                t_ms,
+                sim_pos,
+                #[cfg(feature = "demo-d442s-sense-to-connect")]
+                ue_id,
+            })) => {
                 assert_eq!(sim_pos, (30.0, -40.0, 25.0));
                 assert!((before..=after).contains(&t_ms), "{t_ms}");
+                #[cfg(feature = "demo-d442s-sense-to-connect")]
+                assert_eq!(ue_id, None, "D442S off: no UE id");
             }
             other => panic!("expected one Echo, got {other:?}"),
         }
@@ -2522,6 +2542,35 @@ mod tests {
         task.off_air = true;
         task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
         assert!(sixg.isac_rx.try_recv().is_err(), "off the air: no Echo");
+    }
+
+    /// Demo D442S (nextgsim#451): with D442S active too, the Echo carries the
+    /// gNB-internal id of the UE heard, the one the RLS knows by its STI.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[tokio::test]
+    async fn with_d442s_the_echo_names_the_ue_heard() {
+        use crate::tasks::IsacMessage;
+        let (mut task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut sixg = task_base.init_6g_tasks(32);
+        let mut task = RlsTask::new(task_base);
+        task.d442a_demo = Some(crate::demo::d442s_test_runtime("act"));
+        let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
+        for sti in [0xA1, 0xB2] {
+            let hb = nextgsim_rls::RlsHeartbeat {
+                sti,
+                sim_pos: SimCoord::new(30, -40, 25),
+            };
+            task.handle_heartbeat(sti, src, &hb).await;
+            let want = task.sti_to_ue_id.get(&sti).copied();
+            assert!(want.is_some(), "the RLS knows STI {sti:#x}");
+            match sixg.isac_rx.try_recv() {
+                Ok(TaskMessage::Message(IsacMessage::Echo { ue_id, .. })) => {
+                    assert_eq!(ue_id, want, "STI {sti:#x}");
+                }
+                other => panic!("expected one Echo, got {other:?}"),
+            }
+        }
     }
 
     /// Demo D442A: a full ISAC queue drops the Echo and counts it; the

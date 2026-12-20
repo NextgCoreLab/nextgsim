@@ -119,8 +119,15 @@ pub enum Command {
         #[serde(default)]
         max_detections: Option<u64>,
     },
-    /// Reserved for #451; ignored.
-    Hint {},
+    /// nextgsim#451's mobility hint (nextgcore `docs/sen2-v0.md` §5.4). Its
+    /// members are kept as they came and validated only by demo D442S
+    /// (`super::hint`), so a malformed HINT never fails the directive it
+    /// rides in: an ACTIVATE or PARAMS beside it still applies.
+    Hint {
+        /// Every member but `type`.
+        #[serde(flatten)]
+        body: serde_json::Map<String, serde_json::Value>,
+    },
     /// Any other type: ignored, so a newer SenF does not break this SenE.
     #[serde(other)]
     Unknown,
@@ -158,6 +165,12 @@ pub struct WireDetection {
     pub doppler_mps: Option<f64>,
     /// This detection's 1-σ.
     pub sigma: Sigma,
+    /// The index in the sensed scene of the point this detection is of
+    /// ([`nextgsim_isac::detection::DetectionStage::last_sources`]); `None`
+    /// for a false alarm or a ghost. Never serialised: demo D442S keeps the
+    /// link from it to a UE in the gNB.
+    #[serde(skip)]
+    pub source: Option<u32>,
 }
 
 /// `deg` wrapped into `[-180, 180)`.
@@ -222,6 +235,7 @@ impl WireDetection {
                 el_deg: d.sigma_el_deg,
                 doppler_mps: doppler.map(|(_, s)| s),
             },
+            source: None,
         }
     }
 }

@@ -35,6 +35,7 @@ pub const HANDOVER_DEMOS: &[&str] = &[
     D446A_KEY,
     "d446d-agent-mobility",
     "d446e-agent-actuation",
+    D442S_KEY,
 ];
 
 /// D447A, live-state knowledge exposure (nextgsim#488). Registered under the
@@ -124,6 +125,17 @@ pub const D442A_KEY: &str = "d442a-senf-tracking";
 /// - `overconfident`: every sigma halved (validation's coverage check fails).
 pub const D442A_MODES: &[&str] = &["honest", "biased", "overconfident"];
 
+/// D442S, sense-to-connect: senfd's mobility HINT for a tracked object starts
+/// an N2 handover of the consenting UE the gNB links it to (nextgsim#451 S2).
+/// Registered under the `demo-d442s-sense-to-connect` cargo feature; it needs
+/// D442A (its Echo scene is what links a detection to a UE).
+pub const D442S_KEY: &str = "d442s-sense-to-connect";
+
+/// D442S's gNB modes, switched at runtime from the next HINT:
+/// - `act`: a HINT that passes every check hands the UE over;
+/// - `observe`: the same checks, logged, never a handover (the baseline).
+pub const D442S_MODES: &[&str] = &["act", "observe"];
+
 /// The demos compiled into this binary.
 #[allow(clippy::vec_init_then_push)] // one push per demo feature
 pub fn registry() -> DemoRegistry {
@@ -187,6 +199,12 @@ pub fn registry() -> DemoRegistry {
         modes: D442A_MODES,
         requires: &[],
     });
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    specs.push(DemoSpec {
+        key: D442S_KEY,
+        modes: D442S_MODES,
+        requires: &[D442A_KEY],
+    });
     DemoRegistry::new(&specs)
 }
 
@@ -213,6 +231,9 @@ pub enum GnbDemoError {
     /// D442A is active but the gNB config cannot run it.
     #[error("demo d442a-senf-tracking cannot start: {0}")]
     D442a(String),
+    /// D442S is active but the gNB config cannot run it.
+    #[error("demo d442s-sense-to-connect cannot start: {0}")]
+    D442s(String),
     /// D446B is active but the gNB config cannot run it.
     #[error("demo d446b-agent-mbr cannot start: {0}")]
     D446b(String),
@@ -539,6 +560,74 @@ pub fn d442a_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), 
     Ok(())
 }
 
+/// Whether D442S is active in `demo` (its feature compiled in, and both gates
+/// on). Always false in a build without `demo-d442s-sense-to-connect`.
+pub fn d442s_active_in(demo: Option<&nextgsim_demo::DemoRuntime>) -> bool {
+    cfg!(feature = "demo-d442s-sense-to-connect")
+        && demo.is_some_and(|d| d.mode(D442S_KEY).is_some())
+}
+
+/// Whether D442S is active in this process.
+pub fn d442s_active() -> bool {
+    d442s_active_in(nextgsim_demo::installed())
+}
+
+/// What D442S needs of the gNB config beyond D442A's, and the startup line it
+/// logs (nextgsim#451 S2): a `handover_neighbours` entry, since a HINT names
+/// the next SenE by its NCI and only a configured neighbour can be handed over
+/// to. `sen2.link_consent` is optional (every UE then defaults to no consent).
+/// The needs are the same in both modes. `Ok(None)` when the demo is not
+/// active.
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+pub fn d442s_check_config(
+    config: &nextgsim_common::config::GnbConfig,
+    mode: Option<&str>,
+) -> Result<Option<String>, GnbDemoError> {
+    let Some(mode) = mode else {
+        return Ok(None);
+    };
+    if config.handover_neighbours.is_empty() {
+        return Err(GnbDemoError::D442s(
+            "no handover_neighbours: a HINT names the next SenE by its NCI, and only a \
+             configured neighbour can be handed over to"
+                .into(),
+        ));
+    }
+    let consent = config
+        .sen2
+        .as_ref()
+        .and_then(|s| s.link_consent)
+        .unwrap_or_default();
+    let neighbours: Vec<String> = config
+        .handover_neighbours
+        .iter()
+        .map(|n| format!("{:#x}", n.nci & 0xF_FFFF_FFFF))
+        .collect();
+    Ok(Some(format!(
+        "sense-to-connect mode={mode}: lead {} ms, late cap {} ms, hold-off {} ms, consent \
+         default {}, neighbours [{}]",
+        crate::sensing_hints::LEAD_MS,
+        crate::sensing_hints::LATE_CAP_MS,
+        crate::sensing_hints::HOLD_OFF.as_millis(),
+        if consent.default { "on" } else { "off" },
+        neighbours.join(",")
+    )))
+}
+
+/// D442S's startup check and line, against the installed demo state. An error
+/// fails startup. Silent and `Ok` when the demo is off.
+pub fn d442s_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), GnbDemoError> {
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    if let Some(line) =
+        d442s_check_config(config, nextgsim_demo::active_mode(D442S_KEY).as_deref())?
+    {
+        nextgsim_demo::demo_log!(info, D442S_KEY, "{line}");
+    }
+    #[cfg(not(feature = "demo-d442s-sense-to-connect"))]
+    let _ = config;
+    Ok(())
+}
+
 /// D440C's gNB line for a PAGING's Assistance Data for Paging (nextgsim#464):
 /// `PAGING assistance: cells=[0x20,0x10] attempt 1/5 next-scope=changed`.
 ///
@@ -691,6 +780,18 @@ pub(crate) fn d442a_test_runtime(on: bool, mode: &str) -> &'static DemoRuntime {
     Box::leak(Box::new(rt))
 }
 
+/// A D442S runtime of its own for a test: both gates on, D442A honest and
+/// D442S in `mode`.
+#[cfg(all(test, feature = "demo-d442s-sense-to-connect"))]
+pub(crate) fn d442s_test_runtime(mode: &str) -> &'static DemoRuntime {
+    let yaml = format!(
+        "demo:\n  enabled: true\n  {D442A_KEY}:\n    enabled: true\n    mode: honest\n  \
+         {D442S_KEY}:\n    enabled: true\n    mode: {mode}\n"
+    );
+    let rt = DemoRuntime::from_root(&serde_yaml::from_str(&yaml).unwrap(), registry()).unwrap();
+    Box::leak(Box::new(rt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +819,122 @@ mod tests {
             assert!(rt.is_err(), "a default build has no d442a");
         }
         assert!(!d442a_active_in(None));
+    }
+
+    /// nextgsim#451 S2: a D442S build knows d442s-sense-to-connect with its
+    /// two modes, and it needs D442A on the same gNB; a default build does not
+    /// know it, so its block fails startup.
+    #[test]
+    fn d442s_is_registered_only_in_its_build_and_needs_d442a() {
+        let known = registry().keys().contains(&D442S_KEY);
+        assert_eq!(known, cfg!(feature = "demo-d442s-sense-to-connect"));
+        let alone =
+            format!("demo:\n  enabled: true\n  {D442S_KEY}:\n    enabled: true\n    mode: act\n");
+        let err =
+            DemoRuntime::from_root(&serde_yaml::from_str(&alone).unwrap(), registry()).unwrap_err();
+        if known {
+            assert_eq!(
+                err,
+                DemoConfigError::MissingDependency {
+                    demo: D442S_KEY.into(),
+                    requires: D442A_KEY.into(),
+                }
+            );
+            let yaml = format!(
+                "demo:\n  enabled: true\n  {D442A_KEY}:\n    enabled: true\n    mode: honest\n  \
+                 {D442S_KEY}:\n    enabled: true\n    mode: observe\n"
+            );
+            let rt =
+                DemoRuntime::from_root(&serde_yaml::from_str(&yaml).unwrap(), registry()).unwrap();
+            assert!(d442s_active_in(Some(&rt)));
+            assert!(check_handover_demo_exclusive(&rt.snapshot()).is_ok());
+            rt.set_mode(D442S_KEY, "act", "test").unwrap();
+            assert!(rt.set_mode(D442S_KEY, "bogus", "test").is_err());
+        }
+        assert!(!d442s_active_in(None));
+        assert!(!d442s_active(), "no demo state installed in the tests");
+    }
+
+    /// nextgsim#451 S2: D442S starts handovers, so each of the four other
+    /// handover demos with it on one gNB fails startup by name.
+    #[test]
+    fn d442s_with_each_other_handover_demo_conflicts() {
+        assert_eq!(HANDOVER_DEMOS.len(), 5);
+        for other in HANDOVER_DEMOS.iter().filter(|k| **k != D442S_KEY) {
+            let reg = DemoRegistry::new(&[
+                DemoSpec {
+                    key: D442A_KEY,
+                    modes: &["honest"],
+                    requires: &[],
+                },
+                DemoSpec {
+                    key: D442S_KEY,
+                    modes: &["act"],
+                    requires: &[D442A_KEY],
+                },
+                DemoSpec {
+                    key: other,
+                    modes: &["a"],
+                    requires: &[],
+                },
+            ]);
+            let yaml = format!(
+                "demo:\n  enabled: true\n  {D442A_KEY}:\n    enabled: true\n    mode: honest\n  \
+                 {D442S_KEY}:\n    enabled: true\n    mode: act\n  {other}:\n    enabled: true\n    \
+                 mode: a\n"
+            );
+            let rt = DemoRuntime::from_root(&serde_yaml::from_str(&yaml).unwrap(), reg).unwrap();
+            let err = check_handover_demo_exclusive(&rt.snapshot()).unwrap_err();
+            assert!(
+                matches!(&err, GnbDemoError::HandoverDemoConflict { first, second }
+                    if first == other && second == D442S_KEY),
+                "{other}: {err}"
+            );
+        }
+    }
+
+    /// D442S needs a handover neighbour (a HINT names the next SenE by its
+    /// NCI); its startup line carries the mode, the timing constants, the
+    /// consent default and the neighbours. Off: nothing checked or logged.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[test]
+    fn d442s_needs_a_handover_neighbour() {
+        use nextgsim_common::config::{GnbConfig, HandoverNeighbourConfig, Sen2LinkConsent};
+        let mut config = GnbConfig::default();
+        assert_eq!(d442s_check_config(&config, None).unwrap(), None);
+        assert!(matches!(
+            d442s_check_config(&config, Some("act")),
+            Err(GnbDemoError::D442s(m)) if m.starts_with("no handover_neighbours")
+        ));
+        config.handover_neighbours = vec![HandoverNeighbourConfig {
+            nci: 0x20,
+            tac: 1,
+            gnb_id_length: None,
+            position: None,
+        }];
+        let line = d442s_check_config(&config, Some("observe"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            line,
+            "sense-to-connect mode=observe: lead 1000 ms, late cap -300 ms, hold-off 5000 ms, \
+             consent default off, neighbours [0x20]"
+        );
+        let sen2: nextgsim_common::config::Sen2Config = serde_yaml::from_str(
+            "{nrf_uri: 'http://nrf', sene_id: gnb-west, position_enu_m: [-60, 0, 10], \
+                 sensing_range_m: 90, seed: 7, link_consent: {default: true}}",
+        )
+        .unwrap();
+        assert_eq!(sen2.link_consent, Some(Sen2LinkConsent { default: true }));
+        assert_eq!(
+            serde_yaml::from_str::<Sen2LinkConsent>("{}").unwrap(),
+            Sen2LinkConsent { default: false },
+            "off unless set"
+        );
+        assert!(serde_yaml::from_str::<Sen2LinkConsent>("{default: true, ue: 7}").is_err());
+        config.sen2 = Some(sen2);
+        let line = d442s_check_config(&config, Some("act")).unwrap().unwrap();
+        assert!(line.contains("consent default on"), "{line}");
     }
 
     /// D442A needs isac_enabled and a sen2 block; with both, its startup line

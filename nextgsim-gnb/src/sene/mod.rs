@@ -6,8 +6,9 @@
 //! ([`nextgsim_isac::detection`]) over them, applies the sensing consent gate,
 //! and POSTs the detections to the SenF's `/sen2/v0/reports`. Every success
 //! answer is a directive whose `state` (ACTIVE or IDLE) and `reportPeriodMs`
-//! rule; its commands (ACTIVATE, DEACTIVATE, PARAMS; HINT is reserved for
-//! #451) ride along, so the gNB opens no listener. In IDLE the client senses
+//! rule; its commands (ACTIVATE, DEACTIVATE, PARAMS, and #451's HINT) ride
+//! along, so the gNB opens no listener. A HINT is acted on only by demo D442S
+//! ([`hint`]); otherwise it is counted and ignored. In IDLE the client senses
 //! nothing and polls with `detections: []` each period.
 //!
 //! **Failures.** A 409 `SETUP_REQUIRED` starts a new setup (seq back to 0).
@@ -44,6 +45,9 @@ pub mod wire;
 
 #[cfg(feature = "demo-d442a-senf-tracking")]
 pub mod scene;
+
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+pub mod hint;
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -256,6 +260,8 @@ pub struct Status {
     /// `sensingRangeM` and were dropped.
     #[cfg(feature = "demo-d442a-senf-tracking")]
     pub d442a_bias_dropped: u64,
+    /// HINTs ignored because demo D442S is not active (nextgsim#451).
+    pub hints_ignored: u64,
 }
 
 /// What one report period came to.
@@ -295,6 +301,27 @@ pub enum Control {
     Enable,
 }
 
+/// Demo D442S's part of the client (nextgsim#451 S2).
+#[cfg(feature = "demo-d442s-sense-to-connect")]
+#[derive(Default)]
+struct D442s {
+    /// The shared consent, hold-off and ledger state; `None` until
+    /// [`Sen2Client::set_d442s`] (no HINT is acted on before).
+    hints: Option<crate::sensing_hints::SensingHints>,
+    /// Where an acted-on HINT goes.
+    rrc: Option<crate::tasks::TaskHandle<crate::tasks::RrcMessage>>,
+    /// The gNB's handover neighbours, which a HINT's `nextSenE.nci` must name.
+    neighbours: Vec<nextgsim_common::config::HandoverNeighbourConfig>,
+    /// Each report's detection links.
+    links: hint::LinkMap,
+    /// For the scene the next report senses, each point's UE link.
+    scene_links: Vec<Option<i32>>,
+    /// The first report that sensed, for the "no HINT yet" line.
+    first_report_at: Option<tokio::time::Instant>,
+    hint_seen: bool,
+    no_hint_logged: bool,
+}
+
 /// The SEN2 client: one per gNB.
 pub struct Sen2Client {
     cfg: Sen2Config,
@@ -316,6 +343,12 @@ pub struct Sen2Client {
     /// [`spawn`] gives it the process's ([`scene::shared`]).
     #[cfg(feature = "demo-d442a-senf-tracking")]
     echo_scene: Arc<Mutex<scene::EchoScene>>,
+    /// Whether D442A's one "HINT ignored" line has been logged.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    hint_ignored_logged: bool,
+    /// Demo D442S's links and handles.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    d442s: D442s,
     state: Option<SeneState>,
     period_ms: u64,
     seq: u64,
@@ -397,6 +430,13 @@ impl Sen2Client {
             d442a_demo: nextgsim_demo::installed(),
             #[cfg(feature = "demo-d442a-senf-tracking")]
             echo_scene: Arc::new(Mutex::new(scene::EchoScene::new())),
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            hint_ignored_logged: false,
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            d442s: D442s {
+                neighbours: config.handover_neighbours.clone(),
+                ..D442s::default()
+            },
             state: None,
             period_ms: DEFAULT_REPORT_PERIOD_MS,
             seq: 0,
@@ -506,6 +546,31 @@ impl Sen2Client {
     #[cfg(feature = "demo-d442a-senf-tracking")]
     pub fn set_echo_scene(&mut self, scene: Arc<Mutex<scene::EchoScene>>) {
         self.echo_scene = scene;
+    }
+
+    /// Demo D442S: the shared state its HINTs read and write, and RRC, which
+    /// hands a UE over. Until this is called no HINT is acted on.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    pub fn set_d442s(
+        &mut self,
+        hints: crate::sensing_hints::SensingHints,
+        rrc: crate::tasks::TaskHandle<crate::tasks::RrcMessage>,
+    ) {
+        self.d442s.hints = Some(hints);
+        self.d442s.rrc = Some(rrc);
+    }
+
+    /// Demo D442S: for the scene the next report senses, each point's UE
+    /// link (`None` for a point not linked).
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    pub fn set_scene_links(&mut self, links: Vec<Option<i32>>) {
+        self.d442s.scene_links = links;
+    }
+
+    /// Demo D442S: how many reports' links are kept.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    pub fn linked_reports(&self) -> usize {
+        self.d442s.links.len()
     }
 
     #[cfg(all(test, feature = "demo-d442a-senf-tracking"))]
@@ -622,6 +687,9 @@ impl Sen2Client {
         match self.try_setup().await {
             Ok(directive) => {
                 self.seq = 0;
+                // A HINT's reportSeq names a report of this session only.
+                #[cfg(feature = "demo-d442s-sense-to-connect")]
+                self.d442s.links.clear();
                 self.backoff = SETUP_BACKOFF_MIN;
                 self.next_setup_at = None;
                 self.recovered();
@@ -679,7 +747,7 @@ impl Sen2Client {
                         self.stage.max_detections()
                     );
                 }
-                Command::Hint {} => debug!("SEN2 HINT ignored (reserved for #451)"),
+                Command::Hint { body } => self.on_hint(body),
                 Command::Unknown => debug!("SEN2 unknown command ignored"),
             }
         }
@@ -694,6 +762,176 @@ impl Sen2Client {
         self.state = Some(d.state);
         self.period_ms = clamp_period(d.report_period_ms);
         self.publish_state();
+    }
+
+    /// A HINT: demo D442S's to act on; otherwise counted and ignored, once at
+    /// INFO when D442A is on (so mixed enablement is never silent), else at
+    /// DEBUG.
+    fn on_hint(&mut self, body: &serde_json::Map<String, Value>) {
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        if crate::demo::d442s_active_in(self.d442a_demo) {
+            self.d442s_hint(body);
+            return;
+        }
+        let _ = body;
+        self.set_status(|s| s.hints_ignored += 1);
+        #[cfg(feature = "demo-d442a-senf-tracking")]
+        if crate::demo::d442a_active_in(self.d442a_demo) {
+            if !self.hint_ignored_logged {
+                self.hint_ignored_logged = true;
+                nextgsim_demo::demo_log!(
+                    info,
+                    crate::demo::D442A_KEY,
+                    "SEN2 HINT ignored: {} not enabled",
+                    crate::demo::D442S_KEY
+                );
+            }
+            return;
+        }
+        debug!("SEN2 HINT ignored (demo d442s-sense-to-connect not active)");
+    }
+
+    /// Demo D442S: link, check and act on one HINT ([`hint::decide`]).
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    fn d442s_hint(&mut self, body: &serde_json::Map<String, Value>) {
+        use crate::demo::D442S_KEY as KEY;
+        use crate::sensing_hints::{Decision, Refusal};
+        use hint::Verdict;
+        self.d442s.hint_seen = true;
+        let Some(hints) = self.d442s.hints.clone() else {
+            debug!("SEN2 HINT: no sense-to-connect state yet; ignored");
+            return;
+        };
+        let h = match hint::parse(body) {
+            Ok(h) => h,
+            Err((why, detail)) => {
+                let obj = hint::object_id_of(body);
+                nextgsim_demo::demo_log!(
+                    info,
+                    KEY,
+                    "ISAC: SEN2 hint obj={obj} refused reason={} ({detail})",
+                    why.as_str()
+                );
+                hints.note(&obj, None, None, None, Decision::Refused(why));
+                return;
+            }
+        };
+        let (obj, in_ms) = (h.object_id.clone(), h.crossing_in_ms);
+        let now = tokio::time::Instant::now();
+        match hint::decide(&h, &self.d442s.links, &hints, &self.d442s.neighbours, now) {
+            Verdict::Refused { ue, cell, why } => {
+                match why {
+                    Refusal::Unlinked => {
+                        nextgsim_demo::demo_log!(info, KEY, "ISAC: SEN2 hint obj={obj} unlinked");
+                    }
+                    Refusal::ValidationNotPass => nextgsim_demo::demo_log!(
+                        info,
+                        KEY,
+                        "ISAC: SEN2 hint obj={obj} refused validation={} n={}",
+                        h.validation.as_str(),
+                        h.validation_n
+                    ),
+                    _ => nextgsim_demo::demo_log!(
+                        info,
+                        KEY,
+                        "ISAC: SEN2 hint obj={obj} refused reason={} (in_ms={in_ms})",
+                        why.as_str()
+                    ),
+                }
+                hints.note(&obj, ue, cell, Some(in_ms), Decision::Refused(why));
+            }
+            Verdict::Waiting { ue, cell } => {
+                nextgsim_demo::demo_log!(
+                    info,
+                    KEY,
+                    "ISAC: SEN2 hint obj={obj} waiting (in_ms={in_ms})"
+                );
+                hints.note(&obj, Some(ue), Some(cell), Some(in_ms), Decision::Waiting);
+            }
+            Verdict::Go { ue, cell } => {
+                let mode = self.d442a_demo.and_then(|d| d.mode(KEY));
+                if mode.as_deref() == Some("observe") {
+                    nextgsim_demo::demo_log!(
+                        info,
+                        KEY,
+                        "ISAC: SEN2 hint obj={obj} observe (validation=PASS, in_ms={in_ms})"
+                    );
+                    hints.note(&obj, Some(ue), Some(cell), Some(in_ms), Decision::Observed);
+                    return;
+                }
+                let msg = crate::tasks::RrcMessage::SensingHandoverHint {
+                    ue_id: ue,
+                    target_cell: cell,
+                    object_id: obj.clone(),
+                    crossing_in_ms: in_ms,
+                };
+                let sent = self
+                    .d442s
+                    .rrc
+                    .as_ref()
+                    .is_some_and(|rrc| rrc.try_send(msg).is_ok());
+                let decision = if sent {
+                    debug!("SEN2 hint obj={obj} to RRC: UE {ue} to cell {cell} (in_ms={in_ms})");
+                    Decision::Sent
+                } else {
+                    debug!("SEN2 hint obj={obj} dropped: the RRC queue is full");
+                    Decision::Dropped
+                };
+                hints.note(&obj, Some(ue), Some(cell), Some(in_ms), decision);
+            }
+        }
+    }
+
+    /// Demo D442S: keep `report`'s detection links (each to the UE its scene
+    /// point links to, if that UE is linkable now).
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    fn d442s_record_links(&mut self, report: &Report) {
+        if !crate::demo::d442s_active_in(self.d442a_demo) {
+            return;
+        }
+        let Some(hints) = &self.d442s.hints else {
+            return;
+        };
+        let links = report
+            .detections
+            .iter()
+            .map(|d| {
+                d.source
+                    .and_then(|s| self.d442s.scene_links.get(s as usize).copied().flatten())
+                    .filter(|ue| hints.is_linkable(*ue))
+            })
+            .collect();
+        let evicted = self
+            .d442s
+            .links
+            .record(report.seq, links, tokio::time::Instant::now());
+        if evicted > 0 {
+            hints.count_links_evicted(evicted);
+        }
+    }
+
+    /// Demo D442S: one INFO line when no HINT has come
+    /// [`crate::sensing_hints::NO_HINT_AFTER`] after the first report that
+    /// sensed (is senfd's D442S on?).
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    fn d442s_no_hint_check(&mut self) {
+        if !crate::demo::d442s_active_in(self.d442a_demo)
+            || self.d442s.hint_seen
+            || self.d442s.no_hint_logged
+        {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let first = *self.d442s.first_report_at.get_or_insert(now);
+        if now.duration_since(first) >= crate::sensing_hints::NO_HINT_AFTER {
+            self.d442s.no_hint_logged = true;
+            nextgsim_demo::demo_log!(
+                info,
+                crate::demo::D442S_KEY,
+                "no HINT received yet sene={} (is senfd d442s on?)",
+                self.cfg.sene_id
+            );
+        }
     }
 
     fn consent(&self) -> Result<(), String> {
@@ -752,6 +990,12 @@ impl Sen2Client {
         } else {
             Vec::new()
         };
+        // Each detection's scene point, never serialised (demo D442S links it).
+        let sources: Vec<Option<usize>> = if sense {
+            self.stage.last_sources().to_vec()
+        } else {
+            Vec::new()
+        };
         let senf = match self.senf().await {
             Ok(s) => s,
             Err(e) => return self.not_sent(e),
@@ -764,8 +1008,15 @@ impl Sen2Client {
             &detections,
             self.cfg.model.carrier_hz,
         );
+        for (d, s) in report.detections.iter_mut().zip(&sources) {
+            d.source = s.and_then(|s| u32::try_from(s).ok());
+        }
         #[cfg(feature = "demo-d442a-senf-tracking")]
         self.d442a_perturb(&mut report);
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        if sense {
+            self.d442s_record_links(&report);
+        }
         self.seq += 1;
         let uri = format!("{senf}{}", wire::REPORTS_PATH);
         let scope = Scope::new(TARGET_NF_TYPE, SERVICE);
@@ -805,6 +1056,10 @@ impl Sen2Client {
             };
         }
         self.recovered();
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        if sense {
+            self.d442s_no_hint_check();
+        }
         if sense && !self.reported_once {
             info!("SEN2 report sent (first) sene={}", self.cfg.sene_id);
             self.reported_once = true;
@@ -862,6 +1117,26 @@ impl Sen2Client {
         }
     }
 
+    /// The scene a report at `t_ms` senses: `base` (the scene channel's),
+    /// then, with demo D442A built in, the Echo scene moved on to `t_ms`. With
+    /// D442S active, each point's UE link is kept for the report's links.
+    #[allow(unused_mut)] // extended only by demo D442A
+    fn sensed_scene(&mut self, mut base: Vec<ScenePoint>, t_ms: u64) -> Vec<ScenePoint> {
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        if crate::demo::d442s_active_in(self.d442a_demo) {
+            let (points, links) = scene::scene_at_linked(&self.echo_scene, t_ms);
+            let mut all = vec![None; base.len()];
+            all.extend(links);
+            self.d442s.scene_links = all;
+            base.extend(points);
+            return base;
+        }
+        #[cfg(feature = "demo-d442a-senf-tracking")]
+        base.extend(scene::scene_at(&self.echo_scene, t_ms));
+        let _ = t_ms;
+        base
+    }
+
     /// Run until both the scene and the control channels close: one
     /// [`Self::step`] per report period, with the latest scene.
     pub async fn run(
@@ -890,11 +1165,7 @@ impl Sen2Client {
                     }
                     last = Instant::now();
                     let t_ms = unix_ms();
-                    #[allow(unused_mut)] // extended only by demo D442A
-                    let mut targets = scene.borrow().clone();
-                    // Demo D442A: the Echo scene, moved on to this report's time.
-                    #[cfg(feature = "demo-d442a-senf-tracking")]
-                    targets.extend(scene::scene_at(&self.echo_scene, t_ms));
+                    let targets = self.sensed_scene(scene.borrow().clone(), t_ms);
                     let _ = self.step(&targets, t_ms).await;
                     if self.period_ms != period {
                         period = self.period_ms;
@@ -1008,7 +1279,27 @@ pub fn prepare_startup(config: &GnbConfig) -> Result<(), String> {
         warn!("sen2 block ignored: isac_enabled is false");
         return Ok(());
     }
+    link_consent_check(config);
     Sen2Client::new(config).map(|_| ())
+}
+
+/// `sen2.link_consent` belongs to demo D442S (nextgsim#451): without it
+/// active nothing reads it, and it is ignored with a WARN naming it (a start-up
+/// error would stop the demo's off shapes, which keep the rest of the config).
+/// Returns whether it was ignored.
+pub fn link_consent_check(config: &GnbConfig) -> bool {
+    let set = config
+        .sen2
+        .as_ref()
+        .is_some_and(|s| s.link_consent.is_some());
+    if set && !crate::demo::d442s_active() {
+        warn!(
+            "sen2.link_consent ignored: it belongs to demo {}, which is not built or not active",
+            crate::demo::D442S_KEY
+        );
+        return true;
+    }
+    false
 }
 
 // ---- the process's SEN2 handle, for the CLI and the scene source ----------

@@ -210,6 +210,12 @@ pub struct RrcTask {
     /// A3 fallback starts a second handover for them.
     #[cfg(feature = "demo-d441d-predictive-ho")]
     d441d_executing: std::collections::HashSet<i32>,
+    /// Demo D442S's state (nextgsim#451): the installed one, or a test's own.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    d442s_demo: Option<&'static nextgsim_demo::DemoRuntime>,
+    /// D442S: when the linkable set was last refreshed.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    d442s_linkable_at: Option<tokio::time::Instant>,
     /// D441D: when the predictor last started a handover of each UE.
     #[cfg(feature = "demo-d441d-predictive-ho")]
     d441d_predictive_at: std::collections::HashMap<i32, std::time::Instant>,
@@ -336,6 +342,10 @@ impl RrcTask {
             reported_served_ues: None,
             #[cfg(feature = "demo-d441d-predictive-ho")]
             d441d_executing: std::collections::HashSet::new(),
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            d442s_demo: nextgsim_demo::installed(),
+            #[cfg(feature = "demo-d442s-sense-to-connect")]
+            d442s_linkable_at: None,
             #[cfg(feature = "demo-d441d-predictive-ho")]
             d441d_predictive_at: std::collections::HashMap::new(),
             #[cfg(feature = "demo-d441d-predictive-ho")]
@@ -3011,6 +3021,10 @@ impl RrcTask {
     }
 
     async fn handle_an_release(&mut self, ue_id: i32) {
+        // D442S (#451): ids are reused; a released UE's consent override,
+        // hold-off and pending hint outcome go with it.
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        self.task_base.sensing_hints.forget_ue(ue_id);
         // A released handover-in admission (cancelled, failed, or released before
         // the UE arrived) is no longer awaited, so nothing can be bound to it
         // (#355 review).
@@ -3775,6 +3789,74 @@ impl RrcTask {
             .await;
     }
 
+    /// Demo D442S (nextgsim#451): every [`crate::sensing_hints::LINKABLE_PERIOD`],
+    /// make the linkable set the UEs this gNB serves that consent. Only while
+    /// the demo is active: with it off nothing reads consent.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    fn d442s_refresh_linkable(&mut self, now: tokio::time::Instant) {
+        if !crate::demo::d442s_active_in(self.d442s_demo) {
+            return;
+        }
+        if self
+            .d442s_linkable_at
+            .is_some_and(|t| now.duration_since(t) < crate::sensing_hints::LINKABLE_PERIOD)
+        {
+            return;
+        }
+        self.d442s_linkable_at = Some(now);
+        self.task_base
+            .sensing_hints
+            .refresh_linkable(self.ue_manager.ue_ids());
+    }
+
+    /// Demo D442S (nextgsim#451): act on senfd's HINT the SEN2 client linked
+    /// to `ue_id` and checked. Not for a UE this gNB does not serve (a stale
+    /// HINT after the UE moved), nor its own cell, nor a UE whose handover is
+    /// already under way or that is in its hold-off; otherwise the same
+    /// intra/inter choice as every other trigger, with the radio cause (TS
+    /// 38.413 has no sensing one) and the object carried to NGAP for the
+    /// outcome. The hold-off starts here.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    async fn handle_sensing_hint(
+        &mut self,
+        ue_id: i32,
+        target_cell: i32,
+        object_id: String,
+        crossing_in_ms: i64,
+    ) {
+        let hints = self.task_base.sensing_hints.clone();
+        let own_cell = (self.task_base.config.nci & 0xF_FFFF_FFFF) as i32;
+        let now = tokio::time::Instant::now();
+        // Each ends the HINT in the ledger, so `isac-hints` never shows one
+        // still waiting for an outcome no one will give.
+        let not_started = if self.ue_manager.try_find_ue(ue_id).is_none() {
+            Some("the UE is not served here".to_string())
+        } else if target_cell == own_cell {
+            Some("the target is the serving cell".to_string())
+        } else if self.handover_manager.is_in_progress(ue_id) {
+            Some("a handover of the UE is under way".to_string())
+        } else {
+            hints
+                .holdoff(ue_id, now)
+                .map(|held| format!("in the hold-off of obj {held}"))
+        };
+        if let Some(why) = not_started {
+            debug!("RRC: sensing hint obj {object_id} for UE {ue_id} not acted on: {why}");
+            hints.not_started(ue_id, &object_id, &why);
+            return;
+        }
+        hints.start_holdoff(ue_id, &object_id, now);
+        info!(
+            "RRC: sensing-hinted handover for UE {ue_id} to cell {target_cell} (obj {object_id}, \
+             crossing in {crossing_in_ms} ms)"
+        );
+        let trigger = HandoverTrigger {
+            sensing_object_id: Some(object_id),
+            ..HandoverTrigger::default()
+        };
+        self.execute_handover(ue_id, target_cell, trigger).await;
+    }
+
     /// Act on an agent's handover intent (nextgsim#483): the same intra/inter
     /// choice as every other trigger, with the agent's cause and intent carried to
     /// the HANDOVER REQUIRED so the outcome can be reported back.
@@ -4108,6 +4190,8 @@ impl Task for RrcTask {
                     self.expire_pending_reestablishments().await;
                     self.expire_security_mode_answers(std::time::Instant::now()).await;
                     self.report_connected_ues_to_agent();
+                    #[cfg(feature = "demo-d442s-sense-to-connect")]
+                    self.d442s_refresh_linkable(tokio::time::Instant::now());
                     #[cfg(feature = "demo-d441d-predictive-ho")]
                     {
                         self.d441d_a3_fallback_sweep().await;
@@ -4243,6 +4327,10 @@ impl Task for RrcTask {
                             }
                             RrcMessage::AgentHandover { ue_id, target_cell, trigger } => {
                                 self.handle_agent_handover(ue_id, target_cell, trigger).await;
+                            }
+                            #[cfg(feature = "demo-d442s-sense-to-connect")]
+                            RrcMessage::SensingHandoverHint { ue_id, target_cell, object_id, crossing_in_ms } => {
+                                self.handle_sensing_hint(ue_id, target_cell, object_id, crossing_in_ms).await;
                             }
                             RrcMessage::HandbackHold { ue_id, cell, hold } => {
                                 info!(
@@ -7702,6 +7790,115 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// Demo D442S (nextgsim#451): a HINT the SEN2 client linked to a UE this
+    /// gNB serves starts one N2 handover to the named neighbour, with the radio
+    /// cause and the object carried for NGAP's outcome, and starts the UE's
+    /// hold-off; a second HINT inside the hold-off starts nothing. A HINT for
+    /// a UE this gNB does not serve, or naming its own cell, starts nothing.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[test]
+    fn a_sensing_hint_hands_the_ue_over_once_per_hold_off() {
+        use nextgsim_ngap::procedures::handover::HandoverCause;
+        use nextgsim_ngap::procedures::ng_setup::RadioNetworkCause;
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(neighbour_1050(test_config()), 16);
+        let hints = task_base.sensing_hints.clone();
+        let own = (task_base.config.nci & 0xF_FFFF_FFFF) as i32;
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            establish_pending_setup(&mut task, 7).await;
+            if let Some(ctx) = task.ue_manager.try_find_ue_mut(7) {
+                ctx.on_setup_complete();
+            }
+            while ngap_rx.try_recv().is_ok() {}
+            // Each one not acted on is ended in the ledger.
+            let sent = crate::sensing_hints::Decision::Sent;
+            let failed = |why: &str| Some(crate::sensing_hints::Outcome::Failed(why.into()));
+            hints.note("40", Some(9), Some(1050), Some(500), sent.clone());
+            task.handle_sensing_hint(9, 1050, "40".into(), 500).await;
+            assert_eq!(
+                hints.record("40").unwrap().outcome,
+                failed("the UE is not served here")
+            );
+            hints.note("41", Some(7), Some(own), Some(500), sent.clone());
+            task.handle_sensing_hint(7, own, "41".into(), 500).await;
+            assert_eq!(
+                hints.record("41").unwrap().outcome,
+                failed("the target is the serving cell")
+            );
+            assert!(initiations(&mut ngap_rx).is_empty(), "unknown UE, own cell");
+            assert_eq!(hints.holdoff(7, tokio::time::Instant::now()), None);
+
+            task.handle_sensing_hint(7, 1050, "42".into(), 850).await;
+            let asked = initiations(&mut ngap_rx);
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].target_cell_identity, 1050);
+            assert_eq!(asked[0].trigger.sensing_object_id.as_deref(), Some("42"));
+            assert_eq!(
+                asked[0].trigger.cause,
+                HandoverCause::RadioNetwork(RadioNetworkCause::HandoverDesirableForRadioReason)
+            );
+            assert_eq!(
+                hints.holdoff(7, tokio::time::Instant::now()).as_deref(),
+                Some("42")
+            );
+            hints.note("43", Some(7), Some(1050), Some(200), sent);
+            task.handle_sensing_hint(7, 1050, "43".into(), 200).await;
+            assert!(initiations(&mut ngap_rx).is_empty(), "inside the hold-off");
+            assert_eq!(
+                hints.record("43").unwrap().outcome,
+                failed("in the hold-off of obj 42")
+            );
+            assert_eq!(
+                hints.holdoff(7, tokio::time::Instant::now()).as_deref(),
+                Some("42"),
+                "the acting hint's hold-off stands"
+            );
+        });
+    }
+
+    /// Demo D442S: the linkable set is the served UEs that consent, refreshed
+    /// at most once a second, and only while the demo is active: with it off
+    /// nothing reads consent. A release forgets the UE's consent override and
+    /// hold-off (ids are reused).
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[test]
+    fn the_linkable_set_follows_consent_only_while_d442s_is_active() {
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let hints = task_base.sensing_hints.clone();
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            establish_pending_setup(&mut task, 7).await;
+            establish_pending_setup(&mut task, 8).await;
+            while ngap_rx.try_recv().is_ok() {}
+            hints.set_consent(7, true);
+            let t0 = tokio::time::Instant::now();
+
+            task.d442s_demo = None;
+            task.d442s_refresh_linkable(t0);
+            assert!(!hints.is_linkable(7), "demo off: consent is not read");
+
+            task.d442s_demo = Some(crate::demo::d442s_test_runtime("act"));
+            task.d442s_refresh_linkable(t0);
+            assert!(hints.is_linkable(7));
+            assert!(!hints.is_linkable(8), "no consent by default");
+            hints.set_consent(8, true);
+            task.d442s_refresh_linkable(t0 + Duration::from_millis(900));
+            assert!(!hints.is_linkable(8), "refreshed at most once a second");
+            task.d442s_refresh_linkable(t0 + Duration::from_millis(1000));
+            assert!(hints.is_linkable(8));
+
+            hints.start_holdoff(7, "42", t0);
+            task.handle_an_release(7).await;
+            assert!(
+                !hints.holds_anything_for(7),
+                "released: nothing kept for UE 7"
+            );
+            assert!(!hints.consents(7), "a reused id starts with the default");
+        });
     }
 
     /// #324: a better neighbour whose PCI no configured neighbour carries is not

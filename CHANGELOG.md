@@ -66,6 +66,20 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   verdicts, the vacuous-pass, frame and identity checks, and each arm's
   signature (controls, off shapes, restarts, runtime switch, unlisted SenE, senfd's tracking modes).
   Two revert arms, `442a-echo` and `442a-frame`. Part of #469
+- Demo D442S `d442s-sense-to-connect` on the gNB (`--features demo-d442s-sense-to-connect`, off
+  by default; needs D442A on the same gNB and a `handover_neighbours` entry, and is one of the
+  handover demos, at most one per gNB). senfd's SEN2 `HINT` (nextgcore sen2/v0 §5.4) names a
+  tracked object's detections in one of this gNB's reports and the next SenE's NCI. The gNB links
+  those detections to the UE whose heartbeat Echoes made them, only for a UE that consents
+  (`sen2.link_consent.default`, off unless set, or `nr-cli <gnb> isac-consent <ue> on|off`), and
+  hands it over to that neighbour with the radio cause when the verdict is PASS, the crossing is
+  within 1 s (and not more than 300 ms past), and the UE is not in its 5 s hold-off. Mode
+  `observe` decides and logs without acting. Each HINT is logged with its outcome (`acted`,
+  `failed (<cause>)` with the NGAP cause's ASN.1 name, such as `unknown-targetID`, `superseded`,
+  or the refusal reason), and `nr-cli <gnb> isac-hints` shows
+  the counters and each object's latest HINT. The UE's id stays in the gNB: no SEN2 message
+  carries it. With D442S off, `link_consent` is ignored with a WARN and both commands are refused.
+  Part of #451
 - The UE logs two more things at INFO, as base for #451 (sense-to-connect).
   - `MEAS: A3 entering pci=<pci> serving=<dBm> neighbour=<dBm>` when an NR neighbour's A3 entering
     condition starts to hold. The line is logged once per run: not again while timeToTrigger runs,
