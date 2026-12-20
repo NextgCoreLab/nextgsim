@@ -1,0 +1,19 @@
+Revert arm 451-hint-arm (nextgsim#451 S3): gnb-west decides to act on a HINT
+but never gives RRC the SensingHandoverHint, so no sensing-hinted handover starts.
+  revert-run.sh --expect 'sensing-hinted handover' scripts/demo/reverts/451-hint-arm.patch \
+    -- scripts/demo/d442s-check.sh main p1
+--- a/nextgsim-gnb/src/sene/mod.rs
++++ b/nextgsim-gnb/src/sene/mod.rs
+@@ -870,7 +870,11 @@
+                     .d442s
+                     .rrc
+                     .as_ref()
+-                    .is_some_and(|rrc| rrc.try_send(msg).is_ok());
++                    // 451-hint-arm revert: the hint never reaches RRC.
++                    .is_some_and(|_rrc| {
++                        drop(msg);
++                        false
++                    });
+                 let decision = if sent {
+                     debug!("SEN2 hint obj={obj} to RRC: UE {ue} to cell {cell} (in_ms={in_ms})");
+                     Decision::Sent

@@ -1013,6 +1013,61 @@ TRACKING_ARMS = ("story", "biased", "overconfident", "runtime-switch", "per-sene
 ARMS = TRACKING_ARMS + ("off", "unlisted")
 
 
+def check_off(run, s, off_side, associated):
+    """The off arm's checks, for D442A's off arm and D442S's off-all
+    (d442s_score.py, which runs both demos off with --off-side both)."""
+    # SEN2, Nsenf and senf's NRF registration are platform behaviour (#713,
+    # nextgcore #2438): whatever either demo key says, the gNBs set up and
+    # report and the AF subscribes. The gNB demo is the Echo, so with it
+    # off no report senses the drone. senf's demo is its modes, the SEN2
+    # capture, the assistance route and its validation: with it off every
+    # assistance POST meets 404, capture_path is ignored with a WARN (the
+    # C8 off checks) and senf logs no validation or demo-mode line.
+    check_positive_stimulus(run, s)
+    gnb_off = off_side in ("gnb", "both")
+    senf_off = off_side in ("senf", "both")
+    for sene in ("west", "east"):
+        log = run.gnb[sene]
+        if gnb_off:
+            s.check(first(log, DEMO_LINE) is None and first(log, DEMO_BANNER) is None,
+                    f"off: gnb-{sene} logged no d442a line", f"off: gnb-{sene} ran the demo with it off")
+        s.check(first(log, re.compile(r"SEN2 setup sene=" + sene + r" state=")) is not None,
+                f"off: gnb-{sene} set up (SEN2 is not the demo)",
+                f"off: no SEN2 setup sene={sene} (SEN2 is not the demo)")
+    s.check(first(run.af, AF_SUBSCRIBED) is not None and first(run.af, AF_REFUSED) is None,
+            "off: the AF subscribed (Nsenf is not the demo)",
+            "off: the AF did not subscribe, or was refused")
+    if gnb_off and not senf_off:
+        near = [sene for sene in ("west", "east") if range_residuals(run, sene)]
+        s.check(not near and any(r.get("endpoint") == "reports" for r in run.capture),
+                "off: reports arrived, none sensed the drone (no Echo)",
+                f"off: the drone was sensed with the gNB demo off ({', '.join(near) or 'no reports'})")
+    if senf_off:
+        posts = [a for a in run.actions if a.get("action") == "assistance"]
+        st = sorted({str(a.get("status")) for a in posts})
+        s.check(bool(posts) and st == ["404"] and all(a.get("dropped") for a in posts),
+                f"off: every assistance POST met 404 ({len(posts)})",
+                f"off: assistance POSTs {len(posts)}, statuses {st}, not all a dropped 404")
+        opened = first(run.senf, CAPTURE_OPENED) is not None
+        warned = first(run.senf, CAPTURE_IGNORED) is not None
+        s.check(not opened and warned and not run.capture,
+                "off: senf ignored capture_path with its WARN and captured nothing",
+                f"off: capture opened {opened}, WARN {warned}, {len(run.capture)} captured lines")
+        s.check(first(run.senf, SENF_VALIDATION) is None and first(run.senf, DEMO_LINE) is None
+                and first(run.senf, DEMO_BANNER) is None,
+                "off: senf logged no validation or demo-mode line",
+                "off: senf logged a validation or demo-mode line with its demo off")
+        s.check(first(run.senf, SENF_REGISTERED) is not None,
+                "off: senf is still at the NRF (registration is not the demo)",
+                "off: senf did not register with the NRF")
+    if gnb_off:
+        s.check(not associated, "off: no truth-associated track",
+                f"off: {len(associated)} truth-associated objectId(s)")
+    else:
+        s.check(bool(associated), "off: the platform still tracked the drone (the Echo is on)",
+                "off: no truth-associated track with the gNB demo on")
+
+
 def score(arm, d, off_side=None):
     run, s = Run(d), Score()
     harness_checks(run, s, arm)
@@ -1023,56 +1078,7 @@ def score(arm, d, off_side=None):
                     "seed": run.facts.get("seed")})
 
     if arm == "off":
-        # SEN2, Nsenf and senf's NRF registration are platform behaviour (#713,
-        # nextgcore #2438): whatever either demo key says, the gNBs set up and
-        # report and the AF subscribes. The gNB demo is the Echo, so with it
-        # off no report senses the drone. senf's demo is its modes, the SEN2
-        # capture, the assistance route and its validation: with it off every
-        # assistance POST meets 404, capture_path is ignored with a WARN (the
-        # C8 off checks) and senf logs no validation or demo-mode line.
-        check_positive_stimulus(run, s)
-        gnb_off = off_side in ("gnb", "both")
-        senf_off = off_side in ("senf", "both")
-        for sene in ("west", "east"):
-            log = run.gnb[sene]
-            if gnb_off:
-                s.check(first(log, DEMO_LINE) is None and first(log, DEMO_BANNER) is None,
-                        f"off: gnb-{sene} logged no d442a line", f"off: gnb-{sene} ran the demo with it off")
-            s.check(first(log, re.compile(r"SEN2 setup sene=" + sene + r" state=")) is not None,
-                    f"off: gnb-{sene} set up (SEN2 is not the demo)",
-                    f"off: no SEN2 setup sene={sene} (SEN2 is not the demo)")
-        s.check(first(run.af, AF_SUBSCRIBED) is not None and first(run.af, AF_REFUSED) is None,
-                "off: the AF subscribed (Nsenf is not the demo)",
-                "off: the AF did not subscribe, or was refused")
-        if gnb_off and not senf_off:
-            near = [sene for sene in ("west", "east") if range_residuals(run, sene)]
-            s.check(not near and any(r.get("endpoint") == "reports" for r in run.capture),
-                    "off: reports arrived, none sensed the drone (no Echo)",
-                    f"off: the drone was sensed with the gNB demo off ({', '.join(near) or 'no reports'})")
-        if senf_off:
-            posts = [a for a in run.actions if a.get("action") == "assistance"]
-            st = sorted({str(a.get("status")) for a in posts})
-            s.check(bool(posts) and st == ["404"] and all(a.get("dropped") for a in posts),
-                    f"off: every assistance POST met 404 ({len(posts)})",
-                    f"off: assistance POSTs {len(posts)}, statuses {st}, not all a dropped 404")
-            opened = first(run.senf, CAPTURE_OPENED) is not None
-            warned = first(run.senf, CAPTURE_IGNORED) is not None
-            s.check(not opened and warned and not run.capture,
-                    "off: senf ignored capture_path with its WARN and captured nothing",
-                    f"off: capture opened {opened}, WARN {warned}, {len(run.capture)} captured lines")
-            s.check(first(run.senf, SENF_VALIDATION) is None and first(run.senf, DEMO_LINE) is None
-                    and first(run.senf, DEMO_BANNER) is None,
-                    "off: senf logged no validation or demo-mode line",
-                    "off: senf logged a validation or demo-mode line with its demo off")
-            s.check(first(run.senf, SENF_REGISTERED) is not None,
-                    "off: senf is still at the NRF (registration is not the demo)",
-                    "off: senf did not register with the NRF")
-        if gnb_off:
-            s.check(not associated, "off: no truth-associated track",
-                    f"off: {len(associated)} truth-associated objectId(s)")
-        else:
-            s.check(bool(associated), "off: the platform still tracked the drone (the Echo is on)",
-                    "off: no truth-associated track with the gNB demo on")
+        check_off(run, s, off_side, associated)
         return finish(s, d, run)
 
     if arm == "unlisted":

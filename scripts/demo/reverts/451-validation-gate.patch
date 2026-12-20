@@ -1,0 +1,18 @@
+Revert arm 451-validation-gate (nextgsim#451 S3): decide no longer refuses a HINT
+whose validation is not PASS, so truth-offset's FAIL hint is acted on.
+  revert-run.sh --expect 'expected refused validation=FAIL' scripts/demo/reverts/451-validation-gate.patch \
+    -- scripts/demo/d442s-check.sh truth-offset p1
+--- a/nextgsim-gnb/src/sene/hint.rs
++++ b/nextgsim-gnb/src/sene/hint.rs
+@@ -362,9 +362,8 @@
+         cell,
+         why,
+     };
+-    if hint.validation != Validation::Pass {
+-        return refused(None, Refusal::ValidationNotPass);
+-    }
++    // 451-validation-gate revert: the verdict is not checked.
++    let _ = (Validation::Pass, Refusal::ValidationNotPass);
+     let Some(n) = neighbours
+         .iter()
+         .find(|n| n.nci & NCI_MASK == hint.next_nci & NCI_MASK)
