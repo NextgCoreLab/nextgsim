@@ -273,12 +273,10 @@ class Run:
     def objects(self, k, t, p):
         if not self.tracked() or k < 4:
             return []
+        if getattr(self, "second_track", False) and 50 <= k < 50 + ta.s.TRUTH_ASSOCIATION_M:
+            return [ta.wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t),
+                    ta.wire_object(OID2, (p[0], p[1] + 1.5, p[2]), t)]
         oid = OID
-        if self.arm == "senf-restart":
-            if self.restart_at - 1_000 <= t < self.restart_at + 6_000:
-                return []
-            if t >= self.restart_at + 6_000:
-                oid = OID2
         return [ta.wire_object(oid, (p[0] + 0.3, p[1] - 0.2, p[2]), t, h_speed=self.speed * 3.6 if t > T0 + 30_000
                                else 0.0, bearing=45)]
 
@@ -295,8 +293,12 @@ class Run:
         for k in range(0, (self.end - T0) // 1000 + 1):
             t = T0 + k * 1000
             p = drone_at(k, self.speed)
-            notifies.append({"kind": "report", "role": "periodic", "sub": "sp-1", "correlationId": "c",
-                             "status": 204, "body": {"reportId": k, "objects": self.objects(k, t, p)}, "tMs": t + 30})
+            # senfd keeps its Nsenf subscriptions in memory and the AF subscribes
+            # once: no S-P notify follows a senf restart.
+            if self.arm != "senf-restart" or t + 30 < self.restart_at:
+                notifies.append({"kind": "report", "role": "periodic", "sub": "sp-1", "correlationId": "c",
+                                 "status": 204, "body": {"reportId": k, "objects": self.objects(k, t, p)},
+                                 "tMs": t + 30})
             if not self.sen2:
                 continue
             for sene, pos in (("west", WEST), ("east", EAST)):
@@ -532,8 +534,9 @@ class ScoreTest(unittest.TestCase):
         self.assertFailsWith(r, "main: 1 AF EVENT line(s)")
 
     def test_main_two_tracks_fail(self):
-        r = Run("senf-restart")
-        self.assertFailsWith(r, "main: objectIds associated with truth: 2", arm="main")
+        r = Run("main")
+        r.second_track = True
+        self.assertFailsWith(r, "main: objectIds associated with truth: 2")
 
     # -- the other arms' controls ----------------------------------------------------------
 
@@ -588,6 +591,16 @@ class ScoreTest(unittest.TestCase):
         r = Run("senf-restart")
         r.senf = [x for x in r.senf if not (x[0] > T0 and "SENF started with no track state" in x[1])]
         self.assertFailsWith(r, "senf-restart: 1 'SENF started with no track state' line(s), one per life expected (2)")
+
+    def test_senf_restart_needs_a_track_after_the_restart(self):
+        r = Run("senf-restart")
+        r.senf = [x for x in r.senf if f"track obj={OID2} confirmed" not in x[1]]
+        self.assertFailsWith(r, "senf-restart: no track confirmed after the second start")
+
+    def test_senf_restart_no_notify_follows_it(self):
+        got = self.assertPasses(Run("senf-restart"))
+        self.assertEqual(got["facts"]["sp_notifies_after_restart"], 0)
+        self.assertEqual(got["facts"]["associated"], [OID])
 
     def test_senf_restart_needs_unknown_for_the_new_track(self):
         r = Run("senf-restart")

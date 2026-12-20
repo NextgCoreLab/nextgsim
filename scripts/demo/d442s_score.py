@@ -54,8 +54,10 @@ The arms (K's are the first seven; the rest are compose-only):
                      gnb-west `refused validation=FAIL`, the A3 chain.
   consent-off        gnb-west's `isac-consent UE <u> off` before `unlinked`
                      for $OID, the A3 chain.
-  senf-restart       two senfd start lines, two truth-associated objectIds,
-                     gnb-west `refused validation=UNKNOWN` for the second,
+  senf-restart       two senfd start lines, the drone truth-associated
+                     before the restart (no notify follows it: the AF
+                     subscribes once), a track confirmed after the second
+                     start and gnb-west `refused validation=UNKNOWN` for it,
                      the A3 chain.
   off-all            no demo anywhere: D442A's off checks for both sides, no
                      D442S line, HINT or metric, both isac-hints refused,
@@ -496,23 +498,13 @@ def arm_consent_off(run, s):
 
 def arm_senf_restart(run, s):
     L = "senf-restart"
-    starts = a.every(run.senf, a.NO_TRACK_STATE)
-    s.check(len(starts) >= 2, f"{L}: senf started with no track state in each life ({len(starts)})",
-            f"{L}: {len(starts)} 'SENF started with no track state' line(s), one per life expected (2)")
     _, associated, ghosts, matched = a.associate(run)
     s.facts.update({"associated": associated, "ghosts": len(ghosts), "matched": matched})
-    s.check(len(associated) == 2, f"{L}: two truth-associated objectIds in sequence",
-            f"{L}: objectIds associated with truth: {len(associated)}")
-    if len(starts) >= 2 and len(associated) == 2:
-        second = starts[1][0]
-        after = [m.group(1) for ms, m in a.every(run.senf, a.TRACK_CONFIRMED) if ms >= second]
-        oid2 = next((o for o in after if o in associated), None)
-        s.check(oid2 is not None, f"{L}: obj={oid2} confirmed after the restart",
-                f"{L}: no truth-associated objectId confirmed after the second start")
-        if oid2 is not None:
-            hits = [dd for _, _, dd in gnb_hints(run.west, oid2) if dd.startswith("refused validation=UNKNOWN")]
-            s.check(bool(hits), f"{L}: gnb-west refused validation=UNKNOWN for obj={oid2}",
-                    f"{L}: expected refused validation=UNKNOWN on gnb-west for obj={oid2}")
+    oid2 = a.check_senf_restart(run, s, associated, L)
+    if oid2 is not None:
+        hits = [dd for _, _, dd in gnb_hints(run.west, oid2) if dd.startswith("refused validation=UNKNOWN")]
+        s.check(bool(hits), f"{L}: gnb-west refused validation=UNKNOWN for obj={oid2}",
+                f"{L}: expected refused validation=UNKNOWN on gnb-west for obj={oid2}")
     check_no_hinted_ho(run, s, L)
     check_a3_chain(run, s, L)
     check_pings(run, s, L)

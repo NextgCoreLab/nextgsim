@@ -1013,6 +1013,36 @@ TRACKING_ARMS = ("story", "biased", "overconfident", "runtime-switch", "per-sene
 ARMS = TRACKING_ARMS + ("off", "unlisted")
 
 
+def check_senf_restart(run, s, associated, label="senf-restart"):
+    """senf restarted mid-flight: a start line in each life, the drone tracked
+    before the restart, and a track confirmed after it; returns that track's
+    objectId, or None. Every order is read inside senf.log.
+
+    nextgcore #2520: senfd logs `SENF started with no track state` at every
+    start, and senf.log keeps both lives (the restarted container's log keeps
+    its earlier run), so one line is any run; the restart is the second.
+    senfd keeps its Nsenf subscriptions in memory and the AF subscribes once,
+    so no S-P notify follows the restart: the truth association (from the
+    notifies) can only hold the drone's first track. The notifies after the
+    restart are a fact, not a check."""
+    starts = [ms for ms, _ in every(run.senf, NO_TRACK_STATE)]
+    if not s.check(len(starts) >= 2, f"{label}: started with no track state in each life ({len(starts)})",
+                   f"{label}: {len(starts)} 'SENF started with no track state' line(s), one per life expected (2)"):
+        return None
+    second = starts[1]
+    s.facts["sp_notifies_after_restart"] = sum(1 for t, _ in run.reports() if t >= second)
+    if s.check(len(associated) == 1, f"{label}: one truth-associated objectId before the restart",
+               f"objectIds associated with truth: {len(associated)}"):
+        conf = first(run.senf, re.compile(r"track obj=" + re.escape(associated[0]) + r" confirmed"))
+        s.check(conf is not None and conf[0] < second,
+                f"{label}: obj={associated[0]} confirmed before the restart",
+                f"{label}: the truth-associated obj={associated[0]} was not confirmed before the second start")
+    after = first(run.senf, TRACK_CONFIRMED, second)
+    s.check(after is not None, f"{label}: obj={after[1].group(1) if after else '?'} confirmed after the restart",
+            f"{label}: no track confirmed after the second start")
+    return after[1].group(1) if after else None
+
+
 def check_off(run, s, off_side, associated):
     """The off arm's checks, for D442A's off arm and D442S's off-all
     (d442s_score.py, which runs both demos off with --off-side both)."""
@@ -1108,14 +1138,7 @@ def score(arm, d, off_side=None):
                 f"objectIds associated with truth: {len(associated)}")
         return finish(s, d, run)
     if arm == "senf-restart":
-        # nextgcore #2520: senfd logs the line at every start, and senf.log
-        # keeps both lives (the restarted container's log keeps its earlier
-        # run), so one line is any run; the restart is the second.
-        starts = len(every(run.senf, NO_TRACK_STATE))
-        s.check(starts >= 2, f"senf-restart: started with no track state in each life ({starts})",
-                f"senf-restart: {starts} 'SENF started with no track state' line(s), one per life expected (2)")
-        s.check(len(associated) == 2, "senf-restart: two truth-associated objectIds in sequence",
-                f"objectIds associated with truth: {len(associated)}")
+        check_senf_restart(run, s, associated)
         return finish(s, d, run)
 
     if arm in ("overconfident", "one-of-one"):
