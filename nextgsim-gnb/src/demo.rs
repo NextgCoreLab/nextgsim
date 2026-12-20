@@ -1002,7 +1002,12 @@ mod tests {
     /// instance id its start script (gnb-start.sh) writes in for the
     /// placeholder, as text and as YAML.
     fn d442a_shipped(name: &str) -> (String, serde_yaml::Value) {
-        let path = format!("{}/../config/demo-d442a/{name}", env!("CARGO_MANIFEST_DIR"));
+        demo_shipped("demo-d442a", name)
+    }
+
+    /// A committed config/<dir> file, as [`d442a_shipped`] reads it.
+    fn demo_shipped(dir: &str, name: &str) -> (String, serde_yaml::Value) {
+        let path = format!("{}/../config/{dir}/{name}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).expect("read").replace(
             "\"@D442A_SEN2_NF_INSTANCE_ID@\"",
             "\"6b1d7e3c-0000-4000-8000-0000000713a1\"",
@@ -1118,6 +1123,124 @@ mod tests {
             assert_eq!(
                 (sen2.model.ghost_rate, sen2.model.ghost_extra_range_m),
                 (0.05, 4.0)
+            );
+        }
+    }
+
+    /// nextgsim#451 S3: each config/demo-d442s gNB file is its
+    /// config/demo-d442a file plus `sen2.link_consent` and the
+    /// d442s-sense-to-connect key; each drone is the D442A drone with another
+    /// route, and P2 differs from P1 only in its speed.
+    #[test]
+    fn the_d442s_configs_change_only_what_the_demo_needs() {
+        use serde_yaml::Value;
+        for name in ["gnb-west.yaml", "gnb-east.yaml"] {
+            let (text, mut d) = demo_shipped("demo-d442s", name);
+            assert_eq!(
+                text.matches("\"6b1d7e3c-0000-4000-8000-0000000713a1\"")
+                    .count(),
+                1,
+                "{name}: the id placeholder, once, for gnb-start.sh"
+            );
+            let m = d.as_mapping_mut().unwrap();
+            let sen2 = m.get_mut("sen2").unwrap().as_mapping_mut().unwrap();
+            let consent = sen2.remove("link_consent").expect("link_consent");
+            let want: Value = serde_yaml::from_str("default: true").unwrap();
+            assert_eq!(consent, want, "{name}");
+            let demo = m.get_mut("demo").unwrap().as_mapping_mut().unwrap();
+            let key = demo.remove(D442S_KEY).expect("the d442s key");
+            let want: Value = serde_yaml::from_str("enabled: true\nmode: act").unwrap();
+            assert_eq!(key, want, "{name}");
+            let (_, base) = d442a_shipped(name);
+            assert_eq!(
+                d, base,
+                "{name} must be demo-d442a/{name} plus the D442S keys"
+            );
+        }
+        let route_keys = ["sim_position", "sim_route"];
+        let (_, mut p1) = demo_shipped("demo-d442s", "ue.yaml");
+        let (_, mut p2) = demo_shipped("demo-d442s", "ue-slow.yaml");
+        let (_, mut base) = d442a_shipped("ue.yaml");
+        let speed = |v: &mut Value| {
+            v["sim_route"]
+                .as_mapping_mut()
+                .unwrap()
+                .remove("speed_mps")
+                .unwrap()
+        };
+        assert_eq!(speed(&mut p1), Value::from(2.5));
+        assert_eq!(speed(&mut p2), Value::from(1.5));
+        assert_eq!(p1, p2, "P2 differs from P1 only in its speed");
+        for key in route_keys {
+            p1.as_mapping_mut().unwrap().remove(key);
+            base.as_mapping_mut().unwrap().remove(key);
+        }
+        assert_eq!(
+            p1, base,
+            "the D442S drone differs from D442A's only in its route"
+        );
+    }
+
+    /// nextgsim#451 S3 (plan D1): the drone hovers 30 s at (30, -32, 40), out
+    /// of east's 90 m by more than 3.5 m and inside west's, then flies the
+    /// plan's waypoints at 2.5 (P1) or 1.5 (P2) m/s. Its truth log is D442A's,
+    /// which the AF reads, and it hears both gNBs.
+    #[test]
+    fn the_d442s_drone_flies_the_plan_route() {
+        use nextgsim_common::config::{SimPosition, UeConfig};
+        let p = |x, y, z| SimPosition { x, y, z };
+        let dist = |a: SimPosition, b: [f64; 3]| {
+            ((f64::from(a.x) - b[0]).powi(2)
+                + (f64::from(a.y) - b[1]).powi(2)
+                + (f64::from(a.z) - b[2]).powi(2))
+            .sqrt()
+        };
+        for (name, speed) in [("ue.yaml", 2.5), ("ue-slow.yaml", 1.5)] {
+            let (_, yaml) = demo_shipped("demo-d442s", name);
+            let ue: UeConfig = serde_yaml::from_value(yaml).unwrap();
+            assert_eq!(ue.sim_position, p(30, -32, 40), "{name}");
+            assert!(dist(ue.sim_position, [120.0, -22.0, 10.0]) >= 90.0 + 3.5);
+            assert!(dist(ue.sim_position, [0.0, 22.0, 10.0]) <= 90.0 - 3.5);
+            assert!(ue.sim_movement.is_none());
+            let route = ue.sim_route.expect("sim_route");
+            route.validate().unwrap();
+            assert_eq!(
+                route.waypoints,
+                [p(48, -14, 40), p(60, -5, 40), p(72, -1, 40), p(85, 0, 40)]
+            );
+            assert_eq!((route.speed_mps, route.start_after_secs), (speed, 30.0));
+            assert_eq!(
+                ue.sim_truth_log.as_deref(),
+                Some("/var/lib/nextgsim/d442a/truth.jsonl")
+            );
+            assert_eq!(ue.gnb_search_list, ["172.23.0.100", "172.23.0.102"]);
+        }
+    }
+
+    /// nextgsim#451 S3: the committed D442S gNB configs start D442A honest and
+    /// D442S in mode act, pass both startup checks, consent by default, and
+    /// each names the other gNB as its one neighbour.
+    #[cfg(feature = "demo-d442s-sense-to-connect")]
+    #[test]
+    fn the_d442s_configs_start_in_act() {
+        use nextgsim_common::config::GnbConfig;
+        for (name, neighbour) in [("gnb-west.yaml", "0x20"), ("gnb-east.yaml", "0x10")] {
+            let (text, yaml) = demo_shipped("demo-d442s", name);
+            let config: GnbConfig = serde_yaml::from_str(&text).expect(name);
+            let rt = DemoRuntime::from_root(&yaml, registry()).unwrap();
+            assert_eq!(rt.mode(D442A_KEY).as_deref(), Some("honest"), "{name}");
+            assert_eq!(rt.mode(D442S_KEY).as_deref(), Some("act"), "{name}");
+            d442a_check_config(&config, rt.mode(D442A_KEY).as_deref())
+                .unwrap()
+                .unwrap();
+            let line = d442s_check_config(&config, rt.mode(D442S_KEY).as_deref())
+                .unwrap()
+                .unwrap();
+            assert!(line.starts_with("sense-to-connect mode=act: "), "{line}");
+            assert!(line.contains("consent default on"), "{line}");
+            assert!(
+                line.ends_with(&format!("neighbours [{neighbour}]")),
+                "{line}"
             );
         }
     }
