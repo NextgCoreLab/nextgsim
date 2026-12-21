@@ -75,17 +75,18 @@ def read_truth(path):
     return samples
 
 
-def crossing_ms(samples, margin_db=0.0):
+def crossing_ms(samples, margin_db=0.0, west=WEST, east=EAST):
     """The interpolated time at which d_west - d_east first reaches `margin_db`.
 
     RSRP is -1 dBm per metre here, so with `margin_db` 0 this is t_c (the UE
     equidistant from both gNBs), and with A3's a3Offset + hysteresis it is the
     first moment A3's entering condition can hold. West is nearer at the start;
-    None when the UE never gets there.
+    None when the UE never gets there. `west` and `east` default to the n2ho
+    pair this baseline runs on; d442s_score.py passes D442A's gNBs (S3, D1).
     """
     prev = None
     for t, p in samples:
-        f = math.dist(p, WEST) - math.dist(p, EAST) - margin_db
+        f = math.dist(p, west) - math.dist(p, east) - margin_db
         if prev is not None and prev[1] < 0 <= f:
             (t0, f0) = prev
             return t0 + (t - t0) * (-f0) / (f - f0)

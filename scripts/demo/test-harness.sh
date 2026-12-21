@@ -192,10 +192,13 @@ rc=0; wait "$rpid" || rc=$?
 [ "$rc" -eq 143 ] && clean && ok "revert-run: a TERM mid-check restores the tree (exit 143)" \
     || not_ok "TERM rc=$rc: $(cat "$work/rr.out")"
 
-# --- d442s (#451 S0): the baseline scorer and the check's dry run ---------------
+# --- d442s (#451 S0, S3): the scorers and the check's dry run ------------------
 python3 -I "$here/test_d442s_baseline.py" >"$work/d442s-score.out" 2>&1 \
     && ok "d442s_baseline.py: t_c from the truth file and each broken link (test_d442s_baseline.py)" \
     || { cat "$work/d442s-score.out" >&2; not_ok "test_d442s_baseline.py"; }
+python3 -I "$here/test_d442s_score.py" >"$work/d442s-run-score.out" 2>&1 \
+    && ok "d442s_score.py: layout d442s-run/1, each arm's healthy run and every planted failure (test_d442s_score.py)" \
+    || { cat "$work/d442s-run-score.out" >&2; not_ok "test_d442s_score.py"; }
 for path in p1 p2; do
     out="$(D442S_DRY_RUN=1 DEMO_ARTEFACTS="$work/d442s" "$here/d442s-check.sh" baseline "$path" 2>&1)" \
         || not_ok "d442s-check.sh baseline $path dry run: $out"
@@ -213,6 +216,69 @@ for args in "" "baseline" "baseline p3" "hints p1"; do
     [ "$rc" -eq 2 ] || not_ok "d442s-check.sh '$args' exited $rc, expected the usage error 2"
 done
 ok "d442s-check.sh: no arm, no path, an unknown path or arm is a usage error (exit 2)"
+# The D442S arms (S3): each stages its configs and names its senf mode and scorer
+# arm. key_set and key_drop edit inside one demo key, so D442A's lines stay.
+d442s() {
+    D442S_DRY_RUN=1 DEMO_SEED=17 DEMO_ARTEFACTS="$work/d442s-arms" "$here/d442s-check.sh" "$@"
+}
+d442a_on='d442a-senf-tracking: enabled: true mode: honest'
+# arm|what its dry run must say (grep -F)
+while IFS='|' read -r args want; do
+    # shellcheck disable=SC2086  # the arm's words
+    out="$(d442s $args 2>&1)" || not_ok "d442s-check.sh $args dry run: $out"
+    want="${want//@A@/$d442a_on}"
+    case "$out" in *"$want"*) ;; *) not_ok "d442s-check.sh $args dry run lacks '$want': $out" ;; esac
+done <<'ARMS'
+main p1|gnb-west.yaml: demo: enabled: true @A@ d442s-sense-to-connect: enabled: true mode: act
+main p1|UE ue.yaml, senf mode hints, gNB image nextgsim-gnb:d442s, scored as --arm main --path p1
+main p2|UE ue-slow.yaml, senf mode hints, gNB image nextgsim-gnb:d442s, scored as --arm main --path p2
+no-hints p1|senf mode no-hints, gNB image nextgsim-gnb:d442s, scored as --arm no-hints
+observe p2|gnb-east.yaml: demo: enabled: true @A@ d442s-sense-to-connect: enabled: true mode: observe
+runtime-switch p1|scored as --arm runtime-switch --path p1
+truth-offset p2|scored as --arm truth-offset --path p2
+consent-off p1|scored as --arm consent-off --path p1
+senf-restart p2|scored as --arm senf-restart --path p2
+off-all p1|gnb-west.yaml: demo: enabled: false @A@ d442s-sense-to-connect: enabled: true mode: act
+off-all p1|senf mode off-kill
+off-both p2|senf mode off,
+mixed p1|senf mode hints, gNB image nextgsim-gnb:d442a, scored as --arm mixed
+off-senf p1 key-absent|senf mode off, gNB image nextgsim-gnb:d442s, scored as --arm off-senf --path p1 --off-shape key-absent
+off-senf p1 key-disabled|senf mode off-disabled,
+off-senf p2 demo-disabled|senf mode off-kill,
+off-gnb p1 demo-disabled|gnb-west.yaml: demo: enabled: false @A@ d442s-sense-to-connect: enabled: true mode: act
+off-gnb p1 key-disabled|gnb-west.yaml: demo: enabled: true @A@ d442s-sense-to-connect: enabled: false mode: act
+off-gnb p2 key-absent|scored as --arm off-gnb --path p2 --off-shape key-absent
+ARMS
+ok "d442s-check.sh: every D442S arm and off shape stages (dry run), D442A's key untouched"
+for label in off-both-p2 off-gnb-p2-key-absent mixed-p1; do
+    for f in "$work"/d442s-arms/d442s/"$label"/*/staged/config/demo-d442s/gnb-*.yaml; do
+        grep -q '"@D442A_SEN2_NF_INSTANCE_ID@"' "$f" && grep -qx '    mode: honest' "$f" \
+            && ! grep -qE '^  d442s-sense-to-connect:|^    mode: (act|observe)$' "$f" \
+            || not_ok "d442s $label: $f still has the D442S key, or lost D442A's"
+    done
+done
+ok "d442s-check.sh: key-absent drops the D442S key alone and keeps the id placeholder"
+for args in "main" "main p3" "main p1 extra" "off-gnb p1" "off-gnb p1 nope" "off-all p1 key-absent"; do
+    rc=0
+    # shellcheck disable=SC2086  # the arm's words
+    d442s $args >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || not_ok "d442s-check.sh '$args' exited $rc, expected the usage error 2"
+done
+ok "d442s-check.sh: a D442S arm without its path or shape, or with an extra word, is a usage error"
+# A drifted config (a second D442S key) fails staging, never runs unedited.
+mkdir -p "$work/d442s-drift/scripts/demo" "$work/d442s-drift/config"
+cp "$here"/d442s-check.sh "$here"/d442s-arms.sh "$here"/lib.sh "$work/d442s-drift/scripts/demo/"
+cp -R "$repo/config/demo-d442a" "$repo/config/demo-d442s" "$work/d442s-drift/config/"
+printf '  d442s-sense-to-connect:\n    enabled: true\n    mode: act\n' >> "$work/d442s-drift/config/demo-d442s/gnb-west.yaml"
+for arm in observe off-both; do
+    if D442S_DRY_RUN=1 DEMO_SEED=17 DEMO_ARTEFACTS="$work/d442s-drift/out" \
+        "$work/d442s-drift/scripts/demo/d442s-check.sh" "$arm" p1 >"$work/d442s-dry.out" 2>&1; then
+        not_ok "d442s-check.sh $arm staged a config with two D442S keys"
+    fi
+    grep -qE 'gnb-west.yaml: (d442s-sense-to-connect\.mode|/\^  d442s-sense-to-connect:\$/) matches 2 line\(s\), expected 1' \
+        "$work/d442s-dry.out" || not_ok "d442s drift ($arm): $(cat "$work/d442s-dry.out")"
+done
+ok "d442s-check.sh: a drifted config (two D442S keys) fails key_set and key_drop"
 
 # --- D441D (#467): the episode scorer and the check's dry run ------------------
 python3 -I "$here/test_d441d_score.py" >"$work/d441d-score.out" 2>&1 \

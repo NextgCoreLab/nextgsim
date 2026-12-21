@@ -1,0 +1,19 @@
+Revert arm 451-consent (nextgsim#451 S3): the linkable set is every connected UE,
+whatever its consent, so a HINT links to the UE that `isac-consent ... off` revoked.
+  revert-run.sh --expect 'expected unlinked' scripts/demo/reverts/451-consent.patch \
+    -- scripts/demo/d442s-check.sh consent-off p1
+--- a/nextgsim-gnb/src/sensing_hints.rs
++++ b/nextgsim-gnb/src/sensing_hints.rs
+@@ -223,7 +223,11 @@
+         let default = g.consent_default;
+         let linkable: HashSet<i32> = connected
+             .into_iter()
+-            .filter(|u| g.overrides.get(u).copied().unwrap_or(default))
++            // 451-consent revert: consent is not read.
++            .filter(|_| {
++                let _ = default;
++                true
++            })
+             .collect();
+         g.linkable = linkable;
+     }

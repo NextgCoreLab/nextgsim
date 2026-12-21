@@ -154,6 +154,8 @@ PREDICTION = re.compile(
 )
 # Any of senfd's validation lines: per phase, per epoch or the prediction.
 SENF_VALIDATION = re.compile(r"SENF validation[ -]")
+# nextgcore #2520: `SENF started with no track state mode=<m> origin=<set|none>`,
+# once at every start.
 NO_TRACK_STATE = re.compile(r"SENF started with no track state")
 GNB_SETUP = re.compile(r"SEN2 setup sene=(\S+) state=(\S+)")
 GNB_SETUP_FAILED = re.compile(r"SEN2 setup failed sene=(\S+): (.*)")
@@ -1011,6 +1013,91 @@ TRACKING_ARMS = ("story", "biased", "overconfident", "runtime-switch", "per-sene
 ARMS = TRACKING_ARMS + ("off", "unlisted")
 
 
+def check_senf_restart(run, s, associated, label="senf-restart"):
+    """senf restarted mid-flight: a start line in each life, the drone tracked
+    before the restart, and a track confirmed after it; returns that track's
+    objectId, or None. Every order is read inside senf.log.
+
+    nextgcore #2520: senfd logs `SENF started with no track state` at every
+    start, and senf.log keeps both lives (the restarted container's log keeps
+    its earlier run), so one line is any run; the restart is the second.
+    senfd keeps its Nsenf subscriptions in memory and the AF subscribes once,
+    so no S-P notify follows the restart: the truth association (from the
+    notifies) can only hold the drone's first track. The notifies after the
+    restart are a fact, not a check."""
+    starts = [ms for ms, _ in every(run.senf, NO_TRACK_STATE)]
+    if not s.check(len(starts) >= 2, f"{label}: started with no track state in each life ({len(starts)})",
+                   f"{label}: {len(starts)} 'SENF started with no track state' line(s), one per life expected (2)"):
+        return None
+    second = starts[1]
+    s.facts["sp_notifies_after_restart"] = sum(1 for t, _ in run.reports() if t >= second)
+    if s.check(len(associated) == 1, f"{label}: one truth-associated objectId before the restart",
+               f"objectIds associated with truth: {len(associated)}"):
+        conf = first(run.senf, re.compile(r"track obj=" + re.escape(associated[0]) + r" confirmed"))
+        s.check(conf is not None and conf[0] < second,
+                f"{label}: obj={associated[0]} confirmed before the restart",
+                f"{label}: the truth-associated obj={associated[0]} was not confirmed before the second start")
+    after = first(run.senf, TRACK_CONFIRMED, second)
+    s.check(after is not None, f"{label}: obj={after[1].group(1) if after else '?'} confirmed after the restart",
+            f"{label}: no track confirmed after the second start")
+    return after[1].group(1) if after else None
+
+
+def check_off(run, s, off_side, associated):
+    """The off arm's checks, for D442A's off arm and D442S's off-all
+    (d442s_score.py, which runs both demos off with --off-side both)."""
+    # SEN2, Nsenf and senf's NRF registration are platform behaviour (#713,
+    # nextgcore #2438): whatever either demo key says, the gNBs set up and
+    # report and the AF subscribes. The gNB demo is the Echo, so with it
+    # off no report senses the drone. senf's demo is its modes, the SEN2
+    # capture, the assistance route and its validation: with it off every
+    # assistance POST meets 404, capture_path is ignored with a WARN (the
+    # C8 off checks) and senf logs no validation or demo-mode line.
+    check_positive_stimulus(run, s)
+    gnb_off = off_side in ("gnb", "both")
+    senf_off = off_side in ("senf", "both")
+    for sene in ("west", "east"):
+        log = run.gnb[sene]
+        if gnb_off:
+            s.check(first(log, DEMO_LINE) is None and first(log, DEMO_BANNER) is None,
+                    f"off: gnb-{sene} logged no d442a line", f"off: gnb-{sene} ran the demo with it off")
+        s.check(first(log, re.compile(r"SEN2 setup sene=" + sene + r" state=")) is not None,
+                f"off: gnb-{sene} set up (SEN2 is not the demo)",
+                f"off: no SEN2 setup sene={sene} (SEN2 is not the demo)")
+    s.check(first(run.af, AF_SUBSCRIBED) is not None and first(run.af, AF_REFUSED) is None,
+            "off: the AF subscribed (Nsenf is not the demo)",
+            "off: the AF did not subscribe, or was refused")
+    if gnb_off and not senf_off:
+        near = [sene for sene in ("west", "east") if range_residuals(run, sene)]
+        s.check(not near and any(r.get("endpoint") == "reports" for r in run.capture),
+                "off: reports arrived, none sensed the drone (no Echo)",
+                f"off: the drone was sensed with the gNB demo off ({', '.join(near) or 'no reports'})")
+    if senf_off:
+        posts = [a for a in run.actions if a.get("action") == "assistance"]
+        st = sorted({str(a.get("status")) for a in posts})
+        s.check(bool(posts) and st == ["404"] and all(a.get("dropped") for a in posts),
+                f"off: every assistance POST met 404 ({len(posts)})",
+                f"off: assistance POSTs {len(posts)}, statuses {st}, not all a dropped 404")
+        opened = first(run.senf, CAPTURE_OPENED) is not None
+        warned = first(run.senf, CAPTURE_IGNORED) is not None
+        s.check(not opened and warned and not run.capture,
+                "off: senf ignored capture_path with its WARN and captured nothing",
+                f"off: capture opened {opened}, WARN {warned}, {len(run.capture)} captured lines")
+        s.check(first(run.senf, SENF_VALIDATION) is None and first(run.senf, DEMO_LINE) is None
+                and first(run.senf, DEMO_BANNER) is None,
+                "off: senf logged no validation or demo-mode line",
+                "off: senf logged a validation or demo-mode line with its demo off")
+        s.check(first(run.senf, SENF_REGISTERED) is not None,
+                "off: senf is still at the NRF (registration is not the demo)",
+                "off: senf did not register with the NRF")
+    if gnb_off:
+        s.check(not associated, "off: no truth-associated track",
+                f"off: {len(associated)} truth-associated objectId(s)")
+    else:
+        s.check(bool(associated), "off: the platform still tracked the drone (the Echo is on)",
+                "off: no truth-associated track with the gNB demo on")
+
+
 def score(arm, d, off_side=None):
     run, s = Run(d), Score()
     harness_checks(run, s, arm)
@@ -1021,56 +1108,7 @@ def score(arm, d, off_side=None):
                     "seed": run.facts.get("seed")})
 
     if arm == "off":
-        # SEN2, Nsenf and senf's NRF registration are platform behaviour (#713,
-        # nextgcore #2438): whatever either demo key says, the gNBs set up and
-        # report and the AF subscribes. The gNB demo is the Echo, so with it
-        # off no report senses the drone. senf's demo is its modes, the SEN2
-        # capture, the assistance route and its validation: with it off every
-        # assistance POST meets 404, capture_path is ignored with a WARN (the
-        # C8 off checks) and senf logs no validation or demo-mode line.
-        check_positive_stimulus(run, s)
-        gnb_off = off_side in ("gnb", "both")
-        senf_off = off_side in ("senf", "both")
-        for sene in ("west", "east"):
-            log = run.gnb[sene]
-            if gnb_off:
-                s.check(first(log, DEMO_LINE) is None and first(log, DEMO_BANNER) is None,
-                        f"off: gnb-{sene} logged no d442a line", f"off: gnb-{sene} ran the demo with it off")
-            s.check(first(log, re.compile(r"SEN2 setup sene=" + sene + r" state=")) is not None,
-                    f"off: gnb-{sene} set up (SEN2 is not the demo)",
-                    f"off: no SEN2 setup sene={sene} (SEN2 is not the demo)")
-        s.check(first(run.af, AF_SUBSCRIBED) is not None and first(run.af, AF_REFUSED) is None,
-                "off: the AF subscribed (Nsenf is not the demo)",
-                "off: the AF did not subscribe, or was refused")
-        if gnb_off and not senf_off:
-            near = [sene for sene in ("west", "east") if range_residuals(run, sene)]
-            s.check(not near and any(r.get("endpoint") == "reports" for r in run.capture),
-                    "off: reports arrived, none sensed the drone (no Echo)",
-                    f"off: the drone was sensed with the gNB demo off ({', '.join(near) or 'no reports'})")
-        if senf_off:
-            posts = [a for a in run.actions if a.get("action") == "assistance"]
-            st = sorted({str(a.get("status")) for a in posts})
-            s.check(bool(posts) and st == ["404"] and all(a.get("dropped") for a in posts),
-                    f"off: every assistance POST met 404 ({len(posts)})",
-                    f"off: assistance POSTs {len(posts)}, statuses {st}, not all a dropped 404")
-            opened = first(run.senf, CAPTURE_OPENED) is not None
-            warned = first(run.senf, CAPTURE_IGNORED) is not None
-            s.check(not opened and warned and not run.capture,
-                    "off: senf ignored capture_path with its WARN and captured nothing",
-                    f"off: capture opened {opened}, WARN {warned}, {len(run.capture)} captured lines")
-            s.check(first(run.senf, SENF_VALIDATION) is None and first(run.senf, DEMO_LINE) is None
-                    and first(run.senf, DEMO_BANNER) is None,
-                    "off: senf logged no validation or demo-mode line",
-                    "off: senf logged a validation or demo-mode line with its demo off")
-            s.check(first(run.senf, SENF_REGISTERED) is not None,
-                    "off: senf is still at the NRF (registration is not the demo)",
-                    "off: senf did not register with the NRF")
-        if gnb_off:
-            s.check(not associated, "off: no truth-associated track",
-                    f"off: {len(associated)} truth-associated objectId(s)")
-        else:
-            s.check(bool(associated), "off: the platform still tracked the drone (the Echo is on)",
-                    "off: no truth-associated track with the gNB demo on")
+        check_off(run, s, off_side, associated)
         return finish(s, d, run)
 
     if arm == "unlisted":
@@ -1100,10 +1138,7 @@ def score(arm, d, off_side=None):
                 f"objectIds associated with truth: {len(associated)}")
         return finish(s, d, run)
     if arm == "senf-restart":
-        s.check(first(run.senf, NO_TRACK_STATE) is not None, "senf-restart: started with no track state",
-                "senf-restart: no 'SENF started with no track state'")
-        s.check(len(associated) == 2, "senf-restart: two truth-associated objectIds in sequence",
-                f"objectIds associated with truth: {len(associated)}")
+        check_senf_restart(run, s, associated)
         return finish(s, d, run)
 
     if arm in ("overconfident", "one-of-one"):

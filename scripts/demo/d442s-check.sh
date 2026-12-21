@@ -1,7 +1,82 @@
 #!/usr/bin/env bash
-# scripts/demo/d442s-check.sh: demo d442s sense-to-connect (nextgsim#451). This
-# PR (S0) carries only the `baseline` arm. It runs no sensing; it is the A3 chain
-# the demo is measured against.
+# scripts/demo/d442s-check.sh: demo D442S sense-to-connect (nextgsim#451): senfd
+# predicts the drone's crossing from west to east and sends gnb-west a SEN2 HINT,
+# and gnb-west hands the drone's UE over before its A3 would.
+#
+#   d442s-check.sh baseline p1|p2                 the A3 chain alone (S0, below)
+#   d442s-check.sh ARM p1|p2                      a D442S arm (S3)
+#   d442s-check.sh off-senf|off-gnb p1|p2 SHAPE   SHAPE demo-disabled | key-disabled
+#                                                 | key-absent
+#
+# p1 flies the route at 2.5 m/s (t_c 44.92 s after the UE starts), p2 at 1.5 m/s
+# (54.86 s): config/demo-d442s/ue.yaml and ue-slow.yaml.
+#
+# The D442S arms (d442s_score.py names every failure; its header has each
+# signature). Scored from the run directory layout d442s-run/1
+# (specs/451-k8s-d442s.md §10), which nextgcore's k8s scenario writes too:
+#   main            senf HINTs obj=$OID validation=PASS, gnb-west acts on it, and
+#                   amfd's one HandoverRequired falls in [t_c - 1.3 s, t_c + 0.45 s],
+#                   before any A3; 20/20 pings through gnb-east.
+#   no-hints        senf in mode no-hints: the HINT logged, not sent; the A3
+#                   chain; window.json records A3 and HandoverRequired against t_c.
+#   observe         both gNBs in mode observe from start-up: `observe`, the A3 chain.
+#   runtime-switch  gnb-west switched act -> observe with nr-cli once the UE is up.
+#   truth-offset    the AF's truth D442S_TRUTH_OFFSET_M (15) m off: validation
+#                   FAIL, refused, the A3 chain.
+#   consent-off     `isac-consent D442S_CONSENT_UE off` on gnb-west once the UE is
+#                   up: unlinked, the A3 chain.
+#   senf-restart    senf restarted 12 s before t_c: its new track's HINT is
+#                   UNKNOWN and refused, the A3 chain.
+#   off-all         every demo off (senf off-kill, both gNBs demo.enabled false):
+#                   D442A's off checks, no D442S trace, the A3 chain.
+#   off-senf SHAPE  senf's D442S off (off, off-disabled, off-kill for key-absent,
+#                   key-disabled, demo-disabled), the gNBs' on.
+#   off-gnb SHAPE   the gNBs' D442S key off in SHAPE, senf's on.
+#   off-both        the D442S key absent on both sides, D442A on.
+#   mixed           gNBs built without D442S (nextgsim-gnb:$D442S_MIXED_TAG, the
+#                   key absent) under senf's HINTs.
+#
+# Stack (S3): nextgcore's docker-compose.demo-n2ho.yml, demo-d442a.yml and
+# demo-d442s.yml (N3: senf-d442s, D442S_SENF_MODE, the AF's --truth-offset-m),
+# then scripts/demo/d442a.compose.yml and d442s.compose.yml (the gNBs and the UE
+# on config/demo-d442s/). Staged up as D442A's: everything but the UE, both SEN2
+# setups and both AF subscriptions, then the UE. The run ends D442S_SETTLE_S
+# after amfd's relocation (or at D442S_RUN_S), then the pings, both gNBs'
+# isac-hints, senf's metrics, and the capture into
+# $DEMO_ARTEFACTS/d442s/<arm>-<path>[-<shape>]/<UTC>.
+#
+# Runbook (no CI job; on demand, evidence to files):
+#   nextgcore at NEXTGCORE_TAG (ci.yml's NEXTGCORE_DEMO_REF): the n2ho images,
+#     the AF as docker-compose.demo-d442a.yml says, and senf-d442s as
+#     docker-compose.demo-d442s.yml says.
+#   nextgsim:  cargo build --release --locked -p nextgsim-gnb \
+#                --features demo-d442s-sense-to-connect --bin nr-gnb
+#              cargo build --release --locked -p nextgsim-cli --bin nr-cli
+#              and the gNB image tagged nextgsim-gnb:$D442S_TAG (mixed: a
+#              demo-d442a-senf-tracking build tagged $D442S_MIXED_TAG).
+#   for p in p1 p2; do scripts/demo/d442s-check.sh main $p; done   # then each arm
+#   Reverts (nextgsim code, through revert-run.sh): scripts/demo/reverts/451-*.patch.
+#
+# Environment (the arms; the baseline's are below):
+#   NEXTGCORE_DIR       nextgcore checkout (default ../nextgcore beside this repo)
+#   DEMO_ARTEFACTS      where the run goes (default /tmp/demo-artefacts)
+#   DEMO_SEED           sen2.seed on both gNBs (default: fresh, recorded)
+#   D442S_TAG           the gNB image tag (default d442s)
+#   D442S_MIXED_TAG     the D442A-only gNB image tag for mixed (default d442a)
+#   NR_CLI              nr-cli to copy into a gNB (default binaries/nr-cli)
+#   D442S_SETUP_WAIT_S  wait for each SEN2 setup (default 120)
+#   D442S_RUN_S         the longest run from the UE's start (default 80 p1, 100 p2)
+#   D442S_SETTLE_S      seconds after the relocation, for a second HandoverRequired (10)
+#   D442S_CONSENT_UE    gnb-west's UE id for consent-off (default: from gnb-west's
+#                       `forwarding to NGAP as Initial UE (ue_id=<n>)`)
+#   D442S_TRUTH_OFFSET_M  truth-offset's offset (default 15)
+#   D442S_KEEP=1        leave the stack running
+#   D442S_DRY_RUN=1     no docker: stage the arm's configs, check them, print the plan
+# Exit status (the arms): 0 the arm's signature holds; 1 DEMO CHECK FAILED:
+# <reason>; 2 usage; 3 a harness error (the run cannot be scored).
+#
+# The baseline (S0) runs no sensing; it is the A3 chain the demo is measured
+# against:
 #
 #   NEXTGCORE_DIR=../nextgcore scripts/demo/d442s-check.sh baseline p1   # 2.5 m/s
 #   NEXTGCORE_DIR=../nextgcore scripts/demo/d442s-check.sh baseline p2   # 1.5 m/s
@@ -55,10 +130,33 @@ here="$(cd "$(dirname "$0")" && pwd)"
 . "$here/lib.sh"
 sim="$(cd "$here/../.." && pwd)"
 
-usage() { echo "usage: $0 baseline p1|p2" >&2; exit 2; }
-[ $# -eq 2 ] || usage
-arm="$1" path="$2"
-[ "$arm" = baseline ] || { echo "d442s-check.sh: unknown arm '$arm' (this version has: baseline)" >&2; exit 2; }
+usage() {
+    cat >&2 <<'EOF'
+usage: d442s-check.sh baseline|ARM p1|p2
+       d442s-check.sh off-senf|off-gnb p1|p2 demo-disabled|key-disabled|key-absent
+  ARM: main | no-hints | observe | runtime-switch | truth-offset | consent-off
+       | senf-restart | off-all | off-both | mixed
+EOF
+    exit 2
+}
+arm="${1:-}" path="${2:-}" shape=""
+case "$arm" in
+    baseline|main|no-hints|observe|runtime-switch|truth-offset|consent-off|senf-restart|off-all|off-both|mixed)
+        [ $# -eq 2 ] || usage ;;
+    off-senf|off-gnb)
+        [ $# -eq 3 ] || usage
+        shape="$3"
+        case "$shape" in demo-disabled|key-disabled|key-absent) ;; *) usage ;; esac ;;
+    *) usage ;;
+esac
+case "$path" in p1|p2) ;; *) usage ;; esac
+
+if [ "$arm" != baseline ]; then
+    # It runs the arm and exits with the arm's status.
+    # shellcheck source=scripts/demo/d442s-arms.sh
+    . "$here/d442s-arms.sh"
+fi
+
 case "$path" in
     p1) ue_src="$sim/config/demo-d442s/ue-drone.yaml" ;;
     p2) ue_src="$sim/config/demo-d442s/ue-drone-slow.yaml" ;;

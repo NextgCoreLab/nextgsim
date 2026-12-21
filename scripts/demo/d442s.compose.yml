@@ -1,0 +1,39 @@
+# Override used by scripts/demo/d442s-check.sh (nextgsim#451 S3, demo
+# d442s-sense-to-connect), last of five files:
+#
+#   nextgcore docker/rust/docker-compose.demo-n2ho.yml     the core and the n2ho pair
+#   nextgcore docker/rust/docker-compose.demo-d442a.yml    C7: senf, the AF, the gNBs' NRF ids
+#   nextgcore docker/rust/docker-compose.demo-d442s.yml    N3: senf-d442s and its modes
+#   scripts/demo/d442a.compose.yml                         the gNBs on D442A's configs
+#   scripts/demo/d442s.compose.yml                         this file
+#
+# It runs the gNBs on the d442s image and points them and the UE at
+# config/demo-d442s/:
+#
+#   service   config (config/demo-d442s/)  SenE   position (m)     address
+#   gnb-west  gnb-west.yaml                west   (0, 22, 10)      <net>.100
+#   gnb-east  gnb-east.yaml                east   (120, -22, 10)   <net>.102
+#   ue        ue.yaml, the drone (the check stages ue-slow.yaml there for P2)
+#
+# Each gNB still starts through config/demo-d442a/gnb-start.sh, which writes
+# C7's D442A_SEN2_NF_INSTANCE_ID into sen2.nf_instance_id.
+#
+# Image (built by the check's caller): nr-gnb with demo-d442s-sense-to-connect
+# (which brings demo-d442a-senf-tracking), tagged ${D442S_TAG}; the UE from the
+# n2ho stack's. Publishes nothing (the check asserts the merged model has no
+# published port). The addresses are on the n2ho stack's /24, DEMO_N2HO_NET.
+x-gnb-d442s: &gnb-d442s
+  image: nextgsim-gnb:${D442S_TAG:-d442s}
+  entrypoint: ["/bin/sh"]
+
+services:
+  gnb-west:
+    <<: *gnb-d442s
+    command: ["/etc/nextgsim/demo-d442a/gnb-start.sh", "/etc/nextgsim/demo-d442s/gnb-west.yaml"]
+
+  gnb-east:
+    <<: *gnb-d442s
+    command: ["/etc/nextgsim/demo-d442a/gnb-start.sh", "/etc/nextgsim/demo-d442s/gnb-east.yaml"]
+
+  ue:
+    command: ["-c", "/etc/nextgsim/demo-d442s/ue.yaml"]

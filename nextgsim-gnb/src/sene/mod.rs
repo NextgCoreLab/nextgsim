@@ -8,8 +8,9 @@
 //! answer is a directive whose `state` (ACTIVE or IDLE) and `reportPeriodMs`
 //! rule; its commands (ACTIVATE, DEACTIVATE, PARAMS, and #451's HINT) ride
 //! along, so the gNB opens no listener. A HINT is acted on only by demo D442S
-//! ([`hint`]); otherwise it is counted and ignored. In IDLE the client senses
-//! nothing and polls with `detections: []` each period.
+//! (the `hint` module, in its builds alone); otherwise it is counted and
+//! ignored. In IDLE the client senses nothing and polls with `detections: []`
+//! each period.
 //!
 //! **Failures.** A 409 `SETUP_REQUIRED` starts a new setup (seq back to 0).
 //! Any other refused or failed report (400, 413, 429, 5xx, a timeout) is

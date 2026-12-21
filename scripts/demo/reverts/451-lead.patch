@@ -1,0 +1,15 @@
+Revert arm 451-lead (nextgsim#451 S3): the lead is 0 ms, so every HINT (senfd
+sends them only ahead of the crossing) waits, and the A3 hands the UE over after t_c.
+  revert-run.sh --expect 'outside [-1300, +450] ms' scripts/demo/reverts/451-lead.patch \
+    -- scripts/demo/d442s-check.sh main p1
+--- a/nextgsim-gnb/src/sensing_hints.rs
++++ b/nextgsim-gnb/src/sensing_hints.rs
+@@ -34,7 +34,7 @@
+ use crate::demo::D442S_KEY;
+ 
+ /// A HINT whose crossing is further off than this is `waiting` (ms).
+-pub const LEAD_MS: i64 = 1_000;
++pub const LEAD_MS: i64 = 0; // 451-lead revert: no lead
+ /// A HINT whose crossing passed longer ago than this is `too_late` (ms): the
+ /// UE's own A3 is about to fire, and a second preparation would only collide.
+ pub const LATE_CAP_MS: i64 = -300;

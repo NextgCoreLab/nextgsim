@@ -33,7 +33,8 @@ RE='(^|[^0-9.])(172\.23\.0|10\.60\.0)(\.[0-9]|[^.0-9]|$)'
 # The compose sets the demo checks run: name, the nextgcore file, then the
 # overrides (relative to DIR, this repo or a copy of it). An override written
 # core:<file> is another nextgcore file (docker/rust/<file>), as C7's
-# docker-compose.demo-d442a.yml is for d442a (nextgsim#469).
+# docker-compose.demo-d442a.yml is for d442a (nextgsim#469) and N3's
+# docker-compose.demo-d442s.yml for d442s (nextgsim#451).
 sets() {
     cat <<'EOF'
 n2ho docker-compose.demo-n2ho.yml
@@ -45,6 +46,7 @@ semantic docker-compose.demo-n2ho.yml config/demo-semantic/compose.override.yml
 nkef docker-compose.demo-n2ho.yml config/demo-nkef/compose.override.yml
 d443a docker-compose.demo-d443a.yml
 d442a docker-compose.demo-n2ho.yml core:docker-compose.demo-d442a.yml scripts/demo/d442a.compose.yml
+d442s docker-compose.demo-n2ho.yml core:docker-compose.demo-d442a.yml core:docker-compose.demo-d442s.yml scripts/demo/d442a.compose.yml scripts/demo/d442s.compose.yml
 EOF
 }
 
@@ -68,7 +70,7 @@ check() {
         for copy in a b; do
             local n=$((10 * k + $([ "$copy" = a ] && echo 1 || echo 2)))
             local envs=(DEMO_N2HO_NET="10.79.$n" DEMO_D443A_NET="10.79.$n" DEMO_D443A_DN_NET="10.80.$n"
-                        NEXTGCORE_TAG="t$copy$k" NEXTGSIM_TAG="t$copy$k" D440C_TAG="t$copy$k" D442A_TAG="t$copy$k")
+                        NEXTGCORE_TAG="t$copy$k" NEXTGSIM_TAG="t$copy$k" D440C_TAG="t$copy$k" D442A_TAG="t$copy$k" D442S_TAG="t$copy$k")
             model="$T/$name-$copy.json"
             if ! env "${envs[@]}" NEXTGSIM_DIR="$dir" docker compose -p "ovr-$name-$copy" "${files[@]}" \
                     config --format json >"$model" 2>"$T/cerr"; then
@@ -171,6 +173,11 @@ plant scripts/demo/d442a.compose.yml 's.replace("nextgsim-gnb:${D442A_TAG:-d442a
     "runs nextgsim-gnb:d442a, not at tag" "d442a: the SenE gNBs at a hard-coded :d442a"
 plant scripts/demo/d442a.compose.yml 's.replace("/etc/nextgsim/demo-d442a/gnb-east.yaml", "/etc/nextgsim/demo-d442a/gnb-nope.yaml", 1)' \
     "reads /etc/nextgsim/demo-d442a/gnb-nope.yaml, not in config/" "d442a: gnb-east reading a config that does not exist"
+# shellcheck disable=SC2016
+plant scripts/demo/d442s.compose.yml 's.replace("nextgsim-gnb:${D442S_TAG:-d442s}", "nextgsim-gnb:d442s", 1)' \
+    "runs nextgsim-gnb:d442s, not at tag" "d442s: the SenE gNBs at a hard-coded :d442s"
+plant scripts/demo/d442s.compose.yml 's.replace("/etc/nextgsim/demo-d442s/ue.yaml", "/etc/nextgsim/demo-d442s/ue-nope.yaml", 1)' \
+    "reads /etc/nextgsim/demo-d442s/ue-nope.yaml, not in config/" "d442s: the drone reading a config that does not exist"
 reset
 rc=0; check "$copy" "$WORK/check" >"$WORK/out" 2>&1 || rc=$?
 if [ "$rc" = 0 ]; then echo "ok   the files as they are pass"

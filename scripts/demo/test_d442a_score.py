@@ -121,6 +121,9 @@ class Capture:
         self.bias_east_from = None
         self.ghost_epochs = 0
         self.extra_track_epochs = 0
+        # senf restarted at this time: no S-P notify from then on (senfd keeps
+        # its subscriptions in memory and the AF subscribes once).
+        self.notifies_until = None
         self.no_echo = False
         self.no_capture = False
         # The validation-epoch lines: (k -> dict of overrides), and k to drop.
@@ -145,6 +148,7 @@ class Capture:
         self.build()
 
     def build(self):
+        self.senf.append((T0 - 31_000, E + "nextgcore_senfd: SENF started with no track state mode=Honest origin=set"))
         self.senf.append((T0 - 30_000, E + "nextgcore_senfd: SENF registered with NRF (nfType SENF, id=6b1d)"))
         for sene, log in (("west", self.west), ("east", self.east)):
             log.append((T0 - 20_000, E + "nextgsim_gnb::sene: SEN2 registered at the NRF as AF 6b1d7e3c"))
@@ -216,8 +220,9 @@ class Capture:
                 self.senf.append((t + 40, E + "nextgcore_senfd: SENF validation-epoch " + " ".join(
                     f"{key}={line[key]}" for key in ("sub", "phase", "t", "drone", "truth_t", "err_h", "err_v",
                                                      "acc_h", "acc_v", "cov95"))))
-            self.notifies.append({"kind": "report", "role": "periodic", "sub": "sp-1", "correlationId": "c",
-                                  "status": 204, "body": {"reportId": k, "objects": objs}, "tMs": t + 30})
+            if self.notifies_until is None or t + 30 < self.notifies_until:
+                self.notifies.append({"kind": "report", "role": "periodic", "sub": "sp-1", "correlationId": "c",
+                                      "status": 204, "body": {"reportId": k, "objects": objs}, "tMs": t + 30})
             for sene in ("west", "east"):
                 pos = s.SENES[sene]
                 det = polar(pos, p)
@@ -591,9 +596,44 @@ class ScoreTest(unittest.TestCase):
     def test_per_sene_needs_two_associated_ids(self):
         self.assertFailsWith("objectIds associated with truth: 1", arm="per-sene")
 
-    def test_senf_restart_needs_its_line_and_two_ids(self):
+    def _restarted(self, start=True, confirm=True, at=60_000):
+        """senf restarted `at` ms in: its second start line, the notifies stop,
+        and (confirm) a new track 6 s later."""
+        c = Capture()
+        c.notifies_until = T0 + at
+        if start:
+            c.senf.append((T0 + at, E + "nextgcore_senfd: SENF started with no track state mode=Honest origin=set"))
+        if confirm:
+            c.senf.append((T0 + at + 6_000, E + "nextgcore_senfd: track obj=1 confirmed (seneId west)"))
+        return c
+
+    def test_senf_restart_needs_a_start_line_per_life(self):
+        # Every start logs the line (nextgcore #2520): the healthy run's one
+        # start line is not a restart.
+        self.c = self._restarted(start=False)
+        self.assertFailsWith("senf-restart: 1 'SENF started with no track state' line(s), one per life expected (2)",
+                             arm="senf-restart")
+        self.c = self._restarted()
+        rc, got = self.run_arm("senf-restart")
+        self.assertEqual(rc, 0, got)
+        self.assertEqual(got["facts"]["sp_notifies_after_restart"], 0)
+
+    def test_senf_restart_needs_a_track_after_the_restart(self):
+        self.c = self._restarted(confirm=False)
+        self.assertFailsWith("senf-restart: no track confirmed after the second start", arm="senf-restart")
+
+    def test_senf_restart_needs_the_drone_tracked_before_it(self):
+        # A second association cannot form (no notify follows the restart),
+        # so two associated ids are not a senf restart.
+        # (A second track at 60-69 s, notified before an 80 s restart.)
+        self.c = self._restarted(at=80_000)
         self.c.extra_track_epochs = s.TRUTH_ASSOCIATION_M
-        self.assertFailsWith("senf-restart: no 'SENF started with no track state'", arm="senf-restart")
+        self.assertFailsWith("objectIds associated with truth: 2", arm="senf-restart")
+        self.c = self._restarted()
+        self.c.senf = [x for x in self.c.senf if f"track obj={OID} confirmed" not in x[1]]
+        self.c.senf.append((T0 + 70_000, E + f"nextgcore_senfd: track obj={OID} confirmed (seneId west)"))
+        self.assertFailsWith(f"senf-restart: the truth-associated obj={OID} was not confirmed before the second start",
+                             arm="senf-restart")
 
     def test_no_assistance_refuses_assistance_and_a_pass(self):
         self.assertFailsWith("no-assistance: the AF sent assistance", arm="no-assistance")
