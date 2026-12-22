@@ -552,6 +552,20 @@ impl DemoRuntime {
     /// not it is accepted. `source` names who asked (e.g. `nr-cli`). Returns the
     /// previous mode. A refusal leaves every mode unchanged.
     pub fn set_mode(&self, key: &str, mode: &str, source: &str) -> Result<String, DemoCliError> {
+        let (outcome, audit) = self.set_mode_audited(key, mode, source);
+        log_audit(&audit);
+        outcome
+    }
+
+    /// [`Self::set_mode`] without the logging: the outcome and the `WARN` lines
+    /// it logs, in order. Tests assert on these lines rather than capture the
+    /// log (nextgsim#779).
+    fn set_mode_audited(
+        &self,
+        key: &str,
+        mode: &str,
+        source: &str,
+    ) -> (Result<String, DemoCliError>, Vec<String>) {
         // Check and swap under one write lock, so the reported previous mode is
         // the one this call replaced.
         let outcome = self.check_set(key, mode).and_then(|spec_key| {
@@ -585,36 +599,35 @@ impl DemoRuntime {
             Err(e) => {
                 // A key that is not registered is user input, so it is quoted
                 // rather than used as a prefix.
-                match self.registry.get(key) {
-                    Some(spec) => tracing::warn!(
+                let line = match self.registry.get(key) {
+                    Some(spec) => format!(
                         "[demo:{}] audit: rejected set mode={mode:?} from {source}: {e}; mode \
                          unchanged ({})",
                         spec.key,
                         self.mode(spec.key).as_deref().unwrap_or("not active")
                     ),
-                    None => tracing::warn!(
+                    None => format!(
                         "[demo] audit: rejected set on demo {key:?} mode={mode:?} from \
                          {source}: {e}; nothing changed"
                     ),
-                }
-                return Err(e);
+                };
+                return (Err(e), vec![line]);
             }
         };
+        let mut audit = Vec::with_capacity(2);
         if previous == mode {
-            tracing::warn!(
+            audit.push(format!(
                 "[demo:{spec_key}] audit: set mode={mode} from {source}: already {previous}, \
                  unchanged"
-            );
+            ));
         } else {
-            tracing::warn!(
+            audit.push(format!(
                 "[demo:{spec_key}] audit: mode {previous} -> {mode} from {source}; applies \
                  to the next decision"
-            );
-            if let Some(b) = banner {
-                tracing::warn!("{b}");
-            }
+            ));
+            audit.extend(banner);
         }
-        Ok(previous)
+        (Ok(previous), audit)
     }
 
     fn check_set(&self, key: &str, mode: &str) -> Result<&'static str, DemoCliError> {
@@ -684,8 +697,20 @@ impl DemoRuntime {
     /// Run the arguments of an `nr-cli <node> demo ...` command (everything
     /// after `demo`).
     pub fn handle_cli(&self, args: &str, source: &str) -> Result<String, DemoCliError> {
+        let (out, audit) = self.handle_cli_audited(args, source);
+        log_audit(&audit);
+        out
+    }
+
+    /// [`Self::handle_cli`] without the logging: the reply and the `WARN` audit
+    /// lines it logs, in order (none for `show` and `metrics`).
+    fn handle_cli_audited(
+        &self,
+        args: &str,
+        source: &str,
+    ) -> (Result<String, DemoCliError>, Vec<String>) {
         let tokens: Vec<&str> = args.split_whitespace().collect();
-        match tokens.as_slice() {
+        let reply = match tokens.as_slice() {
             ["show"] => Ok(self.show_all()),
             ["metrics"] => {
                 let mut out = String::new();
@@ -695,17 +720,30 @@ impl DemoRuntime {
             [key, "show"] => self.show(key),
             [key, "set", assignment] => {
                 let Some(mode) = assignment.strip_prefix("mode=") else {
-                    return Err(DemoCliError::Usage(USAGE.to_string()));
+                    return (Err(DemoCliError::Usage(USAGE.to_string())), Vec::new());
                 };
-                let previous = self.set_mode(key, mode, source)?;
-                Ok(if previous == mode {
-                    format!("demo={key} mode={mode} (unchanged)")
-                } else {
-                    format!("demo={key} mode={mode} (was {previous}; applies to the next decision)")
-                })
+                let (outcome, audit) = self.set_mode_audited(key, mode, source);
+                let reply = outcome.map(|previous| {
+                    if previous == mode {
+                        format!("demo={key} mode={mode} (unchanged)")
+                    } else {
+                        format!(
+                            "demo={key} mode={mode} (was {previous}; applies to the next decision)"
+                        )
+                    }
+                });
+                return (reply, audit);
             }
             _ => Err(DemoCliError::Usage(USAGE.to_string())),
-        }
+        };
+        (reply, Vec::new())
+    }
+}
+
+/// Log each audit line at `WARN`: the one place `set` audits are emitted.
+fn log_audit(lines: &[String]) {
+    for line in lines {
+        tracing::warn!("{line}");
     }
 }
 
@@ -796,8 +834,15 @@ pub fn prefix(key: &str) -> String {
 #[macro_export]
 macro_rules! demo_log {
     ($level:ident, $key:expr, $($arg:tt)+) => {
-        $crate::tracing::$level!("[demo:{}] {}", $key, format_args!($($arg)+))
+        $crate::tracing::$level!("{}", $crate::demo_line(&$key, format_args!($($arg)+)))
     };
+}
+
+/// The text of a [`demo_log!`] line: `[demo:<key>] <message>`. Used by the
+/// macro, so tests can check the text without capturing the log (nextgsim#779).
+#[doc(hidden)]
+pub fn demo_line(key: impl std::fmt::Display, message: std::fmt::Arguments<'_>) -> String {
+    format!("[demo:{key}] {message}")
 }
 
 #[cfg(test)]
