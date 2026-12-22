@@ -118,13 +118,7 @@ impl NwdafTask {
             (Some(path), Some("fallback")) => {
                 nwdaf.defer_trajectory_model(path);
                 nwdaf.set_force_fallback(true);
-                demo_log!(
-                    warn,
-                    D440B_KEY,
-                    "mode=fallback: the model at {} is neither verified nor activated; every \
-                     trajectory prediction uses linear extrapolation",
-                    path.display()
-                );
+                demo_log!(warn, D440B_KEY, "{}", d440b_fallback_start_line(path));
             }
             (Some(path), _) => {
                 // The outcome is logged by the manager (`NWDAF: model verified`
@@ -135,12 +129,7 @@ impl NwdafTask {
             }
             (None, Some(m)) => {
                 nwdaf.set_force_fallback(m == "fallback");
-                demo_log!(
-                    warn,
-                    D440B_KEY,
-                    "mode={m}: no nwdaf_model_path is configured, so there is no model to \
-                     verify; every trajectory prediction uses linear extrapolation"
-                );
+                demo_log!(warn, D440B_KEY, "{}", d440b_no_model_line(m));
             }
             (None, None) => {}
         }
@@ -287,8 +276,8 @@ impl NwdafTask {
             demo_log!(
                 warn,
                 D440B_KEY,
-                "mode is now {mode} (was {}); applies from this prediction",
-                self.served_mode.as_deref().unwrap_or("-")
+                "{}",
+                d440b_mode_switch_line(&mode, self.served_mode.as_deref())
             );
         }
         match mode.as_str() {
@@ -317,20 +306,21 @@ impl NwdafTask {
         } else {
             &mut self.first_served.1
         };
+        let waypoints = prediction.waypoints.len();
         if !*first {
             *first = true;
             demo_log!(
                 info,
                 D440B_KEY,
-                "first trajectory prediction served by {method}: ue={ue_id} mode={mode} \
-                 waypoints={}",
-                prediction.waypoints.len()
+                "{}",
+                d440b_served_line(true, method, ue_id, &mode, waypoints)
             );
         } else {
             demo_log!(
                 debug,
                 D440B_KEY,
-                "trajectory prediction served by {method}: ue={ue_id} mode={mode}"
+                "{}",
+                d440b_served_line(false, method, ue_id, &mode, waypoints)
             );
         }
     }
@@ -901,6 +891,57 @@ impl Task for NwdafTask {
     }
 }
 
+/// D440B's startup line in mode `fallback` with a configured model (without
+/// the `[demo:<key>]` prefix). The log sites use these line functions, and the
+/// tests check their text instead of capturing the log (nextgsim#787).
+#[cfg(feature = "model-registry")]
+fn d440b_fallback_start_line(path: &std::path::Path) -> String {
+    format!(
+        "mode=fallback: the model at {} is neither verified nor activated; every trajectory \
+         prediction uses linear extrapolation",
+        path.display()
+    )
+}
+
+/// D440B's startup line when no `nwdaf_model_path` is configured.
+#[cfg(feature = "model-registry")]
+fn d440b_no_model_line(mode: &str) -> String {
+    format!(
+        "mode={mode}: no nwdaf_model_path is configured, so there is no model to verify; every \
+         trajectory prediction uses linear extrapolation"
+    )
+}
+
+/// D440B's line when the mode read at a prediction differs from the last one
+/// served (`was`: none yet).
+#[cfg(feature = "model-registry")]
+fn d440b_mode_switch_line(mode: &str, was: Option<&str>) -> String {
+    format!(
+        "mode is now {mode} (was {}); applies from this prediction",
+        was.unwrap_or("-")
+    )
+}
+
+/// D440B's line for a served prediction: the first one by each method (INFO)
+/// carries the waypoint count, the rest (DEBUG) do not.
+#[cfg(feature = "model-registry")]
+fn d440b_served_line(
+    first: bool,
+    method: &str,
+    ue_id: i32,
+    mode: &str,
+    waypoints: usize,
+) -> String {
+    if first {
+        format!(
+            "first trajectory prediction served by {method}: ue={ue_id} mode={mode} \
+             waypoints={waypoints}"
+        )
+    } else {
+        format!("trajectory prediction served by {method}: ue={ue_id} mode={mode}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,9 +1280,7 @@ mod tests {
         use crate::demo::{registry, D440B_KEY};
         use nextgsim_demo::DemoRuntime;
         use nextgsim_nwdaf::serving::ModelState;
-        use std::io::Write as _;
         use std::path::PathBuf;
-        use std::sync::{Arc, Mutex};
 
         fn model_dir() -> PathBuf {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/d440b-model")
@@ -1300,32 +1339,6 @@ mod tests {
             }
         }
 
-        #[derive(Clone, Default)]
-        struct Captured(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
-            let sink = Captured::default();
-            let writer = sink.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .with_max_level(tracing::Level::DEBUG)
-                .finish();
-            let out = tracing::subscriber::with_default(subscriber, f);
-            let mut text = sink.0.lock().unwrap().clone();
-            let _ = text.flush();
-            (out, String::from_utf8(text).unwrap())
-        }
-
         /// The `consumer` check #462's `onnx` arm makes: a verified model served
         /// every prediction.
         fn consumer_check(task: &NwdafTask) -> bool {
@@ -1359,15 +1372,14 @@ mod tests {
                 },
             ];
             for d in off {
-                let (mut t, logs) = capture_logs(|| {
-                    let mut t = task(None, d);
-                    walk(&mut t);
-                    t
-                });
+                let mut t = task(None, d);
+                walk(&mut t);
                 let s = t.nwdaf.status();
                 assert_eq!(s.measurements_recorded, 4);
                 assert_eq!((s.onnx_inferences, s.fallback_inferences), (0, 0));
-                assert!(!logs.contains("[demo:"), "{logs}");
+                // No demo line: no mode was read and nothing was served.
+                assert_eq!(t.served_mode, None);
+                assert_eq!(t.first_served, (false, false));
                 assert!(!s.force_fallback);
                 // An explicit request still predicts, as it always has.
                 t.handle_predict_trajectory(1, 1000, None);
@@ -1381,18 +1393,32 @@ mod tests {
         #[test]
         fn mode_fallback_never_verifies_and_serves_the_fallback() {
             let (_dir, path) = drop_model(false);
-            let (t, logs) = capture_logs(|| {
-                let mut t = task(Some(path), demo(Some("fallback")));
-                walk(&mut t);
-                t
-            });
-            assert!(!logs.contains("model verified"), "{logs}");
-            assert!(!logs.contains("model refused"), "{logs}");
-            assert!(logs.contains("[demo:d440b-model-verify] mode=fallback: the model at "));
-            assert!(logs.contains(
-                "[demo:d440b-model-verify] first trajectory prediction served by fallback: ue=1 mode=fallback"
-            ), "{logs}");
+            let mut t = task(Some(path.clone()), demo(Some("fallback")));
+            walk(&mut t);
+            // Deferred: never verified, never refused, so neither `model
+            // verified` nor `model refused` is logged. The start took the
+            // fallback branch, which logs d440b_fallback_start_line.
             assert!(matches!(t.nwdaf.model_state(), ModelState::Deferred { .. }));
+            assert_eq!(
+                d440b_fallback_start_line(&path),
+                format!(
+                    "mode=fallback: the model at {} is neither verified nor activated; every \
+                     trajectory prediction uses linear extrapolation",
+                    path.display()
+                )
+            );
+            // The first prediction served by the fallback (and none by the
+            // model) logged the INFO line once.
+            assert_eq!(t.first_served, (false, true));
+            assert_eq!(t.served_mode.as_deref(), Some("fallback"));
+            assert_eq!(
+                d440b_served_line(true, "fallback", 1, "fallback", 1),
+                "first trajectory prediction served by fallback: ue=1 mode=fallback waypoints=1"
+            );
+            assert_eq!(
+                d440b_served_line(false, "fallback", 1, "fallback", 1),
+                "trajectory prediction served by fallback: ue=1 mode=fallback"
+            );
             let s = t.nwdaf.status();
             assert!(!s.verified && s.force_fallback);
             // 4 measurements, the first has too little history: 3 served.
@@ -1405,18 +1431,21 @@ mod tests {
         #[test]
         fn mode_verify_refuses_a_flipped_model_and_serves_the_fallback() {
             let (_dir, path) = drop_model(true);
-            let (t, logs) = capture_logs(|| {
-                let mut t = task(Some(path), demo(Some("verify")));
-                walk(&mut t);
-                t
-            });
+            let mut t = task(Some(path), demo(Some("verify")));
+            walk(&mut t);
+            // The manager logs `NWDAF: model refused (sha256 mismatch) ...` from
+            // this state (its text is tested in nextgsim-nwdaf's serving tests).
             assert!(
-                logs.contains(
-                    "NWDAF: model refused (sha256 mismatch) id=nwdaf-trajectory-cv version=1.0.0"
+                matches!(
+                    t.nwdaf.model_state(),
+                    ModelState::Refused { id, version, reason, .. }
+                        if id == "nwdaf-trajectory-cv" && version == "1.0.0"
+                            && reason == "sha256 mismatch"
                 ),
-                "{logs}"
+                "{:?}",
+                t.nwdaf.model_state()
             );
-            assert!(!logs.contains("model verified"), "{logs}");
+            assert_eq!(t.first_served, (false, true));
             let s = t.nwdaf.status();
             assert!(!s.verified);
             assert!(s.fallback_inferences > 0);
@@ -1431,24 +1460,25 @@ mod tests {
         fn switching_to_verify_verifies_the_deferred_model_at_the_next_prediction() {
             let (_dir, path) = drop_model(true);
             let rt = demo(Some("fallback")).unwrap();
-            let (t, logs) = capture_logs(|| {
-                let mut t = task(Some(path), Some(rt));
-                walk(&mut t);
-                assert!(matches!(t.nwdaf.model_state(), ModelState::Deferred { .. }));
-                rt.handle_cli("d440b-model-verify set mode=verify", "test")
-                    .unwrap();
-                // Not yet: the switch applies at the next prediction.
-                assert!(matches!(t.nwdaf.model_state(), ModelState::Deferred { .. }));
-                t.handle_ue_measurement(1, Some(-80.0), None, (9.0, 9.0, 0.0));
-                t
-            });
-            assert!(
-                logs.contains("[demo:d440b-model-verify] mode is now verify (was fallback)"),
-                "{logs}"
+            let mut t = task(Some(path), Some(rt));
+            walk(&mut t);
+            assert!(matches!(t.nwdaf.model_state(), ModelState::Deferred { .. }));
+            assert_eq!(t.served_mode.as_deref(), Some("fallback"));
+            rt.handle_cli("d440b-model-verify set mode=verify", "test")
+                .unwrap();
+            // Not yet: the switch applies at the next prediction.
+            assert!(matches!(t.nwdaf.model_state(), ModelState::Deferred { .. }));
+            t.handle_ue_measurement(1, Some(-80.0), None, (9.0, 9.0, 0.0));
+            // The prediction read `verify` after `fallback`, which logs
+            // d440b_mode_switch_line, and verified the deferred model: refused.
+            assert_eq!(t.served_mode.as_deref(), Some("verify"));
+            assert_eq!(
+                d440b_mode_switch_line("verify", Some("fallback")),
+                "mode is now verify (was fallback); applies from this prediction"
             );
-            assert!(
-                logs.contains("NWDAF: model refused (sha256 mismatch)"),
-                "{logs}"
+            assert_eq!(
+                d440b_mode_switch_line("fallback", None),
+                "mode is now fallback (was -); applies from this prediction"
             );
             assert!(matches!(
                 t.nwdaf.model_state(),
@@ -1510,22 +1540,25 @@ mod tests {
                 require_ort();
                 let (_dir, path) = drop_model(false);
                 let rt = demo(Some("verify")).unwrap();
-                let (mut t, logs) = capture_logs(|| {
-                    let mut t = task(Some(path), Some(rt));
-                    walk(&mut t);
-                    t
-                });
+                let mut t = task(Some(path), Some(rt));
+                walk(&mut t);
+                // The manager logs `NWDAF: model verified ... golden=ok` from this
+                // state (its text is tested in nextgsim-nwdaf's serving tests).
                 assert!(
-                    logs.contains(
-                        "NWDAF: model verified id=nwdaf-trajectory-cv version=1.0.0 \
-                     sha256=90a74d28c8e919ad8fdaa0f487976c8a4e803af3e318c5a30e02afcc3ec1f826"
+                    matches!(
+                        t.nwdaf.model_state(),
+                        ModelState::Verified { id, version, sha256, .. }
+                            if id == "nwdaf-trajectory-cv" && version == "1.0.0"
+                                && sha256 == "90a74d28c8e919ad8fdaa0f487976c8a4e803af3e318c5a30e02afcc3ec1f826"
                     ),
-                    "{logs}"
+                    "{:?}",
+                    t.nwdaf.model_state()
                 );
-                assert!(logs.contains("golden=ok"), "{logs}");
-                assert!(logs.contains(
-                    "[demo:d440b-model-verify] first trajectory prediction served by onnx: ue=1 mode=verify waypoints=1"
-                ), "{logs}");
+                assert_eq!(t.first_served, (true, false));
+                assert_eq!(
+                    d440b_served_line(true, "onnx", 1, "verify", 1),
+                    "first trajectory prediction served by onnx: ue=1 mode=verify waypoints=1"
+                );
                 let s = t.nwdaf.status();
                 assert_eq!((s.onnx_inferences, s.fallback_inferences), (3, 0));
                 assert!(consumer_check(&t));
