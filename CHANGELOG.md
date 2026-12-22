@@ -16,6 +16,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   was set, `null` until the first failure. Recovery leaves both as they were, so a setup failure
   the client has recovered from is the one older than `last_setup_ms`. Every other key is
   unchanged.
+- Demo D446B's UE image, `nextgsim-ue-iperf` (#484): the stock UE image plus iperf3 at a pinned
+  bookworm version (`docker/demo/Dockerfile.ue-iperf`), for the demo's UE and its downlink sender
+  in the UPF's network namespace. `docker/demo/build-ue-iperf.sh <base> <tag>` builds it from a UE
+  image that is already local (it never pulls one), then proves the base's layers were reused,
+  iperf3 is at the pinned version, and the entrypoint and user are the UE image's. Demo-only: it is
+  under `excluded` in `docker/release-images.json` and nothing publishes it. The nightly
+  `docker-build` job builds it, and the demo-harness shellcheck now covers `docker/demo/*.sh`.
 - Demo D446B on the gNB (#484, feature `demo-d446b-agent-mbr`, key `d446b-agent-mbr`, modes
   `arbitrated` and `no-agents`). In `arbitrated`, at the first tick that finds the cell serving a
   UE, a `premium-qos` and a `fair-share` agent each submit `AdjustQos` on the configured UE's
