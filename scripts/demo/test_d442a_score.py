@@ -419,6 +419,40 @@ class ScoreTest(unittest.TestCase):
         self.c.write = lambda d: None
         self.assertFailsWith("identity in af-notifies.jsonl: UE IPv4")
 
+    # A k8s ue.log (#778): the overlays run nr_ue at warn, so its "with IP"
+    # lines are gone and only tun::task's line names the address. Verbatim from
+    # the first live OpenShift story run (nextgsim 5fd42d2c).
+    K8S_TUN_LINE = ("2026-12-22T01:13:29.695392870Z \x1b[2m2026-12-22T01:13:29.695359Z\x1b[0m "
+                    "\x1b[32m INFO\x1b[0m \x1b[2mnextgsim_ue::tun::task\x1b[0m\x1b[2m:\x1b[0m "
+                    "Created TUN interface uesimtun0 for PSI 1 with address 10.45.0.2/255.255.255.0")
+
+    def _k8s_ue_log(self, tun_line, leak):
+        self.c.ue = [(ms, t) for ms, t in self.c.ue if "with IP" not in t]
+        self.c.write(self.d)
+        if tun_line:
+            with open(os.path.join(self.d, "ue.log"), "a") as f:
+                f.write(tun_line + "\n")
+        if leak:
+            with open(os.path.join(self.d, "af-notifies.jsonl"), "a") as f:
+                f.write(json.dumps({"kind": "report", "role": "periodic", "body": {"reportId": 999, "objects": [], "note": "10.45.0.2"}, "tMs": T0}) + "\n")
+        self.c.write = lambda d: None
+
+    def test_a_k8s_ue_log_without_a_leak_passes(self):
+        self._k8s_ue_log(self.K8S_TUN_LINE, leak=False)
+        rc, got = self.run_arm()
+        self.assertEqual((rc, got["verdict"]), (0, "PASS"), got)
+
+    def test_the_ue_ip_from_the_tun_line_alone_is_scanned(self):
+        self._k8s_ue_log(self.K8S_TUN_LINE, leak=True)
+        self.assertFailsWith("identity in af-notifies.jsonl: UE IPv4")
+
+    def test_without_an_address_line_the_ue_ip_is_not_known(self):
+        # The control: with neither line, the scan cannot know the address, so
+        # the same leak goes unseen (the k8s runs before #778).
+        self._k8s_ue_log(None, leak=True)
+        rc, got = self.run_arm()
+        self.assertEqual(rc, 0, got)
+
     def test_an_empty_scanned_file_fails(self):
         self.c.write(self.d)
         with open(os.path.join(self.d, "sen2", "sen2-capture.jsonl"), "w"):
