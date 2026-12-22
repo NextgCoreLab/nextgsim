@@ -210,6 +210,21 @@ fn route_cli_with(active: bool, command: &str) -> Option<String> {
     })
 }
 
+/// One job: this demo's per-job selection, unless demo D443B (#472) runs a
+/// session, which then decides (Act 2 on the cached selection, or this
+/// path in its `control` mode).
+async fn one_job(
+    sbi: &Arc<nextgsim_sbi_client::SbiClient>,
+    cfg: &EecClientConfig,
+    job: u32,
+) -> eec::Outcome {
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    if let Some(s) = super::d443b::session() {
+        return s.job(sbi, job).await;
+    }
+    eec::offload(sbi, cfg, job).await
+}
+
 async fn run_jobs(client: Arc<Client>, first: u32, count: u32, interval_ms: u64) {
     let cfg = &client.config;
     let sbi = client
@@ -228,7 +243,7 @@ async fn run_jobs(client: Arc<Client>, first: u32, count: u32, interval_ms: u64)
         let job = first.wrapping_add(i);
         let mode = nextgsim_demo::active_mode(KEY).unwrap_or_else(|| "-".into());
         let outcome = match &sbi {
-            Ok(sbi) => eec::offload(sbi, cfg, job).await,
+            Ok(sbi) => one_job(sbi, cfg, job).await,
             Err(e) => eec::Outcome::OnDevice {
                 reason: format!("eec-client ({e})"),
             },

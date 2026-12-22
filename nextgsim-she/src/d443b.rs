@@ -18,10 +18,34 @@
 //! and the signal keeps its default action (the process ends, nothing is
 //! deregistered), as before.
 //!
+//! # The UE's Act 2 (notifications)
+//!
+//! [`session`] is the UE's side of Act 2: the EEC registration is kept (one
+//! selection, D443A asks per job), the EEC subscribes to
+//! `EAS_AVAILABILITY_CHANGE` for its AC (TS 24.558 `Eees_EASDiscovery`,
+//! [`notify`]) with an h2c receiver (`nextgsim-sbi-client::callback`), and
+//! re-ranks on each notification ([`state`]): an ENABLED EAS that beats the
+//! current one takes the next job, a DISABLED current one is re-selected.
+//! In `control`, or with the demo off, a job is D443A's, unchanged.
+//!
 //! # Honesty labels
 //! - Scaling an EAS in is the ECSP management system's business, outside
 //!   TS 23.558; a signal to the sidecar stands in for it, and the EAS
 //!   de-registration is all the EES sees of it.
+//! - The re-rank rule (strictly lower `maxRespTime + ceil(reqComp /
+//!   avlComp)` than the current EAS's latency) is the demo's: TS 23.558
+//!   §8.5.2.3.3 leaves the choice among discovered EASes to the EEC.
+//! - A notified EAS without `statusVal` is taken as ENABLED, an
+//!   interpretation, logged once per subscription.
+//! - The receiver listens on the UE's core-side address, not through the
+//!   PDU session; the notification token comes from the UE, with no
+//!   TS 33.558 security.
+
+#[cfg(test)]
+mod act2_tests;
+pub mod notify;
+pub mod session;
+pub mod state;
 
 /// The demo key (nextgsim#458 convention); eesd and the UE use the same.
 pub const KEY: &str = "d443b-eas-lifecycle";

@@ -352,6 +352,18 @@ impl AppTask {
             return;
         }
 
+        // `she-lifecycle ...` (demo D443B, #472): the Act 2 session's status
+        // and metrics, only while the demo is active.
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        if let Some(out) = crate::she_client::d443b::route_cli(&cmd.command) {
+            if let Some(server) = &self.cli_server {
+                if let Err(e) = server.send_result(cmd.client_addr, out).await {
+                    warn!("Failed to send CLI response: {}", e);
+                }
+            }
+            return;
+        }
+
         // Parse the command string into a UeCliCommandType
         let command_type = match parse_ue_cli_command(&cmd.command) {
             Ok(cmd_type) => cmd_type,

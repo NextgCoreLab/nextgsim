@@ -28,6 +28,10 @@ impl Task for SheClientTask {
         // config has an `eec:` block; a UE without the demo is unchanged.
         #[cfg(feature = "demo-d443a-edge-budget")]
         super::d443a::start(self._task_base.config.eec.as_ref());
+        // Demo D443B (#472): the EEC's Act 2 session, when that demo is
+        // active too and the `eec:` block has a `notify:` block.
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        super::d443b::start(self._task_base.config.eec.as_ref());
         loop {
             match rx.recv().await {
                 Some(TaskMessage::Message(msg)) => match msg {

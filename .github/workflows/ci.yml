@@ -632,13 +632,15 @@ jobs:
       # run them over loopback against a stub eesd over h2c. Demo
       # d443f-compute-upf (#476) adds the sidecar's `--load-file` export, and
       # demo d443b-eas-lifecycle (#472) its SIGUSR2 unload, tested on the
-      # built binary.
+      # built binary, and the UE EEC's Act 2 (subscription, receiver,
+      # re-rank) against the stub eesd.
       - name: cargo test (demo-d443a-edge-budget, demo-d443f-compute-upf, demo-d443b-eas-lifecycle)
         run: |
           cargo test -p nextgsim-she --features demo-d443a-edge-budget
           cargo test -p nextgsim-she --features demo-d443f-compute-upf
           cargo test -p nextgsim-she --features demo-d443b-eas-lifecycle
           cargo test -p nextgsim-ue --features demo-d443a-edge-budget
+          cargo test -p nextgsim-ue --features demo-d443b-eas-lifecycle
       - name: cargo test (6g end to end)
         run: cargo test -p nextgsim-integration-tests --features 6g
       # Demo d446a-agent-conflict (#483): the agent arbiter, its audit and the
@@ -683,6 +685,7 @@ jobs:
           cargo clippy -p nextgsim-she --no-deps --features demo-d443a-edge-budget --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443b-eas-lifecycle --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features demo-d443a-edge-budget --all-targets -- -D warnings
+          cargo clippy -p nextgsim-ue --features demo-d443b-eas-lifecycle --all-targets -- -D warnings
           cargo clippy -p nextgsim-integration-tests --features 6g --all-targets -- -D warnings
           cargo clippy -p nextgsim-integration-tests --features demo-d441d-predictive-ho --all-targets -- -D warnings
 

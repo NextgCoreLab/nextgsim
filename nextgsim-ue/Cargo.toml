@@ -46,6 +46,15 @@ demo-d443a-edge-budget = [
     "nextgsim-she",
     "nextgsim-she/demo-d443a-edge-budget",
 ]
+# Demo D443B (nextgsim#472): the EEC's Act 2. The EEC registration is kept,
+# the EEC subscribes to EAS availability changes with an h2c receiver
+# (`eec.notify`), and re-ranks on each notification; plus `nr-cli
+# she-lifecycle`. Needs D443A, whose EEC it extends. Demo-only, off by
+# default; also needs the `demo:` block. Not part of `6g`.
+demo-d443b-eas-lifecycle = [
+    "demo-d443a-edge-budget",
+    "nextgsim-she/demo-d443b-eas-lifecycle",
+]
 # The D445A revert arm `fl.leak_raw` (a training row appended to each update).
 # Off by default; a build without it refuses the knob.
 revert-hooks = ["demo-d445a-fl-t8", "nextgsim-fl/revert-hooks"]

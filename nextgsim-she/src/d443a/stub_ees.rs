@@ -1,6 +1,9 @@
 //! A stub eesd for the d443a tests: h2c, the EAS and EEC registration routes
 //! the sidecar and the EEC call, with eesd's statuses and `Location`s
-//! (`/eees-*/v1/registrations/<id>`), and a scripted EEC selection.
+//! (`/eees-*/v1/registrations/<id>`), and a scripted EEC selection. Also the
+//! discovery subscriptions and the EEC registration PUT of the d443b tests
+//! (`#[cfg(feature = "demo-d443b-eas-lifecycle")]` callers only), with
+//! eesd's 404 causes, and a sender of notifications as eesd's notifier.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -11,6 +14,10 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 use super::{EASREG_PATH, EECREG_PATH, VENDOR_MEMBER};
+
+/// The discovery subscriptions collection (eesd's; `d443b::notify` names it
+/// too, but this stub builds without that feature).
+const EASDISC_SUBS_PATH: &str = "/eees-easdiscovery/v1/subscriptions";
 
 /// A request the stub saw.
 #[derive(Debug, Clone)]
@@ -47,6 +54,10 @@ struct State {
     foreign_location: bool,
     /// As an NRF: answer a profile PUT with this heartBeatTimer (else 404).
     nrf_heartbeat: Option<u64>,
+    /// Discovery subscriptions, by subscriptionId.
+    subs: BTreeMap<String, Value>,
+    /// Answer a subscription POST with this status instead.
+    sub_reply: Option<u16>,
 }
 
 /// The stub.
@@ -70,6 +81,8 @@ impl StubEes {
             patch_fail: std::collections::VecDeque::new(),
             foreign_location: false,
             nrf_heartbeat: None,
+            subs: BTreeMap::new(),
+            sub_reply: None,
         }));
         let st = state.clone();
         tokio::spawn(async move {
@@ -167,12 +180,102 @@ impl StubEes {
         self.state.lock().unwrap().eec.len()
     }
 
-    /// Forget every registration (an eesd restart).
+    /// Forget every registration and subscription (an eesd restart).
     pub fn restart(&self) {
         let mut s = self.state.lock().unwrap();
         s.eas.clear();
         s.eec.clear();
+        s.subs.clear();
     }
+
+    /// The live discovery subscriptions.
+    #[allow(dead_code)] // d443b tests only
+    pub fn subs(&self) -> BTreeMap<String, Value> {
+        self.state.lock().unwrap().subs.clone()
+    }
+
+    /// Answer subscription POSTs with `status` (`None`: create).
+    #[allow(dead_code)] // d443b tests only
+    pub fn sub_reply(&self, status: Option<u16>) {
+        self.state.lock().unwrap().sub_reply = status;
+    }
+
+    /// Register an EAS as the sidecar would (for the d443b tests, which
+    /// need several).
+    #[allow(dead_code)] // d443b tests only
+    pub fn put_eas(&self, eas_prof: Value) {
+        let mut s = self.state.lock().unwrap();
+        s.next += 1;
+        let id = format!("eas-reg-{}", s.next);
+        s.eas.insert(
+            id.clone(),
+            json!({ "easProf": eas_prof, "registrationId": id }),
+        );
+    }
+
+    /// Remove the EAS `eas_id` (its deregistration).
+    #[allow(dead_code)] // d443b tests only
+    pub fn drop_eas(&self, eas_id: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .eas
+            .retain(|_, r| r["easProf"]["easId"] != json!(eas_id));
+    }
+}
+
+/// POST `body` to `dest` over h2c as eesd's notifier does, with
+/// `x-nextg-notify-seq: <seq>` when given; the status, or `None` when no
+/// answer came.
+#[allow(dead_code)] // d443b tests only
+pub async fn deliver(dest: &str, seq: Option<u64>, body: &[u8]) -> Option<u16> {
+    let uri: http::Uri = dest.parse().ok()?;
+    let authority = uri.authority()?.to_string();
+    let tcp = tokio::net::TcpStream::connect(&authority).await.ok()?;
+    let (mut h2, conn) = h2::client::handshake(tcp).await.ok()?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut req = http::Request::builder()
+        .method("POST")
+        .uri(dest)
+        .header(http::header::CONTENT_TYPE, "application/json");
+    if let Some(k) = seq {
+        req = req.header("x-nextg-notify-seq", k.to_string());
+    }
+    let (resp, mut send) = h2.send_request(req.body(()).unwrap(), false).ok()?;
+    send.send_data(Bytes::copy_from_slice(body), true).ok()?;
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp)
+        .await
+        .ok()?
+        .ok()?;
+    Some(resp.status().as_u16())
+}
+
+/// eesd's 404 problem body with `cause`.
+fn not_found(cause: &str) -> (StatusCode, Option<String>, Option<Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        None,
+        Some(json!({ "status": 404, "cause": cause })),
+    )
+}
+
+/// The `discoveredEas` of the scripted selection, as eesd writes it.
+fn discovered(s: &State, order: &[(String, u32)]) -> Vec<Value> {
+    order
+        .iter()
+        .filter_map(|(eas_id, ms)| {
+            let prof = s
+                .eas
+                .values()
+                .find(|r| r["easProf"]["easId"] == json!(eas_id))?;
+            Some(json!({
+                "eas": prof["easProf"],
+                VENDOR_MEMBER: { "achievableLatency": ms, "budgetSrc": "upf-n3+upf-n6" },
+            }))
+        })
+        .collect()
 }
 
 fn merge(target: &mut Value, patch: &Value) {
@@ -225,19 +328,7 @@ fn route(st: &Mutex<State>, seen: Seen) -> (StatusCode, Option<String>, Option<V
             match s.reply.clone() {
                 EecReply::Status(code) => (StatusCode::from_u16(code).unwrap(), None, None),
                 EecReply::Select(order) => {
-                    let discovered: Vec<Value> = order
-                        .iter()
-                        .filter_map(|(eas_id, ms)| {
-                            let prof = s
-                                .eas
-                                .values()
-                                .find(|r| r["easProf"]["easId"] == json!(eas_id))?;
-                            Some(json!({
-                                "eas": prof["easProf"],
-                                VENDOR_MEMBER: { "achievableLatency": ms, "budgetSrc": "upf-n3+upf-n6" },
-                            }))
-                        })
-                        .collect();
+                    let discovered = discovered(&s, &order);
                     s.next += 1;
                     let id = format!("eec-reg-{}", s.next);
                     let mut out = v.clone();
@@ -251,6 +342,57 @@ fn route(st: &Mutex<State>, seen: Seen) -> (StatusCode, Option<String>, Option<V
                         Some(format!("{EECREG_PATH}/{id}")),
                         Some(out),
                     )
+                }
+            }
+        }
+        "POST" if path == EASDISC_SUBS_PATH => {
+            if let Some(code) = s.sub_reply {
+                return (StatusCode::from_u16(code).unwrap(), None, None);
+            }
+            if v["eecId"].as_str().is_none() || v["easEventType"].as_str().is_none() {
+                return (StatusCode::BAD_REQUEST, None, None);
+            }
+            s.next += 1;
+            let id = format!("sub-{}", s.next);
+            let mut stored = v.clone();
+            stored["subscriptionId"] = json!(id);
+            s.subs.insert(id.clone(), stored.clone());
+            (
+                StatusCode::CREATED,
+                Some(format!("{EASDISC_SUBS_PATH}/{id}")),
+                Some(stored),
+            )
+        }
+        "PUT" if id_of(path, EASDISC_SUBS_PATH).is_some() => {
+            let id = id_of(path, EASDISC_SUBS_PATH).unwrap();
+            if !s.subs.contains_key(&id) {
+                return not_found("SUBSCRIPTION_NOT_FOUND");
+            }
+            let mut stored = v.clone();
+            stored["subscriptionId"] = json!(id);
+            s.subs.insert(id, stored.clone());
+            (StatusCode::OK, None, Some(stored))
+        }
+        // UpdateIndEECReg: matched again, as eesd does (a miss is 404
+        // RESOURCE_NOT_FOUND; a lost registration SUBSCRIPTION_NOT_FOUND).
+        "PUT" if id_of(path, EECREG_PATH).is_some() => {
+            let id = id_of(path, EECREG_PATH).unwrap();
+            if !s.eec.contains_key(&id) {
+                return not_found("SUBSCRIPTION_NOT_FOUND");
+            }
+            match s.reply.clone() {
+                EecReply::Status(404) => not_found("RESOURCE_NOT_FOUND"),
+                EecReply::Status(code) => (StatusCode::from_u16(code).unwrap(), None, None),
+                EecReply::Select(order) => {
+                    let discovered = discovered(&s, &order);
+                    if discovered.is_empty() {
+                        return not_found("RESOURCE_NOT_FOUND");
+                    }
+                    let mut out = v.clone();
+                    out["registrationId"] = json!(id);
+                    out["discoveredEas"] = json!(discovered);
+                    s.eec.insert(id, out.clone());
+                    (StatusCode::OK, None, Some(out))
                 }
             }
         }
@@ -296,7 +438,8 @@ fn route(st: &Mutex<State>, seen: Seen) -> (StatusCode, Option<String>, Option<V
         "DELETE" => {
             let gone = id_of(path, EASREG_PATH)
                 .and_then(|id| s.eas.remove(&id))
-                .or_else(|| id_of(path, EECREG_PATH).and_then(|id| s.eec.remove(&id)));
+                .or_else(|| id_of(path, EECREG_PATH).and_then(|id| s.eec.remove(&id)))
+                .or_else(|| id_of(path, EASDISC_SUBS_PATH).and_then(|id| s.subs.remove(&id)));
             match gone {
                 Some(_) => (StatusCode::NO_CONTENT, None, None),
                 None => (StatusCode::NOT_FOUND, None, None),
