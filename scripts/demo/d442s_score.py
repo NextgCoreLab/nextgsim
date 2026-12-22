@@ -297,7 +297,9 @@ def check_no_d442s(run, s, label, logs):
     isac-hints` line is the harness's own isac-hints read (the refusal
     check_isac_refused wants), not the demo. The harness reads isac-hints
     after the pings, which follow the relocation, so that line counts as the
-    read only at or after amfd's `relocated`; one before it fails."""
+    read only at or after amfd's `relocated`; one before it fails. This
+    compares amfd's clock with the gNB's, which holds because the stack runs
+    on one host (compose) or one node (k8s, the one-clock pod affinity)."""
     rel = a.first(run.amf, b.RELOCATED_RE)
     for name in logs:
         log = getattr(run, name.replace("gnb-", ""))
