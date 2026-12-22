@@ -25,10 +25,11 @@
 #                   FAIL, refused, the A3 chain.
 #   consent-off     `isac-consent D442S_CONSENT_UE off` on gnb-west once the UE is
 #                   up: unlinked, the A3 chain.
-#   senf-restart    senf restarted while the drone hovers, once its first life
-#                   confirmed a track; the hover is held D442S_SENF_HOLD_S
-#                   longer, and senf's second life must be ready within it
-#                   (d442s-gates.sh): its second start and confirmed track,
+#   senf-restart    senf restarted while the drone hovers, D442S_SENF_RUN_ON_S
+#                   after its first life confirmed a track; the hover is held
+#                   D442S_SENF_HOLD_S longer, and senf's second life must be
+#                   ready within it of the restart (d442s-gates.sh): its
+#                   second start and confirmed track,
 #                   gnb-west's SEN2 set up again, the AF subscribed again. Then
 #                   the drone moves: the second life's HINT is UNKNOWN and
 #                   refused, the A3 chain. A gate not met fails the run (1),
@@ -77,6 +78,9 @@
 #                       senf's second life after the restart (default 40)
 #   D442S_GATE1_S       senf-restart: the bound for senf's first confirmed track
 #                       after the UE's registration (default 60)
+#   D442S_SENF_RUN_ON_S senf-restart: senf's run after that track, before its
+#                       restart (default 15; the scorer associates each life's
+#                       track over 10 S-P epochs)
 #   D442S_SETTLE_S      seconds after the relocation, for a second HandoverRequired (10)
 #   D442S_CONSENT_UE    gnb-west's UE id for consent-off (default: from gnb-west's
 #                       first Initial UE line, either form)

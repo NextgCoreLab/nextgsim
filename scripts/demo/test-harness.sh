@@ -319,7 +319,7 @@ ok "d442s-arms.sh: consent-off's UE id from the first Initial UE line, either fo
 for path_ue in p1:ue.yaml:120 p2:ue-slow.yaml:140; do
     IFS=: read -r p ue run <<<"$path_ue"
     out="$(d442s senf-restart "$p" 2>&1)" || not_ok "d442s-check.sh senf-restart $p dry run: $out"
-    case "$out" in *"senf-restart: hover 70 s (held 40 s for senfd's second life), relocation awaited $run s"*) ;;
+    case "$out" in *"senf-restart: hover 70 s (held 40 s for senfd's second life), relocation awaited $run s from the UE's start, senf restarted 15 s after its first confirmed track"*) ;;
         *) not_ok "senf-restart $p: no 70 s hover or $run s run in: $out" ;; esac
     runs=("$work"/d442s-arms/d442s/senf-restart-"$p"/*/staged/config/demo-d442s/ue.yaml)
     staged="${runs[${#runs[@]}-1]}"
@@ -331,9 +331,21 @@ case "$out" in *"hover 42 s (held 12 s"*) ;; *) not_ok "D442S_SENF_HOLD_S=12 not
 runs=("$work"/d442s-arms/d442s/main-p1/*/staged/config/demo-d442s/ue.yaml)
 staged="${runs[${#runs[@]}-1]}"
 cmp -s "$repo/config/demo-d442s/ue.yaml" "$staged" || not_ok "main p1 staged a changed ue.yaml"
-rc=0; D442S_SENF_HOLD_S=4x d442s senf-restart p1 >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 2 ] || not_ok "D442S_SENF_HOLD_S=4x exited $rc, expected the usage error 2"
+for v in D442S_SENF_HOLD_S=4x D442S_SENF_RUN_ON_S=-1; do
+    rc=0; (export "${v?}"; d442s senf-restart p1) >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || not_ok "$v exited $rc, expected the usage error 2"
+done
 ok "d442s-check.sh senf-restart: the hover held D442S_SENF_HOLD_S (40) longer, start_after_secs alone; other arms unchanged"
+# senf-restart's run-on covers the scorer's truth association (#797): life 1
+# needs TRUTH_ASSOCIATION_M matched S-P epochs (d442a_score.py, at the AF's
+# 1 s period) between its confirmation and the restart, plus 2 s of slack.
+covers() { [ "$1" -ge $(( $2 + 2 )) ]; }
+assoc_m="$(sed -nE 's/^TRUTH_ASSOCIATION_M = ([0-9]+)$/\1/p' "$here/d442a_score.py")"
+run_on="$(sed -nE 's/^D442S_SENF_RUN_ON_S_DEFAULT=([0-9]+)$/\1/p' "$here/d442s-gates.sh")"
+[ -n "$assoc_m" ] && [ -n "$run_on" ] || not_ok "no TRUTH_ASSOCIATION_M in d442a_score.py ('$assoc_m') or D442S_SENF_RUN_ON_S_DEFAULT in d442s-gates.sh ('$run_on')"
+covers "$run_on" "$assoc_m" || not_ok "D442S_SENF_RUN_ON_S_DEFAULT $run_on < TRUTH_ASSOCIATION_M $assoc_m + 2: life 1 cannot associate its track"
+! covers $(( assoc_m + 1 )) "$assoc_m" || not_ok "control: a run-on of TRUTH_ASSOCIATION_M + 1 passed"
+ok "d442s-gates.sh: senf-restart's run-on ($run_on s) >= TRUTH_ASSOCIATION_M ($assoc_m) + 2 (control: M + 1 fails)"
 
 # senf-restart's event gates (d442s-gates.sh) on real lines of a k8s run
 # (2026-12-22, kubectl --timestamps, the gNB's ANSI colours) and their compose
@@ -465,13 +477,14 @@ d442s_fake() {
     rc=0
     env PATH="$work/fakebin-d442s:$PATH" FAKE_DOCKER_LOG="$work/fake-$name.docker" FAKE_STATE="$work/fake-$name.state" \
         NEXTGCORE_DIR="$work/core-d442s" NR_CLI=/bin/sh DEMO_SEED=17 DEMO_ARTEFACTS="$work/fake-$name" \
-        D442S_SETTLE_S=0 D442S_SENF_HOLD_S=3 D442S_GATE1_S=2 "$@" \
+        D442S_SETTLE_S=0 D442S_SENF_HOLD_S=3 D442S_GATE1_S=2 D442S_SENF_RUN_ON_S=1 "$@" \
         "$work/tree-d442s/scripts/demo/d442s-check.sh" senf-restart p1 >"$work/fake-$name.out" 2>&1 || rc=$?
 }
 d442s_fake met FAKE_LIFE2="start2 confirm2 west af motion"
 grep -q "second life ready" "$work/fake-met.out" || not_ok "senf-restart, every gate met (rc $rc): $(cat "$work/fake-met.out")"
-# The restart follows gate 1's read of senf's log and the count of gnb-west's
-# setups; the motion wait follows gate 2's reads of all three logs.
+# The restart follows gate 1's read of senf's log, the run-on (run.json: at
+# least D442S_SENF_RUN_ON_S after gate 1) and the count of gnb-west's setups;
+# the motion wait follows gate 2's reads of all three logs.
 seq_of() { sed -nE 's/.* (logs --no-color [a-z-]+|restart senf)$/\1/p' "$1" | tr '\n' '|'; }
 case "$(seq_of "$work/fake-met.docker")" in
     *"|logs --no-color senf|logs --no-color gnb-west|restart senf|logs --no-color senf|logs --no-color gnb-west|logs --no-color af|logs --no-color ue|logs --no-color ue|logs --no-color amf|"*) ;;
@@ -481,7 +494,8 @@ run_json="$(ls "$work"/fake-met/d442s/senf-restart-p1/*/run.json)"
 python3 -I - "$run_json" <<'PY' || not_ok "senf-restart run.json: $(cat "$run_json")"
 import json, sys
 f = json.load(open(sys.argv[1]))
-assert f["hold_s"] == 3 and f["ue_up_ms"] <= f["gate1_ms"] <= f["restart_ms"] <= f["gate2_ms"], f
+assert f["hold_s"] == 3 and f["run_on_s"] == 1, f
+assert f["ue_up_ms"] <= f["gate1_ms"] and f["gate1_ms"] + 1000 <= f["restart_ms"] <= f["gate2_ms"], f
 PY
 grep -qx '  start_after_secs: 33' "$(dirname "$run_json")/config/ue.yaml" || not_ok "senf-restart ran a UE without the held hover (33 s)"
 d442s_fake nores FAKE_LIFE2="start2 west motion"
@@ -500,7 +514,7 @@ d442s_fake noconfirm FAKE_LIFE2="start2 confirm2 west af motion" FAKE_NO_CONFIRM
 [ "$rc" -eq 1 ] && grep -q "not restarted, nothing confirmed within 2s" "$work/fake-noconfirm.out" \
     && ! grep -q ' restart senf' "$work/fake-noconfirm.docker" \
     || not_ok "senf-restart, no first-life track: exit $rc, or senf restarted: $(cat "$work/fake-noconfirm.out")"
-ok "d442s-check.sh senf-restart (fake docker): restarted after gate 1, motion after gate 2; a gate not met fails (1) by name, a failed restart is 3"
+ok "d442s-check.sh senf-restart (fake docker): restarted D442S_SENF_RUN_ON_S after gate 1, motion after gate 2; a gate not met fails (1) by name, a failed restart is 3"
 
 # --- D441D (#467): the episode scorer and the check's dry run ------------------
 python3 -I "$here/test_d441d_score.py" >"$work/d441d-score.out" 2>&1 \
