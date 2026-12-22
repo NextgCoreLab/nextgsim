@@ -12517,6 +12517,50 @@ mod tests {
         }
     }
 
+    /// **#602**: losing the cell the UE camps on (`ActiveCellLost`, not
+    /// `CellLost`) also forgets its broadcast, so its SIB1 is logged at INFO
+    /// again when the cell is heard again.
+    ///
+    /// REVERT-VERIFIED: without the forget on `ActiveCellLost`, this fails at
+    /// "heard again" (the test above only loses a cell the UE does not camp
+    /// on).
+    #[test]
+    fn losing_the_camped_cell_forgets_its_broadcast_602() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RrcTask::new(task_base);
+        let (_, sib1) = broadcast_si(0xABCD, 42, 262, 2, false);
+        let line = "SIB1 from cell 7: plmn=262-2, tac=Some(42), nci=0xabcd";
+
+        run_async(async {
+            task.handle_signal_changed(7, -60).await;
+            task.perform_cycle().await;
+            task.handle_downlink_rrc(7, RrcChannel::BcchDlSch, OctetString::from_slice(&sib1))
+                .await;
+            assert_eq!(
+                task.cell_selector.current_cell().map(|c| c.cell_id),
+                Some(7),
+                "precondition: the UE camps on cell 7, so its loss is ActiveCellLost"
+            );
+            task.handle_signal_changed(7, crate::rrc::cell_selection::CELL_LOST_THRESHOLD_DBM - 1)
+                .await;
+            assert!(
+                task.cell_selector.current_cell().is_none(),
+                "precondition: the camped cell was lost"
+            );
+            task.handle_signal_changed(7, -60).await;
+            task.handle_downlink_rrc(7, RrcChannel::BcchDlSch, OctetString::from_slice(&sib1))
+                .await;
+        });
+
+        let logged = &task.si_change_lines;
+        assert_eq!(
+            logged.iter().filter(|l| l.contains(line)).count(),
+            2,
+            "the SIB1 at INFO on first sight, and again when the camped cell is heard \
+             again after its loss: {logged:#?}"
+        );
+    }
+
     /// The broadcast MIB decides whether the cell is barred. The fabricated one
     /// always says "not barred", so only a real broadcast can produce a barred
     /// cell — which is why this asserts on `Barred` rather than on `has_mib`.
