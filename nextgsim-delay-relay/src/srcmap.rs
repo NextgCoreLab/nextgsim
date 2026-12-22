@@ -6,8 +6,9 @@
 //! flow's upstream socket to `127.<b2>.<b3>.<b4>` of the client's IPv4
 //! address instead: UE `10.45.0.2` reaches the EAS from `127.45.0.2`. On Linux
 //! every 127/8 address is local on `lo`, so binding one needs no privilege.
-//! The analysis maps it back only when the relay's route line says
-//! `src_map=loopback24` (team-lead, 2026-12-22).
+//! The mapping is opt-in and Linux-only (refused elsewhere), and the analysis
+//! maps an address back only when the relay's route line says
+//! `src_map=loopback24`, so an unmapped run is never misread.
 //!
 //! Two clients that differ only in their first octet would share a mapped
 //! address; the relay refuses the second while the first is active.

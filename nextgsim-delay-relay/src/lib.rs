@@ -3,8 +3,8 @@
 //!
 //! The demos emulated distance with `tc netem`, which needs NET_ADMIN and the
 //! node's `sch_netem` module. Neither is available on every platform, and the
-//! operator decided against node changes, so this relay adds the delay in
-//! userspace instead:
+//! demos make no node changes, so this relay adds the delay in userspace
+//! instead:
 //!
 //! - a route forwards UDP or TCP from a `listen` address to a `target`;
 //! - every packet (UDP) or chunk (TCP) is held for `delay` plus a uniform
