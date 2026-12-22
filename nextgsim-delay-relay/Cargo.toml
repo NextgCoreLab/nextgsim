@@ -1,0 +1,25 @@
+[package]
+name = "nextgsim-delay-relay"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "nr-delay-relay: a userspace UDP/TCP relay that adds a fixed delay plus jitter each way, for the edge demos where tc netem is not available (no capabilities needed)"
+
+# Demo tooling (nextgsim#472 P4, D443_NETEM=relay): built into the demo image by
+# nextgcore's demo overlays, never published (docker/release-images.json
+# `excluded`).
+[[bin]]
+name = "nr-delay-relay"
+path = "src/bin/nr_delay_relay.rs"
+
+[dependencies]
+clap = { workspace = true }
+libc = "0.2"
+rand = { workspace = true }
+socket2 = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true
