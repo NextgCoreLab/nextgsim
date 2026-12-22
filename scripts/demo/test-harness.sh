@@ -406,8 +406,12 @@ ok "d442s-gates.sh: senf-restart's gates on real k8s and compose lines; each mis
 # lists what the logs hold after the restart: start2 confirm2 west af, and
 # motion (the UE's from its second read after the restart, as when the hover
 # ends after gate 2) or early-motion (from its first).
-mkdir -p "$work/fakebin-d442s" "$work/core-d442s/docker/rust"
+# The run is a copy of the scripts and configs, so the scorer's imports leave no
+# __pycache__ in the tree (python3 -I ignores PYTHONDONTWRITEBYTECODE).
+mkdir -p "$work/fakebin-d442s" "$work/core-d442s/docker/rust" "$work/tree-d442s/scripts/demo" "$work/tree-d442s/config"
 for f in n2ho d442a d442s; do : > "$work/core-d442s/docker/rust/docker-compose.demo-$f.yml"; done
+cp "$here"/*.sh "$here"/*.py "$here"/*.compose.yml "$work/tree-d442s/scripts/demo/"
+cp -R "$repo/config/demo-d442a" "$repo/config/demo-d442s" "$work/tree-d442s/config/"
 cat > "$work/fakebin-d442s/docker" <<'FAKE'
 #!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
@@ -462,7 +466,7 @@ d442s_fake() {
     env PATH="$work/fakebin-d442s:$PATH" FAKE_DOCKER_LOG="$work/fake-$name.docker" FAKE_STATE="$work/fake-$name.state" \
         NEXTGCORE_DIR="$work/core-d442s" NR_CLI=/bin/sh DEMO_SEED=17 DEMO_ARTEFACTS="$work/fake-$name" \
         D442S_SETTLE_S=0 D442S_SENF_HOLD_S=3 D442S_GATE1_S=2 "$@" \
-        "$here/d442s-check.sh" senf-restart p1 >"$work/fake-$name.out" 2>&1 || rc=$?
+        "$work/tree-d442s/scripts/demo/d442s-check.sh" senf-restart p1 >"$work/fake-$name.out" 2>&1 || rc=$?
 }
 d442s_fake met FAKE_LIFE2="start2 confirm2 west af motion"
 grep -q "second life ready" "$work/fake-met.out" || not_ok "senf-restart, every gate met (rc $rc): $(cat "$work/fake-met.out")"
