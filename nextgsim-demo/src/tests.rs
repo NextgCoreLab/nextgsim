@@ -1,6 +1,3 @@
-use std::io::Write;
-use std::sync::{Arc, Mutex};
-
 use super::*;
 
 const CONGESTION: DemoSpec = DemoSpec {
@@ -37,47 +34,6 @@ demo:
     enabled: true
     mode: baseline
 ";
-
-/// A writer the test subscriber logs into, so a test can assert the exact lines.
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Capture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Capture {
-    fn lines(&self) -> Vec<String> {
-        String::from_utf8(self.0.lock().unwrap().clone())
-            .unwrap()
-            .lines()
-            .map(str::to_string)
-            .collect()
-    }
-}
-
-/// Run `f` with a thread-local subscriber capturing `LEVEL message` lines. The
-/// subscriber is scoped to this thread, so parallel tests do not see each
-/// other's lines.
-fn captured<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
-    let cap = Capture::default();
-    let writer = cap.clone();
-    let sub = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .without_time()
-        .with_target(false)
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let r = tracing::subscriber::with_default(sub, f);
-    (r, cap.lines())
-}
 
 // ---- schema and errors --------------------------------------------------
 
@@ -278,8 +234,13 @@ fn the_log_helper_prefixes_the_key() {
         prefix("d441a-congestion-loop"),
         "[demo:d441a-congestion-loop]"
     );
-    let ((), lines) = captured(|| demo_log!(info, "d441a-congestion-loop", "cap {}", 3));
-    assert_eq!(lines, vec![" INFO [demo:d441a-congestion-loop] cap 3"]);
+    // demo_log! logs demo_line's text, so the text is checked on demo_line
+    // rather than read back from the log (nextgsim#779).
+    assert_eq!(
+        demo_line("d441a-congestion-loop", format_args!("cap {}", 3)),
+        "[demo:d441a-congestion-loop] cap 3"
+    );
+    demo_log!(info, "d441a-congestion-loop", "cap {}", 3);
 }
 
 // ---- runtime switching (nr-cli) ----------------------------------------
@@ -292,7 +253,7 @@ fn set_switches_an_active_demo_applies_to_the_next_read_and_is_audited() {
         Some("baseline")
     );
     let (out, lines) =
-        captured(|| rt.handle_cli("d441a-congestion-loop set mode=closed-loop", "nr-cli"));
+        rt.handle_cli_audited("d441a-congestion-loop set mode=closed-loop", "nr-cli");
     assert_eq!(
         out.unwrap(),
         "demo=d441a-congestion-loop mode=closed-loop (was baseline; applies to the next decision)"
@@ -309,9 +270,9 @@ fn set_switches_an_active_demo_applies_to_the_next_read_and_is_audited() {
     assert_eq!(
         lines,
         vec![
-            " WARN [demo:d441a-congestion-loop] audit: mode baseline -> closed-loop from nr-cli; \
+            "[demo:d441a-congestion-loop] audit: mode baseline -> closed-loop from nr-cli; \
              applies to the next decision",
-            " WARN DEMO MODE ACTIVE: d441a-congestion-loop=closed-loop",
+            "DEMO MODE ACTIVE: d441a-congestion-loop=closed-loop",
         ]
     );
 }
@@ -319,7 +280,7 @@ fn set_switches_an_active_demo_applies_to_the_next_read_and_is_audited() {
 #[test]
 fn a_bogus_mode_is_rejected_audited_and_leaves_the_mode_unchanged() {
     let rt = runtime(ON);
-    let (out, lines) = captured(|| rt.handle_cli("d441a-congestion-loop set mode=bogus", "nr-cli"));
+    let (out, lines) = rt.handle_cli_audited("d441a-congestion-loop set mode=bogus", "nr-cli");
     assert_eq!(
         out,
         Err(DemoCliError::Config(DemoConfigError::UnknownMode {
@@ -335,7 +296,7 @@ fn a_bogus_mode_is_rejected_audited_and_leaves_the_mode_unchanged() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].starts_with(
-            " WARN [demo:d441a-congestion-loop] audit: rejected set mode=\"bogus\" from nr-cli: "
+            "[demo:d441a-congestion-loop] audit: rejected set mode=\"bogus\" from nr-cli: "
         ),
         "{lines:?}"
     );
@@ -345,17 +306,17 @@ fn a_bogus_mode_is_rejected_audited_and_leaves_the_mode_unchanged() {
 #[test]
 fn set_on_an_unknown_key_or_an_inactive_demo_is_rejected_and_audited() {
     let rt = runtime(ON);
-    let (out, lines) = captured(|| rt.handle_cli("no-such-demo set mode=baseline", "nr-cli"));
+    let (out, lines) = rt.handle_cli_audited("no-such-demo set mode=baseline", "nr-cli");
     assert!(matches!(
         out,
         Err(DemoCliError::Config(DemoConfigError::UnknownKey { .. }))
     ));
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].starts_with(" WARN [demo] audit: rejected set on demo \"no-such-demo\""));
+    assert!(lines[0].starts_with("[demo] audit: rejected set on demo \"no-such-demo\""));
 
     // edge-select is registered but the config did not enable it: `set` does not
     // enable a demo.
-    let (out, lines) = captured(|| rt.handle_cli("edge-select set mode=delay", "nr-cli"));
+    let (out, lines) = rt.handle_cli_audited("edge-select set mode=delay", "nr-cli");
     assert_eq!(
         out,
         Err(DemoCliError::NotActive {
@@ -373,8 +334,7 @@ fn set_on_an_unknown_key_or_an_inactive_demo_is_rejected_and_audited() {
 #[test]
 fn set_to_the_current_mode_is_audited_as_unchanged() {
     let rt = runtime(ON);
-    let (out, lines) =
-        captured(|| rt.handle_cli("d441a-congestion-loop set mode=baseline", "nr-cli"));
+    let (out, lines) = rt.handle_cli_audited("d441a-congestion-loop set mode=baseline", "nr-cli");
     assert_eq!(
         out.unwrap(),
         "demo=d441a-congestion-loop mode=baseline (unchanged)"
@@ -382,7 +342,7 @@ fn set_to_the_current_mode_is_audited_as_unchanged() {
     assert_eq!(
         lines,
         vec![
-            " WARN [demo:d441a-congestion-loop] audit: set mode=baseline from nr-cli: already \
+            "[demo:d441a-congestion-loop] audit: set mode=baseline from nr-cli: already \
               baseline, unchanged"
         ]
     );
@@ -502,7 +462,7 @@ demo:
 #[test]
 fn a_set_a_check_refuses_is_audited_and_leaves_every_mode() {
     let rt = runtime(BOTH_ON).with_check(compute_needs_closed_loop());
-    let (out, lines) = captured(|| rt.handle_cli("edge-select set mode=compute", "nr-cli"));
+    let (out, lines) = rt.handle_cli_audited("edge-select set mode=compute", "nr-cli");
     assert_eq!(
         out,
         Err(DemoCliError::Refused {
@@ -519,7 +479,7 @@ fn a_set_a_check_refuses_is_audited_and_leaves_every_mode() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].starts_with(
-            " WARN [demo:edge-select] audit: rejected set mode=\"compute\" from nr-cli: refused"
+            "[demo:edge-select] audit: rejected set mode=\"compute\" from nr-cli: refused"
         ),
         "{lines:?}"
     );
