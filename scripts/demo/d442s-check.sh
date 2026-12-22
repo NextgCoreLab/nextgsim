@@ -25,8 +25,14 @@
 #                   FAIL, refused, the A3 chain.
 #   consent-off     `isac-consent D442S_CONSENT_UE off` on gnb-west once the UE is
 #                   up: unlinked, the A3 chain.
-#   senf-restart    senf restarted 12 s before t_c: its new track's HINT is
-#                   UNKNOWN and refused, the A3 chain.
+#   senf-restart    senf restarted while the drone hovers, once its first life
+#                   confirmed a track; the hover is held D442S_SENF_HOLD_S
+#                   longer, and senf's second life must be ready within it
+#                   (d442s-gates.sh): its second start and confirmed track,
+#                   gnb-west's SEN2 set up again, the AF subscribed again. Then
+#                   the drone moves: the second life's HINT is UNKNOWN and
+#                   refused, the A3 chain. A gate not met fails the run (1),
+#                   naming each missing event.
 #   off-all         every demo off (senf off-kill, both gNBs demo.enabled false):
 #                   D442A's off checks, no D442S trace, the A3 chain.
 #   off-senf SHAPE  senf's D442S off (off, off-disabled, off-kill for key-absent,
@@ -65,10 +71,15 @@
 #   D442S_MIXED_TAG     the D442A-only gNB image tag for mixed (default d442a)
 #   NR_CLI              nr-cli to copy into a gNB (default binaries/nr-cli)
 #   D442S_SETUP_WAIT_S  wait for each SEN2 setup (default 120)
-#   D442S_RUN_S         the longest run from the UE's start (default 80 p1, 100 p2)
+#   D442S_RUN_S         the longest run from the UE's start (default 80 p1, 100 p2;
+#                       senf-restart adds D442S_SENF_HOLD_S)
+#   D442S_SENF_HOLD_S   senf-restart: the hover's extra seconds, and the bound for
+#                       senf's second life after the restart (default 40)
+#   D442S_GATE1_S       senf-restart: the bound for senf's first confirmed track
+#                       after the UE's registration (default 60)
 #   D442S_SETTLE_S      seconds after the relocation, for a second HandoverRequired (10)
 #   D442S_CONSENT_UE    gnb-west's UE id for consent-off (default: from gnb-west's
-#                       `forwarding to NGAP as Initial UE (ue_id=<n>)`)
+#                       first Initial UE line, either form)
 #   D442S_TRUTH_OFFSET_M  truth-offset's offset (default 15)
 #   D442S_KEEP=1        leave the stack running
 #   D442S_DRY_RUN=1     no docker: stage the arm's configs, check them, print the plan

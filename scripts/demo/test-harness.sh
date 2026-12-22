@@ -267,7 +267,7 @@ done
 ok "d442s-check.sh: a D442S arm without its path or shape, or with an extra word, is a usage error"
 # A drifted config (a second D442S key) fails staging, never runs unedited.
 mkdir -p "$work/d442s-drift/scripts/demo" "$work/d442s-drift/config"
-cp "$here"/d442s-check.sh "$here"/d442s-arms.sh "$here"/lib.sh "$work/d442s-drift/scripts/demo/"
+cp "$here"/d442s-check.sh "$here"/d442s-arms.sh "$here"/d442s-gates.sh "$here"/lib.sh "$work/d442s-drift/scripts/demo/"
 cp -R "$repo/config/demo-d442a" "$repo/config/demo-d442s" "$work/d442s-drift/config/"
 printf '  d442s-sense-to-connect:\n    enabled: true\n    mode: act\n' >> "$work/d442s-drift/config/demo-d442s/gnb-west.yaml"
 for arm in observe off-both; do
@@ -312,6 +312,191 @@ old_re='(forwarding to NGAP as Initial UE) \(ue_id=([0-9]+)\)'
 [ -z "$(initial_ue_re="$old_re" ue_id_of "$work/initial-ue.log")" ] \
     || not_ok "control: the raw-NAS-only expression read the RRCSetupComplete line"
 ok "d442s-arms.sh: consent-off's UE id from the first Initial UE line, either form (${n_fmt:-0} in nextgsim-gnb's source)"
+# senf-restart holds the drone's hover D442S_SENF_HOLD_S (40) longer: its staged
+# ue.yaml differs from the path's committed UE in start_after_secs alone, and
+# another arm's does not differ at all; the relocation's wait (D442S_RUN_S, 80
+# or 100) grows by the hold.
+for path_ue in p1:ue.yaml:120 p2:ue-slow.yaml:140; do
+    IFS=: read -r p ue run <<<"$path_ue"
+    out="$(d442s senf-restart "$p" 2>&1)" || not_ok "d442s-check.sh senf-restart $p dry run: $out"
+    case "$out" in *"senf-restart: hover 70 s (held 40 s for senfd's second life), relocation awaited $run s"*) ;;
+        *) not_ok "senf-restart $p: no 70 s hover or $run s run in: $out" ;; esac
+    runs=("$work"/d442s-arms/d442s/senf-restart-"$p"/*/staged/config/demo-d442s/ue.yaml)
+    staged="${runs[${#runs[@]}-1]}"
+    d="$( { diff "$repo/config/demo-d442s/$ue" "$staged" || true; } | grep -E '^[<>]' | tr '\n' '|')"
+    [ "$d" = "<   start_after_secs: 30|>   start_after_secs: 70|" ] || not_ok "senf-restart $p: staged ue.yaml differs by: $d"
+done
+out="$(D442S_SENF_HOLD_S=12 d442s senf-restart p1 2>&1)" || not_ok "senf-restart p1 with D442S_SENF_HOLD_S=12: $out"
+case "$out" in *"hover 42 s (held 12 s"*) ;; *) not_ok "D442S_SENF_HOLD_S=12 not staged: $out" ;; esac
+runs=("$work"/d442s-arms/d442s/main-p1/*/staged/config/demo-d442s/ue.yaml)
+staged="${runs[${#runs[@]}-1]}"
+cmp -s "$repo/config/demo-d442s/ue.yaml" "$staged" || not_ok "main p1 staged a changed ue.yaml"
+rc=0; D442S_SENF_HOLD_S=4x d442s senf-restart p1 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || not_ok "D442S_SENF_HOLD_S=4x exited $rc, expected the usage error 2"
+ok "d442s-check.sh senf-restart: the hover held D442S_SENF_HOLD_S (40) longer, start_after_secs alone; other arms unchanged"
+
+# senf-restart's event gates (d442s-gates.sh) on real lines of a k8s run
+# (2026-12-22, kubectl --timestamps, the gNB's ANSI colours) and their compose
+# form: every gate met, then each event taken away must be named, alone.
+# shellcheck source=scripts/demo/d442s-gates.sh
+. "$here/d442s-gates.sh"
+g="$work/gates"
+mkdir -p "$g"
+esc="$(printf '\033')"
+gates_fixture() {   # DIR FORM: kubectl or compose
+    local dir="$1" pre_senf="" pre_west="" pre_af=""
+    mkdir -p "$dir"
+    if [ "$2" = compose ]; then pre_senf='senf-1  | ' pre_west='gnb-west-1  | ' pre_af='af-1  | '; fi
+    {
+        echo "${pre_senf}2026-12-22T16:02:51.240855562Z [2026-12-22T16:02:51.240Z INFO  nextgcore_senfd] SENF started with no track state mode=Honest origin=set"
+        echo "${pre_senf}2026-12-22T16:05:52.742191378Z [2026-12-22T16:05:52.742Z INFO  nextgcore_senfd::tracking] track obj=1 confirmed (seneId west)"
+        echo "${pre_senf}2026-12-22T16:06:39.321088979Z [2026-12-22T16:06:39.321Z INFO  nextgcore_senfd] SENF started with no track state mode=Honest origin=set"
+        echo "${pre_senf}2026-12-22T16:06:54.622Z [2026-12-22T16:06:54.622Z INFO  nextgcore_senfd::tracking] track obj=1 confirmed (seneId west)"
+    } >"$dir/senf.log"
+    {
+        echo "${pre_west}2026-12-22T16:03:24.233836164Z ${esc}[2m2026-12-22T16:03:24.233798Z${esc}[0m ${esc}[33m WARN${esc}[0m ${esc}[2mnextgsim_gnb::sene${esc}[0m${esc}[2m:${esc}[0m SEN2 setup failed sene=west: the NRF refused the access token request"
+        echo "${pre_west}2026-12-22T16:05:46.184880632Z ${esc}[2m2026-12-22T16:05:46.184778Z${esc}[0m ${esc}[32m INFO${esc}[0m ${esc}[2mnextgsim_gnb::sene${esc}[0m${esc}[2m:${esc}[0m SEN2 setup sene=west state=IDLE period_ms=1000"
+        echo "${pre_west}2026-12-22T16:06:51.184357918Z ${esc}[2m2026-12-22T16:06:51.184329Z${esc}[0m ${esc}[32m INFO${esc}[0m ${esc}[2mnextgsim_gnb::sene${esc}[0m${esc}[2m:${esc}[0m SEN2 setup sene=west state=IDLE period_ms=1000"
+    } >"$dir/gnb-west.log"
+    {
+        echo "${pre_af}2026-12-22T16:05:51.707471573Z AF: SUBSCRIBED sub=72f5f74f154bde80 mode=periodic"
+        echo "${pre_af}2026-12-22T16:05:51.714275398Z AF: SUBSCRIBED sub=1d130b1a0310675b mode=event"
+        echo "${pre_af}2026-12-22T16:06:53.190886071Z AF: RESUBSCRIBING after SUBSCRIPTION_NOT_FOUND sub=72f5f74f154bde80 attempt=1/3"
+        echo "${pre_af}2026-12-22T16:06:53.197975664Z AF: SUBSCRIBED sub=ff24a531bb265431 mode=periodic"
+    } >"$dir/af.log"
+}
+gate2() { d442s_gate2_missing "$1/senf.log" "$1/gnb-west.log" "$1/af.log" "${2:-1}"; }
+# gate_names DIR [BEFORE]: the missing events, as a short word each.
+gate_names() {
+    gate2 "$@" | sed -E "s/^senfd's second start.*/start2/; s/^senfd's second-life.*/confirm2/; s/^gnb-west's.*/west/; s/^the AF's.*/af/" | tr '\n' ' '
+}
+for form in kubectl compose; do
+    gates_fixture "$g/$form" "$form"
+    [ -z "$(d442s_gate1_missing "$g/$form/senf.log")" ] || not_ok "gates ($form): gate 1 not met on a confirmed first-life track"
+    [ -z "$(gate_names "$g/$form")" ] || not_ok "gates ($form): gate 2 not met on the full run: $(gate2 "$g/$form")"
+    # One event taken away at a time: only it is named.
+    c="$g/$form-no-start2"; gates_fixture "$c" "$form"; sed -i.bak '3d' "$c/senf.log"
+    [ "$(gate_names "$c")" = "start2 confirm2 " ] || not_ok "gates ($form): no second start gave: $(gate_names "$c")"
+    c="$g/$form-no-confirm2"; gates_fixture "$c" "$form"; sed -i.bak '4d' "$c/senf.log"
+    [ "$(gate_names "$c")" = "confirm2 " ] || not_ok "gates ($form): a first-life confirmation counted for life 2: $(gate_names "$c")"
+    c="$g/$form-no-west2"; gates_fixture "$c" "$form"; sed -i.bak '3d' "$c/gnb-west.log"
+    [ "$(gate_names "$c")" = "west " ] || not_ok "gates ($form): one setup counted as the second: $(gate_names "$c")"
+    c="$g/$form-east"; gates_fixture "$c" "$form"; sed -i.bak '3s/sene=west/sene=east/' "$c/gnb-west.log"
+    [ "$(gate_names "$c")" = "west " ] || not_ok "gates ($form): sene=east counted as gnb-west's setup: $(gate_names "$c")"
+    c="$g/$form-no-resub"; gates_fixture "$c" "$form"; sed -i.bak '4d' "$c/af.log"
+    [ "$(gate_names "$c")" = "af " ] || not_ok "gates ($form): the AF's first subscriptions counted as its re-subscription: $(gate_names "$c")"
+    c="$g/$form-resub-only"; gates_fixture "$c" "$form"; sed -i.bak '3d' "$c/af.log"
+    [ "$(gate_names "$c")" = "af " ] || not_ok "gates ($form): a SUBSCRIBED with no RESUBSCRIBING before counted: $(gate_names "$c")"
+    c="$g/$form-life1"; gates_fixture "$c" "$form"; sed -i.bak '2,$d' "$c/senf.log"
+    [ -n "$(d442s_gate1_missing "$c/senf.log")" ] || not_ok "gates ($form): gate 1 met with no confirmed track"
+done
+[ "$(gate_names "$g/kubectl" 2)" = "west " ] || not_ok "gates: two setups before the restart, two after, counted as a new one"
+[ "$(gate_names "$g/absent")" = "start2 confirm2 west af " ] || not_ok "gates: no logs at all gave: $(gate_names "$g/absent")"
+case "$(d442s_gate1_missing "$g/absent/senf.log")" in "senfd's first-life track confirmation"*) ;; *) not_ok "gates: gate 1 on no log" ;; esac
+# The gNB's own format string, filled in, is what gate 2 counts.
+fmt="$(sed -nE 's/^ *"(SEN2 setup sene=\{\} state=\{\}[^"]*)",?$/\1/p' "$repo/nextgsim-gnb/src/sene/mod.rs" | head -1)"
+[ -n "$fmt" ] || not_ok "nextgsim-gnb/src/sene/mod.rs has no \"SEN2 setup sene={} state={}\" format string"
+line="$(printf '%s\n' "$fmt" | sed 's/{}/west/; s/{}/IDLE/; s/{}/1000/')"
+[ "$(printf '%s\n' "$line" | grep -cE "$D442S_GATE_WEST_SETUP_RE")" = 1 ] || not_ok "gate 2 does not count the gNB's own line: $line"
+ok "d442s-gates.sh: senf-restart's gates on real k8s and compose lines; each missing event named alone (gnb-west's format from its source)"
+# senf-restart's run against a fake docker whose logs follow the restart: senf
+# restarted only once its first life confirmed a track, the drone's motion
+# waited for after gate 2; a gate not met is a failed run (1) naming each
+# missing event, a failed `compose restart` a harness error (3). FAKE_LIFE2
+# lists what the logs hold after the restart: start2 confirm2 west af, and
+# motion (the UE's from its second read after the restart, as when the hover
+# ends after gate 2) or early-motion (from its first).
+mkdir -p "$work/fakebin-d442s" "$work/core-d442s/docker/rust"
+for f in n2ho d442a d442s; do : > "$work/core-d442s/docker/rust/docker-compose.demo-$f.yml"; done
+cat > "$work/fakebin-d442s/docker" <<'FAKE'
+#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$*" in
+    *" config --format json"*) echo '{"services":{"amf":{"image":"a"}}}'; exit 0 ;;
+    *" config --services"*) printf '%s\n' nrf amf senf af gnb-west gnb-east ue; exit 0 ;;
+    *" restart senf"*) : > "$FAKE_STATE/restarted"; exit "${FAKE_RESTART_RC:-0}" ;;
+    *" logs "*) ;;
+    *) exit 0 ;;
+esac
+for svc; do :; done
+after=0; [ -e "$FAKE_STATE/restarted" ] && after=1
+has() { [ "$after" = 1 ] && case " $FAKE_LIFE2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+p="$svc-1  | 2026-12-22T16:06:00.000000Z INFO"
+case "$svc" in
+    senf)
+        echo "$p nextgcore_senfd] SENF started with no track state mode=Honest origin=set"
+        [ -n "${FAKE_NO_CONFIRM1:-}" ] || echo "$p nextgcore_senfd::tracking] track obj=1 confirmed (seneId west)"
+        if has start2; then echo "$p nextgcore_senfd] SENF started with no track state mode=Honest origin=set"; fi
+        if has confirm2; then echo "$p nextgcore_senfd::tracking] track obj=1 confirmed (seneId west)"; fi ;;
+    gnb-west)
+        echo "$p nextgsim_gnb::sene: SEN2 setup sene=west state=IDLE period_ms=1000"
+        if has west; then echo "$p nextgsim_gnb::sene: SEN2 setup sene=west state=IDLE period_ms=1000"; fi ;;
+    gnb-east) echo "$p nextgsim_gnb::sene: SEN2 setup sene=east state=IDLE period_ms=1000" ;;
+    af)
+        echo "af-1  | AF: SUBSCRIBED sub=72f5f74f154bde80 mode=periodic"
+        echo "af-1  | AF: SUBSCRIBED sub=1d130b1a0310675b mode=event"
+        if has af; then
+            echo "af-1  | AF: RESUBSCRIBING after SUBSCRIPTION_NOT_FOUND sub=72f5f74f154bde80 attempt=1/3"
+            echo "af-1  | AF: SUBSCRIBED sub=ff24a531bb265431 mode=periodic"
+        fi ;;
+    ue)
+        echo "$p nextgsim_ue: [nas] UE imsi-001010000000001 is now ACTIVE"
+        n=0
+        if [ "$after" = 1 ]; then n=$(( $(cat "$FAKE_STATE/ue-reads" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_STATE/ue-reads"; fi
+        if has early-motion || { has motion && [ "$n" -ge 2 ]; }; then
+            echo "$p nextgsim_ue::rls::task: Simulated motion started: route from (0, 0, 30) at 73.0 s after start-up"
+        fi ;;
+    amf) if has motion; then echo "$p UE 1 relocated to target gNB"; fi ;;
+esac
+exit 0
+FAKE
+chmod +x "$work/fakebin-d442s/docker"
+# d442s_fake NAME [VAR=VALUE...]: one senf-restart p1 run; its rc in $rc, its
+# output in $work/fake-NAME.out, the fake's calls in $work/fake-NAME.docker.
+d442s_fake() {
+    local name="$1"
+    shift
+    rm -rf "$work/fake-$name.state"; mkdir -p "$work/fake-$name.state"
+    : > "$work/fake-$name.docker"
+    rc=0
+    env PATH="$work/fakebin-d442s:$PATH" FAKE_DOCKER_LOG="$work/fake-$name.docker" FAKE_STATE="$work/fake-$name.state" \
+        NEXTGCORE_DIR="$work/core-d442s" NR_CLI=/bin/sh DEMO_SEED=17 DEMO_ARTEFACTS="$work/fake-$name" \
+        D442S_SETTLE_S=0 D442S_SENF_HOLD_S=3 D442S_GATE1_S=2 "$@" \
+        "$here/d442s-check.sh" senf-restart p1 >"$work/fake-$name.out" 2>&1 || rc=$?
+}
+d442s_fake met FAKE_LIFE2="start2 confirm2 west af motion"
+grep -q "second life ready" "$work/fake-met.out" || not_ok "senf-restart, every gate met (rc $rc): $(cat "$work/fake-met.out")"
+# The restart follows gate 1's read of senf's log and the count of gnb-west's
+# setups; the motion wait follows gate 2's reads of all three logs.
+seq_of() { sed -nE 's/.* (logs --no-color [a-z-]+|restart senf)$/\1/p' "$1" | tr '\n' '|'; }
+case "$(seq_of "$work/fake-met.docker")" in
+    *"|logs --no-color senf|logs --no-color gnb-west|restart senf|logs --no-color senf|logs --no-color gnb-west|logs --no-color af|logs --no-color ue|logs --no-color ue|logs --no-color amf|"*) ;;
+    *) not_ok "senf-restart's reads and restart out of order: $(seq_of "$work/fake-met.docker")" ;;
+esac
+run_json="$(ls "$work"/fake-met/d442s/senf-restart-p1/*/run.json)"
+python3 -I - "$run_json" <<'PY' || not_ok "senf-restart run.json: $(cat "$run_json")"
+import json, sys
+f = json.load(open(sys.argv[1]))
+assert f["hold_s"] == 3 and f["ue_up_ms"] <= f["gate1_ms"] <= f["restart_ms"] <= f["gate2_ms"], f
+PY
+grep -qx '  start_after_secs: 33' "$(dirname "$run_json")/config/ue.yaml" || not_ok "senf-restart ran a UE without the held hover (33 s)"
+d442s_fake nores FAKE_LIFE2="start2 west motion"
+[ "$rc" -eq 1 ] || not_ok "senf-restart, no confirmation nor AF re-subscription in life 2: exit $rc, expected 1: $(cat "$work/fake-nores.out")"
+m="$(grep 'DEMO CHECK FAILED' "$work/fake-nores.out")"
+case "$m" in *"not ready within 3s of the restart; missing: senfd's second-life track confirmation "*"; the AF's re-subscription"*) ;;
+    *) not_ok "senf-restart gate 2's message: $m" ;; esac
+case "$m" in *"senfd's second start"*|*"gnb-west's SEN2"*) not_ok "senf-restart gate 2 named an event it saw: $m" ;; esac
+d442s_fake early FAKE_LIFE2="start2 confirm2 west af early-motion"
+[ "$rc" -eq 1 ] && grep -q "the drone moved before senfd's second life was ready" "$work/fake-early.out" \
+    || not_ok "senf-restart, the drone moving before gate 2: exit $rc: $(cat "$work/fake-early.out")"
+d442s_fake norestart FAKE_LIFE2="start2 confirm2 west af motion" FAKE_RESTART_RC=1
+[ "$rc" -eq 3 ] && grep -q "docker compose restart senf failed" "$work/fake-norestart.out" \
+    || not_ok "senf-restart, a failed compose restart: exit $rc, expected 3: $(cat "$work/fake-norestart.out")"
+d442s_fake noconfirm FAKE_LIFE2="start2 confirm2 west af motion" FAKE_NO_CONFIRM1=1
+[ "$rc" -eq 1 ] && grep -q "not restarted, nothing confirmed within 2s" "$work/fake-noconfirm.out" \
+    && ! grep -q ' restart senf' "$work/fake-noconfirm.docker" \
+    || not_ok "senf-restart, no first-life track: exit $rc, or senf restarted: $(cat "$work/fake-noconfirm.out")"
+ok "d442s-check.sh senf-restart (fake docker): restarted after gate 1, motion after gate 2; a gate not met fails (1) by name, a failed restart is 3"
 
 # --- D441D (#467): the episode scorer and the check's dry run ------------------
 python3 -I "$here/test_d441d_score.py" >"$work/d441d-score.out" 2>&1 \
