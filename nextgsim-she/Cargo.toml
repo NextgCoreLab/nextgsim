@@ -26,7 +26,9 @@ demo-d443f-compute-upf = ["demo-d443a-edge-budget"]
 # `nr-she-eas` deregisters from the EES on SIGUSR2 and exits 0 when
 # `demo.d443b-eas-lifecycle` is enabled (`d443b` module). Needs D443A, whose
 # sidecar it is; without the feature or the block SIGUSR2 keeps its default.
-demo-d443b-eas-lifecycle = ["demo-d443a-edge-budget"]
+# Also `--load-in`, `--kpi-log-s` and `bind_address` (P1b); libc for the
+# load file's O_NOFOLLOW | O_NONBLOCK open.
+demo-d443b-eas-lifecycle = ["demo-d443a-edge-budget", "dep:libc"]
 
 [[bin]]
 name = "nr-she-eas"
@@ -54,6 +56,7 @@ async-trait = { workspace = true }
 nextgsim-ai = { workspace = true }
 nextgsim-common = { workspace = true }
 nextgsim-demo = { workspace = true, optional = true }
+libc = { version = "0.2", optional = true }
 nextgsim-sbi-client = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }

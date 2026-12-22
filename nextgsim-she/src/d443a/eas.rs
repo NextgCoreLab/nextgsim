@@ -4,6 +4,7 @@
 //! ```yaml
 //! eas_id: eas-local
 //! address: 10.60.0.11        # the dn (or pod) address; default 127.0.0.1; never published
+//! bind_address: 127.0.0.1    # D443B only: bind here, advertise `address` (a relay in front)
 //! max_resp_time_ms: 10       # svcKpi.maxRespTime
 //! avl_comp: 50               # svcKpi.avlComp
 //! ees:
@@ -41,10 +42,17 @@ use super::{ees_scope, EASREG_PATH, KEY, SCOPE_EASREGISTRATION};
 pub struct EasConfig {
     /// `easProf.easId`.
     pub eas_id: String,
-    /// The address the reflector and the job listener bind, and the EAS's
-    /// `endPt`. Default loopback: set it to the `dn` (or pod) address.
+    /// The EAS's `endPt`, and the address the reflector and the job listener
+    /// bind unless `bind_address` is set. Default loopback: set it to the `dn`
+    /// (or pod) address.
     #[serde(default = "default_address")]
     pub address: IpAddr,
+    /// Demo D443B (nextgsim#472): the address the reflector and the job
+    /// listener bind when it is not `address`, which stays the `endPt`. A relay
+    /// owns `address` and forwards here (e.g. `127.0.0.1`). `nr-she-eas` refuses
+    /// it unless D443B is enabled. Default: `address`.
+    #[serde(default)]
+    pub bind_address: Option<IpAddr>,
     /// The STAMP Session-Reflector port. Keep it outside the host's ephemeral
     /// range (`net.ipv4.ip_local_port_range`): upfd's Session-Sender uses an
     /// ephemeral port, and a reflector on one could be mistaken for a sender.
@@ -121,6 +129,11 @@ impl EasConfig {
                     .into(),
             );
         }
+        if self.bind_address.is_some_and(|a| a.is_unspecified()) {
+            return Err(
+                "bind_address must be one address the relay forwards to, not a wildcard".into(),
+            );
+        }
         if !self.ees.api_root.starts_with("http://") {
             return Err("ees.api_root must be http://host:port (h2c)".into());
         }
@@ -138,12 +151,17 @@ impl EasConfig {
         }
     }
 
+    /// The address the listeners bind: `bind_address`, else `address`.
+    pub fn listen_ip(&self) -> IpAddr {
+        self.bind_address.unwrap_or(self.address)
+    }
+
     pub fn stamp_addr(&self) -> SocketAddr {
-        SocketAddr::new(self.address, self.stamp_port)
+        SocketAddr::new(self.listen_ip(), self.stamp_port)
     }
 
     pub fn job_addr(&self) -> SocketAddr {
-        SocketAddr::new(self.address, self.job_port)
+        SocketAddr::new(self.listen_ip(), self.job_port)
     }
 }
 

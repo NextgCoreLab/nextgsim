@@ -45,6 +45,7 @@
 mod act2_tests;
 pub mod notify;
 pub mod session;
+pub mod sidecar;
 pub mod state;
 
 /// The demo key (nextgsim#458 convention); eesd and the UE use the same.

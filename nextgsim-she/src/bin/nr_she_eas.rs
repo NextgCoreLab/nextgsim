@@ -9,6 +9,8 @@
 //! nr-she-eas -c eas.yaml --load 5 --load-file /run/d443f/eas-load [--refresh-s 5]
 //!                                                      # D443F: export the load to the co-located upfd
 //! kill -USR2 <pid>                                     # D443B: unload (deregister, exit 0)
+//! nr-she-eas -c eas.yaml --load-in /run/d443b/load [--kpi-log-s 5]
+//!                                                      # D443B: on SIGUSR1, the load in the file
 //! ```
 //!
 //! The sidecar is demo-only: it refuses to start unless the demo is enabled,
@@ -28,6 +30,14 @@
 //! deregisters from the EES and exits 0, or 1 if the deregistration got no
 //! answer; see `nextgsim_she::d443b`. Otherwise no SIGUSR2 handler is
 //! installed and the signal keeps its default action.
+//!
+//! Also under D443B (P1b, `nextgsim_she::d443b::sidecar`): `--load-in`, read
+//! on every SIGUSR1, so the load can rise and fall again; the periodic
+//! `EAS-KPI eas= avlComp= reqRate=` line, every `--kpi-log-s` (default 5 s);
+//! and the config's `bind_address`, which the listeners bind while `address`
+//! stays the advertised endPt (a relay in front). All three are refused
+//! unless `demo.d443b-eas-lifecycle` is enabled, and in a build without the
+//! feature.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -36,6 +46,7 @@ use std::time::Duration;
 
 use nextgsim_demo::{demo_log, DemoRegistry, DemoRuntime, DemoSpec};
 use nextgsim_she::d443a::eas::{Check, EasConfig, Registrar};
+use nextgsim_she::d443a::job::JobStats;
 use nextgsim_she::d443a::{ees_client, job, stamp, KEY, MODES};
 use tokio::net::UdpSocket;
 use tokio::signal::unix::{signal, Signal, SignalKind};
@@ -82,10 +93,13 @@ struct Args {
     no_kpi_patch: bool,
     load_file: Option<String>,
     refresh_s: Option<u64>,
+    load_in: Option<String>,
+    kpi_log_s: Option<u64>,
 }
 
 const USAGE: &str = "usage: nr-she-eas -c <eas.yaml> [--load <avlComp> [--load-after <s>] \
-                     [--no-kpi-patch]] [--load-file <path> [--refresh-s <s>]]";
+                     [--no-kpi-patch]] [--load-file <path> [--refresh-s <s>]] \
+                     [--load-in <path>] [--kpi-log-s <s>]";
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
@@ -95,6 +109,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         no_kpi_patch: false,
         load_file: None,
         refresh_s: None,
+        load_in: None,
+        kpi_log_s: None,
     };
     let mut config = None;
     let mut it = args.iter().skip(1);
@@ -124,8 +140,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 let v = value()?;
                 a.refresh_s = Some(v.parse().map_err(|_| format!("--refresh-s {v}: seconds"))?);
             }
+            "--load-in" => a.load_in = Some(value()?),
+            "--kpi-log-s" => {
+                let v = value()?;
+                a.kpi_log_s = Some(v.parse().map_err(|_| format!("--kpi-log-s {v}: seconds"))?);
+            }
             _ => return Err(USAGE.to_string()),
         }
+    }
+    if a.load_in.is_some() && (a.load.is_some() || a.load_after_s.is_some() || a.no_kpi_patch) {
+        return Err(format!(
+            "--load-in replaces --load, --load-after and --no-kpi-patch; {USAGE}"
+        ));
     }
     if a.load.is_none() && (a.load_after_s.is_some() || a.no_kpi_patch) {
         return Err(format!(
@@ -204,6 +230,83 @@ fn load_export(args: &Args, _runtime: &DemoRuntime) -> Result<Option<Export>, St
     Ok(None)
 }
 
+/// D443B's `--load-in` file (P1b).
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+type LoadIn = nextgsim_she::d443b::sidecar::LoadIn;
+/// No `--load-in` in a build without D443B.
+#[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+type LoadIn = std::convert::Infallible;
+
+/// D443B's sidecar knobs: the `--load-in` file, if any, and the period of
+/// the KPI line.
+type Lifecycle = (Option<LoadIn>, Duration);
+
+/// The first D443B knob that is set: `--load-in`, `--kpi-log-s` or the
+/// config's `bind_address`.
+fn d443b_knob(args: &Args, config: &EasConfig) -> Option<&'static str> {
+    if args.load_in.is_some() {
+        Some("--load-in")
+    } else if args.kpi_log_s.is_some() {
+        Some("--kpi-log-s")
+    } else if config.bind_address.is_some() {
+        Some("bind_address")
+    } else {
+        None
+    }
+}
+
+/// Check D443B's knobs against the demo gate: each is refused unless D443B
+/// is enabled. Enabled, the KPI line runs (default period) and `--load-in`'s
+/// directory must exist.
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+fn lifecycle(
+    args: &Args,
+    config: &EasConfig,
+    runtime: &DemoRuntime,
+) -> Result<Option<Lifecycle>, String> {
+    use nextgsim_she::d443b::{self, sidecar};
+    if runtime.mode(d443b::KEY).is_none() {
+        return match d443b_knob(args, config) {
+            Some(knob) => Err(format!(
+                "{knob} runs only with demo {k} enabled (demo.enabled and demo.{k}.enabled)",
+                k = d443b::KEY
+            )),
+            None => Ok(None),
+        };
+    }
+    let load_in = args.load_in.as_deref().map(LoadIn::new).transpose()?;
+    Ok(Some((load_in, sidecar::kpi_period(args.kpi_log_s)?)))
+}
+
+/// D443B's knobs in a build without D443B are refused, not ignored.
+#[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+fn lifecycle(
+    args: &Args,
+    config: &EasConfig,
+    _runtime: &DemoRuntime,
+) -> Result<Option<Lifecycle>, String> {
+    match d443b_knob(args, config) {
+        Some(knob) => Err(format!(
+            "{knob} needs nr-she-eas built with feature demo-d443b-eas-lifecycle"
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Log D443B's KPI line every `period`.
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+fn spawn_kpi_log(eas_id: &str, avl: &Arc<AtomicU32>, stats: &Arc<JobStats>, period: Duration) {
+    tokio::spawn(nextgsim_she::d443b::sidecar::log_kpi(
+        eas_id.to_string(),
+        avl.clone(),
+        stats.clone(),
+        period,
+    ));
+}
+
+#[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+fn spawn_kpi_log(_eas_id: &str, _avl: &Arc<AtomicU32>, _stats: &Arc<JobStats>, _period: Duration) {}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -228,6 +331,7 @@ async fn run() -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let (config, runtime, mode) = prepare(&text).map_err(|e| format!("{path}: {e}"))?;
     let export = load_export(&args, &runtime).map_err(|e| format!("{path}: {e}"))?;
+    let lifecycle = lifecycle(&args, &config, &runtime).map_err(|e| format!("{path}: {e}"))?;
     let runtime = nextgsim_demo::install(runtime).map_err(|e| format!("{path}: {e}"))?;
 
     let reflector = bind_when_available(config.stamp_addr()).await?;
@@ -243,12 +347,20 @@ async fn run() -> Result<(), String> {
     );
     tokio::spawn(stamp::run(reflector, Arc::default()));
     let avl = Arc::new(AtomicU32::new(config.avl_comp));
+    let stats = Arc::new(JobStats::default());
     tokio::spawn(job::serve(
         jobs,
         config.eas_id.clone(),
         avl.clone(),
-        Arc::default(),
+        stats.clone(),
     ));
+    let load_in = match lifecycle {
+        Some((load_in, period)) => {
+            spawn_kpi_log(&config.eas_id, &avl, &stats, period);
+            load_in
+        }
+        None => None,
+    };
     let load_changed = Arc::new(Notify::new());
     #[cfg(feature = "demo-d443f-compute-upf")]
     if let Some((file, refresh)) = export {
@@ -299,7 +411,9 @@ async fn run() -> Result<(), String> {
                 }
             }
             _ = usr1.recv() => {
-                if let Some(l) = load_pending.take() {
+                if let Some(l) = &load_in {
+                    load_from(&mut reg, &avl, &load_changed, l).await;
+                } else if let Some(l) = load_pending.take() {
                     apply_load(&mut reg, &avl, &load_changed, l, args.no_kpi_patch).await;
                 } else {
                     demo_log!(info, KEY, "SIGUSR1: no --load pending");
@@ -418,6 +532,35 @@ async fn apply_load(
             reg.ad().eas_id
         );
     }
+}
+
+/// D443B's load act from `--load-in`: the file's load, applied as `--load`'s
+/// is; the same load again is logged `(unchanged)` and the EES is not told;
+/// a file that cannot be used is a WARN naming the reason, never its
+/// contents, and the load stays.
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+async fn load_from(reg: &mut Registrar, avl: &AtomicU32, load_changed: &Notify, file: &LoadIn) {
+    use nextgsim_she::d443b;
+    match file.read() {
+        Ok(load) if load == avl.load(Ordering::Relaxed) => demo_log!(
+            info,
+            d443b::KEY,
+            "LOAD eas={} avlComp {load} -> {load} (unchanged)",
+            reg.ad().eas_id
+        ),
+        Ok(load) => apply_load(reg, avl, load_changed, load, false).await,
+        Err(why) => demo_log!(
+            warn,
+            d443b::KEY,
+            "LOAD eas={} --load-in: {why}; load unchanged",
+            reg.ad().eas_id
+        ),
+    }
+}
+
+#[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+async fn load_from(_reg: &mut Registrar, _avl: &AtomicU32, _changed: &Notify, file: &LoadIn) {
+    match *file {}
 }
 
 /// Set the EAS's compute to `load` and wake the load export, if any, to
@@ -731,6 +874,8 @@ mod tests {
                 no_kpi_patch: true,
                 load_file: None,
                 refresh_s: None,
+                load_in: None,
+                kpi_log_s: None,
             }
         );
         assert!(parse_args(&argv("-c e.yaml --no-kpi-patch")).is_err());
@@ -738,5 +883,137 @@ mod tests {
         assert!(parse_args(&argv("-c e.yaml --load 0")).is_err());
         assert!(parse_args(&argv("--load 3")).is_err());
         assert_eq!(parse_args(&argv("-c e.yaml")).unwrap().load, None);
+    }
+
+    /// `--load-in` and `--kpi-log-s` parse; `--load-in` replaces the one-shot
+    /// `--load` and its knobs rather than mix with them.
+    #[test]
+    fn the_d443b_knobs_parse_and_load_in_replaces_load_472() {
+        let a = parse_args(&argv("-c e.yaml --load-in /run/d443b/load --kpi-log-s 2")).unwrap();
+        assert_eq!(a.load_in.as_deref(), Some("/run/d443b/load"));
+        assert_eq!(a.kpi_log_s, Some(2));
+        assert_eq!(a.load, None);
+        for bad in [
+            "-c e.yaml --load-in f --load 5",
+            "-c e.yaml --load-in f --load 5 --load-after 3",
+            "-c e.yaml --load-in f --load 5 --no-kpi-patch",
+        ] {
+            let err = parse_args(&argv(bad)).expect_err(bad);
+            assert!(err.starts_with("--load-in replaces --load"), "{bad}: {err}");
+        }
+        assert!(parse_args(&argv("-c e.yaml --kpi-log-s x")).is_err());
+        assert!(parse_args(&argv("-c e.yaml --load-in")).is_err());
+        let a = parse_args(&argv("-c e.yaml --load-in f --load-file g")).unwrap();
+        assert_eq!(
+            (a.load_in.as_deref(), a.load_file.as_deref()),
+            (Some("f"), Some("g"))
+        );
+    }
+
+    /// `bind_address` is what the listeners bind; `address` stays the
+    /// advertised endPt. A wildcard is refused for it too.
+    #[test]
+    fn bind_address_is_bound_and_address_stays_the_endpt_472() {
+        let (c, _, _) = prepare(&format!(
+            "address: 10.60.0.11\nbind_address: 127.0.0.1\nstamp_port: 8620\n{ON}"
+        ))
+        .unwrap();
+        assert_eq!(c.stamp_addr(), "127.0.0.1:8620".parse().unwrap());
+        assert_eq!(c.job_addr(), "127.0.0.1:9471".parse().unwrap());
+        assert_eq!(c.ad().ip, "10.60.0.11".parse::<std::net::IpAddr>().unwrap());
+        let (c, _, _) = prepare(&format!("address: 10.60.0.11\n{ON}")).unwrap();
+        assert_eq!(c.job_addr(), "10.60.0.11:9471".parse().unwrap());
+        for wild in ["0.0.0.0", "\"::\""] {
+            let err = prepare(&format!("bind_address: {wild}\n{ON}")).expect_err(wild);
+            assert!(
+                err.contains("bind_address") && err.contains("wildcard"),
+                "{err}"
+            );
+        }
+    }
+
+    /// The three D443B knobs, one at a time, as (args, config).
+    fn d443b_knobs(base: &str) -> Vec<(&'static str, Args, String)> {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        vec![
+            (
+                "--load-in",
+                parse_args(&argv(&format!("-c e.yaml --load-in {dir}/eas-load-472"))).unwrap(),
+                base.to_string(),
+            ),
+            (
+                "--kpi-log-s",
+                parse_args(&argv("-c e.yaml --kpi-log-s 2")).unwrap(),
+                base.to_string(),
+            ),
+            (
+                "bind_address",
+                parse_args(&argv("-c e.yaml")).unwrap(),
+                format!("bind_address: 127.0.0.1\n{base}"),
+            ),
+        ]
+    }
+
+    /// Each D443B knob is refused unless D443B is enabled; enabled, the KPI
+    /// line runs (default 5 s), `--load-in` needs its directory and
+    /// `--kpi-log-s` is bounded.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    #[test]
+    fn the_d443b_knobs_are_refused_unless_the_demo_is_enabled_472() {
+        for base in [ON.to_string(), with_d443b(false, "lifecycle")] {
+            for (knob, args, text) in d443b_knobs(&base) {
+                let (c, runtime, _) = prepare(&text).unwrap();
+                let err = lifecycle(&args, &c, &runtime).expect_err(knob);
+                assert_eq!(
+                    err,
+                    format!(
+                        "{knob} runs only with demo d443b-eas-lifecycle enabled \
+                         (demo.enabled and demo.d443b-eas-lifecycle.enabled)"
+                    )
+                );
+            }
+            let (c, runtime, _) = prepare(&base).unwrap();
+            let none = parse_args(&argv("-c e.yaml")).unwrap();
+            assert!(lifecycle(&none, &c, &runtime).unwrap().is_none());
+        }
+        for mode in nextgsim_she::d443b::MODES {
+            for (knob, args, text) in d443b_knobs(&with_d443b(true, mode)) {
+                let (c, runtime, _) = prepare(&text).unwrap();
+                let (load_in, period) = lifecycle(&args, &c, &runtime).unwrap().expect(knob);
+                assert_eq!(load_in.is_some(), knob == "--load-in", "{knob}");
+                let want = if knob == "--kpi-log-s" { 2 } else { 5 };
+                assert_eq!(period, Duration::from_secs(want), "{knob}");
+            }
+        }
+        let (c, runtime, _) = prepare(&with_d443b(true, "lifecycle")).unwrap();
+        let none = parse_args(&argv("-c e.yaml")).unwrap();
+        let (load_in, period) = lifecycle(&none, &c, &runtime).unwrap().expect("on");
+        assert!(load_in.is_none());
+        assert_eq!(period, Duration::from_secs(5));
+        let slow = parse_args(&argv("-c e.yaml --kpi-log-s 61")).unwrap();
+        assert!(lifecycle(&slow, &c, &runtime)
+            .unwrap_err()
+            .contains("--kpi-log-s 61"));
+        let nodir = parse_args(&argv("-c e.yaml --load-in /nonexistent-472/load")).unwrap();
+        assert!(lifecycle(&nodir, &c, &runtime)
+            .unwrap_err()
+            .contains("does not exist"));
+    }
+
+    /// A build without D443B refuses each knob rather than ignore it.
+    #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+    #[test]
+    fn the_d443b_knobs_need_the_d443b_build_472() {
+        for (knob, args, text) in d443b_knobs(ON) {
+            let (c, runtime, _) = prepare(&text).unwrap();
+            let err = lifecycle(&args, &c, &runtime).expect_err(knob);
+            assert_eq!(
+                err,
+                format!("{knob} needs nr-she-eas built with feature demo-d443b-eas-lifecycle")
+            );
+        }
+        let (c, runtime, _) = prepare(ON).unwrap();
+        let none = parse_args(&argv("-c e.yaml")).unwrap();
+        assert!(lifecycle(&none, &c, &runtime).unwrap().is_none());
     }
 }

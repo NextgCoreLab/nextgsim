@@ -2040,6 +2040,7 @@ dependencies = [
  "bytes",
  "h2",
  "http",
+ "libc",
  "nextgsim-ai",
  "nextgsim-common",
  "nextgsim-demo",
