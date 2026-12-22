@@ -417,7 +417,8 @@ ok "d442s-gates.sh: senf-restart's gates on real k8s and compose lines; each mis
 # missing event, a failed `compose restart` a harness error (3). FAKE_LIFE2
 # lists what the logs hold after the restart: start2 confirm2 west af, and
 # motion (the UE's from its second read after the restart, as when the hover
-# ends after gate 2) or early-motion (from its first).
+# ends after gate 2) or early-motion (from its first); FAKE_MOTION, the UE's
+# motion with no restart (the other arms).
 # The run is a copy of the scripts and configs, so the scorer's imports leave no
 # __pycache__ in the tree (python3 -I ignores PYTHONDONTWRITEBYTECODE).
 mkdir -p "$work/fakebin-d442s" "$work/core-d442s/docker/rust" "$work/tree-d442s/scripts/demo" "$work/tree-d442s/config"
@@ -459,7 +460,7 @@ case "$svc" in
         echo "$p nextgsim_ue: [nas] UE imsi-001010000000001 is now ACTIVE"
         n=0
         if [ "$after" = 1 ]; then n=$(( $(cat "$FAKE_STATE/ue-reads" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_STATE/ue-reads"; fi
-        if has early-motion || { has motion && [ "$n" -ge 2 ]; }; then
+        if [ -n "${FAKE_MOTION:-}" ] || has early-motion || { has motion && [ "$n" -ge 2 ]; }; then
             echo "$p nextgsim_ue::rls::task: Simulated motion started: route from (0, 0, 30) at 73.0 s after start-up"
         fi ;;
     amf) if has motion; then echo "$p UE 1 relocated to target gNB"; fi ;;
@@ -469,16 +470,22 @@ FAKE
 chmod +x "$work/fakebin-d442s/docker"
 # d442s_fake NAME [VAR=VALUE...]: one senf-restart p1 run; its rc in $rc, its
 # output in $work/fake-NAME.out, the fake's calls in $work/fake-NAME.docker.
+# d442s_fake_arm NAME ARM [VAR=VALUE...]: the same for another arm.
 d442s_fake() {
     local name="$1"
     shift
+    d442s_fake_arm "$name" senf-restart "$@"
+}
+d442s_fake_arm() {
+    local name="$1" arm="$2"
+    shift 2
     rm -rf "$work/fake-$name.state"; mkdir -p "$work/fake-$name.state"
     : > "$work/fake-$name.docker"
     rc=0
     env PATH="$work/fakebin-d442s:$PATH" FAKE_DOCKER_LOG="$work/fake-$name.docker" FAKE_STATE="$work/fake-$name.state" \
         NEXTGCORE_DIR="$work/core-d442s" NR_CLI=/bin/sh DEMO_SEED=17 DEMO_ARTEFACTS="$work/fake-$name" \
         D442S_SETTLE_S=0 D442S_SENF_HOLD_S=3 D442S_GATE1_S=2 D442S_SENF_RUN_ON_S=1 "$@" \
-        "$work/tree-d442s/scripts/demo/d442s-check.sh" senf-restart p1 >"$work/fake-$name.out" 2>&1 || rc=$?
+        "$work/tree-d442s/scripts/demo/d442s-check.sh" "$arm" p1 >"$work/fake-$name.out" 2>&1 || rc=$?
 }
 d442s_fake met FAKE_LIFE2="start2 confirm2 west af motion"
 grep -q "second life ready" "$work/fake-met.out" || not_ok "senf-restart, every gate met (rc $rc): $(cat "$work/fake-met.out")"
@@ -515,6 +522,15 @@ d442s_fake noconfirm FAKE_LIFE2="start2 confirm2 west af motion" FAKE_NO_CONFIRM
     && ! grep -q ' restart senf' "$work/fake-noconfirm.docker" \
     || not_ok "senf-restart, no first-life track: exit $rc, or senf restarted: $(cat "$work/fake-noconfirm.out")"
 ok "d442s-check.sh senf-restart (fake docker): restarted D442S_SENF_RUN_ON_S after gate 1, motion after gate 2; a gate not met fails (1) by name, a failed restart is 3"
+# consent-off with no UE id to revoke (gnb-west logged no Initial UE line, and
+# D442S_CONSENT_UE is unset): the run cannot be scored, a harness error (3),
+# and nr-cli is never asked to revoke anything.
+d442s_fake_arm noue consent-off FAKE_LIFE2="" FAKE_MOTION=1
+[ "$rc" -eq 3 ] && grep -q "no Initial UE line to read the UE id from" "$work/fake-noue.out" \
+    && [ -z "$(find "$work/fake-noue" -name consent-off.txt)" ] \
+    && ! grep -q 'isac-consent' "$work/fake-noue.docker" \
+    || not_ok "consent-off, no Initial UE line: exit $rc, expected 3: $(cat "$work/fake-noue.out")"
+ok "d442s-check.sh consent-off (fake docker): no Initial UE line for the UE id is a harness error (3)"
 
 # --- D441D (#467): the episode scorer and the check's dry run ------------------
 python3 -I "$here/test_d441d_score.py" >"$work/d441d-score.out" 2>&1 \
