@@ -20,10 +20,61 @@ fn a_token_is_128_random_bits_registered_under_its_label() {
     assert!(tokens.contains(&b));
 }
 
+/// A token with no 3-character run that a label, address or seq could
+/// also contain.
+const TOKEN: &str = "abcdefabcdefabcdefabcdefabcdefab";
+
+/// Every run of 3 or more characters of `TOKEN` found in `text`.
+fn token_slices_in(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for len in 3..=TOKEN.len() {
+        for start in 0..=TOKEN.len() - len {
+            let slice = &TOKEN[start..start + len];
+            if text.contains(slice) {
+                found.push(slice.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn callback_on_token() -> Callback {
+    let mut headers = HeaderMap::new();
+    headers.insert(NOTIFY_SEQ_HEADER, "42".parse().unwrap());
+    Callback {
+        token: TOKEN.to_string(),
+        label: "sub-9".to_string(),
+        peer: "10.0.0.9:7777".parse().unwrap(),
+        headers,
+        body: Bytes::from_static(b"{}"),
+    }
+}
+
 #[test]
-fn a_token_is_logged_as_its_first_four_characters() {
-    assert_eq!(redact("0123456789abcdef"), "0123…");
-    assert_eq!(redact("ab"), "ab…");
+fn no_log_line_carries_any_part_of_the_token() {
+    let cb = callback_on_token();
+    for outcome in [
+        "accepted",
+        "answered 413",
+        "answered 400",
+        "refused: not a notification",
+    ] {
+        let line = notification_line("[test] notify", &cb, outcome);
+        assert!(
+            line.contains("sub-9") && line.contains("seq=42") && line.contains(outcome),
+            "{line}"
+        );
+        assert_eq!(token_slices_in(&line), Vec::<String>::new(), "{line}");
+    }
+}
+
+#[test]
+fn debug_output_carries_no_part_of_a_token() {
+    let cb = callback_on_token();
+    assert_eq!(token_slices_in(&format!("{cb:?}")), Vec::<String>::new());
+    let tokens = Tokens::default();
+    tokens.insert(TOKEN, "sub-9");
+    assert_eq!(format!("{tokens:?}"), "Tokens { count: 1 }");
 }
 
 #[test]

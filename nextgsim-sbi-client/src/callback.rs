@@ -37,11 +37,13 @@
 //!
 //! # Logs
 //!
-//! Every line starts with [`ListenerConfig::log_label`]. A token is never
-//! logged whole ([`redact`]). An accepted notification is logged at INFO
-//! with `seq=<k>` from the [`NOTIFY_SEQ_HEADER`] header, or `seq=-` without
-//! it: the value links a delivery to the sender's own log line and is never
-//! used for ordering.
+//! Every line starts with [`ListenerConfig::log_label`]. No part of a token
+//! is ever logged: a token is a capability, and a notification is named by
+//! the label its token was registered with. [`Tokens`] and [`Callback`]
+//! print no token in their `Debug` either. An accepted notification is
+//! logged at INFO with `seq=<k>` from the [`NOTIFY_SEQ_HEADER`] header, or
+//! `seq=-` without it: the value links a delivery to the sender's own log
+//! line (with its `subId`) and is never used for ordering.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -126,17 +128,20 @@ impl ListenerConfig {
     }
 }
 
-/// A token as it may be logged: its first four characters, then `…`.
-pub fn redact(token: &str) -> String {
-    let head: String = token.chars().take(4).collect();
-    format!("{head}…")
-}
-
 /// The tokens this consumer minted, each with a label for its logs (e.g. the
 /// subscription it belongs to). Shared with the listener, so an unknown token
-/// is answered 404 without reaching the consumer's state.
-#[derive(Debug, Clone, Default)]
+/// is answered 404 without reaching the consumer's state. Its `Debug` shows
+/// only how many tokens it holds.
+#[derive(Clone, Default)]
 pub struct Tokens(Arc<Mutex<HashMap<String, String>>>);
+
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens")
+            .field("count", &lock(&self.0).len())
+            .finish()
+    }
+}
 
 impl Tokens {
     /// A fresh token for `label`, registered: 128 OS-random bits, hex.
@@ -272,8 +277,10 @@ fn canonical(ip: IpAddr) -> IpAddr {
 }
 
 /// One notification that passed the source, path, method and size checks,
-/// as the caller's `accept` closure sees it.
-#[derive(Debug, Clone)]
+/// as the caller's `accept` closure sees it. Its `Debug` leaves the token
+/// out; an `accept` refusal reason must not quote it either, since the
+/// listener logs that reason.
+#[derive(Clone)]
 pub struct Callback {
     /// The token from the path.
     pub token: String,
@@ -285,6 +292,17 @@ pub struct Callback {
     pub headers: HeaderMap,
     /// The body.
     pub body: Bytes,
+}
+
+impl std::fmt::Debug for Callback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Callback")
+            .field("label", &self.label)
+            .field("peer", &self.peer)
+            .field("headers", &self.headers)
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Callback {
@@ -779,51 +797,46 @@ where
         Ok(t) => t,
         Err(s) => return s,
     };
-    let body = match read_body(&mut body, cfg.max_body, cfg.body_timeout).await {
-        Ok(b) => b,
-        Err(s) => {
-            tracing::warn!(
-                "{} notification on {} from {peer} {}: answered {}",
-                cfg.log_label,
-                redact(&token),
-                seq_field(&parts.headers),
-                s.as_u16()
-            );
-            return s;
-        }
-    };
-    let cb = Callback {
+    let mut cb = Callback {
         label: shared.tokens.label(&token).unwrap_or_default(),
         token,
         peer,
         headers: parts.headers,
-        body,
+        body: Bytes::new(),
+    };
+    cb.body = match read_body(&mut body, cfg.max_body, cfg.body_timeout).await {
+        Ok(b) => b,
+        Err(s) => {
+            let outcome = format!("answered {}", s.as_u16());
+            tracing::warn!("{}", notification_line(&cfg.log_label, &cb, &outcome));
+            return s;
+        }
     };
     match (shared.accept)(&cb) {
         Err(why) => {
-            tracing::warn!(
-                "{} notification on {} ({}) from {peer} {} refused: {why}",
-                cfg.log_label,
-                redact(&cb.token),
-                cb.label,
-                cb.seq_field()
-            );
+            let outcome = format!("refused: {why}");
+            tracing::warn!("{}", notification_line(&cfg.log_label, &cb, &outcome));
             StatusCode::BAD_REQUEST
         }
         Ok(v) => {
             if shared.tx.send(v).await.is_err() {
                 return StatusCode::SERVICE_UNAVAILABLE;
             }
-            tracing::info!(
-                "{} notification on {} ({}) from {peer} {} accepted",
-                cfg.log_label,
-                redact(&cb.token),
-                cb.label,
-                cb.seq_field()
-            );
+            tracing::info!("{}", notification_line(&cfg.log_label, &cb, "accepted"));
             StatusCode::NO_CONTENT
         }
     }
+}
+
+/// The line logged about a notification on a known token: the token's
+/// label, the sender, `seq` and `outcome`. Never any part of the token.
+fn notification_line(log_label: &str, cb: &Callback, outcome: &str) -> String {
+    format!(
+        "{log_label} notification for {} from {} {} {outcome}",
+        cb.label,
+        cb.peer,
+        cb.seq_field()
+    )
 }
 
 /// The token of an acceptable request, or the status refusing it.

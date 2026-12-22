@@ -148,7 +148,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `ListenerConfig`, and an `accept` closure whose values go to the caller's channel. An unlisted
   source is 403 before the path is read, an unknown token 404, another method 405, an oversize body
   413, a refused one 400, never a redirect. An accepted notification is logged with `seq=<k>` from
-  eesd's `x-nextg-notify-seq` header, or `seq=-`. D445A keeps its own listener. Part of #472
+  eesd's `x-nextg-notify-seq` header, or `seq=-`, and named by its token's label: no part of a
+  token is ever logged. D445A keeps its own listener. Part of #472
 
 ### Changed
 - The gNB's agent-demo audit, which `nr-cli <gnb> agent-audit [--json]` shows, now keeps its newest
