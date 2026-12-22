@@ -11,6 +11,9 @@
 # HINT and the handover it hints fall in that life. Each gate reads one
 # process's own log, in file order: no clock is compared across processes.
 #   gate 1, before the restart: senfd confirmed a track in its first life;
+#     senfd then runs on D442S_SENF_RUN_ON_S (15) before the restart, so the
+#     scorer can associate that life's track with the truth (10 matched S-P
+#     epochs, TRUTH_ASSOCIATION_M, at a 1 s period);
 #   gate 2, before the motion: senfd started again, confirmed a track in its
 #     second life, gnb-west set SEN2 up again, and the AF subscribed again
 #     after `AF: RESUBSCRIBING` (senfd keeps Nsenf subscriptions in memory).
@@ -18,6 +21,7 @@
 
 # shellcheck disable=SC2034  # read by the sourcing scripts
 D442S_SENF_HOLD_S_DEFAULT=40
+D442S_SENF_RUN_ON_S_DEFAULT=15
 D442S_GATE_START_RE='SENF started with no track state'
 D442S_GATE_CONFIRMED_RE='track obj=[0-9]+ confirmed'
 D442S_GATE_WEST_SETUP_RE='SEN2 setup sene=west state='

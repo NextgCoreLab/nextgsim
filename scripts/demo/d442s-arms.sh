@@ -39,8 +39,10 @@ if [ "$path" = p1 ]; then run_s="${D442S_RUN_S:-80}" restart_s=33; else run_s="$
 # restart (d442s-gates.sh). The relocation's wait grows by it.
 hold_s="${D442S_SENF_HOLD_S:-$D442S_SENF_HOLD_S_DEFAULT}"
 gate1_s="${D442S_GATE1_S:-60}"
-for v in "$setup_wait" "$settle_s" "${consent_ue:-0}" "$run_s" "$hold_s" "$gate1_s"; do
-    case "$v" in '' | *[!0-9]*) echo "D442S_SETUP_WAIT_S, D442S_SETTLE_S, D442S_CONSENT_UE, D442S_RUN_S, D442S_SENF_HOLD_S and D442S_GATE1_S must be decimal integers, got '$v'" >&2; exit 2 ;; esac
+# senf-restart: how long senfd runs on after gate 1 before its restart.
+run_on_s="${D442S_SENF_RUN_ON_S:-$D442S_SENF_RUN_ON_S_DEFAULT}"
+for v in "$setup_wait" "$settle_s" "${consent_ue:-0}" "$run_s" "$hold_s" "$gate1_s" "$run_on_s"; do
+    case "$v" in '' | *[!0-9]*) echo "D442S_SETUP_WAIT_S, D442S_SETTLE_S, D442S_CONSENT_UE, D442S_RUN_S, D442S_SENF_HOLD_S, D442S_GATE1_S and D442S_SENF_RUN_ON_S must be decimal integers, got '$v'" >&2; exit 2 ;; esac
 done
 if [ "$arm" = senf-restart ]; then run_s=$((run_s + hold_s)); fi
 case "$truth_offset" in '' | *[!0-9.]*) echo "D442S_TRUTH_OFFSET_M must be a number of metres, got '$truth_offset'" >&2; exit 2 ;; esac
@@ -165,7 +167,7 @@ if [ "$dry" = 1 ]; then
         ue_what="$ue_what with start_after_secs $((route_start_s + hold_s))"
         sed -E "s|$route_start_re|  start_after_secs: $((route_start_s + hold_s))|" "$ue_want" > "$d/ue-want.yaml"
         ue_want="$d/ue-want.yaml"
-        demo_info "senf-restart: hover $((route_start_s + hold_s)) s (held ${hold_s} s for senfd's second life), relocation awaited ${run_s} s from the UE's start"
+        demo_info "senf-restart: hover $((route_start_s + hold_s)) s (held ${hold_s} s for senfd's second life), relocation awaited ${run_s} s from the UE's start, senf restarted ${run_on_s} s after its first confirmed track"
     fi
     cmp -s "$ue_want" "$d/config/demo-d442s/ue.yaml" \
         || demo_fail "the staged ue.yaml is not $ue_what"
@@ -291,14 +293,17 @@ case "$arm" in
         cli gnb-west "$DEMO_ARTEFACTS/consent-off.txt" isac-consent "$consent_ue" off
         demo_wait_log gnb-west "\\[demo:$key\\] isac-consent UE $consent_ue off \\(from " 20 ;;
     senf-restart)
-        # Gate 1: senfd's first life has a confirmed track; restart it then,
-        # while the drone hovers.
+        # Gate 1: senfd's first life has a confirmed track; it runs on
+        # run_on_s (the scorer's truth association needs that life's epochs),
+        # then is restarted, while the drone hovers.
         deadline=$(( $(date +%s) + gate1_s ))
         until demo_logs senf "$DEMO_ARTEFACTS/senf.log"; missing="$(d442s_gate1_missing "$DEMO_ARTEFACTS/senf.log")"; [ -z "$missing" ]; do
             if [ "$(date +%s)" -ge "$deadline" ]; then demo_fail "senf-restart: not restarted, nothing confirmed within ${gate1_s}s of the UE's registration; missing: $missing" || true; exit 1; fi
             sleep 1
         done
         gate1_ms="$(now_ms)"
+        demo_info "senf-restart: senfd confirmed a track; restarting it in ${run_on_s} s"
+        sleep "$run_on_s"
         demo_logs gnb-west "$DEMO_ARTEFACTS/gnb-west.log"
         west_before="$(d442s_gate_count "$DEMO_ARTEFACTS/gnb-west.log" "$D442S_GATE_WEST_SETUP_RE")"
         restart_ms="$(now_ms)"
@@ -342,7 +347,7 @@ scrape_metrics
 capture
 python3 -I -c '
 import json, os, sys
-arm, path, seed, ue_up, switch, consent, consent_ue, restart, offset, hold, gate1, gate2, out = sys.argv[1:14]
+arm, path, seed, ue_up, switch, consent, consent_ue, restart, offset, hold, run_on, gate1, gate2, out = sys.argv[1:15]
 facts = {"arm": arm, "path": path, "variant": "compose", "seed": int(seed), "ue_up_ms": int(ue_up),
          "cpus": os.cpu_count(), "loadavg": " ".join("%.2f" % x for x in os.getloadavg())}
 for k, v in (("switch_ms", switch), ("consent_off_ms", consent), ("restart_ms", restart),
@@ -355,8 +360,9 @@ if offset:
     facts["truth_offset_m"] = float(offset)
 if restart:
     facts["hold_s"] = int(hold)
+    facts["run_on_s"] = int(run_on)
 json.dump(facts, open(out, "w"))' "$arm" "$path" "$DEMO_SEED" "$ue_up_ms" "$switch_ms" "$consent_off_ms" \
-    "$consent_ue" "$restart_ms" "$D442S_AF_TRUTH_OFFSET_M" "$hold_s" "$gate1_ms" "$gate2_ms" "$DEMO_ARTEFACTS/run.json"
+    "$consent_ue" "$restart_ms" "$D442S_AF_TRUTH_OFFSET_M" "$hold_s" "$run_on_s" "$gate1_ms" "$gate2_ms" "$DEMO_ARTEFACTS/run.json"
 
 rc=0
 python3 -I "$score_py" "${score_args[@]}" || rc=$?
