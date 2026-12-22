@@ -165,6 +165,8 @@ SENF_VALIDATION = re.compile(r"SENF validation[ -]")
 # nextgcore #2520: `SENF started with no track state mode=<m> origin=<set|none>`,
 # once at every start.
 NO_TRACK_STATE = re.compile(r"SENF started with no track state")
+# The same line's tracking mode (#2520): one per senfd life.
+START_MODE = re.compile(r"SENF started with no track state mode=(\w+)")
 GNB_SETUP = re.compile(r"SEN2 setup sene=(\S+) state=(\S+)")
 GNB_SETUP_FAILED = re.compile(r"SEN2 setup failed sene=(\S+): (.*)")
 GNB_ACTIVATE = re.compile(r"SEN2 ACTIVATE received sene=(\S+)")
@@ -1096,7 +1098,7 @@ def median(xs):
 # ---- the arms ------------------------------------------------------------------
 
 TRACKING_ARMS = ("story", "biased", "overconfident", "runtime-switch", "per-sene", "static-selection",
-                 "hold", "one-of-one", "no-assistance", "senf-restart", "east-restart")
+                 "hold", "one-of-one", "no-assistance", "senf-restart", "east-restart", "mode-switch")
 ARMS = TRACKING_ARMS + ("off", "unlisted")
 
 
@@ -1123,6 +1125,40 @@ def check_senf_restart(run, s, label="senf-restart"):
     carry the same objectId in both: the truth association runs on each
     life's reports apart, never on the run as a whole, and an id is shown as
     <id>@life<n>."""
+    got = senf_lives(run, s, label)
+    if got is None:
+        return None
+    second, lives = got
+    found = []
+    for life, (name, reps) in enumerate((("before", lives[0]), ("after", lives[1]))):
+        _, assoc, _, _ = associate(run, reports=reps)
+        tag = f"@life{life + 1}"
+        shown = assoc[0] + tag if assoc else "-"
+        if not s.check(len(assoc) == 1, f"{label}: one truth-associated objectId {name} the restart (obj={shown})",
+                       f"{label}: objectIds associated with truth {name} the restart: {len(assoc)}"):
+            found.append(None)
+            continue
+        oid = assoc[0]
+        ok = confirmed_in_life(run, oid, second, life)
+        s.check(ok, f"{label}: obj={oid}{tag} confirmed {name} the restart",
+                f"{label}: the truth-associated obj={oid}{tag} was not confirmed {name} the second start")
+        found.append(oid if ok else None)
+    s.facts["associated_by_life"] = [f"{oid}@life{n}" if oid else None for n, oid in enumerate(found, 1)]
+    return found[1]
+
+
+def confirmed_in_life(run, oid, second, life):
+    """Whether senf.log confirms obj=oid in that life: before the second start
+    (life 0) or from it on (life 1)."""
+    conf = first(run.senf, re.compile(r"track obj=" + re.escape(oid) + r" confirmed"), second if life else None)
+    return conf is not None and (conf[0] >= second if life else conf[0] < second)
+
+
+def senf_lives(run, s, label):
+    """senfd's two lives (senf-restart, mode-switch): the second start line,
+    the AF's re-subscription, and each life's S-P reports. Returns
+    (second start ms, (life-1 reports, life-2 reports)), or None without a
+    second start."""
     starts = [ms for ms, _ in every(run.senf, NO_TRACK_STATE)]
     if not s.check(len(starts) >= 2, f"{label}: started with no track state in each life ({len(starts)})",
                    f"{label}: {len(starts)} 'SENF started with no track state' line(s), one per life expected (2)"):
@@ -1141,23 +1177,42 @@ def check_senf_restart(run, s, label="senf-restart"):
     s.facts["sp_notifies_after_restart"] = len(lives[1])
     s.check(bool(lives[1]), f"{label}: S-P notifies resumed after the restart ({len(lives[1])})",
             f"{label}: no S-P notify under the re-subscription")
-    found = []
-    for life, (name, reps) in enumerate((("before", lives[0]), ("after", lives[1]))):
+    return second, lives
+
+
+def check_mode_switch(run, s, label="mode-switch"):
+    """senfd switched from honest to per-sene mid-flight: its config's mode
+    edited and its pod replaced (the config is a subPath mount, so a
+    restarted container would read the old file). Two lives, as senf-restart
+    reads them (senf_lives): the first starts `mode=Honest` and tracks the
+    drone under one truth-associated objectId, confirmed before the second
+    start; the second starts `mode=PerSene`, with the run's one PerSene
+    Tracking WARN, and tracks it under two (one track per SenE), each
+    confirmed after the second start. Each life is associated on its own
+    reports: senfd numbers its objects from 1 in every life."""
+    got = senf_lives(run, s, label)
+    if got is None:
+        return
+    second, lives = got
+    modes = [m.group(1) for _, m in every(run.senf, START_MODE)][:2]
+    s.facts["start_modes"] = modes
+    s.check(modes == ["Honest", "PerSene"], f"{label}: senf started Honest, then PerSene",
+            f"{label}: senf's start modes {modes}, expected ['Honest', 'PerSene']")
+    warns = [m.group(1) for _, m in every(run.senf, TRACKING_MODE)]
+    s.check(warns == ["PerSene"], f"{label}: senf's PerSene Tracking WARN, once",
+            f"{label}: senf tracking mode WARNs {warns or 'none'}, expected ['PerSene']")
+    shown = []
+    for life, (name, want, reps) in enumerate((("before", 1, lives[0]), ("after", 2, lives[1]))):
         _, assoc, _, _ = associate(run, reports=reps)
-        tag = f"@life{life + 1}"
-        shown = assoc[0] + tag if assoc else "-"
-        if not s.check(len(assoc) == 1, f"{label}: one truth-associated objectId {name} the restart (obj={shown})",
-                       f"{label}: objectIds associated with truth {name} the restart: {len(assoc)}"):
-            found.append(None)
+        shown.append([f"{oid}@life{life + 1}" for oid in assoc])
+        if not s.check(len(assoc) == want,
+                       f"{label}: {want} truth-associated objectId(s) {name} the switch ({', '.join(shown[-1])})",
+                       f"{label}: objectIds associated with truth {name} the switch: {len(assoc)}, expected {want}"):
             continue
-        oid = assoc[0]
-        conf = first(run.senf, re.compile(r"track obj=" + re.escape(oid) + r" confirmed"), second if life else None)
-        ok = conf is not None and (conf[0] >= second if life else conf[0] < second)
-        s.check(ok, f"{label}: obj={oid}{tag} confirmed {name} the restart",
-                f"{label}: the truth-associated obj={oid}{tag} was not confirmed {name} the second start")
-        found.append(oid if ok else None)
-    s.facts["associated_by_life"] = [f"{oid}@life{n}" if oid else None for n, oid in enumerate(found, 1)]
-    return found[1]
+        late = [oid for oid in assoc if not confirmed_in_life(run, oid, second, life)]
+        s.check(not late, f"{label}: each confirmed {name} the second start",
+                f"{label}: obj={', '.join(late)}@life{life + 1} not confirmed {name} the second start")
+    s.facts["associated_by_life"] = shown
 
 
 def check_off(run, s, off_side, associated):
@@ -1248,6 +1303,10 @@ def score(arm, d, off_side=None):
     check_echo(run, s, "west")
     check_privacy(run, s)
 
+    if arm == "mode-switch":
+        # Its own mode checks, per life: check_tracking_mode is one mode a run.
+        check_mode_switch(run, s)
+        return finish(s, d, run)
     check_tracking_mode(run, s, {"per-sene": "PerSene", "hold": "Hold",
                                  "one-of-one": "OneOfOne"}.get(arm))
     if arm == "per-sene":

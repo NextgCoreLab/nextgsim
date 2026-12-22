@@ -131,6 +131,9 @@ class Capture:
         self.notifies_until = None
         self.notifies_resume = None
         self.resume_oid = OID
+        # mode-switch's per-sene second life: from notifies_resume on, a
+        # second object on the drone under this id (one track per SenE).
+        self.resume_twin = None
         self.no_echo = False
         self.no_capture = False
         # The validation-epoch lines: (k -> dict of overrides), and k to drop.
@@ -249,6 +252,8 @@ class Capture:
             resumed = stopped and self.notifies_resume is not None and t + 30 >= self.notifies_resume
             if resumed:
                 objs = [dict(o, objectId=self.resume_oid) if o["objectId"] == OID else o for o in objs]
+                if self.resume_twin is not None:
+                    objs += [dict(o, objectId=self.resume_twin) for o in objs if o["objectId"] == self.resume_oid]
             if not stopped or resumed:
                 self.notifies.append({"kind": "report", "role": "periodic", "sub": SP_RESUB if resumed else "sp-1",
                                       "correlationId": "c", "status": 204,
@@ -706,7 +711,7 @@ class ScoreTest(unittest.TestCase):
     def test_per_sene_needs_two_associated_ids(self):
         self.assertFailsWith("objectIds associated with truth: 1", arm="per-sene")
 
-    def _restarted(self, start=True, confirm=True, at=60_000, resume=8_000, oid=OID):
+    def _restarted(self, start=True, confirm=True, at=60_000, resume=8_000, oid=OID, mode="Honest"):
         """senf restarted `at` ms in: its second start line and the notifies
         stop; `resume` ms later (None: never) the AF has subscribed again and
         they resume with the drone as `oid`; (confirm) its new track is
@@ -721,7 +726,7 @@ class ScoreTest(unittest.TestCase):
             c.af.append((T0 + at + resume - 1_000, f"AF: SUBSCRIBED sub={SP_RESUB} mode=periodic"))
             c.af.append((T0 + at + resume - 990, "AF: SUBSCRIBED sub=5e0b8d61c4a7f392 mode=event"))
         if start:
-            c.senf.append((T0 + at, E + "nextgcore_senfd: SENF started with no track state mode=Honest origin=set"))
+            c.senf.append((T0 + at, E + f"nextgcore_senfd: SENF started with no track state mode={mode} origin=set"))
         if confirm:
             c.senf.append((T0 + at + 6_000, E + f"nextgcore_senfd: track obj={oid} confirmed (seneId west)"))
         return c
@@ -806,6 +811,81 @@ class ScoreTest(unittest.TestCase):
         self.assertFailsWith(f"senf-restart: the truth-associated obj={OID}@life1 was not confirmed "
                              "before the second start",
                              arm="senf-restart")
+
+    # ---- mode-switch: senfd's pod replaced with its mode edited -----------
+
+    def _switched(self, mode="PerSene", warn=True, twin="2", confirm_twin=True, **kw):
+        """senfd's pod replaced 60 s in with mode `mode`: life 2 starts with
+        that mode, (warn) its Tracking WARN, and tracks the drone as "1" and
+        (twin) a second id, each confirmed 6 s after the second start."""
+        c = self._restarted(oid="1", mode=mode, **kw)
+        at = kw.get("at", 60_000)
+        if warn:
+            c.senf.append((T0 + at + 1, W + f"nextgcore_senfd: Tracking: mode {mode} (a demo arm, not the story)"))
+        if twin is not None:
+            c.resume_twin = twin
+            if confirm_twin:
+                c.senf.append((T0 + at + 6_000, E + f"nextgcore_senfd: track obj={twin} confirmed (seneId east)"))
+        return c
+
+    def test_mode_switch_tracks_one_id_honest_then_two_per_sene(self):
+        self.c = self._switched()
+        rc, got = self.run_arm("mode-switch")
+        self.assertEqual(rc, 0, got)
+        self.assertEqual(got["facts"]["start_modes"], ["Honest", "PerSene"])
+        self.assertEqual(got["facts"]["associated_by_life"], [[f"{OID}@life1"], ["1@life2", "2@life2"]])
+        self.assertGreater(got["facts"]["sp_notifies_after_restart"], 0)
+
+    def test_mode_switch_needs_a_second_life(self):
+        self.c = self._switched(start=False)
+        self.assertFailsWith("mode-switch: 1 'SENF started with no track state' line(s), one per life expected (2)",
+                             arm="mode-switch")
+
+    def test_mode_switch_a_restart_without_the_edit_fails(self):
+        # The control: the container restarted on the old (subPath) file, so
+        # life 2 is honest again, with no WARN and one id.
+        self.c = self._switched(mode="Honest", warn=False, twin=None)
+        rc, got = self.run_arm("mode-switch")
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got["fails"], ["mode-switch: senf's start modes ['Honest', 'Honest'], expected "
+                                        "['Honest', 'PerSene']",
+                                        "mode-switch: senf tracking mode WARNs none, expected ['PerSene']",
+                                        "mode-switch: objectIds associated with truth after the switch: 1, "
+                                        "expected 2"])
+
+    def test_mode_switch_needs_the_warn_once(self):
+        self.c = self._switched(warn=False)
+        self.assertFailsWith("mode-switch: senf tracking mode WARNs none, expected ['PerSene']", arm="mode-switch")
+        self.c = self._switched()
+        self.c.senf.append((T0 - 29_000, W + "nextgcore_senfd: Tracking: mode PerSene (a demo arm, not the story)"))
+        self.assertFailsWith("mode-switch: senf tracking mode WARNs ['PerSene', 'PerSene'], expected ['PerSene']",
+                             arm="mode-switch")
+
+    def test_mode_switch_needs_two_ids_after_the_switch(self):
+        self.c = self._switched(twin=None)
+        self.assertFailsWith("mode-switch: objectIds associated with truth after the switch: 1, expected 2",
+                             arm="mode-switch")
+
+    def test_mode_switch_needs_one_id_before_the_switch(self):
+        # A second track at 60-69 s, before an 80 s switch: life 1 was not
+        # honest's one track.
+        self.c = self._switched(at=80_000)
+        self.c.extra_track_epochs = s.TRUTH_ASSOCIATION_M
+        self.assertFailsWith("mode-switch: objectIds associated with truth before the switch: 2, expected 1",
+                             arm="mode-switch")
+
+    def test_mode_switch_needs_each_id_confirmed_in_its_life(self):
+        self.c = self._switched(confirm_twin=False)
+        self.assertFailsWith("mode-switch: obj=2@life2 not confirmed after the second start", arm="mode-switch")
+        self.c = self._switched()
+        self.c.senf = [x for x in self.c.senf if f"track obj={OID} confirmed" not in x[1]]
+        self.c.senf.append((T0 + 70_000, E + f"nextgcore_senfd: track obj={OID} confirmed (seneId west)"))
+        self.assertFailsWith(f"mode-switch: obj={OID}@life1 not confirmed before the second start",
+                             arm="mode-switch")
+
+    def test_mode_switch_needs_the_af_to_subscribe_again(self):
+        self.c = self._switched(resume=None)
+        self.assertFailsWith("mode-switch: no S-P notify under the re-subscription", arm="mode-switch")
 
     def test_no_assistance_refuses_assistance_and_a_pass(self):
         self.assertFailsWith("no-assistance: the AF sent assistance", arm="no-assistance")
