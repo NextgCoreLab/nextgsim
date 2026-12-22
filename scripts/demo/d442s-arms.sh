@@ -287,7 +287,8 @@ case "$arm" in
             # gnb-west's id for the drone's UE, from its first Initial UE.
             demo_logs gnb-west "$DEMO_ARTEFACTS/gnb-west.log"
             consent_ue="$(sed -nE "s/.*${initial_ue_re}.*/\\2/p" "$DEMO_ARTEFACTS/gnb-west.log" | head -1)"
-            [ -n "$consent_ue" ] || { demo_fail "[gnb-west] no Initial UE line to read the UE id from (D442S_CONSENT_UE)"; exit 3; }
+            # demo_fail returns 1, which set -e would take as the exit status.
+            [ -n "$consent_ue" ] || { demo_fail "[gnb-west] no Initial UE line to read the UE id from (D442S_CONSENT_UE)" || true; exit 3; }
         fi
         consent_off_ms="$(now_ms)"
         cli gnb-west "$DEMO_ARTEFACTS/consent-off.txt" isac-consent "$consent_ue" off
