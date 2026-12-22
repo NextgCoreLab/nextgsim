@@ -24,10 +24,14 @@
 //!   401 is reported as [`SbiError::Unauthorized`] and never retried.
 //! - **No secret is logged:** tokens and keys have redacting `Debug`, and the
 //!   client logs only method, path and status.
+//! - **A callback listener** ([`callback`]): h2c, per-subscription tokens, an
+//!   optional source allow-list and connection caps, for notifications a core
+//!   NF pushes back (nextgsim#472).
 //!
 //! The crate is feature-gated at its consumers (`sbi-client` on nextgsim-gnb and
 //! nextgsim-ue), so a default gNB or UE build pulls in no HTTP/2 stack.
 
+pub mod callback;
 pub mod nrf;
 pub mod oauth;
 #[cfg(any(test, feature = "test-support"))]

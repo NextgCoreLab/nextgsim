@@ -146,6 +146,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   results) and on the evidence chain, with upfd's and smfd's LCI lines paired by equal sequence
   number. `d443f-selftest.sh` runs that verdict on canned timelines in `test-harness.sh`. The docs
   page `demos/d443f-compute-upf.md` reports one local compose run per arm. No CI job. Part of #476
+- `nextgsim-sbi-client::callback` (#472 X2): an h2c listener for notifications a core NF pushes
+  back. Per-subscription 128-bit tokens (`Tokens`), an optional source allow-list with a
+  rate-limited re-resolve of host names (`SourceAllowList`), D445A's connection caps as
+  `ListenerConfig`, and an `accept` closure whose values go to the caller's channel. An unlisted
+  source is 403 before the path is read, an unknown token 404, another method 405, an oversize body
+  413, a refused one 400, never a redirect. An accepted notification is logged with `seq=<k>` from
+  eesd's `x-nextg-notify-seq` header, or `seq=-`, and named by its token's label: no part of a
+  token is ever logged. D445A keeps its own listener. Part of #472
 
 ### Changed
 - The gNB's agent-demo audit, which `nr-cli <gnb> agent-audit [--json]` shows, now keeps its newest
