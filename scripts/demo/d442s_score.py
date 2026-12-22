@@ -22,7 +22,9 @@ config/ (always the three deployed configs):
   run.json           {"arm", "seed", "ue_up_ms", "cpus", "loadavg", "path",
                      "variant", ...}; per arm "switch_ms" (runtime-switch),
                      "truth_offset_m", "consent_off_ms" and "consent_ue",
-                     "restart_ms". The time keys are the harness's clock and
+                     "restart_ms" (and senf-restart's "hold_s", "gate1_ms"
+                     and "gate2_ms", the event gates of d442s-gates.sh, which
+                     this scorer does not read). The time keys are the harness's clock and
                      are facts only: every order is judged inside one log
                      (§10 A1). Unknown keys are ignored.
   config/            gnb-west.yaml, gnb-east.yaml, ue.yaml as deployed

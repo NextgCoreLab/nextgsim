@@ -26,10 +26,23 @@ truth_offset="${D442S_TRUTH_OFFSET_M:-15}"
 # path (ue_id=<n>, nas_len=<k>)`, which a UE that sets up through RRC gets, and
 # the raw-NAS path's `forwarding to NGAP as Initial UE (ue_id=<n>)` (#781).
 initial_ue_re='(Initial UE Message via [^ ]+ RRCSetupComplete path|forwarding to NGAP as Initial UE) \(ue_id=([0-9]+)[,)]'
+# shellcheck source=scripts/demo/d442s-gates.sh
+. "$here/d442s-gates.sh"
+# restart_s: the offset (s after the UE's start) the senf-restart arm used before
+# its event gates. Unused here; nextgcore's d442s k8s test-scenario.sh still
+# parses this line for its own offset-timed arm, and the line goes when that
+# arm moves to the gates (the nextgcore change that follows this one).
+# shellcheck disable=SC2034
 if [ "$path" = p1 ]; then run_s="${D442S_RUN_S:-80}" restart_s=33; else run_s="${D442S_RUN_S:-100}" restart_s=43; fi
-for v in "$setup_wait" "$settle_s" "${consent_ue:-0}" "$run_s"; do
-    case "$v" in '' | *[!0-9]*) echo "D442S_SETUP_WAIT_S, D442S_SETTLE_S, D442S_CONSENT_UE and D442S_RUN_S must be decimal integers, got '$v'" >&2; exit 2 ;; esac
+# senf-restart: the drone's hover is held this much longer (the UE's route
+# start_after_secs), and senfd's second life must be ready within it of the
+# restart (d442s-gates.sh). The relocation's wait grows by it.
+hold_s="${D442S_SENF_HOLD_S:-$D442S_SENF_HOLD_S_DEFAULT}"
+gate1_s="${D442S_GATE1_S:-60}"
+for v in "$setup_wait" "$settle_s" "${consent_ue:-0}" "$run_s" "$hold_s" "$gate1_s"; do
+    case "$v" in '' | *[!0-9]*) echo "D442S_SETUP_WAIT_S, D442S_SETTLE_S, D442S_CONSENT_UE, D442S_RUN_S, D442S_SENF_HOLD_S and D442S_GATE1_S must be decimal integers, got '$v'" >&2; exit 2 ;; esac
 done
+if [ "$arm" = senf-restart ]; then run_s=$((run_s + hold_s)); fi
 case "$truth_offset" in '' | *[!0-9.]*) echo "D442S_TRUTH_OFFSET_M must be a number of metres, got '$truth_offset'" >&2; exit 2 ;; esac
 dry="${D442S_DRY_RUN:-0}"
 
@@ -97,14 +110,23 @@ gnb_shape() {
     esac
 }
 
+# The UE's committed hover (sim_route.start_after_secs in ue.yaml and
+# ue-slow.yaml); senf-restart stages it plus hold_s.
+route_start_s=30
+route_start_re="^  start_after_secs: $route_start_s\$"
+
 # stage DIR: config/demo-d442a (gnb-start.sh) and config/demo-d442s under
-# DIR/config (NEXTGSIM_DIR), the path's UE as demo-d442s/ue.yaml.
+# DIR/config (NEXTGSIM_DIR), the path's UE as demo-d442s/ue.yaml; for
+# senf-restart, its hover held hold_s longer.
 stage() {
     local dir="$1" f
     mkdir -p "$dir/config"
     cp -R "$src_a" "$dir/config/demo-d442a"
     cp -R "$src_s" "$dir/config/demo-d442s"
     if [ "$path" = p2 ]; then cp "$src_s/ue-slow.yaml" "$dir/config/demo-d442s/ue.yaml"; fi
+    if [ "$arm" = senf-restart ]; then
+        set_exactly "$dir/config/demo-d442s/ue.yaml" "$route_start_re" "  start_after_secs: $((route_start_s + hold_s))" || return 1
+    fi
     for f in "$dir/config/demo-d442s/gnb-west.yaml" "$dir/config/demo-d442s/gnb-east.yaml"; do
         set_exactly "$f" '^  seed: [0-9]+$' "  seed: $DEMO_SEED" || return 1
         case "$arm" in
@@ -138,8 +160,15 @@ if [ "$dry" = 1 ]; then
     if [ "$path" = p2 ]; then ue_src=ue-slow.yaml; fi
     staged_diff_ok "$src_s/gnb-west.yaml" "$d/config/demo-d442s/gnb-west.yaml"
     staged_diff_ok "$src_s/gnb-east.yaml" "$d/config/demo-d442s/gnb-east.yaml"
-    cmp -s "$src_s/$ue_src" "$d/config/demo-d442s/ue.yaml" \
-        || demo_fail "the staged ue.yaml is not config/demo-d442s/$ue_src"
+    ue_want="$src_s/$ue_src" ue_what="config/demo-d442s/$ue_src"
+    if [ "$arm" = senf-restart ]; then
+        ue_what="$ue_what with start_after_secs $((route_start_s + hold_s))"
+        sed -E "s|$route_start_re|  start_after_secs: $((route_start_s + hold_s))|" "$ue_want" > "$d/ue-want.yaml"
+        ue_want="$d/ue-want.yaml"
+        demo_info "senf-restart: hover $((route_start_s + hold_s)) s (held ${hold_s} s for senfd's second life), relocation awaited ${run_s} s from the UE's start"
+    fi
+    cmp -s "$ue_want" "$d/config/demo-d442s/ue.yaml" \
+        || demo_fail "the staged ue.yaml is not $ue_what"
     for f in gnb-west.yaml gnb-east.yaml; do
         printf '[dry-run] %s: %s\n' "$f" "$(sed -n '/^demo:/,$p' "$d/config/demo-d442s/$f" | tr '\n' ' ' | tr -s ' ')"
     done
@@ -237,10 +266,12 @@ demo_wait_log af 'AF: SUBSCRIBED sub=[^ ]+ mode=event' 30
 
 ue_up_ms="$(now_ms)"
 demo_compose up -d --no-deps ue
-demo_wait_log ue 'Simulated motion started' 60
+# senf-restart's drone hovers until senfd's second life is ready: its motion
+# is waited for after the gates.
+if [ "$arm" != senf-restart ]; then demo_wait_log ue 'Simulated motion started' 60; fi
 demo_wait_log ue 'is now ACTIVE' 120
 
-switch_ms="" consent_off_ms="" restart_ms=""
+switch_ms="" consent_off_ms="" restart_ms="" gate1_ms="" gate2_ms=""
 case "$arm" in
     runtime-switch)
         switch_ms="$(now_ms)"
@@ -260,10 +291,40 @@ case "$arm" in
         cli gnb-west "$DEMO_ARTEFACTS/consent-off.txt" isac-consent "$consent_ue" off
         demo_wait_log gnb-west "\\[demo:$key\\] isac-consent UE $consent_ue off \\(from " 20 ;;
     senf-restart)
-        left=$(( (ue_up_ms + restart_s * 1000 - $(now_ms)) / 1000 ))
-        [ "$left" -le 0 ] || sleep "$left"
+        # Gate 1: senfd's first life has a confirmed track; restart it then,
+        # while the drone hovers.
+        deadline=$(( $(date +%s) + gate1_s ))
+        until demo_logs senf "$DEMO_ARTEFACTS/senf.log"; missing="$(d442s_gate1_missing "$DEMO_ARTEFACTS/senf.log")"; [ -z "$missing" ]; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then demo_fail "senf-restart: not restarted, nothing confirmed within ${gate1_s}s of the UE's registration; missing: $missing" || true; exit 1; fi
+            sleep 1
+        done
+        gate1_ms="$(now_ms)"
+        demo_logs gnb-west "$DEMO_ARTEFACTS/gnb-west.log"
+        west_before="$(d442s_gate_count "$DEMO_ARTEFACTS/gnb-west.log" "$D442S_GATE_WEST_SETUP_RE")"
         restart_ms="$(now_ms)"
-        demo_compose restart senf ;;
+        # demo_fail returns 1, which set -e would take as the exit status:
+        # each exit below is explicit.
+        demo_compose restart senf || { demo_fail "senf-restart: docker compose restart senf failed" || true; exit 3; }
+        # Gate 2: senfd's second life ready before the drone moves, within hold_s.
+        deadline=$(( restart_ms / 1000 + hold_s ))
+        while :; do
+            for s in senf gnb-west af; do demo_logs "$s" "$DEMO_ARTEFACTS/$s.log"; done
+            missing="$(d442s_gate2_missing "$DEMO_ARTEFACTS/senf.log" "$DEMO_ARTEFACTS/gnb-west.log" "$DEMO_ARTEFACTS/af.log" "$west_before")"
+            [ -n "$missing" ] || break
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+                demo_fail "senf-restart: senfd's second life not ready within ${hold_s}s of the restart; missing: $(printf '%s' "$missing" | tr '\n' ';' | sed 's/;/; /g')" || true
+                exit 1
+            fi
+            sleep 1
+        done
+        gate2_ms="$(now_ms)"
+        demo_logs ue "$DEMO_ARTEFACTS/ue.log"
+        if grep -q 'Simulated motion started' "$DEMO_ARTEFACTS/ue.log"; then
+            demo_fail "senf-restart: the drone moved before senfd's second life was ready" || true
+            exit 1
+        fi
+        demo_info "senf-restart: second life ready $(( (gate2_ms - restart_ms) / 1000 )) s after the restart"
+        demo_wait_log ue 'Simulated motion started' $(( route_start_s + hold_s + 30 )) ;;
 esac
 
 # The relocation, then D442S_SETTLE_S for a second HandoverRequired, within D442S_RUN_S.
@@ -281,18 +342,21 @@ scrape_metrics
 capture
 python3 -I -c '
 import json, os, sys
-arm, path, seed, ue_up, switch, consent, consent_ue, restart, offset, out = sys.argv[1:11]
+arm, path, seed, ue_up, switch, consent, consent_ue, restart, offset, hold, gate1, gate2, out = sys.argv[1:14]
 facts = {"arm": arm, "path": path, "variant": "compose", "seed": int(seed), "ue_up_ms": int(ue_up),
          "cpus": os.cpu_count(), "loadavg": " ".join("%.2f" % x for x in os.getloadavg())}
-for k, v in (("switch_ms", switch), ("consent_off_ms", consent), ("restart_ms", restart)):
+for k, v in (("switch_ms", switch), ("consent_off_ms", consent), ("restart_ms", restart),
+             ("gate1_ms", gate1), ("gate2_ms", gate2)):
     if v:
         facts[k] = int(v)
 if consent:
     facts["consent_ue"] = int(consent_ue)
 if offset:
     facts["truth_offset_m"] = float(offset)
+if restart:
+    facts["hold_s"] = int(hold)
 json.dump(facts, open(out, "w"))' "$arm" "$path" "$DEMO_SEED" "$ue_up_ms" "$switch_ms" "$consent_off_ms" \
-    "$consent_ue" "$restart_ms" "$D442S_AF_TRUTH_OFFSET_M" "$DEMO_ARTEFACTS/run.json"
+    "$consent_ue" "$restart_ms" "$D442S_AF_TRUTH_OFFSET_M" "$hold_s" "$gate1_ms" "$gate2_ms" "$DEMO_ARTEFACTS/run.json"
 
 rc=0
 python3 -I "$score_py" "${score_args[@]}" || rc=$?
