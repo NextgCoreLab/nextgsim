@@ -179,6 +179,10 @@ pub struct RlsTask {
     /// Test seam: hostname lookups never answer, as against an unreachable DNS.
     #[cfg(test)]
     resolve_hang: bool,
+    /// Test seam: when set, a round answers each hostname from this map instead
+    /// of DNS, and a hostname missing from it fails as a lookup would (#786).
+    #[cfg(test)]
+    resolve_answers: Option<HashMap<PeerAddr, Vec<SocketAddr>>>,
     /// Test seam: how many re-resolution rounds were spawned (#342 review).
     #[cfg(test)]
     resolve_rounds: usize,
@@ -359,6 +363,8 @@ impl RlsTask {
             #[cfg(test)]
             resolve_hang: false,
             #[cfg(test)]
+            resolve_answers: None,
+            #[cfg(test)]
             resolve_rounds: 0,
             unknown_sources: UnknownSourceWarner::new(Instant::now()),
             unknown_ack_sources: UnknownSourceWarner::with_what(
@@ -481,6 +487,8 @@ impl RlsTask {
         #[cfg(test)]
         let hang = self.resolve_hang;
         #[cfg(test)]
+        let answers = self.resolve_answers.clone();
+        #[cfg(test)]
         {
             self.resolve_rounds += 1;
         }
@@ -491,6 +499,17 @@ impl RlsTask {
             }
             let mut out = Vec::with_capacity(hosts.len());
             for host in hosts {
+                #[cfg(test)]
+                let result = match &answers {
+                    Some(answers) => answers.get(&host).cloned().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("{host} has no injected answer"),
+                        )
+                    }),
+                    None => host.resolve().await,
+                };
+                #[cfg(not(test))]
                 let result = host.resolve().await;
                 out.push((host, result));
             }
@@ -519,17 +538,6 @@ impl RlsTask {
             let space = self.effective_search_space();
             self.cell_search.set_search_space(space);
         }
-    }
-
-    /// Resolve every hostname now and apply the answers, awaiting them.
-    #[cfg(test)]
-    async fn reresolve_search_hosts(&mut self) {
-        let mut out = Vec::new();
-        for host in self.config.gnb_search_hosts.clone() {
-            let result = host.resolve().await;
-            out.push((host, result));
-        }
-        self.apply_resolutions(out);
     }
 
     pub fn cell_count(&self) -> usize {
@@ -2330,39 +2338,82 @@ mod tests {
         );
     }
 
-    /// #286: re-resolving a gNB hostname replaces the address heartbeats go
-    /// to. The UE last resolved the name to a dead address (the gNB pod that
-    /// restarted); the name now resolves elsewhere (`localhost` stands in for
-    /// the Service), and the search space follows it, while literals stay.
-    #[tokio::test]
-    async fn a_gnb_hostname_is_re_resolved_into_the_search_space() {
+    /// A UE searching the literal `10.0.0.7` and the hostname `gnb.test:4321`,
+    /// whose last resolution of the name is the dead `192.0.2.1:4321`, with
+    /// that address in the search space.
+    fn task_with_a_stale_hostname() -> (RlsTask, PeerAddr, SocketAddr) {
         let mut config = test_config();
-        config.gnb_search_list = vec!["10.0.0.7".to_string(), "localhost:4321".to_string()];
+        config.gnb_search_list = vec!["10.0.0.7".to_string(), "gnb.test:4321".to_string()];
         let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(config, 16);
         let mut task = RlsTask::from_ue_config(task_base);
-        let host = PeerAddr::Host("localhost".into(), 4321);
+        let host = PeerAddr::Host("gnb.test".into(), 4321);
+        assert_eq!(task.config.gnb_search_hosts, vec![host.clone()]);
         let stale: SocketAddr = "192.0.2.1:4321".parse().unwrap();
         task.resolved_hosts.insert(host.clone(), vec![stale]);
         let space = task.effective_search_space();
         task.cell_search.set_search_space(space);
         assert!(task.cell_search.search_space().contains(&stale));
+        (task, host, stale)
+    }
 
-        task.reresolve_search_hosts().await;
+    /// Run one re-resolution round as the task loop does: spawned, reported
+    /// through `resolve_rx`, then applied.
+    async fn run_one_round(task: &mut RlsTask) {
+        task.start_reresolve();
+        assert!(task.resolving);
+        let results = tokio::time::timeout(Duration::from_secs(5), task.resolve_rx.recv())
+            .await
+            .expect("the round reports")
+            .expect("the channel is open");
+        task.apply_resolutions(results);
+        assert!(!task.resolving, "the round is over");
+    }
 
+    /// #286: re-resolving a gNB hostname replaces the address heartbeats go
+    /// to. The UE last resolved the name to a dead address (the gNB pod that
+    /// restarted); the name now resolves elsewhere, and the search space
+    /// follows it, while literals stay. The answer is injected, so the test
+    /// does not depend on the host's resolver (#786).
+    #[tokio::test]
+    async fn a_gnb_hostname_is_re_resolved_into_the_search_space() {
+        let (mut task, host, stale) = task_with_a_stale_hostname();
+        let new: SocketAddr = "10.0.0.9:4321".parse().unwrap();
+        task.resolve_answers = Some(HashMap::from([(host.clone(), vec![new])]));
+
+        run_one_round(&mut task).await;
+
+        assert_eq!(task.resolved_hosts.get(&host), Some(&vec![new]));
         let space = task.cell_search.search_space();
         assert!(
             !space.contains(&stale),
             "the dead address must go: {space:?}"
         );
         assert!(
-            space
-                .iter()
-                .any(|a| a.ip().is_loopback() && a.port() == 4321),
+            space.contains(&new),
             "the new address must be searched: {space:?}"
         );
         assert!(
             space.contains(&"10.0.0.7:4997".parse().unwrap()),
-            "literals stay"
+            "literals stay: {space:?}"
+        );
+    }
+
+    /// #286, #786: a failed lookup keeps the last answer. A resolver that is
+    /// briefly unreachable must not empty the search space of a gNB that may
+    /// still be up.
+    #[tokio::test]
+    async fn a_failed_lookup_keeps_the_last_resolution() {
+        let (mut task, host, stale) = task_with_a_stale_hostname();
+        task.resolve_answers = Some(HashMap::new());
+
+        run_one_round(&mut task).await;
+
+        assert_eq!(task.resolved_hosts.get(&host), Some(&vec![stale]));
+        let space = task.cell_search.search_space();
+        assert!(space.contains(&stale), "the last answer stays: {space:?}");
+        assert!(
+            space.contains(&"10.0.0.7:4997".parse().unwrap()),
+            "literals stay: {space:?}"
         );
     }
 
