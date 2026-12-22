@@ -122,7 +122,8 @@ pub const D442A_KEY: &str = "d442a-senf-tracking";
 /// detection stage, never the stage or the engine:
 /// - `honest`: the detection stage's output as it is;
 /// - `biased`: every `rangeM` 2 m long (validation's accuracy checks fail);
-/// - `overconfident`: every sigma halved (validation's coverage check fails).
+/// - `overconfident`: every sigma halved (the false precision reaches senfd's
+///   output as a smaller ellipse).
 pub const D442A_MODES: &[&str] = &["honest", "biased", "overconfident"];
 
 /// D442S, sense-to-connect: senfd's mobility HINT for a tracked object starts
