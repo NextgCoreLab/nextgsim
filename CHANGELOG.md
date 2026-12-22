@@ -17,6 +17,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at
   the EES and exits 0, or 1 if the deregistration got no answer. Without the block, or in a build
   without the feature, no handler is installed and SIGUSR2 keeps its default action. Part of #472
+- D443B's sidecar knobs (#472 P1b, same feature, each refused unless the demo is enabled and in a
+  build without the feature). `nr-she-eas --load-in <path>` reads one line `avl_comp=<n>` from a
+  regular file (no symlink, at most 64 octets) on every SIGUSR1 and applies it as `--load` does, so
+  the load can rise and fall again; the same value again logs `(unchanged)` and sends no PATCH, and
+  a file that cannot be used is one WARN naming the reason, never the contents. Every
+  `--kpi-log-s` seconds (default 5) the sidecar logs `EAS-KPI eas=<id> avlComp=<n> reqRate=<r>`,
+  `reqRate` being the jobs it executed per second over the period (its own count, not a TS 23.558
+  KPI). The config's `bind_address` is what the listeners bind (a relay in front) while `address`
+  stays the advertised endPt. Part of #472
 - `nr-cli <gnb> sen2-status` carries `last_error_ms` (#773): the Unix ms at which `last_error`
   was set, `null` until the first failure. Recovery leaves both as they were, so a setup failure
   the client has recovered from is the one older than `last_setup_ms`. Every other key is
