@@ -1125,6 +1125,16 @@ async fn withdraw_then_enable() {
     assert_eq!(stub.on(wire::SETUP_PATH).len(), 2);
 }
 
+/// The withdraw line, as demo D442A's story arm matches it (nextgsim#469).
+/// Tested through the function: log capture flakes in parallel runs.
+#[test]
+fn the_withdraw_line_names_the_sene() {
+    assert_eq!(
+        withdrawn_line("east"),
+        "SEN2 withdrawn sene=east (isac-config disable)"
+    );
+}
+
 /// A discovered SenF that stops answering is forgotten and discovered again.
 #[tokio::test]
 async fn an_unreachable_senf_is_rediscovered() {

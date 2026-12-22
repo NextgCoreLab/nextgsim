@@ -1128,6 +1128,27 @@ mod tests {
         }
     }
 
+    /// nextgsim#469: gnb-east.yaml with `mode: bogus` fails startup at config
+    /// load (`runtime`, which `init` calls) with `UnknownMode` naming the demo
+    /// and the mode, as the live invalid-gnb arm's restarted gnb-east does.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    #[test]
+    fn a_d442a_gnb_config_with_a_bogus_mode_fails_startup() {
+        use nextgsim_common::config::GnbConfig;
+        let (text, _) = d442a_shipped("gnb-east.yaml");
+        let config: GnbConfig = serde_yaml::from_str(&text).unwrap();
+        assert!(runtime(&text, &config).is_ok(), "the shipped file starts");
+        assert_eq!(text.matches("    mode: honest\n").count(), 1);
+        let bogus = text.replace("    mode: honest\n", "    mode: bogus\n");
+        match runtime(&bogus, &config) {
+            Err(GnbDemoError::Config(DemoConfigError::UnknownMode { demo, mode, known })) => {
+                assert_eq!((demo.as_str(), mode.as_str()), (D442A_KEY, "bogus"));
+                assert_eq!(known, D442A_MODES.to_vec());
+            }
+            other => panic!("expected UnknownMode, got {:?}", other.err()),
+        }
+    }
+
     /// nextgsim#451 S3: each config/demo-d442s gNB file is its
     /// config/demo-d442a file plus `sen2.link_consent` and the
     /// d442s-sense-to-connect key; each drone is the D442A drone with another

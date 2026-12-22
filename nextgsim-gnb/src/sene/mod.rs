@@ -524,10 +524,7 @@ impl Sen2Client {
             Control::Withdraw if !self.withdrawn => {
                 self.withdrawn = true;
                 self.state = None;
-                info!(
-                    "SEN2 withdrawn sene={} (isac-config disable)",
-                    self.cfg.sene_id
-                );
+                info!("{}", withdrawn_line(&self.cfg.sene_id));
             }
             Control::Enable if self.withdrawn => {
                 self.withdrawn = false;
@@ -1185,6 +1182,12 @@ impl Sen2Client {
             }
         }
     }
+}
+
+/// The line `isac-config disable` logs. Demo D442A's story arm matches it
+/// (nextgsim#469): `SEN2 withdrawn sene=<id>`.
+fn withdrawn_line(sene_id: &str) -> String {
+    format!("SEN2 withdrawn sene={sene_id} (isac-config disable)")
 }
 
 /// `status` and the `cause` of its ProblemDetails body, if any.
