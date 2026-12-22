@@ -164,13 +164,19 @@ fn signal(child: &Child, sig: &str) {
     assert!(ok, "kill -{sig}");
 }
 
-/// SIGUSR2's number on this host, from the shell's `kill -l`.
-fn sigusr2() -> i32 {
+/// The name (without `SIG`) the shell's `kill -l` gives signal number `n`.
+/// POSIX `kill -l <number>`, which dash (Debian's and Ubuntu's `sh`) and
+/// bash both answer; dash refuses the other direction (`kill -l USR2`:
+/// "Illegal number"), so a name is never turned into a number here.
+fn signal_name(n: i32) -> String {
     let out = Command::new("sh")
-        .args(["-c", "kill -l USR2"])
+        .args(["-c", &format!("kill -l {n}")])
         .output()
         .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .trim_start_matches("SIG")
+        .to_string()
 }
 
 /// Start the sidecar, wait for its registration, send SIGUSR2; its exit,
@@ -215,7 +221,11 @@ async fn sigusr2_keeps_its_default_action_without_d443b_472() {
     for (i, block) in blocks.iter().enumerate() {
         let (status, seen, log) = unload_run(&format!("default-{i}"), block, false).await;
         assert_eq!(status.code(), None, "{block:?}: {status:?}\n{log}");
-        assert_eq!(status.signal(), Some(sigusr2()), "{block:?}\n{log}");
+        assert_eq!(
+            status.signal().map(signal_name).as_deref(),
+            Some("USR2"),
+            "{block:?}\n{log}"
+        );
         assert!(!deleted(&seen), "{block:?}: {seen:?}");
         assert!(!log.contains("EAS-UNLOAD"), "{block:?}\n{log}");
     }
