@@ -12,6 +12,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- Demo D443B on the EAS sidecar (#472, feature `demo-d443b-eas-lifecycle`, key `d443b-eas-lifecycle`,
+  modes `lifecycle`, `lifecycle-sub` and `control`; it needs D443A). With the demo enabled,
+  `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at
+  the EES and exits 0, or 1 if the deregistration got no answer. Without the block, or in a build
+  without the feature, no handler is installed and SIGUSR2 keeps its default action. Part of #472
 - Demo D446B's UE image, `nextgsim-ue-iperf` (#484): the stock UE image plus iperf3 at a pinned
   bookworm version (`docker/demo/Dockerfile.ue-iperf`), for the demo's UE and its downlink sender
   in the UPF's network namespace. `docker/demo/build-ue-iperf.sh <base> <tag>` builds it from a UE
