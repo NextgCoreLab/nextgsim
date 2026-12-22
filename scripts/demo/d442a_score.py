@@ -108,6 +108,14 @@ SIM_AXIS = re.compile(r"^[ \t]*([xyz])[ \t]*:[ \t]*(-?\d+(?:\.\d+)?)[ \t]*(?:#.*
 ECHO_NEAR_M = 5.0
 # The demo's bias (S2b `biased`: +2 m on every range).
 BIAS_M = 2.0
+# The overconfident signature (#469; operator decision 2026-12-22): the
+# demo no longer claims that validation catches overconfidence, only that the
+# false precision reaches senfd's output. gnb-east reports every sigma halved,
+# so the drone's {east} ellipse is smaller than its {west} one: the median
+# semiMajor ratio was 0.61 in the first live run (story 0.99, biased 0.96).
+# Live validation's widened wire-form check still passed {east} cov95 there,
+# as it does in about 3 of 4 replays (NextgCoreLab/nextgcore#2536).
+SEMIMAJOR_RATIO_MAX = 0.8
 # senf.tracking.origin (C7's areas, nextgsim#469 C4b): the ENU frame's origin.
 ORIGIN = (37.5665, 126.9780, 0.0)
 
@@ -734,8 +742,13 @@ def late_dropped(run):
     return int(float(m.group(1))) if m else 0
 
 
-def check_phases(run, s, want):
-    """want: {phase: "PASS" | "FAIL-acc" | "FAIL-cov" | "PASS-or-any"}."""
+def check_phases(run, s, want, control="biased"):
+    """want: {phase: "PASS" | "FAIL-acc" | "FAIL-cov"}; any other value is a
+    scorer bug, so it raises rather than leave the phase unchecked. control
+    names the arm in a missed FAIL."""
+    unknown = sorted({e for e in want.values() if e not in ("PASS", "FAIL-acc", "FAIL-cov")})
+    if unknown:
+        raise ValueError(f"check_phases: unknown expectation(s) {unknown}")
     v = validations(run)
     late = late_dropped(run)
     for phase, expect in want.items():
@@ -754,13 +767,60 @@ def check_phases(run, s, want):
                     f"validation {phase}: {line['verdict']}")
         elif expect == "FAIL-acc":
             s.check(line["verdict"] == "FAIL" and acc_fail, f"validation {phase}: acc FAIL (the control)",
-                    f"validation {phase}: biased control not caught (acc_h={line['acc_h']} "
+                    f"validation {phase}: {control} control not caught (acc_h={line['acc_h']} "
                     f"acc_v={line['acc_v']} floor={line['floor']} verdict={line['verdict']})")
         elif expect == "FAIL-cov":
             s.check(line["verdict"] == "FAIL" and cov_fail, f"validation {phase}: cov95 FAIL (the control)",
-                    f"validation {phase}: overconfident control not caught (cov95={line['cov95']} "
+                    f"validation {phase}: {control} control not caught (cov95={line['cov95']} "
                     f"floor={line['floor']} verdict={line['verdict']})")
     return v
+
+
+def sp_objects(run):
+    """The periodic S-P objects as sent, decoded: {(sub, t, objectId): obj}."""
+    objs = {}
+    for n in run.notifies:
+        b = n.get("body")
+        if n.get("role") != "periodic" or n.get("kind") != "report" or not isinstance(b, dict):
+            continue
+        for o in b.get("objects") or []:
+            d = decode_object(o)
+            if d is not None and isinstance(o.get("objectId"), (int, str)):
+                objs[(str(n.get("sub")), d["t"], str(o["objectId"]))] = d
+    return objs
+
+
+def semimajor_ratio(run):
+    """The median uncertaintyEllipse.semiMajor of each phase's drone, as its
+    validation-epoch lines name it, {east} over {west}; None without both."""
+    objs = sp_objects(run)
+    per = {}
+    for ln in epoch_lines(run):
+        o = objs.get((ln["sub"], ln["t"], ln["drone"])) if ln["drone"] else None
+        if o is not None:
+            per.setdefault(ln["phase"], []).append(o["a"])
+    east, west = median(per.get("{east}", [])), median(per.get("{west}", []))
+    if east is None or not west:
+        return None
+    return round(east / west, 3)
+
+
+def check_false_precision(run, s, arm):
+    """Record the {east}/{west} semiMajor ratio; for overconfident, require
+    it at most SEMIMAJOR_RATIO_MAX: the false precision reaches senfd's
+    output."""
+    r = semimajor_ratio(run)
+    s.facts["semimajor_east_over_west"] = r
+    if arm != "overconfident":
+        return
+    if r is None:
+        s.fail("overconfident control not caught: no {west} and {east} drone ellipses to compare")
+        return
+    s.check(r <= SEMIMAJOR_RATIO_MAX,
+            f"overconfident: the false precision reaches senfd's output ({{east}}/{{west}} median "
+            f"semiMajor {r} <= {SEMIMAJOR_RATIO_MAX})",
+            f"overconfident control not caught: the false precision did not reach senfd's output "
+            f"({{east}}/{{west}} median semiMajor {r} > {SEMIMAJOR_RATIO_MAX})")
 
 
 def epoch_lines(run):
@@ -794,15 +854,7 @@ def check_epochs(run, s):
     if not lines:
         s.fail("validation-epoch: no SENF validation-epoch line")
         return
-    objs = {}
-    for n in run.notifies:
-        b = n.get("body")
-        if n.get("role") != "periodic" or n.get("kind") != "report" or not isinstance(b, dict):
-            continue
-        for o in b.get("objects") or []:
-            d = decode_object(o)
-            if d is not None and isinstance(o.get("objectId"), (int, str)):
-                objs[(str(n.get("sub")), d["t"], str(o["objectId"]))] = d
+    objs = sp_objects(run)
     unpaired, counts, disagree = {}, {}, []
     for ln in lines:
         c = counts.setdefault(ln["phase"], {"reported": 0, "scorer_matched": 0, "senf_matched": 0})
@@ -1154,7 +1206,13 @@ def score(arm, d, off_side=None):
                     "one-of-one: no ghost confirmed")
             check_epochs(run, s)
             return finish(s, d, run)
-        check_phases(run, s, {"{east}": "FAIL-cov"})
+        # The {east} verdict is a fact, not asserted: live validation's
+        # widened check passes it in about 3 of 4 runs (see
+        # SEMIMAJOR_RATIO_MAX).
+        east = validations(run).get("{east}")
+        s.facts["east_validation"] = (None if east is None else
+                                      {k: east[k] for k in ("n", "cov95", "floor", "verdict")})
+        check_false_precision(run, s, arm)
         check_epochs(run, s)
         check_echo(run, s, "east")
         return finish(s, d, run)
@@ -1203,6 +1261,17 @@ def score(arm, d, off_side=None):
 
     want = {"{west}": "PASS", "{west,east}": "PASS", "{east}": "PASS"}
     if arm == "biased":
+        # gnb-east is biased from before the flight, so {west,east} fuses
+        # honest west with biased east: about half the bias reaches the
+        # fused estimate (0.94 m live) while the covariance, with no bias
+        # state, stays as small as the honest one. senfd's calibration
+        # (NextgCoreLab/nextgcore#2505, calibration_live Biased, 1000 replays
+        # at 100 ms) measured {west,east} cov95 0.0139 and acc_h 0.78; per
+        # replay, on the same seeds, cov95 fails in 1000 of 1000 and acc in
+        # about half, so only cov95 is asserted there. The first live run
+        # (OpenShift, 2026-12-22) had cov95 5/48 and acc_h 37/48 against a
+        # floor of 38.
+        want["{west,east}"] = "FAIL-cov"
         want["{east}"] = "FAIL-acc"
     elif arm == "runtime-switch":
         want = {"{west}": "PASS", "{east}": "FAIL-acc"}
@@ -1220,6 +1289,7 @@ def score(arm, d, off_side=None):
                     f"runtime-switch: east's median range error before/after is {mb}/{ma} m, "
                     f"expected about 0/+{BIAS_M:g} m")
     check_phases(run, s, want)
+    check_false_precision(run, s, arm)
     check_epochs(run, s)
     check_prediction(run, s, "PASS")
     check_echo(run, s, "east")

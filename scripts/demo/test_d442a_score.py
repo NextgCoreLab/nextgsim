@@ -138,6 +138,16 @@ class Capture:
         # "acc" (biased) or "cov" (overconfident): east's first 20 epochs are
         # estimated off by 2.3 m with 6 m axes, or 0.36 m off with 0.25 m axes.
         self.east_bad = None
+        # biased's overlap: {west,east} epochs 50-79 fuse honest west with
+        # biased east, 0.92 m off with 0.5 m axes (acc_h holds, cov95 fails),
+        # as the first live run and senfd's calibration show. None follows
+        # east_bad == "acc", so a fixture that only sets east_bad (nextgcore's
+        # k8s score_fixtures.py) keeps the arm's whole signature.
+        self.overlap_bias = None
+        # The other {east} epochs' axes, times the honest 2 m: the false
+        # precision overconfident leaves in senfd's output (live: 0.61). None
+        # follows east_bad == "cov".
+        self.east_axes_scale = None
         # Epochs whose object comes without a velocity member (no_velocity).
         self.no_velocity_ks = set()
         # (k_from, k_to, oid): senf's per-phase drone choice names oid for
@@ -186,14 +196,20 @@ class Capture:
             moving = 20 <= k < 110
             vel = {"h_speed": 3.6 if moving else 0.0, "bearing": 90 if moving else 0}
             bad = self.east_bad if 90 <= k < 110 else None
-            if k >= 4 and bad == "acc":
+            overlap_bias = self.east_bad == "acc" if self.overlap_bias is None else self.overlap_bias
+            fused = overlap_bias and 50 <= k < 80
+            scale = (0.61 if self.east_bad == "cov" else 1.0) if self.east_axes_scale is None else self.east_axes_scale
+            east_axes = {"a": 2.0 * scale, "b": 2.0 * scale} if k >= 90 else {}
+            if fused:
+                objs.append(wire_object(OID, (p[0] + 0.9, p[1] - 0.2, p[2]), t, a=0.5, b=0.5, h=0.5, **vel))
+            elif k >= 4 and bad == "acc":
                 objs.append(wire_object(OID, (p[0] + 2.3, p[1] - 0.2, p[2]), t, a=6.0, b=6.0, h=6.0, **vel))
             elif k >= 4 and bad == "cov":
                 objs.append(wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t, a=0.25, b=0.25, **vel))
             elif k >= 4:
                 if k in self.no_velocity_ks:
                     vel = {"h_speed": None}
-                objs.append(wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t, **vel))
+                objs.append(wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t, **east_axes, **vel))
             if self.ghost_epochs and 10 <= k < 10 + self.ghost_epochs:
                 objs.append(wire_object(8, (p[0] + 1.0, p[1], p[2]), t, **vel))
             if self.extra_track_epochs and 60 <= k < 60 + self.extra_track_epochs:
@@ -211,7 +227,9 @@ class Capture:
                     # The phase's drone is the split id; this epoch has no such object.
                     line.update({k2: "-" for k2 in ("drone", "truth_t", "err_h", "err_v", "acc_h", "acc_v",
                                                      "cov95")})
-                if bad == "acc":
+                if fused:
+                    line.update({"err_h": "0.922", "cov95": "0"})
+                elif bad == "acc":
                     line.update({"err_h": "2.309", "acc_h": "0"})
                 elif bad == "cov":
                     line["cov95"] = "0"
@@ -531,7 +549,8 @@ class ScoreTest(unittest.TestCase):
 
     def _east_fail(self, acc=None, cov=None):
         # East's first 20 epochs are off (acc) or overconfident (cov), so its
-        # phase line FAILs with 21 of 41 hits against a floor of 37.
+        # phase line FAILs with 21 of 41 hits against a floor of 37. A biased
+        # east also fails the overlap's cov95 (16 of 46 against 42).
         self.c.east_bad = "acc" if acc else "cov"
 
     def test_biased_needs_an_acc_failure_in_east(self):
@@ -542,13 +561,58 @@ class ScoreTest(unittest.TestCase):
     def test_biased_without_its_signature_fails(self):
         self.assertFailsWith("validation {east}: biased control not caught", arm="biased")
 
-    def test_overconfident_needs_a_cov_failure_in_east(self):
+    def test_biased_with_a_passing_overlap_fails(self):
+        # A biased east fuses into {west,east}: an overlap that PASSes means
+        # the bias never reached it (calibration: cov95 0.0139).
+        self._east_fail(acc=20)
+        self.c.overlap_bias = False
+        self.assertFailsWith("validation {west,east}: biased control not caught (cov95=46 floor=42 "
+                             "verdict=PASS)", arm="biased")
+
+    def test_biased_overlap_failing_on_acc_only_fails(self):
+        # The overlap's signature is cov95; an acc-only FAIL is not it.
+        self._east_fail(acc=20)
+        self.c.phase_edit["{west,east}"] = {"cov95": 46, "acc_h": 10, "verdict": "FAIL"}
+        self.assertFailsWith("validation {west,east}: biased control not caught", arm="biased")
+
+    def test_an_unknown_phase_expectation_is_a_scorer_error(self):
+        with self.assertRaisesRegex(ValueError, "unknown expectation"):
+            s.check_phases(None, None, {"{east}": "PASS-or-any"})
+
+    def test_each_arm_records_its_semimajor_ratio(self):
+        # {east}/{west} median semiMajor: honest 1.0 (live story 0.99,
+        # biased 0.96), overconfident 0.61 as live.
+        for arm, bad, want in (("story", None, 1.0), ("biased", "acc", 1.0), ("overconfident", "cov", 0.61)):
+            with self.subTest(arm=arm):
+                self.c = Capture()
+                self.c.east_bad = bad
+                rc, got = self.run_arm(arm)
+                self.assertEqual(rc, 0, got)
+                self.assertEqual(got["facts"]["semimajor_east_over_west"], want)
+
+    def test_overconfident_passes_on_false_precision_without_a_cov_failure(self):
+        # The first live run: {east} cov95 PASSed, the ellipse ratio was 0.61.
+        self.c.east_axes_scale = 0.61
+        rc, got = self.run_arm("overconfident")
+        self.assertEqual(rc, 0, got)
+        self.assertEqual(got["facts"]["east_validation"]["verdict"], "PASS")
+        self.assertFalse(got["facts"]["split"])
+
+    def test_overconfident_records_a_cov_failure_as_a_fact(self):
         self._east_fail(cov=20)
         rc, got = self.run_arm("overconfident")
         self.assertEqual(rc, 0, got)
-        self._east_fail(acc=20)
+        self.assertEqual(got["facts"]["east_validation"]["verdict"], "FAIL")
 
-    def test_overconfident_with_an_acc_failure_only_fails(self):
+    def test_overconfident_ratio_above_the_bound_fails(self):
+        # 0.85 > 0.8: the halved sigmas did not reach senfd's output.
+        self._east_fail(cov=20)
+        self.c.east_axes_scale = 0.85
+        self.assertFailsWith("overconfident control not caught: the false precision did not reach senfd's "
+                             "output ({east}/{west} median semiMajor 0.85 > 0.8)", arm="overconfident")
+
+    def test_overconfident_with_honest_ellipses_fails(self):
+        # biased's capture scored as overconfident: the ellipses are honest.
         self._east_fail(acc=20)
         self.assertFailsWith("overconfident control not caught", arm="overconfident")
 

@@ -42,6 +42,7 @@ d440a docker-compose.demo-n2ho.yml scripts/demo/d440a.compose.yml
 d440a-m0 docker-compose.demo-n2ho.yml scripts/demo/d440a-m0.compose.yml scripts/demo/d440a-page-all.compose.yml
 d440c docker-compose.demo-n2ho.yml scripts/demo/d440c.compose.yml
 d446a docker-compose.demo-n2ho.yml scripts/demo/d446a.compose.yml
+d446b docker-compose.demo-n2ho.yml scripts/demo/d446b.compose.yml
 semantic docker-compose.demo-n2ho.yml config/demo-semantic/compose.override.yml
 nkef docker-compose.demo-n2ho.yml config/demo-nkef/compose.override.yml
 d443a docker-compose.demo-d443a.yml
