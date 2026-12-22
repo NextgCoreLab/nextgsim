@@ -680,6 +680,11 @@ class ScoreTest(unittest.TestCase):
         r.west += [(r.end - 2_000, W + self.ISAC_READ), (r.end - 1_000, W + self.ISAC_READ)]
         self.assertFailsWith(r, "off-all: gnb-west logged `audit: rejected isac-hints` 2 times, expected at most 1")
 
+    def test_off_all_the_isac_read_line_before_the_relocation_fails(self):
+        r = Run("off-all")
+        r.west.append((r.t_c - 5_000, W + self.ISAC_READ))
+        self.assertFailsWith(r, "off-all: gnb-west logged `audit: rejected isac-hints` before the relocation")
+
     def test_off_all_another_audit_line_fails(self):
         r = Run("off-all")
         r.west.append((r.end - 2_000, W + self.ISAC_READ))

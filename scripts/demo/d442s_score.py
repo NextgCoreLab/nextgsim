@@ -64,9 +64,9 @@ The arms (K's are the first seven; the rest are compose-only):
                      start and gnb-west `refused validation=UNKNOWN` for it,
                      the A3 chain.
   off-all            no demo anywhere: D442A's off checks for both sides, no
-                     D442S line (bar each gNB's one audit line for the
-                     harness's own isac-hints read), HINT or metric, both
-                     isac-hints refused,
+                     D442S line (bar each gNB's one audit line, after the
+                     relocation, for the harness's own isac-hints read),
+                     HINT or metric, both isac-hints refused,
                      both SEN2 setups, the A3 chain, 20/20 pings.
   observe            gnb-west in mode observe from start-up: as
                      runtime-switch without the switch.
@@ -295,17 +295,24 @@ def check_no_capture_hints(run, s, label):
 def check_no_d442s(run, s, label, logs):
     """No D442S line or banner in `logs`. A gNB's one `audit: rejected
     isac-hints` line is the harness's own isac-hints read (the refusal
-    check_isac_refused wants), not the demo."""
+    check_isac_refused wants), not the demo. The harness reads isac-hints
+    after the pings, which follow the relocation, so that line counts as the
+    read only at or after amfd's `relocated`; one before it fails."""
+    rel = a.first(run.amf, b.RELOCATED_RE)
     for name in logs:
         log = getattr(run, name.replace("gnb-", ""))
-        lines = [m.string for _, m in a.every(log, D442S_LINE)]
-        reads = [x for x in lines if ISAC_READ_REFUSED.search(x)]
-        other = [x for x in lines if not ISAC_READ_REFUSED.search(x)]
+        lines = [(ms, m.string) for ms, m in a.every(log, D442S_LINE)]
+        reads = [ms for ms, x in lines if ISAC_READ_REFUSED.search(x)]
+        other = [x for _, x in lines if not ISAC_READ_REFUSED.search(x)]
         hit = other or a.first(log, D442S_BANNER) is not None
         s.check(not hit, f"{label}: {name} logged no D442S line", f"{label}: {name} logged a D442S line")
-        if name.startswith("gnb-"):
-            s.check(len(reads) <= 1, f"{label}: {name} refused the harness's isac-hints read at most once",
+        if name.startswith("gnb-") and reads:
+            s.check(len(reads) == 1, f"{label}: {name} refused the harness's isac-hints read once",
                     f"{label}: {name} logged `audit: rejected isac-hints` {len(reads)} times, expected at most 1")
+            s.check(rel is not None and reads[0] >= rel[0],
+                    f"{label}: {name}'s isac-hints refusal is the harness's read (after the relocation)",
+                    f"{label}: {name} logged `audit: rejected isac-hints` before the relocation, "
+                    f"so not the harness's read")
 
 
 def check_isac_refused(run, s, label):
