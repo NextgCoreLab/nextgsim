@@ -15,8 +15,10 @@
 #                     ACTIVATE before its first report, no UE identity in senf's
 #                     log, the SEN2 capture or the Nsenf bodies.
 #   biased            gnb-east switched to biased at runtime (nr-cli, after both
-#   overconfident     setups, before the UE): {east} fails on acc_* (biased) or
-#                     cov95 (overconfident), with still one truth-associated id.
+#   overconfident     setups, before the UE). biased fails {east} on acc_* and
+#                     {west,east} on cov95 (east's bias fuses into the overlap),
+#                     with still one truth-associated id; overconfident fails
+#                     {east} on cov95.
 #   runtime-switch    honest, then gnb-east biased 60 s into the flight: east's
 #                     range error is ~0 before and ~+2 m from the next report.
 #   per-sene | static-selection | hold | one-of-one

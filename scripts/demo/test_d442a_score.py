@@ -138,6 +138,10 @@ class Capture:
         # "acc" (biased) or "cov" (overconfident): east's first 20 epochs are
         # estimated off by 2.3 m with 6 m axes, or 0.36 m off with 0.25 m axes.
         self.east_bad = None
+        # biased's overlap: {west,east} epochs 50-79 fuse honest west with
+        # biased east, 0.92 m off with 0.5 m axes (acc_h holds, cov95 fails),
+        # as the first live run and senfd's calibration show.
+        self.overlap_bias = False
         # Epochs whose object comes without a velocity member (no_velocity).
         self.no_velocity_ks = set()
         # (k_from, k_to, oid): senf's per-phase drone choice names oid for
@@ -186,7 +190,10 @@ class Capture:
             moving = 20 <= k < 110
             vel = {"h_speed": 3.6 if moving else 0.0, "bearing": 90 if moving else 0}
             bad = self.east_bad if 90 <= k < 110 else None
-            if k >= 4 and bad == "acc":
+            fused = self.overlap_bias and 50 <= k < 80
+            if fused:
+                objs.append(wire_object(OID, (p[0] + 0.9, p[1] - 0.2, p[2]), t, a=0.5, b=0.5, h=0.5, **vel))
+            elif k >= 4 and bad == "acc":
                 objs.append(wire_object(OID, (p[0] + 2.3, p[1] - 0.2, p[2]), t, a=6.0, b=6.0, h=6.0, **vel))
             elif k >= 4 and bad == "cov":
                 objs.append(wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t, a=0.25, b=0.25, **vel))
@@ -211,7 +218,9 @@ class Capture:
                     # The phase's drone is the split id; this epoch has no such object.
                     line.update({k2: "-" for k2 in ("drone", "truth_t", "err_h", "err_v", "acc_h", "acc_v",
                                                      "cov95")})
-                if bad == "acc":
+                if fused:
+                    line.update({"err_h": "0.922", "cov95": "0"})
+                elif bad == "acc":
                     line.update({"err_h": "2.309", "acc_h": "0"})
                 elif bad == "cov":
                     line["cov95"] = "0"
@@ -531,8 +540,10 @@ class ScoreTest(unittest.TestCase):
 
     def _east_fail(self, acc=None, cov=None):
         # East's first 20 epochs are off (acc) or overconfident (cov), so its
-        # phase line FAILs with 21 of 41 hits against a floor of 37.
+        # phase line FAILs with 21 of 41 hits against a floor of 37. A biased
+        # east also fails the overlap's cov95 (16 of 46 against 42).
         self.c.east_bad = "acc" if acc else "cov"
+        self.c.overlap_bias = bool(acc)
 
     def test_biased_needs_an_acc_failure_in_east(self):
         self._east_fail(acc=20)
@@ -541,6 +552,24 @@ class ScoreTest(unittest.TestCase):
 
     def test_biased_without_its_signature_fails(self):
         self.assertFailsWith("validation {east}: biased control not caught", arm="biased")
+
+    def test_biased_with_a_passing_overlap_fails(self):
+        # A biased east fuses into {west,east}: an overlap that PASSes means
+        # the bias never reached it (calibration: cov95 0.0139).
+        self._east_fail(acc=20)
+        self.c.overlap_bias = False
+        self.assertFailsWith("validation {west,east}: biased control not caught (cov95=46 floor=42 "
+                             "verdict=PASS)", arm="biased")
+
+    def test_biased_overlap_failing_on_acc_only_fails(self):
+        # The overlap's signature is cov95; an acc-only FAIL is not it.
+        self._east_fail(acc=20)
+        self.c.phase_edit["{west,east}"] = {"cov95": 46, "acc_h": 10, "verdict": "FAIL"}
+        self.assertFailsWith("validation {west,east}: biased control not caught", arm="biased")
+
+    def test_an_unknown_phase_expectation_is_a_scorer_error(self):
+        with self.assertRaisesRegex(ValueError, "unknown expectation"):
+            s.check_phases(None, None, {"{east}": "PASS-or-any"})
 
     def test_overconfident_needs_a_cov_failure_in_east(self):
         self._east_fail(cov=20)

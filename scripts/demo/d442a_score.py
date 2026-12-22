@@ -734,8 +734,13 @@ def late_dropped(run):
     return int(float(m.group(1))) if m else 0
 
 
-def check_phases(run, s, want):
-    """want: {phase: "PASS" | "FAIL-acc" | "FAIL-cov" | "PASS-or-any"}."""
+def check_phases(run, s, want, control=None):
+    """want: {phase: "PASS" | "FAIL-acc" | "FAIL-cov"}; any other value is a
+    scorer bug, so it raises rather than leave the phase unchecked. control
+    names the arm in a FAIL-cov miss (default: overconfident)."""
+    unknown = sorted({e for e in want.values() if e not in ("PASS", "FAIL-acc", "FAIL-cov")})
+    if unknown:
+        raise ValueError(f"check_phases: unknown expectation(s) {unknown}")
     v = validations(run)
     late = late_dropped(run)
     for phase, expect in want.items():
@@ -758,7 +763,7 @@ def check_phases(run, s, want):
                     f"acc_v={line['acc_v']} floor={line['floor']} verdict={line['verdict']})")
         elif expect == "FAIL-cov":
             s.check(line["verdict"] == "FAIL" and cov_fail, f"validation {phase}: cov95 FAIL (the control)",
-                    f"validation {phase}: overconfident control not caught (cov95={line['cov95']} "
+                    f"validation {phase}: {control or 'overconfident'} control not caught (cov95={line['cov95']} "
                     f"floor={line['floor']} verdict={line['verdict']})")
     return v
 
@@ -1202,8 +1207,21 @@ def score(arm, d, off_side=None):
         return finish(s, d, run)
 
     want = {"{west}": "PASS", "{west,east}": "PASS", "{east}": "PASS"}
+    control = None
     if arm == "biased":
+        # gnb-east is biased from before the flight, so {west,east} fuses
+        # honest west with biased east: about half the bias reaches the
+        # fused estimate (0.94 m live) while the covariance, with no bias
+        # state, stays as small as the honest one. senfd's calibration
+        # (NextgCoreLab/nextgcore#2505, calibration_live Biased, 1000 replays
+        # at 100 ms) measured {west,east} cov95 0.0139 and acc_h 0.78; per
+        # replay, on the same seeds, cov95 fails in 1000 of 1000 and acc in
+        # about half, so only cov95 is asserted there. The first live run
+        # (OpenShift, 2026-12-22) had cov95 5/48 and acc_h 37/48 against a
+        # floor of 38.
+        want["{west,east}"] = "FAIL-cov"
         want["{east}"] = "FAIL-acc"
+        control = "biased"
     elif arm == "runtime-switch":
         want = {"{west}": "PASS", "{east}": "FAIL-acc"}
         sw = run.facts.get("switch_ms")
@@ -1219,7 +1237,7 @@ def score(arm, d, off_side=None):
             s.check(held, f"runtime-switch: east's median range error {mb} m before, {ma} m after",
                     f"runtime-switch: east's median range error before/after is {mb}/{ma} m, "
                     f"expected about 0/+{BIAS_M:g} m")
-    check_phases(run, s, want)
+    check_phases(run, s, want, control)
     check_epochs(run, s)
     check_prediction(run, s, "PASS")
     check_echo(run, s, "east")
