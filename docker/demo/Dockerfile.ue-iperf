@@ -1,0 +1,40 @@
+# nextgsim-ue-iperf: the demo-only UE image of demo D446B (nextgsim#484): the
+# stock UE image (Dockerfile.ue-local) plus a pinned iperf3, and nothing else.
+# The demo runs it twice: as the UE (nr-ue, the inherited ENTRYPOINT, with the
+# iperf3 client run by `exec`), and as the iperf3 server and downlink sender in
+# the UPF's network namespace (compose `network_mode: service:upf`, a k8s
+# sidecar of the upf pod).
+#
+# DEMO-ONLY: it is in docker/release-images.json `excluded`, so release.yml
+# never builds or publishes it. The release UE image is unchanged.
+#
+# Build it with docker/demo/build-ue-iperf.sh, never by hand: the helper refuses
+# a base that is not already local (an unqualified name would otherwise be
+# pulled from a Docker Hub namespace this repo does not control), and proves the
+# base was reused (its layers are a prefix of this image's, plus one).
+#   docker/demo/build-ue-iperf.sh nextgsim-ue:latest nextgsim-ue-iperf:latest
+#
+# The base is the UE image just built from the same checkout, so it is pinned by
+# that commit and by the debian digest in Dockerfile.ue-local; it has no
+# registry digest of its own.
+ARG UE_IMAGE=nextgsim-ue:latest
+FROM ${UE_IMAGE}
+
+# iperf3 and libiperf0 at bookworm's exact version (sources.debian.org,
+# 2026-12-19). When Debian supersedes it, the build fails with apt's
+# "Version '...' for 'iperf3' was not found". To bump: read the version
+# bookworm now has (`apt-cache policy iperf3` in the base, or
+# https://sources.debian.org/src/iperf3/) and set IPERF3_VERSION to it; both
+# packages come from the one source package, so they share it.
+# DEBIAN_FRONTEND: Debian's iperf3 asks (debconf) whether to start a daemon; the
+# non-interactive answer is no.
+ARG IPERF3_VERSION=3.12-1+deb12u2
+RUN apt-get -o Acquire::Retries=3 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y \
+         --no-install-recommends \
+         "iperf3=${IPERF3_VERSION}" "libiperf0=${IPERF3_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
+
+# No ENTRYPOINT, CMD, USER, EXPOSE or WORKDIR: all of Dockerfile.ue-local's are
+# inherited (nr-ue, root, 4997, /etc/nextgsim), so the image is a drop-in for the
+# UE image. build-ue-iperf.sh fails if the entrypoint or the user changed.
