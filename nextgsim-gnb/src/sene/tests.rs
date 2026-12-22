@@ -966,6 +966,39 @@ async fn a_failed_setup_backs_off() {
         .is_some_and(|e| e.contains("500")));
 }
 
+/// `last_error_ms` (nextgsim#773): unset before any failure, set with
+/// `last_error` by a refused setup, and left alone by the setup that recovers,
+/// whose `last_setup_ms` is then the later of the two.
+#[tokio::test]
+async fn a_recovered_setup_failure_is_older_than_the_last_setup() {
+    let senf = SenF::new().setup_answers(&[
+        (500, fixture("error-500-insufficient-resources")),
+        active_setup(),
+    ]);
+    let (mut c, _stub, _dir) = client(senf, true).await;
+    {
+        let s = c.status().lock().unwrap().clone();
+        assert_eq!((s.last_error.as_deref(), s.last_error_ms), (None, None));
+    }
+    let before = unix_ms();
+    assert!(matches!(c.step(&[], 0).await, Outcome::SetupFailed(_)));
+    let failed = c.status().lock().unwrap().clone();
+    let at = failed.last_error_ms.expect("a failure sets last_error_ms");
+    assert!(failed.last_error.is_some());
+    assert!((before..=unix_ms()).contains(&at), "{at}");
+    assert_eq!(failed.last_setup_ms, None);
+
+    // The clock moves on before the retry, so the two times can differ.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    c.next_setup_at = None;
+    assert_eq!(c.step(&[], 100).await, Outcome::SetUp);
+    let s = c.status().lock().unwrap().clone();
+    assert_eq!(s.last_error, failed.last_error, "recovery keeps the error");
+    assert_eq!(s.last_error_ms, Some(at), "and its time");
+    assert!(s.last_setup_ms.is_some_and(|t| t > at), "{s:?}");
+    assert_eq!(s.setups, 1);
+}
+
 /// The backoff doubles to its cap and no further.
 #[tokio::test]
 async fn the_backoff_is_capped() {

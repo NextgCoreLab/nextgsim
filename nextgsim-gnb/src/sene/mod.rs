@@ -255,8 +255,12 @@ pub struct Status {
     pub doppler_omitted: u64,
     /// The most detections per report in force.
     pub max_detections: usize,
-    /// The last failure, if any.
+    /// The last failure, if any. Recovery leaves it set.
     pub last_error: Option<String>,
+    /// When `last_error` was set, Unix ms (nextgsim#773); `None` until the first
+    /// failure. A setup failure the client has since recovered from is older
+    /// than `last_setup_ms`.
+    pub last_error_ms: Option<u64>,
     /// Demo D442A `biased`: detections whose biased range fell beyond
     /// `sensingRangeM` and were dropped.
     #[cfg(feature = "demo-d442a-senf-tracking")]
@@ -500,7 +504,11 @@ impl Sen2Client {
             self.failing = true;
         }
         let why = format!("{what}: {why}");
-        self.set_status(|s| s.last_error = Some(why));
+        let now = unix_ms();
+        self.set_status(|s| {
+            s.last_error = Some(why);
+            s.last_error_ms = Some(now);
+        });
     }
 
     fn recovered(&mut self) {
