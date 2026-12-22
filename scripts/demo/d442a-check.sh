@@ -76,6 +76,7 @@
 #   for i in $(seq 1 10); do DEMO_SEED=$i scripts/demo/d442a-check.sh story || break; done
 #   Reverts (nextgsim code, through revert-run.sh):
 #     revert-run.sh --expect 'first echo from RLS' scripts/demo/reverts/442a-echo.patch -- scripts/demo/d442a-check.sh story
+#     revert-run.sh --expect 'first echo from RLS' scripts/demo/reverts/442a-rls-handles.patch -- scripts/demo/d442a-check.sh story
 #     revert-run.sh --expect 'validation {east}' scripts/demo/reverts/442a-frame.patch -- scripts/demo/d442a-check.sh story
 #
 # Environment:

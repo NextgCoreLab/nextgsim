@@ -1,5 +1,7 @@
-Revert arm 442a-echo (nextgsim#469 S3): the RLS stops offering the Echo of an
-acknowledged heartbeat to the ISAC task, so no SEN2 report senses the drone.
+Revert arm 442a-echo (nextgsim#469 S3): removes the demo's own Echo offer.
+The RLS stops offering the Echo of an acknowledged heartbeat to the ISAC
+task, so no SEN2 report senses the drone. This is not the #452 fix (the 6G
+handles in the tasks' bases): 442a-rls-handles.patch reverts that.
   revert-run.sh --expect 'first echo from RLS' scripts/demo/reverts/442a-echo.patch \
     -- scripts/demo/d442a-check.sh story
 --- a/nextgsim-gnb/src/rls/task.rs
