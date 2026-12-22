@@ -1,0 +1,63 @@
+# Override for nextgcore's docker/rust/docker-compose.demo-n2ho.yml, used by
+# scripts/demo/d446b-check.sh (nextgsim#484, demo D446B). It publishes nothing
+# (the check asserts the merged model has no published port) and adds no port
+# outside the UPF's network namespace.
+#
+#   ue        the demo-only nextgsim-ue-iperf image (docker/demo/Dockerfile.ue-iperf:
+#             the UE image plus iperf3), so the UE can run the iperf3 client.
+#             nr-ue starts exactly as in the base file.
+#   iperf-dn  the same image, in the UPF's network namespace: the iperf3 server
+#             and, with the client's -R, the downlink sender. It binds only
+#             10.45.0.1 (the UE subnet's gateway on the UPF's TUN), so only
+#             traffic that crossed a PDU session reaches it. It runs as nobody
+#             (port 5201 needs no capability), with restart "no": its user and
+#             restart setting are its own; network_mode shares the netns only,
+#             and upf keeps the base file's on-failure:5.
+#   smf       smf.policy.pcc_sdf_enforcement set from D446B_SMF_SDF (default
+#             true): the PCF's PCC rules are enforced at the UPF. The knob-off
+#             revert arm sets it false. The startup line
+#             `smf.policy.pcc_sdf_enforcement=<v>` is the check's proof.
+#   gnb-east  the D446B gNB (config/demo-agent-mbr/gnb.yaml, staged as
+#             gnb-n2ho-target.yaml), at D446B_GNB_TAG when a revert arm built a
+#             patched gNB image, else at NEXTGSIM_TAG like every other image.
+services:
+  ue:
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue-iperf:${NEXTGSIM_TAG:-latest}
+
+  gnb-east:
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-gnb:${D446B_GNB_TAG:-${NEXTGSIM_TAG:-latest}}
+
+  smf:
+    entrypoint: ["/bin/sh", "-c"]
+    environment:
+      D446B_SMF_SDF: ${D446B_SMF_SDF:-true}
+    command:
+      - |
+        set -eu
+        case "$$D446B_SMF_SDF" in true|false) ;; *) echo "D446B_SMF_SDF must be true or false, got '$$D446B_SMF_SDF'" >&2; exit 1 ;; esac
+        if grep -qE '^  policy:' /etc/nextgcore/smf.yaml; then
+          echo "smf.yaml already has an smf.policy block; this override would duplicate it" >&2; exit 1
+        fi
+        sed "s/^smf:$$/smf:\n  policy:\n    pcc_sdf_enforcement: $$D446B_SMF_SDF/" /etc/nextgcore/smf.yaml > /tmp/smf.yaml
+        grep -q "^    pcc_sdf_enforcement: $$D446B_SMF_SDF$$" /tmp/smf.yaml
+        exec /usr/local/bin/nf-binary -c /tmp/smf.yaml
+
+  iperf-dn:
+    image: ${NEXTGSIM_IMAGE_PREFIX:-nextgsim}-ue-iperf:${NEXTGSIM_TAG:-latest}
+    network_mode: "service:upf"
+    user: "65534:65534"
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        i=0
+        until ip -4 addr show | grep -q 'inet 10\.45\.0\.1/'; do
+          i=$$((i + 1))
+          if [ "$$i" -gt 180 ]; then echo "iperf-dn: no 10.45.0.1 in the UPF's netns after 180 s" >&2; exit 1; fi
+          sleep 1
+        done
+        exec iperf3 -s -B 10.45.0.1 -p 5201 --forceflush
+    depends_on:
+      upf:
+        condition: service_healthy

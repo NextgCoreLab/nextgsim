@@ -574,6 +574,30 @@ done
 err="$("$here/d443f-reverts.sh" sideways 2>&1)" && not_ok "d443f-reverts.sh sideways passed" || true
 case "$err" in *"unknown revert arm 'sideways'"*) ok "d443f-reverts.sh: an unknown arm is refused" ;; *) not_ok "d443f-reverts.sh sideways: $err" ;; esac
 
+# --- D446B's verdict on canned evidence, and its refusals (#484) --------------
+"$here/d446b-selftest.sh" > "$work/d446b-selftest.out" 2>&1 \
+    || { cat "$work/d446b-selftest.out" >&2; not_ok "d446b-selftest.sh failed"; }
+ok "d446b-selftest.sh: $(tail -1 "$work/d446b-selftest.out")"
+# Refused before any docker call. The stderr is kept (stdout is dropped).
+# shellcheck disable=SC2069
+d446b() { "$here/d446b-check.sh" "$@" 2>&1 >/dev/null; }
+for bad in "||bogus|usage:" "sideways||arbitrated|unknown D446B_REVERT 'sideways'" \
+    "knob-off||off|runs under arbitrated, not off" "|/nonexistent|runtime-switch|needs nr-cli" \
+    "|fast|arbitrated|D446B_RATE 'fast'"; do
+    IFS='|' read -r r x a want <<< "$bad"
+    case "$want" in
+        *nr-cli*) err="$(D446B_REVERT="$r" NR_CLI="$x" d446b "$a")" && not_ok "d446b-check.sh $a passed" || true ;;
+        *D446B_RATE*) err="$(D446B_REVERT="$r" D446B_RATE="$x" d446b "$a")" && not_ok "d446b-check.sh $a passed" || true ;;
+        *) err="$(D446B_REVERT="$r" d446b "$a")" && not_ok "d446b-check.sh $a passed" || true ;;
+    esac
+    case "$err" in *"$want"*) ok "d446b-check.sh $a: refused ($want)" ;; *) not_ok "d446b-check.sh $a: $err" ;; esac
+done
+err="$("$here/d446b-reverts.sh" sideways 2>&1)" && not_ok "d446b-reverts.sh sideways passed" || true
+case "$err" in *"unknown revert arm 'sideways'"*) ok "d446b-reverts.sh: an unknown arm is refused" ;; *) not_ok "d446b-reverts.sh sideways: $err" ;; esac
+"$here/d446b-reverts.sh" --check > "$work/d446b-reverts-check.out" 2>&1 \
+    || { cat "$work/d446b-reverts-check.out" >&2; not_ok "d446b-reverts.sh --check failed"; }
+ok "d446b-reverts.sh --check: both patch arms apply"
+
 # --- d440a-check.sh refuses a bad run before it touches docker (#462 PR 3c) ---
 # Only the refusal on stderr is kept (stdout is dropped), hence the order.
 # shellcheck disable=SC2069

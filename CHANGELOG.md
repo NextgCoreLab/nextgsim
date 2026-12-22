@@ -12,6 +12,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- Demo D446B's check (#484): `scripts/demo/d446b-check.sh` runs the demo on nextgcore's two-gNB
+  compose stack with `scripts/demo/d446b.compose.yml` (the UE on the `nextgsim-ue-iperf` image, an
+  iperf3 server in the UPF's network namespace on 10.45.0.1:5201, smfd with
+  `smf.policy.pcc_sdf_enforcement` on) and the configs in `config/demo-agent-mbr/`. Arms
+  `arbitrated`, `no-agents`, `off`, `runtime-switch` and `invalid` collect all their evidence and
+  then `scripts/demo/d446b-verdict.sh` judges every item: the gNB audit chain, one PCF create, the
+  smfd-upfd-smfd chain on one UPF SEID by timestamp, the iperf3 downlink capped at the MBR (or not),
+  and upfd's `qer_gate` drops against iperf3's losses. `scripts/demo/d446b-selftest.sh` checks the
+  verdict on canned evidence on every PR, built by `scripts/demo/d446b-fixtures.sh`. The verdict also
+  reads `kubectl logs` (with or without `--timestamps`) and a demo gNB named by `D446B_DEMO_GNB`, for
+  the k8s scenario. `scripts/demo/d446b-reverts.sh` holds three revert
+  arms (smfd's knob off, the supersede patch, no POST: `reverts/446b-post.patch`). Live runs wait
+  for the operator's clusters.
 - Demo D446B's UE image, `nextgsim-ue-iperf` (#484): the stock UE image plus iperf3 at a pinned
   bookworm version (`docker/demo/Dockerfile.ue-iperf`), for the demo's UE and its downlink sender
   in the UPF's network namespace. `docker/demo/build-ue-iperf.sh <base> <tag>` builds it from a UE
