@@ -279,6 +279,39 @@ for arm in observe off-both; do
         "$work/d442s-dry.out" || not_ok "d442s drift ($arm): $(cat "$work/d442s-dry.out")"
 done
 ok "d442s-check.sh: a drifted config (two D442S keys) fails key_set and key_drop"
+# consent-off reads gnb-west's id for the UE from its first Initial UE line, in
+# either form nextgsim-gnb logs (#781: a UE set up through RRCSetupComplete gets
+# only `Initial UE Message via ... (ue_id=<n>, ...)`). Each such format string in
+# the gNB's source, filled in, must give its id, so a reworded line fails here.
+eval "$(grep -E '^initial_ue_re=' "$here/d442s-arms.sh")"
+[ -n "${initial_ue_re:-}" ] || not_ok "d442s-arms.sh defines no initial_ue_re"
+ue_id_of() { sed -nE "s/.*${initial_ue_re}.*/\\2/p" "$1" | head -1; }
+{
+    echo 'gnb-west-1  | 2026-12-22T10:33:09.641270Z  INFO nextgsim_gnb::rrc::task: Initial UE Message via ASN.1 RRCSetupComplete path (ue_id=3, nas_len=23)'
+    echo 'gnb-west-1  | 2026-12-22T10:33:09.641290Z  INFO nextgsim_gnb::ngap::task: Sending Initial UE Message: ue_id=3, ran_ue_ngap_id=1, amf_id=0, stream=1, len=76'
+    echo 'gnb-west-1  | 2026-12-22T10:36:32.627181Z  INFO nextgsim_gnb::rrc::task: Initial UE Message via ASN.1 RRCSetupComplete path (ue_id=4, nas_len=23)'
+} >"$work/initial-ue.log"
+[ "$(ue_id_of "$work/initial-ue.log")" = 3 ] || not_ok "d442s-arms.sh: no ue_id 3 from the first RRCSetupComplete Initial UE line"
+grep -v 'Initial UE Message via' "$work/initial-ue.log" >"$work/initial-ue-ngap.log"
+[ -z "$(ue_id_of "$work/initial-ue-ngap.log")" ] || not_ok "d442s-arms.sh read a ue_id from the ngap task's Sending Initial UE Message"
+mkdir -p "$work/initial-ue-src"
+n_fmt="$(python3 -I - "$repo/nextgsim-gnb/src" "$work/initial-ue-src" <<'PY'
+import pathlib, re, sys
+src, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+fmts = sorted({m for f in src.rglob("*.rs") for m in re.findall(r'"([^"]*Initial UE[^"]*\(ue_id=\{\}[^"]*)"', f.read_text())})
+for i, fmt in enumerate(fmts):
+    (out / f"src-{i}.log").write_text(f"gnb-west-1  | INFO nextgsim_gnb::rrc::task: {fmt.replace('{}', '7')}\n")
+print(len(fmts))
+PY
+)" || not_ok "the Initial UE format strings in nextgsim-gnb's source"
+[ "${n_fmt:-0}" -ge 2 ] || not_ok "nextgsim-gnb's source has ${n_fmt:-0} Initial UE line(s) with a (ue_id=, expected the RRCSetupComplete and raw-NAS ones"
+for f in "$work"/initial-ue-src/src-*.log; do
+    [ "$(ue_id_of "$f")" = 7 ] || not_ok "d442s-arms.sh reads no ue_id from: $(cat "$f")"
+done
+old_re='(forwarding to NGAP as Initial UE) \(ue_id=([0-9]+)\)'
+[ -z "$(initial_ue_re="$old_re" ue_id_of "$work/initial-ue.log")" ] \
+    || not_ok "control: the raw-NAS-only expression read the RRCSetupComplete line"
+ok "d442s-arms.sh: consent-off's UE id from the first Initial UE line, either form (${n_fmt:-0} in nextgsim-gnb's source)"
 
 # --- D441D (#467): the episode scorer and the check's dry run ------------------
 python3 -I "$here/test_d441d_score.py" >"$work/d441d-score.out" 2>&1 \

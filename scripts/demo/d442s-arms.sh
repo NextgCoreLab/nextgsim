@@ -20,6 +20,12 @@ setup_wait="${D442S_SETUP_WAIT_S:-120}"
 settle_s="${D442S_SETTLE_S:-10}"
 consent_ue="${D442S_CONSENT_UE:-}"
 truth_offset="${D442S_TRUTH_OFFSET_M:-15}"
+# The two lines nextgsim-gnb (rrc/task.rs) logs as it sends a UE's Initial UE
+# Message, as a sed -E expression whose second group is the gNB's ue_id: the
+# RRCSetupComplete path's `Initial UE Message via <decode path> RRCSetupComplete
+# path (ue_id=<n>, nas_len=<k>)`, which a UE that sets up through RRC gets, and
+# the raw-NAS path's `forwarding to NGAP as Initial UE (ue_id=<n>)` (#781).
+initial_ue_re='(Initial UE Message via [^ ]+ RRCSetupComplete path|forwarding to NGAP as Initial UE) \(ue_id=([0-9]+)[,)]'
 if [ "$path" = p1 ]; then run_s="${D442S_RUN_S:-80}" restart_s=33; else run_s="${D442S_RUN_S:-100}" restart_s=43; fi
 for v in "$setup_wait" "$settle_s" "${consent_ue:-0}" "$run_s"; do
     case "$v" in '' | *[!0-9]*) echo "D442S_SETUP_WAIT_S, D442S_SETTLE_S, D442S_CONSENT_UE and D442S_RUN_S must be decimal integers, got '$v'" >&2; exit 2 ;; esac
@@ -247,8 +253,7 @@ case "$arm" in
         if [ -z "$consent_ue" ]; then
             # gnb-west's id for the drone's UE, from its first Initial UE.
             demo_logs gnb-west "$DEMO_ARTEFACTS/gnb-west.log"
-            consent_ue="$(sed -nE 's/.*forwarding to NGAP as Initial UE \(ue_id=([0-9]+)\).*/\1/p' \
-                "$DEMO_ARTEFACTS/gnb-west.log" | head -1)"
+            consent_ue="$(sed -nE "s/.*${initial_ue_re}.*/\\2/p" "$DEMO_ARTEFACTS/gnb-west.log" | head -1)"
             [ -n "$consent_ue" ] || { demo_fail "[gnb-west] no Initial UE line to read the UE id from (D442S_CONSENT_UE)"; exit 3; }
         fi
         consent_off_ms="$(now_ms)"

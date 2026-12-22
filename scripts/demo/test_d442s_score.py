@@ -64,9 +64,10 @@ def t_c_s(speed):
     return hi
 
 
-def isac(hints, consent=True):
+def isac(hints, consent=True, counters=None):
     return "Response:\n" + json.dumps({"schema": "nextgsim.isac-hints/1", "consentDefault": consent,
-                                       "counters": {"received": len(hints)}, "hints": hints}, indent=2) + "\n"
+                                       "counters": counters or {"received": len(hints)}, "hints": hints},
+                                      indent=2) + "\n"
 
 
 REFUSAL = "Error: isac-hints: demo d442s-sense-to-connect is not active in this gNB\n"
@@ -176,7 +177,9 @@ class Run:
         if reason:
             rec["reason"] = reason
         rec["outcome"] = {"outcome": outcome} if outcome else None
-        self.isac["west"] = isac({oid: rec})
+        counters = {"received": 1, "refused": {reason: 1} if reason else {}}
+        counters.update({"observed": 1} if decision == "observed" else {decision: 1} if decision != "refused" else {})
+        self.isac["west"] = isac({oid: rec}, counters=counters)
 
     # -- the arms ------------------------------------------------------------------
 
@@ -564,6 +567,53 @@ class ScoreTest(unittest.TestCase):
                        "observe from nr-cli; applies to the next decision"))
         self.assertFailsWith(r, "runtime-switch: the observe line is not after the switch")
 
+    def observe_as_k8s(self, arm):
+        """The observe decision as 20261222T102122Z-observe logged it on k8s:
+        waiting, waiting, observe at in_ms=804, then senfd's next HINT 184 ms
+        past the crossing with the overlap's verdict, refused. isac-hints keeps
+        the refusal as obj's record and counts the observe."""
+        r = Run(arm)
+        r.west = [x for x in r.west if "ISAC: SEN2 hint" not in x[1]]
+        r.gnb(f"ISAC: SEN2 hint obj={OID} waiting (in_ms=2790)", r.t_c - 2_790)
+        r.gnb(f"ISAC: SEN2 hint obj={OID} waiting (in_ms=1296)", r.t_c - 1_296)
+        r.gnb(f"ISAC: SEN2 hint obj={OID} observe (validation=PASS, in_ms=804)", r.t_c - 804)
+        r.gnb(f"ISAC: SEN2 hint obj={OID} refused validation=FAIL n=29", r.t_c + 184)
+        r.isac["west"] = isac(
+            {OID: {"crossing_in_ms": -184, "decision": "refused", "outcome": None, "reason": "validation_not_pass",
+                   "t_ms": r.t_c + 184, "target_cell": None, "ue_id": None}},
+            counters={"acted": 0, "dropped": 0, "failed": 0, "links_evicted": 0, "observed": 1, "received": 4,
+                      "refused": {"validation_not_pass": 1}, "sent": 0, "superseded": 0, "waiting": 2})
+        return r
+
+    def test_observe_a_later_refused_hint_passes(self):
+        for arm in ("runtime-switch", "observe"):
+            with self.subTest(arm=arm):
+                self.assertPasses(self.observe_as_k8s(arm))
+
+    def test_observe_never_observed_fails(self):
+        for arm in ("runtime-switch", "observe"):
+            with self.subTest(arm=arm):
+                r = self.observe_as_k8s(arm)
+                r.west = [x for x in r.west if " observe (validation=PASS" not in x[1]]
+                r.isac["west"] = r.isac["west"].replace('"observed": 1', '"observed": 0')
+                got = self.assertFailsWith(r, f"{arm}: no `observe` decision for obj={OID}")
+                self.assertTrue(any("counters.observed is 0" in f for f in got["fails"]), got["fails"])
+
+    def test_observe_after_t_c_fails(self):
+        r = self.observe_as_k8s("observe")
+        r.west = [(r.t_c + 100 if " observe (validation=PASS" in t else ms, t) for ms, t in r.west]
+        self.assertFailsWith(r, f"observe: the first observe for obj={OID} is not before t_c")
+
+    def test_observe_isac_hints_without_the_observe_count_fails(self):
+        r = self.observe_as_k8s("observe")
+        r.isac["west"] = r.isac["west"].replace('"observed": 1', '"observed": 0')
+        self.assertFailsWith(r, "observe: isac-hints counters.observed is 0, expected >= 1")
+
+    def test_observe_a_sent_record_fails(self):
+        r = self.observe_as_k8s("observe")
+        r.isac["west"] = r.isac["west"].replace('"decision": "refused"', '"decision": "sent"')
+        self.assertFailsWith(r, f"observe: isac-hints obj={OID} last decision is 'sent'")
+
     def test_runtime_switch_without_switch_ms_is_a_harness_error(self):
         r = Run("runtime-switch")
         del r.facts["switch_ms"]
@@ -610,6 +660,31 @@ class ScoreTest(unittest.TestCase):
     def test_off_all_a_d442s_line_fails(self):
         r = Run("off-all")
         r.gnb("no HINT received yet sene=west (is senfd d442s on?)", T0 + 34_000)
+        self.assertFailsWith(r, "off-all: gnb-west logged a D442S line")
+
+    # The gNBs' audit line for the harness's own isac-hints read, as
+    # 20261222T104558Z-off logged it on k8s.
+    ISAC_READ = "nextgsim_gnb::sensing_hints: [demo:d442s-sense-to-connect] audit: rejected isac-hints from nr-cli: " \
+        "the demo is not active"
+
+    def test_off_arms_the_harness_isac_read_line_passes(self):
+        for arm, shape in (("off-all", None), ("off-both", None), ("mixed", None), ("off-gnb", "key-absent")):
+            with self.subTest(arm=arm):
+                r = Run(arm, shape=shape)
+                r.west.append((r.end - 2_000, W + self.ISAC_READ))
+                r.east.append((r.end - 1_998, W + self.ISAC_READ))
+                self.assertPasses(r)
+
+    def test_off_all_the_isac_read_line_twice_fails(self):
+        r = Run("off-all")
+        r.west += [(r.end - 2_000, W + self.ISAC_READ), (r.end - 1_000, W + self.ISAC_READ)]
+        self.assertFailsWith(r, "off-all: gnb-west logged `audit: rejected isac-hints` 2 times, expected at most 1")
+
+    def test_off_all_another_audit_line_fails(self):
+        r = Run("off-all")
+        r.west.append((r.end - 2_000, W + self.ISAC_READ))
+        r.west.append((r.end - 1_000, W + "nextgsim_gnb::sensing_hints: [demo:d442s-sense-to-connect] audit: "
+                       "rejected isac-consent from nr-cli: the demo is not active"))
         self.assertFailsWith(r, "off-all: gnb-west logged a D442S line")
 
     def test_off_all_a_hint_metric_fails(self):

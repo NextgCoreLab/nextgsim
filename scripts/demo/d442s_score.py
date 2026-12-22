@@ -48,8 +48,12 @@ The arms (K's are the first seven; the rest are compose-only):
                      then the A3 chain. Writes window.json (A3 and
                      HandoverRequired against t_c), for the record only.
   runtime-switch     gnb-west switched act -> observe at runtime: the audit
-                     line, then `observe` for $OID, no hinted handover, the
-                     A3 chain.
+                     line, then `observe` for $OID before t_c, isac-hints
+                     counting it (observed >= 1, $OID's record observed or
+                     a later refusal), no hinted handover, the A3 chain. A
+                     HINT refused after the observe is allowed: the UE stays
+                     on west past t_c, so senfd's next HINT can land inside
+                     the late cap with the overlap's verdict.
   truth-offset       the AF's truth 15 m off: senf HINT validation=FAIL,
                      gnb-west `refused validation=FAIL`, the A3 chain.
   consent-off        gnb-west's `isac-consent UE <u> off` before `unlinked`
@@ -60,7 +64,9 @@ The arms (K's are the first seven; the rest are compose-only):
                      start and gnb-west `refused validation=UNKNOWN` for it,
                      the A3 chain.
   off-all            no demo anywhere: D442A's off checks for both sides, no
-                     D442S line, HINT or metric, both isac-hints refused,
+                     D442S line (bar each gNB's one audit line for the
+                     harness's own isac-hints read), HINT or metric, both
+                     isac-hints refused,
                      both SEN2 setups, the A3 chain, 20/20 pings.
   observe            gnb-west in mode observe from start-up: as
                      runtime-switch without the switch.
@@ -131,6 +137,10 @@ RRC_HINTED = re.compile(r"RRC: sensing-hinted handover for UE (\d+) to cell (\d+
 NO_HINT_YET = re.compile(r"\[demo:d442s-sense-to-connect\] no HINT received yet sene=(\S+) \(is senfd d442s on\?\)")
 HINT_IGNORED = re.compile(r"\[demo:d442a-senf-tracking\] SEN2 HINT ignored: d442s-sense-to-connect not enabled")
 CONSENT_SET = re.compile(r"\[demo:d442s-sense-to-connect\] isac-consent UE (\d+) (on|off) \(from ")
+# The audit line a gNB logs when the harness reads isac-hints with the demo off
+# (sensing_hints.rs): the refusal the off arms require, so not a D442S line.
+ISAC_READ_REFUSED = re.compile(r"\[demo:d442s-sense-to-connect\] audit: rejected isac-hints from nr-cli: "
+                               r"the demo is not active\s*$")
 MODE_SWITCH = re.compile(r"\[demo:d442s-sense-to-connect\] audit: mode act -> observe from ")
 LINK_CONSENT_WARN = re.compile(r"sen2\.link_consent ignored: it belongs to demo d442s-sense-to-connect")
 REFUSED_INACTIVE = "demo d442s-sense-to-connect is not active in this gNB"
@@ -283,10 +293,19 @@ def check_no_capture_hints(run, s, label):
 
 
 def check_no_d442s(run, s, label, logs):
+    """No D442S line or banner in `logs`. A gNB's one `audit: rejected
+    isac-hints` line is the harness's own isac-hints read (the refusal
+    check_isac_refused wants), not the demo."""
     for name in logs:
         log = getattr(run, name.replace("gnb-", ""))
-        hit = a.first(log, D442S_LINE) or a.first(log, D442S_BANNER)
-        s.check(hit is None, f"{label}: {name} logged no D442S line", f"{label}: {name} logged a D442S line")
+        lines = [m.string for _, m in a.every(log, D442S_LINE)]
+        reads = [x for x in lines if ISAC_READ_REFUSED.search(x)]
+        other = [x for x in lines if not ISAC_READ_REFUSED.search(x)]
+        hit = other or a.first(log, D442S_BANNER) is not None
+        s.check(not hit, f"{label}: {name} logged no D442S line", f"{label}: {name} logged a D442S line")
+        if name.startswith("gnb-"):
+            s.check(len(reads) <= 1, f"{label}: {name} refused the harness's isac-hints read at most once",
+                    f"{label}: {name} logged `audit: rejected isac-hints` {len(reads)} times, expected at most 1")
 
 
 def check_isac_refused(run, s, label):
@@ -307,6 +326,24 @@ def check_isac_record(run, s, label, oid, decision, reason=None, outcome=None):
     want = (decision, reason, outcome)
     s.check(got == want, f"{label}: isac-hints obj={oid} {decision}/{reason}/{outcome}",
             f"{label}: isac-hints obj={oid} is {got}, expected {want}")
+
+
+def check_isac_observed(run, s, label, oid):
+    """gnb-west's isac-hints counted an observe, and oid's record (the latest
+    decision) is that observe or a later refusal: never sent, dropped or
+    waiting."""
+    v = isac_hints(run.isac["west"])
+    if v is None:
+        s.fail(f"{label}: gnb-west isac-hints is not {ISAC_SCHEMA}")
+        return
+    rec = (v.get("hints") or {}).get(oid)
+    s.facts["isac_hints_west"] = rec
+    n = (v.get("counters") or {}).get("observed")
+    s.check(isinstance(n, int) and n >= 1, f"{label}: isac-hints counted {n} observe(s)",
+            f"{label}: isac-hints counters.observed is {n!r}, expected >= 1")
+    got = None if rec is None else rec.get("decision")
+    s.check(got in ("observed", "refused"), f"{label}: isac-hints obj={oid} last decision {got}",
+            f"{label}: isac-hints obj={oid} last decision is {got!r}, expected observed or a later refused")
 
 
 def drone(run, s, label):
@@ -448,12 +485,16 @@ def arm_observe(run, s, switched):
             s.harness.append("runtime-switch: run.json has no switch_ms")
     if oid is not None:
         obs = [ms for ms, _, dd in gnb_hints(run.west, oid) if dd.startswith("observe (validation=PASS, in_ms=")]
+        t_c = t_c_ms(run)
         s.check(bool(obs), f"{L}: gnb-west observed obj={oid}", f"{L}: no `observe` decision for obj={oid}")
+        if obs:
+            s.check(t_c is not None and obs[0] <= t_c, f"{L}: the observe decision before t_c",
+                    f"{L}: the first observe for obj={oid} is not before t_c ({t_c})")
         if switched and obs:
             sw = a.first(run.west, MODE_SWITCH)
             s.check(sw is not None and sw[0] <= obs[0], f"{L}: the switch before the observe line",
                     f"{L}: the observe line is not after the switch")
-        check_isac_record(run, s, L, oid, "observed")
+        check_isac_observed(run, s, L, oid)
     check_no_hinted_ho(run, s, L)
     check_a3_chain(run, s, L)
     check_pings(run, s, L)
