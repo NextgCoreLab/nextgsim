@@ -1,0 +1,25 @@
+Revert arm 442a-rls-handles (nextgsim#469 S3): the #452 defect (2db4b94),
+for the RLS only. Before #452 every task was handed a task-base clone taken
+before init_6g_tasks installed the 6G handles, so its `sixg` was None; this
+patch gives the RLS such a base again. offer_echo then returns at its
+`let Some(sixg) = &self.task_base.sixg` guard, the ISAC task never receives
+an Echo, and no SEN2 report senses the drone. The other tasks keep their
+handles.
+  revert-run.sh --expect 'first echo from RLS' scripts/demo/reverts/442a-rls-handles.patch \
+    -- scripts/demo/d442a-check.sh story
+diff --git a/nextgsim-gnb/src/wiring.rs b/nextgsim-gnb/src/wiring.rs
+index 128b4f8..ae16182 100644
+--- a/nextgsim-gnb/src/wiring.rs
++++ b/nextgsim-gnb/src/wiring.rs
+@@ -153,7 +153,10 @@ impl GnbWiring {
+         info!("RRC task spawned");
+         spawn_task(GtpTask::new(task_base.clone()), core.gtp_rx);
+         info!("GTP task spawned");
+-        spawn_task(RlsTask::new(task_base.clone()), core.rls_rx);
++        // REVERT ARM 442a-rls-handles: the RLS's base without the 6G handles.
++        let mut rls_base = task_base.clone();
++        rls_base.sixg = None;
++        spawn_task(RlsTask::new(rls_base), core.rls_rx);
+         info!("RLS task spawned");
+         spawn_task(SctpTask::new(task_base.clone()), core.sctp_rx);
+         info!("SCTP task spawned");
