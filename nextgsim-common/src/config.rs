@@ -3172,6 +3172,44 @@ pub struct EecClientConfig {
     /// nextgcore#1753.
     #[serde(default)]
     pub ees_nf_instance_id: Option<String>,
+    /// The receiver of demo D443B's EAS discovery notifications
+    /// (nextgsim#472). Read only by a UE built with
+    /// `demo-d443b-eas-lifecycle` whose `demo:` block enables it; ignored
+    /// otherwise, so a D443A UE is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<EecNotifyConfig>,
+}
+
+/// Demo D443B's receiver for the EES's EAS discovery notifications
+/// (nextgsim#472, non-normative): where it listens, what the EES is told to
+/// call, and which sources may deliver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EecNotifyConfig {
+    /// The address the receiver binds: the UE's core-side (pod or
+    /// container) address, not the PDU session's.
+    pub listen: std::net::SocketAddr,
+    /// The `host:port` the EES is given in `notificationDestination`, when it
+    /// differs from `listen` (a k8s Service name). Default: `listen`.
+    #[serde(default)]
+    pub advertise: Option<String>,
+    /// Who may deliver: the EES's IP literals, or names (a compose service,
+    /// a k8s headless Service) re-resolved when an unlisted source shows up.
+    /// At least one.
+    pub ees_sources: Vec<String>,
+    /// Where the callback token is written (mode 0600), if anywhere. The
+    /// token is never logged.
+    #[serde(default)]
+    pub token_file: Option<std::path::PathBuf>,
+    /// How often the subscription is refreshed by PUT (s).
+    #[serde(default = "EecNotifyConfig::default_liveness_s")]
+    pub liveness_s: u64,
+}
+
+impl EecNotifyConfig {
+    fn default_liveness_s() -> u64 {
+        10
+    }
 }
 
 impl EecClientConfig {

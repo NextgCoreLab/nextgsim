@@ -159,6 +159,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   413, a refused one 400, never a redirect. An accepted notification is logged with `seq=<k>` from
   eesd's `x-nextg-notify-seq` header, or `seq=-`, and named by its token's label: no part of a
   token is ever logged. D445A keeps its own listener. Part of #472
+- Demo D443B's Act 2 in the UE (#472 P3a, feature `demo-d443b-eas-lifecycle` on nextgsim-ue; it
+  needs D443A active, and an `eec.notify` block for the receiver). In modes `lifecycle` and
+  `lifecycle-sub` the first `she-offload` job opens the receiver, subscribes to
+  `EAS_AVAILABILITY_CHANGE` for the AC, then registers once and keeps the registration; jobs then
+  run on the cached EAS. The receiver logs `SHE: discovery notify subId= seq= eas= status=` before
+  its 204. An ENABLED EAS whose `maxRespTime + ceil(reqComp / avlComp)` is strictly below the
+  current EAS's latency takes the next job (`SHE: switch <a> -> <b> reason=notify`); a DISABLED
+  current EAS is re-selected by PUT on the kept registration, re-POSTed if eesd lost it. The
+  subscription is refreshed by PUT every `liveness_s` (10 s), re-POSTed on 404. A subscription
+  that cannot be made sends the job down D443A's path with one WARN. The callback token goes to a
+  0600 `token_file`, never to a log. `control`, or the demo off, is D443A's per-job path byte for
+  byte, and a runtime switch to `control` deletes the subscription and closes the receiver.
+  `nr-cli <ue> she-lifecycle status|metrics`. Part of #472
 
 ### Changed
 - The gNB's agent-demo audit, which `nr-cli <gnb> agent-audit [--json]` shows, now keeps its newest

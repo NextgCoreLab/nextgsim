@@ -38,6 +38,14 @@ pub fn registry() -> DemoRegistry {
         modes: nextgsim_she::d443a::MODES,
         requires: &[],
     });
+    // D443B, EAS lifecycle pushed by notification (nextgsim#472); extends
+    // D443A's EEC, so it needs that demo active too.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    specs.push(DemoSpec {
+        key: nextgsim_she::d443b::KEY,
+        modes: nextgsim_she::d443b::MODES,
+        requires: &[nextgsim_she::d443a::KEY],
+    });
     DemoRegistry::new(&specs)
 }
 
@@ -57,7 +65,8 @@ mod tests {
     #[cfg(not(any(
         feature = "demo-d444a-ambr-adapt",
         feature = "demo-d445a-fl-t8",
-        feature = "demo-d443a-edge-budget"
+        feature = "demo-d443a-edge-budget",
+        feature = "demo-d443b-eas-lifecycle"
     )))]
     fn a_default_build_rejects_every_demo_key() {
         assert!(registry().is_empty());
@@ -206,5 +215,38 @@ mod tests {
             .unwrap();
         assert_eq!(rt.mode("d443a-edge-budget").as_deref(), Some("static"));
         assert!(rt.show("d443a-edge-budget").unwrap().contains("static"));
+    }
+
+    /// nextgsim#472: a `demo-d443b-eas-lifecycle` build knows
+    /// d443b-eas-lifecycle with the plan's three modes, refuses
+    /// `mode: bogus`, and refuses the demo without d443a-edge-budget active.
+    #[test]
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    fn a_d443b_build_registers_its_modes_and_needs_d443a_472() {
+        let parse = |d443a: bool, mode: &str| {
+            let root: serde_yaml::Value = serde_yaml::from_str(&format!(
+                "demo:\n  enabled: true\n  d443a-edge-budget:\n    enabled: {d443a}\n    \
+                 mode: static\n  d443b-eas-lifecycle:\n    enabled: true\n    mode: {mode}\n"
+            ))
+            .unwrap();
+            DemoRuntime::from_root(&root, registry())
+        };
+        for mode in ["lifecycle", "lifecycle-sub", "control"] {
+            let rt = parse(true, mode).unwrap();
+            assert_eq!(rt.mode("d443b-eas-lifecycle").as_deref(), Some(mode));
+            assert_eq!(rt.mode("d443a-edge-budget").as_deref(), Some("static"));
+        }
+        assert!(matches!(
+            parse(true, "bogus"),
+            Err(DemoConfigError::UnknownMode { .. })
+        ));
+        assert!(parse(false, "lifecycle").is_err(), "needs d443a active");
+        let rt = parse(true, "lifecycle").unwrap();
+        rt.set_mode("d443b-eas-lifecycle", "control", "nr-cli")
+            .unwrap();
+        assert_eq!(rt.mode("d443b-eas-lifecycle").as_deref(), Some("control"));
+        assert!(rt
+            .set_mode("d443b-eas-lifecycle", "bogus", "nr-cli")
+            .is_err());
     }
 }
