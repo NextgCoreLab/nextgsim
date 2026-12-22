@@ -12,6 +12,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- `nr-delay-relay` (new crate `nextgsim-delay-relay`, #472 P4): a userspace UDP/TCP relay that adds
+  a fixed delay plus uniform jitter to each direction of a route, for the edge demos where `tc
+  netem` is not available (`D443_NETEM=relay`; no capabilities, no node changes). It keeps every
+  flow in order, bounds its queues (UDP drops are counted; TCP pushes back), changes a delay at run
+  time over a loopback control socket (`nr-delay-relay ctl ... set <route> delay_ms=F`), and with
+  `--src-map loopback24` (Linux) shows a client a.b.c.d to the target as 127.b.c.d. Its banner
+  starts with "delay emulated in userspace relay (no tc/netem)" and every other INFO line ends
+  with "(delay emulated in userspace relay)". Demo tooling, never published.
 - Demo D443B on the EAS sidecar (#472, feature `demo-d443b-eas-lifecycle`, key `d443b-eas-lifecycle`,
   modes `lifecycle`, `lifecycle-sub` and `control`; it needs D443A). With the demo enabled,
   `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at

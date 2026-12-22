@@ -30,6 +30,7 @@ members = [
     "nextgsim-semantic",
     "nextgsim-sbi-client",
     "nextgsim-demo",
+    "nextgsim-delay-relay",
     "tests",
 ]
 

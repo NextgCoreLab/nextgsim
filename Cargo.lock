@@ -1636,6 +1636,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextgsim-delay-relay"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "rand 0.8.5",
+ "socket2 0.5.10",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "nextgsim-demo"
 version = "0.1.0"
 dependencies = [
