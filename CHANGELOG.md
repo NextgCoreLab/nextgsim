@@ -12,6 +12,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- `nr-cli <gnb> sen2-status` carries `last_error_ms` (#773): the Unix ms at which `last_error`
+  was set, `null` until the first failure. Recovery leaves both as they were, so a setup failure
+  the client has recovered from is the one older than `last_setup_ms`. Every other key is
+  unchanged.
 - Demo D446B on the gNB (#484, feature `demo-d446b-agent-mbr`, key `d446b-agent-mbr`, modes
   `arbitrated` and `no-agents`). In `arbitrated`, at the first tick that finds the cell serving a
   UE, a `premium-qos` and a `fair-share` agent each submit `AdjustQos` on the configured UE's
