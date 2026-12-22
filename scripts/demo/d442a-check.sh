@@ -31,8 +31,10 @@
 #                     tracking unchanged.
 #   senf-restart      senf restarted mid-flight: a second `SENF started with no
 #                     track state` (senfd logs one at every start), the drone
-#                     truth-associated before it and a track confirmed after
-#                     it (the AF subscribes once, so no notify follows).
+#                     truth-associated and confirmed in each senfd life, and
+#                     S-P notifies again after the restart (the AF subscribes
+#                     again on SUBSCRIPTION_NOT_FOUND). senfd numbers objects
+#                     from 1 in each life, so each life is associated apart.
 #   east-restart      gnb-east restarted inside {west,east}: a second east setup
 #                     there and still one truth-associated objectId.
 #   unlisted          gnb-east as sene_id east-unlisted: 403 SENE_NOT_ALLOWED,

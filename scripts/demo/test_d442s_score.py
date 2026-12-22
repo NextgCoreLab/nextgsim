@@ -27,6 +27,7 @@ import test_d442a_score as ta  # noqa: E402
 
 T0 = ta.T0
 OID, OID2 = "7", "12"
+SP_RESUB = ta.SP_RESUB
 E, W = ta.E, ta.W
 CONFIG = os.path.join(HERE, "..", "..", "config", "demo-d442s")
 WEST, EAST = (0.0, 22.0, 10.0), (120.0, -22.0, 10.0)
@@ -223,14 +224,24 @@ class Run:
         self.record("refused", reason="unlinked")
         self.a3_chain()
 
-    def arm_senf_restart(self):
+    def arm_senf_restart(self, oid2=OID2):
+        # senf dies at r and starts again 2 s later; gnb-west sets SEN2 up
+        # again, the AF subscribes again (SUBSCRIPTION_NOT_FOUND) and the
+        # notifies resume 8 s after r, with the drone as oid2 (senfd numbers
+        # from 1 in each life, so it may be OID again).
         r = self.t_c - 12_000
         self.facts["restart_ms"] = r
         self.restart_at = r
+        self.resume_at = r + 8_000
+        self.resume_oid = oid2
         self.senf.append((r + 2_000, E + "nextgcore_senfd: SENF started with no track state mode=Honest origin=set"))
-        self.senf.append((r + 6_000, E + f"nextgcore_senfd: track obj={OID2} confirmed (seneId west)"))
-        self.senf_hint(self.t_c - 1_100, validation="UNKNOWN", n=4, oid=OID2)
-        self.gnb(f"ISAC: SEN2 hint obj={OID2} refused validation=UNKNOWN n=4", self.t_c - 1_050)
+        self.west.append((r + 3_000, E + "nextgsim_gnb::sene: SEN2 setup sene=west state=IDLE period_ms=100"))
+        self.af.append((r + 6_990, "AF: RESUBSCRIBING after SUBSCRIPTION_NOT_FOUND sub=sp-1 attempt=1/3"))
+        self.af.append((r + 7_000, f"AF: SUBSCRIBED sub={SP_RESUB} mode=periodic"))
+        self.af.append((r + 7_010, "AF: SUBSCRIBED sub=5e0b8d61c4a7f392 mode=event"))
+        self.senf.append((r + 6_000, E + f"nextgcore_senfd: track obj={oid2} confirmed (seneId west)"))
+        self.senf_hint(self.t_c - 1_100, validation="UNKNOWN", n=4, oid=oid2)
+        self.gnb(f"ISAC: SEN2 hint obj={oid2} refused validation=UNKNOWN n=4", self.t_c - 1_050)
         self.a3_chain()
 
     def arm_off_all(self):
@@ -280,6 +291,8 @@ class Run:
             return [ta.wire_object(OID, (p[0] + 0.3, p[1] - 0.2, p[2]), t),
                     ta.wire_object(OID2, (p[0], p[1] + 1.5, p[2]), t)]
         oid = OID
+        if getattr(self, "resume_at", None) is not None and t + 30 >= self.resume_at:
+            oid = self.resume_oid
         return [ta.wire_object(oid, (p[0] + 0.3, p[1] - 0.2, p[2]), t, h_speed=self.speed * 3.6 if t > T0 + 30_000
                                else 0.0, bearing=45)]
 
@@ -296,10 +309,13 @@ class Run:
         for k in range(0, (self.end - T0) // 1000 + 1):
             t = T0 + k * 1000
             p = drone_at(k, self.speed)
-            # senfd keeps its Nsenf subscriptions in memory and the AF subscribes
-            # once: no S-P notify follows a senf restart.
-            if self.arm != "senf-restart" or t + 30 < self.restart_at:
-                notifies.append({"kind": "report", "role": "periodic", "sub": "sp-1", "correlationId": "c",
+            # senfd keeps its Nsenf subscriptions in memory: no S-P notify
+            # follows a senf restart until the AF has subscribed again.
+            restarted = self.arm == "senf-restart" and t + 30 >= self.restart_at
+            resumed = restarted and self.resume_at is not None and t + 30 >= self.resume_at
+            if not restarted or resumed:
+                notifies.append({"kind": "report", "role": "periodic", "sub": SP_RESUB if resumed else "sp-1",
+                                 "correlationId": "c",
                                  "status": 204, "body": {"reportId": k, "objects": self.objects(k, t, p)},
                                  "tMs": t + 30})
             if not self.sen2:
@@ -344,6 +360,13 @@ class Run:
         for name in self.drop:
             p = os.path.join(d, name)
             shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+
+
+class SameIdRestart(Run):
+    """The senf-restart run with the drone as OID in both senfd lives."""
+
+    def arm_senf_restart(self, oid2=OID):
+        super().arm_senf_restart(oid2)
 
 
 class ScoreTest(unittest.TestCase):
@@ -645,17 +668,44 @@ class ScoreTest(unittest.TestCase):
     def test_senf_restart_needs_a_track_after_the_restart(self):
         r = Run("senf-restart")
         r.senf = [x for x in r.senf if f"track obj={OID2} confirmed" not in x[1]]
-        self.assertFailsWith(r, "senf-restart: no track confirmed after the second start")
+        self.assertFailsWith(r, f"senf-restart: the truth-associated obj={OID2}@life2 was not confirmed after "
+                                "the second start")
 
-    def test_senf_restart_no_notify_follows_it(self):
+    def test_senf_restart_tracks_the_drone_in_each_life(self):
         got = self.assertPasses(Run("senf-restart"))
-        self.assertEqual(got["facts"]["sp_notifies_after_restart"], 0)
-        self.assertEqual(got["facts"]["associated"], [OID])
+        self.assertGreater(got["facts"]["sp_notifies_after_restart"], 0)
+        self.assertEqual(got["facts"]["associated_by_life"], [f"{OID}@life1", f"{OID2}@life2"])
+
+    def test_senf_restart_with_the_same_objectid_in_each_life(self):
+        # senfd numbers from 1 in each life: the drone may be OID in both.
+        got = self.assertPasses(SameIdRestart("senf-restart"))
+        self.assertEqual(got["facts"]["associated_by_life"], [f"{OID}@life1", f"{OID}@life2"])
+
+    def test_senf_restart_needs_the_notifies_to_resume(self):
+        # Before the AF subscribed again (nextgcore), nothing followed.
+        r = Run("senf-restart")
+        r.resume_at = None
+        self.assertFailsWith(r, "senf-restart: no S-P notify under the re-subscription")
 
     def test_senf_restart_needs_unknown_for_the_new_track(self):
         r = Run("senf-restart")
         r.west = [x for x in r.west if "refused validation=UNKNOWN" not in x[1]]
-        self.assertFailsWith(r, "senf-restart: expected refused validation=UNKNOWN on gnb-west for obj=12")
+        self.assertFailsWith(r, "senf-restart: expected refused validation=UNKNOWN on gnb-west for obj=12@life2 "
+                                "after its second setup")
+
+    def test_senf_restart_needs_gnb_west_set_up_again(self):
+        r = Run("senf-restart")
+        r.west.remove([x for x in r.west if "SEN2 setup sene=west" in x[1]][-1])
+        self.assertFailsWith(r, "senf-restart: 1 'SEN2 setup sene=west' line(s) on gnb-west, expected 2")
+
+    def test_senf_restart_a_refusal_before_the_second_setup_is_the_first_lifes(self):
+        # Only a refusal after gnb-west's second setup is the new track's
+        # (with one objectId in both lives, the id cannot tell).
+        r = SameIdRestart("senf-restart")
+        r.west = [x for x in r.west if "refused validation=UNKNOWN" not in x[1]]
+        r.gnb(f"ISAC: SEN2 hint obj={OID} refused validation=UNKNOWN n=4", r.restart_at - 500)
+        self.assertFailsWith(r, f"senf-restart: expected refused validation=UNKNOWN on gnb-west for "
+                                f"obj={OID}@life2 after its second setup")
 
     def test_off_all_a_d442s_line_fails(self):
         r = Run("off-all")
