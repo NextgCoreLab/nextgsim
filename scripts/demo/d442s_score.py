@@ -54,11 +54,11 @@ The arms (K's are the first seven; the rest are compose-only):
                      gnb-west `refused validation=FAIL`, the A3 chain.
   consent-off        gnb-west's `isac-consent UE <u> off` before `unlinked`
                      for $OID, the A3 chain.
-  senf-restart       two senfd start lines, the drone truth-associated
-                     before the restart (no notify follows it: the AF
-                     subscribes once), a track confirmed after the second
-                     start and gnb-west `refused validation=UNKNOWN` for it,
-                     the A3 chain.
+  senf-restart       D442A's senf-restart checks (the drone truth-associated
+                     and confirmed in each senfd life, S-P notifies after the
+                     restart), gnb-west set up again and `refused
+                     validation=UNKNOWN` for the second life's track after
+                     that setup, the A3 chain.
   off-all            no demo anywhere: D442A's off checks for both sides, no
                      D442S line, HINT or metric, both isac-hints refused,
                      both SEN2 setups, the A3 chain, 20/20 pings.
@@ -127,6 +127,8 @@ ANY_SENF_HINT = re.compile(r"SENF mobility-hint ")
 HINT_METRIC = re.compile(r"^senf_mobility_hints_total", re.M)
 # The gNB (#451 S2: sene/mod.rs, ngap/task.rs, rrc/task.rs, sensing_hints.rs).
 GNB_HINT = re.compile(r"\[demo:d442s-sense-to-connect\] ISAC: SEN2 hint obj=(\S+) (.*?)\s*$")
+# gnb-west's SEN2 setup: a second one follows a senf restart.
+WEST_SETUP = re.compile(r"SEN2 setup sene=west state=")
 RRC_HINTED = re.compile(r"RRC: sensing-hinted handover for UE (\d+) to cell (\d+) \(obj (\S+), crossing in (-?\d+) ms\)")
 NO_HINT_YET = re.compile(r"\[demo:d442s-sense-to-connect\] no HINT received yet sene=(\S+) \(is senfd d442s on\?\)")
 HINT_IGNORED = re.compile(r"\[demo:d442a-senf-tracking\] SEN2 HINT ignored: d442s-sense-to-connect not enabled")
@@ -500,11 +502,20 @@ def arm_senf_restart(run, s):
     L = "senf-restart"
     _, associated, ghosts, matched = a.associate(run)
     s.facts.update({"associated": associated, "ghosts": len(ghosts), "matched": matched})
-    oid2 = a.check_senf_restart(run, s, associated, L)
-    if oid2 is not None:
-        hits = [dd for _, _, dd in gnb_hints(run.west, oid2) if dd.startswith("refused validation=UNKNOWN")]
-        s.check(bool(hits), f"{L}: gnb-west refused validation=UNKNOWN for obj={oid2}",
-                f"{L}: expected refused validation=UNKNOWN on gnb-west for obj={oid2}")
+    oid2 = a.check_senf_restart(run, s, L)
+    # gnb-west sets SEN2 up again with the new senf, so after senf's second
+    # start; its hints after that setup are the second life's. The objectId
+    # alone cannot tell them apart (senfd numbers from 1 in each life), and
+    # gnb-west's own log orders them without comparing clocks across
+    # processes.
+    setups = [ms for ms, _ in a.every(run.west, WEST_SETUP)]
+    if s.check(len(setups) >= 2, f"{L}: gnb-west set SEN2 up again after the restart ({len(setups)} setups)",
+               f"{L}: {len(setups)} 'SEN2 setup sene=west' line(s) on gnb-west, expected 2") \
+            and oid2 is not None:
+        hits = [dd for ms, _, dd in gnb_hints(run.west, oid2)
+                if ms >= setups[1] and dd.startswith("refused validation=UNKNOWN")]
+        s.check(bool(hits), f"{L}: gnb-west refused validation=UNKNOWN for obj={oid2}@life2 after its second setup",
+                f"{L}: expected refused validation=UNKNOWN on gnb-west for obj={oid2}@life2 after its second setup")
     check_no_hinted_ho(run, s, L)
     check_a3_chain(run, s, L)
     check_pings(run, s, L)

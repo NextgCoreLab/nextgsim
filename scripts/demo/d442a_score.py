@@ -173,6 +173,10 @@ GNB_REGISTERED = re.compile(r"SEN2 registered at the NRF as AF ")
 DEMO_LINE = re.compile(r"\[demo:d442a-senf-tracking\]")
 DEMO_BANNER = re.compile(r"DEMO MODE ACTIVE: .*d442a-senf-tracking")
 AF_SUBSCRIBED = re.compile(r"AF: SUBSCRIBED sub=(\S+) mode=(periodic|event)")
+# nextgcore #2545: the AF lost its S-P subscription (an assistance POST
+# answered 404 SUBSCRIPTION_NOT_FOUND, re-checked after a settle) and is
+# subscribing again; its next `AF: SUBSCRIBED` lines are the new ones.
+AF_RESUBSCRIBING = re.compile(r"AF: RESUBSCRIBING after SUBSCRIPTION_NOT_FOUND sub=(\S+) attempt=(\d+)/(\d+)")
 AF_REFUSED = re.compile(r"AF: SUBSCRIBE REFUSED mode=(\S+) status=(\d+) cause=(\S*)")
 CAPTURE_OPENED = re.compile(r"SEN2 capture to ")
 CAPTURE_IGNORED = re.compile(r"WARN.*senf\.sen2\.capture_path \S+ ignored: the SEN2 capture belongs to demo d442a-senf-tracking")
@@ -576,11 +580,13 @@ class Run:
         self.gnb = {"west": self.west, "east": self.east}
         self.stands, self.stands_from, self.stands_errors = gnb_positions(d, self.facts)
 
-    def reports(self):
-        """The S-P report epochs: (t_ms, body)."""
+    def reports(self, sub=None):
+        """The S-P report epochs: (t_ms, body); with `sub`, only those whose
+        record's subscription id passes sub(id)."""
         out = []
         for n in self.notifies:
-            if n.get("role") == "periodic" and n.get("kind") == "report" and isinstance(n.get("body"), dict):
+            if n.get("role") == "periodic" and n.get("kind") == "report" and isinstance(n.get("body"), dict) \
+                    and (sub is None or sub(n.get("sub"))):
                 b = n["body"]
                 t = b.get("tMs") if _num(b.get("tMs")) else n.get("tMs")
                 if _num(t):
@@ -588,12 +594,34 @@ class Run:
         out.sort(key=lambda r: r[0])
         return out
 
+    def sp_subscriptions(self):
+        """The AF's periodic subscriptions in af.log's order: (the first one,
+        those re-subscribed after senfd lost it, the others). A later
+        subscription is a re-subscription only when an `AF: RESUBSCRIBING
+        after SUBSCRIPTION_NOT_FOUND` line comes between it and the one
+        before: one log, read in order."""
+        first_sub, again, stray = None, [], []
+        lost = False
+        for _, text in self.af:
+            if AF_RESUBSCRIBING.search(text):
+                lost = True
+                continue
+            m = AF_SUBSCRIBED.search(text)
+            if not m or m.group(2) != "periodic":
+                continue
+            if first_sub is None:
+                first_sub = m.group(1)
+            else:
+                (again if lost else stray).append(m.group(1))
+            lost = False
+        return first_sub, again, stray
 
-def associate(run, m=TRUTH_ASSOCIATION_M):
-    """C4a2's truth association over the S-P epochs: (drone, associated,
-    ghosts, matched)."""
+
+def associate(run, m=TRUTH_ASSOCIATION_M, reports=None):
+    """C4a2's truth association over the S-P epochs (`reports`, default
+    all of them): (drone, associated, ghosts, matched)."""
     matched = {}
-    for t, body in run.reports():
+    for t, body in run.reports() if reports is None else reports:
         truth = truth_at(run.truth, t)
         for oid, gate in objects_of(body):
             matched.setdefault(oid, 0)
@@ -640,7 +668,12 @@ def harness_checks(run, s, arm):
     subs = every(run.af, AF_SUBSCRIBED)
     ue_up = run.ue[0][0] if run.ue else run.facts.get("ue_up_ms")
     if subs and ue_up is not None:
-        t_sub = max(ms for ms, _ in subs)
+        # The AF's first subscription of each mode: after a senf restart it
+        # subscribes again, and that later line is not a late start.
+        firsts = {}
+        for ms, m in subs:
+            firsts.setdefault(m.group(2), ms)
+        t_sub = max(firsts.values())
         s.facts["t_subscribe_minus_t_ue_start_ms"] = t_sub - int(ue_up)
         if t_sub > int(ue_up):
             s.harness.append(f"late AF: subscribed {t_sub - int(ue_up)} ms after the UE started")
@@ -1067,34 +1100,64 @@ TRACKING_ARMS = ("story", "biased", "overconfident", "runtime-switch", "per-sene
 ARMS = TRACKING_ARMS + ("off", "unlisted")
 
 
-def check_senf_restart(run, s, associated, label="senf-restart"):
-    """senf restarted mid-flight: a start line in each life, the drone tracked
-    before the restart, and a track confirmed after it; returns that track's
-    objectId, or None. Every order is read inside senf.log.
+def check_senf_restart(run, s, label="senf-restart"):
+    """senf restarted mid-flight (plan §7.2): a start line in each life and
+    the drone truth-associated in each, the first life's track confirmed
+    before the restart and the second's after it, with S-P notifies resuming
+    after it. Returns the second life's objectId, or None. Every order is
+    read inside one log: the confirmations in senf.log, the subscriptions in
+    af.log, and the notifies by their subscription (af-notifies.jsonl's
+    `sub`).
 
     nextgcore #2520: senfd logs `SENF started with no track state` at every
     start, and senf.log keeps both lives (the restarted container's log keeps
     its earlier run), so one line is any run; the restart is the second.
-    senfd keeps its Nsenf subscriptions in memory and the AF subscribes once,
-    so no S-P notify follows the restart: the truth association (from the
-    notifies) can only hold the drone's first track. The notifies after the
-    restart are a fact, not a check."""
+    senfd keeps its Nsenf subscriptions in memory, so the notifies resume
+    only once the AF has subscribed again (nextgcore #2545: on an assistance
+    POST answered 404 SUBSCRIPTION_NOT_FOUND), under a new subscription id
+    (the AF reuses its correlationId). The AF's first periodic subscription
+    is the first life's; one it logs after `AF: RESUBSCRIBING` is the
+    second's, and any other later one fails the arm (a re-subscribe within
+    the first life must not split it). senfd numbers
+    its objects from 1 in every life (nextgcore #2548), so the drone may
+    carry the same objectId in both: the truth association runs on each
+    life's reports apart, never on the run as a whole, and an id is shown as
+    <id>@life<n>."""
     starts = [ms for ms, _ in every(run.senf, NO_TRACK_STATE)]
     if not s.check(len(starts) >= 2, f"{label}: started with no track state in each life ({len(starts)})",
                    f"{label}: {len(starts)} 'SENF started with no track state' line(s), one per life expected (2)"):
         return None
     second = starts[1]
-    s.facts["sp_notifies_after_restart"] = sum(1 for t, _ in run.reports() if t >= second)
-    if s.check(len(associated) == 1, f"{label}: one truth-associated objectId before the restart",
-               f"objectIds associated with truth: {len(associated)}"):
-        conf = first(run.senf, re.compile(r"track obj=" + re.escape(associated[0]) + r" confirmed"))
-        s.check(conf is not None and conf[0] < second,
-                f"{label}: obj={associated[0]} confirmed before the restart",
-                f"{label}: the truth-associated obj={associated[0]} was not confirmed before the second start")
-    after = first(run.senf, TRACK_CONFIRMED, second)
-    s.check(after is not None, f"{label}: obj={after[1].group(1) if after else '?'} confirmed after the restart",
-            f"{label}: no track confirmed after the second start")
-    return after[1].group(1) if after else None
+    first_sub, again, stray = run.sp_subscriptions()
+    s.facts["sp_subscriptions"] = {"first": first_sub, "resubscribed": again, "unexplained": stray}
+    s.check(not stray, f"{label}: no S-P subscription but the first and its re-subscriptions",
+            f"{label}: S-P subscription(s) {', '.join(stray)} logged with no 'AF: RESUBSCRIBING after "
+            "SUBSCRIPTION_NOT_FOUND' before")
+    s.check(bool(again), f"{label}: the AF subscribed again after RESUBSCRIBING ({', '.join(again)})",
+            f"{label}: no 'AF: RESUBSCRIBING after SUBSCRIPTION_NOT_FOUND' then 'AF: SUBSCRIBED' in af.log "
+            "(the AF did not subscribe again)")
+    lives = (run.reports(lambda sub: first_sub is not None and sub == first_sub),
+             run.reports(lambda sub: sub in again))
+    s.facts["sp_notifies_after_restart"] = len(lives[1])
+    s.check(bool(lives[1]), f"{label}: S-P notifies resumed after the restart ({len(lives[1])})",
+            f"{label}: no S-P notify under the re-subscription")
+    found = []
+    for life, (name, reps) in enumerate((("before", lives[0]), ("after", lives[1]))):
+        _, assoc, _, _ = associate(run, reports=reps)
+        tag = f"@life{life + 1}"
+        shown = assoc[0] + tag if assoc else "-"
+        if not s.check(len(assoc) == 1, f"{label}: one truth-associated objectId {name} the restart (obj={shown})",
+                       f"{label}: objectIds associated with truth {name} the restart: {len(assoc)}"):
+            found.append(None)
+            continue
+        oid = assoc[0]
+        conf = first(run.senf, re.compile(r"track obj=" + re.escape(oid) + r" confirmed"), second if life else None)
+        ok = conf is not None and (conf[0] >= second if life else conf[0] < second)
+        s.check(ok, f"{label}: obj={oid}{tag} confirmed {name} the restart",
+                f"{label}: the truth-associated obj={oid}{tag} was not confirmed {name} the second start")
+        found.append(oid if ok else None)
+    s.facts["associated_by_life"] = [f"{oid}@life{n}" if oid else None for n, oid in enumerate(found, 1)]
+    return found[1]
 
 
 def check_off(run, s, off_side, associated):
@@ -1192,7 +1255,7 @@ def score(arm, d, off_side=None):
                 f"objectIds associated with truth: {len(associated)}")
         return finish(s, d, run)
     if arm == "senf-restart":
-        check_senf_restart(run, s, associated)
+        check_senf_restart(run, s)
         return finish(s, d, run)
 
     if arm in ("overconfident", "one-of-one"):

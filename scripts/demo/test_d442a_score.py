@@ -24,6 +24,9 @@ import d442a_score as s  # noqa: E402
 
 T0 = 1_797_595_200_000  # the UE's start, Unix ms
 OID = "7"
+# The AF's S-P subscription after a senf restart (nextgcore #2545): senfd's 16
+# hex digits, sorting before sp-1 so that no order of ids splits the lives.
+SP_RESUB = "0a3f9c2e7b1d4856"
 E = "\x1b[32m INFO\x1b[0m "
 W = "\x1b[33m WARN\x1b[0m "
 
@@ -122,8 +125,12 @@ class Capture:
         self.ghost_epochs = 0
         self.extra_track_epochs = 0
         # senf restarted at this time: no S-P notify from then on (senfd keeps
-        # its subscriptions in memory and the AF subscribes once).
+        # its subscriptions in memory) until notifies_resume, when the AF has
+        # subscribed again; from then on the drone is resume_oid (senfd
+        # numbers its objects from 1 in each life, so often the same id).
         self.notifies_until = None
+        self.notifies_resume = None
+        self.resume_oid = OID
         self.no_echo = False
         self.no_capture = False
         # The validation-epoch lines: (k -> dict of overrides), and k to drop.
@@ -238,9 +245,14 @@ class Capture:
                 self.senf.append((t + 40, E + "nextgcore_senfd: SENF validation-epoch " + " ".join(
                     f"{key}={line[key]}" for key in ("sub", "phase", "t", "drone", "truth_t", "err_h", "err_v",
                                                      "acc_h", "acc_v", "cov95"))))
-            if self.notifies_until is None or t + 30 < self.notifies_until:
-                self.notifies.append({"kind": "report", "role": "periodic", "sub": "sp-1", "correlationId": "c",
-                                      "status": 204, "body": {"reportId": k, "objects": objs}, "tMs": t + 30})
+            stopped = self.notifies_until is not None and t + 30 >= self.notifies_until
+            resumed = stopped and self.notifies_resume is not None and t + 30 >= self.notifies_resume
+            if resumed:
+                objs = [dict(o, objectId=self.resume_oid) if o["objectId"] == OID else o for o in objs]
+            if not stopped or resumed:
+                self.notifies.append({"kind": "report", "role": "periodic", "sub": SP_RESUB if resumed else "sp-1",
+                                      "correlationId": "c", "status": 204,
+                                      "body": {"reportId": k, "objects": objs}, "tMs": t + 30})
             for sene in ("west", "east"):
                 pos = s.SENES[sene]
                 det = polar(pos, p)
@@ -694,15 +706,24 @@ class ScoreTest(unittest.TestCase):
     def test_per_sene_needs_two_associated_ids(self):
         self.assertFailsWith("objectIds associated with truth: 1", arm="per-sene")
 
-    def _restarted(self, start=True, confirm=True, at=60_000):
-        """senf restarted `at` ms in: its second start line, the notifies stop,
-        and (confirm) a new track 6 s later."""
+    def _restarted(self, start=True, confirm=True, at=60_000, resume=8_000, oid=OID):
+        """senf restarted `at` ms in: its second start line and the notifies
+        stop; `resume` ms later (None: never) the AF has subscribed again and
+        they resume with the drone as `oid`; (confirm) its new track is
+        confirmed 6 s after the restart."""
         c = Capture()
         c.notifies_until = T0 + at
+        c.resume_oid = oid
+        if resume is not None:
+            c.notifies_resume = T0 + at + resume
+            c.af.append((T0 + at + resume - 1_010,
+                         "AF: RESUBSCRIBING after SUBSCRIPTION_NOT_FOUND sub=sp-1 attempt=1/3"))
+            c.af.append((T0 + at + resume - 1_000, f"AF: SUBSCRIBED sub={SP_RESUB} mode=periodic"))
+            c.af.append((T0 + at + resume - 990, "AF: SUBSCRIBED sub=5e0b8d61c4a7f392 mode=event"))
         if start:
             c.senf.append((T0 + at, E + "nextgcore_senfd: SENF started with no track state mode=Honest origin=set"))
         if confirm:
-            c.senf.append((T0 + at + 6_000, E + "nextgcore_senfd: track obj=1 confirmed (seneId west)"))
+            c.senf.append((T0 + at + 6_000, E + f"nextgcore_senfd: track obj={oid} confirmed (seneId west)"))
         return c
 
     def test_senf_restart_needs_a_start_line_per_life(self):
@@ -711,26 +732,79 @@ class ScoreTest(unittest.TestCase):
         self.c = self._restarted(start=False)
         self.assertFailsWith("senf-restart: 1 'SENF started with no track state' line(s), one per life expected (2)",
                              arm="senf-restart")
+
+    def test_senf_restart_tracks_the_drone_in_each_life_under_one_id(self):
+        # senfd numbers from 1 in each life, so the drone is often the same
+        # objectId twice: associated per life, it is two tracks in sequence
+        # (over the whole run it would look like one).
         self.c = self._restarted()
         rc, got = self.run_arm("senf-restart")
         self.assertEqual(rc, 0, got)
-        self.assertEqual(got["facts"]["sp_notifies_after_restart"], 0)
+        self.assertEqual(got["facts"]["associated_by_life"], [f"{OID}@life1", f"{OID}@life2"])
+        self.assertGreater(got["facts"]["sp_notifies_after_restart"], 0)
+        self.assertEqual(got["facts"]["associated"], [OID])
+
+    def test_senf_restart_tracks_the_drone_in_each_life_under_two_ids(self):
+        self.c = self._restarted(oid="1")
+        rc, got = self.run_arm("senf-restart")
+        self.assertEqual(rc, 0, got)
+        self.assertEqual(got["facts"]["associated_by_life"], [f"{OID}@life1", "1@life2"])
+
+    def test_senf_restart_needs_the_notifies_to_resume(self):
+        # The AF never subscribes again (before nextgcore's resubscribe):
+        # nothing is notified after the restart, so nothing is associated.
+        self.c = self._restarted(resume=None)
+        self.assertFailsWith("senf-restart: no 'AF: RESUBSCRIBING after SUBSCRIPTION_NOT_FOUND' then "
+                             "'AF: SUBSCRIBED' in af.log (the AF did not subscribe again)",
+                             arm="senf-restart")
+        self.c = self._restarted(resume=None)
+        self.assertFailsWith("senf-restart: no S-P notify under the re-subscription", arm="senf-restart")
+        self.c = self._restarted(resume=None)
+        self.assertFailsWith("senf-restart: objectIds associated with truth after the restart: 0",
+                             arm="senf-restart")
+
+    def test_senf_restart_a_new_subscription_without_resubscribing_is_not_a_life(self):
+        # The control: the second subscription is there and reports, but the
+        # AF never logged losing the first; it does not open a second life.
+        self.c = self._restarted()
+        self.c.af = [x for x in self.c.af if "RESUBSCRIBING" not in x[1]]
+        self.assertFailsWith(f"senf-restart: S-P subscription(s) {SP_RESUB} logged with no 'AF: RESUBSCRIBING "
+                             "after SUBSCRIPTION_NOT_FOUND' before", arm="senf-restart")
+        self.c = self._restarted()
+        self.c.af = [x for x in self.c.af if "RESUBSCRIBING" not in x[1]]
+        self.assertFailsWith("senf-restart: no S-P notify under the re-subscription", arm="senf-restart")
+
+    def test_senf_restart_a_spurious_subscription_in_the_first_life_fails(self):
+        # A second periodic subscription inside the first life, with no
+        # RESUBSCRIBING before it (the window-end race): never life 2.
+        self.c = self._restarted()
+        self.c.af.append((T0 + 20_000, "AF: SUBSCRIBED sub=77e1c0d2a9b84f36 mode=periodic"))
+        rc, got = self.run_arm("senf-restart")
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got["fails"], ["senf-restart: S-P subscription(s) 77e1c0d2a9b84f36 logged with no "
+                                        "'AF: RESUBSCRIBING after SUBSCRIPTION_NOT_FOUND' before"])
+        self.assertEqual(got["facts"]["sp_subscriptions"],
+                         {"first": "sp-1", "resubscribed": [SP_RESUB], "unexplained": ["77e1c0d2a9b84f36"]})
 
     def test_senf_restart_needs_a_track_after_the_restart(self):
         self.c = self._restarted(confirm=False)
-        self.assertFailsWith("senf-restart: no track confirmed after the second start", arm="senf-restart")
+        self.assertFailsWith(f"senf-restart: the truth-associated obj={OID}@life2 was not confirmed "
+                             "after the second start",
+                             arm="senf-restart")
 
     def test_senf_restart_needs_the_drone_tracked_before_it(self):
-        # A second association cannot form (no notify follows the restart),
-        # so two associated ids are not a senf restart.
-        # (A second track at 60-69 s, notified before an 80 s restart.)
+        # Two tracks associated before an 80 s restart (a second one at
+        # 60-69 s) are not one drone in the first life.
         self.c = self._restarted(at=80_000)
         self.c.extra_track_epochs = s.TRUTH_ASSOCIATION_M
-        self.assertFailsWith("objectIds associated with truth: 2", arm="senf-restart")
-        self.c = self._restarted()
+        self.assertFailsWith("senf-restart: objectIds associated with truth before the restart: 2",
+                             arm="senf-restart")
+        # The first life's track must be confirmed before the second start.
+        self.c = self._restarted(oid="1")
         self.c.senf = [x for x in self.c.senf if f"track obj={OID} confirmed" not in x[1]]
         self.c.senf.append((T0 + 70_000, E + f"nextgcore_senfd: track obj={OID} confirmed (seneId west)"))
-        self.assertFailsWith(f"senf-restart: the truth-associated obj={OID} was not confirmed before the second start",
+        self.assertFailsWith(f"senf-restart: the truth-associated obj={OID}@life1 was not confirmed "
+                             "before the second start",
                              arm="senf-restart")
 
     def test_no_assistance_refuses_assistance_and_a_pass(self):
