@@ -12,6 +12,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- Demo D443B on the EAS sidecar (#472, feature `demo-d443b-eas-lifecycle`, key `d443b-eas-lifecycle`,
+  modes `lifecycle`, `lifecycle-sub` and `control`; it needs D443A). With the demo enabled,
+  `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at
+  the EES and exits 0, or 1 if the deregistration got no answer. Without the block, or in a build
+  without the feature, no handler is installed and SIGUSR2 keeps its default action. Part of #472
 - `nr-cli <gnb> sen2-status` carries `last_error_ms` (#773): the Unix ms at which `last_error`
   was set, `null` until the first failure. Recovery leaves both as they were, so a setup failure
   the client has recovered from is the one older than `last_setup_ms`. Every other key is

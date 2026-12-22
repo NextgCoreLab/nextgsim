@@ -22,6 +22,11 @@ demo-d443a-edge-budget = [
 # load exported to its co-located upfd (`d443f` module). Needs D443A, whose
 # sidecar it is; the sidecar refuses `--load-file` unless the demo is enabled.
 demo-d443f-compute-upf = ["demo-d443a-edge-budget"]
+# Demo D443B (nextgsim#472): EAS lifecycle. Here, the sidecar's unload:
+# `nr-she-eas` deregisters from the EES on SIGUSR2 and exits 0 when
+# `demo.d443b-eas-lifecycle` is enabled (`d443b` module). Needs D443A, whose
+# sidecar it is; without the feature or the block SIGUSR2 keeps its default.
+demo-d443b-eas-lifecycle = ["demo-d443a-edge-budget"]
 
 [[bin]]
 name = "nr-she-eas"

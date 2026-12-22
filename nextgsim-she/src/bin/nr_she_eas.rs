@@ -8,6 +8,7 @@
 //! nr-she-eas -c eas.yaml --load 10 --no-kpi-patch      # revert arm: load applied, the EES not told
 //! nr-she-eas -c eas.yaml --load 5 --load-file /run/d443f/eas-load [--refresh-s 5]
 //!                                                      # D443F: export the load to the co-located upfd
+//! kill -USR2 <pid>                                     # D443B: unload (deregister, exit 0)
 //! ```
 //!
 //! The sidecar is demo-only: it refuses to start unless the demo is enabled,
@@ -21,6 +22,12 @@
 //! It is refused unless `demo.d443f-compute-upf` is enabled, which in turn
 //! needs D443A; in mode `colocated-eas`, whose upfd reads the file, the
 //! sidecar refuses to start without it.
+//!
+//! SIGUSR2 (demo D443B, nextgsim#472, feature `demo-d443b-eas-lifecycle`) is
+//! the scale-in: with `demo.d443b-eas-lifecycle` enabled the sidecar
+//! deregisters from the EES and exits 0, or 1 if the deregistration got no
+//! answer; see `nextgsim_she::d443b`. Otherwise no SIGUSR2 handler is
+//! installed and the signal keeps its default action.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -31,6 +38,7 @@ use nextgsim_demo::{demo_log, DemoRegistry, DemoRuntime, DemoSpec};
 use nextgsim_she::d443a::eas::{Check, EasConfig, Registrar};
 use nextgsim_she::d443a::{ees_client, job, stamp, KEY, MODES};
 use tokio::net::UdpSocket;
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::Notify;
 
 /// The demos this sidecar knows. D443A is always registered: the binary
@@ -54,6 +62,13 @@ fn registry() -> DemoRegistry {
     specs.push(DemoSpec {
         key: nextgsim_she::d443f::KEY,
         modes: nextgsim_she::d443f::MODES,
+        requires: &[KEY],
+    });
+    // D443B, the EAS lifecycle (nextgsim#472): SIGUSR2 unloads the EAS.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    specs.push(DemoSpec {
+        key: nextgsim_she::d443b::KEY,
+        modes: nextgsim_she::d443b::MODES,
         requires: &[KEY],
     });
     DemoRegistry::new(&specs)
@@ -213,7 +228,7 @@ async fn run() -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let (config, runtime, mode) = prepare(&text).map_err(|e| format!("{path}: {e}"))?;
     let export = load_export(&args, &runtime).map_err(|e| format!("{path}: {e}"))?;
-    nextgsim_demo::install(runtime).map_err(|e| format!("{path}: {e}"))?;
+    let runtime = nextgsim_demo::install(runtime).map_err(|e| format!("{path}: {e}"))?;
 
     let reflector = bind_when_available(config.stamp_addr()).await?;
     let jobs = bind_when_available(config.job_addr()).await?;
@@ -253,10 +268,12 @@ async fn run() -> Result<(), String> {
     let mut reg = Registrar::new(client, &config.ees.api_root, config.ad())
         .with_ees_instance(config.ees.nf_instance_id.as_deref());
     let interval = Duration::from_secs(config.check_interval_s.max(1));
-    let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
-        .map_err(|e| format!("SIGUSR1: {e}"))?;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| format!("SIGTERM: {e}"))?;
+    let mut usr1 = signal(SignalKind::user_defined1()).map_err(|e| format!("SIGUSR1: {e}"))?;
+    let mut term = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
+    // Installed before the first registration, so an unload sent once the
+    // EAS is registered is never the default action.
+    let mut unload = unload_signal(runtime)?;
+    let mut unloading = false;
     let mut load_at: Option<tokio::time::Instant> = None;
     let mut load_pending = args.load;
     let mut ticker = tokio::time::interval(interval);
@@ -294,15 +311,73 @@ async fn run() -> Result<(), String> {
                     apply_load(&mut reg, &avl, &load_changed, l, args.no_kpi_patch).await;
                 }
             }
+            () = unload_requested(&mut unload) => {
+                log_unload(&config.eas_id);
+                unloading = true;
+                break;
+            }
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
         }
     }
-    if let Err(e) = reg.deregister().await {
+    let dereg = reg.deregister().await;
+    if unloading {
+        // The scale-in's stop step must know whether the EES was told.
+        return dereg.map_err(|e| {
+            format!(
+                "EAS-DEREG eas={}: {e}; unload failed, the EES was not told",
+                config.eas_id
+            )
+        });
+    }
+    if let Err(e) = dereg {
         demo_log!(warn, KEY, "EAS-DEREG eas={}: {e}", config.eas_id);
     }
     Ok(())
 }
+
+/// SIGUSR2, D443B's unload, when that demo is enabled. Otherwise no handler
+/// is installed, so SIGUSR2 keeps its default action (the process ends,
+/// nothing is deregistered), as without the feature.
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+fn unload_signal(runtime: &DemoRuntime) -> Result<Option<Signal>, String> {
+    if runtime.mode(nextgsim_she::d443b::KEY).is_none() {
+        return Ok(None);
+    }
+    signal(SignalKind::user_defined2())
+        .map(Some)
+        .map_err(|e| format!("SIGUSR2: {e}"))
+}
+
+/// No unload in a build without D443B: SIGUSR2 keeps its default action.
+#[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+fn unload_signal(_runtime: &DemoRuntime) -> Result<Option<Signal>, String> {
+    Ok(None)
+}
+
+/// Resolves when an unload is requested; never without a handler.
+async fn unload_requested(unload: &mut Option<Signal>) {
+    if let Some(s) = unload {
+        if s.recv().await.is_some() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+fn log_unload(eas_id: &str) {
+    use nextgsim_she::d443b;
+    demo_log!(
+        info,
+        d443b::KEY,
+        "{} eas={eas_id} (SIGUSR2): deregistering from the EES, then exiting",
+        d443b::UNLOAD_LINE
+    );
+}
+
+#[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+fn log_unload(_eas_id: &str) {}
 
 /// The load act: the EAS has less compute from now on; unless
 /// `no_kpi_patch`, the EES is told (merge-patch of `svcKpi.avlComp`). The
@@ -420,20 +495,19 @@ mod tests {
     /// build of the sidecar knows, fails startup naming the known keys.
     #[test]
     fn a_demo_block_this_build_does_not_register_is_refused_472() {
-        #[cfg(not(feature = "demo-d443f-compute-upf"))]
-        let (known, unknown) = (
-            vec![KEY],
-            vec![
-                ("d443f-compute-upf", true),
-                ("d443f-compute-upf", false),
-                ("no-such-demo", true),
-            ],
-        );
+        #[allow(unused_mut)] // a push per demo feature
+        let mut known = vec![KEY];
         #[cfg(feature = "demo-d443f-compute-upf")]
-        let (known, unknown) = (
-            vec![KEY, "d443f-compute-upf"],
-            vec![("no-such-demo", true), ("no-such-demo", false)],
-        );
+        known.push("d443f-compute-upf");
+        #[cfg(feature = "demo-d443b-eas-lifecycle")]
+        known.push("d443b-eas-lifecycle");
+        let unknown: Vec<(&str, bool)> =
+            ["d443f-compute-upf", "d443b-eas-lifecycle", "no-such-demo"]
+                .into_iter()
+                .filter(|k| !known.contains(k))
+                .flat_map(|k| [(k, true), (k, false)])
+                .collect();
+        assert!(unknown.contains(&("no-such-demo", false)));
         assert_eq!(registry().keys(), known);
         for (key, enabled) in unknown {
             let text = format!("{ON}  {key}:\n    enabled: {enabled}\n    mode: colocated-eas\n");
@@ -565,6 +639,70 @@ mod tests {
         assert!(load_export(&nodir, &runtime)
             .unwrap_err()
             .contains("does not exist"));
+    }
+
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    fn with_d443b(enabled: bool, mode: &str) -> String {
+        format!("{ON}  d443b-eas-lifecycle:\n    enabled: {enabled}\n    mode: {mode}\n")
+    }
+
+    /// D443B registers with D443A required and the plan's modes; `mode: bogus`
+    /// fails startup.
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    #[test]
+    fn d443b_needs_d443a_and_a_known_mode_472() {
+        use nextgsim_she::d443b;
+        for mode in d443b::MODES {
+            let (_, runtime, _) = prepare(&with_d443b(true, mode)).unwrap();
+            assert_eq!(runtime.mode(d443b::KEY).as_deref(), Some(*mode));
+        }
+        let err = prepare(&with_d443b(true, "bogus")).expect_err("bogus");
+        assert!(
+            err.contains("unknown mode \"bogus\" for demo \"d443b-eas-lifecycle\""),
+            "{err}"
+        );
+        let err = prepare(&with_d443b(true, "lifecycle").replace(
+            "  d443a-edge-budget:\n    enabled: true",
+            "  d443a-edge-budget:\n    enabled: false",
+        ))
+        .expect_err("d443b without d443a");
+        assert!(
+            err.contains("demo \"d443b-eas-lifecycle\" requires demo \"d443a-edge-budget\""),
+            "{err}"
+        );
+    }
+
+    /// The unload handler is installed only with D443B enabled; without the
+    /// block, or with it disabled, SIGUSR2 keeps its default action. (The
+    /// signal itself is exercised on the built binary, in
+    /// `tests/nr_she_eas_unload.rs`.)
+    #[cfg(feature = "demo-d443b-eas-lifecycle")]
+    #[tokio::test]
+    async fn the_unload_handler_follows_the_d443b_block_472() {
+        for mode in nextgsim_she::d443b::MODES {
+            let (_, runtime, _) = prepare(&with_d443b(true, mode)).unwrap();
+            assert!(unload_signal(&runtime).unwrap().is_some(), "{mode}");
+        }
+        for text in [ON.to_string(), with_d443b(false, "lifecycle")] {
+            let (_, runtime, _) = prepare(&text).unwrap();
+            assert!(unload_signal(&runtime).unwrap().is_none(), "{text}");
+        }
+    }
+
+    /// A build without D443B installs no unload handler, whatever the config.
+    #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
+    #[tokio::test]
+    async fn no_unload_handler_without_the_d443b_build_472() {
+        let (_, runtime, _) = prepare(ON).unwrap();
+        assert!(unload_signal(&runtime).unwrap().is_none());
+    }
+
+    /// Without a handler, no unload is ever requested.
+    #[tokio::test]
+    async fn no_handler_requests_no_unload_472() {
+        let waited =
+            tokio::time::timeout(Duration::from_millis(50), unload_requested(&mut None)).await;
+        assert!(waited.is_err());
     }
 
     /// Without `address:` both listeners bind loopback; a wildcard address is
