@@ -107,10 +107,22 @@ Exit status:
 With jitter 0, the median added RTT is within ±1 ms of 2×delay for UDP, TCP
 and after a run-time `set`. With jitter, the gates are:
 
-- strict order and no loss;
-- every added RTT at least 2×(delay−jitter), also checked at 100 pps, where
-  the ordering clamp never lifts a due time and the low draws show;
-- a p95 of at most 2×(delay+jitter) + 1 ms.
+- strict order and no loss, at 1000 and at 100 pps;
+- every added RTT at least 2×(delay−jitter), at both rates;
+- at 100 pps (10 ms apart, more than delay+jitter), the median added RTT within
+  ±1 ms of 2×delay. At that spacing the ordering clamp never lifts a due time,
+  so the offsets stay symmetric and a range shifted or widened upward moves
+  the median.
+
+The p95 at 1000 pps is reported, not gated. At 1 ms spacing the clamp lifts
+most due times toward the flow's previous one, so the distribution sits near
+the 2×(delay+jitter) bound by design, and its p95 then measures the host's
+scheduling more than the relay.
+
+The timing gates are set for Linux, where the demos run. On a loaded macOS host
+(load 20+ on 16 cores, `nice 10`) the 100 pps median has come out at 15-20 ms
+when the test runs alone: macOS defers the timer wakeups of a mostly idle,
+low-priority process. Treat a macOS miss there as the host, not the relay.
 
 The tests print the mean, p95 and max, which are not gated; they measure the
 host's scheduling as much as the relay. Run them with

@@ -229,13 +229,15 @@ pub fn summary(us: &[u64]) -> Summary {
     }
 }
 
-/// The relay's added RTT: `via` minus `direct`, statistic by statistic.
+/// What the relay added: every statistic of `via` less the direct path's
+/// median, one baseline for all of them (so the added p95 never exceeds the
+/// added max), the mean less the direct mean.
 pub fn added(via: Summary, direct: Summary) -> Summary {
     Summary {
         median: via.median - direct.median,
         mean: via.mean - direct.mean,
-        p95: via.p95 - direct.p95,
-        max: via.max - direct.max,
+        p95: via.p95 - direct.median,
+        max: via.max - direct.median,
     }
 }
 
