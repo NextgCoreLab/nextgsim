@@ -39,7 +39,7 @@ expect_of() {
 }
 if [ "$#" -eq 0 ]; then set -- no-edn-map single-upf garbage-load no-compute-feature; fi
 for r in "$@"; do
-    expect_of "$r" > /dev/null || { demo_fail "unknown revert arm '$r' (no-edn-map, single-upf, garbage-load, no-compute-feature)"; exit 2; }
+    expect_of "$r" > /dev/null || { demo_fail "unknown revert arm '$r' (no-edn-map, single-upf, garbage-load, no-compute-feature)" || true; exit 2; }
 done
 
 broken=0

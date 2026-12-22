@@ -823,8 +823,9 @@ for bad in "|bogus|usage:" "single-upf|sessions|runs under colocated-eas, not se
     if err="$(D443F_REVERT="$r" D443F_REVERT_SMF_IMAGE='' d443f "$a")"; then not_ok "d443f-check.sh $a (revert '$r') passed"; fi
     case "$err" in *"$want"*) ok "d443f-check.sh $a (revert '$r'): refused ($want)" ;; *) not_ok "d443f-check.sh $a (revert '$r'): $err" ;; esac
 done
-err="$("$here/d443f-reverts.sh" sideways 2>&1)" && not_ok "d443f-reverts.sh sideways passed" || true
-case "$err" in *"unknown revert arm 'sideways'"*) ok "d443f-reverts.sh: an unknown arm is refused" ;; *) not_ok "d443f-reverts.sh sideways: $err" ;; esac
+# A refusal is a usage error: exit 2, not demo_fail's 1 under set -e (#801).
+rc=0; err="$("$here/d443f-reverts.sh" sideways 2>&1)" || rc=$?
+case "$rc:$err" in 2:*"unknown revert arm 'sideways'"*) ok "d443f-reverts.sh: an unknown arm is refused, rc 2" ;; *) not_ok "d443f-reverts.sh sideways: rc $rc: $err" ;; esac
 
 # --- D446B's verdict on canned evidence, and its refusals (#484) --------------
 "$here/d446b-selftest.sh" > "$work/d446b-selftest.out" 2>&1 \
@@ -837,15 +838,19 @@ for bad in "||bogus|usage:" "sideways||arbitrated|unknown D446B_REVERT 'sideways
     "knob-off||off|runs under arbitrated, not off" "|/nonexistent|runtime-switch|needs nr-cli" \
     "|fast|arbitrated|D446B_RATE 'fast'"; do
     IFS='|' read -r r x a want <<< "$bad"
+    rc=0
     case "$want" in
-        *nr-cli*) err="$(D446B_REVERT="$r" NR_CLI="$x" d446b "$a")" && not_ok "d446b-check.sh $a passed" || true ;;
-        *D446B_RATE*) err="$(D446B_REVERT="$r" D446B_RATE="$x" d446b "$a")" && not_ok "d446b-check.sh $a passed" || true ;;
-        *) err="$(D446B_REVERT="$r" d446b "$a")" && not_ok "d446b-check.sh $a passed" || true ;;
+        *nr-cli*) err="$(D446B_REVERT="$r" NR_CLI="$x" d446b "$a")" || rc=$? ;;
+        *D446B_RATE*) err="$(D446B_REVERT="$r" D446B_RATE="$x" d446b "$a")" || rc=$? ;;
+        *) err="$(D446B_REVERT="$r" d446b "$a")" || rc=$? ;;
     esac
-    case "$err" in *"$want"*) ok "d446b-check.sh $a: refused ($want)" ;; *) not_ok "d446b-check.sh $a: $err" ;; esac
+    case "$rc:$err" in 2:*"$want"*) ok "d446b-check.sh $a: refused, rc 2 ($want)" ;; *) not_ok "d446b-check.sh $a: rc $rc: $err" ;; esac
 done
-err="$("$here/d446b-reverts.sh" sideways 2>&1)" && not_ok "d446b-reverts.sh sideways passed" || true
-case "$err" in *"unknown revert arm 'sideways'"*) ok "d446b-reverts.sh: an unknown arm is refused" ;; *) not_ok "d446b-reverts.sh sideways: $err" ;; esac
+rc=0; err="$("$here/d446b-reverts.sh" sideways 2>&1)" || rc=$?
+case "$rc:$err" in 2:*"unknown revert arm 'sideways'"*) ok "d446b-reverts.sh: an unknown arm is refused, rc 2" ;; *) not_ok "d446b-reverts.sh sideways: rc $rc: $err" ;; esac
+# Refused before the patched build's docker run.
+rc=0; err="$("$here/d446b-reverts.sh" --patched-run sideways 2>&1)" || rc=$?
+case "$rc:$err" in 2:*"unknown patch arm 'sideways'"*) ok "d446b-reverts.sh --patched-run: an unknown arm is refused, rc 2" ;; *) not_ok "d446b-reverts.sh --patched-run sideways: rc $rc: $err" ;; esac
 "$here/d446b-reverts.sh" --check > "$work/d446b-reverts-check.out" 2>&1 \
     || { cat "$work/d446b-reverts-check.out" >&2; not_ok "d446b-reverts.sh --check failed"; }
 ok "d446b-reverts.sh --check: both patch arms apply"
