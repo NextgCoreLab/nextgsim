@@ -178,7 +178,9 @@ CAPTURE_OPENED = re.compile(r"SEN2 capture to ")
 CAPTURE_IGNORED = re.compile(r"WARN.*senf\.sen2\.capture_path \S+ ignored: the SEN2 capture belongs to demo d442a-senf-tracking")
 AF_EVENT = re.compile(r"AF: EVENT (ENTERING|LEAVING) obj=(\S+) sub=(\S+)")
 UE_MOTION = re.compile(r"Simulated motion started")
-UE_IPV4 = re.compile(r"with IP (\d+\.\d+\.\d+\.\d+)")
+# The UE's address: nr_ue's "with IP <ip>" lines (compose) or tun::task's
+# "with address <ip>/<mask>" (the k8s overlays run nr_ue at warn, #778).
+UE_IPV4 = re.compile(r"with IP (\d+\.\d+\.\d+\.\d+)|with address (\d+\.\d+\.\d+\.\d+)/")
 TMSI = re.compile(r"(?i)5G-S-TMSI \[?([0-9a-f, x]+)\]?")
 SUPI = re.compile(r"imsi-\d{15}")
 LATE_DROPPED = re.compile(r"^senf_sen2_late_dropped_total(?:\{[^}]*\})?\s+(\d+(?:\.\d+)?)", re.M)
@@ -987,7 +989,7 @@ def identities(run):
             ids[m.group(0)[5:]] = "SUPI digits"
         m = UE_IPV4.search(t)
         if m:
-            ids[m.group(1)] = "UE IPv4"
+            ids[m.group(1) or m.group(2)] = "UE IPv4"
         m = TMSI.search(t)
         if m:
             hexs = "".join(re.findall(r"[0-9a-f]{2}", m.group(1).lower().replace("0x", "")))
