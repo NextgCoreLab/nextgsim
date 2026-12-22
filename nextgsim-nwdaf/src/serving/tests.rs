@@ -1,13 +1,17 @@
 //! nextgsim#463 at the NWDAF manager: the logs, the counters and the status,
 //! against the shipped d440b reference model (`tools/d440b-model/`).
 //!
+//! The log lines are asserted through [`model_verified_line`] and
+//! [`model_refused_line`], which the manager logs through, and the outcome
+//! through [`ModelState`]; nothing captures tracing output, which lost lines
+//! in parallel runs (nextgsim#787). `scripts/demo/d441d-check.sh` checks the
+//! real lines end to end.
+//!
 //! The `ort` module needs ONNX Runtime: `#[ignore]`d, run by the model-verify CI
 //! job with `--include-ignored`, and failing (not skipping) without
 //! `ORT_DYLIB_PATH`.
 
-use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use nextgsim_ai::ModelManifest;
 
@@ -51,34 +55,6 @@ pub(crate) fn drop_model(bytes: &[u8], manifest: &ModelManifest) -> (tempfile::T
     (dir, path)
 }
 
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Run `f` with this thread's logs captured, and return them.
-pub(crate) fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
-    let sink = Captured::default();
-    let writer = sink.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .finish();
-    let out = tracing::subscriber::with_default(subscriber, f);
-    let mut text = sink.0.lock().unwrap().clone();
-    let _ = text.flush();
-    (out, String::from_utf8(text).unwrap())
-}
-
 /// Three samples of one UE on a straight line, 100 ms apart.
 pub(crate) fn feed(manager: &mut NwdafManager, ue_id: i32) {
     for (i, (x, y, z)) in [(0.0, 0.0, 0.0), (1.0, 2.0, 0.0), (3.0, 5.0, 1.0)]
@@ -119,16 +95,23 @@ fn each_refusal_reason_logs_refused_and_serves_only_the_fallback() {
         edit(&mut m, &mut bytes);
         let (_dir, path) = drop_model(&bytes, &m);
         let mut manager = NwdafManager::new(100);
-        let (result, logs) = capture_logs(|| manager.load_verified_trajectory_model(&path));
-        let err = result.expect_err(label);
+        let err = manager
+            .load_verified_trajectory_model(&path)
+            .expect_err(label);
         assert_eq!(err.reason.label(), label);
+        let line = model_refused_line(&err, &path);
         assert!(
-            logs.contains(&format!(
+            line.starts_with(&format!(
                 "NWDAF: model refused ({label}) id=nwdaf-trajectory-cv version=1.0.0: "
             )),
-            "{label}: {logs}"
+            "{label}: {line}"
         );
-        assert!(!logs.contains("model verified"), "{label}: {logs}");
+        assert!(
+            line.ends_with("; trajectory predictions use linear extrapolation"),
+            "{label}: {line}"
+        );
+        // The refused arm logs this line; the verified arm, which logs
+        // `model verified`, did not run: the state is Refused.
         assert!(
             matches!(manager.model_state(), ModelState::Refused { reason, .. } if reason == label)
         );
@@ -153,16 +136,21 @@ fn a_model_without_a_manifest_is_refused() {
     let path = dir.path().join("m.onnx");
     std::fs::write(&path, bytes).unwrap();
     let mut manager = NwdafManager::new(100);
-    let (result, logs) = capture_logs(|| manager.load_verified_trajectory_model(&path));
-    assert_eq!(result.unwrap_err().reason.label(), "manifest invalid");
+    let err = manager.load_verified_trajectory_model(&path).unwrap_err();
+    assert_eq!(err.reason.label(), "manifest invalid");
+    let line = model_refused_line(&err, &path);
     assert!(
-        logs.contains("NWDAF: model refused (manifest invalid)"),
-        "{logs}"
+        line.starts_with("NWDAF: model refused (manifest invalid)"),
+        "{line}"
     );
     assert!(
-        logs.contains("m.manifest.json"),
-        "names the manifest it looked for"
+        line.contains("m.manifest.json"),
+        "names the manifest it looked for: {line}"
     );
+    assert!(matches!(
+        manager.model_state(),
+        ModelState::Refused { reason, .. } if reason == "manifest invalid"
+    ));
 }
 
 #[test]
@@ -304,17 +292,22 @@ mod ort {
         require_ort();
         let path = model_dir().join("nwdaf-trajectory-cv.onnx");
         let mut manager = NwdafManager::new(100);
-        let (result, logs) = capture_logs(|| manager.load_verified_trajectory_model(&path));
-        result.expect("the shipped model verifies");
+        let verified = manager
+            .load_verified_trajectory_model(&path)
+            .expect("the shipped model verifies");
+        let line = model_verified_line(&verified, &path);
         assert!(
-            logs.contains(
+            line.starts_with(
                 "NWDAF: model verified id=nwdaf-trajectory-cv version=1.0.0 \
                  sha256=90a74d28c8e919ad8fdaa0f487976c8a4e803af3e318c5a30e02afcc3ec1f826 opset=13 "
             ),
-            "{logs}"
+            "{line}"
         );
-        assert!(logs.contains("golden=ok (3 vectors"), "{logs}");
-        assert!(!logs.contains("model refused"), "{logs}");
+        assert!(line.contains("golden=ok (3 vectors"), "{line}");
+        assert!(
+            matches!(manager.model_state(), ModelState::Verified { .. }),
+            "the verified arm ran, not the refused one"
+        );
 
         feed(&mut manager, 5);
         for _ in 0..3 {
@@ -356,13 +349,14 @@ mod ort {
         let (m, bytes) = shipped();
         let (_dir, path) = drop_model(&flipped(&bytes), &m);
         let mut manager = NwdafManager::new(100);
-        let (result, logs) = capture_logs(|| manager.load_verified_trajectory_model(&path));
-        assert_eq!(result.unwrap_err().reason.label(), "sha256 mismatch");
+        let err = manager.load_verified_trajectory_model(&path).unwrap_err();
+        assert_eq!(err.reason.label(), "sha256 mismatch");
+        let line = model_refused_line(&err, &path);
         assert!(
-            logs.contains("NWDAF: model refused (sha256 mismatch)"),
-            "{logs}"
+            line.starts_with("NWDAF: model refused (sha256 mismatch)"),
+            "{line}"
         );
-        assert!(!logs.contains("model verified"));
+        assert!(matches!(manager.model_state(), ModelState::Refused { .. }));
         feed(&mut manager, 5);
         manager.predict_trajectory(5, 1000).unwrap();
         let s = manager.status();

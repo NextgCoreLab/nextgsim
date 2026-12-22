@@ -18,14 +18,32 @@ use crate::rrc::broadcast_log::BroadcastLog;
 
 /// Logs a broadcast line at `$level` when `$changed` (the cell's content is new
 /// or changed), and at TRACE when it repeats (#602).
+///
+/// The line is formatted once. In test builds, a line logged at `$level`
+/// (first seen or changed) is also kept in `$task.si_change_lines`, so tests
+/// assert on what was logged without capturing tracing output (#787).
 macro_rules! log_broadcast {
-    ($changed:expr, $level:ident, $($arg:tt)+) => {
+    ($task:expr, $changed:expr, $level:ident, $($arg:tt)+) => {{
+        let line = format!($($arg)+);
         if $changed {
-            $level!($($arg)+);
+            #[cfg(test)]
+            $task.si_change_lines.push(line.clone());
+            $level!("{line}");
         } else {
-            trace!($($arg)+);
+            trace!("{line}");
         }
-    };
+    }};
+}
+
+/// The level of a downlink RRC PDU's `Downlink RRC: ...` line (#602): the
+/// broadcast channels carry a PDU every 80-160 ms, TRACE; the others carry
+/// procedure messages, DEBUG.
+fn downlink_rrc_level(channel: RrcChannel) -> tracing::Level {
+    if matches!(channel, RrcChannel::BcchBch | RrcChannel::BcchDlSch) {
+        tracing::Level::TRACE
+    } else {
+        tracing::Level::DEBUG
+    }
 }
 
 use crate::rrc::cell_selection::{
@@ -657,6 +675,12 @@ pub struct RrcTask {
     /// What each cell last broadcast, so its system information is logged when
     /// first seen or changed rather than every 80-160 ms (#602).
     broadcast_log: BroadcastLog,
+    /// Test builds only: every system-information line logged because it was
+    /// first seen or changed, in order (`log_broadcast!` and the MIB's INFO
+    /// line), so tests check those decisions without capturing tracing
+    /// output (#787).
+    #[cfg(test)]
+    si_change_lines: Vec<String>,
     /// Stored conditional reconfigurations (TS 38.331 §5.3.5.13), populated only
     /// when `UeConfig::conditional_handover` is set. Evaluated on every
     /// measurement tick; a triggered candidate executes through
@@ -914,6 +938,8 @@ impl RrcTask {
             cells_with_broadcast_si: std::collections::HashSet::new(),
             cells_with_broadcast_sib1: std::collections::HashSet::new(),
             broadcast_log: BroadcastLog::default(),
+            #[cfg(test)]
+            si_change_lines: Vec::new(),
             cond_reconfig: CondReconfigStore::new(),
             cho_transaction_id: 0,
             paging_s_tmsi: None,
@@ -2461,9 +2487,7 @@ impl RrcTask {
             return;
         }
 
-        // The broadcast channels carry a PDU every 80-160 ms: TRACE. The others
-        // carry procedure messages: DEBUG (#602).
-        if matches!(channel, RrcChannel::BcchBch | RrcChannel::BcchDlSch) {
+        if downlink_rrc_level(channel) == tracing::Level::TRACE {
             trace!(
                 "Downlink RRC: cell_id={}, channel={:?}, len={}",
                 cell_id,
@@ -2525,7 +2549,7 @@ impl RrcTask {
             .broadcast_log
             .mib(cell_id, barred, intra_freq_reselection)
         {
-            info!(
+            let line = format!(
                 "MIB from cell {cell_id}: barred={barred}, intraFreqReselection={}",
                 if intra_freq_reselection {
                     "allowed"
@@ -2533,6 +2557,9 @@ impl RrcTask {
                     "notAllowed"
                 }
             );
+            #[cfg(test)]
+            self.si_change_lines.push(line.clone());
+            info!("{line}");
         }
 
         // The broadcast SFN is the CROSS-CHECK on the shared frame clock
@@ -2670,6 +2697,7 @@ impl RrcTask {
                 sib2.cell_reselection_priority,
             );
             log_broadcast!(
+                self,
                 changed,
                 info,
                 "SIB2 from cell {cell_id}: q-Hyst={} dB, t-ReselectionNR={} s, \
@@ -2693,6 +2721,7 @@ impl RrcTask {
                 .collect();
             let changed = self.broadcast_log.sib3(cell_id, &offsets);
             log_broadcast!(
+                self,
                 changed,
                 debug,
                 "SIB3 from cell {cell_id}: {} intra-frequency neighbour offsets {offsets:?}",
@@ -2853,6 +2882,7 @@ impl RrcTask {
             self.broadcast_log
                 .sib1(cell_id, plmn, info.tracking_area_code, info.cell_identity);
         log_broadcast!(
+            self,
             changed,
             info,
             "SIB1 from cell {cell_id}: plmn={}-{}, tac={:?}, nci={:#x}",
@@ -2903,6 +2933,7 @@ impl RrcTask {
                     ],
                 );
                 log_broadcast!(
+                    self,
                     changed,
                     debug,
                     "Cell {cell_id} broadcasts t300={} ms, t301={} ms, t310={} ms, n310={}, \
@@ -12392,6 +12423,10 @@ mod tests {
     /// "once"; without forgetting a lost cell, or without the reset on a local
     /// release, at "heard again"; with BCCH PDUs at DEBUG, at "broadcast PDUs";
     /// with every channel at TRACE, at "procedure-channel PDUs".
+    ///
+    /// The INFO decisions are read from `si_change_lines`, which the logging
+    /// sites fill in test builds, and the PDU level from `downlink_rrc_level`;
+    /// a tracing capture could lose lines in parallel runs (#787).
     #[test]
     fn broadcast_system_information_is_logged_on_first_sight_and_change_602() {
         let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
@@ -12399,97 +12434,87 @@ mod tests {
         let (mib, sib1) = broadcast_si(0xABCD, 42, 262, 2, false);
         let (_, sib1_tac_43) = broadcast_si(0xABCD, 43, 262, 2, false);
 
-        let logs = crate::test_support::capture_logs(|| {
-            run_async(async {
-                task.handle_signal_changed(7, -60).await;
-                for _ in 0..10 {
-                    task.handle_downlink_rrc(7, RrcChannel::BcchBch, OctetString::from_slice(&mib))
-                        .await;
-                    task.handle_downlink_rrc(
-                        7,
-                        RrcChannel::BcchDlSch,
-                        OctetString::from_slice(&sib1),
-                    )
+        run_async(async {
+            task.handle_signal_changed(7, -60).await;
+            for _ in 0..10 {
+                task.handle_downlink_rrc(7, RrcChannel::BcchBch, OctetString::from_slice(&mib))
                     .await;
-                }
-                task.handle_downlink_rrc(
-                    7,
-                    RrcChannel::BcchDlSch,
-                    OctetString::from_slice(&sib1_tac_43),
-                )
-                .await;
-                task.handle_signal_changed(
-                    7,
-                    crate::rrc::cell_selection::CELL_LOST_THRESHOLD_DBM - 1,
-                )
-                .await;
-                task.handle_signal_changed(7, -60).await;
-                task.handle_downlink_rrc(
-                    7,
-                    RrcChannel::BcchDlSch,
-                    OctetString::from_slice(&sib1_tac_43),
-                )
-                .await;
-                // A local release reassigns the cell ids: a cell under a reused
-                // id is new.
-                task.handle_local_release_connection(false).await;
-                task.handle_signal_changed(7, -60).await;
-                task.handle_downlink_rrc(
-                    7,
-                    RrcChannel::BcchDlSch,
-                    OctetString::from_slice(&sib1_tac_43),
-                )
-                .await;
-                // A procedure channel's PDU, even one that does not decode.
-                task.handle_downlink_rrc(7, RrcChannel::DlCcch, OctetString::from_slice(&[0x00]))
+                task.handle_downlink_rrc(7, RrcChannel::BcchDlSch, OctetString::from_slice(&sib1))
                     .await;
-            });
+            }
+            task.handle_downlink_rrc(
+                7,
+                RrcChannel::BcchDlSch,
+                OctetString::from_slice(&sib1_tac_43),
+            )
+            .await;
+            task.handle_signal_changed(7, crate::rrc::cell_selection::CELL_LOST_THRESHOLD_DBM - 1)
+                .await;
+            task.handle_signal_changed(7, -60).await;
+            task.handle_downlink_rrc(
+                7,
+                RrcChannel::BcchDlSch,
+                OctetString::from_slice(&sib1_tac_43),
+            )
+            .await;
+            // A local release reassigns the cell ids: a cell under a reused
+            // id is new.
+            task.handle_local_release_connection(false).await;
+            task.handle_signal_changed(7, -60).await;
+            task.handle_downlink_rrc(
+                7,
+                RrcChannel::BcchDlSch,
+                OctetString::from_slice(&sib1_tac_43),
+            )
+            .await;
+            // A procedure channel's PDU, even one that does not decode.
+            task.handle_downlink_rrc(7, RrcChannel::DlCcch, OctetString::from_slice(&[0x00]))
+                .await;
         });
 
-        let count = |level: &str, needle: &str| {
-            logs.lines()
-                .filter(|l| l.contains(level) && l.contains(needle))
-                .count()
-        };
+        // What was logged at INFO because it was first seen or changed; every
+        // other SIB1 and MIB went to TRACE (`log_broadcast!`).
+        let logged = &task.si_change_lines;
+        let count = |needle: &str| logged.iter().filter(|l| l.contains(needle)).count();
         assert_eq!(
-            count(
-                " INFO ",
-                "SIB1 from cell 7: plmn=262-2, tac=Some(42), nci=0xabcd"
-            ),
+            count("SIB1 from cell 7: plmn=262-2, tac=Some(42), nci=0xabcd"),
             1,
-            "the first SIB1 at INFO, once:\n{logs}"
+            "the first SIB1 at INFO, once, its 9 repeats at TRACE: {logged:#?}"
         );
         assert_eq!(
-            count(
-                " INFO ",
-                "MIB from cell 7: barred=false, intraFreqReselection=allowed"
-            ),
+            count("MIB from cell 7: barred=false, intraFreqReselection=allowed"),
             1,
-            "the cell's barring at INFO, once:\n{logs}"
-        );
-        assert!(
-            count("TRACE", "SIB1 from cell 7: plmn=262-2, tac=Some(42)") >= 9,
-            "the repeats at TRACE:\n{logs}"
+            "the cell's barring at INFO, once: {logged:#?}"
         );
         assert_eq!(
-            count(
-                " INFO ",
-                "SIB1 from cell 7: plmn=262-2, tac=Some(43), nci=0xabcd"
-            ),
+            count("SIB1 from cell 7: plmn=262-2, tac=Some(43), nci=0xabcd"),
             3,
             "the new TAC at INFO, again when the cell is heard again after its loss, and \
-             again after a local release reassigned the cell ids:\n{logs}"
+             again after a local release reassigned the cell ids: {logged:#?}"
         );
         assert_eq!(
-            count("DEBUG", "Downlink RRC: cell_id=7, channel=Bcch"),
-            0,
-            "broadcast PDUs are TRACE:\n{logs}"
+            count("SIB1 from cell 7:"),
+            4,
+            "no other SIB1 at INFO: {logged:#?}"
+        );
+
+        assert_eq!(
+            downlink_rrc_level(RrcChannel::BcchBch),
+            tracing::Level::TRACE,
+            "broadcast PDUs are TRACE"
         );
         assert_eq!(
-            count("DEBUG", "Downlink RRC: cell_id=7, channel=DlCcch"),
-            1,
-            "procedure-channel PDUs stay DEBUG:\n{logs}"
+            downlink_rrc_level(RrcChannel::BcchDlSch),
+            tracing::Level::TRACE,
+            "broadcast PDUs are TRACE"
         );
+        for channel in [RrcChannel::DlCcch, RrcChannel::DlDcch, RrcChannel::Pcch] {
+            assert_eq!(
+                downlink_rrc_level(channel),
+                tracing::Level::DEBUG,
+                "procedure-channel PDUs stay DEBUG: {channel:?}"
+            );
+        }
     }
 
     /// The broadcast MIB decides whether the cell is barred. The fabricated one

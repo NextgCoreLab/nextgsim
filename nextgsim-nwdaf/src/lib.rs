@@ -689,11 +689,7 @@ impl NwdafManager {
             });
         match outcome {
             Ok((verified, manifest)) => {
-                tracing::info!(
-                    "NWDAF: model verified {} path={}; trajectory predictions use the model",
-                    verified.summary(),
-                    path.display()
-                );
+                tracing::info!("{}", serving::model_verified_line(&verified, path));
                 self.model_state = serving::ModelState::Verified {
                     id: manifest.id.clone(),
                     version: manifest.version.clone(),
@@ -705,10 +701,7 @@ impl NwdafManager {
                 Ok(verified)
             }
             Err(refused) => {
-                tracing::warn!(
-                    "NWDAF: {refused} path={}; trajectory predictions use linear extrapolation",
-                    path.display()
-                );
+                tracing::warn!("{}", serving::model_refused_line(&refused, path));
                 self.model_state = serving::ModelState::Refused {
                     id: refused.id.clone(),
                     version: refused.version.clone(),
