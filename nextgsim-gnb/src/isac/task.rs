@@ -223,14 +223,16 @@ impl Task for IsacTask {
                         IsacMessage::Echo {
                             t_ms,
                             sim_pos,
+                            velocity,
                             #[cfg(feature = "demo-d442s-sense-to-connect")]
                             ue_id,
                         } => {
                             #[cfg(not(feature = "demo-d442s-sense-to-connect"))]
                             let ue_id = None;
-                            crate::sene::scene::echo_from(
+                            crate::sene::scene::echo_moving(
                                 t_ms,
                                 Vector3::new(sim_pos.0, sim_pos.1, sim_pos.2),
+                                velocity.map(|v| Vector3::new(v.0, v.1, v.2)),
                                 ue_id,
                             );
                         }

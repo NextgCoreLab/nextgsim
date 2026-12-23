@@ -1,7 +1,8 @@
 //! The UE's simulated ground truth, `sim_truth_log` (nextgsim#469 S1).
 //!
-//! With `sim_truth_log: <path>` in the UE config, every heartbeat round appends
-//! one JSON line to `<path>` with the position that round's heartbeats carry
+//! With `sim_truth_log: <path>` in the UE config, every heartbeat round, and
+//! every motion update between two rounds (nextgsim#825), appends one JSON line
+//! to `<path>` with the position those heartbeats carry
 //! (the UE's `sim_position`, moved along `sim_route` or `sim_movement`):
 //!
 //! ```text

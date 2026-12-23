@@ -1,17 +1,20 @@
 //! Demo D442A's scene source and its SEN2 perturbations (nextgsim#469 S2b).
 //!
 //! **The scene.** With `d442a-senf-tracking` active, the RLS task sends the
-//! ISAC task an identity-free `Echo {t_ms, sim_pos}` for each acknowledged UE
-//! heartbeat, and the ISAC task hands it to [`echo`]. The Echo carries no STI,
+//! ISAC task an identity-free `Echo {t_ms, sim_pos, velocity}` for each
+//! acknowledged UE heartbeat and each motion update, and the ISAC task hands it to [`echo`]. The Echo carries no STI,
 //! UE id or address, so the scene keeps *sources*, not UEs: an Echo joins the
 //! nearest source it could have come from (within [`MAX_SPEED_MPS`] of travel
 //! since that source's last Echo, plus [`GATE_SLACK_M`]), or starts a new one.
-//! A source's velocity is the difference between its newest Echo and the
+//! A source's velocity is the one its newest Echo carries: a UE with a simulated
+//! motion says how it moves, and sends a motion update when that changes
+//! (nextgsim#825), so a take-off, a turn or a stop is followed at once. For an
+//! Echo without one (an older UE) it is the difference between its newest Echo and the
 //! latest one at least [`MIN_VELOCITY_SPAN_MS`] older, over their time. The RLS
 //! carries millimetres (nextgcore#2582), so one heartbeat period is enough, and
 //! a wider span would only lag a start or a turn; a much narrower one would
 //! turn two UEs' Echoes a moment apart into a great speed.
-//! The first Echo has no velocity, so its detections carry no Doppler.
+//! The first Echo then has no velocity, so its detections carry no Doppler.
 //!
 //! At each report the SEN2 client asks for the scene at the report's own time
 //! ([`scene_at`]): each source is moved on from its last Echo at its velocity,
@@ -112,21 +115,22 @@ struct Source {
 }
 
 impl Source {
-    fn new(t_ms: u64, position: Vector3, ue: Option<i32>) -> Self {
+    fn new(t_ms: u64, position: Vector3, velocity: Option<Vector3>, ue: Option<i32>) -> Self {
         Self {
             link: Link::of(ue),
             t_ms,
             position,
-            velocity: None,
+            velocity,
             history: VecDeque::from([(t_ms, position)]),
         }
     }
 
-    fn update(&mut self, t_ms: u64, position: Vector3) {
+    fn update(&mut self, t_ms: u64, position: Vector3, velocity: Option<Vector3>) {
         if t_ms == self.t_ms {
             // Two Echoes at one millisecond (one UE heard twice): keep the
-            // newer position, and the velocity as it was.
+            // newer position, and the velocity as it was unless told.
             self.position = position;
+            self.velocity = velocity.or(self.velocity);
             if let Some(last) = self.history.back_mut() {
                 last.1 = position;
             }
@@ -137,6 +141,10 @@ impl Source {
         self.history.push_back((t_ms, position));
         while self.history.len() > VELOCITY_WINDOW {
             self.history.pop_front();
+        }
+        if velocity.is_some() {
+            self.velocity = velocity;
+            return;
         }
         let (t0, p0) = *self
             .history
@@ -186,6 +194,18 @@ impl EchoScene {
     /// [`Self::echo`], from UE `ue` when demo D442S named one: the source it
     /// joins or starts remembers it (see the module docs).
     pub fn echo_from(&mut self, t_ms: u64, position: Vector3, ue: Option<i32>) {
+        self.echo_moving(t_ms, position, None, ue);
+    }
+
+    /// [`Self::echo_from`] of a target that says it moves at `velocity`
+    /// (nextgsim#825); without one the source's velocity is estimated.
+    pub fn echo_moving(
+        &mut self,
+        t_ms: u64,
+        position: Vector3,
+        velocity: Option<Vector3>,
+        ue: Option<i32>,
+    ) {
         if !(position.x.is_finite() && position.y.is_finite() && position.z.is_finite()) {
             return;
         }
@@ -205,11 +225,11 @@ impl EchoScene {
                 let s = &mut self.sources[i];
                 s.link = s.link.join(ue);
                 if t_ms >= s.t_ms {
-                    s.update(t_ms, position);
+                    s.update(t_ms, position, velocity);
                 }
             }
             None => {
-                let new = Source::new(t_ms, position, ue);
+                let new = Source::new(t_ms, position, velocity, ue);
                 if self.sources.len() < MAX_SOURCES {
                     self.sources.push(new);
                 } else if let Some(oldest) = self.sources.iter_mut().min_by_key(|s| s.t_ms) {
@@ -277,13 +297,13 @@ pub fn shared() -> Arc<Mutex<EchoScene>> {
 
 /// Give this process's scene one Echo (the ISAC task's `Echo` handler).
 pub fn echo(t_ms: u64, position: Vector3) {
-    echo_from(t_ms, position, None);
+    echo_moving(t_ms, position, None, None);
 }
 
-/// [`echo`] from UE `ue` (demo D442S; see [`EchoScene::echo_from`]).
-pub fn echo_from(t_ms: u64, position: Vector3, ue: Option<i32>) {
+/// [`echo`] at `velocity`, from UE `ue` (see [`EchoScene::echo_moving`]).
+pub fn echo_moving(t_ms: u64, position: Vector3, velocity: Option<Vector3>, ue: Option<i32>) {
     if let Ok(mut s) = shared().lock() {
-        s.echo_from(t_ms, position, ue);
+        s.echo_moving(t_ms, position, velocity, ue);
     }
 }
 

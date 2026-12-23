@@ -105,6 +105,8 @@ pub struct UeCellSearch {
     sti: u64,
     /// UE's simulated position, metres
     position_m: [f64; 3],
+    /// UE's simulated velocity, m/s, if it has a simulated motion (nextgsim#825)
+    velocity_mps: Option<[f64; 3]>,
     /// Search space (addresses to send heartbeats to)
     search_space: Vec<SocketAddr>,
     /// Discovered cells indexed by STI
@@ -127,6 +129,7 @@ impl UeCellSearch {
         Self {
             sti,
             position_m: [0.0; 3],
+            velocity_mps: None,
             search_space,
             cells: HashMap::new(),
             cell_id_to_sti: HashMap::new(),
@@ -160,6 +163,12 @@ impl UeCellSearch {
         self.position_m = position_m;
     }
 
+    /// Sets the UE's simulated velocity in m/s, which heartbeats then carry;
+    /// `None` for a UE without a simulated motion
+    pub fn set_velocity_mps(&mut self, velocity_mps: Option<[f64; 3]>) {
+        self.velocity_mps = velocity_mps;
+    }
+
     /// Sets the heartbeat threshold duration
     pub fn set_heartbeat_threshold(&mut self, threshold: Duration) {
         self.heartbeat_threshold = threshold;
@@ -183,15 +192,28 @@ impl UeCellSearch {
     /// Returns a list of (address, heartbeat message) pairs
     pub fn create_heartbeats(&mut self) -> Vec<(SocketAddr, RlsHeartbeat)> {
         self.last_heartbeat = Some(Instant::now());
+        self.heartbeats(false)
+    }
 
+    /// Creates the motion updates (nextgsim#825) for the same addresses: where
+    /// the UE is and how it moves now. They are no heartbeat round, so the
+    /// cycle time stays. Empty for a UE without a velocity.
+    pub fn create_motion_updates(&self) -> Vec<(SocketAddr, RlsHeartbeat)> {
+        if self.velocity_mps.is_none() {
+            return Vec::new();
+        }
+        self.heartbeats(true)
+    }
+
+    fn heartbeats(&self, update: bool) -> Vec<(SocketAddr, RlsHeartbeat)> {
+        let at = RlsHeartbeat::with_position_m(self.sti, self.position_m);
+        let heartbeat = match self.velocity_mps {
+            Some(v) => at.with_motion(v, update),
+            None => at,
+        };
         self.search_space
             .iter()
-            .map(|addr| {
-                (
-                    *addr,
-                    RlsHeartbeat::with_position_m(self.sti, self.position_m),
-                )
-            })
+            .map(|addr| (*addr, heartbeat.clone()))
             .collect()
     }
 
@@ -542,6 +564,14 @@ impl GnbCellTracker {
         (Some(ack), events)
     }
 
+    /// Whether this cell hears a motion update (nextgsim#825) from `sti` at
+    /// `address`: a UE it already tracks there, within range. The update itself
+    /// changes nothing here: it neither detects a UE nor keeps one alive.
+    pub fn hears_update(&self, sti: u64, address: SocketAddr, heartbeat: &RlsHeartbeat) -> bool {
+        self.ues.get(&sti).is_some_and(|ue| ue.address == address)
+            && self.estimate_dbm(&heartbeat.sim_pos) >= MIN_ALLOWED_DBM
+    }
+
     /// The next detected-UE id: below [`DETECTED_UE_ID_LIMIT`], wrapping to 0,
     /// and never one a tracked UE still holds.
     fn allocate_ue_id(&mut self) -> u32 {
@@ -606,6 +636,37 @@ mod tests {
 
     fn test_addr(port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port)
+    }
+
+    /// nextgsim#825: a motion update is no heartbeat round for the UE, and at the
+    /// gNB it neither detects a UE nor keeps one alive.
+    #[test]
+    fn a_motion_update_leaves_cell_search_and_tracking_alone() {
+        let gnb: SocketAddr = "127.0.0.1:4997".parse().unwrap();
+        let ue: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mut search = UeCellSearch::new(7, vec![gnb]);
+        search.set_position_m([10.5, 0.0, 0.0]);
+        assert!(search.create_motion_updates().is_empty(), "no velocity");
+        assert_eq!(search.create_heartbeats()[0].1.motion, None);
+
+        search.set_velocity_mps(Some([0.0, 2.5, 0.0]));
+        search.last_heartbeat = None;
+        let update = search.create_motion_updates().remove(0).1;
+        assert!(search.should_send_heartbeats(), "the round is still due");
+        assert_eq!(update.position_m(), [10.5, 0.0, 0.0]);
+        assert!(update.motion.unwrap().update);
+        let regular = search.create_heartbeats().remove(0).1;
+        assert!(!regular.motion.unwrap().update);
+        assert_eq!(regular.velocity_mps(), Some([0.0, 2.5, 0.0]));
+
+        let mut tracker = GnbCellTracker::new(1, SimCoord::new(0, 0, 0));
+        assert!(!tracker.hears_update(7, ue, &update), "not a known UE");
+        assert_eq!(tracker.ue_count(), 0);
+        tracker.process_heartbeat(7, ue, &regular);
+        assert!(tracker.hears_update(7, ue, &update));
+        assert!(!tracker.hears_update(7, gnb, &update), "another address");
+        let far = RlsHeartbeat::with_position_m(7, [900.0, 0.0, 0.0]).with_motion([0.0; 3], true);
+        assert!(!tracker.hears_update(7, ue, &far), "out of range");
     }
 
     #[test]

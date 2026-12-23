@@ -1460,6 +1460,7 @@ async fn an_echo_through_the_isac_task_is_sensed() {
             .send(TaskMessage::Message(IsacMessage::Echo {
                 t_ms: t0 - 1_000 + dt,
                 sim_pos: (0.0, y, 10.0),
+                velocity: None,
                 #[cfg(feature = "demo-d442s-sense-to-connect")]
                 ue_id: Some(7),
             }))
@@ -1956,4 +1957,79 @@ async fn a_full_rrc_queue_drops_the_hint() {
     let c = r.hints.counters();
     assert_eq!((c.sent, c.dropped), (4, 2));
     assert_eq!(r.hints.record("6").unwrap().decision, Decision::Dropped);
+}
+
+/// The gNB's worst position error (m) over a UE's take-off, turn and stop, in a
+/// window of 2 s from each, for every phase of the heartbeats against the route.
+/// `told`: the UE says how it moves (nextgsim#825); else it is one from before.
+fn worst_error_at_velocity_changes(told: bool) -> [f64; 3] {
+    use nextgsim_common::config::{SimPosition, SimRoute, UeConfig};
+    use nextgsim_rls::{codec, RlsHeartbeat, RlsMessage};
+    let at = |x, y| SimPosition { x, y, z: 40 };
+    // 2.5 m/s, the D442S drone: off at 4 s, a right-angled turn at 12 s, a stop
+    // at 20 s.
+    let ue = UeConfig {
+        sim_position: at(30, -32),
+        sim_route: Some(SimRoute {
+            waypoints: vec![at(50, -32), at(50, -12)],
+            speed_mps: 2.5,
+            start_after_secs: 4.0,
+        }),
+        ..Default::default()
+    };
+    let mut worst = [0.0_f64; 3];
+    for phase in (0..1_000).step_by(50) {
+        // When the UE sends: every second, and its motion updates.
+        let mut sends: Vec<(u64, bool)> = (0..24).map(|i| (phase + i * 1_000, false)).collect();
+        let mut due = ue.next_motion_update(Duration::from_millis(phase), None);
+        while let Some(d) = due.filter(|_| told) {
+            // The timer has a millisecond's resolution and never fires early.
+            sends.push((d.as_millis() as u64 + 1, true));
+            due = ue.next_motion_update(d + Duration::from_millis(1), Some(d));
+        }
+        sends.sort_unstable();
+        let mut sends = sends.into_iter().peekable();
+        let mut scene = scene::EchoScene::new();
+        for t in (phase..23_000).step_by(10) {
+            while let Some((sent, update)) = sends.next_if(|(s, _)| *s <= t) {
+                let e = Duration::from_millis(sent);
+                let mut hb = RlsHeartbeat::with_position_m(1, ue.sim_position_m_at(e));
+                if told {
+                    hb = hb.with_motion(ue.sim_velocity_mps_at(e).unwrap(), update);
+                }
+                let Ok(RlsMessage::Heartbeat(hb)) =
+                    codec::decode(&codec::encode(&RlsMessage::Heartbeat(hb)))
+                else {
+                    panic!("a heartbeat");
+                };
+                let v3 = |p: [f64; 3]| Vector3::new(p[0], p[1], p[2]);
+                scene.echo_moving(sent, v3(hb.position_m()), hb.velocity_mps().map(v3), None);
+            }
+            let points = scene.at(t);
+            assert_eq!(points.len(), 1, "one target, at {t} ms");
+            let truth = ue.sim_position_m_at(Duration::from_millis(t));
+            let p = &points[0].position;
+            let error =
+                ((p.x - truth[0]).powi(2) + (p.y - truth[1]).powi(2) + (p.z - truth[2]).powi(2))
+                    .sqrt();
+            for (w, change) in worst.iter_mut().zip([4_000, 12_000, 20_000]) {
+                if (change..change + 2_000).contains(&t) {
+                    *w = w.max(error);
+                }
+            }
+        }
+    }
+    worst
+}
+
+/// nextgsim#825: the gNB follows a take-off, a turn and a stop without a step of
+/// metres. A UE that does not say how it moves is followed up to a heartbeat
+/// late, as before.
+#[test]
+fn a_take_off_a_turn_and_a_stop_are_followed_at_once() {
+    let before = worst_error_at_velocity_changes(false);
+    let after = worst_error_at_velocity_changes(true);
+    println!("worst position error, m: before {before:.3?}, after {after:.3?}");
+    assert!(before.iter().all(|e| *e > 2.0), "before: {before:?}");
+    assert!(after.iter().all(|e| *e < 0.05), "after: {after:?}");
 }
