@@ -134,6 +134,14 @@ impl Lifecycle {
         }
     }
 
+    /// `eas_id` left jobs unanswered: forget what a notification said of it,
+    /// so that the re-selection is not re-ranked back to it. A later ENABLED
+    /// notification makes it a candidate again, and the EES may still select
+    /// it.
+    pub fn on_unanswered(&mut self, eas_id: &str) {
+        self.candidates.remove(eas_id);
+    }
+
     /// Whether an estimate of `est` beats the current EAS (strictly).
     fn beats(&self, est: u32) -> bool {
         self.current
