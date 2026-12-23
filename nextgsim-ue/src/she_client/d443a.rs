@@ -225,9 +225,10 @@ async fn one_job(
     eec::offload(sbi, cfg, job).await
 }
 
-async fn run_jobs(client: Arc<Client>, first: u32, count: u32, interval_ms: u64) {
+/// The client's SBI client, built on first use.
+async fn sbi_of(client: &Client) -> Result<Arc<nextgsim_sbi_client::SbiClient>, String> {
     let cfg = &client.config;
-    let sbi = client
+    client
         .sbi
         .get_or_try_init(|| async {
             ees_client(
@@ -238,7 +239,29 @@ async fn run_jobs(client: Arc<Client>, first: u32, count: u32, interval_ms: u64)
             .await
             .map(Arc::new)
         })
-        .await;
+        .await
+        .cloned()
+}
+
+/// Log job `job`'s line and count it.
+fn record(client: &Client, job: u32, outcome: &eec::Outcome, mode: &str) {
+    let line = outcome.line(job, client.config.deadline_ms, mode);
+    demo_log!(info, KEY, "{line}");
+    if let Ok(mut s) = client.state.lock() {
+        let st = &mut s.stats;
+        st.jobs += 1;
+        match outcome {
+            eec::Outcome::OnDevice { .. } => st.on_device += 1,
+            o if o.missed() => st.missed += 1,
+            _ => st.on_time += 1,
+        }
+        st.last = Some(line);
+    }
+}
+
+async fn run_jobs(client: Arc<Client>, first: u32, count: u32, interval_ms: u64) {
+    let cfg = &client.config;
+    let sbi = sbi_of(&client).await;
     for i in 0..count {
         let job = first.wrapping_add(i);
         let mode = nextgsim_demo::active_mode(KEY).unwrap_or_else(|| "-".into());
@@ -248,24 +271,82 @@ async fn run_jobs(client: Arc<Client>, first: u32, count: u32, interval_ms: u64)
                 reason: format!("eec-client ({e})"),
             },
         };
-        let line = outcome.line(job, cfg.deadline_ms, &mode);
-        demo_log!(info, KEY, "{line}");
-        if let Ok(mut s) = client.state.lock() {
-            let st = &mut s.stats;
-            st.jobs += 1;
-            match &outcome {
-                eec::Outcome::OnDevice { .. } => st.on_device += 1,
-                o if o.missed() => st.missed += 1,
-                _ => st.on_time += 1,
-            }
-            st.last = Some(line);
-        }
+        record(&client, job, &outcome, &mode);
         if interval_ms > 0 && i + 1 < count {
             tokio::time::sleep(Duration::from_millis(interval_ms)).await;
         }
     }
     if let Ok(mut s) = client.state.lock() {
         s.running = false;
+    }
+}
+
+/// D443B's Act 1 (#472) holding this client's jobs flag: `she-offload job`
+/// waits for it, and its one job takes the next job number. Dropping it
+/// releases the flag.
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+pub(crate) struct Exclusive(Arc<Client>);
+
+/// Take the jobs flag for D443B's Act 1, or say why not.
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+pub(crate) fn begin_exclusive() -> Result<Exclusive, String> {
+    let client = CLIENT
+        .lock()
+        .ok()
+        .and_then(|c| c.clone())
+        .ok_or("no EEC client in this UE")?;
+    {
+        let mut s = client.state.lock().map_err(|_| "EEC client state")?;
+        if s.running {
+            return Err("jobs are running; try again when they finish".into());
+        }
+        s.running = true;
+    }
+    Ok(Exclusive(client))
+}
+
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+impl Exclusive {
+    /// The client's SBI client (D443A's: one token cache, one device).
+    pub(crate) async fn sbi(&self) -> Result<Arc<nextgsim_sbi_client::SbiClient>, String> {
+        sbi_of(&self.0).await
+    }
+
+    /// The UE's `eec:` block.
+    pub(crate) fn config(&self) -> &EecClientConfig {
+        &self.0.config
+    }
+
+    /// The next job number.
+    pub(crate) fn next_job(&self) -> u32 {
+        let Ok(mut s) = self.0.state.lock() else {
+            return 0;
+        };
+        s.next_job = s.next_job.wrapping_add(1);
+        s.next_job
+    }
+
+    /// Log and count job `job`, as `she-offload` does.
+    pub(crate) fn record(&self, job: u32, outcome: &eec::Outcome, mode: &str) {
+        record(&self.0, job, outcome, mode);
+    }
+}
+
+/// D443B's tests: this module's client installed (demo active), or cleared.
+#[cfg(all(test, feature = "demo-d443b-eas-lifecycle"))]
+pub(crate) fn set_client_for_test(config: Option<&EecClientConfig>) -> bool {
+    *CLIENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    config.is_some_and(|c| install(true, Some(c)))
+}
+
+#[cfg(feature = "demo-d443b-eas-lifecycle")]
+impl Drop for Exclusive {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.0.state.lock() {
+            s.running = false;
+        }
     }
 }
 

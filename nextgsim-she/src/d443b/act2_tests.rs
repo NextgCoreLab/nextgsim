@@ -819,7 +819,8 @@ async fn with_the_demo_off_a_job_is_main_s_d443a_job_472() {
         golden(&r.ees.seen());
         assert_eq!(masked(out.line(1, 1000, "static")), want_line, "{tag}");
         assert!(!r.session.is_open() && !r.token_file.exists(), "{tag}");
-        assert_eq!(r.session.status().split(" fallbacks=").nth(1), Some("0"));
+        let st = r.session.status();
+        assert!(st.contains(" fallbacks=0 "), "{tag}: {st}");
     }
 }
 

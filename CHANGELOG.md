@@ -189,6 +189,18 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   0600 `token_file`, never to a log. `control`, or the demo off, is D443A's per-job path byte for
   byte, and a runtime switch to `control` deletes the subscription and closes the receiver.
   `nr-cli <ue> she-lifecycle status|metrics`. Part of #472
+- Demo D443B's Act 1 in the UE (#472 P3b, same feature, with an `eec.act1` block: `ac_id`,
+  `eas_id`, `req_comp`, `wait_ms`, `bodies_dir`). `nr-cli <ue> she-lifecycle act1 [trig=on|off]
+  [supp-feat=<hex>]` asks the EES for the EAS by `request-discovery` with `easIntTrigSup: true` and
+  `suppFeat` `8` (EdgeApp_2), waiting `wait_ms` + 5 s; in `lifecycle-sub` by a second discovery
+  subscription with its own callback token on the Act 2 receiver, waiting `wait_ms` + 1 s for its
+  notification, then deleting it; in `control` without `easIntTrigSup`. Both lines carry `req=<r>`
+  (`SHE: discovery req=<r> ac=..`, `SHE: discovery req=<r> result=..`), the answer's body is kept
+  verbatim as `<bodies_dir>/req-<r>.json`, and one D443A job runs on the EAS discovered, none when
+  nothing was. The receiver dispatches by the token's label, so neither subscription's
+  notifications reach the other, and the token file lists every live token. Act 1 holds D443A's
+  jobs flag while it runs. Part of #472
+- `SbiClient::post_json_within` (#472 P3b): a POST with its own attempt timeout, still sent once.
 
 ### Changed
 - The gNB's agent-demo audit, which `nr-cli <gnb> agent-audit [--json]` shows, now keeps its newest

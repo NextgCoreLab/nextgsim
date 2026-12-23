@@ -6,8 +6,11 @@
 //!   `ueId`, `easDiscoveryFilter` (`EASDiscoveryFilter`: `acChars[]` of
 //!   `ACCharacteristics` {`acProf`: `ACProfile`}), `notificationDestination`.
 //! - `EasDiscoveryNotification`: `subId`, `eventType`, `discoveredEas[]`
-//!   (minItems 1) of `DiscoveredEas` {`eas`: `EASProfile`}.
+//!   (minItems 1) of `DiscoveredEas` {`eas`: `EASProfile`}, and
+//!   `easInstInfos` (EdgeApp_2) on the one that answers an Act 1
+//!   subscription.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use nextgsim_common::config::EecClientConfig;
@@ -84,6 +87,28 @@ pub struct Event {
 pub struct Notification {
     pub sub_id: String,
     pub events: Vec<Event>,
+    /// `easInstInfos` (EdgeApp_2): each EAS's instantiation `status`, by
+    /// `easId` (at most [`MAX_INST_INFOS`]). Act 1 reads it; Act 2 does not.
+    pub inst_infos: BTreeMap<String, String>,
+}
+
+/// The most `easInstInfos` entries kept from one answer.
+pub const MAX_INST_INFOS: usize = 8;
+
+/// The `easInstInfos` of an answer or notification: `status` by `easId`.
+/// Entries without both are skipped; at most [`MAX_INST_INFOS`].
+pub fn inst_infos(v: &Value) -> BTreeMap<String, String> {
+    v.get("easInstInfos")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, e)| {
+            let id = e.get("easId").and_then(Value::as_str).unwrap_or(k);
+            let status = e.get("status").and_then(Value::as_str)?;
+            Some((id.to_string(), status.to_string()))
+        })
+        .take(MAX_INST_INFOS)
+        .collect()
 }
 
 /// The UE's estimate for a job on an EAS it was notified of:
@@ -161,7 +186,11 @@ pub fn parse_notification(body: &[u8], req_comp: u32) -> Result<Notification, St
     if events.is_empty() {
         return Err("no discoveredEas with an easId".into());
     }
-    Ok(Notification { sub_id, events })
+    Ok(Notification {
+        sub_id,
+        events,
+        inst_infos: inst_infos(&v),
+    })
 }
 
 /// A value from the wire as a log field: as is when it is a plain token

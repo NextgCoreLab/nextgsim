@@ -19,14 +19,22 @@
 //! entry), then applied by a handler task: an ENABLED EAS that beats the
 //! current one is switched to; a DISABLED current EAS is re-selected by PUT
 //! on the kept registration (re-POST when eesd lost it).
+//!
+//! Act 1 ([`Session::discover`], [`super::act1`]) runs beside it: by request,
+//! or in `lifecycle-sub` by a second subscription on the same receiver with
+//! its own token, labelled [`act1::ACT1_LABEL`]. The receiver dispatches by
+//! that label, so an Act 1 notification never reaches Act 2's re-rank and a
+//! subId of one subscription is refused on the other's token. The token file
+//! lists every live token, one per line; a deleted subscription's token
+//! leaves the file and the live set.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use nextgsim_common::config::{EecClientConfig, EecNotifyConfig};
+use nextgsim_common::config::{EecAct1Config, EecClientConfig, EecNotifyConfig};
 use nextgsim_demo::demo_log;
 use nextgsim_sbi_client::callback::{self, Callback, ListenerConfig, SourceAllowList, Tokens};
 use nextgsim_sbi_client::{SbiClient, SbiError, SbiResponse, Scope};
@@ -35,6 +43,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::act1::{self, Answer, Ask, Reason, Via};
 use super::notify::{self, field, Notification, Status, EASDISC_SUBS_PATH, NOTIFY_PREFIX};
 use super::state::{Action, Current, Lifecycle};
 use super::KEY;
@@ -46,6 +55,8 @@ pub type ModeFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// The mode with no subscription and no receiver.
 pub const CONTROL: &str = "control";
+/// The mode whose Act 1 is a subscription.
+pub const LIFECYCLE_SUB: &str = "lifecycle-sub";
 /// How often [`Session::watch`] looks at the mode.
 pub const WATCH_TICK: Duration = Duration::from_secs(1);
 /// How often an unlisted source may re-resolve the EES's names.
@@ -76,11 +87,31 @@ struct Sub {
     url: String,
 }
 
+/// A live Act 1 subscription (`lifecycle-sub`).
+struct Act1Sub {
+    /// The run's `req=`.
+    req: u32,
+    /// Its own callback token, labelled [`act1::ACT1_LABEL`].
+    token: String,
+    /// Known once the 201 is in.
+    sub: Option<Sub>,
+    /// Where the receiver hands its notifications (and raw bodies).
+    tx: mpsc::Sender<(Notification, Vec<u8>)>,
+}
+
 #[derive(Default)]
 struct Inner {
     sub: Option<Sub>,
     /// The receiver's callback URI (`notificationDestination`).
     dest: Option<String>,
+    /// The receiver's advertised `host:port`, while open.
+    authority: Option<String>,
+    /// The Act 1 subscription, while it lives.
+    act1: Option<Act1Sub>,
+    /// The Act 1 run in progress (its `req=`).
+    act1_running: Option<u32>,
+    /// The last Act 1 result's label.
+    act1_last: Option<&'static str>,
     token: Option<String>,
     bound: Option<SocketAddr>,
     listener: Option<JoinHandle<()>>,
@@ -106,6 +137,8 @@ struct Stats {
     resubscribes: AtomicU64,
     reselects: AtomicU64,
     fallbacks: AtomicU64,
+    /// Act 1 results, by [`act1::LABELS`] index.
+    act1: [AtomicU64; 6],
 }
 
 /// The session. Build with [`Session::new`], share as `Arc`.
@@ -122,6 +155,8 @@ pub struct Session {
     watching: AtomicBool,
     tick: Duration,
     liveness: Duration,
+    /// The last Act 1 `req=` given.
+    next_req: AtomicU32,
 }
 
 impl std::fmt::Debug for Session {
@@ -149,6 +184,7 @@ impl Session {
             watching: AtomicBool::new(false),
             tick: WATCH_TICK,
             liveness,
+            next_req: AtomicU32::new(0),
         }
     }
 
@@ -278,7 +314,10 @@ impl Session {
                 Ok(())
             }
             Err(why) => {
-                self.close_receiver();
+                // An Act 1 subscription may be using the receiver.
+                if self.inner().act1.is_none() {
+                    self.close_receiver();
+                }
                 Err(why)
             }
         }
@@ -298,27 +337,7 @@ impl Session {
         if r.status.as_u16() != 201 {
             return Err(format!("subscribe: ees-{}", r.status.as_u16()));
         }
-        let loc = r.headers.get("location").and_then(|v| v.to_str().ok());
-        let url = loc.and_then(|l| resolve_location(root, l));
-        let body: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
-        let id = body
-            .get("subscriptionId")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                url.as_deref()
-                    .and_then(|u| u.rsplit('/').next())
-                    .map(str::to_string)
-            })
-            .filter(|s| !s.is_empty());
-        match (id, url) {
-            (Some(id), Some(url)) => Ok(Sub { id, url }),
-            (Some(id), None) => Ok(Sub {
-                url: format!("{root}{EASDISC_SUBS_PATH}/{id}"),
-                id,
-            }),
-            _ => Err("subscribe: 201 without a subscription id".into()),
-        }
+        sub_of(root, &r).ok_or_else(|| "subscribe: 201 without a subscription id".into())
     }
 
     /// Bind the receiver, mint its token (written to the token file) and
@@ -329,11 +348,10 @@ impl Session {
             .map_err(|e| format!("receiver bind {}: {e}", self.notify.listen))?;
         let bound = l.local_addr().map_err(|e| format!("receiver: {e}"))?;
         let token = self.tokens.mint("d443b-subscription");
-        if let Some(path) = &self.notify.token_file {
-            if let Err(e) = write_token(path, &token) {
-                self.tokens.remove(&token);
-                return Err(format!("token file {}: {e}", path.display()));
-            }
+        if let Err(e) = self.sync_token_file(Some(&token)) {
+            self.tokens.remove(&token);
+            let path = self.notify.token_file.as_deref().unwrap_or(Path::new("-"));
+            return Err(format!("token file {}: {e}", path.display()));
         }
         let authority = self
             .notify
@@ -341,16 +359,21 @@ impl Session {
             .clone()
             .unwrap_or_else(|| bound.to_string());
         let dest = format!("http://{authority}{NOTIFY_PREFIX}{token}");
-        let (tx, rx) = mpsc::channel::<Notification>(64);
+        // `None`: an Act 1 notification, handed over by `admit_act1`.
+        let (tx, rx) = mpsc::channel::<Option<Notification>>(64);
         let lcfg = ListenerConfig::new(NOTIFY_PREFIX, format!("[demo:{KEY}] SHE receiver"))
             .with_max_body(notify::MAX_NOTIFY_BODY);
         let weak = Arc::downgrade(self);
         let req_comp = self.cfg.req_comp;
-        let accept = move |cb: &Callback| -> Result<Notification, String> {
+        let accept = move |cb: &Callback| -> Result<Option<Notification>, String> {
             let n = notify::parse_notification(&cb.body, req_comp)?;
             let s = weak.upgrade().ok_or("receiver closing")?;
+            if cb.label == act1::ACT1_LABEL {
+                s.admit_act1(&n, &cb.token, &cb.seq_field(), &cb.body)?;
+                return Ok(None);
+            }
             s.admit(&n, &cb.seq_field())?;
-            Ok(n)
+            Ok(Some(n))
         };
         let listener = tokio::spawn(callback::serve(
             l,
@@ -371,6 +394,7 @@ impl Session {
         let mut i = self.inner();
         i.token = Some(token);
         i.dest = Some(dest);
+        i.authority = Some(authority);
         i.bound = Some(bound);
         i.listener = Some(listener);
         i.handler = Some(handler);
@@ -380,6 +404,13 @@ impl Session {
     /// The receiver's check and log of a notification, before its 204.
     fn admit(&self, n: &Notification, seq_field: &str) -> Result<(), String> {
         let mut i = self.inner();
+        if i.act1
+            .as_ref()
+            .and_then(|a| a.sub.as_ref())
+            .is_some_and(|s| s.id == n.sub_id)
+        {
+            return Err(format!("subId {} is Act 1's", field(&n.sub_id)));
+        }
         if let Some(sub) = &i.sub {
             if sub.id != n.sub_id {
                 return Err(format!(
@@ -418,9 +449,10 @@ impl Session {
     async fn handle(
         weak: Weak<Self>,
         client: Arc<SbiClient>,
-        mut rx: mpsc::Receiver<Notification>,
+        mut rx: mpsc::Receiver<Option<Notification>>,
     ) {
         while let Some(n) = rx.recv().await {
+            let Some(n) = n else { continue };
             let Some(s) = weak.upgrade() else { return };
             for ev in &n.events {
                 let action = s.inner().life.on_event(ev);
@@ -628,6 +660,10 @@ impl Session {
     /// registration, forget the token (and its file), close the receiver.
     pub async fn close(&self, client: &SbiClient, reason: &str) {
         let _ops = self.ops.lock().await;
+        let act1 = self.inner().act1.take();
+        if let Some(a) = act1 {
+            self.end_act1_sub(client, a).await;
+        }
         let (sub, reg, was_open) = {
             let mut i = self.inner();
             i.life.clear();
@@ -662,9 +698,12 @@ impl Session {
         let mut i = self.inner();
         if let Some(t) = i.token.take() {
             self.tokens.remove(&t);
-            if let Some(path) = &self.notify.token_file {
-                let _ = std::fs::remove_file(path);
-            }
+        }
+        if let Some(a) = i.act1.take() {
+            self.tokens.remove(&a.token);
+        }
+        if let Some(path) = &self.notify.token_file {
+            let _ = std::fs::remove_file(path);
         }
         if let Some(h) = i.listener.take() {
             h.abort();
@@ -673,6 +712,7 @@ impl Session {
             h.abort();
         }
         i.dest = None;
+        i.authority = None;
         i.bound = None;
         i.absent_logged = None;
     }
@@ -702,6 +742,363 @@ impl Session {
         }
     }
 
+    /// Rewrite the token file with every live receiver token (`extra`
+    /// first: one not stored yet), one per line, 0600; remove it when none
+    /// is live. No token is ever logged.
+    fn sync_token_file(&self, extra: Option<&str>) -> std::io::Result<()> {
+        let Some(path) = &self.notify.token_file else {
+            return Ok(());
+        };
+        let live: Vec<String> = {
+            let i = self.inner();
+            extra
+                .map(str::to_string)
+                .into_iter()
+                .chain(i.token.clone())
+                .chain(i.act1.as_ref().map(|a| a.token.clone()))
+                .collect()
+        };
+        if live.is_empty() {
+            return match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        write_token(path, &live.join("\n"))
+    }
+
+    /// The receiver's check and log of an Act 1 notification, before its
+    /// 204: it must come on the live Act 1 subscription's token, for that
+    /// subscription (before its 201 is in: for any but Act 2's).
+    fn admit_act1(
+        &self,
+        n: &Notification,
+        token: &str,
+        seq_field: &str,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let mut i = self.inner();
+        let act2 = i.sub.as_ref().map(|s| s.id.clone());
+        let Some(a) = &i.act1 else {
+            return Err("no Act 1 subscription".into());
+        };
+        if a.token != token {
+            return Err("not the Act 1 subscription's token".into());
+        }
+        let ours = match &a.sub {
+            Some(s) => s.id == n.sub_id,
+            None => act2.as_deref() != Some(n.sub_id.as_str()),
+        };
+        if !ours {
+            return Err(format!("subId {} is not Act 1's", field(&n.sub_id)));
+        }
+        for ev in &n.events {
+            demo_log!(
+                info,
+                KEY,
+                "{}",
+                notify::notify_line(&n.sub_id, seq_field, ev)
+            );
+        }
+        // A full queue is a duplicate of an answer already queued.
+        let _ = a.tx.try_send((n.clone(), body.to_vec()));
+        if n.events.iter().any(|e| e.status_absent)
+            && i.absent_logged.as_deref() != Some(n.sub_id.as_str())
+        {
+            demo_log!(
+                info,
+                KEY,
+                "SHE: statusVal absent, taken as ENABLED (interpretation) subId={}",
+                field(&n.sub_id)
+            );
+            i.absent_logged = Some(n.sub_id.clone());
+        }
+        Ok(())
+    }
+
+    /// Take the Act 1 slot: `Ok(r)`, the new run's `req=`, or `Err(r)` of
+    /// the run in progress.
+    pub fn begin_act1(&self) -> Result<u32, u32> {
+        let mut i = self.inner();
+        if let Some(r) = i.act1_running {
+            return Err(r);
+        }
+        let r = self
+            .next_req
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        i.act1_running = Some(r);
+        Ok(r)
+    }
+
+    /// The `eec.act1` block, if the session has one.
+    pub fn act1_config(&self) -> Option<&EecAct1Config> {
+        self.cfg.act1.as_ref()
+    }
+
+    /// The live Act 1 subscription's id.
+    pub fn act1_sub_id(&self) -> Option<String> {
+        self.inner()
+            .act1
+            .as_ref()
+            .and_then(|a| a.sub.as_ref())
+            .map(|s| s.id.clone())
+    }
+
+    /// The live Act 1 subscription's callback URI. It holds the token: for
+    /// tests, never logged.
+    pub fn act1_destination(&self) -> Option<String> {
+        let i = self.inner();
+        let a = i.act1.as_ref()?;
+        Some(format!(
+            "http://{}{NOTIFY_PREFIX}{}",
+            i.authority.as_deref()?,
+            a.token
+        ))
+    }
+
+    /// End run `r` without asking eesd (the UE had no SBI client): both
+    /// lines, `result=<why>`, counted.
+    pub fn act1_failed(&self, a: &EecAct1Config, ask: &Ask, r: u32, why: Reason) -> Answer {
+        demo_log!(info, KEY, "{}", act1::request_line(r, a, ask));
+        let answer = Answer::Failed(why);
+        demo_log!(info, KEY, "{}", act1::result_line(r, &answer));
+        self.finish_act1(&answer);
+        answer
+    }
+
+    /// Run Act 1 `r` (from [`Self::begin_act1`]) as `ask` says: the request
+    /// line, the request or subscription, the result line, the answer's body
+    /// file, the subscription's DELETE; counted, and the run ended.
+    pub async fn discover(
+        self: &Arc<Self>,
+        client: &Arc<SbiClient>,
+        a: &EecAct1Config,
+        ask: &Ask,
+        r: u32,
+    ) -> Answer {
+        demo_log!(info, KEY, "{}", act1::request_line(r, a, ask));
+        let (answer, body) = match ask.via {
+            Via::Request => self.discover_by_request(client, a, ask).await,
+            Via::Subscription => self.discover_by_subscription(client, a, ask, r).await,
+        };
+        demo_log!(info, KEY, "{}", act1::result_line(r, &answer));
+        if let (Some(dir), Some(body)) = (&a.bodies_dir, &body) {
+            if let Err(e) = act1::write_body(dir, r, body) {
+                demo_log!(
+                    warn,
+                    KEY,
+                    "SHE: discovery req={r} body file not written: {e}"
+                );
+            }
+        }
+        if ask.via == Via::Subscription {
+            self.end_act1(client).await;
+        }
+        self.finish_act1(&answer);
+        answer
+    }
+
+    fn finish_act1(&self, answer: &Answer) {
+        if let Some(k) = act1::LABELS.iter().position(|l| *l == answer.label()) {
+            self.stats.act1[k].fetch_add(1, Ordering::Relaxed);
+        }
+        let mut i = self.inner();
+        i.act1_running = None;
+        i.act1_last = Some(answer.label());
+    }
+
+    /// `request-discovery`, waiting `wait_ms` + 5 s; the body is kept for a
+    /// 200 that says something.
+    async fn discover_by_request(
+        &self,
+        client: &SbiClient,
+        a: &EecAct1Config,
+        ask: &Ask,
+    ) -> (Answer, Option<Vec<u8>>) {
+        let body = act1::request_body(&self.cfg, a, ask);
+        let url = format!("{}{}", self.api_root(), act1::DISCOVERY_PATH);
+        let scope = self.scope(notify::SCOPE_EASDISCOVERY);
+        let started = tokio::time::Instant::now();
+        match client
+            .post_json_within(&url, &body, Some(&scope), act1::request_timeout(a))
+            .await
+        {
+            Ok(r) => {
+                let answer = Answer::of_response(r.status.as_u16(), &r.body);
+                let keep = matches!(answer, Answer::Found { .. } | Answer::Instantiable { .. });
+                (answer, keep.then(|| r.body.to_vec()))
+            }
+            Err(SbiError::Timeout(_)) => (
+                Answer::Timeout {
+                    waited_ms: started.elapsed().as_millis(),
+                },
+                None,
+            ),
+            Err(e) => (Answer::Failed(Reason::of(&e)), None),
+        }
+    }
+
+    /// The Act 1 subscription, then its notification within `wait_ms` +
+    /// 1 s; cancelled when the mode leaves `lifecycle-sub` or the session
+    /// closes. The body kept is the notification's (the 201 echoes the
+    /// destination, token included, and is never kept).
+    async fn discover_by_subscription(
+        self: &Arc<Self>,
+        client: &Arc<SbiClient>,
+        a: &EecAct1Config,
+        ask: &Ask,
+        r: u32,
+    ) -> (Answer, Option<Vec<u8>>) {
+        let (tx, mut rx) = mpsc::channel(4);
+        if let Err(why) = self.act1_subscribe(client, a, ask, r, tx).await {
+            return (Answer::Failed(why), None);
+        }
+        let started = tokio::time::Instant::now();
+        let deadline = started + act1::notify_wait(a);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return (
+                    Answer::Timeout {
+                        waited_ms: started.elapsed().as_millis(),
+                    },
+                    None,
+                );
+            }
+            if (self.mode)().as_deref() != Some(LIFECYCLE_SUB) {
+                return (Answer::Cancelled, None);
+            }
+            tokio::select! {
+                got = rx.recv() => match got {
+                    Some((n, body)) => {
+                        let ours = self.act1_sub_id().as_deref() == Some(n.sub_id.as_str());
+                        if let Some(answer) = Answer::of_notification(&n).filter(|_| ours) {
+                            return (answer, Some(body));
+                        }
+                    }
+                    None => return (Answer::Cancelled, None),
+                },
+                () = tokio::time::sleep_until(deadline.min(now + self.tick)) => {}
+            }
+        }
+    }
+
+    /// Open the receiver if needed, mint the Act 1 token and POST the
+    /// subscription.
+    async fn act1_subscribe(
+        self: &Arc<Self>,
+        client: &Arc<SbiClient>,
+        a: &EecAct1Config,
+        ask: &Ask,
+        r: u32,
+        tx: mpsc::Sender<(Notification, Vec<u8>)>,
+    ) -> Result<(), Reason> {
+        let _ops = self.ops.lock().await;
+        if !self.is_open() {
+            if let Err(why) = self.open_receiver(client).await {
+                demo_log!(warn, KEY, "SHE: discovery req={r}: {why}");
+                return Err(Reason::NoReceiver);
+            }
+        }
+        let Some(authority) = self.inner().authority.clone() else {
+            return Err(Reason::NoReceiver);
+        };
+        let token = self.tokens.mint(act1::ACT1_LABEL);
+        let dest = format!("http://{authority}{NOTIFY_PREFIX}{token}");
+        self.inner().act1 = Some(Act1Sub {
+            req: r,
+            token,
+            sub: None,
+            tx,
+        });
+        if self.sync_token_file(None).is_err() {
+            self.drop_act1();
+            return Err(Reason::TokenFile);
+        }
+        let body = act1::subscription_body(&self.cfg, a, ask, &dest);
+        let root = self.api_root();
+        let scope = self.scope(notify::SCOPE_EASDISCOVERY);
+        let made = match client
+            .post_json(&format!("{root}{EASDISC_SUBS_PATH}"), &body, Some(&scope))
+            .await
+        {
+            Ok(resp) if resp.status.as_u16() == 201 => sub_of(root, &resp).ok_or(Reason::BadBody),
+            Ok(resp) => Err(Reason::Status(resp.status.as_u16())),
+            Err(e) => Err(Reason::of(&e)),
+        };
+        match made {
+            Ok(sub) => {
+                demo_log!(info, KEY, "{}", act1::subscribed_line(r, &sub.id));
+                if let Some(x) = self.inner().act1.as_mut() {
+                    x.sub = Some(sub);
+                }
+                Ok(())
+            }
+            Err(why) => {
+                self.drop_act1();
+                Err(why)
+            }
+        }
+    }
+
+    /// Forget an Act 1 subscription eesd does not hold: its token out of
+    /// the live set and the file; the receiver closed if Act 2 has none.
+    fn drop_act1(&self) {
+        let a = self.inner().act1.take();
+        if let Some(a) = a {
+            self.tokens.remove(&a.token);
+        }
+        if let Err(e) = self.sync_token_file(None) {
+            demo_log!(warn, KEY, "SHE: token file not rewritten: {}", e.kind());
+        }
+        if self.inner().sub.is_none() {
+            self.close_receiver();
+        }
+    }
+
+    /// After the result: DELETE the Act 1 subscription (unless `close`
+    /// did), and close the receiver if Act 2 has no subscription.
+    async fn end_act1(&self, client: &SbiClient) {
+        let _ops = self.ops.lock().await;
+        let a = self.inner().act1.take();
+        if let Some(a) = a {
+            self.end_act1_sub(client, a).await;
+        }
+        let idle = {
+            let i = self.inner();
+            i.sub.is_none() && i.act1.is_none() && i.listener.is_some()
+        };
+        if idle {
+            self.close_receiver();
+            demo_log!(info, KEY, "SHE: receiver closed reason=act1-done subId=-");
+        }
+    }
+
+    /// Revoke an Act 1 subscription's token (out of the live set and the
+    /// file) and DELETE it at eesd. A failed DELETE is one WARN naming the
+    /// reason only.
+    async fn end_act1_sub(&self, client: &SbiClient, a: Act1Sub) {
+        self.tokens.remove(&a.token);
+        let Act1Sub { req, sub, .. } = a;
+        if let Err(e) = self.sync_token_file(None) {
+            demo_log!(warn, KEY, "SHE: token file not rewritten: {}", e.kind());
+        }
+        let Some(sub) = sub else { return };
+        let scope = self.scope(notify::SCOPE_EASDISCOVERY);
+        let failed = match client.delete(&sub.url, Some(&scope)).await {
+            // 404: eesd no longer holds it (a restart); nothing to delete.
+            Ok(r) if r.status.is_success() || r.status.as_u16() == 404 => None,
+            Ok(r) => Some(Reason::Status(r.status.as_u16())),
+            Err(e) => Some(Reason::of(&e)),
+        };
+        let line = act1::unsubscribed_line(req, &sub.id, failed);
+        match failed {
+            None => demo_log!(info, KEY, "{line}"),
+            Some(_) => demo_log!(warn, KEY, "{line}"),
+        }
+    }
+
     /// `she-lifecycle status`.
     pub fn status(&self) -> String {
         let i = self.inner();
@@ -709,7 +1106,8 @@ impl Session {
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
         format!(
             "subscription={} state={} receiver={} current={} predicted={} src={} notifications={} \
-             enabled={} disabled={} switches={} reselects={} resubscribes={} fallbacks={}",
+             enabled={} disabled={} switches={} reselects={} resubscribes={} fallbacks={} act1={} \
+             last_act1={}",
             i.sub
                 .as_ref()
                 .map_or_else(|| "-".to_string(), |s| field(&s.id)),
@@ -738,6 +1136,9 @@ impl Session {
             n(&st.reselects),
             n(&st.resubscribes),
             n(&st.fallbacks),
+            i.act1_running
+                .map_or_else(|| "idle".to_string(), |r| format!("running:{r}")),
+            i.act1_last.unwrap_or("-"),
         )
     }
 
@@ -773,6 +1174,13 @@ impl Session {
             "# TYPE nextgsim_d443b_subscription_up gauge\nnextgsim_d443b_subscription_up {up}\n\
              # TYPE nextgsim_d443b_receiver_open gauge\nnextgsim_d443b_receiver_open {open}\n"
         ));
+        out.push_str("# TYPE nextgsim_d443b_act1_total counter\n");
+        for (label, v) in act1::LABELS.iter().zip(&st.act1) {
+            out.push_str(&format!(
+                "nextgsim_d443b_act1_total{{result=\"{label}\"}} {}\n",
+                n(v)
+            ));
+        }
         out
     }
 }
@@ -794,6 +1202,31 @@ fn allow_list(sources: &[String]) -> SourceAllowList {
     } else {
         allow.with_names(names.into_iter().cloned(), RERESOLVE_EVERY)
     }
+}
+
+/// The subscription a 201 created: its `subscriptionId` (else the
+/// `Location`'s last segment) and its URL.
+fn sub_of(root: &str, r: &SbiResponse) -> Option<Sub> {
+    let loc = r.headers.get("location").and_then(|v| v.to_str().ok());
+    let url = loc.and_then(|l| resolve_location(root, l));
+    let body: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+    let id = body
+        .get("subscriptionId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            url.as_deref()
+                .and_then(|u| u.rsplit('/').next())
+                .map(str::to_string)
+        })
+        .filter(|s| !s.is_empty())?;
+    Some(match url {
+        Some(url) => Sub { id, url },
+        None => Sub {
+            url: format!("{root}{EASDISC_SUBS_PATH}/{id}"),
+            id,
+        },
+    })
 }
 
 /// A 404 that says the resource is gone (eesd's `SUBSCRIPTION_NOT_FOUND`
