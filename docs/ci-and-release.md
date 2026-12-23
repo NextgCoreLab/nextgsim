@@ -113,8 +113,16 @@ pair that nextgcore's cross-repo E2E validated:
 
 It refuses a tag that already exists, fetches the manifest from that nextgcore
 run, generates the release notes from `git log <previous release>..<sha>`
-grouped by commit prefix, bumps `[workspace.package] version` in `Cargo.toml`
-and asserts the bump, then commits, tags, pushes and runs `gh release create`.
+grouped by commit prefix, bumps the version (below),
+then commits, tags, pushes and runs `gh release create`.
+
+**The version bump (#820)** is `.github/bump-release-version.sh X.Y.Z`. It sets
+`[workspace.package] version` in `Cargo.toml` and the version of every crate
+that inherits it in `Cargo.lock`, so that `--locked` builds of the release work.
+It edits version lines only: no dependency is updated, and it stops if the lock
+was stale before the bump. The step then has cargo read the lock with
+`--locked`, and stops if any other tracked file changed. A dry run does all of
+this and commits nothing.
 
 **Releases are cut from `main` only (nextgcore #2365).** Dispatch `release.yml`
 on `main` (`gh workflow run release.yml --ref main ...`, or "Use workflow from:
@@ -169,8 +177,8 @@ step says so, and a new CI run is not the way out; see
 [If a release run fails after its push](#if-a-release-run-fails-after-its-push).
 The step knows that bump by what it changes (nextgcore #2372): its subject is
 `chore(release): nextgsim ...`, its parent is the validated commit, no tag
-points at it, and its whole diff is the `[workspace.package]` version line of
-`Cargo.toml`. A commit that changes anything more, whatever its subject, gets
+points at it, and the version bump made again on the validated commit gives
+exactly its tree. A commit that changes anything more, whatever its subject, gets
 the ordinary refusal.
 A commit that lands on the branch while the release runs makes its push fail
 (it is no longer a fast-forward), before the tag is pushed.
@@ -182,8 +190,8 @@ is refused, and `run_url` must be the URL of a nextgcore run, as nextgcore's
 throwaway repositories on every push and PR
 (`.github/test-release-validated-commit.sh`), and the other steps the same
 way (`.github/test-release-steps.sh`): the dispatch and input checks, the
-validating-run check, the manifest fetch, the release notes, the publish gate
-and `latest`.
+validating-run check, the manifest fetch, the release notes, the version bump and its
+commit, the publish gate and `latest`.
 
 ### Docker Hub images
 
@@ -376,14 +384,14 @@ is the maintainers' decision:
   ```bash
   git fetch origin
   git log -1 --format='%H %s' origin/main      # chore(release): nextgsim X.Y.Z
-  git diff origin/main~1 origin/main           # only the version line of Cargo.toml
+  git diff origin/main~1 origin/main           # only version lines, in the files below
   git tag -a X.Y.Z -m "nextgsim X.Y.Z (paired with nextgcore <paired_version>)" origin/main
   git push origin refs/tags/X.Y.Z
   ```
 
-  Read the whole diff, not only the file name. A commit that changes anything else in
-  `Cargo.toml`, a dependency for example, is not the workflow's bump: its tag would release
-  a change no CI run validated.
+  Read the whole diff, not only the file names. The bump changes `Cargo.toml` and
+  `Cargo.lock`, one version line at a time. A commit that changes anything else, a dependency
+  for example, is not the workflow's bump: its tag would release a change no CI run validated.
 
   A tag pushed by a person starts `release.yml` on that tag, and that run publishes the images
   ([Docker Hub images](#docker-hub-images)). Its gate accepts the tag
@@ -396,8 +404,9 @@ is the maintainers' decision:
 
 If a commit has landed on `main` on top of the untagged bump, the step no longer recognises the
 bump and gives the ordinary advice (nextgcore #2372). Following it does not finish the release:
-a run for the same version stops at "nothing added to commit". `main` is no longer at the bump
-commit, so take the second way out: revert the bump, then a new nextgcore `ci.yml` run.
+a run for the same version stops in `Bump the workspace version`: "already declares X.Y.Z".
+`main` is no longer at the bump commit, so take the second way out: revert the bump, then a new
+nextgcore `ci.yml` run.
 
 **The tag is there, the GitHub release is not.** Create the release with the notes the failed
 run generated. Its `Generate release notes` step printed them in its log, after the line
