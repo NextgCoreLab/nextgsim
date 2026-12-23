@@ -570,6 +570,9 @@ jobs:
       # link, the hinted handover and its outcome. Builds on d442a.
       - name: cargo test (demo-d442s-sense-to-connect)
         run: cargo test -p nextgsim-gnb --features demo-d442s-sense-to-connect
+      # Demo d443a-edge-budget on the gNB (#795): N3 behind a userspace relay.
+      - name: cargo test (demo-d443a-edge-budget, gNB)
+        run: cargo test -p nextgsim-gnb --features demo-d443a-edge-budget
       # Demo d441a-congestion-loop (#465): the downlink queue at C, the OLS
       # predictor and the cell-report exporter are behind their own feature.
       - name: cargo test (demo-d441a-congestion-loop)
@@ -668,6 +671,7 @@ jobs:
           cargo clippy -p nextgsim-gnb --features 6g,sbi-client --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d440a-ai-paging --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d440c-nwdaf-paging --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d443a-edge-budget --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d441a-congestion-loop --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d442a-senf-tracking --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d442s-sense-to-connect --all-targets -- -D warnings

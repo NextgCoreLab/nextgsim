@@ -137,6 +137,15 @@ pub const D442S_KEY: &str = "d442s-sense-to-connect";
 /// - `observe`: the same checks, logged, never a handover (the baseline).
 pub const D442S_MODES: &[&str] = &["act", "observe"];
 
+/// D443A, the edge budget (nextgsim#471). On the gNB it only puts N3 behind the
+/// userspace delay relay that emulates Act 3's N3 delay (nextgsim#795).
+/// Registered under the `demo-d443a-edge-budget` cargo feature.
+pub const D443A_KEY: &str = "d443a-edge-budget";
+
+/// D443A's modes, the ones eesd and the UE register for the same key, so one
+/// `demo:` block reads the same on every node. The gNB does the same in both.
+pub const D443A_MODES: &[&str] = &["measured-budget", "static"];
+
 /// The demos compiled into this binary.
 #[allow(clippy::vec_init_then_push)] // one push per demo feature
 pub fn registry() -> DemoRegistry {
@@ -206,6 +215,12 @@ pub fn registry() -> DemoRegistry {
         modes: D442S_MODES,
         requires: &[D442A_KEY],
     });
+    #[cfg(feature = "demo-d443a-edge-budget")]
+    specs.push(DemoSpec {
+        key: D443A_KEY,
+        modes: D443A_MODES,
+        requires: &[],
+    });
     DemoRegistry::new(&specs)
 }
 
@@ -235,6 +250,9 @@ pub enum GnbDemoError {
     /// D442S is active but the gNB config cannot run it.
     #[error("demo d442s-sense-to-connect cannot start: {0}")]
     D442s(String),
+    /// D443A is active but the gNB config cannot run it.
+    #[error("demo d443a-edge-budget cannot start: {0}")]
+    D443a(String),
     /// D446B is active but the gNB config cannot run it.
     #[error("demo d446b-agent-mbr cannot start: {0}")]
     D446b(String),
@@ -629,6 +647,80 @@ pub fn d442s_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), 
     Ok(())
 }
 
+/// The relay D443A puts the gNB's N3 behind (nextgsim#795), `None` when the
+/// demo is not active in `demo`, whatever the config says.
+///
+/// The `n3_relay` block is required, so that a demo run cannot go on without the
+/// path its Act 3 delays, and both its addresses are loopback: a socket bound
+/// there can reach nothing but the relay, so no G-PDU passes it by.
+pub fn d443a_n3_relay_in(
+    demo: Option<&DemoRuntime>,
+    config: &nextgsim_common::config::GnbConfig,
+) -> Result<Option<nextgsim_common::config::N3RelayConfig>, GnbDemoError> {
+    if !cfg!(feature = "demo-d443a-edge-budget") || demo.is_none_or(|d| d.mode(D443A_KEY).is_none())
+    {
+        return Ok(None);
+    }
+    let err = |m: String| Err(GnbDemoError::D443a(m));
+    let Some(relay) = config.n3_relay else {
+        return err("no n3_relay block: Act 3's N3 delay is a relay's".into());
+    };
+    if !relay.bind_ip.is_loopback() || !relay.uplink.ip().is_loopback() {
+        return err(format!(
+            "n3_relay: bind_ip {} and uplink {} must both be loopback addresses",
+            relay.bind_ip, relay.uplink
+        ));
+    }
+    if relay.uplink.port() == 0 || relay.bind_ip.is_ipv4() != relay.uplink.is_ipv4() {
+        return err(format!(
+            "n3_relay: uplink {} needs a port and bind_ip {}'s address family",
+            relay.uplink, relay.bind_ip
+        ));
+    }
+    if relay.uplink == std::net::SocketAddr::new(relay.bind_ip, crate::gtp::GTP_U_PORT) {
+        return err(format!(
+            "n3_relay: uplink {} is the gNB's own socket",
+            relay.uplink
+        ));
+    }
+    if config.gtp_ip == relay.bind_ip {
+        return err(format!(
+            "n3_relay: bind_ip {} is gtp_ip, which the relay listens on",
+            relay.bind_ip
+        ));
+    }
+    // Path supervision is per UPF address, and an Echo Response would come from
+    // the relay's: every path would be declared down.
+    if config.gtpu_echo_period_secs != 0 {
+        return err("n3_relay: gtpu_echo_period_secs must be 0 behind the relay".into());
+    }
+    Ok(Some(relay))
+}
+
+/// [`d443a_n3_relay_in`] against the installed demo state.
+pub fn d443a_n3_relay(
+    config: &nextgsim_common::config::GnbConfig,
+) -> Result<Option<nextgsim_common::config::N3RelayConfig>, GnbDemoError> {
+    d443a_n3_relay_in(nextgsim_demo::installed(), config)
+}
+
+/// D443A's startup check and line, against the installed demo state. An error
+/// fails startup. Silent and `Ok` when the demo is off.
+pub fn d443a_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), GnbDemoError> {
+    if let Some(relay) = d443a_n3_relay(config)? {
+        nextgsim_demo::demo_log!(
+            info,
+            D443A_KEY,
+            "N3 behind a userspace relay: bound to {}:{}, uplink to {}; announced address {}",
+            relay.bind_ip,
+            crate::gtp::GTP_U_PORT,
+            relay.uplink,
+            config.gtp_advertise_ip.unwrap_or(config.gtp_ip)
+        );
+    }
+    Ok(())
+}
+
 /// D440C's gNB line for a PAGING's Assistance Data for Paging (nextgsim#464):
 /// `PAGING assistance: cells=[0x20,0x10] attempt 1/5 next-scope=changed`.
 ///
@@ -796,6 +888,75 @@ pub(crate) fn d442s_test_runtime(mode: &str) -> &'static DemoRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nextgsim#795: a D443A build knows the key in both modes, and a build
+    /// without it fails startup on the block.
+    #[test]
+    fn d443a_is_registered_only_in_its_build() {
+        for mode in D443A_MODES {
+            let root = serde_yaml::from_str(&format!(
+                "demo:\n  enabled: true\n  {D443A_KEY}:\n    enabled: true\n    mode: {mode}\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                DemoRuntime::from_root(&root, registry()).is_ok(),
+                cfg!(feature = "demo-d443a-edge-budget")
+            );
+        }
+    }
+
+    /// nextgsim#795: the relay is used only with both gates on; then a block
+    /// that would let N3 pass the relay by, or that cannot work, is refused.
+    #[cfg(feature = "demo-d443a-edge-budget")]
+    #[test]
+    fn d443a_n3_relay_needs_the_demo_and_a_loopback_relay() {
+        use nextgsim_common::config::{GnbConfig, N3RelayConfig};
+        let demo = |kill: bool, on: bool| {
+            let yaml = format!(
+                "demo:\n  enabled: {kill}\n  {D443A_KEY}:\n    enabled: {on}\n    mode: static\n"
+            );
+            DemoRuntime::from_root(&serde_yaml::from_str(&yaml).unwrap(), registry()).unwrap()
+        };
+        let relay = |bind: &str, uplink: &str| N3RelayConfig {
+            bind_ip: bind.parse().unwrap(),
+            uplink: uplink.parse().unwrap(),
+        };
+        let good = relay("127.0.0.1", "127.0.0.1:2153");
+        let config = |r: Option<N3RelayConfig>| GnbConfig {
+            gtp_ip: "10.0.0.5".parse().unwrap(),
+            n3_relay: r,
+            ..Default::default()
+        };
+        let on = demo(true, true);
+        assert_eq!(
+            d443a_n3_relay_in(Some(&on), &config(Some(good))).unwrap(),
+            Some(good)
+        );
+        for off in [None, Some(&demo(false, true)), Some(&demo(true, false))] {
+            assert_eq!(d443a_n3_relay_in(off, &config(Some(good))).unwrap(), None);
+            assert_eq!(d443a_n3_relay_in(off, &config(None)).unwrap(), None);
+        }
+        let refused = |c: &GnbConfig, why: &str| {
+            let e = d443a_n3_relay_in(Some(&on), c).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        };
+        refused(&config(None), "no n3_relay block");
+        for (bind, uplink, why) in [
+            ("10.0.0.5", "127.0.0.1:2153", "loopback"),
+            ("127.0.0.1", "10.0.0.9:2152", "loopback"),
+            ("127.0.0.1", "127.0.0.1:0", "needs a port"),
+            ("127.0.0.1", "[::1]:2153", "address family"),
+            ("127.0.0.1", "127.0.0.1:2152", "own socket"),
+        ] {
+            refused(&config(Some(relay(bind, uplink))), why);
+        }
+        let mut c = config(Some(good));
+        c.gtp_ip = good.bind_ip;
+        refused(&c, "is gtp_ip");
+        let mut c = config(Some(good));
+        c.gtpu_echo_period_secs = 5;
+        refused(&c, "gtpu_echo_period_secs");
+    }
 
     /// nextgsim#469 S2b: a D442A build knows d442a-senf-tracking with its
     /// three modes; a default build does not, so its block fails startup.
@@ -1487,7 +1648,8 @@ mod tests {
         feature = "nkef-sba",
         feature = "demo-d441a-congestion-loop",
         feature = "demo-d440c-nwdaf-paging",
-        feature = "demo-d442a-senf-tracking"
+        feature = "demo-d442a-senf-tracking",
+        feature = "demo-d443a-edge-budget"
     )))]
     #[test]
     fn a_default_build_rejects_every_demo_key() {

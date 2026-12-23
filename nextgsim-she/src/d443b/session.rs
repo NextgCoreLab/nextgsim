@@ -280,7 +280,11 @@ impl Session {
             i.misses >= MISSES_BEFORE_RESELECT
         };
         if missed_twice {
-            self.inner().misses = 0;
+            {
+                let mut i = self.inner();
+                i.misses = 0;
+                i.life.on_unanswered(&cur.eas_id);
+            }
             self.reselect(client, &cur.eas_id, "no-answer").await;
         }
         out

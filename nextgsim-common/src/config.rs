@@ -4,7 +4,7 @@
 //! including gNB (gNodeB) and UE (User Equipment) configurations.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -308,6 +308,12 @@ pub struct GnbConfig {
     /// [`QosMonitoringConfig`].
     #[serde(default)]
     pub qos_monitoring: QosMonitoringConfig,
+    /// The userspace delay relay the gNB's N3 runs through in demo D443A
+    /// (nextgsim#795). Read only by a gNB built with the
+    /// `demo-d443a-edge-budget` feature and with that demo active; otherwise
+    /// ignored. Absent by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n3_relay: Option<N3RelayConfig>,
     /// Consecutive unanswered Echo supervision periods after which the N3 path is
     /// declared down (TS 23.007 §20.3.1 N3-REQUESTS). Default 3.
     #[serde(default = "default_gtpu_echo_max_misses")]
@@ -769,6 +775,24 @@ fn default_tngreloc_prep_secs() -> u64 {
     10
 }
 
+/// `n3_relay` (demo D443A, nextgsim#795): where the gNB's GTP-U socket sits
+/// behind an `nr-delay-relay` in the same network namespace, which owns
+/// `gtp_ip:2152` toward the UPF.
+///
+/// The gNB still announces `gtp_ip` (or `gtp_advertise_ip`) and its own TEIDs
+/// over NGAP, and still takes the UPF's address and TEID from NGAP: only the
+/// address its socket binds and the address its uplink G-PDUs are sent to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct N3RelayConfig {
+    /// The loopback address the gNB binds, port 2152, instead of `gtp_ip`: the
+    /// target of the relay's downlink route.
+    pub bind_ip: IpAddr,
+    /// The loopback listener of the relay's uplink route, whose target is the
+    /// UPF. Every uplink G-PDU goes there.
+    pub uplink: SocketAddr,
+}
+
 /// The gNB's SEN2 client: the gNB as a Sensing Entity (SenE) sending
 /// detections to a SenF (TS 23.137 §4.3.2) over nextgcore's `/sen2/v0`
 /// (nextgsim#713).
@@ -899,6 +923,7 @@ impl Default for GnbConfig {
             upf_port: 2152,
             gtpu_echo_period_secs: 0,
             qos_monitoring: QosMonitoringConfig::default(),
+            n3_relay: None,
             gtpu_echo_max_misses: default_gtpu_echo_max_misses(),
             inactivity_timer_secs: None,
             gtpu_restart_counter_path: None,

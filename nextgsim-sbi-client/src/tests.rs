@@ -775,6 +775,12 @@ fn global_logs() -> Arc<StdMutex<Vec<u8>>> {
         }
         let buf = Arc::new(StdMutex::new(Vec::new()));
         let w = Cap(buf.clone());
+        // `init` registers the subscriber before it makes it the default. With
+        // no other dispatcher registered, a callsite another test reaches in
+        // between is cached as disabled for good; a second, never-dropped
+        // dispatcher makes tracing ask every registered one (nextgsim#805).
+        static PINNED: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        PINNED.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
         tracing_subscriber::fmt()
             .with_writer(move || w.clone())
             .with_max_level(tracing::Level::TRACE)
