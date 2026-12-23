@@ -64,7 +64,7 @@ fi
 # --patched-run ARM: inside revert-run.sh, with ARM's patch applied.
 if [ "${1:-}" = --patched-run ]; then
     a="${2:?--patched-run needs an arm}"
-    patch_of "$a" > /dev/null || { demo_fail "unknown patch arm '$a'"; exit 2; }
+    patch_of "$a" > /dev/null || { demo_fail "unknown patch arm '$a'" || true; exit 2; }
     tgt="${D446B_TARGET_DIR:-/tmp/d446b-revert-target}"
     mkdir -p "$tgt/registry"
     docker run --rm -v "$sim:/src:ro" -v "$tgt:/tgt" -v "$tgt/registry:/usr/local/cargo/registry" \
@@ -83,7 +83,7 @@ fi
 
 if [ "$#" -eq 0 ]; then set -- knob-off 446-supersede 446b-post; fi
 for r in "$@"; do
-    expect_of "$r" > /dev/null || { demo_fail "unknown revert arm '$r' (knob-off, 446-supersede, 446b-post)"; exit 2; }
+    expect_of "$r" > /dev/null || { demo_fail "unknown revert arm '$r' (knob-off, 446-supersede, 446b-post)" || true; exit 2; }
 done
 
 broken=0

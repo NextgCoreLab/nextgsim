@@ -86,17 +86,17 @@ esac
 revert="${D446B_REVERT:-}"
 case "$revert" in
     '') ;;
-    knob-off) [ "$arm" = arbitrated ] || { demo_fail "D446B_REVERT=knob-off runs under arbitrated, not $arm"; exit 2; } ;;
-    *) demo_fail "unknown D446B_REVERT '$revert' (knob-off; the patch arms set D446B_GNB_TAG)"; exit 2 ;;
+    knob-off) [ "$arm" = arbitrated ] || { demo_fail "D446B_REVERT=knob-off runs under arbitrated, not $arm" || true; exit 2; } ;;
+    *) demo_fail "unknown D446B_REVERT '$revert' (knob-off; the patch arms set D446B_GNB_TAG)" || true; exit 2 ;;
 esac
 sim="$(cd "$here/../.." && pwd)"
 nr_cli="${NR_CLI:-$sim/binaries/nr-cli}"
 if [ "$arm" = runtime-switch ] && [ ! -x "$nr_cli" ]; then
-    demo_fail "runtime-switch needs nr-cli to switch the mode: none at $nr_cli (set NR_CLI)"
+    demo_fail "runtime-switch needs nr-cli to switch the mode: none at $nr_cli (set NR_CLI)" || true
     exit 2
 fi
 rate="${D446B_RATE:-20M}"
-case "$rate" in *[!0-9KMG]*|'') demo_fail "D446B_RATE '$rate' is not an iperf3 -b rate such as 20M"; exit 2 ;; esac
+case "$rate" in *[!0-9KMG]*|'') demo_fail "D446B_RATE '$rate' is not an iperf3 -b rate such as 20M" || true; exit 2 ;; esac
 core="$(cd "${NEXTGCORE_DIR:-$sim/../nextgcore}" && pwd)"
 timeout_s="${D446B_TIMEOUT:-180}"
 demo_artefacts "${DEMO_ARTEFACTS:-/tmp/demo-artefacts}/d446b/$arm${revert:++$revert}${D446B_GNB_TAG:++gnb-$D446B_GNB_TAG}"
