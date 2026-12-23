@@ -26,8 +26,8 @@ demo-d443f-compute-upf = ["demo-d443a-edge-budget"]
 # `nr-she-eas` deregisters from the EES on SIGUSR2 and exits 0 when
 # `demo.d443b-eas-lifecycle` is enabled (`d443b` module). Needs D443A, whose
 # sidecar it is; without the feature or the block SIGUSR2 keeps its default.
-# Also `--load-in`, `--kpi-log-s` and `bind_address` (P1b); libc for the
-# load file's O_NOFOLLOW | O_NONBLOCK open.
+# Also `--load-in` and `--kpi-log-s` (P1b); libc for the load file's
+# O_NOFOLLOW | O_NONBLOCK open.
 demo-d443b-eas-lifecycle = ["demo-d443a-edge-budget", "dep:libc"]
 
 [[bin]]

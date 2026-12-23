@@ -4,7 +4,7 @@
 //! ```yaml
 //! eas_id: eas-local
 //! address: 10.60.0.11        # the dn (or pod) address; default 127.0.0.1; never published
-//! bind_address: 127.0.0.1    # D443B only: bind here, advertise `address` (a relay in front)
+//! bind_address: 127.0.0.1    # optional: bind here, advertise `address` (a relay in front)
 //! max_resp_time_ms: 10       # svcKpi.maxRespTime
 //! avl_comp: 50               # svcKpi.avlComp
 //! ees:
@@ -47,10 +47,9 @@ pub struct EasConfig {
     /// (or pod) address.
     #[serde(default = "default_address")]
     pub address: IpAddr,
-    /// Demo D443B (nextgsim#472): the address the reflector and the job
-    /// listener bind when it is not `address`, which stays the `endPt`. A relay
-    /// owns `address` and forwards here (e.g. `127.0.0.1`). `nr-she-eas` refuses
-    /// it unless D443B is enabled. Default: `address`.
+    /// The address the reflector and the job listener bind when it is not
+    /// `address`, which stays the `endPt`. A relay owns `address` and forwards
+    /// here (e.g. `127.0.0.1`). Default: `address`.
     #[serde(default)]
     pub bind_address: Option<IpAddr>,
     /// The STAMP Session-Reflector port. Keep it outside the host's ephemeral
