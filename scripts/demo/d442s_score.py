@@ -62,9 +62,21 @@ The arms (K's are the first seven; the rest are compose-only):
                      for $OID, the A3 chain.
   senf-restart       D442A's senf-restart checks (the drone truth-associated
                      and confirmed in each senfd life, S-P notifies after the
-                     restart), gnb-west set up again and `refused
-                     validation=UNKNOWN` for the second life's track after
-                     that setup, the A3 chain.
+                     restart), gnb-west set up again, and the second life
+                     earning its own trust before gnb-west acts on it: the
+                     hover is held until that life is ready, so it has a full
+                     hover phase to validate on. Nothing of the first life
+                     carries over: every validation epoch after the restart is
+                     from after it, under the re-subscription; no PASS HINT
+                     nor hinted handover before the second life's first
+                     validation verdict; the HINT's n is at most the epochs
+                     that life has matched; no HINT for a track that life did
+                     not confirm; nothing acted before gnb-west's second
+                     setup. Then its first HINT is validation=PASS n>=20 and
+                     sent, gnb-west's one sensing-hinted handover to cell 32
+                     then `acted`, the UE's handover command before any A3
+                     entering for pci 32, one HandoverRequired then
+                     `relocated`, isac-hints counting one sent and one acted.
   off-all            no demo anywhere: D442A's off checks for both sides, no
                      D442S line (bar each gNB's one audit line, after the
                      relocation, for the harness's own isac-hints read),
@@ -135,6 +147,8 @@ ANY_SENF_HINT = re.compile(r"SENF mobility-hint ")
 HINT_METRIC = re.compile(r"^senf_mobility_hints_total", re.M)
 # The gNB (#451 S2: sene/mod.rs, ngap/task.rs, rrc/task.rs, sensing_hints.rs).
 GNB_HINT = re.compile(r"\[demo:d442s-sense-to-connect\] ISAC: SEN2 hint obj=(\S+) (.*?)\s*$")
+# senfd's track confirmation (tracking.rs).
+TRACK_CONFIRMED = re.compile(r"track obj=(\S+) confirmed")
 # gnb-west's SEN2 setup: a second one follows a senf restart.
 WEST_SETUP = re.compile(r"SEN2 setup sene=west state=")
 RRC_HINTED = re.compile(r"RRC: sensing-hinted handover for UE (\d+) to cell (\d+) \(obj (\S+), crossing in (-?\d+) ms\)")
@@ -369,9 +383,11 @@ def drone(run, s, label):
     return d
 
 
-def senf_hint(run, s, label, oid, validation, sent):
-    """senfd's first HINT line for oid: its validation and n, sent or not."""
-    lines = [(ms, m) for ms, m in a.every(run.senf, SENF_HINT) if m.group(1) == oid]
+def senf_hint(run, s, label, oid, validation, sent, since=None):
+    """senfd's first HINT line for oid (at or after `since`): its validation
+    and n, sent or not."""
+    lines = [(ms, m) for ms, m in a.every(run.senf, SENF_HINT)
+             if m.group(1) == oid and (since is None or ms >= since)]
     if not s.check(bool(lines), f"{label}: senf logged a HINT for obj={oid}",
                    f"{label}: no `SENF mobility-hint obj={oid}` line"):
         return None
@@ -404,6 +420,31 @@ def check_gnb_decision(run, s, label, oid, text):
     return bool(hits)
 
 
+def check_hinted_ho(run, s, label, oid):
+    """gnb-west's one sensing-hinted handover for oid, then acted, for one
+    UE; none on gnb-east."""
+    rrc = [(ms, m) for ms, m in a.every(run.west, RRC_HINTED) if m.group(3) == oid]
+    acted = [(ms, d) for ms, _, d in gnb_hints(run.west, oid) if d.startswith("acted (UE ")]
+    if s.check(len(rrc) == 1 and int(rrc[0][1].group(2)) == TARGET_PCI and len(acted) == 1,
+               f"{label}: gnb-west's one sensing-hinted handover to cell {TARGET_PCI}, then acted",
+               f"{label}: gnb-west: {len(rrc)} sensing-hinted handover(s), {len(acted)} acted, for obj={oid}"):
+        ue = rrc[0][1].group(1)
+        s.check(rrc[0][0] <= acted[0][0] and acted[0][1] == f"acted (UE {ue})",
+                f"{label}: acted (UE {ue}) after the RRC line", f"{label}: acted is not for UE {ue} after the RRC line")
+    failed = [d for _, _, d in gnb_hints(run.west, oid) if d.startswith("failed")]
+    s.check(not failed, f"{label}: no failed outcome", f"{label}: gnb-west logged {failed[0] if failed else ''}")
+    check_no_hinted_east(run, s, label)
+
+
+def check_command_before_a3(run, s, label):
+    """The UE: the handover command before any A3 entering for the target."""
+    cmd = a.first(run.ue, HO_COMMAND)
+    a3 = next((ms for ms, m in a.every(run.ue, A3_ENTERING) if int(m.group(1)) == TARGET_PCI), None)
+    s.check(cmd is not None and int(cmd[1].group(1)) == TARGET_PCI and (a3 is None or cmd[0] < a3),
+            f"{label}: the UE's handover command came before any A3 entering",
+            f"{label}: the UE logged A3 entering pci={TARGET_PCI} before the handover command (or no command)")
+
+
 # ---- arms ----------------------------------------------------------------------
 
 def arm_main(run, s):
@@ -428,18 +469,7 @@ def arm_main(run, s):
             f"{L}: no HINT for obj={oid} on a west answer in the capture")
     s.check(east_first is not None and west_hint is not None and east_first <= west_hint,
             f"{L}: east reported before the HINT", f"{L}: east's first report is not before the HINT")
-    # gnb-west: the hinted handover, then acted, for one UE.
-    rrc = [(ms, m) for ms, m in a.every(run.west, RRC_HINTED) if m.group(3) == oid]
-    acted = [(ms, d) for ms, _, d in gnb_hints(run.west, oid) if d.startswith("acted (UE ")]
-    if s.check(len(rrc) == 1 and int(rrc[0][1].group(2)) == TARGET_PCI and len(acted) == 1,
-               f"{L}: gnb-west's one sensing-hinted handover to cell {TARGET_PCI}, then acted",
-               f"{L}: gnb-west: {len(rrc)} sensing-hinted handover(s), {len(acted)} acted, for obj={oid}"):
-        ue = rrc[0][1].group(1)
-        s.check(rrc[0][0] <= acted[0][0] and acted[0][1] == f"acted (UE {ue})",
-                f"{L}: acted (UE {ue}) after the RRC line", f"{L}: acted is not for UE {ue} after the RRC line")
-    failed = [d for _, _, d in gnb_hints(run.west, oid) if d.startswith("failed")]
-    s.check(not failed, f"{L}: no failed outcome", f"{L}: gnb-west logged {failed[0] if failed else ''}")
-    check_no_hinted_east(run, s, L)
+    check_hinted_ho(run, s, L, oid)
     # amfd's one HandoverRequired inside the design window around t_c.
     req = check_one_ho(run, s, L)
     if req is not None and t_c is not None:
@@ -450,12 +480,7 @@ def arm_main(run, s):
                 f"{L}: HandoverRequired at t_c{off:+.0f} ms, outside [{WINDOW_MS[0]}, +{WINDOW_MS[1]}] ms")
     elif t_c is None:
         s.fail(f"{L}: no t_c (the truth never reaches the point equidistant from both gNBs)")
-    # The UE: the handover command before any A3 entering for the target.
-    cmd = a.first(run.ue, HO_COMMAND)
-    a3 = next((ms for ms, m in a.every(run.ue, A3_ENTERING) if int(m.group(1)) == TARGET_PCI), None)
-    s.check(cmd is not None and int(cmd[1].group(1)) == TARGET_PCI and (a3 is None or cmd[0] < a3),
-            f"{L}: the UE's handover command came before any A3 entering",
-            f"{L}: the UE logged A3 entering pci={TARGET_PCI} before the handover command (or no command)")
+    check_command_before_a3(run, s, L)
     check_isac_record(run, s, L, oid, "sent", None, "acted")
     check_pings(run, s, L)
     check_no_af_event(run, s, L)
@@ -556,21 +581,87 @@ def arm_senf_restart(run, s):
     s.facts.update({"associated": associated, "ghosts": len(ghosts), "matched": matched})
     oid2 = a.check_senf_restart(run, s, L)
     # gnb-west sets SEN2 up again with the new senf, so after senf's second
-    # start; its hints after that setup are the second life's. The objectId
-    # alone cannot tell them apart (senfd numbers from 1 in each life), and
-    # gnb-west's own log orders them without comparing clocks across
+    # start; what it does after that setup is the second life's. The objectId
+    # alone cannot tell the lives apart (senfd numbers from 1 in each life),
+    # and gnb-west's own log orders them without comparing clocks across
     # processes.
     setups = [ms for ms, _ in a.every(run.west, WEST_SETUP)]
     if s.check(len(setups) >= 2, f"{L}: gnb-west set SEN2 up again after the restart ({len(setups)} setups)",
-               f"{L}: {len(setups)} 'SEN2 setup sene=west' line(s) on gnb-west, expected 2") \
-            and oid2 is not None:
-        hits = [dd for ms, _, dd in gnb_hints(run.west, oid2)
-                if ms >= setups[1] and dd.startswith("refused validation=UNKNOWN")]
-        s.check(bool(hits), f"{L}: gnb-west refused validation=UNKNOWN for obj={oid2}@life2 after its second setup",
-                f"{L}: expected refused validation=UNKNOWN on gnb-west for obj={oid2}@life2 after its second setup")
-    check_no_hinted_ho(run, s, L)
-    check_a3_chain(run, s, L)
+               f"{L}: {len(setups)} 'SEN2 setup sene=west' line(s) on gnb-west, expected 2"):
+        early = [ms for ms, _ in a.every(run.west, RRC_HINTED) if ms < setups[1]]
+        early += [ms for ms, _, dd in gnb_hints(run.west) if dd.startswith("acted") and ms < setups[1]]
+        s.check(not early, f"{L}: gnb-west acted on nothing before its second setup",
+                f"{L}: gnb-west acted on a hint before its second setup (the first life's)")
+    starts = [ms for ms, _ in a.every(run.senf, a.NO_TRACK_STATE)]
+    if len(starts) >= 2 and oid2 is not None:
+        check_recovered(run, s, L, oid2, starts[1])
+        check_hinted_ho(run, s, L, oid2)
+        others = sorted({m.group(3) for _, m in a.every(run.west, RRC_HINTED)} - {oid2})
+        s.check(not others, f"{L}: no hinted handover for another object",
+                f"{L}: gnb-west started a hinted handover for obj={','.join(others)}, not {oid2}@life2")
+    check_one_ho(run, s, L)
+    check_command_before_a3(run, s, L)
+    check_isac_acted_once(run, s, L)
     check_pings(run, s, L)
+
+
+def check_recovered(run, s, label, oid, second):
+    """senfd's second life (from `second`, its start) re-earned the trust its
+    HINT for oid carries, on its own epochs alone. Read in senf.log, but for
+    gnb-west's handover against the first verdict: that compares two
+    processes' clocks, which holds because the stack runs on one host
+    (compose) or one node (k8s, the one-clock pod affinity)."""
+    again = run.sp_subscriptions()[1]
+    epochs = [(m.group(1), a.parse_rfc3339_ms(m.group(3)), m) for ms, m in a.every(run.senf, a.VALIDATION_EPOCH)
+              if ms >= second]
+    stale = [m.group(3) for sub, t, m in epochs if t is None or t < second or sub not in again]
+    s.check(bool(epochs) and not stale,
+            f"{label}: the second life validated on its own epochs only ({len(epochs)})",
+            f"{label}: {len(stale)} of the second life's {len(epochs)} validation epoch(s) are not its own "
+            f"(before its start, or another subscription's){': ' + stale[0] if stale else ''}")
+    verdict = a.first(run.senf, a.VALIDATION, second)
+    s.check(verdict is not None, f"{label}: the second life reached a validation verdict",
+            f"{label}: no `SENF validation phase=` verdict after the second start")
+    hints = [(ms, m) for ms, m in a.every(run.senf, SENF_HINT) if ms >= second]
+    confirmed = {m.group(1) for ms, m in a.every(run.senf, TRACK_CONFIRMED) if ms >= second}
+    foreign = sorted({m.group(1) for _, m in hints} - confirmed)
+    s.check(not foreign, f"{label}: every HINT of the second life is for a track it confirmed",
+            f"{label}: a HINT for obj={','.join(foreign)}, which the second life never confirmed")
+    if verdict is not None:
+        passed = [ms for ms, m in hints if m.group(6) == "PASS"]
+        s.check(not passed or passed[0] >= verdict[0],
+                f"{label}: no PASS HINT before the second life's first verdict",
+                f"{label}: a PASS HINT {verdict[0] - passed[0] if passed else 0:.0f} ms before the second life's "
+                "first verdict")
+        rrc = a.first(run.west, RRC_HINTED, second)
+        s.check(rrc is None or rrc[0] >= verdict[0],
+                f"{label}: no hinted handover before the second life's first verdict",
+                f"{label}: gnb-west acted before the second life's first verdict")
+    at = senf_hint(run, s, label, oid, "PASS", True, since=second)
+    if at is None:
+        return
+    n = next(int(m.group(7)) for ms, m in hints if m.group(1) == oid)
+    own = sum(1 for _, t, m in epochs if t is not None and second <= t <= at and m.group(4) == oid
+              and m.group(5) != "-")
+    s.facts["life2_epochs_before_hint"] = own
+    s.check(n <= own, f"{label}: the HINT's n={n} is within the second life's {own} matched epochs",
+            f"{label}: the HINT's n={n} exceeds the second life's {own} matched epochs: the first life's carried over")
+
+
+def check_isac_acted_once(run, s, label):
+    """gnb-west's isac-hints counted one hint sent to RRC and one acted, none
+    failed. The object's record is its latest decision, and senfd repeats the
+    HINT until the crossing, so a later one may have been refused in the
+    holdoff: the record is not checked."""
+    v = isac_hints(run.isac["west"])
+    if v is None:
+        s.fail(f"{label}: gnb-west isac-hints is not {ISAC_SCHEMA}")
+        return
+    c = v.get("counters") or {}
+    got = tuple(c.get(k) for k in ("sent", "acted", "failed"))
+    s.facts["isac_counters_west"] = c
+    s.check(got[:2] == (1, 1) and not got[2], f"{label}: isac-hints counted one sent, one acted, none failed",
+            f"{label}: isac-hints counters sent/acted/failed are {got}, expected (1, 1, 0)")
 
 
 def arm_off_all(run, s):
