@@ -11,6 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 
+use nextgsim_common::config::N3RelayConfig;
 use nextgsim_gtp::codec::{
     ntp_timestamp, GtpHeader, GtpMessageType, PduSessionInfo, QmpTimestamps,
 };
@@ -137,6 +138,9 @@ pub struct GtpTask {
     /// tunnel, and the monitoring the SMF asked for must survive that. Empty
     /// unless `qos_monitoring.enabled`.
     qos_monitoring: HashMap<(i32, u8), HashMap<u8, MonitoredQosFlow>>,
+    /// Demo D443A: the relay N3 runs behind (#795). `None` unless that demo is
+    /// active.
+    n3_relay: Option<N3RelayConfig>,
 }
 
 impl GtpTask {
@@ -188,6 +192,12 @@ impl GtpTask {
             },
             None => RestartCounter::in_memory(),
         };
+        // Checked at startup (`demo::d443a_startup`), so an error here cannot
+        // happen in the binary; it leaves N3 as without the demo.
+        let n3_relay = crate::demo::d443a_n3_relay(&task_base.config).unwrap_or_else(|e| {
+            error!("{e}");
+            None
+        });
         let path_supervisor = PathSupervisor::new(task_base.config.gtpu_echo_max_misses);
         Self {
             task_base,
@@ -203,13 +213,28 @@ impl GtpTask {
             sdap_sessions: HashMap::new(),
             last_user_plane_activity: HashMap::new(),
             qos_monitoring: HashMap::new(),
+            n3_relay,
         }
+    }
+
+    /// The address the GTP-U socket binds: `gtp_ip`, or behind D443A's relay
+    /// (#795), which owns `gtp_ip:2152`, the relay's downlink target.
+    fn n3_bind_addr(&self) -> SocketAddr {
+        let ip = self
+            .n3_relay
+            .map_or(self.task_base.config.gtp_ip, |r| r.bind_ip);
+        SocketAddr::new(ip, GTP_U_PORT)
+    }
+
+    /// Where a G-PDU for the uplink tunnel endpoint `upf` is sent: there, or
+    /// behind D443A's relay (#795) to the relay, which forwards it to the UPF.
+    fn n3_uplink_dest(&self, upf: SocketAddr) -> SocketAddr {
+        self.n3_relay.map_or(upf, |r| r.uplink)
     }
 
     /// Initialize the UDP socket for GTP-U
     async fn init_udp_socket(&mut self) -> Result<(), std::io::Error> {
-        let gtp_ip = self.task_base.config.gtp_ip;
-        let bind_addr = SocketAddr::new(gtp_ip, GTP_U_PORT);
+        let bind_addr = self.n3_bind_addr();
 
         let socket = UdpSocket::bind(bind_addr).await?;
         info!("GTP-U socket bound to {}", bind_addr);
@@ -650,6 +675,7 @@ impl GtpTask {
             info,
         ) {
             Ok((header, dest)) => {
+                let dest = self.n3_uplink_dest(dest);
                 if let Err(e) = socket.send_to(&header.encode(), dest).await {
                     error!("Failed to send dummy UL G-PDU (QMP response): {e}");
                 } else {
@@ -783,6 +809,7 @@ impl GtpTask {
         match encapsulated {
             Ok((header, dest_addr)) => {
                 let encoded = header.encode();
+                let dest_addr = self.n3_uplink_dest(dest_addr);
                 if let Err(e) = socket.send_to(&encoded, dest_addr).await {
                     error!("Failed to send GTP-U uplink: {}", e);
                 } else {
@@ -2099,6 +2126,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ul.pdu_session_info(), Some(&PduSessionInfo::uplink(9)));
+    }
+
+    /// #795: with no relay the socket binds `gtp_ip` and the uplink goes to the
+    /// tunnel's address; behind one, to the relay's. What the config announces
+    /// and the session's tunnels stay the same.
+    #[tokio::test]
+    async fn the_n3_relay_changes_only_the_bind_and_the_uplink_destination_795() {
+        let (mut task, upf, _rls_rx) = qmp_task(monitoring_on(0)).await;
+        let upf_addr = upf.local_addr().unwrap();
+        assert_eq!(task.n3_relay, None, "no demo, no relay");
+        assert_eq!(task.n3_bind_addr(), "127.0.0.1:2152".parse().unwrap());
+        assert_eq!(task.n3_uplink_dest(upf_addr), upf_addr);
+        task.n3_relay = Some(N3RelayConfig {
+            bind_ip: "127.0.0.2".parse().unwrap(),
+            uplink: "127.0.0.1:2153".parse().unwrap(),
+        });
+        assert_eq!(task.n3_bind_addr(), "127.0.0.2:2152".parse().unwrap());
+        assert_eq!(
+            task.n3_uplink_dest(upf_addr),
+            "127.0.0.1:2153".parse().unwrap()
+        );
+        let session = task.tunnel_manager.get_session(1, 1).unwrap();
+        assert_eq!(session.uplink_tunnel.address, upf_addr);
+        assert_eq!(task.task_base.config.gtp_ip, test_config().gtp_ip);
+    }
+
+    /// #795, through a real `nr-delay-relay` in front of the gNB: the UPF's QoS
+    /// Monitoring Packet and its answer each take the relay's delay, so the
+    /// round trip TS 23.501 §5.33.3.2 computes, (T2-T1) + (T4-T3), grows by
+    /// twice it; the TEIDs are the session's, and a user packet goes the same way.
+    #[tokio::test]
+    async fn an_n3_relay_delays_both_directions_and_the_qmp_round_trip_shows_it_795() {
+        use nextgsim_delay_relay::config::{Proto, RouteSpec, SrcMap};
+        use nextgsim_delay_relay::relay::{Relay, RelayConfig};
+        use nextgsim_gtp::ntp_timestamp;
+        use std::time::{Duration, SystemTime};
+        const EACH_WAY: Duration = Duration::from_millis(40);
+
+        let (mut task, upf, _rls_rx) = qmp_task(monitoring_on(0)).await;
+        task.amend_qos_monitoring(1, 1, &[(9, QosMonitoringRequest::Both)]);
+        let gnb = task.udp_socket.clone().unwrap();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let route =
+            |name, target| RouteSpec::new(name, Proto::Udp, any, target, EACH_WAY, Duration::ZERO);
+        let relay = Relay::start(RelayConfig {
+            routes: vec![
+                route("n3-dl", gnb.local_addr().unwrap()),
+                route("n3-ul", upf.local_addr().unwrap()),
+            ],
+            src_map: SrcMap::Off,
+            control: None,
+            seed: 1,
+        })
+        .unwrap();
+        task.n3_relay = Some(N3RelayConfig {
+            bind_ip: gnb.local_addr().unwrap().ip(),
+            uplink: relay.route("n3-ul").unwrap().local,
+        });
+
+        let t1 = ntp_timestamp(SystemTime::now());
+        upf.send_to(&dl_qmp_bytes(t1, b""), relay.route("n3-dl").unwrap().local)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 512];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(5), gnb.recv_from(&mut buf))
+            .await
+            .expect("the relay forwards the downlink")
+            .unwrap();
+        task.handle_udp_receive(&buf[..n], from).await;
+        task.flush_due_qmp_responses().await;
+        let ul = recv_gpdu(&upf, Duration::from_secs(5))
+            .await
+            .expect("the answer reaches the UPF");
+        let t4 = ntp_timestamp(SystemTime::now());
+
+        assert_eq!(ul.teid, 0x1000, "the UPF's own TEID");
+        let ts = ul.pdu_session_info().unwrap().ul_qmp.expect("a QMP answer");
+        assert_eq!(ts.dl_sending_time_stamp_repeated, t1);
+        // NTP: 32 bits of seconds, 32 of fraction.
+        let ms = |later: u64, earlier: u64| (later - earlier) as f64 * 1000.0 / 2f64.powi(32);
+        let (dl, ul_ms) = (
+            ms(ts.dl_received_time_stamp, t1),
+            ms(t4, ts.ul_sending_time_stamp),
+        );
+        assert!(dl >= 39.0 && ul_ms >= 39.0, "dl {dl} ms, ul {ul_ms} ms");
+
+        let sent = std::time::Instant::now();
+        task.handle_uplink_data(1, 1, b"uplink".to_vec()).await;
+        let ul = recv_gpdu(&upf, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((ul.teid, ul.payload.as_ref()), (0x1000, &b"uplink"[..]));
+        assert!(sent.elapsed() >= Duration::from_millis(39));
     }
 
     /// Criteria 2 and 3: with no uplink traffic the response goes in a dummy UL

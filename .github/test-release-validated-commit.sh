@@ -31,13 +31,17 @@
 #       whichever field
 #   53. run_url is the run id alone: refused (nextgcore #2372)
 #   54-57. a commit with the bump's subject, on the validated commit, untagged,
-#       changing only the version file, but more of it than the version line
-#       (or text after the version on its line): a person's commit, so the
-#       ordinary refusal, not the unfinished-release one (nextgcore #2372)
-#   58-61. the manifest's ref for this repository is missing or not main:
+#       with more in the workspace manifest than the version line (or text
+#       after the version on its line): a person's commit, so the ordinary
+#       refusal, not the unfinished-release one (nextgcore #2372)
+#   58-63. the same, with a foreign change in a lock file (a dependency's
+#       version or checksum, a new crate, a crate with a version of its own,
+#       another version for one of ours) or with the lock
+#       file left stale: the ordinary refusal (#820)
+#   64-67. the manifest's ref for this repository is missing or not main:
 #       refused; the other repository's is not this step's to check
 #       (nextgcore #2365)
-#   62. the manifest's nextgcore sha is not the commit the validating run ran
+#   68. the manifest's nextgcore sha is not the commit the validating run ran
 #       on, as the step before reports it: refused (nextgcore #2365)
 #
 # The fixture's Cargo.toml has a `version = ` line above
@@ -55,7 +59,8 @@ set -euo pipefail
 
 OWN=nextgsim    # this repository: HEAD must be the manifest's ${OWN}_sha
 PEER=nextgcore  # the other half of the pair: recorded, never looked up here
-BUMP_FILE=Cargo.toml   # the one file release.yml's version bump changes
+BUMP_FILE=Cargo.toml   # the workspace manifest release.yml's version bump changes
+LOCK_FILE=Cargo.lock   # the workspace's lock file, which it changes too (#820)
 STEP='Validate the manifest and resolve the pair'
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,6 +68,8 @@ WF="${1:-${HERE}/workflows/release.yml}"
 [ -r "$WF" ] || { echo "no such workflow file: ${WF}" >&2; exit 2; }
 T="$(mktemp -d -t release-pair-test-XXXXXX)"
 trap 'rm -rf "${T}"' EXIT
+# shellcheck source=.github/release-test-tree.sh
+. "${HERE}/release-test-tree.sh"
 
 # The step's `run: |` block, without its ten columns of indentation. It reads
 # its inputs from the environment (nextgcore #2400), which run_step sets below.
@@ -88,20 +95,32 @@ grep -n 'HEAD' "${T}/step.sh" | sed 's/^/#   /' || echo "#   (none)"
 # is present, and `main` is at the commit the run was dispatched on.
 #
 #   A --- B --- C          B is the commit the manifest names; C changes only
-#    \    |                the version in ${BUMP_FILE}, as a version bump does
+#    \    |                the version in ${BUMP_FILE}
 #     D   +-- E            release.yml's bump on B
 #         +-- G H I K L    each with the bump's subject, on B: G changes another
 #                          file too; H adds a dependency with the version; I
 #                          adds one and keeps the version; K changes another
 #                          `version = ` line; L puts a comment after the
-#                          version (nextgcore #2372)
+#                          version (nextgcore #2372); LOCK_* change a lock
+#                          file too, NO_LOCK leaves it as it was
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 R="${T}/repo"
 g() { git -C "$R" "$@"; }
 git -c init.defaultBranch=main init -q "$R"
-mkdir -p "$(dirname "${R}/${BUMP_FILE}")"
+release_tree "$R"
+registry_entry zerocopy 0.1.0 >> "${R}/${LOCK_FILE}"
+# bump <version>: the edit release.yml's bump step makes, by the script it runs.
+bump() { (cd "$R" && .github/bump-release-version.sh "$1" > /dev/null); }
+# in_lock <crate> <version>: sets that crate's version in the lock file.
+in_lock() {
+  awk -v n="name = \"$1\"" -v v="version = \"$2\"" '
+    hit { $0 = v; hit = 0 }
+    $0 == n { hit = 1 }
+    { print }' "${R}/${LOCK_FILE}" > "${T}/lock"
+  cat "${T}/lock" > "${R}/${LOCK_FILE}"
+}
 # cargo_toml <version> [<tokio's version> [<a dependency to add> [<text after
 # the version>]]]: the workspace manifest as release.yml's bump step finds it,
 # the version in [workspace.package], and other `version = ` lines above and
@@ -118,7 +137,7 @@ cargo_toml() {
 }
 cargo_toml 0.1.0
 echo 'code' > "${R}/other.txt"
-g add "$BUMP_FILE" other.txt
+g add .
 g commit -q -m 'feat: the previous release'
 A="$(g rev-parse HEAD)"
 g commit -q --allow-empty -m 'feat: validated by the nightly'
@@ -130,15 +149,16 @@ g checkout -q -b side "$A"
 g commit -q --allow-empty -m 'feat: on another branch'
 D="$(g rev-parse HEAD)"
 g checkout -q -b bump "$B"
-cargo_toml 9.9.9
+bump 9.9.9
 g commit -q -a -m "chore(release): ${OWN} 9.9.9"
 E="$(g rev-parse HEAD)"
 g checkout -q -b not-the-bump "$B"
-cargo_toml 9.9.9
+bump 9.9.9
 echo 'more code' > "${R}/other.txt"
 g commit -q -a -m "chore(release): ${OWN} 9.9.9"
 G="$(g rev-parse HEAD)"
 g checkout -q -b with-a-dependency "$B"
+bump 9.9.9
 cargo_toml 9.9.9 1 'left-pad = "1"'
 g commit -q -a -m "chore(release): ${OWN} 9.9.9"
 H="$(g rev-parse HEAD)"
@@ -151,9 +171,41 @@ cargo_toml 0.1.0 2
 g commit -q -a -m "chore(release): ${OWN} 9.9.9"
 K="$(g rev-parse HEAD)"
 g checkout -q -b version-and-a-comment "$B"
+bump 9.9.9
 cargo_toml 9.9.9 1 '' ' # released'
 g commit -q -a -m "chore(release): ${OWN} 9.9.9"
 L="$(g rev-parse HEAD)"
+# #820: the lock files are part of the bump, and a foreign change in one is not.
+g checkout -q -b in-the-lock-a-dependency "$B"
+bump 9.9.9
+in_lock zerocopy 0.1.1
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+LOCK_DEP="$(g rev-parse HEAD)"
+g checkout -q -b in-the-lock-a-new-crate "$B"
+bump 9.9.9
+registry_entry zzz 1.3.0 >> "${R}/${LOCK_FILE}"
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+LOCK_NEW="$(g rev-parse HEAD)"
+g checkout -q -b in-the-lock-a-checksum "$B"
+bump 9.9.9
+sed 's/^checksum = "0/checksum = "1/' "${R}/${LOCK_FILE}" > "${T}/lock"
+cat "${T}/lock" > "${R}/${LOCK_FILE}"
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+LOCK_SUM="$(g rev-parse HEAD)"
+g checkout -q -b in-the-lock-a-crate-with-its-own-version "$B"
+bump 9.9.9
+in_lock "${OWN}-tests" 9.9.9
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+LOCK_OWN="$(g rev-parse HEAD)"
+g checkout -q -b in-the-lock-another-version "$B"
+bump 9.9.9
+in_lock "${OWN}-b" 9.9.8
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+LOCK_OTHER="$(g rev-parse HEAD)"
+g checkout -q -b no-lock "$B"
+cargo_toml 9.9.9
+g commit -q -a -m "chore(release): ${OWN} 9.9.9"
+NO_LOCK="$(g rev-parse HEAD)"
 ABSENT=0123456789abcdef0123456789abcdef01234567
 PEER_SHA=89abcdef0123456789abcdef0123456789abcdef
 # nextgcore's ci.yml writes the manifest, so its run_url is a nextgcore run.
@@ -447,8 +499,15 @@ not_only_the_version "$H" "adds a dependency as well as the version"
 not_only_the_version "$I" "adds a dependency and keeps the version"
 not_only_the_version "$K" "changes another version line"
 not_only_the_version "$L" "puts a comment after the version"
+# #820: the same for the lock files.
+not_only_the_version "$LOCK_DEP" "updates a dependency in the lock file"
+not_only_the_version "$LOCK_NEW" "adds a crate to the lock file"
+not_only_the_version "$LOCK_SUM" "changes a checksum in the lock file"
+not_only_the_version "$LOCK_OWN" "bumps a crate with a version of its own in the lock file"
+not_only_the_version "$LOCK_OTHER" "sets another version for a crate in the lock file"
+not_only_the_version "$NO_LOCK" "bumps the version and leaves the lock file stale"
 
-# 58 on. nextgcore #2365: the manifest records the ref each repository's commit came
+# 64 on. nextgcore #2365: the manifest records the ref each repository's commit came
 # from, and this repository's must be main.
 manifest "$B" "$PEER_SHA"
 with_manifest "del(.${OWN}_ref)"
@@ -481,7 +540,7 @@ want_rc 0
 want_export "${OWN}_sha=${B}"
 result "${PEER}_ref is another branch: not this repository's half, its release.yml checks it"
 
-# 62
+# 68
 manifest "$B" "$PEER_SHA"
 run_step "$B" "$ABSENT"
 want_rc 1

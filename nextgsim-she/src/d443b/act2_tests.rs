@@ -295,6 +295,25 @@ fn disabled_reselects_only_for_the_current_eas_472() {
     assert_eq!(l.on_event(&odd), Action::None);
 }
 
+/// An EAS that left jobs unanswered is no candidate for the re-selection that
+/// follows, though its estimate beats the EES's choice; notified again, it is.
+#[test]
+fn an_unanswering_eas_is_no_candidate_until_notified_again_472() {
+    let mut l = Lifecycle::default();
+    l.on_selected(&selected(REGIONAL, 13));
+    l.on_event(&enabled(LOCAL2, Some(9)));
+    l.on_unanswered(LOCAL2);
+    assert_eq!(l.on_selected(&selected("eas-local", 11)), None);
+    assert_eq!(l.current().unwrap().eas_id, "eas-local");
+    assert_eq!(
+        l.on_event(&enabled(LOCAL2, Some(9))),
+        Action::Switch {
+            from: "eas-local".into(),
+            to: LOCAL2.into()
+        }
+    );
+}
+
 // ---- the session -----------------------------------------------------------
 
 /// A UDP job port free on both 127.0.0.1 and ::1, with eas-regional's
@@ -846,5 +865,43 @@ async fn two_unanswered_jobs_reselect_472() {
     assert_eq!(puts(&r), 1, "two misses re-select");
     r.job(3).await;
     assert_eq!(puts(&r), 1, "the count starts again");
+    r.session.close(&r.client, "test").await;
+}
+
+/// A notified EAS that goes away without a DISABLED notification (the EES
+/// never reported it, or the report was lost): two jobs go unanswered, then
+/// jobs fall back to the EES's selection and stay there, although the gone
+/// EAS's advertised estimate (9) beats it (13).
+#[tokio::test]
+async fn a_gone_eas_nobody_reported_is_left_after_two_misses_472() {
+    let r = Rig::with("gone", |c| c.job_timeout_ms = 200).await;
+    r.job(1).await;
+    // eas-local-2, notified at an address where nothing answers.
+    let mut gone = local2_prof(None);
+    gone["endPt"] = json!({"ipv4Addrs": ["192.0.2.1"]});
+    assert_eq!(r.notify(1, gone).await, Some(204));
+    r.until("switched", |s| {
+        s.current().is_some_and(|c| c.eas_id == LOCAL2)
+    })
+    .await;
+    for n in [2, 3] {
+        let out = r.job(n).await;
+        assert!(
+            matches!(&out, eec::Outcome::NoAnswer { eas_id, .. } if eas_id == LOCAL2),
+            "{out:?}"
+        );
+    }
+    for n in [4, 5, 6] {
+        let out = r.job(n).await;
+        assert!(
+            matches!(&out, eec::Outcome::Offloaded { eas_id, .. } if eas_id == REGIONAL),
+            "job {n}: {out:?}"
+        );
+    }
+    let st = r.session.status();
+    assert!(
+        st.contains(" disabled=0 ") && st.contains(" reselects=1 "),
+        "{st}"
+    );
     r.session.close(&r.client, "test").await;
 }
