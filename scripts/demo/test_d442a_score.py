@@ -142,6 +142,10 @@ class Capture:
         # The phase lines are the sums of the epoch lines (C5b2c); a test
         # overrides a field with phase_edit {phase: {field: value}}.
         self.phase_edit = {}
+        # {phase: k}: the phase is left after its first k epochs and entered
+        # again, so it has two phase lines (#809).
+        self.phase_split = {}
+        self.first_edit = {}  # overrides the first of the two, as phase_edit
         # The prediction line per phase: (n, within, floor, verdict).
         self.predictions = {"searching": (0, 0, 0, "UNKNOWN"), "{west}": (24, 24, 19, "PASS"), "{west,east}": (46, 45, 41, "PASS"),
                             "{east}": (20, 20, 15, "PASS")}
@@ -276,20 +280,23 @@ class Capture:
             if self.no_validation:
                 break
             every_line = [ln for ln in epoch_lines if ln["phase"] == phase]
-            mine = [ln for ln in every_line if ln["err_h"] != "-"]
-            v = {"n": len(mine)}
-            v.update({key: sum(1 for ln in mine if ln[key] == "1") for key in ("acc_h", "acc_v", "cov95")})
-            v["no_drone"] = sum(1 for ln in every_line if ln["drone"] == "-")
-            v["no_truth"] = sum(1 for ln in every_line if ln["drone"] != "-" and ln["truth_t"] == "-")
-            v["no_velocity"] = sum(1 for ln in every_line if ln["truth_t"] != "-" and ln["err_h"] == "-")
-            v["floor"] = v["n"] - 4
-            v["verdict"] = ("UNKNOWN" if v["n"] < 30 else
-                            "PASS" if min(v["acc_h"], v["acc_v"], v["cov95"]) >= v["floor"] else "FAIL")
-            v.update(self.phase_edit.get(phase, {}))
-            self.senf.append((T0 + at, E + f"nextgcore_senfd: SENF validation phase={phase} n={v['n']} "
-                              f"acc_h={v['acc_h']}/{v['n']} acc_v={v['acc_v']}/{v['n']} "
-                              f"cov95={v['cov95']}/{v['n']} no_drone={v['no_drone']} no_truth={v['no_truth']} "
-                              f"no_velocity={v['no_velocity']} floor={v['floor']} verdict={v['verdict']}"))
+            k = self.phase_split.get(phase)
+            # (its epochs, ms before the phase's last line)
+            for part, again in [(every_line, 0)] if k is None else [(every_line[:k], 1_000), (every_line[k:], 0)]:
+                mine = [ln for ln in part if ln["err_h"] != "-"]
+                v = {"n": len(mine)}
+                v.update({key: sum(1 for ln in mine if ln[key] == "1") for key in ("acc_h", "acc_v", "cov95")})
+                v["no_drone"] = sum(1 for ln in part if ln["drone"] == "-")
+                v["no_truth"] = sum(1 for ln in part if ln["drone"] != "-" and ln["truth_t"] == "-")
+                v["no_velocity"] = sum(1 for ln in part if ln["truth_t"] != "-" and ln["err_h"] == "-")
+                v["floor"] = max(0, v["n"] - 4)
+                v["verdict"] = ("UNKNOWN" if v["n"] < 30 else
+                                "PASS" if min(v["acc_h"], v["acc_v"], v["cov95"]) >= v["floor"] else "FAIL")
+                v.update((self.first_edit if again else self.phase_edit).get(phase, {}))
+                self.senf.append((T0 + at - again, E + f"nextgcore_senfd: SENF validation phase={phase} n={v['n']} "
+                                  f"acc_h={v['acc_h']}/{v['n']} acc_v={v['acc_v']}/{v['n']} "
+                                  f"cov95={v['cov95']}/{v['n']} no_drone={v['no_drone']} no_truth={v['no_truth']} "
+                                  f"no_velocity={v['no_velocity']} floor={v['floor']} verdict={v['verdict']}"))
             n, w, fl, verdict = self.predictions[phase]
             self.senf.append((T0 + at + 5_700, E + f"nextgcore_senfd: SENF validation-prediction phase={phase} "
                               f"n={n} within={w}/{n} floor={fl} verdict={verdict}"))
@@ -422,6 +429,36 @@ class ScoreTest(unittest.TestCase):
     def test_a_failed_phase_is_named(self):
         self.c.east_bad = "acc"
         self.assertFailsWith("validation {east}: FAIL")
+
+    # nextgsim#809: a phase entered twice has two phase lines (one-of-one on
+    # OpenShift, 2026-12-23: {west,east} n=48, 2 and 3, {east} n=2, 85 and 47).
+    def test_a_phase_entered_twice_scores_on_all_its_lines(self):
+        for k in (2, 38):
+            with self.subTest(first=k):
+                self.c = Capture()
+                self.c.phase_split["{east}"] = k
+                rc, got = self.run_arm("story")
+                self.assertEqual(rc, 0, got)
+
+    def test_a_fail_on_a_phases_first_line_is_seen(self):
+        self.c.phase_split["{west,east}"] = 5
+        self.c.first_edit["{west,east}"] = {"verdict": "FAIL"}
+        self.c.write(self.d)
+        with open(os.path.join(self.d, "senf.log")) as f:
+            self.assertEqual(f.read().count("SENF validation phase={west,east} "), 2)
+        self.c.write = lambda d: None
+        self.assertFailsWith("validation {west,east}: ")
+
+    def test_the_sum_is_over_all_lines_of_a_phase(self):
+        self.c.phase_split["{east}"] = 2
+        self.c.first_edit["{east}"] = {"n": 1}
+        self.assertFailsWith("validation: phase line and epoch lines disagree: {east} says n=40")
+
+    def test_no_assistance_refuses_a_pass_on_any_line(self):
+        self.c.phase_split = {"{west}": 35, "{west,east}": 40, "{east}": 38}
+        for phase in ("{west}", "{west,east}", "{east}", "searching"):
+            self.c.phase_edit[phase] = {"verdict": "UNKNOWN"}
+        self.assertFailsWith("no-assistance: validation passed without truth", arm="no-assistance")
 
     def test_an_identity_in_the_capture_fails(self):
         self.c.sen2.append({"arrivalMs": T0, "endpoint": "setup", "request": {"seneId": "imsi-999700000000001"},
@@ -646,14 +683,14 @@ class ScoreTest(unittest.TestCase):
         self.c.east_axes_scale = 0.61
         rc, got = self.run_arm("overconfident")
         self.assertEqual(rc, 0, got)
-        self.assertEqual(got["facts"]["east_validation"]["verdict"], "PASS")
+        self.assertEqual(got["facts"]["east_validation"][0]["verdict"], "PASS")
         self.assertFalse(got["facts"]["split"])
 
     def test_overconfident_records_a_cov_failure_as_a_fact(self):
         self._east_fail(cov=20)
         rc, got = self.run_arm("overconfident")
         self.assertEqual(rc, 0, got)
-        self.assertEqual(got["facts"]["east_validation"]["verdict"], "FAIL")
+        self.assertEqual(got["facts"]["east_validation"][0]["verdict"], "FAIL")
 
     def test_overconfident_ratio_above_the_bound_fails(self):
         # 0.85 > 0.8: the halved sigmas did not reach senfd's output.

@@ -762,13 +762,15 @@ def check_selection_chain(run, s, oid):
 
 
 def validations(run):
+    """{phase: its phase lines, in order}. senfd writes one each time a phase
+    ends, so a phase entered again has several."""
     out = {}
     for ms, m in every(run.senf, VALIDATION):
-        out[m.group(1)] = {
+        out.setdefault(m.group(1), []).append({
             "t_ms": ms, "n": int(m.group(2)), "acc_h": int(m.group(3)), "acc_v": int(m.group(5)),
             "cov95": int(m.group(7)), "no_drone": int(m.group(9)), "no_truth": int(m.group(10)),
             "no_velocity": int(m.group(11)), "floor": int(m.group(12)), "verdict": m.group(13),
-        }
+        })
     return out
 
 
@@ -789,10 +791,11 @@ def check_phases(run, s, want, control="biased"):
     v = validations(run)
     late = late_dropped(run)
     for phase, expect in want.items():
-        line = v.get(phase)
-        if line is None:
+        if phase not in v:
             s.fail(f"validation {phase}: no SENF validation line")
             continue
+        # A phase entered again: any FAIL counts, else its longest line.
+        line = max(v[phase], key=lambda x: (x["verdict"] == "FAIL", x["n"]))
         if line["n"] < MIN_PHASE_N:
             cause = f"late drops {late}" if late else "too few epochs"
             s.fail(f"validation {phase}: n={line['n']} < {MIN_PHASE_N} ({cause})")
@@ -964,11 +967,12 @@ PHASE_SUM_KEYS = ("n", "acc_h", "acc_v", "cov95", "no_drone", "no_truth", "no_ve
 
 
 def check_phase_sums(run, s, lines):
-    """C5b2c: a phase line is the sum of that phase's epoch lines. n counts
+    """C5b2c: a phase's lines add up to its epoch lines. n counts
     the lines with values and each hit count their 1s; no_drone, no_truth and
     no_velocity count the rest by reason."""
     bad = []
-    for phase, v in validations(run).items():
+    for phase, entries in validations(run).items():
+        v = {k: sum(e[k] for e in entries) for k in PHASE_SUM_KEYS}
         mine = [ln for ln in lines if ln["phase"] == phase]
         vals = [ln for ln in mine if ln["values"]]
         sums = {"n": len(vals)}
@@ -1335,7 +1339,7 @@ def score(arm, d, off_side=None):
         # SEMIMAJOR_RATIO_MAX).
         east = validations(run).get("{east}")
         s.facts["east_validation"] = (None if east is None else
-                                      {k: east[k] for k in ("n", "cov95", "floor", "verdict")})
+                                      [{k: e[k] for k in ("n", "cov95", "floor", "verdict")} for e in east])
         check_false_precision(run, s, arm)
         check_epochs(run, s)
         check_echo(run, s, "east")
@@ -1368,7 +1372,7 @@ def score(arm, d, off_side=None):
     if arm == "no-assistance":
         s.check(not any(a.get("action") == "assistance" for a in run.actions),
                 "no-assistance: the AF sent no truth", "no-assistance: the AF sent assistance")
-        s.check(not any(v["verdict"] == "PASS" for v in validations(run).values()),
+        s.check(not any(e["verdict"] == "PASS" for v in validations(run).values() for e in v),
                 "no-assistance: no validation PASS without truth",
                 "no-assistance: validation passed without truth")
         return finish(s, d, run)
@@ -1423,11 +1427,12 @@ def score(arm, d, off_side=None):
 def write_phases(s, d, v):
     lines = [f"arm {s.facts.get('arm')} seed {s.facts.get('seed')}"]
     for phase in ("{west}", "{west,east}", "{east}"):
-        x = v.get(phase)
-        lines.append(f"phase {phase} " + ("no line" if x is None else
-                     f"n={x['n']} acc_h={x['acc_h']} acc_v={x['acc_v']} cov95={x['cov95']} "
-                     f"no_drone={x['no_drone']} no_truth={x['no_truth']} no_velocity={x['no_velocity']} "
-                     f"floor={x['floor']} verdict={x['verdict']}"))
+        if phase not in v:
+            lines.append(f"phase {phase} no line")
+        for x in v.get(phase, []):
+            lines.append(f"phase {phase} n={x['n']} acc_h={x['acc_h']} acc_v={x['acc_v']} cov95={x['cov95']} "
+                         f"no_drone={x['no_drone']} no_truth={x['no_truth']} no_velocity={x['no_velocity']} "
+                         f"floor={x['floor']} verdict={x['verdict']}")
     for phase, c in sorted(s.facts.get("epochs", {}).items()):
         lines.append(f"epochs {phase} reported={c['reported']} scorer_matched={c['scorer_matched']} "
                      f"senf_matched={c['senf_matched']}")
