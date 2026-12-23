@@ -37,6 +37,7 @@
 - [D441E: MTLF→AnLF model provisioning and retrain](demos/d441e-model-retrain.md)
 - [D442A: a core SenF tracks a drone across two gNB Sensing Entities](demos/d442a-senf-tracking.md)
 - [D443A: the EES picks the edge server on a UPF-measured budget](demos/d443a-edge-budget.md)
+- [D443B: an edge server starts on request, scales out and leaves](demos/d443b-eas-lifecycle.md)
 - [D443F: compute-aware UPF selection with a co-located edge server](demos/d443f-compute-upf.md)
 - [D444A: app adaptation to a network-signalled Session-AMBR](demos/d444a-ambr-adapt.md)
 - [D444C: task-oriented classification vs raw under an emulated AWGN sweep](demos/d444c-task-vs-raw.md)
