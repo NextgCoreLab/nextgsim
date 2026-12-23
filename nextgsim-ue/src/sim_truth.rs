@@ -10,7 +10,8 @@
 //!
 //! `t_ms` is Unix-epoch milliseconds, so a harness can compare it with the
 //! timestamps of `docker compose logs -t` or `kubectl logs --timestamps`. The
-//! coordinates are the heartbeat's whole metres. A line carries no identity of
+//! coordinates are the heartbeat's, in metres to the millimetre (`48.25`; a whole
+//! metre has no decimals). A line carries no identity of
 //! the UE (no SUPI, STI or address): it is the truth a sensing demo scores a
 //! track against, and the sensing side must not learn who the object is.
 //!
@@ -83,12 +84,15 @@ impl SimTruthLog {
         })
     }
 
-    /// Appends one line for the position `(x, y, z)` heartbeats carry at
-    /// `t_ms`. Returns whether the line was written.
-    pub fn record(&mut self, t_ms: u64, x: i32, y: i32, z: i32) -> bool {
+    /// Appends one line for the position `position_m` heartbeats carry at
+    /// `t_ms`, to the millimetre as they carry it. Returns whether the line was
+    /// written.
+    pub fn record(&mut self, t_ms: u64, position_m: [f64; 3]) -> bool {
         let Some(file) = self.file.as_mut() else {
             return false;
         };
+        // `+ 0.0` turns a negative zero into 0.
+        let [x, y, z] = position_m.map(|v| (v * 1000.0).round() / 1000.0 + 0.0);
         let line = format!("{{\"t_ms\":{t_ms},\"x\":{x},\"y\":{y},\"z\":{z}}}\n");
         let len = line.len() as u64;
         if self.written + len > self.cap {
@@ -197,8 +201,8 @@ mod tests {
     fn a_line_carries_unix_ms_and_the_position() {
         let tmp = TempPath::new("line");
         let mut log = SimTruthLog::create(&tmp.0).expect("create");
-        assert!(log.record(1_797_600_000_123, 15, -2, 30));
-        assert!(log.record(1_797_600_001_123, 16, -2, 30));
+        assert!(log.record(1_797_600_000_123, [15.0, -2.0, 30.0]));
+        assert!(log.record(1_797_600_001_123, [16.0, -0.0, 30.250_4]));
         let text = std::fs::read_to_string(&tmp.0).expect("read");
         let lines: Vec<serde_json::Value> = text
             .lines()
@@ -209,7 +213,10 @@ mod tests {
             lines[0],
             serde_json::json!({"t_ms": 1_797_600_000_123_u64, "x": 15, "y": -2, "z": 30})
         );
-        assert_eq!(lines[1]["x"], 16);
+        assert!(
+            text.ends_with("\"x\":16,\"y\":0,\"z\":30.25}\n"),
+            "millimetres, and no decimals on a whole metre: {text}"
+        );
         assert_eq!(log.bytes_written(), text.len() as u64);
     }
 
@@ -229,7 +236,7 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
-        assert!(log.record(1, 0, 0, 0));
+        assert!(log.record(1, [0.0; 3]));
         assert_eq!(
             std::fs::read_to_string(&tmp.0).expect("read"),
             "{\"t_ms\":1,\"x\":0,\"y\":0,\"z\":0}\n",
@@ -345,12 +352,15 @@ mod tests {
         let tmp = TempPath::new("cap");
         let one = "{\"t_ms\":1,\"x\":0,\"y\":0,\"z\":0}\n".len() as u64;
         let mut log = SimTruthLog::create_with_cap(&tmp.0, 2 * one + one / 2).expect("create");
-        assert!(log.record(1, 0, 0, 0));
-        assert!(log.record(1, 0, 0, 0));
+        assert!(log.record(1, [0.0; 3]));
+        assert!(log.record(1, [0.0; 3]));
         assert!(!log.is_stopped());
-        assert!(!log.record(1, 0, 0, 0), "the third line would pass the cap");
+        assert!(
+            !log.record(1, [0.0; 3]),
+            "the third line would pass the cap"
+        );
         assert!(log.is_stopped());
-        assert!(!log.record(1, 0, 0, 0), "stopped for good");
+        assert!(!log.record(1, [0.0; 3]), "stopped for good");
         assert_eq!(std::fs::metadata(&tmp.0).expect("stat").len(), 2 * one);
         assert_eq!(log.bytes_written(), 2 * one);
     }
@@ -361,9 +371,9 @@ mod tests {
         let tmp = TempPath::new("exact");
         let one = "{\"t_ms\":1,\"x\":0,\"y\":0,\"z\":0}\n".len() as u64;
         let mut log = SimTruthLog::create_with_cap(&tmp.0, 2 * one).expect("create");
-        assert!(log.record(1, 0, 0, 0));
-        assert!(log.record(1, 0, 0, 0));
-        assert!(!log.record(1, 0, 0, 0));
+        assert!(log.record(1, [0.0; 3]));
+        assert!(log.record(1, [0.0; 3]));
+        assert!(!log.record(1, [0.0; 3]));
         assert_eq!(std::fs::metadata(&tmp.0).expect("stat").len(), 2 * one);
     }
 

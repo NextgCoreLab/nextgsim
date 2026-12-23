@@ -6,13 +6,13 @@ handles in the tasks' bases): 442a-rls-handles.patch reverts that.
     -- scripts/demo/d442a-check.sh story
 --- a/nextgsim-gnb/src/rls/task.rs
 +++ b/nextgsim-gnb/src/rls/task.rs
-@@ -737,9 +737,8 @@
+@@ -736,9 +736,8 @@
  
          // Send heartbeat acknowledgment
          if let Some(ack) = ack {
 -            // Demo D442A (#469): where and when, not who.
              #[cfg(feature = "demo-d442a-senf-tracking")]
--            self.offer_echo(sti, &heartbeat.sim_pos);
+-            self.offer_echo(sti, heartbeat.position_m());
 +            let _ = Self::offer_echo;
              self.forward_measurement_to_nwdaf(sti, &ack, heartbeat)
                  .await;

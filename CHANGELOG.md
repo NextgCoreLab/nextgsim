@@ -274,6 +274,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   clears it. #745
 
 ### Fixed
+- **The UE's simulated position travels to the millimetre** (NextgCoreLab/nextgcore#2582). An RLS
+  heartbeat carried whole metres, so a moving UE's sensing echoes were up to half a metre off for a
+  second at a time, and `sim_truth_log` with them. The heartbeat now ends in three optional
+  millimetre offsets, sent only when the position is between whole metres: an older gNB ignores them
+  and an older UE sends none. Received levels still come from the whole metres, so measurements and
+  handovers are unchanged. `sim_truth_log` writes decimals (`48.25`); nextgcore's AF probe must be
+  new enough to read them. The gNB's sensing scene takes a target's velocity from the last heartbeat
+  period instead of the last four seconds.
 - nr-ue: when RRC resumes on its own (RAN paging, mt-Access, which T302 does not bar) while T302
   still bars the resume the NAS asked for, the uplink held under the barring now asks for its
   Service Request at once. It used to wait for the next uplink packet: the aborted request's

@@ -82,13 +82,12 @@ impl RlcBearer {
         }
     }
 }
-use nextgsim_common::config::SimPosition;
 use nextgsim_common::OctetString;
 #[cfg(feature = "drb-pdcp")]
 use nextgsim_pdcp::Pdcp;
 use nextgsim_rlc::{RlcAmConfig, RlcEntity, RlcMode, SnSize};
 use nextgsim_rls::{
-    codec, CellSearchEvent, RlsMessage as RlsProtocolMessage, RlsTransport, RrcChannel, SimCoord,
+    codec, CellSearchEvent, RlsMessage as RlsProtocolMessage, RlsTransport, RrcChannel,
     TransportEvent, UeCellSearch,
 };
 use nextgsim_rrc::procedures::{
@@ -1047,17 +1046,14 @@ impl RlsTask {
         // be driven. Carried in every heartbeat.
         // #462: or along `sim_route`, a route through waypoints.
         let pos = self.motion_position(self.started_at.elapsed());
-        self.cell_search
-            .set_position(SimCoord::new(pos.x, pos.y, pos.z));
+        // Between waypoints it goes out to the millimetre: rounded to whole
+        // metres it gave every sensing report of a second the same error, which
+        // a tracker cannot tell from motion (nextgcore#2582).
+        self.cell_search.set_position_m(pos);
         // nextgsim#469: the truth a sensing demo scores against, once per
         // round, whatever the number of cells this round reaches.
         if let Some(log) = self.truth_log.as_mut() {
-            log.record(
-                crate::sim_truth::unix_ms(std::time::SystemTime::now()),
-                pos.x,
-                pos.y,
-                pos.z,
-            );
+            log.record(crate::sim_truth::unix_ms(std::time::SystemTime::now()), pos);
         }
         for (addr, heartbeat) in self.cell_search.create_heartbeats() {
             self.send_rls_message(addr, &RlsProtocolMessage::Heartbeat(heartbeat))
@@ -1070,7 +1066,7 @@ impl RlsTask {
     /// leaves `sim_position`. That line is what the D440A M0 harness orders the
     /// CM-IDLE release against, so a slow run cannot let the UE start moving while
     /// still connected and pass for the wrong reason.
-    fn motion_position(&mut self, elapsed: std::time::Duration) -> SimPosition {
+    fn motion_position(&mut self, elapsed: std::time::Duration) -> [f64; 3] {
         let cfg = &self.task_base.config;
         if !self.motion_started && cfg.sim_motion_started(elapsed) {
             self.motion_started = true;
@@ -1087,7 +1083,7 @@ impl RlsTask {
                 elapsed.as_secs_f64()
             );
         }
-        cfg.sim_position_at(elapsed)
+        cfg.sim_position_m_at(elapsed)
     }
 
     /// A cell stopped answering heartbeats. Losing the serving cell is a radio
@@ -2078,13 +2074,18 @@ mod tests {
         let mut task = RlsTask::from_ue_config(task_base);
         assert_eq!(
             task.motion_position(Duration::from_secs(5)),
-            SimPosition { x: 35, y: 0, z: 0 }
+            [35.0, 0.0, 0.0]
         );
         assert!(!task.motion_started, "not before the delay");
         assert_eq!(
             task.motion_position(Duration::from_secs(7)),
-            SimPosition { x: 35, y: 20, z: 0 },
+            [35.0, 20.0, 0.0],
             "the route, not the start"
+        );
+        assert_eq!(
+            task.motion_position(Duration::from_millis(7_125)),
+            [35.0, 21.25, 0.0],
+            "not rounded to a metre (nextgcore#2582)"
         );
         assert!(task.motion_started);
     }

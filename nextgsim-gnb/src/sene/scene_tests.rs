@@ -58,18 +58,28 @@ fn the_scene_is_moved_on_to_the_report_time() {
     assert_point(&s.at(1_500)[0], (16.0, 0.0, 30.0), Some((1.0, 0.0, 0.0)));
 }
 
-/// Whole-metre Echoes of a 1 m/s target: the velocity spans up to
-/// VELOCITY_WINDOW Echoes, so a rounding step does not make it 0 or 2 m/s.
+/// The velocity is that of the last heartbeat period, so it follows a start and
+/// a stop within one Echo (nextgcore#2582).
 #[test]
-fn the_velocity_spans_the_window() {
+fn the_velocity_follows_a_start_and_a_stop() {
     let mut s = EchoScene::new();
-    for (i, x) in [15.0, 16.0, 16.0, 18.0, 19.0].into_iter().enumerate() {
+    for (i, x) in [15.0, 15.0, 15.0, 17.5].into_iter().enumerate() {
         s.echo(1_000 * i as u64, v(x, 0.0, 30.0));
     }
-    assert_point(&s.at(4_000)[0], (19.0, 0.0, 30.0), Some((1.0, 0.0, 0.0)));
-    // A sixth Echo drops the oldest: (21 - 16) / 4 s.
-    s.echo(5_000, v(21.0, 0.0, 30.0));
-    assert_point(&s.at(5_000)[0], (21.0, 0.0, 30.0), Some((1.25, 0.0, 0.0)));
+    assert_point(&s.at(3_000)[0], (17.5, 0.0, 30.0), Some((2.5, 0.0, 0.0)));
+    s.echo(4_000, v(17.5, 0.0, 30.0));
+    assert_point(&s.at(4_000)[0], (17.5, 0.0, 30.0), Some((0.0, 0.0, 0.0)));
+}
+
+/// Two Echoes a moment apart do not make a velocity while an older one is kept.
+#[test]
+fn echoes_a_moment_apart_do_not_make_a_great_speed() {
+    let mut s = EchoScene::new();
+    s.echo(0, v(0.0, 0.0, 30.0));
+    s.echo(1_000, v(1.0, 0.0, 30.0));
+    s.echo(1_001, v(2.001, 0.0, 30.0));
+    let got = s.at(1_001)[0].velocity.expect("a velocity");
+    assert!(near(got.x, 2.001 / 1.001), "{got:?}, not 1001 m/s");
 }
 
 /// Two targets apart are two sources; each Echo joins the nearer one.
@@ -88,7 +98,7 @@ fn each_echo_joins_the_nearest_source() {
     s.echo(2_000, v(50.0, 0.0, 30.0));
     let at = s.at(2_000);
     assert_point(&at[0], (2.0, 0.0, 30.0), Some((1.0, 0.0, 0.0)));
-    assert_point(&at[1], (50.0, 0.0, 30.0), Some((-5.0, 0.0, 0.0)));
+    assert_point(&at[1], (50.0, 0.0, 30.0), Some((-8.0, 0.0, 0.0)));
 }
 
 /// An Echo farther than MAX_SPEED_MPS could carry a source (plus the slack)
@@ -138,7 +148,7 @@ fn a_same_millisecond_echo_keeps_the_velocity() {
     s.echo(1_000, v(2.5, 0.0, 0.0));
     assert_point(&s.at(1_000)[0], (2.5, 0.0, 0.0), Some((2.0, 0.0, 0.0)));
     s.echo(2_000, v(4.5, 0.0, 0.0));
-    assert_point(&s.at(2_000)[0], (4.5, 0.0, 0.0), Some((2.25, 0.0, 0.0)));
+    assert_point(&s.at(2_000)[0], (4.5, 0.0, 0.0), Some((2.0, 0.0, 0.0)));
 }
 
 /// The scene holds at most MAX_SOURCES; a new source past it replaces the one
