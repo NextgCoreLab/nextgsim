@@ -101,25 +101,26 @@ CORE_SRC=<clean nextgcore> SIM_SRC=<clean nextgsim> \
 flock /tmp/eks-nextg-demo.lock k8s/demo-check.sh d443a-edge-budget measured-budget
 ```
 
-**Compose** (nextgcore's `docker/rust/docker-compose.demo-d443a.yml`, the same topology; nextgcore#2307 or later):
+**Compose** (nextgcore's `docker/rust/docker-compose.demo-d443a.yml`, the same topology; a nextgcore with NextgCoreLab/nextgcore#2571):
 
 ```bash
 NEXTGCORE_DIR=<nextgcore checkout> NEXTGSIM_DIR=<nextgsim checkout> \
 NEXTGCORE_TAG=<core tag> NEXTGSIM_TAG=<sim tag> \
-  scripts/demo/d443a-check.sh main         # netem preflight, the stack, every act
+  scripts/demo/d443a-check.sh main         # preflight, the stack, every act
 NEXTGCORE_DIR=<nextgcore checkout> NEXTGSIM_TAG=<sim tag> \
-  scripts/demo/d443a-check.sh preflight    # the netem preflight only (in the nextgsim-ue image)
+  scripts/demo/d443a-check.sh preflight    # the delay preflight only (in the nextgsim-ue image)
 ```
 
-- **Images:** `nextgcore-rust/<nf>:$NEXTGCORE_TAG` for the 11 NFs (the 6G profile's features, eesd and smfd with `demo-d443a-edge-budget`), `nextgsim-gnb:$NEXTGSIM_TAG`, and `nextgsim-ue:$NEXTGSIM_TAG` from nextgcore's `deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a` (nr-ue and nr-she-eas with `demo-d443a-edge-budget`, nr-cli). The tags default to `latest`.
+- **Images:** `nextgcore-rust/<nf>:$NEXTGCORE_TAG` for the 11 NFs (the 6G profile's features, eesd and smfd with `demo-d443a-edge-budget`), `nextgsim-gnb:$NEXTGSIM_TAG` (nr-gnb with `demo-d443a-edge-budget`), and `nextgsim-ue:$NEXTGSIM_TAG` from nextgcore's `deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a` (nr-ue and nr-she-eas with `demo-d443a-edge-budget`, nr-cli, nr-delay-relay). The tags default to `latest`.
+- **Delays:** `nr-delay-relay`, in userspace, adds half of each delay in each direction, so the round trips are those netem gave, and the host needs no `sch_netem`. Each EAS container runs one for its distance, and `n3-relay` runs one in front of the gNB's N3 for Act 3. An EAS then logs a UE a.b.c.d as 127.b.c.d. `D443_NETEM=required` uses tc netem instead, on a host that has it. The check's last line says which: `delay=relay` or `delay=netem`.
 - **What `main` does, in order:**
   1. It asserts that the stack publishes no port and uses no host networking (`docker compose config`).
-  2. It runs nextgcore's `docker/rust/configs/demo-d443a/netem-preflight.sh` in an eas-local container (`compose run --no-deps`, before the stack is up). The preflight fails by name: "NET_ADMIN missing" or "sch_netem missing".
+  2. It checks, in an eas-local container (`compose run --no-deps`, before the stack is up), that `nr-delay-relay` runs. With `D443_NETEM=required` it runs nextgcore's `docker/rust/configs/demo-d443a/netem-preflight.sh` there, which fails by name: "NET_ADMIN missing" or "sch_netem missing".
   3. It brings the stack up with eas-local on `--load 5`, and waits for the three EAS-REG lines, eesd's first QOS_MON and the EEC.
-  4. It runs Acts 1 to 3 and the load act. Each act is asserted only on lines logged after the act began. Act 2 waits for a QOS_MON that carries the new delay before it sends jobs.
-  5. On any exit, it captures every service's log (all 19) into `$DEMO_ARTEFACTS` (default `/tmp/demo-artefacts`) and tears the stack down (`D443A_KEEP=1` leaves it running). `preflight` tears down what `compose run` created, pass or fail.
+  4. It runs Acts 1 to 3 and the load act. Each act is asserted only on lines logged after the act began. Act 2 waits for a QOS_MON that carries the new delay before it sends jobs. At the end no EAS's relay may have exited, and N3 must have gone through its relay both ways.
+  5. On any exit, it captures every service's log into `$DEMO_ARTEFACTS` (default `/tmp/demo-artefacts`) and tears the stack down (`D443A_KEEP=1` leaves it running). `preflight` tears down what `compose run` created, pass or fail.
 - **Mode:** the check asserts the measured-budget arm only. The compose file also takes `D443A_MODE=static`, but `d443a-check.sh main` then fails at Act 1 (`src=static`): that is its revert check. The check starts eas-local with `EAS_LOCAL_ARGS="--load 5"`, whatever the environment says.
-- **CI:** the `demo-d443a` job (schedule, or dispatch with `only_job=demo-d443a`) runs the same netem preflight on the runner first, before any build. It then builds the images from nextgcore pinned at `532b6a37` (nextgcore#2307's merge) and this repository's HEAD, and runs `d443a-check.sh main`. It has not run yet.
+- **CI:** the `demo-d443a` job (schedule, or dispatch with `only_job=demo-d443a`) builds the images from a pinned nextgcore and this repository's HEAD, and runs `d443a-check.sh main`. It has not run yet.
 
 ## Results
 
@@ -427,7 +428,7 @@ In a third run, Act 2 ran at 29/13/46 (eas-local's N6 at 12 ms), and Act 3 at 23
 ## Honesty labels and limitations
 
 - **Non-normative.** TS 29.508 has no N6 member, so the N6 delay reaches the EES in a TS 29.500 §6.6.3 vendor-specific member, `vendorSpecific-032473` (PEN 32473 is the RFC 5612 documentation PEN). Per spec, the SMF uses N6 delay for PSA reselection or EAS rediscovery (TS 23.501 §5.8.2.23).
-- **Emulated distance.** The distance and slowness are netem only (no prio qdisc, no u32 classifier): on each EAS's veth toward the UPF, and as a root qdisc on the gNB's eth0.
+- **Emulated distance.** On compose the delays are userspace relays by default (see Compose above). The runs on this page used netem only (no prio qdisc, no u32 classifier): on each EAS's veth toward the UPF, and as a root qdisc on the gNB's eth0.
   - Base distances: local 4, regional 6, cloud 40 ms one way.
   - Act 2 sets eas-local's to 20 ms.
   - Act 3 adds 20 ms on all of the gNB's egress: N3 (GTP-U, so the QMP answers) and with it N2 and the radio link to the UE, which Act 3 does not depend on.

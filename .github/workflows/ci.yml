@@ -2962,38 +2962,6 @@ jobs:
             echo "| nextgcore (pinned \`${NEXTGCORE_DEMO_REF}\`) | \`$(git -C nextgcore rev-parse HEAD)\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # nextgsim#580: first, before any build. The acts are netem (each EAS's
-      # emulated distance, Act 2, Act 3); without NET_ADMIN in the containers or
-      # sch_netem on this host the demo cannot run, so it fails here, by name
-      # ("NET_ADMIN missing" / "sch_netem missing"), in the first minute. The
-      # container has the EASes' capabilities (cap_drop ALL, NET_ADMIN), and the
-      # script is nextgcore's own. d443a-check.sh runs it again in eas-local.
-      # The module is loaded first, as nextgcore's netem jobs do; a host without
-      # it still fails below, by name. The named reason is also an annotation,
-      # so the run summary says it.
-      - name: netem preflight (NET_ADMIN, sch_netem)
-        run: |
-          set -euo pipefail
-          script=nextgcore/docker/rust/configs/demo-d443a/netem-preflight.sh
-          [ -f "$script" ] \
-            || { echo "::error::nextgcore ${NEXTGCORE_DEMO_REF} predates #2307: no $script"; exit 1; }
-          sudo modprobe sch_netem || true
-          base="$(sed -nE 's/^FROM (debian:bookworm-slim@sha256:[0-9a-f]+).*/\1/p' nextgcore/docker/rust/Dockerfile.core | head -1)"
-          [ -n "$base" ] || { echo "::error::no pinned debian base in Dockerfile.core"; exit 1; }
-          nextgsim/docker/retry.sh docker pull -q "$base" >/dev/null
-          printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends iproute2 >/dev/null && rm -rf /var/lib/apt/lists/*\n' "$base" \
-            | docker build -q -t d443a-netem-preflight - >/dev/null
-          rc=0
-          out="$(docker run --rm --cap-drop ALL --cap-add NET_ADMIN \
-            -v "$PWD/$script:/netem-preflight.sh:ro" \
-            d443a-netem-preflight sh /netem-preflight.sh ci-runner 2>&1)" || rc=$?
-          printf '%s\n' "$out"
-          if [ "$rc" -ne 0 ]; then
-            why="$(printf '%s\n' "$out" | grep -m1 -oE 'NET_ADMIN missing|sch_netem missing' || true)"
-            echo "::error::netem preflight failed, before any build: ${why:-exit $rc (see the step log)}"
-            exit 1
-          fi
-
       - name: The demo stack publishes no port (docker compose config)
         run: |
           set -euo pipefail
@@ -3028,10 +2996,11 @@ jobs:
               -p nextgcore-nssfd -p nextgcore-bsfd -p nextgcore-eesd ${D443A_CORE_FEATURES}"
           docker run --rm -v "$PWD/nextgsim":/src -w /src -e CARGO_TARGET_DIR=/src/target \
             rust:1-bookworm sh -c "$deps && \
-              cargo build --release --locked -p nextgsim-gnb --bin nr-gnb && \
+              cargo build --release --locked -p nextgsim-gnb --features demo-d443a-edge-budget --bin nr-gnb && \
               cargo build --release --locked -p nextgsim-cli --bin nr-cli && \
               cargo build --release --locked -p nextgsim-ue --features demo-d443a-edge-budget --bin nr-ue && \
-              cargo build --release --locked -p nextgsim-she --features demo-d443a-edge-budget --bin nr-she-eas"
+              cargo build --release --locked -p nextgsim-she --features demo-d443a-edge-budget --bin nr-she-eas && \
+              cargo build --release --locked -p nextgsim-delay-relay --bin nr-delay-relay"
           sudo chown -R "$(id -u):$(id -g)" nextgcore/target nextgsim/target
           # The feature builds, not default ones (build-images.sh's strings).
           has() { grep -aqF "$2" "$1" || { echo "::error::$1 lacks '$2': wrong feature set"; exit 1; }; }
@@ -3040,6 +3009,7 @@ jobs:
           has nextgcore/target/release/nextgcore-smfd '+n6Delays upf='
           has nextgsim/target/release/nr-ue 'no EEC client in this UE'
           has nextgsim/target/release/nr-she-eas 'nr-she-eas runs only with demo'
+          has nextgsim/target/release/nr-gnb 'N3 behind a userspace relay'
 
       - name: Build the 5GC, gNB and UE images (not published)
         run: |
@@ -3056,11 +3026,13 @@ jobs:
           done
           cp nextgsim/target/release/nr-gnb "$ctx/sim/binaries/"
           docker build -f nextgsim/Dockerfile.gnb-local -t nextgsim-gnb:latest "$ctx/sim"
-          cp nextgsim/target/release/nr-ue nextgsim/target/release/nr-cli nextgsim/target/release/nr-she-eas "$ctx/ue/"
+          cp nextgsim/target/release/nr-ue nextgsim/target/release/nr-cli \
+            nextgsim/target/release/nr-she-eas nextgsim/target/release/nr-delay-relay "$ctx/ue/"
           docker build -f nextgcore/deploy/eks/overlays/demo-d443a-edge-budget/Dockerfile.ue-d443a \
             -t nextgsim-ue:latest "$ctx/ue"
 
-      - name: Netem preflight in eas-local, then the stack and every act
+      # The delays are userspace relays (NextgCoreLab/nextgcore#2571): no module, no tc.
+      - name: Relay preflight in eas-local, then the stack and every act
         timeout-minutes: 20
         env:
           NEXTGCORE_DIR: ${{ github.workspace }}/nextgcore

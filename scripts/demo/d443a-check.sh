@@ -2,40 +2,47 @@
 # scripts/demo/d443a-check.sh: demo D443A (nextgsim#471) on nextgcore's compose
 # stack, docker/rust/docker-compose.demo-d443a.yml (nextgsim#580).
 #
-#   NEXTGCORE_DIR=../nextgcore scripts/demo/d443a-check.sh preflight   # netem preflight only
+#   NEXTGCORE_DIR=../nextgcore scripts/demo/d443a-check.sh preflight   # the delay preflight only
 #   NEXTGCORE_DIR=../nextgcore scripts/demo/d443a-check.sh main        # preflight, stack, acts
 #
-# preflight  The demo's acts are netem (each EAS's emulated distance, Act 2,
-#            Act 3), so it cannot run without NET_ADMIN in its containers and
-#            the sch_netem module on the host. This runs nextgcore's
-#            configs/demo-d443a/netem-preflight.sh in an eas-local container
-#            (`compose run --no-deps`: the stack is not started) and fails, by
-#            name, with "NET_ADMIN missing" or "sch_netem missing".
+# The delays (each EAS's emulated distance, Act 2, Act 3) are set by D443_NETEM:
+#   relay      the default: nr-delay-relay, in userspace, half of a delay each way.
+#              Nothing is asked of the host (NextgCoreLab/nextgcore#2571, #795).
+#   required   tc netem, an opt-in for a host that has sch_netem.
+#
+# preflight  In an eas-local container (`compose run --no-deps`: the stack is not
+#            started). relay: the ue image has nr-delay-relay. required: nextgcore's
+#            configs/demo-d443a/netem-preflight.sh, which fails, by name, with
+#            "NET_ADMIN missing" or "sch_netem missing".
 # main       The preflight first, then the stack (no published port: asserted
 #            before `up`), eas-local started with --load 5, and the acts:
 #   start-up  EAS-REG from eas-local, eas-regional and eas-cloud; QOS_MON at eesd
 #             carrying the three N6 delays.
 #   Act 1     10 jobs: EES-SEL src=upf-n3+upf-n6 selected=[eas-local,...]
 #             result=201, and all 10 jobs ok on eas-local.
-#   Act 2     eas-local's netem 4 -> 20 ms: once eesd is notified of it
+#   Act 2     eas-local's distance 4 -> 20 ms: once eesd is notified of it
 #             (two QOS_MON with n6 10.60.0.11 >= 9 ms), 3 jobs: EES-SEL selected=[eas-regional]
 #             result=201 and the jobs ok on eas-regional; meanwhile eas-local
 #             logs no EAS-REG and no EAS-KPI-PATCH (its registration stays
 #             byte-identical). Reverted after.
-#   Act 3     netem 20 ms on the gNB's egress (gnb-netem): 2 jobs: EES-SEL
+#   Act 3     20 ms on the gNB's N3 round trip (n3-relay; required: netem on
+#             the gNB's egress, gnb-netem): 2 jobs: EES-SEL
 #             selected=[] result=404 and the jobs on-device (reason=ees-404).
 #             Reverted after.
 #   load      SIGUSR1 to eas-local (--load 5): EAS-KPI-PATCH svcKpi.avlComp=5
 #             (200), then 2 jobs: EES-SEL selected=[eas-regional] result=201 and
 #             the jobs ok on eas-regional.
+#   delays    relay: no relay exited, and N3 went through its own both ways.
+# The last line names the delay: delay=relay or delay=netem.
 # On any exit, `main` captures every service's log and the UE's kernel state
 # (ue-netstate.log, #650) and tears the stack down; `preflight`, pass or fail,
 # tears down what its `compose run` created.
 #
 # Images: nextgcore-rust/<nf>:$NEXTGCORE_TAG (the 6G profile's features, eesd and
-# smfd with demo-d443a-edge-budget), nextgsim-gnb:$NEXTGSIM_TAG and
-# nextgsim-ue:$NEXTGSIM_TAG (nextgcore's Dockerfile.ue-d443a: nr-ue and
-# nr-she-eas with demo-d443a-edge-budget, nr-cli). Tags default to latest.
+# smfd with demo-d443a-edge-budget), nextgsim-gnb:$NEXTGSIM_TAG (nr-gnb with
+# demo-d443a-edge-budget) and nextgsim-ue:$NEXTGSIM_TAG (nextgcore's
+# Dockerfile.ue-d443a: nr-ue and nr-she-eas with demo-d443a-edge-budget, nr-cli,
+# nr-delay-relay). Tags default to latest.
 #
 # Environment:
 #   NEXTGCORE_DIR   nextgcore checkout (default: ../nextgcore beside this repo)
@@ -43,6 +50,7 @@
 #                   repo; a relative path is taken from the caller's directory)
 #   NEXTGCORE_TAG, NEXTGSIM_TAG
 #                   the image tags (read by the compose file; default latest)
+#   D443_NETEM      relay (default) or required, above
 #   DEMO_ARTEFACTS  where logs are captured (default /tmp/demo-artefacts)
 #   D443A_KEEP=1    leave the stack running afterwards
 # Exit status: 0 when every assertion holds, 1 otherwise (DEMO CHECK FAILED: ...).
@@ -58,6 +66,17 @@ case "$mode" in
     *) demo_fail "usage: $0 preflight|main"; exit 1 ;;
 esac
 
+export D443_NETEM="${D443_NETEM:-relay}"
+case "$D443_NETEM" in
+    relay) delay=relay ;;
+    required)
+        delay=netem
+        # gnb-netem, Act 3's, is in this profile only.
+        export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}netem"
+        ;;
+    *) demo_fail "D443_NETEM=$D443_NETEM: relay or required"; exit 1 ;;
+esac
+
 d="${NEXTGCORE_DIR:-$here/../../../nextgcore}"
 NEXTGCORE_DIR="$(cd "$d" && pwd)" || { demo_fail "NEXTGCORE_DIR=$d is not a directory"; exit 1; }
 # Absolute before the cd below: compose resolves a relative NEXTGSIM_DIR against
@@ -70,14 +89,25 @@ export NEXTGSIM_DIR
 compose_dir="$NEXTGCORE_DIR/docker/rust"
 [ -f "$compose_dir/docker-compose.demo-d443a.yml" ] \
     || { demo_fail "no docker-compose.demo-d443a.yml under $compose_dir"; exit 1; }
-[ -f "$compose_dir/configs/demo-d443a/netem-preflight.sh" ] \
-    || { demo_fail "this nextgcore has no configs/demo-d443a/netem-preflight.sh (nextgcore#2307)"; exit 1; }
+[ -f "$compose_dir/configs/demo-d443a/n3-relay.sh" ] \
+    || { demo_fail "this nextgcore has no configs/demo-d443a/n3-relay.sh (NextgCoreLab/nextgcore#2571)"; exit 1; }
 cd "$compose_dir"
 demo_compose_init docker-compose.demo-d443a.yml
 mkdir -p "$DEMO_ARTEFACTS"
 
 preflight() {
     local out rc=0
+    if [ "$delay" = relay ]; then
+        out="$(demo_compose run --rm --no-deps --entrypoint nr-delay-relay eas-local --help 2>&1)" || rc=$?
+        printf '%s\n' "$out" > "$DEMO_ARTEFACTS/relay-preflight.log"
+        if [ "$rc" -ne 0 ]; then
+            printf '%s\n' "$out" >&2
+            demo_fail "relay preflight: nr-delay-relay does not run in the nextgsim-ue image (exit $rc)"
+            return 1
+        fi
+        demo_info "delay=relay: delay emulated in userspace relay"
+        return 0
+    fi
     out="$(demo_compose run --rm --no-deps --entrypoint sh eas-local \
         /etc/d443a/netem-preflight.sh ci-preflight 2>&1)" || rc=$?
     printf '%s\n' "$out" > "$DEMO_ARTEFACTS/netem-preflight.log"
@@ -156,6 +186,53 @@ act_cmd() {
     shift
     demo_compose "$@" > /dev/null || { demo_fail "$what: docker compose $* failed"; return 1; }
 }
+# Set the relays' delay: MS each way on both routes PATTERN names.
+#                                            WHAT SERVICE CONTROL PATTERN MS
+relay_set() {
+    local out
+    out="$(demo_compose exec -T "$2" nr-delay-relay ctl --control "$3" set "$4" "delay_ms=$5" 2>&1)" \
+        || { demo_fail "$1: nr-delay-relay ctl in $2 failed: $out"; return 1; }
+    printf '%s\n' "$out" >> "$DEMO_ARTEFACTS/relay-ctl.log"
+    [ "$(grep -c '^ok relay route update' <<< "$out")" -eq 2 ] \
+        || { demo_fail "$1: not both routes $4 of $2 took delay_ms=$5: $out"; return 1; }
+}
+# eas-local's distance: MS on the round trip.                         WHAT MS
+eas_local_away() {
+    if [ "$delay" = relay ]; then
+        relay_set "$1" eas-local 127.0.0.1:9479 'eas-local-*' $(($2 / 2))
+    else
+        act_cmd "$1" exec -T eas-local tc qdisc change dev eth0 root netem delay "${2}ms"
+    fi
+}
+# Act 3: 20 ms on the round trip between the gNB and the UPF.     WHAT add|del
+gnb_away() {
+    if [ "$delay" = relay ]; then
+        if [ "$2" = add ]; then relay_set "$1" n3-relay 127.0.0.1:9478 'n3-*' 10
+        else relay_set "$1" n3-relay 127.0.0.1:9478 'n3-*' 0; fi
+    elif [ "$2" = add ]; then
+        act_cmd "$1" exec -T gnb-netem tc qdisc add dev eth0 root netem delay 20ms
+    else
+        act_cmd "$1" exec -T gnb-netem tc qdisc del dev eth0 root
+    fi
+}
+# relay: no relay exited, and N3 went through its relay in both directions.
+relays_held() {
+    local eas leg stats
+    [ "$delay" = relay ] || return 0
+    for eas in eas-local eas-regional eas-cloud; do
+        demo_logs "$eas" "$DEMO_ARTEFACTS/$eas.log"
+        if grep -q 'nr-delay-relay exited' "$DEMO_ARTEFACTS/$eas.log"; then
+            demo_fail "$eas: its nr-delay-relay exited"; return 1
+        fi
+    done
+    stats="$(demo_compose exec -T n3-relay nr-delay-relay ctl --control 127.0.0.1:9478 stats 2>&1)" \
+        || { demo_fail "n3-relay does not answer: $stats"; return 1; }
+    printf '%s\n' "$stats" > "$DEMO_ARTEFACTS/n3-relay-stats.log"
+    for leg in n3-dl n3-ul; do
+        grep -qE "^ok relay stats name=$leg to_target=[1-9]" <<< "$stats" \
+            || { demo_fail "$leg carried no packet: N3 did not go through its relay"; return 1; }
+    done
+}
 # Poll until SERVICE logs N lines (default 1) matching ERE after SINCE, or fail:
 # an act's own lines, not the ones from before it.  SINCE SERVICE ERE SECS [N]
 wait_since() {
@@ -205,7 +282,7 @@ demo_info "Act 1: 10/10 jobs ok on eas-local"
 # Act 2.
 demo_info "Act 2: eas-local 4 -> 20 ms"
 t2="$(now)"
-act_cmd "Act 2: eas-local netem 20 ms" exec -T eas-local tc qdisc change dev eth0 root netem delay 20ms
+eas_local_away "Act 2: eas-local 20 ms away" 20
 # eesd ranks on the median of its last three QOS_MON reports (every 2 s): a new
 # delay counts from the second report that carries it, here and in the acts below.
 wait_since "$t2" ees "QOS_MON rt=[0-9]+ ms n6=\\[$eas_local_re=(9|[1-9][0-9])ms" 60 2
@@ -222,13 +299,13 @@ touched="$(count 'EAS-REG|EAS-KPI-PATCH' "$DEMO_ARTEFACTS/act2-eas-local.log")"
 [ "$touched" -eq 0 ] || { demo_fail "Act 2: eas-local re-registered or patched its KPI ($touched lines)"; exit 1; }
 demo_info "Act 2: eas-regional selected, eas-local's registration untouched"
 t2r="$(now)"
-act_cmd "Act 2 revert: eas-local netem 4 ms" exec -T eas-local tc qdisc change dev eth0 root netem delay 4ms
+eas_local_away "Act 2 revert: eas-local 4 ms away" 4
 wait_since "$t2r" ees "QOS_MON rt=[0-9]+ ms n6=\\[$eas_local_re=[1-5]ms" 60 2
 
 # Act 3.
-demo_info "Act 3: 20 ms on the gNB's egress"
+demo_info "Act 3: 20 ms on the gNB's N3 round trip"
 t3="$(now)"
-act_cmd "Act 3: gNB netem 20 ms" exec -T gnb-netem tc qdisc add dev eth0 root netem delay 20ms
+gnb_away "Act 3: the N3 delay" add
 wait_since "$t3" ees 'QOS_MON rt=(1[5-9]|[2-9][0-9]) ms' 60 2
 run_jobs 2
 wait_job 15
@@ -240,7 +317,7 @@ od="$(count 'JOB job=1[45] on-device fallback reason=ees-404' "$DEMO_ARTEFACTS/a
 [ "$od" -eq 2 ] || { demo_fail "Act 3: $od of 2 jobs on-device"; exit 1; }
 demo_info "Act 3: 404, both jobs on-device"
 t3r="$(now)"
-act_cmd "Act 3 revert: gNB netem off" exec -T gnb-netem tc qdisc del dev eth0 root
+gnb_away "Act 3 revert: the N3 delay off" del
 wait_since "$t3r" ees 'QOS_MON rt=[1-9] ms' 60 2
 
 # Load act.
@@ -257,4 +334,5 @@ grep -E 'EES-SEL .*selected=\[eas-regional\] .*result=201' "$DEMO_ARTEFACTS/load
 ok4="$(count 'JOB job=1[67] eas=eas-regional .*result=ok' "$DEMO_ARTEFACTS/load-ue.log")"
 [ "$ok4" -eq 2 ] || { demo_fail "load: $ok4 of 2 jobs ok on eas-regional"; exit 1; }
 demo_info "load: eas-regional selected after eas-local's KPI patch, 2/2 jobs ok on it"
-demo_info "D443A compose: every act passed"
+relays_held
+demo_info "D443A compose: every act passed (delay=$delay)"
