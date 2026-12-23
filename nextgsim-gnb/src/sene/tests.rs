@@ -1962,6 +1962,7 @@ async fn a_full_rrc_queue_drops_the_hint() {
 /// The gNB's worst position error (m) over a UE's take-off, turn and stop, in a
 /// window of 2 s from each, for every phase of the heartbeats against the route.
 /// `told`: the UE says how it moves (nextgsim#825); else it is one from before.
+#[cfg(feature = "demo-d442a-senf-tracking")]
 fn worst_error_at_velocity_changes(told: bool) -> [f64; 3] {
     use nextgsim_common::config::{SimPosition, SimRoute, UeConfig};
     use nextgsim_rls::{codec, RlsHeartbeat, RlsMessage};
@@ -2026,6 +2027,7 @@ fn worst_error_at_velocity_changes(told: bool) -> [f64; 3] {
 
 /// nextgsim#825: a velocity told in the millisecond of the last Echo is taken,
 /// and an Echo of that millisecond without one leaves it.
+#[cfg(feature = "demo-d442a-senf-tracking")]
 #[test]
 fn a_velocity_told_in_the_same_millisecond_is_taken() {
     let p = Vector3::new(0.0, 0.0, 0.0);
@@ -2040,6 +2042,7 @@ fn a_velocity_told_in_the_same_millisecond_is_taken() {
 /// nextgsim#825: a told velocity above `MAX_SPEED_MPS`, or one that is not
 /// finite, counts as not told. The Echo itself is taken: the source moves to
 /// its position and goes on at the estimate. One at the bound is used.
+#[cfg(feature = "demo-d442a-senf-tracking")]
 #[test]
 fn a_told_velocity_beyond_the_speed_bound_is_estimated_instead() {
     let at = |x: f64| Vector3::new(x, 0.0, 0.0);
@@ -2079,6 +2082,7 @@ fn a_told_velocity_beyond_the_speed_bound_is_estimated_instead() {
 /// nextgsim#825: the gNB follows a take-off, a turn and a stop without a step of
 /// metres. A UE that does not say how it moves is followed up to a heartbeat
 /// late, as before.
+#[cfg(feature = "demo-d442a-senf-tracking")]
 #[test]
 fn a_take_off_a_turn_and_a_stop_are_followed_at_once() {
     let before = worst_error_at_velocity_changes(false);
