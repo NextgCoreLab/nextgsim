@@ -77,7 +77,8 @@ VACUOUS_SLACK = 5
 PERIOD_MS = 1000
 # The most two truth samples may lie apart for the truth between them to be
 # interpolated: senfd's TRUTH_GAP_MS (nextgcore#2536). The truth is one sample
-# per heartbeat round (1 s), and a round may be 0.2 s late.
+# per heartbeat round (1 s), and a round may be 0.2 s late; the UE adds one at
+# each change of velocity (nextgsim#825), so samples may lie closer together.
 TRUTH_GAP_MS = 1200
 # Every GAD axis senfd sends (semiMajor, semiMinor, uncertaintyAltitude) is
 # 1-sigma times sqrt(chi2_3(0.95)), the joint 3-D 95 % scale (C4b2

@@ -9,7 +9,8 @@
 //! A source's velocity is the one its newest Echo carries: a UE with a simulated
 //! motion says how it moves, and sends a motion update when that changes
 //! (nextgsim#825), so a take-off, a turn or a stop is followed at once. For an
-//! Echo without one (an older UE) it is the difference between its newest Echo and the
+//! Echo without one (an older UE), or with one that is not finite or is above
+//! [`MAX_SPEED_MPS`], it is the difference between its newest Echo and the
 //! latest one at least [`MIN_VELOCITY_SPAN_MS`] older, over their time. The RLS
 //! carries millimetres (nextgcore#2582), so one heartbeat period is enough, and
 //! a wider span would only lag a start or a turn; a much narrower one would
@@ -45,7 +46,7 @@ use nextgsim_isac::Vector3;
 use super::wire::Report;
 
 /// The fastest a source may have moved between two Echoes and still be the
-/// same source (m/s).
+/// same source, and the fastest velocity an Echo may tell (m/s).
 pub const MAX_SPEED_MPS: f64 = 50.0;
 
 /// Added to the association gate, for position noise and clock jitter (m).
@@ -198,7 +199,9 @@ impl EchoScene {
     }
 
     /// [`Self::echo_from`] of a target that says it moves at `velocity`
-    /// (nextgsim#825); without one the source's velocity is estimated.
+    /// (nextgsim#825); without one the source's velocity is estimated. A
+    /// velocity that is not finite or is above [`MAX_SPEED_MPS`] counts as not
+    /// told: the scene would move the source out of its own association gate.
     pub fn echo_moving(
         &mut self,
         t_ms: u64,
@@ -209,6 +212,9 @@ impl EchoScene {
         if !(position.x.is_finite() && position.y.is_finite() && position.z.is_finite()) {
             return;
         }
+        // NaN and infinity fail the comparison too.
+        let velocity =
+            velocity.filter(|v| distance(v, &Vector3::new(0.0, 0.0, 0.0)) <= MAX_SPEED_MPS);
         let mut best: Option<(usize, f64)> = None;
         for (i, s) in self.sources.iter().enumerate() {
             if t_ms.saturating_sub(s.t_ms) > STALE_MS {

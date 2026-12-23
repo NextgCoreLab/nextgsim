@@ -122,8 +122,9 @@ sim_route:
     - { x: 85, y: 0, z: 40 }
   speed_mps: 1.5
   start_after_secs: 30
-# The simulated ground truth (#469): one JSON line per heartbeat round, the
-# position that round's heartbeats carry. The baseline arm reads t_c from it.
+# The simulated ground truth (#469): one JSON line per heartbeat round
+# and per change of velocity (#825), the position those heartbeats carry. The
+# baseline arm reads t_c from it.
 sim_truth_log: /tmp/d442s-truth.jsonl
 
 # Default PDU sessions to establish after registration

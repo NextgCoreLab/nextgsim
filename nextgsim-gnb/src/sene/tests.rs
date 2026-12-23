@@ -2037,6 +2037,45 @@ fn a_velocity_told_in_the_same_millisecond_is_taken() {
     assert_eq!(scene.at(1_400)[0].position, Vector3::new(1.0, 0.0, 0.0));
 }
 
+/// nextgsim#825: a told velocity above `MAX_SPEED_MPS`, or one that is not
+/// finite, counts as not told. The Echo itself is taken: the source moves to
+/// its position and goes on at the estimate. One at the bound is used.
+#[test]
+fn a_told_velocity_beyond_the_speed_bound_is_estimated_instead() {
+    let at = |x: f64| Vector3::new(x, 0.0, 0.0);
+    // The scene 400 ms after two Echoes 1 s and 2 m apart, the second telling
+    // `told`: 2 m plus 400 ms at the velocity used.
+    let after = |told: Vector3| {
+        let mut scene = scene::EchoScene::new();
+        scene.echo_moving(1_000, at(0.0), None, None);
+        scene.echo_moving(2_000, at(2.0), Some(told), None);
+        let points = scene.at(2_400);
+        assert_eq!(points.len(), 1, "{told:?}");
+        points[0].position
+    };
+    let bound = scene::MAX_SPEED_MPS;
+    assert_eq!(after(at(bound)), at(2.0 + 0.4 * bound));
+    let estimated = at(2.0 + 0.4 * 2.0);
+    for told in [
+        at(bound + 0.001),
+        at(-bound - 0.001),
+        // Each axis within the bound, the speed above it.
+        Vector3::new(30.0, 30.0, 30.0),
+        // The largest the RLS can carry.
+        at(f64::from(i32::MAX) / 1000.0),
+        at(f64::NAN),
+        at(f64::INFINITY),
+        at(f64::NEG_INFINITY),
+    ] {
+        assert_eq!(after(told), estimated, "{told:?}");
+    }
+
+    // On a source's first Echo there is nothing to estimate from: it stands.
+    let mut scene = scene::EchoScene::new();
+    scene.echo_moving(1_000, at(5.0), Some(at(bound + 1.0)), None);
+    assert_eq!(scene.at(1_400)[0].position, at(5.0));
+}
+
 /// nextgsim#825: the gNB follows a take-off, a turn and a stop without a step of
 /// metres. A UE that does not say how it moves is followed up to a heartbeat
 /// late, as before.
