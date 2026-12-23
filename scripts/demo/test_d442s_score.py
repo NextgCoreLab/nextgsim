@@ -936,8 +936,10 @@ class ScoreTest(unittest.TestCase):
             return r
 
         def lead():
-            r = hint_arm()
-            r.gnb(f"ISAC: SEN2 hint obj={OID} waiting (in_ms=1000)", r.hint_at + 20)
+            # The first PASS HINT, 2.8 s ahead (a live p1 run's), acted on.
+            r = Run("main")
+            for log in (r.senf, r.west, r.amf, r.ue):
+                log[:] = [(ms - 1_700 if ms >= r.hint_at else ms, x) for ms, x in log]
             return r
 
         def validation_gate():
@@ -962,6 +964,13 @@ class ScoreTest(unittest.TestCase):
 
         return {"451-hint-arm": hint_arm, "451-lead": lead, "451-validation-gate": validation_gate,
                 "451-consent": consent}
+
+    def test_the_lead_revert_hands_over_too_early(self):
+        """Early, not late: a late HandoverRequired is the A3's, which any
+        dead hint chain gives."""
+        rc, got = self.score(self.revert_runs()["451-lead"]())
+        self.assertEqual(rc, 1, got)
+        self.assertTrue(any("main: HandoverRequired at t_c-" in x and "outside" in x for x in got["fails"]), got["fails"])
 
     def test_each_revert_expect_is_a_scorer_failure(self):
         runs = self.revert_runs()
