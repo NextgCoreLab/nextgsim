@@ -1978,7 +1978,9 @@ fn worst_error_at_velocity_changes(told: bool) -> [f64; 3] {
         ..Default::default()
     };
     let mut worst = [0.0_f64; 3];
-    for phase in (0..1_000).step_by(50) {
+    // Every 50 ms, and the heartbeat in the update's millisecond (1 ms after the
+    // change), just after it and just before it.
+    for phase in (0..1_000).step_by(50).chain([1, 3, 997]) {
         // When the UE sends: every second, and its motion updates.
         let mut sends: Vec<(u64, bool)> = (0..24).map(|i| (phase + i * 1_000, false)).collect();
         let mut due = ue.next_motion_update(Duration::from_millis(phase), None);
@@ -2020,6 +2022,19 @@ fn worst_error_at_velocity_changes(told: bool) -> [f64; 3] {
         }
     }
     worst
+}
+
+/// nextgsim#825: a velocity told in the millisecond of the last Echo is taken,
+/// and an Echo of that millisecond without one leaves it.
+#[test]
+fn a_velocity_told_in_the_same_millisecond_is_taken() {
+    let p = Vector3::new(0.0, 0.0, 0.0);
+    let mut scene = scene::EchoScene::new();
+    scene.echo_moving(1_000, p, Some(p), None);
+    scene.echo_moving(1_000, p, Some(Vector3::new(2.5, 0.0, 0.0)), None);
+    assert_eq!(scene.at(1_400)[0].position, Vector3::new(1.0, 0.0, 0.0));
+    scene.echo_moving(1_000, p, None, None);
+    assert_eq!(scene.at(1_400)[0].position, Vector3::new(1.0, 0.0, 0.0));
 }
 
 /// nextgsim#825: the gNB follows a take-off, a turn and a stop without a step of

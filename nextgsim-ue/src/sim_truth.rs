@@ -43,6 +43,8 @@ pub struct SimTruthLog {
     file: Option<File>,
     written: u64,
     cap: u64,
+    /// The last line's time and position.
+    last: Option<(u64, [f64; 3])>,
 }
 
 impl SimTruthLog {
@@ -82,18 +84,23 @@ impl SimTruthLog {
             file: Some(file),
             written: 0,
             cap,
+            last: None,
         })
     }
 
     /// Appends one line for the position `position_m` heartbeats carry at
     /// `t_ms`, to the millimetre as they carry it. Returns whether the line was
-    /// written.
+    /// written: a heartbeat round and a motion update can fall in the same
+    /// millisecond (nextgsim#825), and one time has one position, the first.
     pub fn record(&mut self, t_ms: u64, position_m: [f64; 3]) -> bool {
         let Some(file) = self.file.as_mut() else {
             return false;
         };
         // `+ 0.0` turns a negative zero into 0.
-        let [x, y, z] = position_m.map(|v| (v * 1000.0).round() / 1000.0 + 0.0);
+        let at @ [x, y, z] = position_m.map(|v| (v * 1000.0).round() / 1000.0 + 0.0);
+        if self.last.is_some_and(|(t, p)| t == t_ms && p != at) {
+            return false;
+        }
         let line = format!("{{\"t_ms\":{t_ms},\"x\":{x},\"y\":{y},\"z\":{z}}}\n");
         let len = line.len() as u64;
         if self.written + len > self.cap {
@@ -116,6 +123,7 @@ impl SimTruthLog {
             return false;
         }
         self.written += len;
+        self.last = Some((t_ms, at));
         true
     }
 
@@ -196,6 +204,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    /// nextgsim#825: one time never has two positions; the next one is written.
+    #[test]
+    fn a_millisecond_has_one_position() {
+        let path = TempPath::new("same-ms");
+        let mut log = SimTruthLog::create(&path.0).expect("create");
+        assert!(log.record(5, [1.0, 2.0, 3.0]));
+        assert!(!log.record(5, [1.003, 2.0, 3.0]), "another position");
+        assert!(log.record(6, [1.005, 2.0, 3.0]));
+        let text = std::fs::read_to_string(&path.0).expect("read");
+        assert_eq!(
+            text,
+            "{\"t_ms\":5,\"x\":1,\"y\":2,\"z\":3}\n{\"t_ms\":6,\"x\":1.005,\"y\":2,\"z\":3}\n"
+        );
     }
 
     #[test]
