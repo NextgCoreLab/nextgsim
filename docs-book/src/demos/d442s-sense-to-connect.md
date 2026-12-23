@@ -104,10 +104,11 @@ OpenShift, 2026-12-23. Images from nextgcore main `12ba1fa4` and nextgsim main `
 | no-hints | p1 | Passed. No HINT on the wire; A3 handed the UE over |
 | runtime switch (`observe`) | p1 | Passed |
 | truth-offset | p1 | Passed. The HINT said `validation=FAIL` and gnb-west refused it |
+| consent-off | p1 | **Failed**: the drone got two objectIds. The gNB's detections lagged the take-off by up to a second and then jumped, and the tracker started a new track. The consent checks themselves passed. Every arm has the jump, so any of them can fail this way |
 
 Each arm ran once. An earlier senf-restart run on p1 failed, because positions were rounded to a metre before the validation (nextgcore#2582); the run above is with the fix.
 
-**Not claimed:** consent-off, off and the revert arms have no recorded run with these images. The revert patches build, and the scorer's tests show each expected failure on synthetic runs.
+**Not claimed:** off and the revert arms have no recorded run with these images. The revert patches build, and the scorer's tests show each expected failure on synthetic runs.
 
 ## Honesty labels and limitations
 
