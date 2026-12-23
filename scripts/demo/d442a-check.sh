@@ -17,10 +17,10 @@
 #   biased            gnb-east switched to biased at runtime (nr-cli, after both
 #   overconfident     setups, before the UE). biased fails {east} on acc_* and
 #                     {west,east} on cov95 (east's bias fuses into the overlap),
-#                     with still one truth-associated id. overconfident: the
-#                     false precision reaches senfd's output, an {east} ellipse
-#                     at most 0.8 of {west}'s (median semiMajor); its {east}
-#                     cov95 verdict and any track split are recorded, not
+#                     with still one truth-associated id. overconfident
+#                     fails {east} on cov95, and the false precision reaches
+#                     senfd's output, an {east} ellipse at most 0.8 of {west}'s
+#                     (median semiMajor); a track split is recorded, not
 #                     asserted.
 #   runtime-switch    honest, then gnb-east biased 60 s into the flight: east's
 #                     range error is ~0 before and ~+2 m from the next report.

@@ -678,19 +678,23 @@ class ScoreTest(unittest.TestCase):
                 self.assertEqual(rc, 0, got)
                 self.assertEqual(got["facts"]["semimajor_east_over_west"], want)
 
-    def test_overconfident_passes_on_false_precision_without_a_cov_failure(self):
-        # The first live run: {east} cov95 PASSed, the ellipse ratio was 0.61.
-        self.c.east_axes_scale = 0.61
-        rc, got = self.run_arm("overconfident")
-        self.assertEqual(rc, 0, got)
-        self.assertEqual(got["facts"]["east_validation"][0]["verdict"], "PASS")
-        self.assertFalse(got["facts"]["split"])
-
-    def test_overconfident_records_a_cov_failure_as_a_fact(self):
+    def test_overconfident_needs_a_cov_failure_in_east(self):
         self._east_fail(cov=20)
         rc, got = self.run_arm("overconfident")
         self.assertEqual(rc, 0, got)
         self.assertEqual(got["facts"]["east_validation"][0]["verdict"], "FAIL")
+        self.assertFalse(got["facts"]["split"])
+        # The false precision alone, with {east} passing, is a miss: what
+        # validation did until nextgcore#2536.
+        self.c = Capture()
+        self.c.east_axes_scale = 0.61
+        self.assertFailsWith("validation {east}: overconfident control not caught (cov95=41 floor=37 verdict=PASS)",
+                             arm="overconfident")
+
+    def test_overconfident_failing_on_acc_only_fails(self):
+        self._east_fail(cov=20)
+        self.c.phase_edit["{east}"] = {"cov95": 41, "acc_h": 10, "verdict": "FAIL"}
+        self.assertFailsWith("validation {east}: overconfident control not caught (cov95=41", arm="overconfident")
 
     def test_overconfident_ratio_above_the_bound_fails(self):
         # 0.85 > 0.8: the halved sigmas did not reach senfd's output.
@@ -1156,19 +1160,21 @@ class ScoreTest(unittest.TestCase):
         self.c.epoch_drop = set(range(131))
         self.assertFailsWith("validation-epoch: no SENF validation-epoch line")
 
-    def test_one_unpaired_epoch_per_phase_passes_and_two_fail(self):
-        self.c.epoch_edit[10] = {"truth_t": "-", "acc_h": "-", "acc_v": "-", "cov95": "-"}
+    def test_two_unpaired_epochs_per_phase_pass_and_three_fail(self):
+        no_truth = {k: "-" for k in ("truth_t", "err_h", "err_v", "acc_h", "acc_v", "cov95")}
+        for k in (129, 130):  # the run's end: senfd got no truth for them
+            self.c.epoch_edit[k] = dict(no_truth)
         rc, got = self.run_arm()
         self.assertEqual(rc, 0, got)
         self.c = Capture()
-        for k in (10, 11):
-            self.c.epoch_edit[k] = {"truth_t": "-", "acc_h": "-", "acc_v": "-", "cov95": "-"}
-        self.assertFailsWith("validation-epoch: unpaired epochs {west} 2 > 1")
+        for k in (10, 11, 12):
+            self.c.epoch_edit[k] = dict(no_truth)
+        self.assertFailsWith("validation-epoch: unpaired epochs {west} 3 > 2")
 
-    def test_an_epoch_matched_to_another_truth_sample_is_unpaired(self):
-        for k in (60, 61):
-            self.c.epoch_edit[k] = {"truth_t": rfc3339(T0 + k * 1000 - 1000)}
-        self.assertFailsWith("validation-epoch: unpaired epochs {west,east} 2 > 1")
+    def test_a_truth_time_that_is_not_the_epochs_own_fails(self):
+        # A senfd from before nextgcore#2536 names the nearest sample's time.
+        self.c.epoch_edit[60] = {"truth_t": rfc3339(T0 + 60_300)}
+        self.assertFailsWith(f"truth_t at t={T0 + 60_000} obj={OID}: senf {T0 + 60_300}, not the epoch's own time")
 
     def test_a_phase_line_that_is_not_the_sum_of_its_epoch_lines_fails(self):
         self.c.phase_edit["{west}"] = {"n": 39, "acc_h": 39}
@@ -1265,61 +1271,59 @@ class ScoreTest(unittest.TestCase):
 
     # ---- the truth rule and the alignment (the C5b2c golden rows) -------------
 
-    def test_truth_is_the_nearest_sample_within_600_ms_never_interpolated(self):
-        tr = [(1000, 0.0, 0.0, 0.0), (2300, 13.0, 0.0, 0.0)]
-        self.assertEqual(s.truth_sample(tr, 1600), (1000, (0.0, 0.0, 0.0)))
-        self.assertIsNone(s.truth_sample(tr, 1601))  # 601 from 1000, 699 from 2300
-        self.assertEqual(s.truth_sample(tr, 1700), (2300, (13.0, 0.0, 0.0)))  # 600 from 2300
-        self.assertIsNone(s.truth_sample(tr, 1699))
-        self.assertIsNone(s.truth_sample(tr, 1650))  # the 1.3 s gap's middle: 650 from each
-        self.assertEqual(s.truth_sample(tr, 400), (1000, (0.0, 0.0, 0.0)))
-        self.assertIsNone(s.truth_sample(tr, 399))
-        self.assertEqual(s.truth_sample(tr, 2900), (2300, (13.0, 0.0, 0.0)))
-        self.assertIsNone(s.truth_sample(tr, 2901))
-        tie = [(1000, 1.0, 0.0, 0.0), (2000, 2.0, 0.0, 0.0)]
-        self.assertEqual(s.truth_sample(tie, 1500)[0], 1000)
+    def test_truth_is_on_the_line_between_the_samples_around_it(self):
+        tr = [(1000, 0.0, -2.0, 30.0), (2000, 1.0, 2.0, 30.0), (3200, 2.2, 2.0, 30.0), (4401, 9.0, 9.0, 9.0)]
+        self.assertEqual(s.truth_at(tr, 1000), (0.0, -2.0, 30.0))  # a sample's own
+        self.assertEqual(s.truth_at(tr, 2000), (1.0, 2.0, 30.0))
+        self.assertEqual(s.truth_at(tr, 1250), (0.25, -1.0, 30.0))
+        self.assertIsNotNone(s.truth_at(tr, 2600))  # a 1.2 s gap
+        self.assertIsNone(s.truth_at(tr, 3201))  # a 1.201 s gap
+        self.assertEqual(s.truth_at(tr, 4401), (9.0, 9.0, 9.0))
+        self.assertIsNone(s.truth_at(tr, 999))  # never extrapolated
+        self.assertIsNone(s.truth_at(tr, 4402))
+        self.assertIsNone(s.truth_at([], 1000))
 
+    # senfd's alignment.rs has the same rows (the_golden_rows_g1_to_g8_2536).
     GOLDEN = {
-        # row: (overrides, dt_ms, T, err_h, err_v, (a', b', h'), q, acc_h, acc_v, cov95)
-        "G1": ({}, 0, (10.6, 20.3, 30.4), 0.6708203932499369, 0.4, (2, 1, 3), 0.18, True, True, True),
-        "G2": ({}, 500, (11.25, 20, 30), 0, 0, (2.2, 1.2, 3.2), 0, True, True, True),
-        "G3": ({}, -600, (8.5, 20.5, 30.2), 0.5, 0.2, (2.24, 1.24, 3.24), 0.16259105098855361, True, True, True),
-        "G4": ({"v_speed": 3.6, "v_dir": "DOWNWARD"}, 400, (11, 20, 29.6), 0, 0, (2.16, 1.16, 3.16), 0,
-               True, True, True),
-        "G5": ({"theta": 0}, 250, (10.625, 22.099, 30), 2.099, 0, (2.1, 1.1, 3.1), 0.9990478458049888,
-               False, True, True),
-        "G6": ({"theta": 0}, 250, (10.625, 22.101, 30), 2.101, 0, (2.1, 1.1, 3.1), 1.0009526077097497,
-               False, True, False),
-        "G7": ({"theta": 0}, 250, (10.625, 20, 33.101), 0, 3.101, (2.1, 1.1, 3.1), 0, True, False, False),
-        "G8": ({"bearing": 45}, 600, (11.068039068986494, 21.053229579492744, 30), 0.010471954245671721, 0,
-               (2.24, 1.24, 3.24), 4.676044294899228e-05, True, True, True),
+        # row: (theta, truth, err_h, err_v, q, acc_h, acc_v, cov95); the
+        # object is at (10, 20, 30) with a 2, b 1, h 3.
+        "G1": (90, (10.6, 20.3, 30.4), 0.6708203932499369, 0.4, 0.18 + 0.16 / 9, True, True, True),
+        "G2": (90, (11.999, 20, 30), 1.999, 0, 0.99900025, False, True, True),
+        "G3": (90, (12.001, 20, 30), 2.001, 0, 1.00100025, False, True, False),
+        "G4": (0, (11.5, 20, 30), 1.5, 0, 2.25, False, True, False),
+        "G5": (90, (10, 20, 32.999), 0, 2.999, (2.999 / 3) ** 2, True, False, True),
+        "G6": (90, (11.6, 20, 32.1), 1.6, 2.1, 1.13, False, False, False),
+        "G7": (90, (11.2, 20, 32.1), 1.2, 2.1, 0.85, False, False, True),
+        "G8": (45, (11.4, 21.4, 30), 1.979898987322333, 0, 0.98, False, True, True),
     }
 
-    def _golden_object(self, over):
-        kw = {"a": 2.0, "b": 1.0, "theta": 90, "h": 3.0, "h_speed": 9.0, "bearing": 90, "v_speed": 0.0,
-              "v_dir": "UPWARD", "s_mps": 0.4}
-        kw.update(over)
+    def _golden_object(self, theta=90, **over):
+        kw = dict({"a": 2.0, "b": 1.0, "theta": theta, "h": 3.0, "h_speed": 9.0, "bearing": 90, "s_mps": 0.4}, **over)
         return s.decode_object(wire_object("1", (10.0, 20.0, 30.0), T0, **kw))
 
     def test_the_golden_rows_g1_to_g8(self):
-        for row, (over, dtm, truth, eh, ev, grown, q, ah, av, cov) in self.GOLDEN.items():
+        for row, (theta, truth, eh, ev, q, ah, av, cov) in self.GOLDEN.items():
             with self.subTest(row=row):
-                obj = self._golden_object(over)
+                obj = self._golden_object(theta)
                 # The ENU round trip through the GAD wire form is exact to ~1e-9 m;
                 # the rule itself is checked on the exact position.
                 self.assertLess(s.dist(obj["p"], (10.0, 20.0, 30.0)), 1e-6)
                 obj["p"] = (10.0, 20.0, 30.0)
-                got = s.align_check(obj, T0 + dtm, truth)
+                got = s.align_check(obj, truth)
                 self.assertAlmostEqual(got["err_h"], eh, delta=1e-9)
                 self.assertAlmostEqual(got["err_v"], ev, delta=1e-9)
                 self.assertAlmostEqual(got["q"], q, delta=1e-9)
-                for k, want in zip(("a", "b", "h"), grown):
-                    self.assertAlmostEqual(got[k], want, delta=1e-9)
                 self.assertEqual((got["acc_h"], got["acc_v"], got["cov95"]), (ah, av, cov))
 
+    def test_the_velocity_and_its_accuracy_do_not_move_the_verdict(self):
+        # Until nextgcore#2536 the estimate moved along its velocity and the
+        # ellipse grew by velocityAccuracyMps x |dt|.
+        obj = self._golden_object(h_speed=90.0, s_mps=50.0)
+        self.assertFalse(s.align_check(obj, (12.001, 20, 30))["cov95"])
+
     def test_the_geodetic_golden_row_g9(self):
-        # C5b2c's G9 (specs/evidence-469-c5b2c/golden_g9.py): a wire object
-        # about the demo's origin, decoded from its own lat/lon/alt.
+        # senfd's G9: a wire object about the demo's origin, decoded from its
+        # own lat/lon/alt.
         o = wire_object("1", (0.0, 0.0, 0.0), T0, a=1.8, b=0.9, theta=80, h=2.5, h_speed=3.6, bearing=90,
                         v_speed=0.72, v_dir="DOWNWARD", s_mps=0.3)
         o["location"]["point"] = {"lat": 37.56646305866772, "lon": 126.97839842700748}
@@ -1327,9 +1331,9 @@ class ScoreTest(unittest.TestCase):
         obj = s.decode_object(o)
         for got, want in zip(obj["p"], (35.2, -4.1, 30.0)):
             self.assertAlmostEqual(got, want, delta=2e-9)
-        got = s.align_check(obj, T0 + 600, (36.0, -3.9, 29.5))
-        self.assertAlmostEqual(got["err_h"], 0.28284271415025114, delta=1e-9)
-        self.assertAlmostEqual(got["err_v"], 0.3799999994969987, delta=1e-9)
+        got = s.align_check(obj, (35.4, -4.0, 29.5))
+        self.assertAlmostEqual(got["err_h"], 0.2236067994062, delta=1e-9)
+        self.assertAlmostEqual(got["err_v"], 0.499999999497, delta=1e-9)
         self.assertEqual((got["acc_h"], got["acc_v"], got["cov95"]), (True, True, True))
         # The test's own inverse lands on the same point.
         lat, lon, alt = enu_to_geo((35.2, -4.1, 30.0))
@@ -1337,23 +1341,13 @@ class ScoreTest(unittest.TestCase):
         self.assertAlmostEqual(lon, 126.97839842700748, delta=1e-12)
         self.assertAlmostEqual(alt, 30.000098331831396, delta=1e-6)
 
-    def test_g2_without_the_alignment_is_out(self):
-        obj = self._golden_object({})
-        obj["p"] = (10.0, 20.0, 30.0)
-        got = s.align_check(obj, T0, (11.25, 20, 30))
-        self.assertAlmostEqual(got["err_h"], 1.25, delta=1e-9)
-        self.assertFalse(got["acc_h"])
-
     def test_the_wire_decode(self):
-        obj = self._golden_object({"bearing": 45, "v_speed": 7.2, "v_dir": "DOWNWARD"})
+        obj = self._golden_object()
         self.assertEqual(obj["t"], T0)
-        self.assertAlmostEqual(obj["v"][0], 2.5 * math.sin(math.radians(45)), delta=1e-12)
-        self.assertAlmostEqual(obj["v"][1], 2.5 * math.cos(math.radians(45)), delta=1e-12)
-        self.assertAlmostEqual(obj["v"][2], -2.0, delta=1e-12)
-        self.assertEqual((obj["a"], obj["b"], obj["h"], obj["s"]), (2.0, 1.0, 3.0, 0.4))
+        self.assertEqual((obj["a"], obj["b"], obj["h"], obj["has_v"]), (2.0, 1.0, 3.0, True))
         self.assertAlmostEqual(obj["theta"], math.radians(90), delta=1e-12)
-        no_v = s.decode_object(wire_object("1", (0.0, 0.0, 0.0), T0, h_speed=None))
-        self.assertEqual(no_v["v"], (0.0, 0.0, 0.0))
+        self.assertFalse(self._golden_object(h_speed=None)["has_v"])
+        self.assertIsNone(self._golden_object(h_speed="fast"))
         self.assertIsNone(s.decode_object({"objectId": "1", "positionEnuM": {"e": 0, "n": 0, "u": 0}}))
         bad = wire_object("1", (0.0, 0.0, 0.0), T0)
         bad["timestampOfLocationEstimate"] = "yesterday"

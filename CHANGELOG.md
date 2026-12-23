@@ -204,6 +204,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - `SbiClient::post_json_within` (#472 P3b): a POST with its own attempt timeout, still sent once.
 
 ### Changed
+- D442A's scorer follows senfd's new per-epoch rule (nextgcore#2536): the truth is interpolated at
+  the report's own time (samples at most 1.2 s apart, never extrapolated), the estimate is no
+  longer moved along its velocity, and `cov95` is the reported 95 % ellipsoid without widening.
+  The `overconfident` arm now requires {east} to fail `cov95`; two epochs per phase, not one, may
+  have truth on one side only, since the last two of a run can be newer than the last truth the AF
+  posted. It needs a senfd with that rule: an older one fails on `truth_t`.
 - The gNB's agent-demo audit, which `nr-cli <gnb> agent-audit [--json]` shows, now keeps its newest
   1024 entries. Past that the oldest are dropped, and `seq` keeps counting, so a dropped range shows
   as a gap; the `[demo:<key>] audit #N` log lines still record every step. Before, it grew without
