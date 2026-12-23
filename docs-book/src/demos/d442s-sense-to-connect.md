@@ -93,12 +93,21 @@ k8s/demo-check.sh d442s-sense-to-connect off
 
 ## Results
 
-| Arm | Path | Where | Result |
-|---|---|---|---|
-| senf-restart | p2 | OpenShift, 2026-12-23 | Passed. The second senfd life's HINT was `validation=PASS n=28`; one hinted handover, `HandoverRequired` 388 ms before t_c, 20 of 20 pings |
-| senf-restart | p1 | OpenShift, 2026-12-23 | **Failed.** The verdict turned FAIL (n = 28) at the last HINTs, so gnb-west refused them and A3 handed the UE over. Cause: positions were rounded to a metre before the validation (nextgcore#2582). Not rerun since the fix |
+OpenShift, 2026-12-23. Images from nextgcore main `12ba1fa4` and nextgsim main `d0ac5995` plus the then open PRs nextgcore #2592, #2593, #2594 and nextgsim #817, #818, #819.
 
-Full evidence is kept only for `senf-restart`. The other Kubernetes arms ran on 2026-12-22 and were recorded as passed, but their raw logs were not kept, so they are not claimed here. No revert arm has run on a live stack yet: the patches build, and the scorer's tests show each expected failure on synthetic runs.
+| Arm | Path | Result |
+|---|---|---|
+| main | p1 | Passed. One hinted handover, `HandoverRequired` 493 ms before t_c, 20 of 20 pings |
+| main | p2 | Passed. One hinted handover, `HandoverRequired` 85 ms after t_c, 20 of 20 pings |
+| senf-restart | p1 | Passed. The second senfd life's HINT had `n=30`; 20 of 20 pings |
+| senf-restart | p2 | Passed. The second senfd life's HINT had `n=28`; 20 of 20 pings |
+| no-hints | p1 | Passed. No HINT on the wire; A3 handed the UE over |
+| runtime switch (`observe`) | p1 | Passed |
+| truth-offset | p1 | Passed. The HINT said `validation=FAIL` and gnb-west refused it |
+
+Each arm ran once. An earlier senf-restart run on p1 failed, because positions were rounded to a metre before the validation (nextgcore#2582); the run above is with the fix.
+
+**Not claimed:** consent-off, off and the revert arms have no recorded run with these images. The revert patches build, and the scorer's tests show each expected failure on synthetic runs.
 
 ## Honesty labels and limitations
 
