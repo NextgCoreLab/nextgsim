@@ -3,9 +3,17 @@
 # so the kernel sends no packet of its own as uesimtun0 comes up (a 48-byte
 # IPv6 packet that some runs sent and some did not). The harness's uplink burst
 # is then the only user-plane data, and the one thing that fires lb-1.
+# The gNBs log at debug: the check reads the burst in their per-packet uplink
+# line, and the base file runs them at info (#813).
 # Nothing else changes; it publishes nothing (the check asserts the merged
 # model has no published port).
 services:
+  gnb-west:
+    environment:
+      RUST_LOG: info,nextgsim_gnb=debug
+  gnb-east:
+    environment:
+      RUST_LOG: info,nextgsim_gnb=debug
   ue:
     sysctls:
       net.ipv6.conf.all.disable_ipv6: 1
