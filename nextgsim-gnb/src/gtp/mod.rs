@@ -21,4 +21,5 @@
 
 mod task;
 
+pub use nextgsim_gtp::tunnel::GTP_U_PORT;
 pub use task::GtpTask;

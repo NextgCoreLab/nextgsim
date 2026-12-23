@@ -78,6 +78,10 @@ impl GnbApp {
         // required; an unusable config fails here.
         nextgsim_gnb::demo::d442s_startup(&config)
             .with_context(|| format!("Invalid D442S configuration in {config_path}"))?;
+        // Demo D443A (#795): with the demo active, N3 runs behind a userspace
+        // relay and needs the n3_relay block; an unusable one fails here.
+        nextgsim_gnb::demo::d443a_startup(&config)
+            .with_context(|| format!("Invalid D443A configuration in {config_path}"))?;
         // Demo D446B (#484): with the demo active, both agents need an MBR above
         // zero and the policy_authorization block must name a usable PCF.
         nextgsim_gnb::demo::d446b_startup(&config)

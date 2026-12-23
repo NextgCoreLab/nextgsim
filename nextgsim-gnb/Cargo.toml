@@ -107,6 +107,14 @@ demo-d440c-nwdaf-paging = ["6g"]
 # `isac_enabled` and a `sen2` block.
 demo-d442a-senf-tracking = ["6g", "sbi-client"]
 
+# Demo D443A (nextgsim#471, convention #458) on the gNB: N3 runs behind an
+# nr-delay-relay in the same network namespace (nextgsim#795), which emulates the
+# N3 delay of its Act 3 without tc. The gNB binds `n3_relay.bind_ip` and sends its
+# uplink to `n3_relay.uplink`; what it announces over NGAP does not change. Off by
+# default; inert unless the config's `demo:` block also enables
+# `d443a-edge-budget`, which then needs the `n3_relay` block.
+demo-d443a-edge-budget = []
+
 # Demo D442S (nextgsim#451 S2, convention #458): sense-to-connect. senfd's SEN2
 # HINT for a tracked object hands over the UE the gNB links it to: each Echo
 # also carries the gNB-internal id of the UE heard (never sent), the SEN2
@@ -195,6 +203,9 @@ serde_json.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
+# The relay demo D443A puts N3 behind (nextgsim#795), run in process. A path
+# only: it is never published.
+nextgsim-delay-relay = { path = "../nextgsim-delay-relay" }
 # A fake h2c amfd for the NKEF SBA tests (nextgsim#488); already in the lock
 # through nextgsim-sbi-client.
 h2 = "0.4"

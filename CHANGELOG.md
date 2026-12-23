@@ -12,6 +12,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- Demo D443A on the gNB (#795, feature `demo-d443a-edge-budget`): with the demo enabled, the new
+  `n3_relay` block puts N3 behind an `nr-delay-relay` in the gNB's network namespace, so Act 3's N3
+  delay needs no `tc netem`. The gNB binds a loopback address and sends its uplink to the relay; the
+  addresses and TEIDs it announces over NGAP do not change, and the QoS monitoring round trip shows
+  the delay of both directions. Without the feature or the demo, the block is ignored.
 - `nr-delay-relay` (new crate `nextgsim-delay-relay`, #472 P4): a userspace UDP/TCP relay that adds
   a fixed delay plus uniform jitter to each direction of a route, for the edge demos where `tc
   netem` is not available (`D443_NETEM=relay`; no capabilities, no node changes). It keeps every
