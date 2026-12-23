@@ -31,19 +31,17 @@ the revert arms' --expect texts key on.
 e965b277): an objectId is associated with truth when the truth lies inside its
 position gate, d2 <= 25, in at least M = 10 S-P report epochs. The drone,
 $OID, is the associated objectId with the most matched epochs (ties: the
-lower id). Every other objectId is a ghost: counted, never failed. A truth
-sample is matched as senfd matches it: the nearest within 600 ms, the earlier
-on a tie, never interpolated.
+lower id). Every other objectId is a ghost: counted, never failed. The truth
+at a time is senfd's (nextgcore#2536): on the line between the samples around
+it, when they are at most 1.2 s apart, never extrapolated.
 
-**The per-epoch check** reproduces senfd's own (nextgcore C5b2c,
-2026-12-18): each S-P object is decoded from its wire form (a GAD location
-about ORIGIN, timestampOfLocationEstimate, the velocity and
-velocityAccuracyMps), moved along its velocity to the truth sample's time,
-its ellipse and altitude uncertainty grown by velocityAccuracyMps x |dt|,
-and judged for acc_h, acc_v and cov95. On every epoch senfd and the scorer
-both matched to one truth sample, the three verdicts must equal senfd's
-`SENF validation-epoch` line; per phase, at most one epoch may be matched by
-one side only. Each phase line's n and hits must be the sums of its epoch
+**The per-epoch check** reproduces senfd's own (nextgcore C5b2c, as
+nextgcore#2536 changed it): each S-P object is decoded from its wire form (a
+GAD location about ORIGIN, timestampOfLocationEstimate) and compared with the
+truth at that very time, for acc_h, acc_v and cov95 (inside the 95 %
+ellipsoid). On every epoch both senfd and the scorer have truth for, the three
+verdicts must equal senfd's `SENF validation-epoch` line; per phase, at most
+two epochs may have truth on one side only. Each phase line's n and hits must be the sums of its epoch
 lines.
 
 **senfd's strings.** The selection line is C5b2a's (NextgCoreLab/
@@ -77,12 +75,10 @@ MIN_PHASE_N = 30
 VACUOUS_SLACK = 5
 # The S-P period the AF subscribes with (C7: --period-ms 1000).
 PERIOD_MS = 1000
-# A truth sample is matched to an epoch when it is the nearest within this,
-# the earlier on a tie, never interpolated: senfd's rule
-# (2026-12-18; nextgcore C5b2c, specs/senfd-validation-469-c5.md "DECIDED
-# (final)"). The truth is one sample per heartbeat round (1 s), so 600 ms
-# covers a late round of up to 1.2 s.
-TRUTH_MATCH_MS = 600
+# The most two truth samples may lie apart for the truth between them to be
+# interpolated: senfd's TRUTH_GAP_MS (nextgcore#2536). The truth is one sample
+# per heartbeat round (1 s), and a round may be 0.2 s late.
+TRUTH_GAP_MS = 1200
 # Every GAD axis senfd sends (semiMajor, semiMinor, uncertaintyAltitude) is
 # 1-sigma times sqrt(chi2_3(0.95)), the joint 3-D 95 % scale (C4b2
 # after nextgcore #2499); 1-sigma = axis / this.
@@ -90,10 +86,11 @@ GAD_AXIS_SCALE = 2.7955
 # The accuracy thresholds of the per-epoch check (C5b2c; plan §7.13).
 ACC_H_M = 1.0
 ACC_V_M = 1.0
-# Per phase, epochs that only one of senfd and the scorer matched to truth (or
-# matched to different samples): AF truth posts can drop.
-EPOCH_UNPAIRED_SLACK = 1
-KMH_PER_MPS = 3.6
+# Per phase, epochs that only one of senfd and the scorer has truth for. The AF
+# posts truth once a second, so when the run ends the last two S-P epochs can be
+# newer than the last truth senfd got (6 of 16 OpenShift runs of 2026-12-23);
+# one lost post also costs two.
+EPOCH_UNPAIRED_SLACK = 2
 # Where each gNB stands, its sim_position (config/demo-d442a/); the staged
 # copy in DIR/config overrides these when present.
 SENES = {"west": (0.0, 22.0, 10.0), "east": (120.0, -22.0, 10.0)}
@@ -108,13 +105,11 @@ SIM_AXIS = re.compile(r"^[ \t]*([xyz])[ \t]*:[ \t]*(-?\d+(?:\.\d+)?)[ \t]*(?:#.*
 ECHO_NEAR_M = 5.0
 # The demo's bias (S2b `biased`: +2 m on every range).
 BIAS_M = 2.0
-# The overconfident signature (#469; operator decision 2026-12-22): the
-# demo no longer claims that validation catches overconfidence, only that the
-# false precision reaches senfd's output. gnb-east reports every sigma halved,
-# so the drone's {east} ellipse is smaller than its {west} one: the median
-# semiMajor ratio was 0.61 in the first live run (story 0.99, biased 0.96).
-# Live validation's widened wire-form check still passed {east} cov95 there,
-# as it does in about 3 of 4 replays (NextgCoreLab/nextgcore#2536).
+# The overconfident signature (#469): gnb-east reports every sigma halved, so
+# the drone's {east} ellipse is smaller than its {west} one (the median
+# semiMajor ratio was 0.61 in the first live run; story 0.99, biased 0.96), and
+# {east} fails cov95. Before nextgcore#2536 validation widened the ellipse by
+# the truth's time offset and passed that phase in about 3 of 4 replays.
 SEMIMAJOR_RATIO_MAX = 0.8
 # senf.tracking.origin (C7's areas, nextgsim#469 C4b): the ENU frame's origin.
 ORIGIN = (37.5665, 126.9780, 0.0)
@@ -139,10 +134,10 @@ VALIDATION = re.compile(
     r"verdict=(PASS|FAIL|UNKNOWN)"
 )
 # C5b2c: one line per S-P Notify, INFO while the demo is active, written when
-# the epoch settles (the AF's truth reaches t + 600 ms, or 10 s stale).
+# the epoch settles (the AF's truth reaches t, or 10 s stale).
 # drone=- (no_drone): every value after it is `-`; drone=<id> truth_t=-
 # (no_truth); a truth_t with err_h=- (no_velocity: the object came without a
-# velocity member, never taken as still). err_* are 3 dp for reading only;
+# velocity member). truth_t is the epoch's own time. err_* are 3 dp for reading only;
 # the 0/1 verdicts are what is compared.
 VALIDATION_EPOCH = re.compile(
     r"SENF validation-epoch sub=(\S+) phase=" + STATE + r" t=(\S+) drone=(\S+) truth_t=(\S+) "
@@ -151,10 +146,9 @@ VALIDATION_EPOCH = re.compile(
 # C4b3 (#2509): exactly one at senfd's start-up in a tracking arm.
 TRACKING_MODE = re.compile(r"Tracking: mode (PerSene|Hold|OneOfOne) \(a demo arm, not the story\)")
 # C5b2c (final grammar, 2026-12-19): one line per phase segment, verdict last,
-# once the phase's predictions have settled (>= 5.6 s after its phase line).
+# once the phase's predictions have settled (>= 5 s after its phase line).
 # It counts the drone's predictedLocations made at >= 0.5 m/s, each scored
-# against the truth nearest t + 5 s after the same velocity shift (3-D error
-# <= 3 m); UNKNOWN below n = 30. The scorer reads the verdicts and does not
+# against the truth at t + 5 s (3-D error <= 3 m); UNKNOWN below n = 30. The scorer reads the verdicts and does not
 # re-score them.
 PREDICTION = re.compile(
     r"SENF validation-prediction phase=" + STATE + r" n=(\d+) within=(\d+)/(\d+) floor=(\d+) "
@@ -253,12 +247,11 @@ def read_truth(path):
     return pts
 
 
-def truth_sample(truth, t_ms):
-    """The truth sample matched to t_ms, (t_truth_ms, (x, y, z)): the nearest
-    within TRUTH_MATCH_MS, the earlier on a tie, never interpolated (senfd's
-    rule); None when there is none."""
-    if not truth:
-        return None
+def truth_at(truth, t_ms):
+    """The truth (x, y, z) at t_ms by senfd's rule: the sample of that time,
+    else the point on the line between the samples around it when they are at
+    most TRUTH_GAP_MS apart; None otherwise, and before the first sample and
+    after the last (never extrapolated)."""
     lo, hi = 0, len(truth)
     while lo < hi:
         mid = (lo + hi) // 2
@@ -266,19 +259,16 @@ def truth_sample(truth, t_ms):
             lo = mid + 1
         else:
             hi = mid
-    best = None
-    for p in (truth[lo - 1] if lo > 0 else None, truth[lo] if lo < len(truth) else None):
-        # The earlier candidate comes first, so a tie keeps it.
-        if p is not None and abs(p[0] - t_ms) <= TRUTH_MATCH_MS and (
-                best is None or abs(p[0] - t_ms) < abs(best[0] - t_ms)):
-            best = p
-    return None if best is None else (best[0], best[1:])
-
-
-def truth_at(truth, t_ms):
-    """The matched truth position at t_ms (truth_sample's), or None."""
-    m = truth_sample(truth, t_ms)
-    return None if m is None else m[1]
+    if lo == len(truth):
+        return None
+    t1, b = truth[lo][0], truth[lo][1:]
+    if t1 == t_ms:
+        return b
+    if lo == 0 or t1 - truth[lo - 1][0] > TRUTH_GAP_MS:
+        return None
+    t0, a = truth[lo - 1][0], truth[lo - 1][1:]
+    f = (t_ms - t0) / (t1 - t0)
+    return tuple(a[i] + (b[i] - a[i]) * f for i in range(3))
 
 
 def first(lines, rx, after_ms=None):
@@ -412,11 +402,10 @@ def parse_rfc3339_ms(text):
 
 def decode_object(o):
     """An S-P object as senfd sends it, decoded for the per-epoch check: {t,
-    p, a, b, theta, h, v, s}, or None when it is not the wire form (a GAD
-    location and timestampOfLocationEstimate). Only bearing and
-    orientationMajor are whole degrees on the wire; hSpeed and vSpeed are
-    km/h floats. No velocity member: v = 0 and has_v False (senfd then
-    leaves the epoch unmatched as no_velocity). No velocityAccuracyMps: s = 0."""
+    p, a, b, theta, h, has_v}, or None when it is not the wire form (a GAD
+    location, timestampOfLocationEstimate and, if there is a velocity member,
+    its numbers). No velocity member: has_v False (senfd then leaves the epoch
+    unmatched as no_velocity)."""
     if not isinstance(o, dict):
         return None
     g = o.get("location", o.get("geographicArea"))
@@ -426,42 +415,29 @@ def decode_object(o):
     t = parse_rfc3339_ms(o.get("timestampOfLocationEstimate"))
     if w is None or t is None:
         return None
-    v = (0.0, 0.0, 0.0)
     vel = o.get("velocity")
     if isinstance(vel, dict):
         try:
-            hs = float(vel["hSpeed"]) / KMH_PER_MPS
-            br = math.radians(float(vel["bearing"]))
-            vs = float(vel.get("vSpeed", 0.0)) / KMH_PER_MPS
+            float(vel["hSpeed"]), float(vel["bearing"]), float(vel.get("vSpeed", 0.0))
         except (KeyError, TypeError, ValueError):
             return None
-        if vel.get("vDirection") == "DOWNWARD":
-            vs = -vs
-        v = (hs * math.sin(br), hs * math.cos(br), vs)
-    spp = o.get("reportedSpp")
-    sacc = spp.get("velocityAccuracyMps", 0.0) if isinstance(spp, dict) else 0.0
-    sacc = float(sacc) if _num(sacc) else 0.0
-    return dict(w, t=t, v=v, s=sacc, has_v=isinstance(vel, dict))
+    return dict(w, t=t, has_v=isinstance(vel, dict))
 
 
-def align_check(obj, t_truth_ms, truth):
-    """The per-epoch check on a decoded object against the truth sample at
-    t_truth_ms (C5b2c, decided 2026-12-18): the estimate is moved
-    along its own velocity to the truth's time, its ellipse and altitude
-    uncertainty grow by velocityAccuracyMps x |dt|, then acc_h, acc_v
-    (ACC_H_M, ACC_V_M) and cov95 (inside the grown ellipse and band)."""
-    dts = (t_truth_ms - obj["t"]) / 1000.0
-    p = tuple(obj["p"][i] + obj["v"][i] * dts for i in range(3))
-    d = tuple(truth[i] - p[i] for i in range(3))
-    g = obj["s"] * abs(dts)
-    a, b, h = obj["a"] + g, obj["b"] + g, obj["h"] + g
+def align_check(obj, truth):
+    """The per-epoch check on a decoded object against the truth at its own
+    time (nextgcore#2536): acc_h, acc_v (ACC_H_M, ACC_V_M) and cov95, inside
+    the 95 % ellipsoid (x/a)^2 + (y/b)^2 + (dz/h)^2 <= 1. Each axis is 1-sigma
+    x sqrt(chi2_3(0.95)), so an honest estimate is inside in about 95 % of the
+    epochs."""
+    d = tuple(truth[i] - obj["p"][i] for i in range(3))
     th = obj["theta"]
     x = d[0] * math.sin(th) + d[1] * math.cos(th)
     y = d[0] * math.cos(th) - d[1] * math.sin(th)
-    q = (x / a) ** 2 + (y / b) ** 2
+    q = (x / obj["a"]) ** 2 + (y / obj["b"]) ** 2 + (d[2] / obj["h"]) ** 2
     err_h, err_v = math.hypot(d[0], d[1]), abs(d[2])
-    return {"err_h": err_h, "err_v": err_v, "a": a, "b": b, "h": h, "q": q,
-            "acc_h": err_h <= ACC_H_M, "acc_v": err_v <= ACC_V_M, "cov95": q <= 1.0 and err_v <= h}
+    return {"err_h": err_h, "err_v": err_v, "q": q,
+            "acc_h": err_h <= ACC_H_M, "acc_v": err_v <= ACC_V_M, "cov95": q <= 1.0}
 
 
 def _inv3(m):
@@ -885,11 +861,11 @@ def epoch_lines(run):
 def check_epochs(run, s):
     """The scorer's own per-epoch check against senfd's (2026-12-18).
     Each validation-epoch line is joined to the S-P object it names, by (sub,
-    t = timestampOfLocationEstimate, drone). On an epoch both matched to the
-    same truth sample, acc_h, acc_v and cov95 must agree exactly: a FAIL
-    names the epoch. Per phase, at most EPOCH_UNPAIRED_SLACK epochs may be
-    matched by one side only, or to different samples (an AF truth post can
-    drop). The scorer's matched/reported counts go to the facts either way."""
+    t = timestampOfLocationEstimate, drone). On an epoch both have truth for,
+    acc_h, acc_v and cov95 must agree exactly, and senfd's truth_t must be the
+    epoch's own time (another one is a senfd from before nextgcore#2536): a
+    FAIL names the epoch. Per phase, at most EPOCH_UNPAIRED_SLACK epochs may
+    have truth on one side only. The scorer's matched/reported counts go to the facts either way."""
     lines = epoch_lines(run)
     if not lines:
         s.fail("validation-epoch: no SENF validation-epoch line")
@@ -901,12 +877,16 @@ def check_epochs(run, s):
         c["reported"] += 1
         c["senf_matched"] += ln["truth_t"] is not None
         obj = objs.get((ln["sub"], ln["t"], ln["drone"])) if ln["drone"] else None
-        mine = truth_sample(run.truth, obj["t"]) if obj else None
+        mine = truth_at(run.truth, obj["t"]) if obj else None
         c["scorer_matched"] += mine is not None
         if mine is None and ln["truth_t"] is None:
             continue
-        if mine is None or ln["truth_t"] is None or mine[0] != ln["truth_t"]:
+        if mine is None or ln["truth_t"] is None:
             unpaired[ln["phase"]] = unpaired.get(ln["phase"], 0) + 1
+            continue
+        if ln["truth_t"] != ln["t"]:
+            disagree.append(f"truth_t at t={ln['t']} obj={ln['drone']}: senf {ln['truth_t']}, "
+                            "not the epoch's own time")
             continue
         if obj["has_v"] != ln["values"]:
             disagree.append(f"no_velocity at t={ln['t']} obj={ln['drone']}: scorer "
@@ -915,7 +895,7 @@ def check_epochs(run, s):
             continue
         if not obj["has_v"]:
             continue
-        got = align_check(obj, mine[0], mine[1])
+        got = align_check(obj, mine)
         for k in ("acc_h", "acc_v", "cov95"):
             if got[k] != ln[k]:
                 disagree.append(f"{k} at t={ln['t']} obj={ln['drone']}: scorer {int(got[k])}, "
@@ -1334,12 +1314,11 @@ def score(arm, d, off_side=None):
                     "one-of-one: no ghost confirmed")
             check_epochs(run, s)
             return finish(s, d, run)
-        # The {east} verdict is a fact, not asserted: live validation's
-        # widened check passes it in about 3 of 4 runs (see
-        # SEMIMAJOR_RATIO_MAX).
+        # nextgcore#2536: {east} failed cov95 in 1000 of 1000 replays.
         east = validations(run).get("{east}")
         s.facts["east_validation"] = (None if east is None else
                                       [{k: e[k] for k in ("n", "cov95", "floor", "verdict")} for e in east])
+        check_phases(run, s, {"{east}": "FAIL-cov"}, control=arm)
         check_false_precision(run, s, arm)
         check_epochs(run, s)
         check_echo(run, s, "east")

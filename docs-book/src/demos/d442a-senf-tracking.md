@@ -87,7 +87,7 @@ The scorer, `d442a_score.py --arm ARM --dir DIR`, names every failed check.
 |---|---|---|
 | story | honest | one truth-associated objectId; the selection chain once each; validation PASS with n ≥ 30 per phase; prediction PASS; east's ACTIVATE before its first report; no UE identity in senfd's log, the SEN2 capture or the Nsenf bodies |
 | biased | gnb-east set to `biased` at run time | {east} FAILs on accuracy, {west,east} on cov95, still one objectId |
-| overconfident | gnb-east set to `overconfident` at run time | the false precision reaches senfd's output: the {east} ellipse is at most 0.8 of {west}'s (median semi-major). Its {east} cov95 verdict and any track split are recorded, not asserted |
+| overconfident | gnb-east set to `overconfident` at run time | {east} FAILs on cov95, and the {east} ellipse is at most 0.8 of {west}'s (median semi-major). A track split is recorded, not asserted |
 | runtime-switch | gnb-east biased 60 s into the flight (compose) | east's range error is about 0 before and about +2 m after |
 | per-sene | senfd's demo mode `per-sene` (one track per SenE) | two truth-associated objectIds |
 | static-selection | senfd's demo mode `static-selection` (every SenE stays active) | its start-up line, and no predicted-entry or exit transition |
@@ -117,7 +117,7 @@ No live result is recorded on this page yet. The OpenShift runs of every Kuberne
 - **Non-normative interfaces.** SEN2 (`/sen2/v0`) is undefined in TS 23.137 and is this project's placeholder; so are the `Nsenf_*` names and bodies, the `+5 s` predicted location, the assistance route and the SenE and AF source allow-lists. The gNB fetches its NRF token as an AF.
 - **The KPI is informative.** The 1 m accuracy is TR 22.837 Table 7.2-1's category 3. The verdict is a binomial floor on a 95 % rate per phase, which replaces "p95 ≤ 1 m". Epochs are autocorrelated, so the bound is optimistic. The +5 s / 3 m prediction bound is this project's choice.
 - **Truth is simulator ground truth.** The UE's simulated position, not a measured one; the detections are generated from the same position with seeded noise.
-- **Control arms are scoped.** The overconfident arm asserts only that the false precision reaches senfd's output; its cov95 verdict is recorded, not asserted.
+- **What cov95 checks.** Each reported position is compared with the truth at the report's own time, interpolated between the UE's one-second samples (at most 1.2 s apart). It counts when the truth is inside the reported 95 % ellipsoid, `(x/a)² + (y/b)² + (dz/h)² ≤ 1`. The wire does not carry the correlation between the horizontal and vertical errors, so the rate of an honest tracker is near 95 %, not exactly 95 %.
 - **Cut:** the AGV arm (operator decision, 2026-12-22).
 
 ## References
