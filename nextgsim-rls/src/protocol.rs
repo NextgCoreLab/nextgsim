@@ -159,9 +159,18 @@ impl RlsMessage {
 pub struct RlsHeartbeat {
     /// Simulated Transmission Identifier - unique identifier for the sender
     pub sti: u64,
-    /// Simulated position of the UE
+    /// Simulated position of the UE, in whole metres
     pub sim_pos: SimCoord,
+    /// What `sim_pos` leaves out, per axis in millimetres, within
+    /// ±[`MAX_OFFSET_MM`]. Trailing and optional on the wire: it is sent only
+    /// when it is not zero, an older gNB ignores it, and a heartbeat from an
+    /// older UE decodes with zeros. The received level still comes from
+    /// `sim_pos` alone.
+    pub offset_mm: [i16; 3],
 }
+
+/// The most a heartbeat's position is off its whole metre, mm per axis.
+pub const MAX_OFFSET_MM: i16 = 500;
 
 impl RlsHeartbeat {
     /// Creates a new heartbeat message
@@ -169,12 +178,36 @@ impl RlsHeartbeat {
         Self {
             sti,
             sim_pos: SimCoord::default(),
+            offset_mm: [0; 3],
         }
     }
 
     /// Creates a new heartbeat message with position
     pub fn with_position(sti: u64, sim_pos: SimCoord) -> Self {
-        Self { sti, sim_pos }
+        Self {
+            sti,
+            sim_pos,
+            offset_mm: [0; 3],
+        }
+    }
+
+    /// Creates a new heartbeat message at `p` metres, to the millimetre
+    pub fn with_position_m(sti: u64, p: [f64; 3]) -> Self {
+        let whole = p.map(f64::round);
+        Self {
+            sti,
+            sim_pos: SimCoord::new(whole[0] as i32, whole[1] as i32, whole[2] as i32),
+            offset_mm: std::array::from_fn(|i| ((p[i] - whole[i]) * 1000.0).round() as i16),
+        }
+    }
+
+    /// The UE's position in metres, to the millimetre
+    pub fn position_m(&self) -> [f64; 3] {
+        let whole = [self.sim_pos.x, self.sim_pos.y, self.sim_pos.z];
+        // One division, so that 48 m and 250 mm give exactly 48.25.
+        std::array::from_fn(|i| {
+            (f64::from(whole[i]) * 1000.0 + f64::from(self.offset_mm[i])) / 1000.0
+        })
     }
 }
 

@@ -35,7 +35,7 @@ sequenceDiagram
   S->>S: SENF validation per phase: PASS / FAIL / UNKNOWN
 ```
 
-1. **The flight.** The UE hovers at (15, 0, 30) for 20 s, then flies east at 1 m/s to (105, 0, 30). Its `sim_truth_log` writes the ground truth (whole metres, Unix-epoch ms) that the AF reads.
+1. **The flight.** The UE hovers at (15, 0, 30) for 20 s, then flies east at 1 m/s to (105, 0, 30). Its `sim_truth_log` writes the ground truth (metres to the millimetre, Unix-epoch ms) that the AF reads.
 2. **The Sensing Entities.** Each gNB is a SenE at a fixed ENU position (west (0, 22, 10), east (120, -22, 10)) with a 90 m sensing range. The RLS hands each acknowledged heartbeat's position to the ISAC task as an Echo; the ISAC task turns it into a detection (seeded noise, ghosts and missed detections per the `sen2.model` block) and reports it over SEN2.
 3. **senfd.** It fuses the reports into tracks, selects which SenEs are active (`{west}`, `{west,east}`, `{east}`), activates a SenE ahead of the drone's predicted entry, and notifies the AF. Each object carries its location, velocity and a +5 s predicted location.
 4. **The verdict.** The AF posts the UE's ground truth back as assistance. A truth firewall keeps it out of the tracker: senfd only scores against it. Per selection phase, with n matched epochs (n < 30 gives UNKNOWN, never PASS), two counts must reach the binomial floor k(n) for a 95 % rate at α = 1.67·10⁻⁴:

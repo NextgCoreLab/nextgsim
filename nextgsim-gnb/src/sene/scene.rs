@@ -6,10 +6,11 @@
 //! UE id or address, so the scene keeps *sources*, not UEs: an Echo joins the
 //! nearest source it could have come from (within [`MAX_SPEED_MPS`] of travel
 //! since that source's last Echo, plus [`GATE_SLACK_M`]), or starts a new one.
-//! A source's velocity is the difference between its newest and oldest kept
-//! Echo over their time, across up to [`VELOCITY_WINDOW`] Echoes: the RLS
-//! carries whole metres, so two Echoes a second apart can differ by a metre
-//! more or less than the target moved, and a wider span divides that error.
+//! A source's velocity is the difference between its newest Echo and the
+//! latest one at least [`MIN_VELOCITY_SPAN_MS`] older, over their time. The RLS
+//! carries millimetres (nextgcore#2582), so one heartbeat period is enough, and
+//! a wider span would only lag a start or a turn; a much narrower one would
+//! turn two UEs' Echoes a moment apart into a great speed.
 //! The first Echo has no velocity, so its detections carry no Doppler.
 //!
 //! At each report the SEN2 client asks for the scene at the report's own time
@@ -50,9 +51,13 @@ pub const GATE_SLACK_M: f64 = 2.0;
 /// A source with no Echo for this long has gone (ms).
 pub const STALE_MS: u64 = 3_000;
 
-/// The Echoes a source keeps for its velocity (the newest and the oldest of
-/// them make it).
+/// The Echoes a source keeps for its velocity.
 pub const VELOCITY_WINDOW: usize = 5;
+
+/// The least time between the two Echoes that make a velocity, if the source
+/// has kept one that old, else its oldest is used (ms). Half the UE's
+/// heartbeat period, so a late heartbeat does not widen the span to two.
+pub const MIN_VELOCITY_SPAN_MS: u64 = 500;
 
 /// At most this many sources at once; a new one past it replaces the one
 /// heard from least recently, so the scene stays bounded.
@@ -133,7 +138,12 @@ impl Source {
         while self.history.len() > VELOCITY_WINDOW {
             self.history.pop_front();
         }
-        let (t0, p0) = self.history[0];
+        let (t0, p0) = *self
+            .history
+            .iter()
+            .rev()
+            .find(|(t, _)| t_ms - t >= MIN_VELOCITY_SPAN_MS)
+            .unwrap_or(&self.history[0]);
         let dt_s = (t_ms - t0) as f64 / 1000.0;
         self.velocity = Some(Vector3::new(
             (position.x - p0.x) / dt_s,

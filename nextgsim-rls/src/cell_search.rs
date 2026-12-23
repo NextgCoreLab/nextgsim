@@ -103,8 +103,8 @@ pub enum CellSearchEvent {
 pub struct UeCellSearch {
     /// UE's STI (Simulated Transmission Identifier)
     sti: u64,
-    /// UE's simulated position
-    sim_pos: SimCoord,
+    /// UE's simulated position, metres
+    position_m: [f64; 3],
     /// Search space (addresses to send heartbeats to)
     search_space: Vec<SocketAddr>,
     /// Discovered cells indexed by STI
@@ -126,7 +126,7 @@ impl UeCellSearch {
     pub fn new(sti: u64, search_space: Vec<SocketAddr>) -> Self {
         Self {
             sti,
-            sim_pos: SimCoord::default(),
+            position_m: [0.0; 3],
             search_space,
             cells: HashMap::new(),
             cell_id_to_sti: HashMap::new(),
@@ -151,7 +151,13 @@ impl UeCellSearch {
 
     /// Sets the UE's simulated position
     pub fn set_position(&mut self, pos: SimCoord) {
-        self.sim_pos = pos;
+        self.position_m = [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)];
+    }
+
+    /// Sets the UE's simulated position in metres; heartbeats carry it to the
+    /// millimetre
+    pub fn set_position_m(&mut self, position_m: [f64; 3]) {
+        self.position_m = position_m;
     }
 
     /// Sets the heartbeat threshold duration
@@ -180,7 +186,12 @@ impl UeCellSearch {
 
         self.search_space
             .iter()
-            .map(|addr| (*addr, RlsHeartbeat::with_position(self.sti, self.sim_pos)))
+            .map(|addr| {
+                (
+                    *addr,
+                    RlsHeartbeat::with_position_m(self.sti, self.position_m),
+                )
+            })
             .collect()
     }
 

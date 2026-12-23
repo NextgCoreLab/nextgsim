@@ -11,7 +11,7 @@ const C_RNTI_TRAILER_TAG: u8 = 0x01;
 
 use crate::protocol::{
     version, MessageType, PduType, RlsHeartbeat, RlsHeartbeatAck, RlsMessage, RlsPduTransmission,
-    RlsPduTransmissionAck, SimCoord,
+    RlsPduTransmissionAck, SimCoord, MAX_OFFSET_MM,
 };
 
 /// Maximum PDU length allowed (16KB)
@@ -53,6 +53,10 @@ pub enum RlsCodecError {
         available: usize,
     },
 
+    /// A heartbeat's position offset is more than half a metre
+    #[error("heartbeat position offset {0} mm is outside ±{MAX_OFFSET_MM} mm")]
+    PositionOffset(i16),
+
     /// Deprecated message type
     #[error("deprecated message type: {0}")]
     DeprecatedMessageType(u8),
@@ -90,6 +94,11 @@ pub fn encode_into(msg: &RlsMessage, buf: &mut BytesMut) {
             buf.put_i32(m.sim_pos.x);
             buf.put_i32(m.sim_pos.y);
             buf.put_i32(m.sim_pos.z);
+            if m.offset_mm != [0; 3] {
+                for mm in m.offset_mm {
+                    buf.put_i16(mm);
+                }
+            }
         }
         RlsMessage::HeartbeatAck(m) => {
             buf.put_i32(m.dbm);
@@ -183,11 +192,21 @@ fn decode_heartbeat(sti: u64, mut buf: &[u8]) -> Result<RlsMessage> {
     let x = buf.get_i32();
     let y = buf.get_i32();
     let z = buf.get_i32();
+    let mut heartbeat = RlsHeartbeat::with_position(sti, SimCoord::new(x, y, z));
+    // Three trailing optional i16s: an older UE, or one on whole metres, sends
+    // none.
+    if buf.len() >= 6 {
+        let mm = [buf.get_i16(), buf.get_i16(), buf.get_i16()];
+        if let Some(bad) = mm
+            .into_iter()
+            .find(|v| !(-MAX_OFFSET_MM..=MAX_OFFSET_MM).contains(v))
+        {
+            return Err(RlsCodecError::PositionOffset(bad));
+        }
+        heartbeat.offset_mm = mm;
+    }
 
-    Ok(RlsMessage::Heartbeat(RlsHeartbeat::with_position(
-        sti,
-        SimCoord::new(x, y, z),
-    )))
+    Ok(RlsMessage::Heartbeat(heartbeat))
 }
 
 fn decode_heartbeat_ack(sti: u64, mut buf: &[u8]) -> Result<RlsMessage> {
@@ -297,6 +316,51 @@ mod tests {
         let decoded = decode(&encoded).unwrap();
 
         assert_eq!(msg, decoded);
+    }
+
+    /// A position between metres survives the wire to the millimetre; a
+    /// whole-metre one keeps the 25 octets it always had.
+    #[test]
+    fn a_heartbeat_carries_its_position_to_the_millimetre() {
+        let whole = RlsHeartbeat::with_position_m(7, [100.0, -200.0, 300.0]);
+        assert_eq!(
+            whole,
+            RlsHeartbeat::with_position(7, SimCoord::new(100, -200, 300))
+        );
+        assert_eq!(encode(&RlsMessage::Heartbeat(whole)).len(), 25);
+
+        let fine = RlsHeartbeat::with_position_m(7, [48.25, -14.5, 39.9996]);
+        assert_eq!(fine.sim_pos, SimCoord::new(48, -15, 40));
+        assert_eq!(fine.offset_mm, [250, 500, 0]);
+        assert_eq!(fine.position_m(), [48.25, -14.5, 40.0]);
+        let msg = RlsMessage::Heartbeat(fine.clone());
+        let bytes = encode(&msg);
+        assert_eq!(decode(&bytes).unwrap(), msg);
+
+        // The first 25 octets alone are what an older UE sends and all an older
+        // gNB reads: the same whole-metre position.
+        match decode(&bytes[..25]).unwrap() {
+            RlsMessage::Heartbeat(old) => {
+                assert_eq!(old.sim_pos, fine.sim_pos);
+                assert_eq!(old.position_m(), [48.0, -15.0, 40.0]);
+            }
+            other => panic!("not a heartbeat: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_heartbeat_offset_past_half_a_metre_is_refused() {
+        for bad in [501i16, -501, i16::MAX, i16::MIN] {
+            let mut hb = RlsHeartbeat::with_position(7, SimCoord::new(1, 2, 3));
+            hb.offset_mm = [0, bad, 0];
+            assert!(
+                matches!(
+                    decode(&encode(&RlsMessage::Heartbeat(hb))),
+                    Err(RlsCodecError::PositionOffset(v)) if v == bad
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

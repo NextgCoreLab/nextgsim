@@ -1027,6 +1027,22 @@ pub struct SimPosition {
     pub z: i32,
 }
 
+impl SimPosition {
+    /// This position in metres.
+    pub fn metres(self) -> [f64; 3] {
+        [f64::from(self.x), f64::from(self.y), f64::from(self.z)]
+    }
+
+    /// The whole-metre position nearest to `p` metres, halves away from zero.
+    pub fn nearest(p: [f64; 3]) -> Self {
+        Self {
+            x: p[0].round() as i32,
+            y: p[1].round() as i32,
+            z: p[2].round() as i32,
+        }
+    }
+}
+
 /// A UE's route through waypoints (nextgsim#462): after `start_after_secs` it
 /// moves from its `sim_position` through each waypoint in order, along straight
 /// segments at `speed_mps`, and stops at the last one.
@@ -1085,12 +1101,17 @@ impl SimRoute {
     /// A route that fails [`Self::validate`] keeps the UE at `start` (the UE
     /// binary refuses such a config at startup; this is the defensive answer).
     pub fn position_at(&self, start: SimPosition, elapsed: std::time::Duration) -> SimPosition {
+        SimPosition::nearest(self.position_m_at(start, elapsed))
+    }
+
+    /// [`Self::position_at`] in metres, not rounded to whole ones.
+    pub fn position_m_at(&self, start: SimPosition, elapsed: std::time::Duration) -> [f64; 3] {
         if self.validate().is_err() {
-            return start;
+            return start.metres();
         }
         let moving_for = elapsed.as_secs_f64() - self.start_after_secs;
         if moving_for <= 0.0 {
-            return start;
+            return start.metres();
         }
         let mut left = self.speed_mps * moving_for;
         let mut from = start;
@@ -1103,16 +1124,16 @@ impl SimRoute {
             let length = (dx * dx + dy * dy + dz * dz).sqrt();
             if left < length {
                 let f = left / length;
-                return SimPosition {
-                    x: (f64::from(from.x) + dx * f).round() as i32,
-                    y: (f64::from(from.y) + dy * f).round() as i32,
-                    z: (f64::from(from.z) + dz * f).round() as i32,
-                };
+                return [
+                    f64::from(from.x) + dx * f,
+                    f64::from(from.y) + dy * f,
+                    f64::from(from.z) + dz * f,
+                ];
             }
             left -= length;
             from = to;
         }
-        from
+        from.metres()
     }
 }
 
@@ -1219,11 +1240,16 @@ pub struct SimMovement {
 impl SimMovement {
     /// The position `elapsed` after start-up, for a UE that started at `start`.
     pub fn position_at(&self, start: SimPosition, elapsed: std::time::Duration) -> SimPosition {
+        SimPosition::nearest(self.position_m_at(start, elapsed))
+    }
+
+    /// [`Self::position_at`] in metres, not rounded to whole ones.
+    pub fn position_m_at(&self, start: SimPosition, elapsed: std::time::Duration) -> [f64; 3] {
         let moving_for = elapsed.as_secs_f64() - self.start_after_secs.max(0.0);
         // A NaN speed is "not moving" as well (clippy::neg_cmp_op_on_partial_ord:
         // spelled out rather than hidden in `!(speed > 0.0)`).
         if moving_for <= 0.0 || self.speed_mps.is_nan() || self.speed_mps <= 0.0 {
-            return start;
+            return start.metres();
         }
         let (dx, dy, dz) = (
             f64::from(self.target.x) - f64::from(start.x),
@@ -1233,14 +1259,14 @@ impl SimMovement {
         let length = (dx * dx + dy * dy + dz * dz).sqrt();
         let travelled = self.speed_mps * moving_for;
         if length == 0.0 || travelled >= length {
-            return self.target;
+            return self.target.metres();
         }
         let f = travelled / length;
-        SimPosition {
-            x: (f64::from(start.x) + dx * f).round() as i32,
-            y: (f64::from(start.y) + dy * f).round() as i32,
-            z: (f64::from(start.z) + dz * f).round() as i32,
-        }
+        [
+            f64::from(start.x) + dx * f,
+            f64::from(start.y) + dy * f,
+            f64::from(start.z) + dz * f,
+        ]
     }
 }
 
@@ -3529,12 +3555,17 @@ impl UeConfig {
     /// (#462) or `sim_movement` (#324), whichever is set, else `sim_position`.
     /// When both are set (a config the UE binary refuses) the route wins.
     pub fn sim_position_at(&self, elapsed: std::time::Duration) -> SimPosition {
+        SimPosition::nearest(self.sim_position_m_at(elapsed))
+    }
+
+    /// [`Self::sim_position_at`] in metres, not rounded to whole ones.
+    pub fn sim_position_m_at(&self, elapsed: std::time::Duration) -> [f64; 3] {
         if let Some(route) = &self.sim_route {
-            return route.position_at(self.sim_position, elapsed);
+            return route.position_m_at(self.sim_position, elapsed);
         }
         match self.sim_movement {
-            Some(movement) => movement.position_at(self.sim_position, elapsed),
-            None => self.sim_position,
+            Some(movement) => movement.position_m_at(self.sim_position, elapsed),
+            None => self.sim_position.metres(),
         }
     }
 

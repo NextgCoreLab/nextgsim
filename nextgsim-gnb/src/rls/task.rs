@@ -738,7 +738,7 @@ impl RlsTask {
         if let Some(ack) = ack {
             // Demo D442A (#469): where and when, not who.
             #[cfg(feature = "demo-d442a-senf-tracking")]
-            self.offer_echo(sti, &heartbeat.sim_pos);
+            self.offer_echo(sti, heartbeat.position_m());
             self.forward_measurement_to_nwdaf(sti, &ack, heartbeat)
                 .await;
             self.send_heartbeat_ack(source, &ack).await;
@@ -746,7 +746,7 @@ impl RlsTask {
     }
 
     /// Demo D442A (nextgsim#469 S2b): while the demo is active, give the ISAC
-    /// task an Echo of the position `sim_pos` an acknowledged heartbeat
+    /// task an Echo of the position `position_m` an acknowledged heartbeat
     /// carried, for the SEN2 scene. It is built from the position and the
     /// clock alone, so it carries no STI, UE id or address, and it is offered
     /// with `try_send`: a full ISAC queue drops it (counted, DEBUG) and the
@@ -757,7 +757,7 @@ impl RlsTask {
     /// a consenting UE. The id stays in the gNB: nothing the SEN2 client sends
     /// is built from it.
     #[cfg(feature = "demo-d442a-senf-tracking")]
-    fn offer_echo(&mut self, sti: u64, sim_pos: &SimCoord) {
+    fn offer_echo(&mut self, sti: u64, position_m: [f64; 3]) {
         if !crate::demo::d442a_active_in(self.d442a_demo) {
             return;
         }
@@ -766,11 +766,7 @@ impl RlsTask {
         };
         let msg = crate::tasks::IsacMessage::Echo {
             t_ms: crate::sene::unix_ms(),
-            sim_pos: (
-                f64::from(sim_pos.x),
-                f64::from(sim_pos.y),
-                f64::from(sim_pos.z),
-            ),
+            sim_pos: position_m.into(),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             ue_id: if crate::demo::d442s_active_in(self.d442a_demo) {
                 self.sti_to_ue_id.get(&sti).copied()
@@ -2453,6 +2449,7 @@ mod tests {
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
             sti: 0xFEED,
             sim_pos: SimCoord::new(30, 40, 0),
+            offset_mm: [0; 3],
         }));
         let measured = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -2478,6 +2475,7 @@ mod tests {
         let hb = |sti| nextgsim_rls::RlsHeartbeat {
             sti,
             sim_pos: SimCoord::new(30, 40, 0),
+            offset_mm: [0; 3],
         };
         let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
         task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
@@ -2507,10 +2505,7 @@ mod tests {
             GnbTaskBase::new(test_config(), 32);
         let mut sixg = task_base.init_6g_tasks(32);
         let mut task = RlsTask::new(task_base);
-        let hb = |sti| nextgsim_rls::RlsHeartbeat {
-            sti,
-            sim_pos: SimCoord::new(30, -40, 25),
-        };
+        let hb = |sti| nextgsim_rls::RlsHeartbeat::with_position_m(sti, [30.25, -40.0, 24.9]);
         let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
 
         task.d442a_demo = None;
@@ -2530,7 +2525,7 @@ mod tests {
                 #[cfg(feature = "demo-d442s-sense-to-connect")]
                 ue_id,
             })) => {
-                assert_eq!(sim_pos, (30.0, -40.0, 25.0));
+                assert_eq!(sim_pos, (30.25, -40.0, 24.9), "to the millimetre");
                 assert!((before..=after).contains(&t_ms), "{t_ms}");
                 #[cfg(feature = "demo-d442s-sense-to-connect")]
                 assert_eq!(ue_id, None, "D442S off: no UE id");
@@ -2560,6 +2555,7 @@ mod tests {
             let hb = nextgsim_rls::RlsHeartbeat {
                 sti,
                 sim_pos: SimCoord::new(30, -40, 25),
+                offset_mm: [0; 3],
             };
             task.handle_heartbeat(sti, src, &hb).await;
             let want = task.sti_to_ue_id.get(&sti).copied();
@@ -2586,6 +2582,7 @@ mod tests {
         let hb = nextgsim_rls::RlsHeartbeat {
             sti: 0xA1,
             sim_pos: SimCoord::new(1, 2, 3),
+            offset_mm: [0; 3],
         };
         let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
         for _ in 0..3 {
@@ -2612,6 +2609,7 @@ mod tests {
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
             sti: 0xDEAD_BEEF,
             sim_pos: SimCoord::new(0, 0, 0),
+            offset_mm: [0; 3],
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -2870,6 +2868,7 @@ mod tests {
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
             sti: 0x0BAD_CAFE,
             sim_pos: SimCoord::new(0, 0, 0),
+            offset_mm: [0; 3],
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -2931,6 +2930,7 @@ mod tests {
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
             sti: 0x0BAD_F00D,
             sim_pos: SimCoord::new(0, 0, 0),
+            offset_mm: [0; 3],
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -3100,6 +3100,7 @@ mod tests {
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
             sti: 0x0C0F_FEE0,
             sim_pos: SimCoord::new(0, 0, 0),
+            offset_mm: [0; 3],
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -3164,6 +3165,7 @@ mod tests {
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
             sti: 0x0C0F_FEE0,
             sim_pos: SimCoord::new(0, 0, 0),
+            offset_mm: [0; 3],
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
