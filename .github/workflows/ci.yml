@@ -2919,7 +2919,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      # nextgcore main at N3's merge (NextgCoreLab/nextgcore#2521): its
+      # nextgcore main at #2609's merge (NextgCoreLab/nextgcore#2571): the
+      # stack's delays are nr-delay-relay containers, which d443a-check.sh sets.
+      # The pin before that: nextgcore main at N3's merge
+      # (NextgCoreLab/nextgcore#2521): its
       # docker-compose.demo-d442s.yml, for check-override-nets.sh's d442s set
       # (nextgsim#451 S3). The pin before that: nextgcore main at #2520's merge
       # (senfd's "no track
@@ -2932,7 +2935,7 @@ jobs:
       # nextgcore main at #2307's merge (nextgsim#580): the compose stack's
       # routable dn, the EAS healthcheck, configs/demo-d443a/netem-preflight.sh
       # and the EES instance id the EAS and EEC token requests name (#596).
-      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '0bfe194d8f318087dfaa0668c9d748967df3ffbc' }}
+      NEXTGCORE_DEMO_REF: ${{ inputs.nextgcore_ref || '4618084f2afcc331db4eeaed4912ba6e043c573e' }}
       D443A_CORE_FEATURES: >-
         --features nextgcore-amfd/ntn --features nextgcore-smfd/compute-aware-upf
         --features nextgcore-upfd/compute-aware-upf --features nextgcore-pcfd/intent-loop
