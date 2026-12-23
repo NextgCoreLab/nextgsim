@@ -29,6 +29,25 @@ pub fn manifest_path(model: &Path) -> PathBuf {
     model.with_extension("manifest.json")
 }
 
+/// The INFO line `load_verified_trajectory_model` logs for a verified model.
+/// Tests assert on it rather than capture tracing output (nextgsim#787).
+pub fn model_verified_line(verified: &nextgsim_ai::VerifiedModel, path: &Path) -> String {
+    format!(
+        "NWDAF: model verified {} path={}; trajectory predictions use the model",
+        verified.summary(),
+        path.display()
+    )
+}
+
+/// The WARN line `load_verified_trajectory_model` logs for a refused model:
+/// `NWDAF: model refused (<reason>) id=.. version=..: <detail> path=..`.
+pub fn model_refused_line(refused: &nextgsim_ai::ModelRefused, path: &Path) -> String {
+    format!(
+        "NWDAF: {refused} path={}; trajectory predictions use linear extrapolation",
+        path.display()
+    )
+}
+
 /// Where the configured trajectory model stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]

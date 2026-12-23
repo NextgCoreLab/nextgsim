@@ -2291,6 +2291,16 @@ impl MmOrchestrator {
         self.inferred_up_until = Some(self.up_now() + INFERRED_USER_PLANE_DRB_WAIT);
     }
 
+    /// The INFO line a REGISTRATION ACCEPT that reports every requested
+    /// session re-established logs: `Registration Accept <report>`. Tests
+    /// assert on it rather than capture tracing output (#787).
+    fn registration_accept_line(&self, requested: u16) -> String {
+        format!(
+            "Registration Accept {}",
+            self.registration_accept_user_plane_report(requested)
+        )
+    }
+
     /// What a REGISTRATION ACCEPT that reports every requested session
     /// re-established did for the sessions in `requested` (#644): those whose
     /// user plane is up, of which those still waiting for their DRB (#643), and
@@ -3044,10 +3054,7 @@ impl MmOrchestrator {
             self.note_user_plane_inferred(requested & !failed & !self.lower_layer_reported);
             self.trim_held_uplink();
             if failed == 0 {
-                info!(
-                    "Registration Accept {}",
-                    self.registration_accept_user_plane_report(requested)
-                );
+                info!("{}", self.registration_accept_line(requested));
                 self.sr_abort_retries = 0;
                 self.sr_abort_retry_at = None;
                 self.stop_t3525("user-plane resources established");
@@ -22065,8 +22072,8 @@ mod tests {
     /// released PSI 1's DRB on this connection first and none came back, so the
     /// Accept leaves it down (#605); otherwise PSI 1 went down with the last
     /// connection and the Accept brings it back.
-    /// Returns the orchestrator and what the REGISTRATION ACCEPT logged.
-    fn registration_accepted_644(released_by_rrc: bool) -> (MmOrchestrator, String) {
+    /// Returns the orchestrator in the state the REGISTRATION ACCEPT left.
+    fn registration_accepted_644(released_by_rrc: bool) -> MmOrchestrator {
         let psi1 = psi_bits_601(&[1]);
         let mut orch = if released_by_rrc {
             let mut orch = connected_with_session_up_605();
@@ -22088,15 +22095,13 @@ mod tests {
         let mut plain = Vec::new();
         acc.encode(&mut plain);
         let pdu = protect_downlink(&orch, &plain, 2);
-        let logs = crate::test_support::capture_logs(|| {
-            orch.handle_downlink(&pdu);
-        });
+        orch.handle_downlink(&pdu);
         assert_eq!(
             orch.uplink_ready_psis() & psi1,
             if released_by_rrc { 0 } else { psi1 },
             "precondition: the behaviour, which #644 does not change"
         );
-        (orch, logs)
+        orch
     }
 
     /// **#644** (#605 review n2): what the REGISTRATION ACCEPT logs names the
@@ -22105,16 +22110,16 @@ mod tests {
     /// (#605), and the log said "re-established the user plane for held uplink"
     /// regardless. The handler logs `registration_accept_user_plane_report`;
     /// the test reads it from the state the real REGISTRATION ACCEPT left, and
-    /// the log line itself (#684). Capturing the line flaked under the
-    /// parallel test runner until `capture_logs` kept lines another thread
-    /// registers first (`test_support` hazard 3b, #666).
+    /// the line the handler logs through, `registration_accept_line` (#684).
+    /// The test used to capture the line, which could lose it under the
+    /// parallel test runner (`test_support` hazard 3, #666, #787).
     ///
     /// REVERT-VERIFIED (specs/evidence-643): with the old wording, this fails
     /// at "RRC released PSI 1".
     #[test]
     fn the_registration_accept_log_names_the_sessions_still_down_644() {
         let psi1 = psi_bits_601(&[1]);
-        let (orch, logs) = registration_accepted_644(true);
+        let orch = registration_accepted_644(true);
         let report = orch.registration_accept_user_plane_report(psi1);
         assert_eq!(
             report,
@@ -22122,11 +22127,12 @@ mod tests {
              DRB); still down, released by RRC on this connection: 0x0002",
             "RRC released PSI 1"
         );
-        assert!(
-            logs.contains(&format!("Registration Accept {report}")),
-            "RRC released PSI 1: the line logged (#684): {logs:?}"
+        assert_eq!(
+            orch.registration_accept_line(psi1),
+            format!("Registration Accept {report}"),
+            "RRC released PSI 1: the line logged (#684)"
         );
-        let (orch, logs) = registration_accepted_644(false);
+        let orch = registration_accepted_644(false);
         let report = orch.registration_accept_user_plane_report(psi1);
         assert_eq!(
             report,
@@ -22134,9 +22140,10 @@ mod tests {
              DRB); still down, released by RRC on this connection: 0x0000",
             "PSI 1 brought back"
         );
-        assert!(
-            logs.contains(&format!("Registration Accept {report}")),
-            "PSI 1 brought back: the line logged (#684): {logs:?}"
+        assert_eq!(
+            orch.registration_accept_line(psi1),
+            format!("Registration Accept {report}"),
+            "PSI 1 brought back: the line logged (#684)"
         );
 
         // On a connection RRC set up (#643): PSI 1's DRB came, PSI 2's is due.

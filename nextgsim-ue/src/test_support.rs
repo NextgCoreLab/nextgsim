@@ -157,8 +157,13 @@ static PINNED_DISPATCH: std::sync::OnceLock<tracing::Dispatch> = std::sync::Once
 ///
 /// `body` is a plain closure, so anything async inside it must be driven on a
 /// runtime created *inside* the closure — see the thread-local hazard in the
-/// module docs. [`capture_task_logs`] does that correctly; prefer it.
-pub(crate) fn capture_logs<F: FnOnce()>(body: F) -> String {
+/// module docs.
+///
+/// Private since #787: only [`capture_task_logs`]'s honesty checks, which are
+/// about what the runtime emits, capture. A test of a line's wording asserts on
+/// the function the code formats the line through instead (#644, #645, #646 and
+/// #602 did; their captures could lose lines in parallel runs).
+fn capture_logs<F: FnOnce()>(body: F) -> String {
     let captured = CapturedLog::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(captured.clone())

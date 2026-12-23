@@ -149,6 +149,28 @@ impl PduSessionStatusMessage {
     }
 }
 
+/// The line [`SmOrchestrator::reconcile_pdu_session_status`] logs when
+/// `message`'s PDU session status IE marks `psi`, in `state` on the UE,
+/// inactive: kept (INFO) for PDU SESSION ACTIVE PENDING (#629), released
+/// locally (WARN) otherwise. Tests assert on it rather than capture tracing
+/// output (#787).
+fn status_ie_inactive_line(message: PduSessionStatusMessage, psi: u8, state: PsState) -> String {
+    let clause = message.clause();
+    if state == PsState::ActivePending {
+        format!(
+            "{message} PDU session status IE marks PSI {psi} inactive while its \
+             establishment is pending (PDU SESSION ACTIVE PENDING): kept, the \
+             establishment procedure decides it (TS 24.501 {clause})"
+        )
+    } else {
+        format!(
+            "{message} PDU session status IE marks PSI {psi} inactive while it is \
+             {} on the UE: releasing locally (TS 24.501 {clause})",
+            state.spec_name()
+        )
+    }
+}
+
 impl std::fmt::Display for PduSessionStatusMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -477,7 +499,8 @@ enum RetryCause {
 }
 
 impl RetryEntry {
-    /// The re-attempt's log line (#646).
+    /// The re-attempt's log line (#646), which `retry_wanted_sessions` logs;
+    /// tests assert on it rather than capture tracing output (#787).
     fn log_line(&self) -> String {
         let trigger = match self.cause {
             RetryCause::Failed => format!("{} failed attempt(s) so far", self.failures),
@@ -1313,7 +1336,6 @@ impl SmOrchestrator {
         status: u16,
         message: PduSessionStatusMessage,
     ) -> Vec<SmOutput> {
-        let clause = message.clause();
         let mut outs = Vec::new();
         for psi in 1..=PSI_MAX {
             let Some(state) = self.session(psi).map(|s| s.state) else {
@@ -1326,20 +1348,12 @@ impl SmOrchestrator {
             match state {
                 PsState::Inactive => continue,
                 PsState::ActivePending => {
-                    info!(
-                        "{message} PDU session status IE marks PSI {psi} inactive while its \
-                         establishment is pending (PDU SESSION ACTIVE PENDING): kept, the \
-                         establishment procedure decides it (TS 24.501 {clause})"
-                    );
+                    info!("{}", status_ie_inactive_line(message, psi, state));
                     continue;
                 }
                 PsState::Active | PsState::ModificationPending | PsState::InactivePending => {}
             }
-            warn!(
-                "{message} PDU session status IE marks PSI {psi} inactive while it is \
-                 {} on the UE: releasing locally (TS 24.501 {clause})",
-                state.spec_name()
-            );
+            warn!("{}", status_ie_inactive_line(message, psi, state));
             let session = self.take_session(psi);
             // Abort any in-flight procedure for this PSI so its PTI is
             // returned and its timer stopped, rather than left retransmitting
@@ -4051,23 +4065,34 @@ mod tests {
     /// own clause: §5.5.1.3.4 a) for a REGISTRATION ACCEPT, §5.6.1.4.1 a) for a
     /// SERVICE ACCEPT, §5.6.1.5 a) for a SERVICE REJECT. Before, every release
     /// cited §5.6.1.4.2, the control plane CIoT case this UE never uses.
-    /// The other status-IE tests reach the same log lines on other threads;
-    /// `capture_logs` keeps them (test_support, hazard 3b, #666).
+    /// The lines come from `status_ie_inactive_line`, which the reconcile logs
+    /// through; capturing them could lose them under the parallel test runner
+    /// (test_support hazard 3, #666, #787).
     #[test]
     fn the_status_ie_log_lines_name_the_clause_of_their_message_645() {
-        // PSI 1 established and released, PSI 2 pending and kept
-        let capture = |message: PduSessionStatusMessage| {
+        // PSI 1 established and released, PSI 2 pending and kept: the states
+        // the line is chosen by, read before the IE and checked after it.
+        let reconcile = |message: PduSessionStatusMessage| {
             let (mut orch, released) = established();
             let (t, _) = unwrap_ul(first_sent_pdu(&orch.start_establishment(test_params())));
             assert_eq!((released, t.pdu_session_id), (1, Some(2)), "precondition");
-            crate::test_support::capture_logs(|| {
-                orch.reconcile_pdu_session_status(0, message);
-            })
-        };
-        let line_for = |logs: &str, psi: u8| {
-            logs.lines()
-                .find(|l| l.contains(&format!("marks PSI {psi} inactive")))
-                .map(str::to_owned)
+            let before = |orch: &SmOrchestrator, psi| orch.session(psi).map(|s| s.state);
+            let states = (before(&orch, 1), before(&orch, 2));
+            assert_eq!(
+                states,
+                (Some(PsState::Active), Some(PsState::ActivePending)),
+                "precondition"
+            );
+            let outs = orch.reconcile_pdu_session_status(0, message);
+            assert_eq!(outs, vec![SmOutput::SessionReleased { psi: 1 }]);
+            assert_eq!(before(&orch, 2), Some(PsState::ActivePending), "kept");
+            [
+                (1, status_ie_inactive_line(message, 1, PsState::Active)),
+                (
+                    2,
+                    status_ie_inactive_line(message, 2, PsState::ActivePending),
+                ),
+            ]
         };
         for (message, name, clause) in [
             (
@@ -4086,22 +4111,20 @@ mod tests {
                 "TS 24.501 §5.6.1.5 a)",
             ),
         ] {
-            let logs = capture(message);
-            for (psi, what) in [
-                (
-                    1,
-                    "while it is PDU SESSION ACTIVE on the UE: releasing locally",
-                ),
-                (2, "(PDU SESSION ACTIVE PENDING): kept"),
-            ] {
-                let line = line_for(&logs, psi)
-                    .unwrap_or_else(|| panic!("{name}: no line for PSI {psi} in {logs}"));
+            let lines = reconcile(message);
+            for ((psi, line), what) in lines.iter().zip([
+                "while it is PDU SESSION ACTIVE on the UE: releasing locally",
+                "(PDU SESSION ACTIVE PENDING): kept",
+            ]) {
                 assert!(
-                    line.contains(name) && line.contains(what) && line.contains(clause),
+                    line.contains(&format!("marks PSI {psi} inactive"))
+                        && line.contains(name)
+                        && line.contains(what)
+                        && line.contains(clause),
                     "{name}, PSI {psi}: {line}"
                 );
+                assert!(!line.contains("§5.6.1.4.2"), "{line}");
             }
-            assert!(!logs.contains("§5.6.1.4.2"), "{logs}");
         }
     }
 
@@ -5162,16 +5185,27 @@ mod tests {
     /// "RELEASE COMMAND #26".
     #[test]
     fn a_re_attempt_logs_what_made_the_ue_ask_again_646() {
+        // The line `retry_wanted_sessions` logs for each due entry is that
+        // entry's `log_line`: read it from the one due entry, then check that
+        // entry is the request that goes out (#787: no tracing capture).
         let retry_line = |orch: &mut SmOrchestrator| {
             expire_backoffs(orch);
             elapse_retry_waits(orch);
-            let logs = crate::test_support::capture_logs(|| {
-                one_request(&orch.retry_wanted_sessions());
-            });
-            logs.lines()
-                .find(|l| l.contains("Re-attempting the configured PDU session"))
-                .map(str::to_owned)
-                .unwrap_or_else(|| panic!("no re-attempt line in {logs:?}"))
+            let due: Vec<String> = orch
+                .retries
+                .iter()
+                .filter(|r| orch.retry_is_due(r))
+                .map(RetryEntry::log_line)
+                .collect();
+            assert_eq!(due.len(), 1, "one re-attempt due: {due:?}");
+            one_request(&orch.retry_wanted_sessions());
+            assert!(orch.retries.is_empty(), "the due entry went out");
+            let line = due.into_iter().next().unwrap();
+            assert!(
+                line.starts_with("Re-attempting the configured PDU session for DNN "),
+                "{line}"
+            );
+            line
         };
         const RELEASED: &str = "/ S-NSSAI Some([1]) (the network released it)";
 
