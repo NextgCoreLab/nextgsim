@@ -263,6 +263,11 @@ pub struct NgapTask {
     /// installing the process-global demo state.
     #[cfg(feature = "demo-d440c-nwdaf-paging")]
     d440c_mode: fn() -> Option<String>,
+    /// Test builds only: the INFO lines [`Self::log_paging`] logged, in order.
+    /// A thread-scoped capture of the log can lose lines in parallel runs
+    /// (nextgsim#805).
+    #[cfg(test)]
+    paging_lines: Vec<String>,
     /// Counter for generating downlink TEIDs
     #[allow(dead_code)]
     downlink_teid_counter: u32,
@@ -421,6 +426,8 @@ impl NgapTask {
             d440a_mode: || nextgsim_demo::active_mode(crate::demo::D440A_KEY),
             #[cfg(feature = "demo-d440c-nwdaf-paging")]
             d440c_mode: || nextgsim_demo::active_mode(crate::demo::D440C_KEY),
+            #[cfg(test)]
+            paging_lines: Vec::new(),
             downlink_teid_counter: 0,
             is_initialized: false,
             mbs_ngap_sessions: NgapMbsManager::new(),
@@ -5171,6 +5178,13 @@ impl NgapTask {
     // Paging (amfg-06)
     // ========================================================================
 
+    /// Logs one INFO line of an inbound PAGING.
+    fn log_paging(&mut self, line: String) {
+        #[cfg(test)]
+        self.paging_lines.push(line.clone());
+        info!("{line}");
+    }
+
     /// Handles an inbound PAGING from the AMF (TS 38.413 §8.6.1 / §9.2.3.1).
     ///
     /// Matches the TAIListForPaging against this gNB's served TAI and, on a
@@ -5218,23 +5232,21 @@ impl NgapTask {
             tai_list_for_paging.extend_from_slice(&tai.tac);
         }
 
-        info!(
+        self.log_paging(format!(
             "PAGING from AMF[{}]: matched {} served TAI(s); triggering RRC Paging",
             client_id,
             matching.len()
-        );
+        ));
 
         // Demo d440c-nwdaf-paging (nextgsim#464): show what the AMF's Assistance
         // Data for Paging asked of this gNB (TS 38.413 §8.5.1.2: it "may be
         // used"). Logged only; the paging below is unchanged.
         #[cfg(feature = "demo-d440c-nwdaf-paging")]
         if let (Some(_), Some(assistance)) = ((self.d440c_mode)(), &paging.assistance_data) {
-            nextgsim_demo::demo_log!(
-                info,
+            self.log_paging(nextgsim_demo::demo_line(
                 crate::demo::D440C_KEY,
-                "{}",
-                crate::demo::d440c_assistance_line(assistance)
-            );
+                format_args!("{}", crate::demo::d440c_assistance_line(assistance)),
+            ));
         }
 
         let msg = RrcMessage::Paging {
@@ -8916,6 +8928,10 @@ pub(crate) mod tests {
             assistance_data: None,
         };
         task.handle_paging(1, paging).await;
+        assert_eq!(
+            task.paging_lines,
+            ["PAGING from AMF[1]: matched 1 served TAI(s); triggering RRC Paging"]
+        );
 
         match rrc_rx.try_recv() {
             Ok(TaskMessage::Message(RrcMessage::Paging {
@@ -9004,12 +9020,12 @@ pub(crate) mod tests {
     mod d440c_paging_assistance {
         use super::*;
         use nextgsim_ngap::procedures::paging::decode_paging;
-        use std::sync::{Arc, Mutex};
 
         /// amfd's NWDAF-steered attempt 1 of 5 (next scope `changed`) to TAI
         /// 999-70 TAC 1, Recommended Cells [NCI 0x10, NCI 0x20]: the vector the
         /// nextgsim-ngap paging tests decode, captured from nextgcore `9e3d841a`.
         const AMFD_PAGING_CELLS_ATTEMPT_1: &str = "001840330000030073400700080000000001006740070099f907000001000b401660100099f90700000001000099f90700000002040220";
+        const MATCHED: &str = "PAGING from AMF[1]: matched 1 served TAI(s); triggering RRC Paging";
         const LINE: &str = "[demo:d440c-nwdaf-paging] PAGING assistance: cells=[0x10,0x20] attempt 1/5 next-scope=changed";
 
         fn unhex(s: &str) -> Vec<u8> {
@@ -9019,21 +9035,9 @@ pub(crate) mod tests {
                 .collect()
         }
 
-        #[derive(Clone, Default)]
-        struct Captured(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         /// One amfd PAGING through `handle_paging` with D440C's mode as given:
-        /// what the gNB logged, and whether it still paged over RRC.
-        async fn page(mode: fn() -> Option<String>) -> (String, bool) {
+        /// the lines the gNB logged, and whether it still paged over RRC.
+        async fn page(mode: fn() -> Option<String>) -> (Vec<String>, bool) {
             let config = GnbConfig {
                 plmn: Plmn::new(999, 70, false),
                 ..test_config()
@@ -9044,24 +9048,12 @@ pub(crate) mod tests {
             task.create_amf_context(1);
             task.d440c_mode = mode;
             let paging = decode_paging(&unhex(AMFD_PAGING_CELLS_ATTEMPT_1)).expect("amfd PAGING");
-
-            let sink = Captured::default();
-            let writer = sink.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .with_max_level(tracing::Level::DEBUG)
-                .finish();
-            {
-                let _guard = tracing::subscriber::set_default(subscriber);
-                task.handle_paging(1, paging).await;
-            }
+            task.handle_paging(1, paging).await;
             let paged = matches!(
                 rrc_rx.try_recv(),
                 Ok(TaskMessage::Message(RrcMessage::Paging { .. }))
             );
-            let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-            (logs, paged)
+            (task.paging_lines, paged)
         }
 
         /// Demo on: the gNB logs the cells amfd recommended, in amfd's order,
@@ -9069,7 +9061,7 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn demo_on_logs_amfds_cells_and_attempt_and_still_pages() {
             let (logs, paged) = page(|| Some("nwdaf-mobility".into())).await;
-            assert!(logs.contains(LINE), "{logs}");
+            assert_eq!(logs, [MATCHED, LINE]);
             assert!(paged, "the PAGING must still reach RRC");
         }
 
@@ -9078,12 +9070,7 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn demo_off_logs_no_assistance_line_and_still_pages() {
             let (logs, paged) = page(|| None).await;
-            assert!(
-                logs.contains("PAGING from AMF[1]: matched 1 served TAI"),
-                "{logs}"
-            );
-            assert!(!logs.contains("PAGING assistance"), "{logs}");
-            assert!(!logs.contains("[demo:"), "{logs}");
+            assert_eq!(logs, [MATCHED]);
             assert!(paged);
         }
     }
