@@ -647,7 +647,7 @@ pub async fn serve_callbacks(
     ids: CallbackIds,
     tx: mpsc::Sender<(String, Bytes)>,
 ) {
-    serve_callbacks_with(listener, ids, tx, REFUSAL_SUMMARY).await;
+    serve_callbacks_with(listener, ids, tx, Refusals::new(REFUSAL_SUMMARY)).await;
 }
 
 /// Refused callback connections, summarised at most once per `every`.
@@ -656,6 +656,10 @@ struct Refusals {
     count: u64,
     latest: Option<SocketAddr>,
     due: tokio::time::Instant,
+    /// Test builds only: the summaries warned, in order. A thread-scoped
+    /// capture of the log can lose lines in parallel runs (nextgsim#805).
+    #[cfg(test)]
+    summaries: Arc<Mutex<Vec<String>>>,
 }
 
 impl Refusals {
@@ -665,6 +669,8 @@ impl Refusals {
             count: 0,
             latest: None,
             due: tokio::time::Instant::now(),
+            #[cfg(test)]
+            summaries: Arc::default(),
         }
     }
 
@@ -684,7 +690,7 @@ impl Refusals {
     /// Warn with the window's count, if any, and start the next window.
     fn flush(&mut self) {
         if self.count > 0 {
-            tracing::warn!(
+            let line = format!(
                 "[demo:{}] T8 listener: {} connection(s) refused since the last summary \
                  (latest from {}): every slot its source may take is busy or opening",
                 super::KEY,
@@ -692,6 +698,9 @@ impl Refusals {
                 self.latest
                     .map_or_else(|| "?".to_string(), |p| p.to_string())
             );
+            #[cfg(test)]
+            lock(&self.summaries).push(line.clone());
+            tracing::warn!("{line}");
         }
         self.count = 0;
         self.due = tokio::time::Instant::now() + self.every;
@@ -702,13 +711,12 @@ async fn serve_callbacks_with(
     listener: TcpListener,
     ids: CallbackIds,
     tx: mpsc::Sender<(String, Bytes)>,
-    summary_every: Duration,
+    mut refusals: Refusals,
 ) {
     let registry = Arc::new(Mutex::new(Registry::default()));
     // Refusals are wire-driven: each is logged at debug, and a warn summary
-    // goes out at most once per `summary_every`, flushed on a timer so the
+    // goes out at most once per `refusals.every`, flushed on a timer so the
     // last window of a burst is reported too.
-    let mut refusals = Refusals::new(summary_every);
     loop {
         let accepted = tokio::select! {
             a = listener.accept() => a,
@@ -1663,76 +1671,54 @@ mod tests {
     /// on a timer, not only when a later refusal comes.
     #[tokio::test]
     async fn the_last_refusal_window_is_flushed_on_a_timer() {
-        if !crate::d445a::stub_nef::loopback_peers_or_skip(
-            "the_last_refusal_window_is_flushed_on_a_timer",
-        ) {
-            return;
-        }
-        let logs = Logs::default();
-        let sub = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .finish();
-        let _guard = tracing::subscriber::set_default(sub);
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let (tx, _rx) = mpsc::channel(4);
+        let refusals = Refusals::new(Duration::from_millis(500));
+        let summaries = refusals.summaries.clone();
         tokio::spawn(serve_callbacks_with(
             l,
             CallbackIds::default(),
             tx,
-            Duration::from_millis(200),
+            refusals,
         ));
+        // One source, so 127.0.0.1 will do and macOS runs this too (#732).
         // Fill the source's slots with connections that stay opening (raw TCP,
         // no h2), then three more: refused. The first refusal warns at once;
         // the other two are only in the window.
         let mut held = Vec::new();
         for _ in 0..MAX_CONNECTIONS_PER_SOURCE {
-            held.push(tcp_from(40, addr).await.unwrap());
+            held.push(tcp_from(1, addr).await.unwrap());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         for _ in 0..3 {
-            held.push(tcp_from(40, addr).await.unwrap());
+            held.push(tcp_from(1, addr).await.unwrap());
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let text = logs.text();
-        assert!(
-            text.contains("1 connection(s) refused"),
-            "the first refusal warns at once: {text}"
+        // No later refusal comes, so only the timer can report the window.
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while lock(&summaries).len() < 2 && Instant::now() < give_up {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let summary = |count: usize, latest: &tokio::net::TcpStream| {
+            format!(
+                "[demo:d445a-fl-t8] T8 listener: {count} connection(s) refused since the last \
+                 summary (latest from {}): every slot its source may take is busy or opening",
+                latest.local_addr().unwrap()
+            )
+        };
+        let lines = lock(&summaries).clone();
+        let first = &held[MAX_CONNECTIONS_PER_SOURCE];
+        assert_eq!(
+            lines.first(),
+            Some(&summary(1, first)),
+            "the first refusal warns at once: {lines:?}"
         );
-        assert!(
-            text.contains("2 connection(s) refused"),
-            "the burst's last window was never reported: {text}"
+        assert_eq!(
+            lines.get(1..),
+            Some(&[summary(2, held.last().unwrap())][..]),
+            "the burst's last window was never reported: {lines:?}"
         );
-    }
-
-    /// A tracing writer into a buffer.
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<Vec<u8>>>);
-
-    impl Logs {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&lock(&self.0)).into_owned()
-        }
-    }
-
-    impl std::io::Write for Logs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            lock(&self.0).extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
-        type Writer = Logs;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
     }
 
     /// A connection from `127.0.0.octet` to `addr`.
