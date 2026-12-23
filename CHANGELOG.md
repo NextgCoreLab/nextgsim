@@ -280,6 +280,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   clears it. #745
 
 ### Fixed
+- Demo D443B's UE leaves an EAS that stops answering (#472): after two unanswered jobs in a row it
+  now forgets what a notification said of that EAS before it selects again. Before, the re-selection
+  was re-ranked back to it on its advertised estimate, so an EAS that went away without a DISABLED
+  notification kept getting the jobs. Behind `demo-d443b-eas-lifecycle`.
 - **The UE's simulated position travels to the millimetre** (NextgCoreLab/nextgcore#2582). An RLS
   heartbeat carried whole metres, so a moving UE's sensing echoes were up to half a metre off for a
   second at a time, and `sim_truth_log` with them. The heartbeat now ends in three optional
