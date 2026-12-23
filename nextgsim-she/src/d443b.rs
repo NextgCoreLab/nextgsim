@@ -28,6 +28,15 @@
 //! current one takes the next job, a DISABLED current one is re-selected.
 //! In `control`, or with the demo off, a job is D443A's, unchanged.
 //!
+//! # The UE's Act 1 (instantiation)
+//!
+//! [`act1`] is the UE's side of Act 1: an EAS discovery for the AC
+//! `eec.act1.ac_id` naming the EAS `eec.act1.eas_id`, with `easIntTrigSup`
+//! and EdgeApp_2 (TS 24.558 §5.3.2.2.2 e) 1)), so eesd may have that EAS
+//! instantiated and answer with it. By request in `lifecycle`, by a
+//! subscription in `lifecycle-sub` (§5.3.2.3.2 d) 1)), and without
+//! `easIntTrigSup` in `control`. One job then runs on the EAS discovered.
+//!
 //! # Honesty labels
 //! - Scaling an EAS in is the ECSP management system's business, outside
 //!   TS 23.558; a signal to the sidecar stands in for it, and the EAS
@@ -41,6 +50,9 @@
 //!   PDU session; the notification token comes from the UE, with no
 //!   TS 33.558 security.
 
+pub mod act1;
+#[cfg(test)]
+mod act1_tests;
 #[cfg(test)]
 mod act2_tests;
 pub mod notify;

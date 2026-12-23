@@ -3178,6 +3178,44 @@ pub struct EecClientConfig {
     /// otherwise, so a D443A UE is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<EecNotifyConfig>,
+    /// Demo D443B's Act 1 (nextgsim#472): the AC and EAS of the discovery
+    /// that asks the EES to instantiate an EAS. Read only by a UE built with
+    /// `demo-d443b-eas-lifecycle` whose `demo:` block enables it; ignored
+    /// otherwise, so a D443A UE is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act1: Option<EecAct1Config>,
+}
+
+/// Demo D443B's Act 1 (nextgsim#472, non-normative): the EAS discovery with
+/// `easIntTrigSup` (TS 24.558 §5.3.2.2.2 e) 1)) and where its answers are
+/// kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EecAct1Config {
+    /// The `acProf.acId` asked for.
+    pub ac_id: String,
+    /// The `acProf.eass[].easId` asked for: the EAS the EES may instantiate.
+    pub eas_id: String,
+    /// `minimumReqSvcKPIs.reqComp`, sent as a string.
+    #[serde(default = "EecAct1Config::default_req_comp")]
+    pub req_comp: u32,
+    /// The EES's instantiation wait (ms); must equal eesd's
+    /// `ees.eas_instantiation.wait_ms`. The discovery request waits this
+    /// plus 5 s, the subscription's notification this plus 1 s.
+    #[serde(default = "EecAct1Config::default_wait_ms")]
+    pub wait_ms: u64,
+    /// Where each answer body is written as `req-<r>.json`, if anywhere.
+    #[serde(default)]
+    pub bodies_dir: Option<std::path::PathBuf>,
+}
+
+impl EecAct1Config {
+    fn default_req_comp() -> u32 {
+        100
+    }
+    fn default_wait_ms() -> u64 {
+        15_000
+    }
 }
 
 /// Demo D443B's receiver for the EES's EAS discovery notifications

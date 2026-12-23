@@ -364,6 +364,29 @@ impl SbiClient {
         self.request(Method::POST, uri, Some(body), scope).await
     }
 
+    /// [`Self::post_json`] with its own attempt timeout instead of
+    /// [`SbiClientConfig::timeout`], for a call the server may hold open
+    /// longer than the client's other calls take (an EES that waits for an
+    /// EAS instantiation before it answers). Still sent exactly once.
+    pub async fn post_json_within<B: Serialize>(
+        &self,
+        uri: &str,
+        body: &B,
+        scope: Option<&Scope>,
+        timeout: Duration,
+    ) -> SbiResult<SbiResponse> {
+        let body = Bytes::from(serde_json::to_vec(body)?);
+        self.request_within(
+            Method::POST,
+            uri,
+            Some(body),
+            HeaderValue::from_static("application/json"),
+            scope,
+            timeout,
+        )
+        .await
+    }
+
     /// `PUT` a JSON body to `uri` (retried, being idempotent).
     pub async fn put_json<B: Serialize>(
         &self,
@@ -431,6 +454,20 @@ impl SbiClient {
         body_type: HeaderValue,
         scope: Option<&Scope>,
     ) -> SbiResult<SbiResponse> {
+        self.request_within(method, uri, body, body_type, scope, self.config.timeout)
+            .await
+    }
+
+    /// [`Self::request_typed`] with `timeout` per attempt.
+    async fn request_within(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<Bytes>,
+        body_type: HeaderValue,
+        scope: Option<&Scope>,
+        timeout: Duration,
+    ) -> SbiResult<SbiResponse> {
         let target = parse_target(uri)?;
         let token = match (&self.config.oauth2, scope) {
             (Some(o), Some(s)) => Some(self.tokens.get(self, o, s).await?),
@@ -439,7 +476,14 @@ impl SbiClient {
         };
         let content_type = body.as_ref().map(|_| body_type);
         let resp = self
-            .send_with_retries(&method, &target, body, content_type, token.as_ref())
+            .send_within(
+                &method,
+                &target,
+                body,
+                content_type,
+                token.as_ref(),
+                timeout,
+            )
             .await?;
         match resp.status {
             StatusCode::UNAUTHORIZED => {
@@ -467,6 +511,27 @@ impl SbiClient {
         content_type: Option<HeaderValue>,
         token: Option<&AccessToken>,
     ) -> SbiResult<SbiResponse> {
+        self.send_within(
+            method,
+            target,
+            body,
+            content_type,
+            token,
+            self.config.timeout,
+        )
+        .await
+    }
+
+    /// [`Self::send_with_retries`] with `timeout` per attempt.
+    async fn send_within(
+        &self,
+        method: &Method,
+        target: &Target,
+        body: Option<Bytes>,
+        content_type: Option<HeaderValue>,
+        token: Option<&AccessToken>,
+        timeout: Duration,
+    ) -> SbiResult<SbiResponse> {
         let attempts = if is_idempotent(method) {
             1 + self.config.retries
         } else {
@@ -478,7 +543,7 @@ impl SbiClient {
             attempt += 1;
             let last = attempt >= attempts;
             let outcome = tokio::time::timeout(
-                self.config.timeout,
+                timeout,
                 self.send_once(method, target, body.clone(), content_type.clone(), token),
             )
             .await;
@@ -498,7 +563,7 @@ impl SbiClient {
                 Err(_) => {
                     self.evict(&target.pool_key()).await;
                     if last {
-                        return Err(SbiError::Timeout(self.config.timeout));
+                        return Err(SbiError::Timeout(timeout));
                     }
                     "timeout".to_string()
                 }

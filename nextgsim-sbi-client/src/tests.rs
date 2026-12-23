@@ -336,6 +336,55 @@ async fn a_timed_out_post_is_sent_exactly_once() {
     assert_eq!(stub.count("/subscriptions"), 1, "a POST is never retried");
 }
 
+/// nextgsim#472 P3b: `post_json_within` waits its own timeout, not the
+/// client's: an answer 500 ms late is received under a 300 ms client
+/// timeout with 2 s given, once; a plain POST on the same client still
+/// times out at 300 ms; and the call's own timeout is enforced and reported.
+#[tokio::test]
+async fn a_post_within_its_own_timeout_outlasts_the_client_s_472() {
+    let stub = Stub::start(|_| Reply::new(200, "{}").delayed(Duration::from_millis(500))).await;
+    let c = SbiClient::new(fast());
+    let r = c
+        .post_json_within(
+            &stub.url("/discovery"),
+            &serde_json::json!({}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+    assert!(matches!(&r, Ok(r) if r.status == StatusCode::OK), "{r:?}");
+    assert_eq!(stub.count("/discovery"), 1);
+    let err = c
+        .post_json(&stub.url("/plain"), &serde_json::json!({}), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SbiError::Timeout(t) if t == Duration::from_millis(300)),
+        "{err:?}"
+    );
+    let started = std::time::Instant::now();
+    let err = c
+        .post_json_within(
+            &stub.url("/short"),
+            &serde_json::json!({}),
+            None,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SbiError::Timeout(t) if t == Duration::from_millis(100)),
+        "{err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(290),
+        "{:?}",
+        started.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(stub.count("/short"), 1, "a POST is never retried");
+}
+
 #[tokio::test]
 async fn a_503_get_is_retried_until_it_succeeds_but_a_503_post_is_not() {
     let n = Arc::new(AtomicUsize::new(0));

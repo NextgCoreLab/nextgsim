@@ -18,6 +18,18 @@ use super::{EASREG_PATH, EECREG_PATH, VENDOR_MEMBER};
 /// The discovery subscriptions collection (eesd's; `d443b::notify` names it
 /// too, but this stub builds without that feature).
 const EASDISC_SUBS_PATH: &str = "/eees-easdiscovery/v1/subscriptions";
+/// eesd's request-discovery route (d443b's Act 1).
+const DISCOVERY_PATH: &str = "/eees-easdiscovery/v1/eas-profiles/request-discovery";
+
+/// How the stub answers a request-discovery (d443b's Act 1).
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // d443b tests only
+pub enum DiscReply {
+    /// This status, no body (204: no EAS).
+    Status(u16),
+    /// 200 with this body.
+    Json(Value),
+}
 
 /// A request the stub saw.
 #[derive(Debug, Clone)]
@@ -58,6 +70,11 @@ struct State {
     subs: BTreeMap<String, Value>,
     /// Answer a subscription POST with this status instead.
     sub_reply: Option<u16>,
+    /// The request-discovery answer, and how long it is held.
+    disc_reply: DiscReply,
+    disc_delay: std::time::Duration,
+    /// The next subscription DELETEs answer these statuses instead.
+    sub_delete_fail: std::collections::VecDeque<u16>,
 }
 
 /// The stub.
@@ -83,6 +100,9 @@ impl StubEes {
             nrf_heartbeat: None,
             subs: BTreeMap::new(),
             sub_reply: None,
+            disc_reply: DiscReply::Status(204),
+            disc_delay: std::time::Duration::ZERO,
+            sub_delete_fail: std::collections::VecDeque::new(),
         }));
         let st = state.clone();
         tokio::spawn(async move {
@@ -118,7 +138,12 @@ impl StubEes {
                                 authorization: hdr(http::header::AUTHORIZATION),
                                 body: buf.to_vec(),
                             };
+                            let held = seen.path == DISCOVERY_PATH;
                             let (status, location, out) = route(&st, seen);
+                            let delay = st.lock().unwrap().disc_delay;
+                            if held && !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
                             let mut b = Response::builder().status(status);
                             if let Some(loc) = location {
                                 b = b.header(http::header::LOCATION, loc);
@@ -198,6 +223,20 @@ impl StubEes {
     #[allow(dead_code)] // d443b tests only
     pub fn sub_reply(&self, status: Option<u16>) {
         self.state.lock().unwrap().sub_reply = status;
+    }
+
+    /// Answer request-discovery with `r`, after `delay`.
+    #[allow(dead_code)] // d443b tests only
+    pub fn disc_reply(&self, r: DiscReply, delay: std::time::Duration) {
+        let mut s = self.state.lock().unwrap();
+        s.disc_reply = r;
+        s.disc_delay = delay;
+    }
+
+    /// The next subscription DELETEs answer `statuses`, one each.
+    #[allow(dead_code)] // d443b tests only
+    pub fn fail_sub_deletes(&self, statuses: &[u16]) {
+        self.state.lock().unwrap().sub_delete_fail.extend(statuses);
     }
 
     /// Register an EAS as the sidecar would (for the d443b tests, which
@@ -363,6 +402,10 @@ fn route(st: &Mutex<State>, seen: Seen) -> (StatusCode, Option<String>, Option<V
                 Some(stored),
             )
         }
+        "POST" if path == DISCOVERY_PATH => match s.disc_reply.clone() {
+            DiscReply::Status(code) => (StatusCode::from_u16(code).unwrap(), None, None),
+            DiscReply::Json(v) => (StatusCode::OK, None, Some(v)),
+        },
         "PUT" if id_of(path, EASDISC_SUBS_PATH).is_some() => {
             let id = id_of(path, EASDISC_SUBS_PATH).unwrap();
             if !s.subs.contains_key(&id) {
@@ -436,6 +479,11 @@ fn route(st: &Mutex<State>, seen: Seen) -> (StatusCode, Option<String>, Option<V
             (StatusCode::OK, None, Some(r.clone()))
         }
         "DELETE" => {
+            if id_of(path, EASDISC_SUBS_PATH).is_some() {
+                if let Some(code) = s.sub_delete_fail.pop_front() {
+                    return (StatusCode::from_u16(code).unwrap(), None, None);
+                }
+            }
             let gone = id_of(path, EASREG_PATH)
                 .and_then(|id| s.eas.remove(&id))
                 .or_else(|| id_of(path, EECREG_PATH).and_then(|id| s.eec.remove(&id)))
