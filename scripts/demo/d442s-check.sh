@@ -31,9 +31,11 @@
 #                   ready within it of the restart (d442s-gates.sh): its
 #                   second start and confirmed track,
 #                   gnb-west's SEN2 set up again, the AF subscribed again. Then
-#                   the drone moves: the second life's HINT is UNKNOWN and
-#                   refused, the A3 chain. A gate not met fails the run (1),
-#                   naming each missing event.
+#                   the drone moves: the second life has validated the rest of
+#                   the hover on its own epochs, so its HINT is PASS and gnb-west
+#                   hands the UE over on it, with nothing of the first life
+#                   carried over. A gate not met fails the run (1), naming each
+#                   missing event.
 #   off-all         every demo off (senf off-kill, both gNBs demo.enabled false):
 #                   D442A's off checks, no D442S trace, the A3 chain.
 #   off-senf SHAPE  senf's D442S off (off, off-disabled, off-kill for key-absent,

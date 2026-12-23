@@ -35,14 +35,16 @@ HOVER = (30.0, -32.0, 40.0)
 WAYPOINTS = [(48.0, -14.0, 40.0), (60.0, -5.0, 40.0), (72.0, -1.0, 40.0), (85.0, 0.0, 40.0)]
 SPEED = {"p1": 2.5, "p2": 1.5}
 START_S = 30.0
+# senf-restart holds the hover this much longer (d442s-gates.sh).
+HOLD_S = 40.0
 UE_ID = 1
 
 
-def drone_at(t_s, speed):
+def drone_at(t_s, speed, start=START_S):
     """Where the drone is t_s after the UE starts: the hover, then the route."""
-    if t_s <= START_S:
+    if t_s <= start:
         return HOVER
-    left = (t_s - START_S) * speed
+    left = (t_s - start) * speed
     here = HOVER
     for wp in WAYPOINTS:
         leg = math.dist(here, wp)
@@ -54,11 +56,11 @@ def drone_at(t_s, speed):
     return WAYPOINTS[-1]
 
 
-def t_c_s(speed):
+def t_c_s(speed, start=START_S):
     """t_c by bisection on d_west - d_east, written apart from the scorer's
     interpolation."""
-    f = lambda t: math.dist(drone_at(t, speed), WEST) - math.dist(drone_at(t, speed), EAST)  # noqa: E731
-    lo, hi = START_S, 200.0
+    f = lambda t: math.dist(drone_at(t, speed, start), WEST) - math.dist(drone_at(t, speed, start), EAST)  # noqa: E731
+    lo, hi = start, 200.0
     for _ in range(60):
         mid = (lo + hi) / 2
         lo, hi = (lo, mid) if f(mid) >= 0 else (mid, hi)
@@ -84,8 +86,9 @@ class Run:
     def __init__(self, arm="main", path="p1", shape=None):
         self.arm, self.path, self.shape = arm, path, shape
         self.speed = SPEED[path]
-        self.t_c = T0 + int(round(t_c_s(self.speed) * 1000))
-        self.end = T0 + 80_000
+        self.start = START_S + (HOLD_S if arm == "senf-restart" else 0)
+        self.t_c = T0 + int(round(t_c_s(self.speed, self.start) * 1000))
+        self.end = T0 + 80_000 + int(self.start - START_S) * 1000
         self.senf, self.west, self.east, self.ue, self.af, self.amf = [], [], [], [], [], []
         self.truth, self.notifies, self.actions, self.sen2 = [], [], [], []
         self.metrics = "# TYPE senf_sen2_late_dropped_total counter\nsenf_sen2_late_dropped_total 0\n"
@@ -116,7 +119,7 @@ class Run:
         self.af.append((T0 - 9_000, "AF: SUBSCRIBED sub=se-1 mode=event"))
         self.ue.append((T0, E + "nextgsim_ue: UE started"))
         self.ue.append((T0 + 5_000, E + "nextgsim_ue: Creating TUN interface for PDU session 1 with IP 10.45.0.2"))
-        self.ue.append((T0 + 30_000, E + "nextgsim_ue: Simulated motion started"))
+        self.ue.append((T0 + int(self.start) * 1000, E + "nextgsim_ue: Simulated motion started"))
         self.amf.append((T0 + 3_000, "INFO amfd: Registration of imsi-999700000000001 accepted"))
         for sene, nci, (e, n, u) in (("west", 16, WEST), ("east", 32, EAST)):
             self.sen2.append({"arrivalMs": T0 - 19_000, "endpoint": "setup",
@@ -225,11 +228,14 @@ class Run:
         self.a3_chain()
 
     def arm_senf_restart(self, oid2=OID2):
-        # senf dies at r and starts again 2 s later; gnb-west sets SEN2 up
-        # again, the AF subscribes again (SUBSCRIPTION_NOT_FOUND) and the
+        # The hover is held HOLD_S longer. senf dies at r, 15 s after its
+        # first life's track, and starts again 2 s later; gnb-west sets SEN2
+        # up again, the AF subscribes again (SUBSCRIPTION_NOT_FOUND) and the
         # notifies resume 8 s after r, with the drone as oid2 (senfd numbers
-        # from 1 in each life, so it may be OID again).
-        r = self.t_c - 12_000
+        # from 1 in each life, so it may be OID again). The second life
+        # validates the rest of the hover, so its HINT is PASS and gnb-west
+        # acts on it; senfd repeats the HINT, refused in the holdoff.
+        r = T0 + 19_000
         self.facts["restart_ms"] = r
         self.restart_at = r
         self.resume_at = r + 8_000
@@ -240,9 +246,33 @@ class Run:
         self.af.append((r + 7_000, f"AF: SUBSCRIBED sub={SP_RESUB} mode=periodic"))
         self.af.append((r + 7_010, "AF: SUBSCRIBED sub=5e0b8d61c4a7f392 mode=event"))
         self.senf.append((r + 6_000, E + f"nextgcore_senfd: track obj={oid2} confirmed (seneId west)"))
-        self.senf_hint(self.t_c - 1_100, validation="UNKNOWN", n=4, oid=oid2)
-        self.gnb(f"ISAC: SEN2 hint obj={oid2} refused validation=UNKNOWN n=4", self.t_c - 1_050)
-        self.a3_chain()
+        # The {west} phase ends at the predicted entry; its lines come once
+        # its last epoch settles.
+        ends, settled = self.t_c - 9_000, self.t_c - 6_000
+        self.verdict_at = settled
+        for t in range(self.resume_at, ends, 1_000):
+            self.epoch(t, settled, oid2)
+        self.verdict(settled, (ends - self.resume_at) // 1_000)
+        for t in range(self.resume_at + ((ends - self.resume_at) // 1_000 + 1) * 1_000, self.t_c + 2_000, 1_000):
+            self.epoch(t, self.t_c + 8_000, oid2, phase="{west,east}")
+        self.senf_hint(self.t_c - 1_100, n=28, oid=oid2)
+        self.hinted_ho(oid2)
+        self.gnb(f"ISAC: SEN2 hint obj={oid2} refused reason=duplicate_in_holdoff (in_ms=-163)", self.t_c - 100)
+        self.record("refused", reason="duplicate_in_holdoff", oid=oid2)
+        self.isac["west"] = isac(s.isac_hints(self.isac["west"])["hints"],
+                                 counters={"received": 2, "sent": 1, "acted": 1, "failed": 0,
+                                           "refused": {"duplicate_in_holdoff": 1}})
+
+    def epoch(self, t, at, oid, phase="{west}", sub=SP_RESUB):
+        """senfd's line, logged at `at`, for the matched epoch at t."""
+        self.senf.append((at, E + f"nextgcore_senfd::validating: SENF validation-epoch sub={sub} phase={phase} "
+                          f"t={ta.rfc3339(t)} drone={oid} truth_t={ta.rfc3339(t)} err_h=0.300 err_v=0.100 "
+                          "acc_h=1 acc_v=1 cov95=1"))
+
+    def verdict(self, at, n, phase="{west}"):
+        self.senf.append((at, E + f"nextgcore_senfd::validating: SENF validation phase={phase} n={n} "
+                          f"acc_h={n}/{n} acc_v={n}/{n} cov95={n}/{n} no_drone=0 no_truth=0 no_velocity=0 "
+                          "floor=20 verdict=PASS"))
 
     def arm_off_all(self):
         self.senf.append((T0 - 31_500, W + "nextgcore_senfd: senf.sen2.capture_path /var/lib/senf/sen2.jsonl "
@@ -293,14 +323,14 @@ class Run:
         oid = OID
         if getattr(self, "resume_at", None) is not None and t + 30 >= self.resume_at:
             oid = self.resume_oid
-        return [ta.wire_object(oid, (p[0] + 0.3, p[1] - 0.2, p[2]), t, h_speed=self.speed * 3.6 if t > T0 + 30_000
+        return [ta.wire_object(oid, (p[0] + 0.3, p[1] - 0.2, p[2]), t, h_speed=self.speed * 3.6 if t > T0 + self.start * 1000
                                else 0.0, bearing=45)]
 
     def write(self, d):
         self.truth = []
         for k in range(0, (self.end - T0) // 200 + 1):
             t = T0 + k * 200
-            p = drone_at(k * 0.2, self.speed)
+            p = drone_at(k * 0.2, self.speed, self.start)
             self.truth.append({"t_ms": t, "x": round(p[0], 3), "y": round(p[1], 3), "z": round(p[2], 3)})
         notifies = list(self.notifies)
         sen2 = list(self.sen2)
@@ -308,7 +338,7 @@ class Run:
         hint_at = getattr(self, "hint_at", None)
         for k in range(0, (self.end - T0) // 1000 + 1):
             t = T0 + k * 1000
-            p = drone_at(k, self.speed)
+            p = drone_at(k, self.speed, self.start)
             # senfd keeps its Nsenf subscriptions in memory: no S-P notify
             # follows a senf restart until the AF has subscribed again.
             restarted = self.arm == "senf-restart" and t + 30 >= self.restart_at
@@ -687,25 +717,125 @@ class ScoreTest(unittest.TestCase):
         r.resume_at = None
         self.assertFailsWith(r, "senf-restart: no S-P notify under the re-subscription")
 
-    def test_senf_restart_needs_unknown_for_the_new_track(self):
+    def rehint(self, r, **kw):
+        """r with its HINT line and command replaced."""
+        r.senf = [x for x in r.senf if "mobility-hint" not in x[1]]
+        r.senf_hint(kw.pop("at", r.t_c - 1_100), oid=kw.pop("oid", OID2), **kw)
+        return r
+
+    def test_senf_restart_passes_on_both_paths(self):
+        for path in ("p1", "p2"):
+            with self.subTest(path=path):
+                got = self.assertPasses(Run("senf-restart", path), path=path)
+                self.assertGreaterEqual(got["facts"]["life2_epochs_before_hint"], 28)
+
+    def test_senf_restart_needs_the_second_life_to_re_earn_pass(self):
+        for validation in ("UNKNOWN", "FAIL"):
+            with self.subTest(validation=validation):
+                self.assertFailsWith(self.rehint(Run("senf-restart"), validation=validation),
+                                     f"senf-restart: HINT validation={validation}, expected PASS")
+        self.assertFailsWith(self.rehint(Run("senf-restart"), n=19), "senf-restart: vacuous: HINT n=19 < 20")
+
+    def test_senf_restart_needs_a_hint_of_the_second_life(self):
+        # A first-life HINT for the same objectId is not the second life's.
+        r = SameIdRestart("senf-restart")
+        self.rehint(r, oid=OID, at=r.restart_at - 500)
+        self.assertFailsWith(r, f"senf-restart: no `SENF mobility-hint obj={OID}` line")
+
+    def test_senf_restart_a_stale_first_life_pass_fails(self):
+        # A PASS on the first life's epochs: sent before the second life has
+        # a verdict, and resting on more epochs than that life has matched.
         r = Run("senf-restart")
-        r.west = [x for x in r.west if "refused validation=UNKNOWN" not in x[1]]
-        self.assertFailsWith(r, "senf-restart: expected refused validation=UNKNOWN on gnb-west for obj=12@life2 "
-                                "after its second setup")
+        got = self.assertFailsWith(self.rehint(r, at=r.resume_at + 3_000, n=28),
+                                   "senf-restart: a PASS HINT")
+        self.assertTrue(any("the HINT's n=28 exceeds the second life's 4 matched epochs" in f
+                            for f in got["fails"]), got["fails"])
+
+    def test_senf_restart_n_counts_only_the_second_lifes_epochs(self):
+        # Boundary: n may equal the life's matched epochs, not exceed them.
+        own = self.assertPasses(Run("senf-restart"))["facts"]["life2_epochs_before_hint"]
+        self.assertPasses(self.rehint(Run("senf-restart"), n=own))
+        self.assertFailsWith(self.rehint(Run("senf-restart"), n=own + 1),
+                             f"senf-restart: the HINT's n={own + 1} exceeds the second life's {own} matched epochs")
+
+    def test_senf_restart_a_first_life_epoch_after_the_restart_fails(self):
+        text = "validation epoch(s) are not its own"
+        r = Run("senf-restart")
+        r.epoch(r.restart_at - 3_000, r.verdict_at, OID2)
+        self.assertFailsWith(r, text)
+        r = Run("senf-restart")
+        r.epoch(r.resume_at + 5_000, r.verdict_at, OID2, sub="sp-1")
+        self.assertFailsWith(r, text)
+        r = Run("senf-restart")
+        r.senf = [x for x in r.senf if "validation-epoch" not in x[1]]
+        self.assertFailsWith(r, "senf-restart: 0 of the second life's 0 " + text)
+
+    def test_senf_restart_needs_a_second_life_verdict(self):
+        r = Run("senf-restart")
+        r.senf = [x for x in r.senf if "SENF validation phase=" not in x[1]]
+        # The first life's own verdict does not stand in for it.
+        r.verdict(r.restart_at - 1_000, 14)
+        self.assertFailsWith(r, "senf-restart: no `SENF validation phase=` verdict after the second start")
+
+    def test_senf_restart_an_action_before_the_first_verdict_fails(self):
+        r = Run("senf-restart")
+        r.senf = [x for x in r.senf if "SENF validation phase=" not in x[1]]
+        r.verdict(r.hint_at + 100, 30)
+        self.assertFailsWith(r, "senf-restart: gnb-west acted before the second life's first verdict")
+
+    def test_senf_restart_an_action_before_the_second_setup_fails(self):
+        text = "senf-restart: gnb-west acted on a hint before its second setup (the first life's)"
+        r = Run("senf-restart")
+        r.gnb(f"ISAC: SEN2 hint obj={OID} acted (UE {UE_ID})", r.restart_at - 500)
+        self.assertFailsWith(r, text)
+        r = Run("senf-restart")
+        r.west.append((r.restart_at - 500, E + f"nextgsim_gnb::rrc: RRC: sensing-hinted handover for UE {UE_ID} "
+                       f"to cell 32 (obj {OID}, crossing in 1000 ms)"))
+        self.assertFailsWith(r, text)
+
+    def test_senf_restart_a_first_life_object_after_the_restart_fails(self):
+        r = Run("senf-restart")
+        r.senf_hint(r.t_c - 1_000, oid=OID)
+        self.assertFailsWith(r, f"senf-restart: a HINT for obj={OID}, which the second life never confirmed")
+        r = Run("senf-restart")
+        r.west.append((r.t_c - 500, E + f"nextgsim_gnb::rrc: RRC: sensing-hinted handover for UE {UE_ID} "
+                       f"to cell 32 (obj {OID}, crossing in 1000 ms)"))
+        self.assertFailsWith(r, f"senf-restart: gnb-west started a hinted handover for obj={OID}, not {OID2}@life2")
+
+    def test_senf_restart_needs_the_hinted_handover(self):
+        r = Run("senf-restart")
+        r.west = [x for x in r.west if "sensing-hinted" not in x[1]]
+        self.assertFailsWith(r, f"senf-restart: gnb-west: 0 sensing-hinted handover(s), 1 acted, for obj={OID2}")
+        r = Run("senf-restart")
+        r.west = [(ms, x.replace("to cell 32", "to cell 16")) for ms, x in r.west]
+        self.assertFailsWith(r, "senf-restart: gnb-west: 1 sensing-hinted handover(s), 1 acted")
+        r = Run("senf-restart")
+        r.ue.append((r.hint_at + 100, E + "nextgsim_ue::rrc: MEAS: A3 entering pci=32 serving=-84 neighbour=-87"))
+        self.assertFailsWith(r, "senf-restart: the UE logged A3 entering pci=32 before the handover command")
+
+    def test_senf_restart_needs_one_handover_and_its_relocation(self):
+        r = Run("senf-restart")
+        r.amf.append((r.t_c + 5_000, "INFO amfd: HandoverRequired (amf_ue_ngap_id=1, ran_ue_ngap_id=1, type=Intra5gs)"))
+        self.assertFailsWith(r, "senf-restart: amfd logged 2 HandoverRequired, expected exactly one")
+        r = Run("senf-restart")
+        r.amf = [x for x in r.amf if "relocated" not in x[1]]
+        self.assertFailsWith(r, "senf-restart: no `relocated to target gNB` after the HandoverRequired")
+
+    def test_senf_restart_needs_one_sent_and_acted_in_isac_hints(self):
+        for bad in ({"sent": 2, "acted": 1, "failed": 0}, {"sent": 1, "acted": 0, "failed": 0},
+                    {"sent": 1, "acted": 1, "failed": 1}):
+            with self.subTest(counters=bad):
+                r = Run("senf-restart")
+                r.isac["west"] = isac({}, counters=bad)
+                self.assertFailsWith(r, "senf-restart: isac-hints counters sent/acted/failed are")
+        r = Run("senf-restart")
+        r.isac["west"] = REFUSAL
+        self.assertFailsWith(r, "senf-restart: gnb-west isac-hints is not nextgsim.isac-hints/1")
 
     def test_senf_restart_needs_gnb_west_set_up_again(self):
         r = Run("senf-restart")
         r.west.remove([x for x in r.west if "SEN2 setup sene=west" in x[1]][-1])
         self.assertFailsWith(r, "senf-restart: 1 'SEN2 setup sene=west' line(s) on gnb-west, expected 2")
-
-    def test_senf_restart_a_refusal_before_the_second_setup_is_the_first_lifes(self):
-        # Only a refusal after gnb-west's second setup is the new track's
-        # (with one objectId in both lives, the id cannot tell).
-        r = SameIdRestart("senf-restart")
-        r.west = [x for x in r.west if "refused validation=UNKNOWN" not in x[1]]
-        r.gnb(f"ISAC: SEN2 hint obj={OID} refused validation=UNKNOWN n=4", r.restart_at - 500)
-        self.assertFailsWith(r, f"senf-restart: expected refused validation=UNKNOWN on gnb-west for "
-                                f"obj={OID}@life2 after its second setup")
 
     def test_off_all_a_d442s_line_fails(self):
         r = Run("off-all")
