@@ -32,12 +32,14 @@
 //! installed and the signal keeps its default action.
 //!
 //! Also under D443B (P1b, `nextgsim_she::d443b::sidecar`): `--load-in`, read
-//! on every SIGUSR1, so the load can rise and fall again; the periodic
-//! `EAS-KPI eas= avlComp= reqRate=` line, every `--kpi-log-s` (default 5 s);
-//! and the config's `bind_address`, which the listeners bind while `address`
-//! stays the advertised endPt (a relay in front). All three are refused
-//! unless `demo.d443b-eas-lifecycle` is enabled, and in a build without the
-//! feature.
+//! on every SIGUSR1, so the load can rise and fall again; and the periodic
+//! `EAS-KPI eas= avlComp= reqRate=` line, every `--kpi-log-s` (default 5 s).
+//! Both are refused unless `demo.d443b-eas-lifecycle` is enabled, and in a
+//! build without the feature.
+//!
+//! The config's `bind_address` is what the listeners bind while `address`
+//! stays the advertised endPt (a relay in front). It needs only D443A, as the
+//! sidecar itself does.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -241,15 +243,12 @@ type LoadIn = std::convert::Infallible;
 /// the KPI line.
 type Lifecycle = (Option<LoadIn>, Duration);
 
-/// The first D443B knob that is set: `--load-in`, `--kpi-log-s` or the
-/// config's `bind_address`.
-fn d443b_knob(args: &Args, config: &EasConfig) -> Option<&'static str> {
+/// The first D443B knob that is set: `--load-in` or `--kpi-log-s`.
+fn d443b_knob(args: &Args) -> Option<&'static str> {
     if args.load_in.is_some() {
         Some("--load-in")
     } else if args.kpi_log_s.is_some() {
         Some("--kpi-log-s")
-    } else if config.bind_address.is_some() {
-        Some("bind_address")
     } else {
         None
     }
@@ -259,14 +258,10 @@ fn d443b_knob(args: &Args, config: &EasConfig) -> Option<&'static str> {
 /// is enabled. Enabled, the KPI line runs (default period) and `--load-in`'s
 /// directory must exist.
 #[cfg(feature = "demo-d443b-eas-lifecycle")]
-fn lifecycle(
-    args: &Args,
-    config: &EasConfig,
-    runtime: &DemoRuntime,
-) -> Result<Option<Lifecycle>, String> {
+fn lifecycle(args: &Args, runtime: &DemoRuntime) -> Result<Option<Lifecycle>, String> {
     use nextgsim_she::d443b::{self, sidecar};
     if runtime.mode(d443b::KEY).is_none() {
-        return match d443b_knob(args, config) {
+        return match d443b_knob(args) {
             Some(knob) => Err(format!(
                 "{knob} runs only with demo {k} enabled (demo.enabled and demo.{k}.enabled)",
                 k = d443b::KEY
@@ -280,12 +275,8 @@ fn lifecycle(
 
 /// D443B's knobs in a build without D443B are refused, not ignored.
 #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
-fn lifecycle(
-    args: &Args,
-    config: &EasConfig,
-    _runtime: &DemoRuntime,
-) -> Result<Option<Lifecycle>, String> {
-    match d443b_knob(args, config) {
+fn lifecycle(args: &Args, _runtime: &DemoRuntime) -> Result<Option<Lifecycle>, String> {
+    match d443b_knob(args) {
         Some(knob) => Err(format!(
             "{knob} needs nr-she-eas built with feature demo-d443b-eas-lifecycle"
         )),
@@ -331,7 +322,7 @@ async fn run() -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let (config, runtime, mode) = prepare(&text).map_err(|e| format!("{path}: {e}"))?;
     let export = load_export(&args, &runtime).map_err(|e| format!("{path}: {e}"))?;
-    let lifecycle = lifecycle(&args, &config, &runtime).map_err(|e| format!("{path}: {e}"))?;
+    let lifecycle = lifecycle(&args, &runtime).map_err(|e| format!("{path}: {e}"))?;
     let runtime = nextgsim_demo::install(runtime).map_err(|e| format!("{path}: {e}"))?;
 
     let reflector = bind_when_available(config.stamp_addr()).await?;
@@ -932,7 +923,24 @@ mod tests {
         }
     }
 
-    /// The three D443B knobs, one at a time, as (args, config).
+    /// D443A alone is enough for `bind_address` (its relay), in a build with
+    /// or without D443B; without D443A the sidecar refuses it with the rest.
+    #[test]
+    fn bind_address_needs_only_d443a() {
+        let text = format!("address: 10.60.0.11\nbind_address: 127.0.0.1\n{ON}");
+        let (c, runtime, _) = prepare(&text).unwrap();
+        assert_eq!(c.job_addr(), "127.0.0.1:9471".parse().unwrap());
+        let none = parse_args(&argv("-c e.yaml")).unwrap();
+        assert!(lifecycle(&none, &runtime).unwrap().is_none());
+        let off = text.replace("    enabled: true\n", "    enabled: false\n");
+        let err = prepare(&off).expect_err("D443A off");
+        assert!(
+            err.contains("runs only with demo d443a-edge-budget"),
+            "{err}"
+        );
+    }
+
+    /// The D443B knobs, one at a time, as (args, config).
     fn d443b_knobs(base: &str) -> Vec<(&'static str, Args, String)> {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         vec![
@@ -946,11 +954,6 @@ mod tests {
                 parse_args(&argv("-c e.yaml --kpi-log-s 2")).unwrap(),
                 base.to_string(),
             ),
-            (
-                "bind_address",
-                parse_args(&argv("-c e.yaml")).unwrap(),
-                format!("bind_address: 127.0.0.1\n{base}"),
-            ),
         ]
     }
 
@@ -962,8 +965,8 @@ mod tests {
     fn the_d443b_knobs_are_refused_unless_the_demo_is_enabled_472() {
         for base in [ON.to_string(), with_d443b(false, "lifecycle")] {
             for (knob, args, text) in d443b_knobs(&base) {
-                let (c, runtime, _) = prepare(&text).unwrap();
-                let err = lifecycle(&args, &c, &runtime).expect_err(knob);
+                let (_, runtime, _) = prepare(&text).unwrap();
+                let err = lifecycle(&args, &runtime).expect_err(knob);
                 assert_eq!(
                     err,
                     format!(
@@ -972,30 +975,30 @@ mod tests {
                     )
                 );
             }
-            let (c, runtime, _) = prepare(&base).unwrap();
+            let (_, runtime, _) = prepare(&base).unwrap();
             let none = parse_args(&argv("-c e.yaml")).unwrap();
-            assert!(lifecycle(&none, &c, &runtime).unwrap().is_none());
+            assert!(lifecycle(&none, &runtime).unwrap().is_none());
         }
         for mode in nextgsim_she::d443b::MODES {
             for (knob, args, text) in d443b_knobs(&with_d443b(true, mode)) {
-                let (c, runtime, _) = prepare(&text).unwrap();
-                let (load_in, period) = lifecycle(&args, &c, &runtime).unwrap().expect(knob);
+                let (_, runtime, _) = prepare(&text).unwrap();
+                let (load_in, period) = lifecycle(&args, &runtime).unwrap().expect(knob);
                 assert_eq!(load_in.is_some(), knob == "--load-in", "{knob}");
                 let want = if knob == "--kpi-log-s" { 2 } else { 5 };
                 assert_eq!(period, Duration::from_secs(want), "{knob}");
             }
         }
-        let (c, runtime, _) = prepare(&with_d443b(true, "lifecycle")).unwrap();
+        let (_, runtime, _) = prepare(&with_d443b(true, "lifecycle")).unwrap();
         let none = parse_args(&argv("-c e.yaml")).unwrap();
-        let (load_in, period) = lifecycle(&none, &c, &runtime).unwrap().expect("on");
+        let (load_in, period) = lifecycle(&none, &runtime).unwrap().expect("on");
         assert!(load_in.is_none());
         assert_eq!(period, Duration::from_secs(5));
         let slow = parse_args(&argv("-c e.yaml --kpi-log-s 61")).unwrap();
-        assert!(lifecycle(&slow, &c, &runtime)
+        assert!(lifecycle(&slow, &runtime)
             .unwrap_err()
             .contains("--kpi-log-s 61"));
         let nodir = parse_args(&argv("-c e.yaml --load-in /nonexistent-472/load")).unwrap();
-        assert!(lifecycle(&nodir, &c, &runtime)
+        assert!(lifecycle(&nodir, &runtime)
             .unwrap_err()
             .contains("does not exist"));
     }
@@ -1005,15 +1008,15 @@ mod tests {
     #[test]
     fn the_d443b_knobs_need_the_d443b_build_472() {
         for (knob, args, text) in d443b_knobs(ON) {
-            let (c, runtime, _) = prepare(&text).unwrap();
-            let err = lifecycle(&args, &c, &runtime).expect_err(knob);
+            let (_, runtime, _) = prepare(&text).unwrap();
+            let err = lifecycle(&args, &runtime).expect_err(knob);
             assert_eq!(
                 err,
                 format!("{knob} needs nr-she-eas built with feature demo-d443b-eas-lifecycle")
             );
         }
-        let (c, runtime, _) = prepare(ON).unwrap();
+        let (_, runtime, _) = prepare(ON).unwrap();
         let none = parse_args(&argv("-c e.yaml")).unwrap();
-        assert!(lifecycle(&none, &c, &runtime).unwrap().is_none());
+        assert!(lifecycle(&none, &runtime).unwrap().is_none());
     }
 }

@@ -6,8 +6,8 @@
 //!   without the feature, SIGUSR2 keeps its default action: the process ends
 //!   on the signal and nothing is deregistered.
 //! - P1b: `--load-in` moves the load both ways on SIGUSR1, the periodic
-//!   `EAS-KPI` line follows it, and `bind_address` is bound while `address`
-//!   stays the endPt; none of it without D443B.
+//!   `EAS-KPI` line follows it; neither without D443B. `bind_address` is
+//!   bound while `address` stays the endPt, with D443A alone.
 //!
 //! The EES is a stub over h2c on loopback, as eesd speaks it.
 
@@ -413,9 +413,8 @@ async fn load_in_moves_the_load_both_ways_and_the_kpi_line_follows_472() {
     assert_eq!(patched(&seen), ["5", "40"]);
 }
 
-/// `bind_address` under D443B: the listeners bind it (the job port is taken
-/// on 127.0.0.1), and the registration still advertises `address`.
-#[cfg(feature = "demo-d443b-eas-lifecycle")]
+/// `bind_address` with D443A alone: the listeners bind it (the job port is
+/// taken on 127.0.0.1), and the registration still advertises `address`.
 #[tokio::test(flavor = "multi_thread")]
 async fn bind_address_is_bound_and_address_is_advertised_472() {
     let port = std::net::UdpSocket::bind("127.0.0.1:0")
@@ -425,7 +424,7 @@ async fn bind_address_is_bound_and_address_is_advertised_472() {
         .port();
     let (api_root, seen) = stub_ees(false).await;
     let dir = scratch("bind");
-    let cfg = config(&api_root, D443B_ON)
+    let cfg = config(&api_root, "")
         .replace(
             "address: 127.0.0.1\n",
             "address: 10.60.0.11\nbind_address: 127.0.0.1\n",
@@ -459,7 +458,7 @@ async fn bind_address_is_bound_and_address_is_advertised_472() {
 }
 
 /// Without D443B (no block, or in a build without the feature): no periodic
-/// line, and `--load-in`, `--kpi-log-s` and `bind_address` fail startup.
+/// line, and `--load-in` and `--kpi-log-s` fail startup.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_kpi_line_and_no_d443b_knobs_without_d443b_472() {
     let (api_root, seen) = stub_ees(false).await;
@@ -478,20 +477,12 @@ async fn no_kpi_line_and_no_d443b_knobs_without_d443b_472() {
     assert!(!log.contains("EAS-KPI eas="), "{log}");
 
     let load = dir.join("load").to_string_lossy().into_owned();
-    let knobs: [(&str, Vec<&str>, String); 3] = [
+    let knobs: [(&str, Vec<&str>, String); 2] = [
         ("--load-in", vec!["--load-in", &load], config(&api_root, "")),
         (
             "--kpi-log-s",
             vec!["--kpi-log-s", "2"],
             config(&api_root, ""),
-        ),
-        (
-            "bind_address",
-            vec![],
-            config(&api_root, "").replace(
-                "address: 127.0.0.1\n",
-                "address: 127.0.0.1\nbind_address: 127.0.0.1\n",
-            ),
         ),
     ];
     for (knob, args, cfg) in knobs {

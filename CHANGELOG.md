@@ -32,8 +32,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   a file that cannot be used is one WARN naming the reason, never the contents. Every
   `--kpi-log-s` seconds (default 5) the sidecar logs `EAS-KPI eas=<id> avlComp=<n> reqRate=<r>`,
   `reqRate` being the jobs it executed per second over the period (its own count, not a TS 23.558
-  KPI). The config's `bind_address` is what the listeners bind (a relay in front) while `address`
-  stays the advertised endPt. Part of #472
+  KPI). Part of #472
+- `nr-she-eas`'s config takes `bind_address`: what the listeners bind (a relay in front) while
+  `address` stays the advertised endPt. Like the sidecar itself, it needs only D443A enabled (#811)
 - `nr-cli <gnb> sen2-status` carries `last_error_ms` (#773): the Unix ms at which `last_error`
   was set, `null` until the first failure. Recovery leaves both as they were, so a setup failure
   the client has recovered from is the one older than `last_setup_ms`. Every other key is
