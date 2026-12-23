@@ -18,7 +18,7 @@
 #   Act 1     10 jobs: EES-SEL src=upf-n3+upf-n6 selected=[eas-local,...]
 #             result=201, and all 10 jobs ok on eas-local.
 #   Act 2     eas-local's netem 4 -> 20 ms: once eesd is notified of it
-#             (QOS_MON n6 10.60.0.11 >= 9 ms), 3 jobs: EES-SEL selected=[eas-regional]
+#             (two QOS_MON with n6 10.60.0.11 >= 9 ms), 3 jobs: EES-SEL selected=[eas-regional]
 #             result=201 and the jobs ok on eas-regional; meanwhile eas-local
 #             logs no EAS-REG and no EAS-KPI-PATCH (its registration stays
 #             byte-identical). Reverted after.
@@ -156,18 +156,18 @@ act_cmd() {
     shift
     demo_compose "$@" > /dev/null || { demo_fail "$what: docker compose $* failed"; return 1; }
 }
-# Poll until SERVICE logs a line matching ERE after SINCE, or fail: an act's
-# own lines, not the ones from before it.        SINCE SERVICE ERE SECS
+# Poll until SERVICE logs N lines (default 1) matching ERE after SINCE, or fail:
+# an act's own lines, not the ones from before it.  SINCE SERVICE ERE SECS [N]
 wait_since() {
-    local t="$1" svc="$2" re="$3" secs="$4" f deadline
+    local t="$1" svc="$2" re="$3" secs="$4" n="${5:-1}" f deadline
     f="$DEMO_ARTEFACTS/wait-$svc.log"
     deadline=$(( $(date +%s) + secs ))
     while :; do
         demo_compose logs --no-color --since "$t" "$svc" > "$f" 2>&1 || true
-        if grep -qE -- "$re" "$f"; then return 0; fi
+        if [ "$(grep -cE -- "$re" "$f")" -ge "$n" ]; then return 0; fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
             tail -20 "$f" >&2
-            demo_fail "$svc logged no /$re/ within ${secs}s after $t"
+            demo_fail "$svc logged /$re/ fewer than $n time(s) within ${secs}s after $t"
             return 1
         fi
         sleep 2
@@ -206,9 +206,9 @@ demo_info "Act 1: 10/10 jobs ok on eas-local"
 demo_info "Act 2: eas-local 4 -> 20 ms"
 t2="$(now)"
 act_cmd "Act 2: eas-local netem 20 ms" exec -T eas-local tc qdisc change dev eth0 root netem delay 20ms
-# eesd ranks on the QOS_MON it was last notified (every 2 s), not on smfd's
-# measurement: wait for a notify carrying the new delay.
-wait_since "$t2" ees "QOS_MON rt=[0-9]+ ms n6=\\[$eas_local_re=(9|[1-9][0-9])ms" 60
+# eesd ranks on the median of its last three QOS_MON reports (every 2 s): a new
+# delay counts from the second report that carries it, here and in the acts below.
+wait_since "$t2" ees "QOS_MON rt=[0-9]+ ms n6=\\[$eas_local_re=(9|[1-9][0-9])ms" 60 2
 run_jobs 3
 wait_job 13
 since "$t2" act2-ees.log ees
@@ -223,13 +223,13 @@ touched="$(count 'EAS-REG|EAS-KPI-PATCH' "$DEMO_ARTEFACTS/act2-eas-local.log")"
 demo_info "Act 2: eas-regional selected, eas-local's registration untouched"
 t2r="$(now)"
 act_cmd "Act 2 revert: eas-local netem 4 ms" exec -T eas-local tc qdisc change dev eth0 root netem delay 4ms
-wait_since "$t2r" ees "QOS_MON rt=[0-9]+ ms n6=\\[$eas_local_re=[1-5]ms" 60
+wait_since "$t2r" ees "QOS_MON rt=[0-9]+ ms n6=\\[$eas_local_re=[1-5]ms" 60 2
 
 # Act 3.
 demo_info "Act 3: 20 ms on the gNB's egress"
 t3="$(now)"
 act_cmd "Act 3: gNB netem 20 ms" exec -T gnb-netem tc qdisc add dev eth0 root netem delay 20ms
-wait_since "$t3" ees 'QOS_MON rt=(1[5-9]|[2-9][0-9]) ms' 60
+wait_since "$t3" ees 'QOS_MON rt=(1[5-9]|[2-9][0-9]) ms' 60 2
 run_jobs 2
 wait_job 15
 since "$t3" act3-ees.log ees
@@ -241,7 +241,7 @@ od="$(count 'JOB job=1[45] on-device fallback reason=ees-404' "$DEMO_ARTEFACTS/a
 demo_info "Act 3: 404, both jobs on-device"
 t3r="$(now)"
 act_cmd "Act 3 revert: gNB netem off" exec -T gnb-netem tc qdisc del dev eth0 root
-wait_since "$t3r" ees 'QOS_MON rt=[1-9] ms' 60
+wait_since "$t3r" ees 'QOS_MON rt=[1-9] ms' 60 2
 
 # Load act.
 demo_info "load: SIGUSR1 to eas-local"
