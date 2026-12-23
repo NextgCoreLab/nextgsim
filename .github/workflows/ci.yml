@@ -1431,15 +1431,19 @@ jobs:
           docker compose exec -T ue ping -I uesimtun0 -c 30 -i 1 -W 2 10.45.0.1 \
             > /tmp/ping609.txt 2>&1 &
           ping_pid=$!
-          connected_sr="Initiating Service Request (data-triggered, CM-CONNECTED without user plane), uplink data status ${BIT}"
+          # The UE backs off 1 s after the failed setup. Then the next packet, or
+          # the backoff timer for the packet already held, starts the request,
+          # whichever comes first; each has its own line. An ERE for grep and awk.
+          connected_sr="Initiating Service Request [(]data-triggered, CM-CONNECTED without user plane[)], uplink data status ${BIT}"
+          connected_sr="${connected_sr}|User-plane re-establishment backoff over: starting the Service Request for held uplink data [(]${BIT}[)]"
           established="PSI ${PSI}: user plane established (lower layers)"
           ok=
           for _ in $(seq 1 45); do
             docker compose logs ue 2>&1 | tail -n +"$((ue_mark + 1))" > /tmp/ue609.log || true
             docker compose logs gnb 2>&1 | tail -n +"$((gnb_mark + 1))" > /tmp/gnb609.log || true
             if grep -qF "TEST FAULT fired: PDU session resource setup of PSI ${PSI}" /tmp/gnb609.log \
-               && grep -qF "$connected_sr" /tmp/ue609.log \
-               && awk -v sr="$connected_sr" 'seen || index($0, sr) { seen = 1; print }' \
+               && grep -qE "$connected_sr" /tmp/ue609.log \
+               && awk -v sr="$connected_sr" 'seen || $0 ~ sr { seen = 1; print }' \
                     /tmp/ue609.log | grep -qF "$established"; then ok=1; break; fi
             sleep 1
           done
@@ -1448,7 +1452,7 @@ jobs:
           grep -F 'TEST FAULT fired' /tmp/gnb609.log \
             || { echo "::error::the gNB's fault never fired: no setup of PSI ${PSI} after the arm"; \
                  tail -60 /tmp/gnb609.log; exit 1; }
-          grep -F "$connected_sr" /tmp/ue609.log \
+          grep -E "$connected_sr" /tmp/ue609.log \
             || { echo "::error::no Service Request from CM-CONNECTED for PSI ${PSI} (#601)"; \
                  grep -iE 'service|user plane|DRB' /tmp/ue609.log | tail -30; exit 1; }
           test -n "$ok" \
@@ -1458,7 +1462,7 @@ jobs:
                  grep -iE 'PDU Session|GTP|setup' /tmp/gnb609.log | tail -30; exit 1; }
           # 4. What the connected Service Request got: an Accept, the session not
           # reported failed, its tunnel set up at the gNB.
-          after_sr=$(grep -nF "$connected_sr" /tmp/ue609.log | head -1 | cut -d: -f1)
+          after_sr=$(grep -nE "$connected_sr" /tmp/ue609.log | head -1 | cut -d: -f1)
           tail -n +"$after_sr" /tmp/ue609.log > /tmp/ue609-after.log
           grep -F 'Service Accept received' /tmp/ue609-after.log \
             || { echo "::error::no Service Accept for the connected Service Request"; exit 1; }
@@ -1482,7 +1486,7 @@ jobs:
             echo "::error::uplink dropped after the reactivation"; exit 1
           fi
           docker compose logs ue 2>&1 | tail -n +"$((ue_mark + 1))" > /tmp/ue609.log || true
-          n=$(grep -cF "$connected_sr" /tmp/ue609.log || true)
+          n=$(grep -cE "$connected_sr" /tmp/ue609.log || true)
           [ "$n" -eq 1 ] \
             || { echo "::error::${n} Service Requests from CM-CONNECTED, expected 1"; exit 1; }
           echo "PSI ${PSI}: user plane reactivated from CM-CONNECTED, and carries data."
