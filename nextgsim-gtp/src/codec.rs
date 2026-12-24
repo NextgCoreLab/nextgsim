@@ -909,10 +909,11 @@ impl GtpHeader {
     ///   sending it in the header as well would be wrong rather than redundant.
     /// - `teid_data_i` is the TEID from the *received* G-PDU — the one that could
     ///   not be found.
-    /// - `peer` is the address of the node that sent that G-PDU, i.e. the
-    ///   destination of this Error Indication. Together the two IEs name the tunnel
-    ///   the receiver must invalidate; the TEID alone does not, because TEIDs are
-    ///   only unique per node.
+    /// - `peer` is the destination address of that G-PDU: the address of the node
+    ///   that sends this Error Indication, as its peer knows it, not the address
+    ///   the message goes to. Together the two IEs name the tunnel the receiver
+    ///   must invalidate; the TEID alone does not, because TEIDs are only unique
+    ///   per node.
     ///
     /// A sequence number is set: §5.1 has the S flag at 1 for these messages, and
     /// says the receiver ignores the value.
@@ -1173,6 +1174,17 @@ impl GtpHeader {
     }
 
     /// Decode a GTP-U header from bytes
+    ///
+    /// The Length field counts the optional fields and the extension headers as
+    /// part of the payload (TS 29.281 §5.1), so everything after the mandatory
+    /// header is read from the `length` octets that follow it and from nothing
+    /// else. Octets of `data` past them are not read.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`GtpError`] if the mandatory header is not a GTP-U one, if
+    /// `data` holds fewer octets than Length says, or if the optional fields or
+    /// an extension header do not fit in Length.
     pub fn decode(data: &[u8]) -> Result<Self, GtpError> {
         if data.len() < Self::MIN_HEADER_SIZE {
             return Err(GtpError::BufferTooShort {
@@ -1217,24 +1229,25 @@ impl GtpHeader {
             });
         }
 
+        // From here on, only the octets Length counts exist.
+        let mut buf = &data[Self::MIN_HEADER_SIZE..total_needed];
+
         let mut sequence_number = None;
         let mut n_pdu_number = None;
         let mut extension_headers = Vec::new();
-        let mut header_bytes_after_teid = 0;
 
         // Parse optional fields if any flag is set
         if has_ext || has_seq || has_n_pdu {
             if buf.remaining() < 4 {
                 return Err(GtpError::BufferTooShort {
-                    needed: Self::MIN_HEADER_SIZE + 4,
-                    available: data.len(),
+                    needed: 4,
+                    available: buf.remaining(),
                 });
             }
 
             let seq = buf.get_u16();
             let n_pdu = buf.get_u8();
             let mut next_ext_type = buf.get_u8();
-            header_bytes_after_teid += 4;
 
             if has_seq {
                 sequence_number = Some(seq);
@@ -1251,14 +1264,12 @@ impl GtpHeader {
                 let (ext, bytes_consumed, next_type) = GtpExtHeader::decode(next_ext_type, buf)?;
                 extension_headers.push(ext);
                 buf.advance(bytes_consumed);
-                header_bytes_after_teid += bytes_consumed;
                 next_ext_type = next_type;
             }
         }
 
-        // Remaining bytes are payload
-        let payload_len = length - header_bytes_after_teid;
-        let payload = Bytes::copy_from_slice(&buf[..payload_len]);
+        // What is left of the Length octets is the payload
+        let payload = Bytes::copy_from_slice(buf);
 
         Ok(Self {
             message_type,
@@ -1812,6 +1823,122 @@ mod tests {
         let data = [0x30, 0xFF, 0x00];
         let result = GtpHeader::decode(&data);
         assert!(matches!(result, Err(GtpError::BufferTooShort { .. })));
+    }
+
+    /// A G-PDU with the given flags and Length, followed by `rest`.
+    fn raw_g_pdu(flags: u8, length: u16, rest: &[u8]) -> Vec<u8> {
+        let mut b = vec![flags, GtpMessageType::GPdu as u8];
+        b.extend_from_slice(&length.to_be_bytes());
+        b.extend_from_slice(&0x2000u32.to_be_bytes());
+        b.extend_from_slice(rest);
+        b
+    }
+
+    /// TS 29.281 §5.1: Length counts the optional fields. One that does not
+    /// cover them is refused, whichever of E, S and PN announces them.
+    #[test]
+    fn a_length_that_does_not_cover_the_optional_fields_is_an_error() {
+        for flags in 0x31..=0x37 {
+            for length in 0..4u16 {
+                let data = raw_g_pdu(flags, length, &[0; 16]);
+                assert!(
+                    matches!(
+                        GtpHeader::decode(&data),
+                        Err(GtpError::BufferTooShort { needed: 4, available })
+                            if available == usize::from(length)
+                    ),
+                    "flags {flags:#x}, length {length}"
+                );
+            }
+            // Exactly the optional fields is a G-PDU with no payload.
+            let decoded = GtpHeader::decode(&raw_g_pdu(flags, 4, &[0; 16])).unwrap();
+            assert!(decoded.payload.is_empty(), "flags {flags:#x}");
+        }
+    }
+
+    /// The same for an extension header, the first of a chain or a later one.
+    #[test]
+    fn a_length_that_does_not_cover_an_extension_header_is_an_error() {
+        // Optional fields announcing a PDU Session Container, the container
+        // (4 octets) announcing a UDP Port header, that header (4 octets).
+        let rest = [
+            0, 0, 0, 0x85, 1, 0x00, 0x09, 0x40, 1, 0x08, 0x68, 0, b'd', b'a', b't', b'a',
+        ];
+        for length in 4..12u16 {
+            let result = GtpHeader::decode(&raw_g_pdu(0x34, length, &rest));
+            assert!(
+                matches!(result, Err(GtpError::BufferTooShort { .. })),
+                "length {length}: {result:?}"
+            );
+        }
+        for length in 12..=16u16 {
+            let decoded = GtpHeader::decode(&raw_g_pdu(0x34, length, &rest)).unwrap();
+            assert_eq!(decoded.extension_header_count(), 2);
+            assert_eq!(decoded.payload, rest[12..usize::from(length)]);
+        }
+    }
+
+    /// Octets after the ones Length counts belong to no field of the message.
+    #[test]
+    fn octets_past_the_length_are_not_read() {
+        let mut data = GtpHeader::g_pdu(0x2000, Bytes::from_static(b"data"))
+            .with_sequence_number(7)
+            .with_pdu_session_info(PduSessionInfo::downlink(9))
+            .encode()
+            .to_vec();
+        let expected = GtpHeader::decode(&data).unwrap();
+        data.extend_from_slice(&[0xAA; 32]);
+        assert_eq!(GtpHeader::decode(&data).unwrap(), expected);
+    }
+
+    /// No input makes a decoder the N3 socket reaches panic. The inputs come
+    /// from a fixed seed, so a failure repeats.
+    #[test]
+    fn random_input_never_panics_a_decoder() {
+        // xorshift64
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let types = [1u8, 2, 26, 31, 254, 255];
+        let exts = [0x00u8, 0x40, 0x82, 0x84, 0x85, 0xC0, 0xE1, 0xE2];
+        let (mut decoded, mut refused) = (0u32, 0u32);
+        for round in 0..200_000u32 {
+            let len = (next() % 80) as usize;
+            let mut data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // Three rounds in four, if long enough, get a valid mandatory header
+            // and a Length the input can hold, so they pass the first checks.
+            if round % 4 != 0 && len >= 12 {
+                data[0] = 0x30 | (next() % 8) as u8;
+                data[1] = types[(next() % 6) as usize];
+                let length = (next() % (len as u64 - 7)) as u16;
+                data[2..4].copy_from_slice(&length.to_be_bytes());
+                data[11] = exts[(next() % 8) as usize];
+                if len > 12 {
+                    data[12] = (next() % 5) as u8;
+                }
+            }
+            match GtpHeader::decode(&data) {
+                Ok(h) => {
+                    decoded += 1;
+                    assert!(h.payload.len() <= len - GtpHeader::MIN_HEADER_SIZE);
+                    let _ = h.error_indication_teid();
+                    let _ = h.error_indication_peer();
+                    let _ = h.recovery_restart_counter();
+                }
+                Err(_) => refused += 1,
+            }
+            let _ = PduSessionInfo::decode(&data);
+            let _ = TsnMarker::decode(&data);
+            let _ = InNetworkComputeMarker::decode(&data);
+            let _ = GtpuIeIter::new(&data).count();
+        }
+        // Both outcomes are common, or the inputs test little.
+        assert!(decoded > 10_000, "{decoded} decoded");
+        assert!(refused > 10_000, "{refused} refused");
     }
 
     #[test]

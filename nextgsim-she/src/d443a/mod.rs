@@ -19,8 +19,15 @@
 //!   `easSelReqInd: true` and one AC profile, through the PDU session; then
 //!   the job on the first `discoveredEas`, or on-device on a 404.
 //!
+//! - [`cascade`](crate::d443a::cascade) and [`infer`](crate::d443a::infer): the cascade run
+//!   (#474). The UE classifies a sample with a small model and sends it to the
+//!   first `discoveredEas`, which runs a larger one, only when it is unsure and
+//!   eesd's budget meets its deadline. Off unless the sidecar has `--infer`
+//!   and the UE's `eec:` block configures it.
+//!
 //! # Honesty labels
-//! - The compute term is a sleep stand-in, not inference (that is #474).
+//! - The compute term is a sleep stand-in, not inference. The cascade run's
+//!   inference is real, but eesd's compute term does not predict it.
 //! - `reqComp` is a string in TS 24.558; here it is an integer.
 //! - TS 29.558 `EndPoint` has no port member, so the job port is the demo's
 //!   ([`job::DEFAULT_PORT`](crate::d443a::job::DEFAULT_PORT) unless configured); `endPt` carries only
@@ -39,9 +46,13 @@
 //!   registers both so `mode: bogus` fails it too, and logs the mode with each
 //!   job.
 
+pub mod cascade;
+#[cfg(test)]
+mod cascade_tests;
 pub mod eas;
 pub mod eec;
 pub mod eel;
+pub mod infer;
 pub mod job;
 pub mod stamp;
 #[cfg(test)]

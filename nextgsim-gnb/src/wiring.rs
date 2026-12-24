@@ -34,7 +34,7 @@ use crate::rrc::RrcTask;
 use crate::sctp::SctpTask;
 use crate::tasks::{
     AppMessage, GnbRel18Receivers, GnbSixgReceivers, GnbTaskBase, GtpMessage, NgapMessage,
-    RlsMessage, RrcMessage, SctpMessage, Task, TaskError, TaskManager, TaskMessage,
+    RlsMessage, RrcMessage, SctpMessage, Task, TaskError, TaskId, TaskManager, TaskMessage,
 };
 
 /// Receivers for the six core gNB tasks.
@@ -111,6 +111,9 @@ impl GnbWiring {
 
     /// Spawns every task and returns the manager that shuts them down.
     ///
+    /// The six core tasks are supervised: a panic in one reaches
+    /// [`TaskManager::task_panic_receiver`]. The optional ones are not.
+    ///
     /// `disable_cmd` skips the CLI server, as `nr-gnb -l` does. Must be called
     /// from inside a Tokio runtime.
     pub fn spawn(self, disable_cmd: bool) -> TaskManager {
@@ -125,7 +128,7 @@ impl GnbWiring {
         // App task (status updates and CLI commands)
         let app_task_base = task_base.clone();
         let app_rx = core.app_rx;
-        tokio::spawn(async move {
+        task_manager.spawn_supervised(TaskId::App, async move {
             let mut app_task = if disable_cmd {
                 AppTask::new_without_cli(app_task_base)
             } else {
@@ -143,19 +146,43 @@ impl GnbWiring {
                 task
             };
             app_task.run(app_rx).await;
-            Ok::<(), TaskError>(())
         });
         info!("App task spawned");
 
-        spawn_task(NgapTask::new(task_base.clone()), core.ngap_rx);
+        spawn_core_task(
+            &task_manager,
+            TaskId::Ngap,
+            NgapTask::new(task_base.clone()),
+            core.ngap_rx,
+        );
         info!("NGAP task spawned");
-        spawn_task(RrcTask::new(task_base.clone()), core.rrc_rx);
+        spawn_core_task(
+            &task_manager,
+            TaskId::Rrc,
+            RrcTask::new(task_base.clone()),
+            core.rrc_rx,
+        );
         info!("RRC task spawned");
-        spawn_task(GtpTask::new(task_base.clone()), core.gtp_rx);
+        spawn_core_task(
+            &task_manager,
+            TaskId::Gtp,
+            GtpTask::new(task_base.clone()),
+            core.gtp_rx,
+        );
         info!("GTP task spawned");
-        spawn_task(RlsTask::new(task_base.clone()), core.rls_rx);
+        spawn_core_task(
+            &task_manager,
+            TaskId::Rls,
+            RlsTask::new(task_base.clone()),
+            core.rls_rx,
+        );
         info!("RLS task spawned");
-        spawn_task(SctpTask::new(task_base.clone()), core.sctp_rx);
+        spawn_core_task(
+            &task_manager,
+            TaskId::Sctp,
+            SctpTask::new(task_base.clone()),
+            core.sctp_rx,
+        );
         info!("SCTP task spawned");
 
         // Rel-18 5G-Advanced tasks
@@ -173,6 +200,19 @@ impl GnbWiring {
 
         task_manager
     }
+}
+
+/// Spawns the core task `task_id` on its receiver, supervised by `manager`.
+fn spawn_core_task<T>(
+    manager: &TaskManager,
+    task_id: TaskId,
+    mut task: T,
+    rx: mpsc::Receiver<TaskMessage<T::Message>>,
+) where
+    T: Task,
+    T::Message: 'static,
+{
+    manager.spawn_supervised(task_id, async move { task.run(rx).await });
 }
 
 /// Spawns `task` on its receiver.

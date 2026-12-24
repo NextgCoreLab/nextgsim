@@ -318,6 +318,10 @@ impl Task for AgentTask {
 
     async fn run(&mut self, mut rx: mpsc::Receiver<TaskMessage<Self::Message>>) {
         info!("Agent task started");
+        // Demo D446C's agents (#485) work on their own beside this loop, and end
+        // with it.
+        #[cfg(feature = "demo-d446c-agent-oauth")]
+        let _d446c = super::d446c::spawn_if_active(&self.task_base.config, &self.audit);
         loop {
             match rx.recv().await {
                 Some(TaskMessage::Message(msg)) => {

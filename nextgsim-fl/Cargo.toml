@@ -20,6 +20,10 @@ demo-d445a-fl-t8 = [
     "dep:http",
     "dep:bytes",
 ]
+# Demo D445D (nextgsim#481): the hold of one round's update (`d445d` module), so
+# that an N2 handover falls inside an open round. Extends D445A's client;
+# demo-only, off by default.
+demo-d445d-fl-handover = ["demo-d445a-fl-t8"]
 # The D445A revert arms as knobs: `nr-fl-server --no-t8 | --freeze-global` and
 # the UE client's `fl.leak_raw`. Off by default; a build without it refuses them.
 revert-hooks = ["demo-d445a-fl-t8"]

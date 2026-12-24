@@ -192,6 +192,11 @@ rc=0; wait "$rpid" || rc=$?
 [ "$rc" -eq 143 ] && clean && ok "revert-run: a TERM mid-check restores the tree (exit 143)" \
     || not_ok "TERM rc=$rc: $(cat "$work/rr.out")"
 
+# --- d442f (#798): the scorer --------------------------------------------------
+python3 -I "$here/test_d442f_score.py" >"$work/d442f-score.out" 2>&1 \
+    && ok "d442f_score.py: layout d442f-run/1, each arm's healthy run and every planted failure (test_d442f_score.py)" \
+    || { cat "$work/d442f-score.out" >&2; not_ok "test_d442f_score.py"; }
+
 # --- d442s (#451 S0, S3): the scorers and the check's dry run ------------------
 python3 -I "$here/test_d442s_baseline.py" >"$work/d442s-score.out" 2>&1 \
     && ok "d442s_baseline.py: t_c from the truth file and each broken link (test_d442s_baseline.py)" \

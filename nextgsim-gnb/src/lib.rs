@@ -73,6 +73,11 @@
 //! ```
 
 pub mod app;
+#[cfg(any(
+    all(feature = "nextgsim-isac", feature = "sbi-client"),
+    feature = "demo-d446c-agent-oauth"
+))]
+mod cca_key;
 #[cfg(feature = "demo-d441a-congestion-loop")]
 pub mod congestion;
 pub mod demo;

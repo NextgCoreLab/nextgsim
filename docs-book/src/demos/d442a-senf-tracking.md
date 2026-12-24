@@ -131,4 +131,4 @@ No live result is recorded on this page yet. The OpenShift runs of every Kuberne
 ### Tickets and pull requests
 - Demo ticket: NextgCoreLab/nextgsim#469; program anchor NextgCoreLab/nextgsim#458.
 - The gNB's 6G task handles: NextgCoreLab/nextgsim#452, the fix that gave every task its 6G handles; `442a-rls-handles.patch` reverts it for the RLS.
-- Act 2: NextgCoreLab/nextgsim#451.
+- Act 2: NextgCoreLab/nextgsim#451. The geofence policy on the same flight: [D442F](d442f-geofence-policy.md), NextgCoreLab/nextgsim#798.

@@ -185,40 +185,7 @@ pub fn unix_ms() -> u64 {
 /// `scheme` (http when it names none; port 7777, nextgcore's SBI port, when
 /// the entry names none), else the instance's first IPv4 address on 7777.
 pub fn senf_from_search_result(result: &Value) -> Option<String> {
-    for inst in result.get("nfInstances")?.as_array()? {
-        let services = inst
-            .get("nfServices")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let svc = services
-            .iter()
-            .find(|s| s.get("serviceName").and_then(Value::as_str) == Some(SERVICE));
-        let Some(svc) = svc else { continue };
-        let scheme = match svc.get("scheme").and_then(Value::as_str) {
-            Some("https") => "https",
-            _ => "http",
-        };
-        if let Some(ep) = svc
-            .get("ipEndPoints")
-            .and_then(Value::as_array)
-            .and_then(|e| e.first())
-        {
-            if let Some(ip) = ep.get("ipv4Address").and_then(Value::as_str) {
-                let port = ep.get("port").and_then(Value::as_u64).unwrap_or(7777);
-                return Some(format!("{scheme}://{ip}:{port}"));
-            }
-        }
-        if let Some(ip) = inst
-            .get("ipv4Addresses")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-        {
-            return Some(format!("{scheme}://{ip}:7777"));
-        }
-    }
-    None
+    nextgsim_sbi_client::nrf::producer_in(result, SERVICE)
 }
 
 /// What `nr-cli <gnb> sen2-status` reports.
@@ -1239,41 +1206,7 @@ fn is_transport(e: &SbiError) -> bool {
 /// readable by nobody else; a missing one is created `0600` by
 /// `CcaKey::load_or_create`.
 fn crate_key_file_check(path: &std::path::Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("sen2 CCA key {}: {e}", path.display())),
-        };
-        if !meta.file_type().is_file() {
-            return Err(format!(
-                "sen2 CCA key {} is not a regular file; refusing it",
-                path.display()
-            ));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err(format!(
-                "sen2 CCA key {} has mode {:o}; it must be 0600 (owner only)",
-                path.display(),
-                meta.mode() & 0o777
-            ));
-        }
-        if let Ok(me) = std::fs::metadata("/proc/self") {
-            if meta.uid() != me.uid() {
-                return Err(format!(
-                    "sen2 CCA key {} is owned by uid {}, not by this process (uid {}); refusing it",
-                    path.display(),
-                    meta.uid(),
-                    me.uid()
-                ));
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    crate::cca_key::check_existing_key_file(path).map_err(|e| format!("sen2 {e}"))
 }
 
 /// Startup's check of the `sen2` block: none is fine; one must validate and

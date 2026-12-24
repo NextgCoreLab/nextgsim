@@ -12,6 +12,22 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- Demo D446C on the gNB (#485, feature `demo-d446c-agent-oauth`, key `d446c-agent-oauth`, modes
+  `granted` and `deny-default`, held by nwdafd): the agents of the new `agent_oauth` block ask for
+  the NWDAF's NF load analytics. A `client-credentials` agent registers at the NRF as an AF with its
+  own certificate and key and calls the NWDAF only with a token the NRF issued; a `forged-bearer`
+  agent calls it with one it signed itself. What the NRF and the NWDAF answered is in `nr-cli <gnb>
+  agent-audit`. Without the feature or the demo, the block is ignored.
+- `raw-bearer` feature of `nextgsim-sbi-client` (#485, off by default):
+  `SbiClient::request_with_raw_bearer` sends a request with a caller-supplied bearer token, for a
+  demo's negative arm that shows a NF refusing a token the NRF did not issue. Each use is one WARN
+  line without the token. `scripts/check_raw_bearer.sh` fails CI when a release build, the default
+  build or any crate feature outside its list enables it.
+- Demo D445D in the UE's FL client (#481, feature `demo-d445d-fl-handover`, modes `handover`,
+  `no-handover` and `rolling`; it needs D445A in `t8-exclusion`). `fl.hold_submit_round` holds the
+  update of one round until `nr-cli <ue> fl-release <round>`, at most `fl.hold_timeout_s` (75 s), so
+  that an N2 handover falls inside the round. Without the demo a hold is refused and the client is
+  unchanged. The overlay follows in nextgcore. Part of #481
 - Demo D447F on the gNB (#491, feature `nkef-sba`, key `d447f-nkef-knowledge`, modes `on` and
   `legacy`; it needs D447A in mode `on`, at startup and at every switch). In `on` the NKEF task
   records what changed: the congestion level of the cell, the NF instances the NRF lists, and the
@@ -32,6 +48,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `--src-map loopback24` (Linux) shows a client a.b.c.d to the target as 127.b.c.d. Its banner
   starts with "delay emulated in userspace relay (no tc/netem)" and every other INFO line ends
   with "(delay emulated in userspace relay)". Demo tooling, never published.
+- The models of demo D443A's cascade run (#474, feature `demo-d443a-edge-budget` of
+  `nextgsim-semantic`): a small linear classifier for the UE and a larger one for the EAS over
+  D444A's synthetic task, their committed weights (checked by SHA-256), 200 frozen held-out samples
+  and the generator of all three. On the held-out samples the small model alone answers 172
+  correctly and the cascade 193, escalating 77. Nothing uses them yet. Part of #474
+- The cascade run's exchange and gate (#474 PR 2, feature `demo-d443a-edge-budget`):
+  `nr-she-eas --infer <sha256>` opens a third UDP listener (`infer_port`, default 9474) that
+  classifies samples with the large model, if the compiled-in weights have that hash; if not, it logs
+  an ERROR and opens none. Requests are fixed at 288 octets, answers at 64, and each source address
+  gets 50 a second. `nextgsim_she::d443a::cascade` is the UE's gate: it keeps a sample or sends it to
+  the first `discoveredEas`, and names the reason. No UE command uses it yet. Part of #474
 - Demo D443B on the EAS sidecar (#472, feature `demo-d443b-eas-lifecycle`, key `d443b-eas-lifecycle`,
   modes `lifecycle`, `lifecycle-sub` and `control`; it needs D443A). With the demo enabled,
   `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at
@@ -125,6 +152,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   verdicts, the vacuous-pass, frame and identity checks, and each arm's
   signature (controls, off shapes, restarts, runtime switch, unlisted SenE, senfd's tracking modes).
   Two revert arms, `442a-echo` and `442a-frame`. Part of #469
+- Demo D442F's scorer (nextgsim#798): `scripts/demo/d442f_score.py` judges a run in which the drone
+  entering a no-fly area lowers its Session-AMBR, from the AF, pcfd, smfd, UE and upfd evidence, for
+  the arms `restrict`, `observe`, `track-lost`, `pcf-restart`, `off`, `off-all` and `invalid`, and for the two
+  revert arms with `--expect-fail`. The demo page says what is non-normative. Nothing in the gNB or
+  the UE changes. It runs on nextgcore's Kubernetes overlay; there is no compose stack
 - Demo D442S `d442s-sense-to-connect` on the gNB (`--features demo-d442s-sense-to-connect`, off
   by default; needs D442A on the same gNB and a `handover_neighbours` entry, and is one of the
   handover demos, at most one per gNB). senfd's SEN2 `HINT` (nextgcore sen2/v0 §5.4) names a
@@ -292,10 +324,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   clears it. #745
 
 ### Fixed
+- `nextgsim-sbi-client`: the error of a failed access token request no longer quotes the NRF's answer,
+  which could put part of a token in the log of a caller (#842). It says where the answer is wrong,
+  and an `error` member that is not a code of TS 29.510 is shown as `(unknown code)`. The `Debug`
+  output of `SbiResponse` no longer shows header values or the body.
+- The gNB's GTP-U Error Indication names its own N3 address (`gtp_advertise_ip`, else `gtp_ip`) as
+  GTP-U Peer Address, as TS 29.281 §7.3.1 asks (#826). It named the UPF, so nextgcore's SMF found no
+  tunnel toward that address and left the session's user plane active.
 - Demo D443B's UE leaves an EAS that stops answering (#472): after two unanswered jobs in a row it
   now forgets what a notification said of that EAS before it selects again. Before, the re-selection
   was re-ranked back to it on its advertised estimate, so an EAS that went away without a DISABLED
   notification kept getting the jobs. Behind `demo-d443b-eas-lifecycle`.
+- The gNB refuses to start with an unspecified `gtp_advertise_ip` (`0.0.0.0` or `::`), as it does
+  for `gtp_ip` (#834). It announced that address to the core, which gave a dead N3 tunnel.
 - **The UE's simulated position travels to the millimetre** (NextgCoreLab/nextgcore#2582). An RLS
   heartbeat carried whole metres, so a moving UE's sensing echoes were up to half a metre off for a
   second at a time, and `sim_truth_log` with them. The heartbeat now ends in three optional
