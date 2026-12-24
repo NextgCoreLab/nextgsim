@@ -51,8 +51,9 @@ pub mod pdu;
 pub mod srap;
 
 pub use entity::{
-    RlcAmConfig, RlcEntity, RlcSegment, DEFAULT_MAX_RETX_THRESHOLD, DEFAULT_POLL_BYTE,
-    DEFAULT_POLL_PDU, DEFAULT_T_POLL_RETRANSMIT, DEFAULT_T_REASSEMBLY, DEFAULT_T_STATUS_PROHIBIT,
+    RlcAmConfig, RlcEntity, RlcSegment, AM_TX_QUEUE_SDUS, DEFAULT_MAX_RETX_THRESHOLD,
+    DEFAULT_POLL_BYTE, DEFAULT_POLL_PDU, DEFAULT_T_POLL_RETRANSMIT, DEFAULT_T_REASSEMBLY,
+    DEFAULT_T_STATUS_PROHIBIT,
 };
 pub use error::RlcError;
 pub use pdu::{RlcAmPdu, RlcStatusNack, RlcStatusPdu, RlcUmPdu, SegmentationInfo};
