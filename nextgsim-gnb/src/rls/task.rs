@@ -2548,6 +2548,8 @@ mod tests {
         sn: u16,
         #[cfg(feature = "drb-pdcp")]
         pdcp: nextgsim_pdcp::Pdcp,
+        /// The task that sends its heartbeats, once the cell has found it.
+        heartbeats: Option<tokio::task::AbortHandle>,
     }
 
     impl TestUe {
@@ -2570,12 +2572,13 @@ mod tests {
             let mut task = RlsTask::with_bind_address(task_base.clone(), gnb);
             tokio::spawn(async move { task.run(rls_rx).await });
             let socket = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
-            let ue = Self {
+            let mut ue = Self {
                 socket: Arc::new(socket),
                 gnb,
                 sn: 0,
                 #[cfg(feature = "drb-pdcp")]
                 pdcp: nextgsim_pdcp::Pdcp::new(nextgsim_pdcp::PdcpConfig::default()),
+                heartbeats: None,
             };
             let heartbeat = RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
                 sti: Self::STI,
@@ -2597,15 +2600,23 @@ mod tests {
             match tokio::time::timeout(STOPPED, found).await {
                 Ok(Some(TaskMessage::Message(RrcMessage::SignalDetected { ue_id }))) => {
                     let socket = ue.socket.clone();
-                    tokio::spawn(async move {
+                    let heartbeats = tokio::spawn(async move {
                         loop {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                             let _ = socket.send_to(&heartbeat, gnb).await;
                         }
                     });
+                    ue.heartbeats = Some(heartbeats.abort_handle());
                     (ue, ue_id)
                 }
                 other => panic!("the cell must find the UE, got {other:?}"),
+            }
+        }
+
+        /// Sends no heartbeat from here on.
+        fn fall_silent(&self) {
+            if let Some(heartbeats) = &self.heartbeats {
+                heartbeats.abort();
             }
         }
 
@@ -4385,9 +4396,10 @@ mod tests {
     async fn a_ue_that_falls_silent_is_reported_to_rrc() {
         let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), 16);
-        let (_ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+        let (ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
 
-        // No heartbeat from here on: lost after 2 s, looked at every 500 ms.
+        // Lost after 2 s, looked at every 500 ms.
+        ue.fall_silent();
         let report = tokio::time::timeout(STOPPED, rrc_rx.recv()).await;
         assert!(
             matches!(
@@ -4410,6 +4422,7 @@ mod tests {
             .rrc_tx
             .try_send(RrcMessage::RadioPowerOn)
             .expect("the only place in the queue");
+        ue.fall_silent();
         tokio::time::sleep(Duration::from_secs(3)).await;
 
         // Another UE is answered, so the task did not stop on the report.
