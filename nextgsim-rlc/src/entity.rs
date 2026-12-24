@@ -602,7 +602,12 @@ impl RlcEntity {
         // Advance state
         self.tx_current_offset += payload_len;
         if is_last {
-            self.tx_next += 1;
+            // TS 38.322 §5.2.2.1.1: TX_Next moves after the SEGMENT that ends an
+            // SDU. An SDU sent whole has no SN on the wire, so counting it would
+            // move the sender out of the receiver's window unseen (#920).
+            if si != SegmentationInfo::FullSdu {
+                self.tx_next = (self.tx_next + 1) % self.sn_size.modulus();
+            }
             self.tx_current_sdu = None;
             self.tx_current_offset = 0;
         }
@@ -3225,6 +3230,33 @@ mod tests {
         rx.poll_timers(Instant::now());
         let status = RlcStatusPdu::decode_sn12(&rx.build_status_pdu().unwrap()).unwrap();
         assert_eq!((status.ack_sn, status.nacks.len()), (4, 0));
+    }
+
+    /// #920, TS 38.322 §5.2.2.1.1: SDUs sent whole do not use up SNs, so any
+    /// number of them between two segmented SDUs leaves the second one in the
+    /// receiver's window, and starts no `t-Reassembly`.
+    #[test]
+    fn whole_um_sdus_do_not_advance_tx_next_920() {
+        for (sn_size, between) in [(SnSize::Sn6, 5), (SnSize::Sn6, 48), (SnSize::Sn12, 3000)] {
+            let mut tx = RlcEntity::new(RlcMode::UnacknowledgedMode, sn_size);
+            let mut rx = RlcEntity::new(RlcMode::UnacknowledgedMode, sn_size);
+            let large = vec![0x5A; 100];
+            let small = vec![0xA5; 10];
+
+            let mut sdus = vec![large.clone()];
+            sdus.extend(std::iter::repeat_n(small, between));
+            sdus.push(large);
+            for (index, sdu) in sdus.iter().enumerate() {
+                tx.submit_sdu(sdu.clone());
+                while let Some(pdu) = tx.build_pdu(64) {
+                    rx.receive_pdu_checked(&pdu)
+                        .unwrap_or_else(|e| panic!("{sn_size:?} SDU {index}: {e}"));
+                }
+                assert_eq!(rx.poll_reassembled().as_ref(), Some(sdu));
+                assert!(!rx.t_reassembly_running(), "{sn_size:?} SDU {index}");
+            }
+            assert_eq!(tx.tx_next, 2, "{sn_size:?}: two SDUs were segmented");
+        }
     }
 
     #[test]
