@@ -613,6 +613,13 @@ pub enum RrcMessage {
         /// UE ID
         ue_id: i32,
     },
+    /// The cell no longer hears a UE (from RLS): no heartbeat for the tracker's
+    /// time-out (#915). Sent for every UE that was in range, with or without an RRC
+    /// connection here.
+    SignalLost {
+        /// UE ID
+        ue_id: i32,
+    },
     /// Uplink RRC message from UE (from RLS)
     UplinkRrc {
         /// UE ID

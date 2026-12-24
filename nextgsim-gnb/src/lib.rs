@@ -116,6 +116,9 @@ pub mod energy;
 pub mod daps; // DAPS handover (TS 38.300 §10.1.2.4)
 pub mod mbs_ngap; // MBS NGAP session procedures (TS 38.413 §8.21)
 
+#[cfg(test)]
+mod radio_link_loss_tests;
+
 // Re-export NGAP module types
 pub use ngap::{AmfContextInfo, AmfState, NgapAmfContext, NgapTask, NgapUeContext, UeState};
 

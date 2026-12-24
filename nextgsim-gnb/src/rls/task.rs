@@ -533,6 +533,11 @@ impl RlsTask {
         // read through a separate field reference rather than `self.mac_grant_for`.
         let ceilings = &self.ue_grant_ceiling;
         for ((ue_id, drb_id), rlc) in &mut self.rlc_entities {
+            // A lost UE has no address: retransmissions wait for its return, or
+            // go with the entity when it is released (#915).
+            if !self.ue_addresses.contains_key(ue_id) {
+                continue;
+            }
             if rlc.poll_timers(now) {
                 debug!(
                     "RLC timer expired: ue_id={}, drb_id={}, rx_next_reassembly={}",
@@ -1591,6 +1596,10 @@ impl RlsTask {
         for sti in sti_to_remove {
             self.sti_to_ue_id.remove(&sti);
         }
+
+        // RRC knows whether the UE has a connection here, and guards it (#915).
+        self.to_rrc
+            .send(RrcMessage::SignalLost { ue_id: ue_id_i32 });
     }
 
     /// Receives data from the UDP socket
@@ -4283,5 +4292,85 @@ mod tests {
             served += sample.served_octets;
         }
         assert!(served > 80_000, "windows reported {served} served octets");
+    }
+
+    // ========================================================================
+    // A lost radio link (#915)
+    // ========================================================================
+
+    /// A UE the cell no longer hears is reported to the RRC task: nobody else
+    /// can start the release of TS 23.502 §4.2.6 for it.
+    #[tokio::test]
+    async fn a_ue_that_falls_silent_is_reported_to_rrc() {
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let (_ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+
+        // No heartbeat from here on: lost after 2 s, looked at every 500 ms.
+        let report = tokio::time::timeout(STOPPED, rrc_rx.recv()).await;
+        assert!(
+            matches!(
+                report,
+                Ok(Some(TaskMessage::Message(RrcMessage::SignalLost { ue_id: lost })))
+                    if lost == ue_id
+            ),
+            "UE[{ue_id}] fell silent and the RRC task was told: {report:?}"
+        );
+    }
+
+    /// The report never waits for the RRC task: with that task's queue full, the
+    /// cell goes on, and the report arrives once there is room.
+    #[tokio::test]
+    async fn a_loss_is_reported_past_a_full_rrc_queue() {
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 1);
+        let (ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+        task_base
+            .rrc_tx
+            .try_send(RrcMessage::RadioPowerOn)
+            .expect("the only place in the queue");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        // Another UE is answered, so the task did not stop on the report.
+        let other = UdpSocket::bind("127.0.0.1:0").await.expect("socket");
+        let hb = RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat::new(0x0915));
+        other
+            .send_to(&codec::encode(&hb), ue.gnb)
+            .await
+            .expect("heartbeat");
+        let mut buf = [0u8; 256];
+        tokio::time::timeout(STOPPED, other.recv(&mut buf))
+            .await
+            .expect("the cell must go on")
+            .expect("an acknowledgment");
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let msg = tokio::time::timeout(STOPPED, rrc_rx.recv()).await;
+            seen.push(msg.expect("a message in time").expect("the task runs"));
+        }
+        assert!(
+            matches!(seen[1], TaskMessage::Message(RrcMessage::SignalLost { ue_id: lost }) if lost == ue_id),
+            "{seen:?}"
+        );
+    }
+
+    impl RlsTask {
+        /// How many entries each per-UE store holds (#915).
+        pub(crate) fn per_ue_entries(&self) -> Vec<(&'static str, usize)> {
+            vec![
+                ("tracked UEs", self.cell_tracker.ue_count()),
+                ("addresses", self.ue_addresses.len()),
+                ("STIs", self.sti_to_ue_id.len()),
+                ("pending acks", self.pending_acks.len()),
+                ("RLC entities", self.rlc_entities.len()),
+                #[cfg(feature = "drb-pdcp")]
+                ("PDCP entities", self.pdcp_entities.len()),
+                ("DRB sessions", self.drb_to_psi.len()),
+                ("grant ceilings", self.ue_grant_ceiling.len()),
+                ("aliases", self.ue_alias.len()),
+                ("retired trackers", self.retired_trackers.len()),
+            ]
+        }
     }
 }

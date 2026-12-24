@@ -749,6 +749,8 @@ impl NgapTask {
             // freed id would ask the AMF to release a UE that is not this one.
             self.guard_timers
                 .cancel(GuardTimer::HandoverOverall { ue_id });
+            self.guard_timers
+                .cancel(GuardTimer::UeContextRelease { ue_id });
             // Release the stream back to the AMF
             if let Some(amf_ctx) = self.amf_contexts.get_mut(&ctx.amf_ctx_id) {
                 amf_ctx.release_stream(ctx.stream_id);
@@ -3733,11 +3735,67 @@ impl NgapTask {
     // Radio Link Failure
     // ========================================================================
 
-    /// Handles radio link failure notification from RRC
+    /// The radio link of `ue_id` is lost for good (from RRC, #915): request the
+    /// release of its context (TS 23.502 §4.2.6 step 1, TS 38.413 §8.3.2).
+    ///
+    /// A UE the AMF cannot name yet is released here, without a message to the AMF.
+    /// So is one the AMF does not answer for: the request starts
+    /// `GuardTimer::UeContextRelease`, and the loss of the association releases all
+    /// its UEs.
+    ///
+    /// A source cell also stops hearing a UE that follows a HANDOVER COMMAND.
+    /// TNGRELOCoverall already guards that UE, and its expiry requests the release.
     async fn handle_radio_link_failure(&mut self, ue_id: i32) {
-        info!("Radio link failure: ue_id={}", ue_id);
+        let Some(ctx) = self.ue_contexts.get_mut(&ue_id) else {
+            warn!(
+                "UE[{ue_id}]: radio link lost before it was known to the AMF; \
+                 released in the gNB"
+            );
+            self.local_release_ue(ue_id).await;
+            return;
+        };
+        if ctx.state == crate::ngap::UeState::Releasing {
+            debug!("UE[{ue_id}]: radio link lost; its release is already requested");
+            return;
+        }
+        if self
+            .guard_timers
+            .is_pending(GuardTimer::HandoverOverall { ue_id })
+        {
+            info!("UE[{ue_id}]: radio link lost during a handover; TNGRELOCoverall decides");
+            return;
+        }
+        if self
+            .guard_timers
+            .is_pending(GuardTimer::HandoverPreparation { ue_id })
+        {
+            info!(
+                "UE[{ue_id}]: radio link lost during a handover preparation; released if \
+                 the preparation fails"
+            );
+            ctx.release_if_handover_fails = true;
+            return;
+        }
+        match ctx.amf_ue_ngap_id {
+            Some(_) => warn!("UE[{ue_id}]: radio link lost; requesting its release from the AMF"),
+            None => warn!(
+                "UE[{ue_id}]: radio link lost before the AMF gave it an id; released in the gNB"
+            ),
+        }
         self.handle_ue_context_release_request(ue_id, UeReleaseRequestCause::RadioLinkFailure)
             .await;
+    }
+
+    /// The handover preparation of `ue_id` failed or was cancelled, so the UE stays
+    /// here: release it now if its radio link was lost meanwhile (#915).
+    async fn release_if_lost_during_preparation(&mut self, ue_id: i32) {
+        let lost = self
+            .ue_contexts
+            .get_mut(&ue_id)
+            .is_some_and(|ctx| std::mem::take(&mut ctx.release_if_handover_fails));
+        if lost {
+            self.handle_radio_link_failure(ue_id).await;
+        }
     }
 
     /// Handles UE Context Release Request (from App or RRC)
@@ -4377,6 +4435,7 @@ impl NgapTask {
                             "TNGRELOCprep expired; HANDOVER CANCEL sent".to_string(),
                         );
                     }
+                    self.release_if_lost_during_preparation(ue_id).await;
                 }
                 GuardTimer::HandoverOverall { ue_id } => {
                     self.on_handover_overall_expiry(ue_id).await;
@@ -5268,6 +5327,9 @@ impl NgapTask {
     /// and continue to serve the UE" (#538). The return is an RRC re-establishment
     /// committed on this gNB, for example after T304 expired at the target.
     fn handle_ue_reestablished(&mut self, ue_id: i32) {
+        if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
+            ctx.release_if_handover_fails = false;
+        }
         if self
             .guard_timers
             .cancel(GuardTimer::HandoverOverall { ue_id })
@@ -5461,6 +5523,7 @@ impl NgapTask {
                 );
             }
             info!("Handover Command for UE[{ue_id}] not executed: {why}; HANDOVER CANCEL sent");
+            self.release_if_lost_during_preparation(ue_id).await;
         } else {
             warn!(
                 "Handover Command for unknown RAN UE NGAP ID: {}",
@@ -6420,6 +6483,7 @@ impl NgapTask {
                     format!("HANDOVER PREPARATION FAILURE {:?}", ho_fail.cause),
                 );
             }
+            self.release_if_lost_during_preparation(ue_id).await;
         }
     }
 
@@ -18203,5 +18267,205 @@ pub(crate) mod tests {
         task.setup_one_pdu_session(60, &setup_item_with_policy(5, None), gnb_ip)
             .await
             .expect("fires once");
+    }
+
+    // ========================================================================
+    // A lost radio link (#915)
+    // ========================================================================
+
+    impl NgapTask {
+        /// Makes AMF 1 ready.
+        pub(crate) fn seed_ready_amf(&mut self) {
+            self.create_amf_context(1);
+            let ctx = self.find_amf_context_mut(1).expect("the AMF context");
+            ctx.on_association_up(100, 8, 8);
+            ctx.state = AmfState::Ready;
+        }
+
+        /// A UE context towards AMF 1 with PDU sessions 1 and 2.
+        pub(crate) async fn seed_ue(&mut self, ue_id: i32, amf_ue_ngap_id: Option<i64>) {
+            self.create_ue_context(ue_id, 1).await.expect("ue context");
+            let ctx = self.find_ue_context_mut(ue_id).expect("ue context");
+            ctx.amf_ue_ngap_id = amf_ue_ngap_id;
+            for psi in [2, 1] {
+                ctx.add_pdu_session(NgapPduSession {
+                    psi,
+                    up_security_policy: UpSecurityPolicy::locally_configured_default(),
+                    up_security: DrbSecurityDecision::default(),
+                    qfi: Some(1),
+                    uplink_teid: 0x1000,
+                    downlink_teid: 0x2000,
+                    upf_address: "127.0.0.1".parse().unwrap(),
+                    drbs: Vec::new(),
+                    drb_specs: Vec::new(),
+                });
+            }
+        }
+
+        /// How many entries each per-UE store holds. The positioning SRS table is
+        /// not in it: it drops released UEs when it is next used.
+        pub(crate) fn per_ue_entries(&self) -> Vec<(&'static str, usize)> {
+            vec![
+                ("NGAP contexts", self.ue_contexts.len()),
+                ("guard timers", self.guard_timers.len()),
+                ("agent handovers", self.agent_handover_intents.len()),
+                ("RACS waiters", self.racs_pending.len()),
+                ("capability checks", self.capability_checks.len()),
+                ("capability requests", self.capability_info_requested.len()),
+            ]
+        }
+    }
+
+    /// The UE Context Release Requests among the queued NGAP PDUs.
+    fn release_requests(
+        sctp_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<crate::tasks::SctpMessage>>,
+    ) -> Vec<nextgsim_ngap::procedures::ue_context_release::UeContextReleaseRequestData> {
+        use nextgsim_ngap::procedures::ue_context_release::decode_ue_context_release_request;
+        std::iter::from_fn(|| next_sctp_pdu(sctp_rx))
+            .filter_map(|pdu| decode_ue_context_release_request(&pdu).ok())
+            .collect()
+    }
+
+    const UE_LOST: NgSetupFailureCause =
+        NgSetupFailureCause::RadioNetwork(RadioNetworkCause::RadioConnectionWithUeLost);
+
+    /// TS 23.502 §4.2.6 step 1: one UE CONTEXT RELEASE REQUEST with the cause and the
+    /// UE's sessions, however often the loss is reported.
+    #[tokio::test]
+    async fn a_lost_ue_is_requested_to_be_released_once() {
+        let (mut task, _rrc_rx, _gtp_rx, mut sctp_rx) = task_with_sctp(30).await;
+        task.seed_ue(31, Some(3131)).await;
+        task.handle_radio_link_failure(31).await;
+        task.handle_radio_link_failure(31).await;
+        let requests = release_requests(&mut sctp_rx);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].amf_ue_ngap_id, 3131);
+        assert_eq!(requests[0].pdu_session_ids, [1, 2]);
+        assert_eq!(requests[0].cause, UE_LOST);
+    }
+
+    /// The UEs that the RRC and the GTP task were told to release.
+    fn released_locally(
+        rrc_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<RrcMessage>>,
+        gtp_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<GtpMessage>>,
+    ) -> (Vec<i32>, Vec<i32>) {
+        let rrc = std::iter::from_fn(|| rrc_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                TaskMessage::Message(RrcMessage::AnRelease { ue_id }) => Some(ue_id),
+                _ => None,
+            })
+            .collect();
+        let gtp = std::iter::from_fn(|| gtp_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                TaskMessage::Message(GtpMessage::UeContextRelease { ue_id }) => Some(ue_id),
+                _ => None,
+            })
+            .collect();
+        (rrc, gtp)
+    }
+
+    /// A UE the AMF has given no id yet, or never heard of, is released in the gNB,
+    /// without a message to the AMF.
+    #[tokio::test]
+    async fn a_lost_ue_the_amf_cannot_name_is_released_locally() {
+        let (mut task, mut rrc_rx, mut gtp_rx, mut sctp_rx) = task_with_sctp(30).await;
+        task.seed_ue(31, None).await;
+        while sctp_rx.try_recv().is_ok() {}
+        for ue_id in [31, 32] {
+            task.handle_radio_link_failure(ue_id).await;
+            assert!(task.find_ue_context(ue_id).is_none());
+            assert_eq!(
+                released_locally(&mut rrc_rx, &mut gtp_rx),
+                (vec![ue_id], vec![ue_id])
+            );
+        }
+        assert!(sctp_rx.try_recv().is_err(), "nothing goes to the AMF");
+        assert!(task.find_ue_context(30).is_some(), "the other UE stays");
+    }
+
+    /// An AMF that never answers the request does not keep the context.
+    #[tokio::test]
+    async fn a_lost_ue_is_released_locally_when_the_amf_does_not_answer() {
+        let (mut task, mut rrc_rx, mut gtp_rx, mut sctp_rx) = task_with_sctp(30).await;
+        task.handle_radio_link_failure(30).await;
+        assert_eq!(release_requests(&mut sctp_rx).len(), 1);
+        let deadline = task
+            .guard_timers
+            .deadline(GuardTimer::UeContextRelease { ue_id: 30 })
+            .expect("the wait for the AMF is bounded");
+        task.process_expired_guard_timers(deadline).await;
+        assert!(task.find_ue_context(30).is_none());
+        assert_eq!(
+            released_locally(&mut rrc_rx, &mut gtp_rx),
+            (vec![30], vec![30])
+        );
+    }
+
+    /// A context released on another path takes that wait with it: a new UE under
+    /// the same id is not released by it.
+    #[tokio::test]
+    async fn a_reused_ue_id_does_not_inherit_the_wait_for_a_release_command() {
+        let (mut task, _rrc_rx, _gtp_rx, _sctp_rx) = task_with_sctp(30).await;
+        task.handle_radio_link_failure(30).await;
+        task.local_release_ue(30).await;
+        task.seed_ue(30, Some(3030)).await;
+        task.process_expired_guard_timers(Instant::now() + Duration::from_secs(3600))
+            .await;
+        assert!(task.find_ue_context(30).is_some());
+    }
+
+    /// After a HANDOVER COMMAND the source expects to lose the UE. TNGRELOCoverall
+    /// guards it, and its expiry requests the release.
+    #[tokio::test]
+    async fn a_ue_lost_after_the_handover_command_is_left_to_tngreloc_overall() {
+        let (mut task, mut sctp_rx, ..) = handed_over(33).await;
+        task.handle_radio_link_failure(33).await;
+        assert!(release_requests(&mut sctp_rx).is_empty());
+        let deadline = task
+            .guard_timers
+            .deadline(GuardTimer::HandoverOverall { ue_id: 33 })
+            .expect("TNGRELOCoverall still runs");
+        task.process_expired_guard_timers(deadline).await;
+        assert_eq!(release_requests(&mut sctp_rx).len(), 1);
+    }
+
+    /// A UE lost while its handover is prepared: nothing happens until the
+    /// preparation ends. If it fails, or its time runs out, the UE is released; if
+    /// the UE returns before that, it is not.
+    #[tokio::test]
+    async fn a_ue_lost_during_a_handover_preparation_is_released_if_that_fails() {
+        for (end, released) in [("failure", 1), ("expiry", 1), ("returned", 0)] {
+            let (mut task, mut sctp_rx) = task_with_ue(34).await;
+            let ran_ue_ngap_id = task.find_ue_context(34).expect("ue").ran_ue_ngap_id as u32;
+            let prep = GuardTimer::HandoverPreparation { ue_id: 34 };
+            task.guard_timers
+                .start(Instant::now(), Duration::from_secs(10), prep);
+            task.handle_radio_link_failure(34).await;
+            assert!(
+                release_requests(&mut sctp_rx).is_empty(),
+                "{end}: too early"
+            );
+            if end == "returned" {
+                task.handle_ue_reestablished(34);
+            }
+            if end == "expiry" {
+                let deadline = task.guard_timers.deadline(prep).expect("still runs");
+                task.process_expired_guard_timers(deadline).await;
+            } else {
+                task.handle_handover_preparation_failure(
+                    1,
+                    0,
+                    HandoverPreparationFailureData {
+                        amf_ue_ngap_id: 4242,
+                        ran_ue_ngap_id,
+                        cause: HandoverCause::RadioNetwork(
+                            RadioNetworkCause::HoFailureInTarget5gcNgranNodeOrTargetSystem,
+                        ),
+                    },
+                )
+                .await;
+            }
+            assert_eq!(release_requests(&mut sctp_rx).len(), released, "{end}");
+        }
     }
 }

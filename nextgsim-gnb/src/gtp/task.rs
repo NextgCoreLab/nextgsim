@@ -3406,4 +3406,38 @@ mod tests {
             "an answer must bring the path back"
         );
     }
+
+    impl GtpTask {
+        /// Adds a context for `ue_id`, and PSI 1 of it to the UPF at `upf` (#915).
+        pub(crate) fn seed_ue_with_session(&mut self, ue_id: i32, upf: SocketAddr) {
+            self.handle_ue_context_update(
+                ue_id,
+                GtpUeContextUpdate {
+                    ue_id,
+                    amf_ue_ngap_id: None,
+                },
+            );
+            let gnb = SocketAddr::new(self.task_base.config.gtp_ip, GTP_U_PORT);
+            self.tunnel_manager
+                .create_session(PduSession::new(
+                    ue_id as u32,
+                    1,
+                    GtpTunnel::new(0x10_0000 + ue_id as u32, upf),
+                    GtpTunnel::new(0x20_0000 + ue_id as u32, gnb),
+                ))
+                .expect("a session");
+        }
+
+        /// How many entries each per-UE store holds (#915).
+        pub(crate) fn per_ue_entries(&self) -> Vec<(&'static str, usize)> {
+            vec![
+                ("GTP contexts", self.ue_contexts.len()),
+                ("tunnels", self.tunnel_manager.session_count()),
+                #[cfg(feature = "sdap-dataplane")]
+                ("SDAP entities", self.sdap_sessions.len()),
+                ("activity clocks", self.last_user_plane_activity.len()),
+                ("monitored flows", self.qos_monitoring.len()),
+            ]
+        }
+    }
 }

@@ -218,6 +218,9 @@ pub struct RrcUeContext {
     /// `SECURITY_MODE_ANSWER_GUARD` is a failed AS security activation, as a
     /// SecurityModeFailure or an unverified Complete is.
     pub(crate) smc_sent_at: Option<std::time::Instant>,
+    /// Since when the cell no longer hears the UE (#915). `None` while it does, and
+    /// once the release was requested.
+    pub(crate) radio_lost_since: Option<std::time::Instant>,
     /// A re-establishment waiting for its RRCReestablishmentComplete (#414).
     pub pending_reestablishment: Option<PendingReestablishment>,
     /// DL-DCCH messages (plain) held while a secured re-establishment waits
@@ -255,6 +258,7 @@ impl RrcUeContext {
             dl_next_integrity_only: false,
             reconfigurations_before_smc_answer: Vec::new(),
             smc_sent_at: None,
+            radio_lost_since: None,
             pending_reestablishment: None,
             held_downlink: Vec::new(),
             drb_mirror: Default::default(),

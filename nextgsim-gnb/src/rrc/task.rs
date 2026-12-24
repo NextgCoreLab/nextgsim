@@ -626,6 +626,61 @@ impl RrcTask {
         debug!("Signal detected from UE[{}]", ue_id);
     }
 
+    /// `RrcMessage::SignalLost`: the cell no longer hears `ue_id`. A UE with an RRC
+    /// connection here gets `radio_link_loss_guard_secs` to come back (#915).
+    ///
+    /// RLS reports every UE that was in range. One without a context has nothing to
+    /// release, and neither has one in RRC_INACTIVE: it may leave the cell, and its
+    /// context has moved to the suspended store.
+    fn handle_signal_lost(&mut self, ue_id: i32, now: std::time::Instant) {
+        let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
+            debug!("UE[{ue_id}] is out of range; it has no RRC connection here");
+            return;
+        };
+        ctx.radio_lost_since = Some(now);
+        info!(
+            "UE[{ue_id}]: radio link lost; its release is requested in {} s unless it returns",
+            self.task_base.config.radio_link_loss_guard_secs
+        );
+    }
+
+    /// Ends `ue_id`'s radio link guard, if one runs, because of `reason`.
+    fn cancel_radio_link_guard(&mut self, ue_id: i32, reason: &str) {
+        let lost = self
+            .ue_manager
+            .try_find_ue_mut(ue_id)
+            .and_then(|ctx| ctx.radio_lost_since.take());
+        if let Some(since) = lost {
+            info!(
+                "UE[{ue_id}]: radio link guard cancelled after {:.1} s: {reason}",
+                since.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    /// Hands every UE whose guard has run out at `now` to the NGAP task, which
+    /// requests its release (TS 23.502 §4.2.6 step 1). A re-establishment that waits
+    /// for its Complete is given the time to end. Run from the RRC task's sweep.
+    async fn expire_radio_link_guards(&mut self, now: std::time::Instant) {
+        let guard = Duration::from_secs(self.task_base.config.radio_link_loss_guard_secs);
+        let expired: Vec<i32> = self
+            .ue_manager
+            .iter_mut()
+            .filter(|(_, ctx)| ctx.pending_reestablishment.is_none())
+            .filter_map(|(id, ctx)| {
+                ctx.radio_lost_since
+                    .take_if(|since| now.saturating_duration_since(*since) >= guard)
+                    .map(|_| *id)
+            })
+            .collect();
+        for ue_id in expired {
+            let msg = NgapMessage::RadioLinkFailure { ue_id };
+            if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+                error!("UE[{ue_id}]: could not ask NGAP for the release: {e}");
+            }
+        }
+    }
+
     /// Handles `RrcMessage::UplinkRrc`: dispatches an uplink RRC PDU by
     /// logical channel (UL-CCCH / UL-DCCH).
     ///
@@ -1742,6 +1797,7 @@ impl RrcTask {
             return None;
         }
         let pending = ctx.pending_reestablishment.take()?;
+        let lost = ctx.radio_lost_since.take();
         let rekeyed = pending.security.map(|sec| {
             let kgnb = sec.kgnb;
             ctx.set_reestablishment_security(sec);
@@ -1755,6 +1811,12 @@ impl RrcTask {
         info!(
             "UE[{context}]: RRCReestablishmentComplete verified; the re-establishment is committed"
         );
+        if let Some(since) = lost {
+            info!(
+                "UE[{context}]: radio link guard cancelled after {:.1} s: the UE re-established",
+                since.elapsed().as_secs_f64()
+            );
+        }
         #[cfg(feature = "demo-d441d-predictive-ho")]
         self.d441d_reestablished(context);
         // The UE is served here again: a source holding TNGRELOCoverall for it
@@ -3032,6 +3094,14 @@ impl RrcTask {
             info!("UE[{ue_id}]: the pending handover arrival is withdrawn by the release");
         }
         self.pending_handover_drbs.remove(&ue_id);
+        self.pending_handover_security.remove(&ue_id);
+        // What the connection was configured with, or was doing, ends with it: a
+        // new one under the same id starts without (#915).
+        self.scell_configured_ues.remove(&ue_id);
+        self.cho_configured_ues.remove(&ue_id);
+        self.handover_manager.remove_ue(ue_id);
+        self.relay_local_ue_ids.remove(&ue_id);
+        self.cancel_radio_link_guard(ue_id, "the UE is released");
         // A pending re-establishment goes with the connection; the release is
         // sent, not held (#414 review)
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
@@ -4189,6 +4259,7 @@ impl Task for RrcTask {
                     // the broadcast is off (#422 review)
                     self.expire_pending_reestablishments().await;
                     self.expire_security_mode_answers(std::time::Instant::now()).await;
+                    self.expire_radio_link_guards(std::time::Instant::now()).await;
                     self.report_connected_ues_to_agent();
                     #[cfg(feature = "demo-d442s-sense-to-connect")]
                     self.d442s_refresh_linkable(tokio::time::Instant::now());
@@ -4210,6 +4281,9 @@ impl Task for RrcTask {
                             RrcMessage::RadioPowerOn => self.handle_radio_power_on(),
                             RrcMessage::RadioPowerOff => self.handle_radio_power_off(),
                             RrcMessage::SignalDetected { ue_id } => self.handle_signal_detected(ue_id),
+                            RrcMessage::SignalLost { ue_id } => {
+                                self.handle_signal_lost(ue_id, std::time::Instant::now());
+                            }
                             RrcMessage::UplinkRrc { ue_id, rrc_channel, data, c_rnti } => {
                                 self.handle_uplink_rrc_with_c_rnti(ue_id, rrc_channel, data, c_rnti)
                                     .await;
@@ -9540,6 +9614,158 @@ mod tests {
                 Some(container),
                 "the correctly echoed tid must be accepted and the capability stored"
             );
+        });
+    }
+
+    // ========================================================================
+    // A lost radio link (#915)
+    // ========================================================================
+
+    impl RrcTask {
+        /// Gives `ue_id` an RRC connection, configured and under way in every way
+        /// this task keeps a record of per UE.
+        pub(crate) fn seed_connected_ue(&mut self, ue_id: i32) {
+            let ctx = self.ue_manager.create_ue(ue_id);
+            ctx.on_setup_request();
+            ctx.on_setup_sent();
+            ctx.on_setup_complete();
+            self.scell_configured_ues.insert(ue_id);
+            self.cho_configured_ues.insert(ue_id);
+            assert!(self
+                .handover_manager
+                .initiate_handover(ue_id, 1, 2)
+                .is_some());
+        }
+
+        /// How many entries each per-UE store holds (#915).
+        pub(crate) fn per_ue_entries(&self) -> Vec<(&'static str, usize)> {
+            vec![
+                ("RRC contexts", self.ue_manager.count()),
+                ("suspended contexts", self.ue_manager.suspended_count()),
+                ("SCell UEs", self.scell_configured_ues.len()),
+                ("CHO UEs", self.cho_configured_ues.len()),
+                ("handover contexts", self.handover_manager.ue_count()),
+                ("arrivals", self.pending_handover_arrivals.len()),
+                ("arrival keys", self.pending_handover_security.len()),
+                ("arrival DRBs", self.pending_handover_drbs.len()),
+                ("bindings", self.pending_reestablishment_binds.len()),
+                ("handback holds", self.handback_holds.len()),
+                ("relays", self.relay_local_ue_ids.len()),
+            ]
+        }
+    }
+
+    /// The UEs the NGAP task was asked to release for a lost radio link.
+    fn asked_to_release(
+        ngap_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<NgapMessage>>,
+    ) -> Vec<i32> {
+        let mut asked = Vec::new();
+        while let Ok(msg) = ngap_rx.try_recv() {
+            if let TaskMessage::Message(NgapMessage::RadioLinkFailure { ue_id }) = msg {
+                asked.push(ue_id);
+            }
+        }
+        asked
+    }
+
+    const GUARD: Duration = Duration::from_secs(5);
+
+    /// A connected UE that is lost goes to the NGAP task when the guard ends, not
+    /// before, and once.
+    #[test]
+    fn a_lost_ue_is_released_when_the_guard_ends() {
+        let (mut task, mut ngap_rx, _rls_rx) = rrc_task_with_connected_ue(test_config(), 1);
+        let lost = std::time::Instant::now();
+        run_async(async {
+            task.handle_signal_lost(1, lost);
+            task.expire_radio_link_guards(lost + GUARD - Duration::from_millis(1))
+                .await;
+            assert!(asked_to_release(&mut ngap_rx).is_empty(), "too early");
+            task.expire_radio_link_guards(lost + GUARD).await;
+            assert_eq!(asked_to_release(&mut ngap_rx), [1]);
+            task.expire_radio_link_guards(lost + GUARD * 2).await;
+            assert!(asked_to_release(&mut ngap_rx).is_empty(), "asked again");
+        });
+    }
+
+    /// The cell tracks every UE in range. The loss of one that has no RRC
+    /// connection here, or is in RRC_INACTIVE, releases nothing.
+    #[test]
+    fn the_loss_of_a_ue_without_a_connection_releases_nothing() {
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        secured_context(&mut task);
+        let lost = std::time::Instant::now();
+        run_async(async {
+            task.handle_suspend_ue(1, SuspendParams::default()).await;
+            assert_eq!(task.ue_manager.suspended_count(), 1, "UE 1 is suspended");
+            task.handle_signal_lost(1, lost);
+            task.handle_signal_lost(2, lost);
+            task.expire_radio_link_guards(lost + GUARD).await;
+            assert!(asked_to_release(&mut ngap_rx).is_empty());
+            assert_eq!(task.ue_manager.suspended_count(), 1, "it may still resume");
+        });
+    }
+
+    /// A lost UE comes back by re-establishment, heard under a new RLS id. The guard
+    /// does not end while its Complete is awaited, and the Complete cancels it.
+    #[test]
+    fn a_reestablishment_under_a_new_rls_id_cancels_the_guard() {
+        use nextgsim_rrc::procedures::rrc_reestablishment::decode_rrc_reestablishment;
+        let config = test_config();
+        let nci = config.nci;
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            establish_with_security(&mut task, 1, [0xA1; 16], 6).await;
+            while rls_rx.try_recv().is_ok() {}
+            let lost = std::time::Instant::now();
+            task.handle_signal_lost(1, lost);
+            task.handle_uplink_rrc(
+                5,
+                RrcChannel::UlCcch,
+                reestablishment_request_pdu(nci, &[0xA1; 16], false),
+            )
+            .await;
+            let tid = loop {
+                match rls_rx.try_recv().expect("an RRCReestablishment") {
+                    TaskMessage::Message(RlsMessage::DownlinkRrc { data, .. }) => {
+                        break decode_rrc_reestablishment(data.data())
+                            .expect("decodes")
+                            .rrc_transaction_id
+                    }
+                    _ => continue,
+                }
+            };
+            task.expire_radio_link_guards(lost + GUARD).await;
+            assert!(
+                asked_to_release(&mut ngap_rx).is_empty(),
+                "the UE is coming back"
+            );
+            task.handle_uplink_rrc(
+                5,
+                RrcChannel::UlDcch,
+                OctetString::from_slice(&reestablishment_complete_pdu(tid)),
+            )
+            .await;
+            task.expire_radio_link_guards(lost + GUARD * 2).await;
+            assert!(asked_to_release(&mut ngap_rx).is_empty(), "it is back");
+        });
+    }
+
+    /// The guard goes with the context, so a new UE under the same id has none.
+    #[test]
+    fn a_release_ends_the_guard() {
+        let (mut task, mut ngap_rx, _rls_rx) = rrc_task_with_connected_ue(test_config(), 1);
+        let lost = std::time::Instant::now();
+        run_async(async {
+            task.handle_signal_lost(1, lost);
+            task.handle_an_release(1).await;
+            task.seed_connected_ue(1);
+            task.expire_radio_link_guards(lost + GUARD).await;
+            assert!(asked_to_release(&mut ngap_rx).is_empty());
         });
     }
 }

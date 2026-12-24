@@ -294,6 +294,15 @@ pub struct GnbConfig {
     /// it is cancelled and the UE stays on the source cell (TS 38.413 §8.4.1.2).
     #[serde(default = "default_tngreloc_prep_secs")]
     pub ngap_tngreloc_prep_secs: u64,
+    /// How long, in seconds, a UE the cell no longer hears may take to come back
+    /// before the gNB asks the AMF to release it (TS 23.502 §4.2.6 step 1, cause
+    /// radio-connection-with-ue-lost). It counts from the loss itself, which is
+    /// noticed 2 to 2.5 s after the UE's last heartbeat.
+    ///
+    /// The value must cover the UE's own recovery, an RRC re-establishment within
+    /// T311 and T301 (TS 38.331 §5.3.7). 0 is refused.
+    #[serde(default = "default_radio_link_loss_guard_secs")]
+    pub radio_link_loss_guard_secs: u64,
     /// UPF GTP-U address for data plane forwarding (if None, uses loopback mode).
     ///
     /// An IP address or a hostname (issue #286). Only the presence of a value
@@ -791,6 +800,10 @@ fn default_tngreloc_prep_secs() -> u64 {
     10
 }
 
+fn default_radio_link_loss_guard_secs() -> u64 {
+    5
+}
+
 /// `n3_relay` (demo D443A, nextgsim#795): where the gNB's GTP-U socket sits
 /// behind an `nr-delay-relay` in the same network namespace, which owns
 /// `gtp_ip:2152` toward the UPF.
@@ -935,6 +948,7 @@ impl Default for GnbConfig {
             ignore_stream_ids: false,
             ngap_tngreloc_overall_secs: default_tngreloc_overall_secs(),
             ngap_tngreloc_prep_secs: default_tngreloc_prep_secs(),
+            radio_link_loss_guard_secs: default_radio_link_loss_guard_secs(),
             upf_addr: None,
             upf_port: 2152,
             gtpu_echo_period_secs: 0,

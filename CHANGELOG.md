@@ -337,6 +337,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   clears it. #745
 
 ### Fixed
+- A UE whose radio link is lost is now released, about 7 s after its last heartbeat (#915). Before,
+  RRC, NGAP, GTP and the AMF kept it for good. The gNB notices the loss after 2 to 2.5 s, gives the
+  UE `radio_link_loss_guard_secs` (new, default 5) to re-establish, and then sends a UE CONTEXT
+  RELEASE REQUEST with cause radio-connection-with-ue-lost and the PDU sessions (TS 23.502 §4.2.6).
+  A UE the AMF has no id for is released in the gNB. A UE in RRC_INACTIVE may leave the cell, and a
+  UE that is being handed over stays with the handover timers. A UE process that is stopped without
+  deregistering is therefore released as well.
 - The gNB's user plane no longer stops for good when heavy traffic in both directions fills the
   queues of the GTP and RLS tasks (#868). A user data packet that finds the next queue full is
   dropped and counted, in both directions; `nr-cli <gnb> -e status` shows the counts as
