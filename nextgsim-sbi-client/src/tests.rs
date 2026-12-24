@@ -729,6 +729,82 @@ async fn a_non_bearer_or_empty_token_is_rejected() {
     }
 }
 
+/// Callers log the error of a failed token request, so it quotes nothing of the
+/// answer, wherever in it the text stands.
+#[tokio::test]
+async fn a_token_error_quotes_nothing_of_the_answer_842() {
+    const TEXT: &str = "peer-text";
+    for (status, body, says) in [
+        (
+            200,
+            format!(r#"{{"access_token":"t","token_type":"Bearer","expires_in":"{TEXT}"}}"#),
+            "not a token response (Data error at line 1 column",
+        ),
+        (
+            200,
+            format!(r#"{{"access_token":"t","token_type":"{TEXT}"}}"#),
+            "token_type is not Bearer",
+        ),
+        (200, TEXT.to_string(), "not a token response (Syntax error"),
+        (400, format!(r#"{{"error":"{TEXT}"}}"#), "(unknown code)"),
+        (
+            400,
+            format!(r#"{{"error":"invalid_client {TEXT}"}}"#),
+            "(unknown code)",
+        ),
+        (400, TEXT.to_string(), "error None"),
+    ] {
+        let stub = nrf_and_producer(Reply::new(status, &body)).await;
+        let c = oauth_client(&stub, &CcaKey::generate());
+        let err = c
+            .get_json::<serde_json::Value>(&stub.url("/nnwdaf-x"), Some(&nwdaf()))
+            .await
+            .unwrap_err();
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains(TEXT), "{body}: {text}");
+        }
+        assert!(err.to_string().contains(says), "{body}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn every_token_error_code_is_kept_842() {
+    for code in [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    ] {
+        let stub = nrf_and_producer(Reply::new(400, &format!(r#"{{"error":"{code}"}}"#))).await;
+        let c = oauth_client(&stub, &CcaKey::generate());
+        let err = c
+            .get_json::<serde_json::Value>(&stub.url("/nnwdaf-x"), Some(&nwdaf()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, SbiError::TokenRefused { status: 400, error: Some(e) } if e == code),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_response_s_debug_shows_no_header_value_and_no_body_842() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("location", "header-value".parse().unwrap());
+    let r = SbiResponse {
+        status: StatusCode::OK,
+        headers,
+        body: Bytes::from_static(b"body-text"),
+    };
+    assert_eq!(
+        format!("{r:?}"),
+        r#"SbiResponse { status: 200, headers: ["location"], body_len: 9 }"#
+    );
+}
+
 #[tokio::test]
 async fn a_401_with_a_token_drops_it_so_the_next_call_fetches_a_fresh_one() {
     let reject_first = Arc::new(AtomicUsize::new(0));

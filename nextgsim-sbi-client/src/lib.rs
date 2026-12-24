@@ -116,7 +116,8 @@ pub enum SbiError {
     TokenRefused {
         /// The NRF's status (400 for every TS 29.510 token error).
         status: u16,
-        /// The `error` member (`invalid_client`, `invalid_scope`, ...).
+        /// The `error` member if it is a code of TS 29.510 AccessTokenErr
+        /// (`invalid_client`, `invalid_scope`, ...), else `(unknown code)`.
         error: Option<String>,
     },
     /// The NRF's token response is not a usable bearer token.
@@ -222,7 +223,7 @@ impl Default for SbiClientConfig {
 }
 
 /// An SBI answer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SbiResponse {
     /// The status.
     pub status: StatusCode,
@@ -230,6 +231,19 @@ pub struct SbiResponse {
     pub headers: HeaderMap,
     /// The body.
     pub body: Bytes,
+}
+
+/// The status, the header names and the length of the body: a response can carry a
+/// token.
+impl std::fmt::Debug for SbiResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<&str> = self.headers.keys().map(http::HeaderName::as_str).collect();
+        f.debug_struct("SbiResponse")
+            .field("status", &self.status)
+            .field("headers", &headers)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl SbiResponse {
