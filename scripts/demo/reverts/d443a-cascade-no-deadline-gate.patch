@@ -1,0 +1,18 @@
+Revert arm d443a-cascade-no-deadline-gate (nextgsim#474): the UE escalates
+whatever eesd's achievableLatency is. In the cascade run Acts A and A2 look the
+same (their budgets are within the UE's deadline), and Act B must fail: no
+sample is declined with reason=deadline, and the CASCADE lines show escalations
+with budget above deadline.
+Offline: ARMS=d443a-cascade-no-deadline-gate scripts/demo/d443a-cascade-reverts.sh
+--- a/nextgsim-she/src/d443a/cascade.rs
++++ b/nextgsim-she/src/d443a/cascade.rs
+@@ -117,7 +117,8 @@ impl Gate {
+             .next()
+             .ok_or_else(|| Keep::Ees("no-discovered-eas".into()))?;
+         let budget_ms = first.achievable_latency_ms.ok_or(Keep::NoBudget)?;
+-        if budget_ms > self.deadline_ms {
++        // d443a-cascade-no-deadline-gate revert: any budget will do.
++        if budget_ms > self.deadline_ms && false {
+             return Err(Keep::Deadline(budget_ms));
+         }
+         let ip = first.ip.ok_or(Keep::NoAddress)?;

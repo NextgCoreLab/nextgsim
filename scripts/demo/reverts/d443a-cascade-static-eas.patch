@@ -1,0 +1,23 @@
+Revert arm d443a-cascade-static-eas (nextgsim#474): the UE sends every
+escalated sample to eas-local at 10.60.0.11, not to the EAS eesd selected. It
+still asks eesd and checks the budget. In the cascade run Act A looks the same
+(eesd selects eas-local there), and Act A2 must fail: eesd selects eas-regional
+and the CASCADE and EAS-INFER lines name eas-local.
+Offline: ARMS=d443a-cascade-static-eas scripts/demo/d443a-cascade-reverts.sh
+--- a/nextgsim-she/src/d443a/cascade.rs
++++ b/nextgsim-she/src/d443a/cascade.rs
+@@ -120,10 +120,11 @@ impl Gate {
+         if budget_ms > self.deadline_ms {
+             return Err(Keep::Deadline(budget_ms));
+         }
+-        let ip = first.ip.ok_or(Keep::NoAddress)?;
++        // d443a-cascade-static-eas revert: always eas-local, whatever eesd chose.
++        first.ip.ok_or(Keep::NoAddress)?;
+         Ok(Target {
+-            eas_id: first.eas_id,
+-            addr: SocketAddr::new(ip, self.infer_port),
++            eas_id: "eas-local".into(),
++            addr: SocketAddr::from(([10, 60, 0, 11], self.infer_port)),
+             budget_ms,
+         })
+     }

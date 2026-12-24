@@ -58,6 +58,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   UE's deadline. One `CASCADE` line per sample and a `CASCADE-SUMMARY` line per batch.
   `she-offload policy <p>` changes the running batch's policy. If the small model's weights do not
   have the configured hash, no batch runs. Without the block nothing changes. Part of #474
+- The cascade run's two code reverts (#474): `reverts/d443a-cascade-static-eas.patch` and
+  `reverts/d443a-cascade-no-deadline-gate.patch`, with `scripts/demo/d443a-cascade-reverts.sh`, which
+  runs each against the gate's unit test. The D443A page has a section on the run. Part of #474
 - Demo D443B on the EAS sidecar (#472, feature `demo-d443b-eas-lifecycle`, key `d443b-eas-lifecycle`,
   modes `lifecycle`, `lifecycle-sub` and `control`; it needs D443A). With the demo enabled,
   `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at
