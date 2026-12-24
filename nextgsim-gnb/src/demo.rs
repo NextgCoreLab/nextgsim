@@ -314,8 +314,8 @@ pub fn check_d447f_dependencies(active: &ActiveDemos) -> Result<(), GnbDemoError
     Ok(())
 }
 
-/// What D447F needs of the gNB config: the NKEF task, and a history that can
-/// hold something. Checked once, at startup.
+/// What D447F needs of the gNB config: the NKEF task, a history that can hold
+/// something, and consumers that may be granted what they are. Checked once, at startup.
 fn d447f_check_config(config: &nextgsim_common::config::GnbConfig) -> Result<(), GnbDemoError> {
     let nkef = &config.nkef_live;
     if !config.nkef_enabled {
@@ -331,6 +331,8 @@ fn d447f_check_config(config: &nextgsim_common::config::GnbConfig) -> Result<(),
                 .to_string(),
         ));
     }
+    #[cfg(feature = "nextgsim-nkef")]
+    crate::nkef::live::catalogue(nkef).map_err(GnbDemoError::D447f)?;
     Ok(())
 }
 
@@ -1515,7 +1517,7 @@ mod tests {
     #[test]
     #[cfg(feature = "nkef-sba")]
     fn d447f_needs_d447a_on() {
-        use nextgsim_common::config::GnbConfig;
+        use nextgsim_common::config::{GnbConfig, NkefConsumerConfig};
         let yaml = |d447a: &str, mode: &str| {
             format!("demo:\n  enabled: true\n{d447a}  d447f-nkef-knowledge:\n    enabled: true\n    mode: {mode}\n")
         };
@@ -1554,7 +1556,17 @@ mod tests {
         let off = yaml(&d447a("on"), "\"on\"").replacen("enabled: true", "enabled: false", 1);
         assert!(runtime(&off, &config()).unwrap().snapshot().is_empty());
 
-        let mut bad = [config(), config(), config(), config()];
+        let consumer = |name: &str, class: &str, source: &str| NkefConsumerConfig {
+            name: name.into(),
+            class: class.into(),
+            sources: vec![source.into()],
+        };
+        let mut bad: Vec<GnbConfig> = (0..9).map(|_| config()).collect();
+        bad[4].nkef_live.max_budget_tokens = 0;
+        bad[5].nkef_live.consumers = vec![consumer("a", "admin", "ran-load")];
+        bad[6].nkef_live.consumers = vec![consumer("a", "internal", "ran")];
+        bad[7].nkef_live.consumers = vec![consumer("a", "external", "handover-boundary")];
+        bad[8].nkef_live.consumers = vec![consumer("A b", "internal", "ran-load")];
         bad[0].nkef_enabled = false;
         bad[1].nkef_live.history_max = 0;
         bad[2].nkef_live.history_subjects_max = 0;

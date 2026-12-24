@@ -7,7 +7,8 @@
 //! on NKEF: a full or closed inbox drops the fact.
 
 use nextgsim_common::Plmn;
-use nextgsim_nkef::live::{Domain, Fact, FactKind};
+use nextgsim_nkef::live::catalogue::{Catalogue, Grant, Source};
+use nextgsim_nkef::live::{Consumer, Domain, Fact, FactKind};
 
 use std::sync::atomic::Ordering;
 
@@ -44,6 +45,35 @@ fn try_send(base: &GnbTaskBase, message: NkefMessage) {
             sixg.nkef_tees_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// The knowledge sources and who may read them, or why the config is refused.
+pub fn catalogue(config: &nextgsim_common::config::NkefLiveConfig) -> Result<Catalogue, String> {
+    if config.max_budget_tokens == 0 {
+        return Err("nkef_live.max_budget_tokens must be at least 1".to_string());
+    }
+    let grants: Vec<Grant> = config
+        .consumers
+        .iter()
+        .map(|c| {
+            let class = Consumer::parse(&c.class).ok_or_else(|| {
+                format!(
+                    "consumer {:?}: class {:?} is neither internal nor external",
+                    c.name, c.class
+                )
+            })?;
+            let source = |s: &String| {
+                Source::parse(s)
+                    .ok_or_else(|| format!("consumer {:?}: there is no source {s:?}", c.name))
+            };
+            Ok(Grant {
+                consumer: c.name.clone(),
+                class,
+                sources: c.sources.iter().map(source).collect::<Result<_, _>>()?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Catalogue::new(grants).map_err(|e| e.to_string())
 }
 
 /// N2 tee of the knowledge demo: a UE got a context on this gNB, or lost it.

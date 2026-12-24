@@ -17,8 +17,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   records what changed: the congestion level of the cell, the NF instances the NRF lists, and the
   UEs with a context on this gNB. `nr-cli <gnb> nkef-changes` lists the changes and `nkef-at
   <entity> --t <time>` tells the state at a past instant, or that it is not known. In `legacy`
-  nothing is recorded. `nkef_live` takes `history_max`, `history_subjects_max` and
-  `congestion_debounce_windows`. Without the demo, D447A's answers do not change. Part of #491
+  nothing is recorded. The same demo describes four knowledge sources (`nkef-sources`) and answers a
+  configured consumer from one of them within a token budget (`nkef-retrieve --consumer <name>
+  --source <source> --budget <tokens>`); each retrieval is counted (`nkef-usage`), and what was not
+  granted under `nkef_live.consumers` is denied. `nkef_live` takes `history_max`, `history_subjects_max`,
+  `congestion_debounce_windows`, `consumers` and `max_budget_tokens`. Without the demo, D447A's answers do not change. Part of #491
 - Demo D443A on the gNB (#795, feature `demo-d443a-edge-budget`): with the demo enabled, the new
   `n3_relay` block puts N3 behind an `nr-delay-relay` in the gNB's network namespace, so Act 3's N3
   delay needs no `tc netem`. The gNB binds a loopback address and sends its uplink to the relay; the

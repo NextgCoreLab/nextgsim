@@ -32,6 +32,13 @@ use super::history::History;
 use super::route::RouteStore;
 use super::{admit, answer_text, token_cost, Consumer, FactKind, LiveStore};
 
+/// The most bytes an answer may hold: `nr-cli` reads a reply into 8192. An
+/// answer cut there would cost fewer tokens than it says.
+pub const MAX_ANSWER_BYTES: usize = 7 * 1024;
+
+/// What an answer's first line may take of [`MAX_ANSWER_BYTES`].
+const HEADER_BYTES: usize = 256;
+
 /// Consumers a catalogue can have.
 pub const MAX_CONSUMERS: usize = 16;
 
@@ -254,8 +261,9 @@ pub struct SourceInfo {
     pub off: Option<String>,
 }
 
-/// The sources, the grants and the usage counters of one gNB.
-#[derive(Debug, Clone)]
+/// The sources, the grants and the usage counters of one gNB. The default one
+/// has no consumer, so it denies everyone.
+#[derive(Debug, Clone, Default)]
 pub struct Catalogue {
     grants: BTreeMap<String, Grant>,
     usage: BTreeMap<(String, Source), Usage>,
@@ -368,7 +376,7 @@ impl Catalogue {
             )
         };
         // The count of entries is one word, whatever its value.
-        let fits = admit(&header(0), &lines, budget);
+        let fits = admit(&header(0), &lines[..fit_bytes(&lines)], budget);
         let (entries, tokens) = fits.unwrap_or((0, 0));
         let answer = Retrieval {
             consumer: grant.consumer.clone(),
@@ -400,7 +408,23 @@ impl Catalogue {
     }
 }
 
-fn is_name(s: &str) -> bool {
+/// How many of `lines`, from the first on, an answer has room for in bytes.
+fn fit_bytes(lines: &[String]) -> usize {
+    let mut left = MAX_ANSWER_BYTES - HEADER_BYTES;
+    lines
+        .iter()
+        .take_while(|line| match left.checked_sub(line.len() + 1) {
+            Some(rest) => {
+                left = rest;
+                true
+            }
+            None => false,
+        })
+        .count()
+}
+
+/// Whether `s` has the form of a consumer's name.
+pub fn is_name(s: &str) -> bool {
     (1..=32).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')

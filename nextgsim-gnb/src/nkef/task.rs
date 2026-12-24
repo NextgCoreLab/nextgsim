@@ -4,15 +4,22 @@ use std::collections::HashMap;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
+use nextgsim_nkef::live::catalogue::{Catalogue, Knowledge};
 use nextgsim_nkef::live::history::{Change, History, Limits, StateAt};
-use nextgsim_nkef::live::route::At;
+use nextgsim_nkef::live::route::{At, RouteStore};
 use nextgsim_nkef::live::{rfc3339_millis, rfc3339_ms, Consumer, FactKind, LiveStore};
 use nextgsim_nkef::{Entity, EntityType, KnowledgeGraph};
 
 use super::cli::{newest_that_fit, Ask};
-use super::live::{knowledge_mode, mode, now_ms, tees_dropped, tees_on};
+use super::live::{catalogue, knowledge_mode, mode, now_ms, tees_dropped, tees_on};
 use crate::demo::{D447A_KEY, D447F_KEY};
 use crate::tasks::{GnbTaskBase, NkefMessage, Task, TaskMessage};
+
+/// How long after a HANDOVER COMMAND the source may still release the UE.
+const BOUNDARY_RELEASE_TIMEOUT_MS: u64 = 10_000;
+
+/// Why the source `handover-boundary` gives nothing yet.
+const BOUNDARY_OFF: Option<&str> = Some("this gNB does not record routes yet");
 
 /// NKEF Task for gNB
 pub struct NkefTask {
@@ -25,6 +32,10 @@ pub struct NkefTask {
     /// What changed (nextgsim#491), recorded only while demo
     /// d447f-nkef-knowledge is in mode `on`.
     history: History,
+    /// The route bins and handover boundaries. Nothing feeds them yet.
+    route: RouteStore,
+    /// The knowledge sources, who may read them, and what that cost.
+    catalogue: Catalogue,
     /// The zero of the monotonic clock the history uses.
     started: std::time::Instant,
     #[cfg(feature = "nkef-sba")]
@@ -36,6 +47,7 @@ impl NkefTask {
         let mut live = LiveStore::new(now_ms());
         live.set_serving_nci(task_base.config.nci);
         let config = &task_base.config.nkef_live;
+        let route = RouteStore::new(task_base.config.nci, BOUNDARY_RELEASE_TIMEOUT_MS);
         let history = History::new(
             format!("cell-{}", task_base.config.nci),
             Limits {
@@ -44,6 +56,8 @@ impl NkefTask {
                 debounce: config.congestion_debounce_windows,
             },
         );
+        // Startup refuses a bad one while the demo is active; otherwise nobody asks.
+        let catalogue = catalogue(config).unwrap_or_default();
         #[cfg(feature = "nkef-sba")]
         let sba = super::sba::Sba::new(&task_base.config.nkef_live);
         Self {
@@ -52,6 +66,8 @@ impl NkefTask {
             entity_count: HashMap::new(),
             live,
             history,
+            route,
+            catalogue,
             started: std::time::Instant::now(),
             #[cfg(feature = "nkef-sba")]
             sba,
@@ -119,7 +135,7 @@ impl NkefTask {
     }
 
     /// A command of the knowledge demo.
-    fn handle_knowledge(&self, ask: &Ask) -> Result<String, String> {
+    fn handle_knowledge(&mut self, ask: &Ask) -> Result<String, String> {
         if knowledge_mode().is_none() {
             return Err(format!("demo {D447F_KEY} is not active"));
         }
@@ -167,7 +183,127 @@ impl NkefTask {
                 Ok(reply)
             }
             Ask::StateAt { entity, then } => self.state_at(entity, then.at(now)),
+            Ask::Sources { .. } | Ask::Retrieve { .. } | Ask::Usage
+                if !self.history.is_recording() =>
+            {
+                Err("there are no knowledge sources in this mode".to_string())
+            }
+            Ask::Sources { consumer } => self.sources(consumer.as_deref(), now),
+            Ask::Retrieve {
+                consumer,
+                source,
+                budget,
+            } => self.retrieve(consumer, source, *budget, now),
+            Ask::Usage => Ok(self.usage()),
         }
+    }
+
+    fn sources(&self, consumer: Option<&str>, now: At) -> Result<String, String> {
+        let from = Knowledge {
+            live: &self.live,
+            history: &self.history,
+            route: &self.route,
+            boundary_off: BOUNDARY_OFF,
+        };
+        let sources = self
+            .catalogue
+            .sources(consumer, from, now.wall_ms)
+            .map_err(|denied| format!("denied: {}", denied.as_str()))?;
+        let mut reply = format!(
+            "NKEF sources count={} consumer={} tees_dropped={}",
+            sources.len(),
+            consumer.unwrap_or("any"),
+            tees_dropped(&self.task_base),
+        );
+        for s in sources {
+            reply.push_str(&format!(
+                "\nsource={} nature={} owner={} entries={} max_entry_tokens={} last_refresh={}",
+                s.source.as_str(),
+                s.nature,
+                s.owner,
+                s.entries,
+                s.max_entry_tokens,
+                s.last_refresh_ms
+                    .map_or_else(|| "never".to_string(), rfc3339_millis),
+            ));
+            if let Some(consumers) = s.consumers {
+                reply.push_str(&format!(" consumers={}", consumers.join(",")));
+            }
+            if let Some(off) = s.off {
+                reply.push_str(&format!(" off={off:?}"));
+            }
+            reply.push_str(&format!(" description={:?}", s.description));
+        }
+        Ok(reply)
+    }
+
+    fn retrieve(
+        &mut self,
+        consumer: &str,
+        source: &str,
+        budget: usize,
+        now: At,
+    ) -> Result<String, String> {
+        let max = self.task_base.config.nkef_live.max_budget_tokens;
+        if budget > max {
+            return Err(format!("the budget may be at most {max} tokens"));
+        }
+        let from = Knowledge {
+            live: &self.live,
+            history: &self.history,
+            route: &self.route,
+            boundary_off: BOUNDARY_OFF,
+        };
+        match self
+            .catalogue
+            .retrieve(consumer, source, budget, from, now.wall_ms)
+        {
+            Ok(answer) => {
+                nextgsim_demo::demo_log!(info, D447F_KEY, "NKEF {answer}");
+                if answer.text.is_empty() {
+                    return Err(format!(
+                        "an answer costs at least {} tokens, more than the budget of {budget}",
+                        answer.header_tokens
+                    ));
+                }
+                Ok(answer.text)
+            }
+            Err(denied) => {
+                let reason = denied.as_str();
+                nextgsim_demo::demo_log!(
+                    warn,
+                    D447F_KEY,
+                    "NKEF denied consumer={consumer} source={source} reason={reason}"
+                );
+                Err(format!("denied: {reason}"))
+            }
+        }
+    }
+
+    fn usage(&self) -> String {
+        let rows: Vec<String> = self
+            .catalogue
+            .usage()
+            .map(|(consumer, source, u)| {
+                format!(
+                    "usage consumer={consumer} source={} retrievals={} denials={} tokens={}",
+                    source.as_str(),
+                    u.retrievals,
+                    u.denials,
+                    u.tokens
+                )
+            })
+            .collect();
+        let mut reply = format!(
+            "NKEF usage count={} unknown_denials={}",
+            rows.len(),
+            self.catalogue.unknown_denials()
+        );
+        for row in rows {
+            reply.push('\n');
+            reply.push_str(&row);
+        }
+        reply
     }
 
     fn state_at(
@@ -522,8 +658,14 @@ mod tests {
         crate::nkef::live::offer_ue_context(&base, 1, true);
         assert!(sixg.nkef_rx.try_recv().is_err());
 
-        let task = NkefTask::new(base);
-        for command in ["nkef-changes", "nkef-at cell-16 --t -1s"] {
+        let mut task = NkefTask::new(base);
+        for command in [
+            "nkef-changes",
+            "nkef-at cell-16 --t -1s",
+            "nkef-sources",
+            "nkef-usage",
+            "nkef-retrieve --consumer a --source ran-load --budget 60",
+        ] {
             let (word, rest) = command.split_once(' ').unwrap_or((command, ""));
             let ask = crate::nkef::cli::parse(word, rest).unwrap().unwrap();
             assert_eq!(

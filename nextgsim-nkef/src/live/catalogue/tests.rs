@@ -328,3 +328,30 @@ fn a_retrieval_is_logged_with_its_numbers() {
         assert_eq!(serde_json::to_value(s).unwrap(), s.as_str());
     }
 }
+
+/// `nr-cli` reads 8192 bytes. A longer answer would lose words on the way, and
+/// the consumer would count fewer tokens than it was charged.
+#[test]
+fn an_answer_fits_the_reply_whatever_the_budget() {
+    let mut run = Run::new();
+    for i in 0..200 {
+        run.live.upsert(
+            Fact::new(
+                Domain::Sba,
+                FactKind::NfInstance,
+                "nrf",
+                format!("nf-{i:036}"),
+                T0,
+            )
+            .with("nfType", "UPF"),
+        );
+    }
+    let a = catalogue()
+        .retrieve("agent-a", "nrf-profiles", 1_000_000, run.knowledge(), NOW)
+        .unwrap();
+    assert!(a.truncated && a.entries > 20, "{a}");
+    assert!(a.text.len() <= MAX_ANSWER_BYTES, "{}", a.text.len());
+    assert!(a.text.len() > MAX_ANSWER_BYTES - 2 * HEADER_BYTES);
+    assert_eq!(token_cost(&a.text), a.tokens);
+    assert_eq!(a.text.lines().count(), a.entries + 1);
+}

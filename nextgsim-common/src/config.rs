@@ -104,6 +104,9 @@ fn default_nrppa_trp_ids() -> Vec<u16> {
 /// - `budget_tokens`: the hard cap on one bundle.
 /// - `history_max`, `history_subjects_max` and `congestion_debounce_windows`:
 ///   what demo `d447f-nkef-knowledge` (nextgsim#491) keeps of what changed.
+/// - `consumers` and `max_budget_tokens`: who may read which knowledge source in
+///   that demo, and the largest budget a retrieval may ask for. Nobody reads a
+///   source that is not listed for them.
 ///
 /// NKEF opens no listener: amfd's notify URI points at a closed loopback port,
 /// because only the subscribe answer's `reportList` is read.
@@ -128,6 +131,25 @@ pub struct NkefLiveConfig {
     pub history_subjects_max: usize,
     /// Load windows in a row a congestion level must be seen in to count.
     pub congestion_debounce_windows: u32,
+    /// Who may read which knowledge source.
+    pub consumers: Vec<NkefConsumerConfig>,
+    /// The largest token budget of one retrieval.
+    pub max_budget_tokens: usize,
+}
+
+/// One consumer of the knowledge sources (nextgsim#491). Its name is its own
+/// claim: nothing authenticates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NkefConsumerConfig {
+    /// 1 to 32 of `a-z`, `0-9` and `-`.
+    pub name: String,
+    /// `internal` or `external`.
+    pub class: String,
+    /// Any of `nrf-profiles`, `ran-load`, `network-changes` and
+    /// `handover-boundary`; an external consumer only `ran-load` and
+    /// `network-changes`.
+    pub sources: Vec<String>,
 }
 
 impl Default for NkefLiveConfig {
@@ -144,6 +166,8 @@ impl Default for NkefLiveConfig {
             history_max: 64,
             history_subjects_max: 256,
             congestion_debounce_windows: 2,
+            consumers: Vec::new(),
+            max_budget_tokens: 4096,
         }
     }
 }

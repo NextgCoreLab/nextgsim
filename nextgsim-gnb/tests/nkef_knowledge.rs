@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use nextgsim_common::config::GnbConfig;
+use nextgsim_common::config::{GnbConfig, NkefConsumerConfig};
 use nextgsim_common::OctetString;
 use nextgsim_gnb::demo::{D447A_KEY, D447F_KEY};
 use nextgsim_gnb::nkef::cli::{parse, REPLY_MAX_BYTES};
@@ -162,14 +162,33 @@ fn rows(answer: &str) -> Vec<String> {
 /// Held by each test: they share the installed demo state.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The gNB config, and the demo state with both keys in `on`.
+/// A gNB config with two consumers, and the demo state, both keys in `on`.
 fn setup() -> (GnbConfig, &'static nextgsim_demo::DemoRuntime) {
     static DEMO: std::sync::OnceLock<&nextgsim_demo::DemoRuntime> = std::sync::OnceLock::new();
-    let config = GnbConfig {
+    let mut config = GnbConfig {
         nci: 0x10,
         nkef_enabled: true,
         ..GnbConfig::default()
     };
+    config.nkef_live.max_budget_tokens = 500;
+    let consumer = |name: &str, class: &str, sources: &[&str]| NkefConsumerConfig {
+        name: name.into(),
+        class: class.into(),
+        sources: sources.iter().map(|s| (*s).to_string()).collect(),
+    };
+    config.nkef_live.consumers = vec![
+        consumer(
+            "agent-a",
+            "internal",
+            &[
+                "nrf-profiles",
+                "ran-load",
+                "network-changes",
+                "handover-boundary",
+            ],
+        ),
+        consumer("agent-b", "external", &["ran-load"]),
+    ];
     let demo = DEMO.get_or_init(|| install(&config));
     demo.set_mode(D447F_KEY, "on", "test").unwrap();
     (config, demo)
@@ -394,4 +413,128 @@ async fn a_gnb_tells_what_changed_and_what_was() {
         .await
         .unwrap()
         .contains(" ues none->0 "));
+}
+
+/// The value of `key=` in `line`.
+fn number(line: &str, key: &str) -> usize {
+    line.split(' ')
+        .find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
+        .and_then(|v| v.split('/').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("no {key} in {line:?}"))
+}
+
+#[tokio::test]
+async fn a_consumer_picks_a_source_and_a_budget_and_is_counted() {
+    let _lock = ONE_AT_A_TIME.lock().await;
+    let (config, demo) = setup();
+    let gnb = Gnb::start(config).await;
+    gnb.nrf(&["nf-a", "nf-b"]).await;
+    gnb.load(1.0);
+    gnb.wait_for("nkef-changes", "congestion none->Medium")
+        .await;
+
+    let all = gnb.cli("nkef-sources").await.unwrap();
+    let names: Vec<&str> = all
+        .lines()
+        .skip(1)
+        .map(|l| l.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "source=nrf-profiles",
+            "source=ran-load",
+            "source=network-changes",
+            "source=handover-boundary"
+        ]
+    );
+    assert!(all.starts_with("NKEF sources count=4 consumer=any tees_dropped=0\n"));
+    assert!(all.contains(" entries=2 ") && all.contains(" consumers=agent-a,agent-b "));
+    assert!(all.lines().last().unwrap().contains(" entries=0 "));
+    let own = gnb.cli("nkef-sources --consumer agent-b").await.unwrap();
+    assert!(
+        own.starts_with("NKEF sources count=1 consumer=agent-b tees_dropped=0\nsource=ran-load ")
+    );
+    assert!(!own.contains("consumers="));
+
+    // Each answer costs what it says, and no more than was asked for.
+    let mut spent = 0;
+    let mut ask = async |consumer: &str, source: &str, budget: usize| {
+        let a = gnb
+            .cli(&format!(
+                "nkef-retrieve --consumer {consumer} --source {source} --budget {budget}"
+            ))
+            .await
+            .unwrap();
+        let head = a.lines().next().unwrap();
+        let tokens = number(head, "tokens");
+        assert_eq!(a.split_whitespace().count(), tokens, "{a}");
+        assert!(tokens <= budget, "{a}");
+        assert_eq!(a.lines().count(), number(head, "entries") + 1);
+        if consumer == "agent-a" {
+            spent += tokens;
+        }
+        a
+    };
+    let both = ask("agent-a", "nrf-profiles", 500).await;
+    assert_eq!(both.lines().count(), 3);
+    let one = ask("agent-a", "nrf-profiles", number(&both, "tokens") - 1).await;
+    assert_eq!(one.lines().count(), 2);
+    let outside = ask("agent-b", "ran-load", 60).await;
+    assert!(outside.contains("\narea-1 congestion=Medium "), "{outside}");
+    assert!(!outside.contains("cell-") && !outside.contains("mbps"));
+
+    // What is refused, and why.
+    let refused = |args: &str| {
+        let command = format!("nkef-retrieve --consumer {args}");
+        let gnb = &gnb;
+        async move { gnb.cli(&command).await.unwrap_err() }
+    };
+    for (args, why) in [
+        (
+            "agent-b --source nrf-profiles --budget 60",
+            "denied: restriction",
+        ),
+        (
+            "agent-c --source ran-load --budget 60",
+            "denied: unknown-consumer",
+        ),
+        (
+            "agent-a --source weather --budget 60",
+            "denied: unknown-source",
+        ),
+        (
+            "agent-a --source ran-load --budget 501",
+            "the budget may be at most 500 tokens",
+        ),
+    ] {
+        assert_eq!(refused(args).await, why, "{args}");
+    }
+    assert!(refused("agent-a --source ran-load --budget 1")
+        .await
+        .starts_with("an answer costs at least "));
+    assert_eq!(
+        gnb.cli("nkef-usage").await.unwrap(),
+        format!(
+            "NKEF usage count=4 unknown_denials=2\n\
+             usage consumer=agent-a source=nrf-profiles retrievals=2 denials=0 tokens={spent}\n\
+             usage consumer=agent-a source=ran-load retrievals=1 denials=0 tokens=0\n\
+             usage consumer=agent-b source=nrf-profiles retrievals=0 denials=1 tokens=0\n\
+             usage consumer=agent-b source=ran-load retrievals=1 denials=0 tokens={}",
+            number(&outside, "tokens")
+        )
+    );
+
+    demo.set_mode(D447F_KEY, "legacy", "test").unwrap();
+    for command in [
+        "nkef-sources",
+        "nkef-usage",
+        "nkef-retrieve --consumer agent-a --source ran-load --budget 60",
+    ] {
+        assert_eq!(
+            gnb.cli(command).await.unwrap_err(),
+            "there are no knowledge sources in this mode",
+            "{command}"
+        );
+    }
 }
