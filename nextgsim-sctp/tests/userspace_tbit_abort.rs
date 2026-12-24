@@ -11,9 +11,10 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use nextgsim_sctp::{SctpAssociation, SctpConfig, SctpServer, SctpServerConfig};
+use nextgsim_sctp::{SctpAssociation, SctpConfig, SctpEvent, SctpServer, SctpServerConfig};
 use tokio::{
     net::UdpSocket,
+    sync::mpsc,
     task::JoinHandle,
     time::{sleep, timeout, Instant},
 };
@@ -159,4 +160,35 @@ async fn a_t_bit_abort_under_a_foreign_tag_is_ignored() {
         None,
         "a forged tag does not end the association"
     );
+}
+
+/// The same ABORT as the answer to this side's SHUTDOWN: the shutdown ends with it, and the
+/// end is reported once.
+#[tokio::test]
+async fn an_abort_that_answers_a_shutdown_is_one_end() {
+    let (addr, first) = server_at("127.0.0.1:0".parse().unwrap()).await;
+    let mut assoc = SctpAssociation::connect(addr, fast_config())
+        .await
+        .expect("connect");
+    first.abort();
+    let _ = first.await;
+    let restarted = UdpSocket::bind(addr).await.expect("rebind at the address");
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = restarted.recv_from(&mut buf).await {
+            let _ = restarted
+                .send_to(&reflected_abort(&buf[..n], None), from)
+                .await;
+        }
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assoc.set_event_sender(tx);
+    let start = Instant::now();
+    assoc.shutdown().await.expect("shutdown");
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let mut ends = 0;
+    while let Ok(event) = rx.try_recv() {
+        ends += usize::from(matches!(event, SctpEvent::Disconnected));
+    }
+    assert_eq!(ends, 1);
 }
