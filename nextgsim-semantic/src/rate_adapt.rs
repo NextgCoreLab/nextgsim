@@ -315,6 +315,18 @@ impl PcaEncoder {
         }
     }
 
+    /// The training mean subtracted before the projection.
+    #[cfg(feature = "demo-d443a-edge-budget")]
+    pub(crate) fn mean(&self) -> &[f64] {
+        &self.mean
+    }
+
+    /// Principal directions, largest eigenvalue first.
+    #[cfg(feature = "demo-d443a-edge-budget")]
+    pub(crate) fn components(&self) -> &[Vec<f64>] {
+        &self.components
+    }
+
     /// Eigenvalues, largest first.
     pub fn eigenvalues(&self) -> &[f64] {
         &self.eigenvalues
@@ -664,7 +676,7 @@ pub enum WireError {
     UnknownEncoder(u8),
 }
 
-fn quantise(values: &[f32]) -> (f32, Vec<i16>) {
+pub(crate) fn quantise(values: &[f32]) -> (f32, Vec<i16>) {
     let max = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let scale = if max > 0.0 {
         max / f32::from(i16::MAX)

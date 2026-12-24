@@ -31,6 +31,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+pub mod route;
+
 /// A fact's network domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Domain {
@@ -550,6 +552,13 @@ pub fn rfc3339_ms(ms: u64) -> String {
         (sod % 3600) / 60,
         sod % 60
     )
+}
+
+/// `ms` since the epoch as an RFC 3339 UTC millisecond, for times that are
+/// compared with each other or with a log line's.
+pub fn rfc3339_millis(ms: u64) -> String {
+    let secs = rfc3339_ms(ms);
+    format!("{}.{:03}Z", secs.trim_end_matches('Z'), ms % 1000)
 }
 
 /// An RFC 3339 `YYYY-MM-DDTHH:MM:SS[.frac]Z` as seconds since the epoch.
