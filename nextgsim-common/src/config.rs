@@ -102,6 +102,8 @@ fn default_nrppa_trp_ids() -> Vec<u16> {
 ///   `nf_types`. `https://` uses the `NEXTGCORE_NRF_TLS_*` settings
 ///   (nextgcore#1617, `nextgsim_sbi_client::tls`).
 /// - `budget_tokens`: the hard cap on one bundle.
+/// - `history_max`, `history_subjects_max` and `congestion_debounce_windows`:
+///   what demo `d447f-nkef-knowledge` (nextgsim#491) keeps of what changed.
 ///
 /// NKEF opens no listener: amfd's notify URI points at a closed loopback port,
 /// because only the subscribe answer's `reportList` is read.
@@ -120,6 +122,12 @@ pub struct NkefLiveConfig {
     pub nf_types: Vec<String>,
     /// The hard token cap on one bundle.
     pub budget_tokens: usize,
+    /// Changes kept per cell, UE or NF instance; the oldest go first.
+    pub history_max: usize,
+    /// Cells, UEs and NF instances whose changes are kept.
+    pub history_subjects_max: usize,
+    /// Load windows in a row a congestion level must be seen in to count.
+    pub congestion_debounce_windows: u32,
 }
 
 impl Default for NkefLiveConfig {
@@ -133,6 +141,9 @@ impl Default for NkefLiveConfig {
                 .map(String::from)
                 .to_vec(),
             budget_tokens: 400,
+            history_max: 64,
+            history_subjects_max: 256,
+            congestion_debounce_windows: 2,
         }
     }
 }

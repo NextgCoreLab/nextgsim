@@ -28,7 +28,7 @@ use std::fmt;
 
 use serde::Serialize;
 
-use super::history::{ChangeKind, History};
+use super::history::History;
 use super::route::RouteStore;
 use super::{admit, answer_text, token_cost, Consumer, FactKind, LiveStore};
 
@@ -435,31 +435,10 @@ fn content(
             (lines, last)
         }
         Source::NetworkChanges => {
-            let areas: BTreeMap<&str, usize> = from
-                .live
-                .areas()
-                .map(|(area, f)| (f.subject.as_str(), area))
-                .collect();
-            let shown = |c: &super::history::Change| {
-                !external || (c.kind == ChangeKind::Level && areas.contains_key(c.subject.as_str()))
-            };
-            let mut changes = from.history.changes(shown);
+            let mut changes = from.history.lines(class, from.live, |_, _| true);
             changes.reverse();
-            let last = changes.first().map(|c| c.at.wall_ms);
-            let lines = changes
-                .iter()
-                .map(|c| match areas.get(c.subject.as_str()) {
-                    // Without the number, whose gaps would tell of other changes.
-                    Some(area) if external => format!(
-                        "area-{area} congestion {}->{} at={}",
-                        c.old.as_deref().unwrap_or("none"),
-                        c.new,
-                        super::rfc3339_millis(c.at.wall_ms)
-                    ),
-                    _ => c.to_string(),
-                })
-                .collect();
-            (lines, last)
+            let last = changes.first().map(|(at, _)| at.wall_ms);
+            (changes.into_iter().map(|(_, line)| line).collect(), last)
         }
         Source::HandoverBoundary => {
             let mut found: Vec<_> = from.route.boundaries().collect();

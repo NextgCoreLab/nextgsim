@@ -280,3 +280,36 @@ fn kinds_parse_as_they_are_written() {
     }
     assert_eq!(ChangeKind::parse("levels"), None);
 }
+
+/// Without a history only the present can be told, and only of what is there.
+#[test]
+fn the_state_now_comes_from_the_live_facts() {
+    use super::super::{Domain, Fact};
+    let mut live = LiveStore::new(T0);
+    live.upsert(
+        Fact::new(Domain::Ran, FactKind::CellLoad, "gnb-rls", CELL, T0)
+            .with("throughput_mbps", "9.000"),
+    );
+    live.upsert(Fact::new(
+        Domain::Sba,
+        FactKind::NfInstance,
+        "nrf",
+        "nf-a",
+        T0,
+    ));
+    let mut h = History::new(CELL, Limits::default());
+    h.ue(4, true, at(1));
+    let now = |live: &LiveStore, s| {
+        h.state_now(live, s)
+            .map(|v| format!("{v:?}"))
+            .unwrap_or_default()
+    };
+    assert_eq!(now(&live, CELL), r#"{"congestion": "High", "ues": "1"}"#);
+    assert_eq!(now(&live, "nf-a"), r#"{"status": "live"}"#);
+    assert_eq!(now(&live, "ue-4"), r#"{"membership": "present"}"#);
+    for gone in ["ue-5", "cell-32", "nf-b", "x"] {
+        assert_eq!(now(&live, gone), "", "{gone}");
+    }
+    live.expire_missing(FactKind::NfInstance, "nrf", &BTreeSet::new(), T0);
+    assert_eq!(now(&live, "nf-a"), r#"{"status": "expired"}"#);
+}

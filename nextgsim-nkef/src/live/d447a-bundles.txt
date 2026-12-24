@@ -1,0 +1,18 @@
+NKEF bundle consumer=internal domains=ran,n2,sba consistent=true path=ue>cell>gnb>amf>nf-instance cm=CONNECTED stale=false amf_nf_instance=3fa85f64-5717-4562-b3fc-2c963f66afa6 tokens=75/400
+fact domain=sba producer=nrf subject=nf-amf age=2s guamis=00101-01-001-01,00101-02-155-2a nfInstanceId=3fa85f64-5717-4562-b3fc-2c963f66afa6 nfStatus=REGISTERED nfType=AMF
+fact domain=sba producer=nrf subject=nf-bsf age=2s nfInstanceId=0b0e8a5e-0000-4000-8000-00000000b5f0 nfStatus=REGISTERED nfType=BSF
+fact domain=sba producer=amf subject=imsi-001010000000001 age=3s nrCellId=000000010 ueLocationTimestamp=2026-11-11T08:00:01Z ueLocationTimestampEpoch=1794000001
+fact domain=sba producer=amf subject=imsi-001010000000001 age=3s cmState=CONNECTED
+fact domain=ran producer=gnb-rls subject=cell-16 age=4s connected_ues=1 throughput_mbps=0.001
+fact domain=ran producer=gnb-rls subject=ue-1 age=4s cell=16 rsrp_dbm=-80
+fact domain=n2 producer=gnb-ngap subject=ue-1 age=4s amf=amf-0 amf_ue_ngap_id=1
+fact domain=n2 producer=gnb-ngap subject=amf-0 age=4s amf_name=nextgcore-amf guami=00101-02-155-2a
+fact domain=n2 producer=gnb-ngap subject=gnb-1 age=4s nci=16
+--
+NKEF bundle consumer=internal domains=ran,n2,sba consistent=true path=ue>cell>gnb>amf>nf-instance cm=CONNECTED stale=false amf_nf_instance=3fa85f64-5717-4562-b3fc-2c963f66afa6 tokens=35/40
+fact domain=sba producer=nrf subject=nf-amf age=2s guamis=00101-01-001-01,00101-02-155-2a nfInstanceId=3fa85f64-5717-4562-b3fc-2c963f66afa6 nfStatus=REGISTERED nfType=AMF
+fact domain=sba producer=nrf subject=nf-bsf age=2s nfInstanceId=0b0e8a5e-0000-4000-8000-00000000b5f0 nfStatus=REGISTERED nfType=BSF
+fact domain=sba producer=amf subject=imsi-001010000000001 age=3s nrCellId=000000010 ueLocationTimestamp=2026-11-11T08:00:01Z ueLocationTimestampEpoch=1794000001
+--
+NKEF bundle consumer=external areas=1 tokens=8/400
+area-1 congestion=Low age=4s

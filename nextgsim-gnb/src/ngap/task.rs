@@ -657,6 +657,9 @@ impl NgapTask {
         );
 
         self.sync_ue_context_to_app(ue_id).await;
+        // N2 tee of demo d447f-nkef-knowledge (nextgsim#491): a no-op otherwise.
+        #[cfg(feature = "nextgsim-nkef")]
+        crate::nkef::live::offer_ue_context(&self.task_base, ue_id, true);
 
         Some(ran_ue_ngap_id)
     }
@@ -765,6 +768,8 @@ impl NgapTask {
                 );
             }
             debug!("Deleted UE context: ue_id={}", ue_id);
+            #[cfg(feature = "nextgsim-nkef")]
+            crate::nkef::live::offer_ue_context(&self.task_base, ue_id, false);
 
             // Drop the CLI's entry too. Inside the `if let` on purpose: a delete for
             // a ue_id this task never held must not tell the App task to forget an

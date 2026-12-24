@@ -28,6 +28,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   update of one round until `nr-cli <ue> fl-release <round>`, at most `fl.hold_timeout_s` (75 s), so
   that an N2 handover falls inside the round. Without the demo a hold is refused and the client is
   unchanged. The overlay follows in nextgcore. Part of #481
+- Demo D447F on the gNB (#491, feature `nkef-sba`, key `d447f-nkef-knowledge`, modes `on` and
+  `legacy`; it needs D447A in mode `on`, at startup and at every switch). In `on` the NKEF task
+  records what changed: the congestion level of the cell, the NF instances the NRF lists, and the
+  UEs with a context on this gNB. `nr-cli <gnb> nkef-changes` lists the changes and `nkef-at
+  <entity> --t <time>` tells the state at a past instant, or that it is not known. In `legacy`
+  nothing is recorded. `nkef_live` takes `history_max`, `history_subjects_max` and
+  `congestion_debounce_windows`. Without the demo, D447A's answers do not change. Part of #491
 - Demo D443A on the gNB (#795, feature `demo-d443a-edge-budget`): with the demo enabled, the new
   `n3_relay` block puts N3 behind an `nr-delay-relay` in the gNB's network namespace, so Act 3's N3
   delay needs no `tc netem`. The gNB binds a loopback address and sends its uplink to the relay; the

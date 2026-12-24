@@ -1407,6 +1407,22 @@ pub enum NkefMessage {
         /// When the poll answered, ms since the epoch.
         at_ms: u64,
     },
+    /// A UE got a context on this gNB, or lost it (nextgsim#491).
+    #[cfg(feature = "nextgsim-nkef")]
+    UeContext {
+        /// The UE.
+        ue_id: i32,
+        /// Whether it has one now.
+        present: bool,
+    },
+    /// A command of demo d447f-nkef-knowledge (nextgsim#491).
+    #[cfg(feature = "nextgsim-nkef")]
+    Knowledge {
+        /// The question.
+        ask: crate::nkef::cli::Ask,
+        /// The answer, or why there is none.
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
     /// `nr-cli nkef-query`: answer `question` for `consumer` on `reply`.
     #[cfg(feature = "nextgsim-nkef")]
     Query {
@@ -1750,6 +1766,9 @@ pub struct GnbSixgHandles {
     pub nwdaf_tx: TaskHandle<NwdafMessage>,
     /// Handle to the NKEF (Network Knowledge Exchange) task
     pub nkef_tx: TaskHandle<NkefMessage>,
+    /// What the tees could not hand to NKEF (nextgsim#491): its inbox was full.
+    #[cfg(feature = "nextgsim-nkef")]
+    pub nkef_tees_dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Handle to the ISAC (Integrated Sensing and Communication) task
     pub isac_tx: TaskHandle<IsacMessage>,
     /// Handle to the Agent task
@@ -1835,6 +1854,8 @@ impl GnbTaskBase {
             she_tx: TaskHandle::new(she_tx),
             nwdaf_tx: TaskHandle::new(nwdaf_tx),
             nkef_tx: TaskHandle::new(nkef_tx),
+            #[cfg(feature = "nextgsim-nkef")]
+            nkef_tees_dropped: std::sync::Arc::default(),
             isac_tx: TaskHandle::new(isac_tx),
             agent_tx: TaskHandle::new(agent_tx),
             #[cfg(feature = "event-bus")]

@@ -590,6 +590,23 @@ pub fn rfc3339_millis(ms: u64) -> String {
     format!("{}.{:03}Z", secs.trim_end_matches('Z'), ms % 1000)
 }
 
+/// An RFC 3339 `YYYY-MM-DDTHH:MM:SS[.frac]Z` as milliseconds since the epoch;
+/// what is finer than a millisecond is cut off.
+pub fn parse_rfc3339_millis(s: &str) -> Option<u64> {
+    let secs = parse_rfc3339_secs(s)?;
+    let ms = match s.get(19..)?.strip_suffix('Z')? {
+        "" => 0,
+        frac => {
+            let digits = frac.strip_prefix('.')?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            format!("{digits:0<3}").get(..3)?.parse().ok()?
+        }
+    };
+    secs.checked_mul(1000)?.checked_add(ms)
+}
+
 /// An RFC 3339 `YYYY-MM-DDTHH:MM:SS[.frac]Z` as seconds since the epoch.
 pub fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     let b = s.as_bytes();
