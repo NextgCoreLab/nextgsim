@@ -183,6 +183,7 @@ fn print_help(node_name: &str) {
         println!("    she-offload status              - Show the D443A EEC client (demo-d443a-edge-budget builds)");
         println!("    fl-train                        - Start the D445A FL client (demo-d445a-fl-t8 builds)");
         println!("    fl-status                       - Show the D445A FL client (demo-d445a-fl-t8 builds)");
+        println!("    fl-release <round>              - Send the FL update held in that round (demo-d445d-fl-handover builds)");
         println!("    semantic-encode <modality>      - Encode data semantically");
     } else if node_name.contains("gnb") {
         println!("  5G Core:");
