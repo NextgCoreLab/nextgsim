@@ -271,6 +271,17 @@ jobs:
         run: cargo test -p nextgsim-sbi-client
       - name: cargo clippy
         run: cargo clippy -p nextgsim-sbi-client --no-deps --all-targets --features roundtrip -- -D warnings
+      # The raw-bearer feature (#485) sends tokens the NRF did not issue: tested
+      # here, and proven absent from every release build and the default build.
+      - name: cargo test and clippy (raw-bearer)
+        run: |
+          set -euo pipefail
+          cargo test -p nextgsim-sbi-client --features raw-bearer
+          cargo clippy -p nextgsim-sbi-client --no-deps --all-targets --features raw-bearer -- -D warnings
+      - name: Install libsctp (kernel-sctp)
+        run: sudo apt-get update && sudo apt-get install -y libsctp-dev
+      - name: No release or default build has raw-bearer
+        run: scripts/check_raw_bearer.sh --binaries
       - name: A default gNB / UE build has no h2 or hyper
         run: |
           set -euo pipefail

@@ -12,6 +12,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- `raw-bearer` feature of `nextgsim-sbi-client` (#485, off by default):
+  `SbiClient::request_with_raw_bearer` sends a request with a caller-supplied bearer token, for a
+  demo's negative arm that shows a NF refusing a token the NRF did not issue. Each use is one WARN
+  line without the token. `scripts/check_raw_bearer.sh` fails CI when a release build, the default
+  build or any crate feature outside its list enables it.
 - Demo D443A on the gNB (#795, feature `demo-d443a-edge-budget`): with the demo enabled, the new
   `n3_relay` block puts N3 behind an `nr-delay-relay` in the gNB's network namespace, so Act 3's N3
   delay needs no `tc netem`. The gNB binds a loopback address and sends its uplink to the relay; the
