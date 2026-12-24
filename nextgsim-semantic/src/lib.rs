@@ -107,6 +107,11 @@ pub mod rate_adapt;
 #[cfg(feature = "demo-d444c-task-vs-raw")]
 pub mod task_vs_raw;
 
+/// The models and the frozen held-out set of demo D443A's cascade run
+/// (nextgsim#474). Demo-only.
+#[cfg(feature = "demo-d443a-edge-budget")]
+pub mod d443a_cascade;
+
 // ── Re-exports for convenience ───────────────────────────────────────────────
 
 pub use codec::{CodecError, NeuralCodec, NeuralDecoder, NeuralEncoder};
