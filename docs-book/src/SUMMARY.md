@@ -46,6 +46,7 @@
 - [D445A: network-assisted federated learning over PDU sessions](demos/d445a-fl-t8.md)
 - [D445E: horizontal federated learning among NWDAFs](demos/d445e-nwdaf-hfl.md)
 - [D446A: agent conflict over a booster cell](demos/d446a-agent-conflict.md)
+- [D446C: agents authorised by the core](demos/d446c-agent-oauth.md)
 - [D447A: live-state knowledge exposure](demos/d447a-nkef-live.md)
 
 # Community
