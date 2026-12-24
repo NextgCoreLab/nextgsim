@@ -381,8 +381,11 @@ come from nextgcore's copy. So:
   stays on the E2E-validated pair (the procedure above), which predates #468.
   This `rev` only has to contain #468. Unify the two the next time
   `nextgcore-sctp` is bumped to a validated pair at or after it.
-- To change the patch, change it in nextgcore, then bump this `rev` and run
-  `cargo update -p sctp-proto`. `nextgsim-sctp/tests/userspace_ppid_on_wire.rs`
+- To change the patch, change it in nextgcore, then bump this `rev` (it is
+  `8999e523` now) and run `cargo update -p sctp-proto`. Read
+  `git diff <old rev> <new rev> -- src/vendor/sctp-proto` in nextgcore for what
+  changes in the gNB, and run `cargo test -p nextgsim-sctp -p nextgsim-gnb`.
+  `nextgsim-sctp/tests/userspace_ppid_on_wire.rs`
   is the proof that the patch is in effect: 60 and 18 on the wire, both ways.
   Without the patch the crate does not compile at all, because nextgsim-sctp
   converts the PPID to `u32`.

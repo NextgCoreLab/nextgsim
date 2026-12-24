@@ -2,15 +2,16 @@
 //! happens, not on its next send (#411).
 //!
 //! RFC 9260 §9.2: the peer sends SHUTDOWN, the association answers with a
-//! SHUTDOWN ACK, and the peer's SHUTDOWN COMPLETE ends it. sctp-proto closes
-//! its association on that SHUTDOWN COMPLETE without an `AssociationLost`
-//! event, so the association looked `Established` until a send failed with
-//! "sending payload data in non-Established state". By then the gNB had lost
-//! the UE's NAS message with it.
+//! SHUTDOWN ACK, and the peer's SHUTDOWN COMPLETE ends it. An association that
+//! did not notice looked `Established` until a send failed with "sending
+//! payload data in non-Established state". By then the gNB had lost the UE's
+//! NAS message with it.
 
 use std::{net::SocketAddr, time::Duration};
 
-use nextgsim_sctp::{SctpAssociation, SctpConfig, SctpServer, SctpServerConfig, ServerEvent};
+use nextgsim_sctp::{
+    SctpAssociation, SctpConfig, SctpEvent, SctpServer, SctpServerConfig, ServerEvent,
+};
 use tokio::{
     sync::mpsc,
     task::JoinHandle,
@@ -81,4 +82,25 @@ async fn a_peers_shutdown_closes_the_association_with_nothing_sent() {
         assoc.send(0, b"initial-ue-message").await.is_err(),
         "a shut-down association no longer sends"
     );
+}
+
+/// A shutdown by this side ends with the peer's SHUTDOWN ACK (RFC 9260 §9.2), not after the
+/// 5 s it is given at most, and is reported once.
+#[tokio::test]
+async fn a_local_shutdown_ends_with_the_peers_answer_and_is_reported_once() {
+    let (addr, _server) = server_shutting_down_after(Duration::from_secs(60)).await;
+    let mut assoc = SctpAssociation::connect(addr, SctpConfig::default())
+        .await
+        .expect("connect");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assoc.set_event_sender(tx);
+    let start = Instant::now();
+    assoc.shutdown().await.expect("shutdown");
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(assoc.is_closed());
+    let mut ends = 0;
+    while let Ok(event) = rx.try_recv() {
+        ends += usize::from(matches!(event, SctpEvent::Disconnected));
+    }
+    assert_eq!(ends, 1);
 }

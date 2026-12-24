@@ -154,6 +154,8 @@ pub struct SctpAssociation {
     /// Peer-liveness supervision (#338, RFC 9260 §8.1): the T3-rtx expiry
     /// count and the SACK + DATA count seen at the last sign of life.
     liveness: PeerLiveness,
+    /// Why the association ended, if sctp-proto ended it.
+    lost: Option<String>,
 }
 
 /// RFC 9260 §8.1 error counting over sctp-proto's statistics (#338).
@@ -246,6 +248,7 @@ impl SctpAssociation {
             config,
             opened_streams: Vec::new(),
             liveness: PeerLiveness::default(),
+            lost: None,
         };
 
         // Perform handshake
@@ -268,6 +271,12 @@ impl SctpAssociation {
 
             // Poll for events
             self.poll_events();
+
+            // The peer refused the association, or did not answer.
+            if self.state == AssociationState::Closed {
+                let reason = self.lost.take().unwrap_or_default();
+                return Err(SctpError::ConnectionFailed(reason));
+            }
 
             // Check if handshake completed
             if !self.association.is_handshaking() {
@@ -333,8 +342,15 @@ impl SctpAssociation {
                     debug!("Association connected event");
                     self.state = AssociationState::Established;
                 }
+                Event::AssociationLost { reason }
+                    if self.state == AssociationState::ShuttingDown =>
+                {
+                    // `shutdown` sees the end and reports it.
+                    debug!("Association ended during its shutdown: {}", reason);
+                }
                 Event::AssociationLost { reason } => {
                     warn!("Association lost: {}", reason);
+                    self.lost = Some(reason.to_string());
                     self.state = AssociationState::Closed;
                     if let Some(tx) = &self.event_tx {
                         let _ = tx.send(SctpEvent::Disconnected);
@@ -346,18 +362,6 @@ impl SctpAssociation {
                 Event::DatagramReceived => {
                     trace!("Datagram received event");
                 }
-            }
-        }
-
-        // A peer's graceful shutdown (RFC 9260 §9.2) ends in a SHUTDOWN COMPLETE
-        // that closes sctp-proto's association without an `AssociationLost`
-        // event, so the state is read as well (#411). Without this the
-        // association stayed `Established` here until the next send failed.
-        if self.state == AssociationState::Established && self.association.is_closed() {
-            info!("Association shut down by the peer (RFC 9260 §9.2)");
-            self.state = AssociationState::Closed;
-            if let Some(tx) = &self.event_tx {
-                let _ = tx.send(SctpEvent::Disconnected);
             }
         }
 
