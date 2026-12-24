@@ -1923,6 +1923,8 @@ pub struct TaskManager {
     shutdown_rx: watch::Receiver<bool>,
     /// Join handles for spawned tasks
     join_handles: HashMap<TaskId, JoinHandle<Result<(), TaskError>>>,
+    /// The first supervised task that panicked, if any
+    task_panic_tx: watch::Sender<Option<TaskId>>,
 }
 
 /// Error type for task operations.
@@ -2000,6 +2002,7 @@ impl TaskManager {
             shutdown_tx,
             shutdown_rx,
             join_handles: HashMap::new(),
+            task_panic_tx: watch::Sender::new(None),
         };
 
         (manager, app_rx, ngap_rx, rrc_rx, gtp_rx, rls_rx, sctp_rx)
@@ -2035,6 +2038,34 @@ impl TaskManager {
     /// Tasks can use this to detect when shutdown has been requested.
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
         self.shutdown_rx.clone()
+    }
+
+    /// Spawns `task` as `task_id` and reports a panic in it to every
+    /// [`TaskManager::task_panic_receiver`].
+    ///
+    /// A gNB without one of its core tasks does not work, and Tokio keeps a
+    /// panic inside the task it happened in, so nothing else would notice. A
+    /// task that returns is not reported.
+    pub fn spawn_supervised<F>(&self, task_id: TaskId, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let running = tokio::spawn(task);
+        let panicked = self.task_panic_tx.clone();
+        tokio::spawn(async move {
+            if running.await.is_err_and(|e| e.is_panic()) {
+                panicked.send_if_modified(|first| {
+                    let is_first = first.is_none();
+                    first.get_or_insert(task_id);
+                    is_first
+                });
+            }
+        });
+    }
+
+    /// Returns a receiver for the first supervised task that panicked.
+    pub fn task_panic_receiver(&self) -> watch::Receiver<Option<TaskId>> {
+        self.task_panic_tx.subscribe()
     }
 
     /// Gets the current state of a task.
@@ -2263,6 +2294,34 @@ mod tests {
         match rx.recv().await {
             Some(TaskMessage::Shutdown) => {}
             _ => panic!("expected shutdown"),
+        }
+    }
+
+    /// A panic in a supervised task is reported with the task's name; a task
+    /// that returns is not, and a later panic does not replace the first.
+    #[tokio::test]
+    async fn a_panic_in_a_supervised_task_is_reported() {
+        let (manager, ..) = TaskManager::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut panicked = manager.task_panic_receiver();
+        manager.spawn_supervised(TaskId::Rls, async {});
+        let quiet = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            panicked.wait_for(Option::is_some),
+        )
+        .await
+        .is_err();
+        assert!(quiet, "a task that returns is not reported");
+
+        for task_id in [TaskId::Gtp, TaskId::Ngap] {
+            manager.spawn_supervised(task_id, async { panic!("test") });
+            let first = *tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                panicked.wait_for(Option::is_some),
+            )
+            .await
+            .expect("the panic is reported")
+            .unwrap();
+            assert_eq!(first, Some(TaskId::Gtp));
         }
     }
 

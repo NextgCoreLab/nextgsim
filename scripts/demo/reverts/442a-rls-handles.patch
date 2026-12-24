@@ -8,18 +8,21 @@ handles.
   revert-run.sh --expect 'first echo from RLS' scripts/demo/reverts/442a-rls-handles.patch \
     -- scripts/demo/d442a-check.sh story
 diff --git a/nextgsim-gnb/src/wiring.rs b/nextgsim-gnb/src/wiring.rs
-index 128b4f8..ae16182 100644
+index 6122db1..7e3e659 100644
 --- a/nextgsim-gnb/src/wiring.rs
 +++ b/nextgsim-gnb/src/wiring.rs
-@@ -153,7 +153,10 @@ impl GnbWiring {
-         info!("RRC task spawned");
-         spawn_task(GtpTask::new(task_base.clone()), core.gtp_rx);
+@@ -170,10 +170,13 @@ impl GnbWiring {
+             core.gtp_rx,
+         );
          info!("GTP task spawned");
--        spawn_task(RlsTask::new(task_base.clone()), core.rls_rx);
 +        // REVERT ARM 442a-rls-handles: the RLS's base without the 6G handles.
 +        let mut rls_base = task_base.clone();
 +        rls_base.sixg = None;
-+        spawn_task(RlsTask::new(rls_base), core.rls_rx);
+         spawn_core_task(
+             &task_manager,
+             TaskId::Rls,
+-            RlsTask::new(task_base.clone()),
++            RlsTask::new(rls_base),
+             core.rls_rx,
+         );
          info!("RLS task spawned");
-         spawn_task(SctpTask::new(task_base.clone()), core.sctp_rx);
-         info!("SCTP task spawned");

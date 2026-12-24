@@ -1541,10 +1541,12 @@ impl Task for GtpTask {
     type Message = GtpMessage;
 
     async fn run(&mut self, mut rx: mpsc::Receiver<TaskMessage<GtpMessage>>) {
-        // Initialize UDP socket
-        if let Err(e) = self.init_udp_socket().await {
-            error!("Failed to initialize GTP-U socket: {}", e);
-            return;
+        // Initialize UDP socket, unless the task was given one
+        if self.udp_socket.is_none() {
+            if let Err(e) = self.init_udp_socket().await {
+                error!("Failed to initialize GTP-U socket: {}", e);
+                return;
+            }
         }
 
         let socket = self.udp_socket.clone().expect("value expected");
@@ -2131,6 +2133,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ul.pdu_session_info(), Some(&PduSessionInfo::uplink(9)));
+    }
+
+    /// The running task drops a datagram whose Length does not cover its header
+    /// fields (TS 29.281 §5.1) and still forwards the good G-PDU after it.
+    #[tokio::test]
+    async fn a_malformed_datagram_does_not_stop_the_task() {
+        let (mut task, upf, mut rls_rx) = qmp_task(monitoring_on(0)).await;
+        let gnb = task.udp_socket.as_ref().unwrap().local_addr().unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let running = tokio::spawn(async move { task.run(rx).await });
+
+        let good = GtpHeader::g_pdu(0x2000, Bytes::from_static(b"payload"))
+            .with_pdu_session_info(PduSessionInfo::downlink(9))
+            .encode();
+        // The same G-PDU with a Length short of the optional fields, then short
+        // of the PDU Session Container.
+        for length in [0u16, 4] {
+            let mut bad = good.to_vec();
+            bad[2..4].copy_from_slice(&length.to_be_bytes());
+            upf.send_to(&bad, gnb).await.unwrap();
+        }
+        upf.send_to(&good, gnb).await.unwrap();
+
+        let forwarded = tokio::time::timeout(std::time::Duration::from_secs(5), rls_rx.recv())
+            .await
+            .expect("the good G-PDU is forwarded");
+        match forwarded {
+            Some(TaskMessage::Message(RlsMessage::DownlinkData {
+                ue_id, psi, pdu, ..
+            })) => {
+                assert_eq!((ue_id, psi), (1, 1));
+                assert!(pdu.data().ends_with(b"payload"));
+            }
+            other => panic!("expected the good G-PDU, got {other:?}"),
+        }
+        assert!(rls_rx.try_recv().is_err(), "the malformed ones are dropped");
+        tx.send(TaskMessage::Shutdown).await.unwrap();
+        running.await.expect("the task ends without a panic");
     }
 
     /// #795: with no relay the socket binds `gtp_ip` and the uplink goes to the
