@@ -227,4 +227,9 @@ asn1-compiler = { git = "https://github.com/NextgCoreLab/asn1-codegen.git", rev 
 # 8999e52 (nextgcore #3143 / #3154) reports every end of an association once, with
 # its reason, no longer ends one on an ERROR chunk (RFC 9260 §3.3.10), and checks
 # lengths before reading.
-sctp-proto = { git = "https://github.com/NextgCoreLab/nextgcore", rev = "8999e523db014ae7b8bbdcb181ab4d3473f1afa6" }
+#
+# f82b0bc (nextgcore #3187 / #3198) starts an association on the server side only at the
+# COOKIE ECHO (RFC 9260 §5.1.3), limits what it stores for the receiver, and keeps data
+# reported in a gap block until the cumulative TSN covers it, so that data a peer takes
+# back is sent again (§6.2.1).
+sctp-proto = { git = "https://github.com/NextgCoreLab/nextgcore", rev = "f82b0bc4f36f6c4d45289e4bc58f44d4b51f99d4" }

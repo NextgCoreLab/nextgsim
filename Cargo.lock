@@ -2869,13 +2869,15 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "sctp-proto"
 version = "0.6.0"
-source = "git+https://github.com/NextgCoreLab/nextgcore?rev=8999e523db014ae7b8bbdcb181ab4d3473f1afa6#8999e523db014ae7b8bbdcb181ab4d3473f1afa6"
+source = "git+https://github.com/NextgCoreLab/nextgcore?rev=f82b0bc4f36f6c4d45289e4bc58f44d4b51f99d4#f82b0bc4f36f6c4d45289e4bc58f44d4b51f99d4"
 dependencies = [
  "bytes",
  "crc",
+ "hmac",
  "log",
  "rand 0.9.2",
  "rustc-hash",
+ "sha2",
  "slab",
  "thiserror 2.0.17",
 ]

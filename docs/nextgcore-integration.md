@@ -382,7 +382,7 @@ come from nextgcore's copy. So:
   This `rev` only has to contain #468. Unify the two the next time
   `nextgcore-sctp` is bumped to a validated pair at or after it.
 - To change the patch, change it in nextgcore, then bump this `rev` (it is
-  `8999e523` now) and run `cargo update -p sctp-proto`. Read
+  `f82b0bc4` now) and run `cargo update -p sctp-proto`. Read
   `git diff <old rev> <new rev> -- src/vendor/sctp-proto` in nextgcore for what
   changes in the gNB, and run `cargo test -p nextgsim-sctp -p nextgsim-gnb`.
   `nextgsim-sctp/tests/userspace_ppid_on_wire.rs`

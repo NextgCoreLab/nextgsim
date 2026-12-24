@@ -90,7 +90,6 @@ struct ManagedAssociation {
     handle: AssociationHandle,
     association: Association,
     remote_addr: SocketAddr,
-    pending_transmits: VecDeque<Transmit>,
     /// Every stream open on this association, whichever side opened it.
     /// `accept_stream()` hands a peer-opened stream over exactly once, so the
     /// ids must be kept to read the stream's later messages.
@@ -111,6 +110,9 @@ pub struct SctpServer {
     endpoint: Endpoint,
     /// Active associations by their handle
     associations: HashMap<AssociationHandle, ManagedAssociation>,
+    /// Packets of the associations that wait to be sent. Kept here, so that the last packet
+    /// of an association that has ended still goes out.
+    pending_transmits: VecDeque<Transmit>,
     /// Map from remote address to handle (for lookups)
     addr_to_handle: HashMap<SocketAddr, AssociationHandle>,
     /// Next association ID (for external use)
@@ -158,6 +160,7 @@ impl SctpServer {
             local_addr,
             endpoint,
             associations: HashMap::new(),
+            pending_transmits: VecDeque::new(),
             addr_to_handle: HashMap::new(),
             next_association_id: 1,
             handle_to_id: HashMap::new(),
@@ -241,11 +244,19 @@ impl SctpServer {
         if let Some((handle, event)) = self.endpoint.handle(now, from, None, None, data) {
             match event {
                 DatagramEvent::NewAssociation(association) => {
-                    self.handle_new_association(handle, association, from)
-                        .await?;
+                    if let Some(old) = association.replaces() {
+                        self.end_replaced(old);
+                    }
+                    self.handle_new_association(handle, association, from);
+                    // The association starts with the peer's COOKIE ECHO, and the COOKIE ACK
+                    // and any DATA of the same packet already wait in it.
+                    self.service(handle, now);
                 }
                 DatagramEvent::AssociationEvent(assoc_event) => {
-                    self.handle_association_event(handle, assoc_event).await?;
+                    if let Some(managed) = self.associations.get_mut(&handle) {
+                        managed.association.handle_event(assoc_event);
+                        self.service(handle, now);
+                    }
                 }
             }
         }
@@ -257,12 +268,12 @@ impl SctpServer {
     }
 
     /// Handle a new association
-    async fn handle_new_association(
+    fn handle_new_association(
         &mut self,
         handle: AssociationHandle,
         association: Association,
         remote_addr: SocketAddr,
-    ) -> Result<()> {
+    ) {
         let association_id = self.next_association_id;
         self.next_association_id += 1;
 
@@ -275,7 +286,6 @@ impl SctpServer {
             handle,
             association,
             remote_addr,
-            pending_transmits: VecDeque::new(),
             streams: BTreeSet::new(),
         };
 
@@ -284,82 +294,90 @@ impl SctpServer {
         self.handle_to_id.insert(handle, association_id);
         self.id_to_handle.insert(association_id, handle);
 
-        // Send event
-        if let Some(tx) = &self.event_tx {
-            let _ = tx.send(ServerEvent::NewAssociation {
-                association_id,
-                remote_addr,
-            });
-        }
-
-        Ok(())
+        self.emit(ServerEvent::NewAssociation {
+            association_id,
+            remote_addr,
+        });
     }
 
-    /// Handle an association event
-    async fn handle_association_event(
-        &mut self,
-        handle: AssociationHandle,
-        event: sctp_proto::AssociationEvent,
-    ) -> Result<()> {
-        // First, handle the event and collect all necessary info
-        let (events_to_process, check_data) = {
-            if let Some(managed) = self.associations.get_mut(&handle) {
-                managed.association.handle_event(event);
-
-                // Collect events
-                let mut events = Vec::new();
-                let mut need_data_check = false;
-
-                while let Some(evt) = managed.association.poll() {
-                    match &evt {
-                        Event::Stream(_) | Event::DatagramReceived => {
-                            need_data_check = true;
-                        }
-                        _ => {}
-                    }
-                    events.push(evt);
-                }
-
-                // Collect transmits
-                while let Some(transmit) = managed.association.poll_transmit(Instant::now()) {
-                    managed.pending_transmits.push_back(transmit);
-                }
-
-                (events, need_data_check)
-            } else {
-                return Ok(());
-            }
+    /// End an association whose peer restarted at the same address (RFC 9260 §5.2.4 A) and
+    /// report it closed, before the one that takes its place is reported.
+    fn end_replaced(&mut self, old: AssociationHandle) {
+        let Some(managed) = self.associations.get_mut(&old) else {
+            return;
         };
+        let _ = managed.association.close();
+        if let Some(association_id) = self.release_if_ended(old) {
+            let reason = "restarted by the peer".to_string();
+            warn!("Association {association_id} lost: {reason}");
+            self.emit(ServerEvent::AssociationClosed {
+                association_id,
+                reason,
+            });
+        }
+    }
 
-        // Process events (no longer borrowing associations mutably)
-        for evt in events_to_process {
-            match evt {
-                Event::Connected => {
-                    debug!("Association {:?} connected", handle);
-                }
-                Event::AssociationLost { reason } => {
-                    warn!("Association {:?} lost: {}", handle, reason);
-                    if let Some(&id) = self.handle_to_id.get(&handle) {
-                        if let Some(tx) = &self.event_tx {
-                            let _ = tx.send(ServerEvent::AssociationClosed {
-                                association_id: id,
-                                reason: reason.to_string(),
-                            });
-                        }
-                    }
-                }
-                Event::Stream(_) | Event::DatagramReceived => {
-                    // Handled below
+    /// Work through what waits in an association: its events, its packets to send and its
+    /// received data. An association that has ended is reported closed and dropped.
+    fn service(&mut self, handle: AssociationHandle, now: Instant) {
+        let mut lost = None;
+        loop {
+            let Some(managed) = self.associations.get_mut(&handle) else {
+                return;
+            };
+            let mut progress = false;
+            let mut check_data = false;
+            while let Some(event) = managed.association.poll() {
+                progress = true;
+                match event {
+                    Event::Connected => debug!("Association {:?} connected", handle),
+                    Event::AssociationLost { reason } => lost = Some(reason),
+                    Event::Stream(_) | Event::DatagramReceived => check_data = true,
                 }
             }
+            while let Some(transmit) = managed.association.poll_transmit(now) {
+                progress = true;
+                self.pending_transmits.push_back(transmit);
+            }
+            if check_data {
+                self.check_for_data(handle);
+            }
+            // Sending the SHUTDOWN COMPLETE ends an association, so look again.
+            if !progress {
+                break;
+            }
         }
-
-        // Check for data if needed
-        if check_data {
-            self.check_for_data(handle)?;
+        if let Some(association_id) = self.release_if_ended(handle) {
+            let reason = lost.map_or_else(|| "closed".to_string(), |r| r.to_string());
+            warn!("Association {association_id} lost: {reason}");
+            self.emit(ServerEvent::AssociationClosed {
+                association_id,
+                reason,
+            });
         }
+    }
 
-        Ok(())
+    /// Drop an association that has ended from the endpoint and from the maps. Returns its
+    /// id if it had ended.
+    fn release_if_ended(&mut self, handle: AssociationHandle) -> Option<u64> {
+        let managed = self.associations.get_mut(&handle)?;
+        let ended = managed.association.poll_endpoint_event()?;
+        let remote_addr = managed.remote_addr;
+        self.endpoint.handle_event(handle, ended);
+        self.associations.remove(&handle);
+        // A newer association from the same address keeps its entry.
+        if self.addr_to_handle.get(&remote_addr) == Some(&handle) {
+            self.addr_to_handle.remove(&remote_addr);
+        }
+        let association_id = self.handle_to_id.remove(&handle)?;
+        self.id_to_handle.remove(&association_id);
+        Some(association_id)
+    }
+
+    fn emit(&self, event: ServerEvent) {
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(event);
+        }
     }
 
     /// Check for and handle received data
@@ -370,9 +388,9 @@ impl SctpServer {
     /// stream is accepted once and then carries many messages. Each `read()`
     /// yields one whole user message; messages on a stream come out in order
     /// (RFC 9260 §6.6).
-    fn check_for_data(&mut self, handle: AssociationHandle) -> Result<()> {
+    fn check_for_data(&mut self, handle: AssociationHandle) {
         let Some(managed) = self.associations.get_mut(&handle) else {
-            return Ok(());
+            return;
         };
 
         while let Some(stream) = managed.association.accept_stream() {
@@ -412,32 +430,27 @@ impl SctpServer {
                 message.stream_id,
                 handle
             );
-            if let (Some(association_id), Some(tx)) = (id, &self.event_tx) {
-                let _ = tx.send(ServerEvent::DataReceived {
+            if let Some(association_id) = id {
+                self.emit(ServerEvent::DataReceived {
                     association_id,
                     message,
                 });
             }
         }
-
-        Ok(())
     }
 
     /// Process timeouts for all associations
     async fn process_timeouts(&mut self) -> Result<()> {
         let now = Instant::now();
 
-        for managed in self.associations.values_mut() {
-            if let Some(timeout_instant) = managed.association.poll_timeout() {
-                if now >= timeout_instant {
+        let handles: Vec<AssociationHandle> = self.associations.keys().copied().collect();
+        for handle in handles {
+            if let Some(managed) = self.associations.get_mut(&handle) {
+                if managed.association.poll_timeout().is_some_and(|t| now >= t) {
                     managed.association.handle_timeout(now);
                 }
             }
-
-            // Collect transmits
-            while let Some(transmit) = managed.association.poll_transmit(now) {
-                managed.pending_transmits.push_back(transmit);
-            }
+            self.service(handle, now);
         }
 
         // Flush transmits
@@ -457,11 +470,7 @@ impl SctpServer {
         }
 
         // Collect association transmits
-        for managed in self.associations.values_mut() {
-            while let Some(transmit) = managed.pending_transmits.pop_front() {
-                all_transmits.push(transmit);
-            }
-        }
+        all_transmits.extend(self.pending_transmits.drain(..));
 
         // Now send all collected transmits
         for transmit in all_transmits {
@@ -534,7 +543,7 @@ impl SctpServer {
 
             // Collect and flush transmits
             while let Some(transmit) = managed.association.poll_transmit(Instant::now()) {
-                managed.pending_transmits.push_back(transmit);
+                self.pending_transmits.push_back(transmit);
             }
 
             self.flush_all_transmits().await?;
@@ -580,19 +589,18 @@ impl SctpServer {
             .shutdown()
             .map_err(|e| ServerError::SendError(e.to_string()))?;
         while let Some(transmit) = managed.association.poll_transmit(Instant::now()) {
-            managed.pending_transmits.push_back(transmit);
+            self.pending_transmits.push_back(transmit);
         }
         self.flush_all_transmits().await
     }
 
     /// Close a specific association
     pub fn close_association(&mut self, association_id: u64) -> Result<()> {
-        if let Some(handle) = self.id_to_handle.remove(&association_id) {
-            if let Some(mut managed) = self.associations.remove(&handle) {
+        if let Some(&handle) = self.id_to_handle.get(&association_id) {
+            if let Some(managed) = self.associations.get_mut(&handle) {
                 let _ = managed.association.close();
-                self.addr_to_handle.remove(&managed.remote_addr);
-                self.handle_to_id.remove(&handle);
-
+            }
+            if self.release_if_ended(handle).is_some() {
                 info!("Closed association {}", association_id);
             }
         }
