@@ -435,7 +435,7 @@ fn content(
             (lines, last)
         }
         Source::NetworkChanges => {
-            let mut changes = from.history.lines(class, from.live, |_| true);
+            let mut changes = from.history.lines(class, from.live, |_, _| true);
             changes.reverse();
             let last = changes.first().map(|(at, _)| at.wall_ms);
             (changes.into_iter().map(|(_, line)| line).collect(), last)

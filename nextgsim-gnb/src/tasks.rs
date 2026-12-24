@@ -1766,6 +1766,9 @@ pub struct GnbSixgHandles {
     pub nwdaf_tx: TaskHandle<NwdafMessage>,
     /// Handle to the NKEF (Network Knowledge Exchange) task
     pub nkef_tx: TaskHandle<NkefMessage>,
+    /// What the tees could not hand to NKEF (nextgsim#491): its inbox was full.
+    #[cfg(feature = "nextgsim-nkef")]
+    pub nkef_tees_dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Handle to the ISAC (Integrated Sensing and Communication) task
     pub isac_tx: TaskHandle<IsacMessage>,
     /// Handle to the Agent task
@@ -1851,6 +1854,8 @@ impl GnbTaskBase {
             she_tx: TaskHandle::new(she_tx),
             nwdaf_tx: TaskHandle::new(nwdaf_tx),
             nkef_tx: TaskHandle::new(nkef_tx),
+            #[cfg(feature = "nextgsim-nkef")]
+            nkef_tees_dropped: std::sync::Arc::default(),
             isac_tx: TaskHandle::new(isac_tx),
             agent_tx: TaskHandle::new(agent_tx),
             #[cfg(feature = "event-bus")]

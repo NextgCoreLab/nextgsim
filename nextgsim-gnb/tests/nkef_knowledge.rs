@@ -159,21 +159,77 @@ fn rows(answer: &str) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
-async fn a_gnb_tells_what_changed_and_what_was() {
+/// Held by each test: they share the installed demo state.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The gNB config, and the demo state with both keys in `on`.
+fn setup() -> (GnbConfig, &'static nextgsim_demo::DemoRuntime) {
+    static DEMO: std::sync::OnceLock<&nextgsim_demo::DemoRuntime> = std::sync::OnceLock::new();
     let config = GnbConfig {
         nci: 0x10,
         nkef_enabled: true,
         ..GnbConfig::default()
     };
-    let demo = nextgsim_gnb::demo::init(
+    let demo = DEMO.get_or_init(|| install(&config));
+    demo.set_mode(D447F_KEY, "on", "test").unwrap();
+    (config, demo)
+}
+
+fn install(config: &GnbConfig) -> &'static nextgsim_demo::DemoRuntime {
+    nextgsim_gnb::demo::init(
         &format!(
             "demo:\n  enabled: true\n  {D447A_KEY}:\n    enabled: true\n    mode: \"on\"\n  \
              {D447F_KEY}:\n    enabled: true\n    mode: \"on\"\n"
         ),
-        &config,
+        config,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// A message lost at a full inbox is not made up for: `present` stays wrong, in
+/// a later recording too. So no state is called complete any more.
+#[tokio::test]
+async fn an_answer_after_a_dropped_message_is_not_complete() {
+    let _lock = ONE_AT_A_TIME.lock().await;
+    let (config, demo) = setup();
+    let mut wiring = GnbWiring::new(config, 3);
+    let nkef_rx = wiring.sixg.take().expect("6G receivers").nkef_rx;
+    let base = wiring.task_base();
+    // Nobody reads yet: three fit, two are lost.
+    live::offer_cell_load(&base, 1, Some(0.0));
+    for ue in 1..=4 {
+        live::offer_ue_context(&base, ue, true);
+    }
+    let mut task = NkefTask::new(base.clone());
+    tokio::spawn(async move { task.run(nkef_rx).await });
+    let gnb = Gnb {
+        ngap: base.ngap_tx.clone(),
+        nkef: base.sixg.as_ref().expect("handles").nkef_tx.clone(),
+        base,
+    };
+
+    for again in [false, true] {
+        if again {
+            demo.set_mode(D447F_KEY, "legacy", "test").unwrap();
+            gnb.status().await;
+            demo.set_mode(D447F_KEY, "on", "test").unwrap();
+            gnb.load(0.0);
+        }
+        let state = gnb.cli("nkef-at cell-16 --t -0s").await.unwrap();
+        assert!(
+            state.ends_with(" complete=false tees_dropped=2 congestion=Low ues=2"),
+            "{again}: {state}"
+        );
+        let changes = gnb.cli("nkef-changes").await.unwrap();
+        assert!(changes.contains(" tees_dropped=2 truncated=false\n"));
+    }
+    assert!(gnb.status().await.ends_with(" tees_dropped=2"));
+}
+
+#[tokio::test]
+async fn a_gnb_tells_what_changed_and_what_was() {
+    let _lock = ONE_AT_A_TIME.lock().await;
+    let (config, demo) = setup();
     let gnb = Gnb::start(config).await;
 
     // Two UEs come, the cell gets busy, an NF goes, and the AMF is lost, which
@@ -221,7 +277,7 @@ async fn a_gnb_tells_what_changed_and_what_was() {
     let head = all.lines().next().unwrap();
     assert!(
         head.starts_with("NKEF changes count=14 history=on history_since=20")
-            && head.ends_with(" truncated=false"),
+            && head.ends_with(" tees_dropped=0 truncated=false"),
         "{head}"
     );
 
@@ -245,6 +301,30 @@ async fn a_gnb_tells_what_changed_and_what_was() {
         ]
     );
     assert!(!external.contains("cell-") && !external.contains("seq="));
+    // It may ask for an area. Any other name, and any kind it may not see, is
+    // answered as a name that never was.
+    let ask = |args: &str| {
+        let command = format!("nkef-changes --as external {args}");
+        let gnb = &gnb;
+        async move { gnb.cli(&command).await.unwrap() }
+    };
+    assert_eq!(ask("--entity area-1").await, external);
+    assert_eq!(ask("--kind level").await, external);
+    let nothing = ask("--entity area-9").await;
+    assert!(nothing.starts_with("NKEF changes count=0 ") && nothing.lines().count() == 1);
+    for args in [
+        "--entity cell-16",
+        "--entity cell-32",
+        "--entity ue-1",
+        "--entity nf-a",
+        "--kind status",
+        "--kind membership",
+    ] {
+        assert_eq!(ask(args).await, nothing, "{args}");
+    }
+    // Inside, the area is no name.
+    let inside = gnb.cli("nkef-changes --entity area-1").await.unwrap();
+    assert!(rows(&inside).is_empty());
 
     // The state before the UEs went, and now.
     let before = all
@@ -258,14 +338,16 @@ async fn a_gnb_tells_what_changed_and_what_was() {
         then.unwrap(),
         format!(
             "NKEF state subject=cell-16 at={before} source=history complete=true \
-             congestion=Medium ues=2"
+             tees_dropped=0 congestion=Medium ues=2"
         )
     );
     let now = gnb.cli("nkef-at cell-16 --t -0s").await.unwrap();
     assert!(now.ends_with(" congestion=Medium ues=0"), "{now}");
     let early = gnb.cli("nkef-at cell-16 --t -90m").await.unwrap();
     assert!(
-        early.contains(" source=history complete=false state=unknown history_since=20"),
+        early.contains(
+            " source=history complete=false tees_dropped=0 state=unknown history_since=20"
+        ),
         "{early}"
     );
     assert!(gnb.cli("nkef-at cell-32 --t -0s").await.is_err());
@@ -286,14 +368,14 @@ async fn a_gnb_tells_what_changed_and_what_was() {
     let off = gnb.cli("nkef-changes").await.unwrap();
     assert_eq!(
         off,
-        "NKEF changes count=0 history=off history_since=none truncated=false"
+        "NKEF changes count=0 history=off history_since=none tees_dropped=0 truncated=false"
     );
     let state = gnb
         .cli(&format!("nkef-at cell-16 --t {before}"))
         .await
         .unwrap();
     assert!(
-        state.ends_with(" source=current complete=false congestion=High ues=0"),
+        state.ends_with(" source=current complete=false tees_dropped=0 congestion=High ues=0"),
         "{state}"
     );
     assert!(gnb.status().await.contains(" knowledge=legacy "));

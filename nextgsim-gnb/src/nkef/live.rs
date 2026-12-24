@@ -9,7 +9,7 @@
 use nextgsim_common::Plmn;
 use nextgsim_nkef::live::{Domain, Fact, FactKind};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use crate::demo::{D447A_KEY, D447F_KEY};
 use crate::tasks::{GnbTaskBase, NkefMessage};
@@ -29,20 +29,19 @@ pub fn knowledge_mode() -> Option<String> {
     nextgsim_demo::active_mode(D447F_KEY)
 }
 
-/// What the tees could not hand to NKEF since the gNB started. Only the
-/// knowledge demo shows it.
-static TEES_DROPPED: AtomicU64 = AtomicU64::new(0);
-
-/// Tee messages dropped because NKEF's inbox was full or closed.
-pub fn tees_dropped() -> u64 {
-    TEES_DROPPED.load(Ordering::Relaxed)
+/// Tee messages this gNB dropped because NKEF's inbox was full or closed. Only
+/// the knowledge demo shows it.
+pub fn tees_dropped(base: &GnbTaskBase) -> u64 {
+    base.sixg
+        .as_ref()
+        .map_or(0, |sixg| sixg.nkef_tees_dropped.load(Ordering::Relaxed))
 }
 
 /// Hand `message` to NKEF without waiting.
 fn try_send(base: &GnbTaskBase, message: NkefMessage) {
     if let Some(sixg) = &base.sixg {
         if sixg.nkef_tx.try_send(message).is_err() {
-            TEES_DROPPED.fetch_add(1, Ordering::Relaxed);
+            sixg.nkef_tees_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

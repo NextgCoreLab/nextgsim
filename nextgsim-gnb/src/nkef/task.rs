@@ -132,9 +132,9 @@ impl NkefTask {
                 consumer,
                 limit,
             } => {
-                let wanted = |c: &Change| {
+                let wanted = |name: &str, c: &Change| {
                     since_ms.is_none_or(|ms| now.mono_ms.saturating_sub(c.at.mono_ms) <= ms)
-                        && entity.as_ref().is_none_or(|e| *e == c.subject)
+                        && entity.as_ref().is_none_or(|e| e == name)
                         && kind.is_none_or(|k| k == c.kind)
                 };
                 let recording = self.history.is_recording();
@@ -149,9 +149,11 @@ impl NkefTask {
                 };
                 let header = |shown: usize| {
                     format!(
-                        "NKEF changes count={shown} history={} history_since={} truncated={}",
+                        "NKEF changes count={shown} history={} history_since={} \
+                         tees_dropped={} truncated={}",
                         if recording { "on" } else { "off" },
                         self.history_since(),
+                        tees_dropped(&self.task_base),
                         shown < lines.len()
                     )
                 };
@@ -174,10 +176,15 @@ impl NkefTask {
         (then, wall_ms): (nextgsim_nkef::live::history::Instant, u64),
     ) -> Result<String, String> {
         let no_such = || format!("no entity {entity:?}");
+        // What a dropped message said is never made up for: a UE missed once is
+        // miscounted from then on, in a later recording too. So the mark stays.
+        let dropped = tees_dropped(&self.task_base);
         let answer = |source: &str, complete: bool, rest: String| {
             format!(
-                "NKEF state subject={entity} at={} source={source} complete={complete} {rest}",
-                rfc3339_millis(wall_ms)
+                "NKEF state subject={entity} at={} source={source} complete={} \
+                 tees_dropped={dropped} {rest}",
+                rfc3339_millis(wall_ms),
+                complete && dropped == 0,
             )
         };
         if !self.history.is_recording() {
@@ -228,7 +235,7 @@ impl NkefTask {
             self.history.last_seq(),
             self.history.dropped(),
             self.history.level_changes(),
-            tees_dropped(),
+            tees_dropped(&self.task_base),
         )
     }
 

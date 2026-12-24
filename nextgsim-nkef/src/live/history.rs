@@ -418,22 +418,33 @@ impl History {
     /// The changes `wanted` takes as `class` may read them, oldest first, each
     /// with its time. A third party gets the congestion of the live cells, by
     /// area, and no numbers: a gap would tell it of the other changes.
+    ///
+    /// `wanted` is given a change and the name `class` knows its subject by. For
+    /// a third party that is the area, so that asking for a cell, a UE or an NF
+    /// is answered like asking for something that is not there.
     pub fn lines(
         &self,
         class: Consumer,
         live: &LiveStore,
-        wanted: impl Fn(&Change) -> bool,
+        wanted: impl Fn(&str, &Change) -> bool,
     ) -> Vec<(At, String)> {
-        let changes = self.changes(wanted).into_iter();
         if class == Consumer::Internal {
-            return changes.map(|c| (c.at, c.to_string())).collect();
+            return self
+                .changes(|c| wanted(&c.subject, c))
+                .into_iter()
+                .map(|c| (c.at, c.to_string()))
+                .collect();
         }
-        changes
-            .filter(|c| c.kind == ChangeKind::Level)
+        self.changes(|c| c.kind == ChangeKind::Level)
+            .into_iter()
             .filter_map(|c| {
                 let (area, _) = live.areas().find(|(_, f)| f.subject == c.subject)?;
+                let area = format!("area-{area}");
+                if !wanted(&area, c) {
+                    return None;
+                }
                 let line = format!(
-                    "area-{area} {} {}->{} at={}",
+                    "{area} {} {}->{} at={}",
                     c.key,
                     c.old.as_deref().unwrap_or("none"),
                     c.new,
