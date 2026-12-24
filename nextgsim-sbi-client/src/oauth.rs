@@ -146,14 +146,18 @@ impl CcaKey {
 
     /// A CCA for `nf_instance_id`, issued at `iat` (seconds since the epoch).
     pub fn mint_cca(&self, nf_instance_id: &str, iat: u64) -> String {
-        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
-        let claims = serde_json::json!({
+        self.sign_jwt(&serde_json::json!({
             "sub": nf_instance_id,
             "iss": nf_instance_id,
             "aud": "NRF",
             "iat": iat,
             "exp": iat + CCA_LIFETIME_SECS,
-        });
+        }))
+    }
+
+    /// `claims` as a compact JWS signed with this key (ES256).
+    pub(crate) fn sign_jwt(&self, claims: &serde_json::Value) -> String {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
         let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
         let signing_input = format!("{header}.{payload}");
         let sig: Signature = self.0.sign(signing_input.as_bytes());
@@ -313,7 +317,7 @@ fn enc(out: &mut String, s: &str) {
     }
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())

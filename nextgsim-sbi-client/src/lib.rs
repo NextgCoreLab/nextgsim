@@ -48,12 +48,13 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use h2::client::SendRequest;
-use http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
+use http::{header, HeaderMap, HeaderValue, Request, StatusCode, Uri};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
+pub use http::Method;
 pub use oauth::{AccessToken, CcaKey, OAuth2Config, TOKEN_PATH};
 pub use tls::NrfTls;
 

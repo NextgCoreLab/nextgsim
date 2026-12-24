@@ -672,6 +672,12 @@ jobs:
         run: |
           cargo test -p nextgsim-gnb --features demo-d446b-agent-mbr
           cargo test -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr --lib agent::
+      # Demo d446c-agent-oauth (#485): the three agents against an in-process NRF
+      # (TLS, recording each client certificate) and NWDAF.
+      - name: cargo test (demo-d446c-agent-oauth)
+        run: |
+          cargo test -p nextgsim-gnb --features demo-d446c-agent-oauth
+          cargo test -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr,demo-d446c-agent-oauth --lib agent::
       # Every feature the tests above enable is linted too, alone and in the
       # combinations they are tested in. D446A was tested only together with
       # D441D and linted nowhere, so its lib stopped compiling under -D warnings
@@ -692,6 +698,8 @@ jobs:
           cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho,demo-d446a-agent-conflict --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d446b-agent-mbr --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d446c-agent-oauth --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr,demo-d446c-agent-oauth --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g,demo-d444a-ambr-adapt --all-targets -- -D warnings
           cargo clippy -p nextgsim-semantic --features demo-d444a-ambr-adapt --all-targets -- -D warnings

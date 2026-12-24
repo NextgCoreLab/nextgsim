@@ -12,6 +12,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- Demo D446C on the gNB (#485, feature `demo-d446c-agent-oauth`, key `d446c-agent-oauth`, modes
+  `granted` and `deny-default`, held by nwdafd): the agents of the new `agent_oauth` block ask for
+  the NWDAF's NF load analytics. A `client-credentials` agent registers at the NRF as an AF with its
+  own certificate and key and calls the NWDAF only with a token the NRF issued; a `forged-bearer`
+  agent calls it with one it signed itself. What the NRF and the NWDAF answered is in `nr-cli <gnb>
+  agent-audit`. Without the feature or the demo, the block is ignored.
 - `raw-bearer` feature of `nextgsim-sbi-client` (#485, off by default):
   `SbiClient::request_with_raw_bearer` sends a request with a caller-supplied bearer token, for a
   demo's negative arm that shows a NF refusing a token the NRF did not issue. Each use is one WARN
