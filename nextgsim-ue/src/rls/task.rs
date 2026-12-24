@@ -980,15 +980,19 @@ impl RlsTask {
             .await;
     }
 
-    /// Sends the STATUS report an AM bearer owes its peer, if one is due
-    /// (TS 38.322 §5.3.4). A no-op for a UM bearer, which has no STATUS PDU.
-    async fn send_pending_status(&mut self, drb_id: i32) {
-        let status = self
-            .rlc_entities
-            .get_mut(&drb_id)
-            .and_then(RlcEntity::build_status_pdu);
-        if let Some(status) = status {
-            self.send_rlc_pdu(drb_id, status).await;
+    /// Sends what an AM bearer has to send after a PDU from its peer: the STATUS
+    /// report it owes, if one is due (TS 38.322 §5.3.4), and, when that PDU was a
+    /// STATUS report, the SDUs it NACKed and the ones it opened the transmitting
+    /// window for (§5.3.2, §5.2.3.1.1, #919). A no-op for a UM bearer, which has
+    /// no STATUS PDU and sends all it has at once.
+    async fn send_pending_am_pdus(&mut self, drb_id: i32) {
+        let Some(rlc) = self.rlc_entities.get_mut(&drb_id) else {
+            return;
+        };
+        let mut pdus: Vec<Vec<u8>> = rlc.build_status_pdu().into_iter().collect();
+        pdus.extend(std::iter::from_fn(|| rlc.build_pdu(MAC_GRANT_BYTES)));
+        for pdu in pdus {
+            self.send_rlc_pdu(drb_id, pdu).await;
         }
     }
 
@@ -1343,7 +1347,7 @@ impl RlsTask {
 
         // Set when an AM bearer received data and may owe a STATUS report; the
         // send happens after the loop so the entity borrow is released first. Names the
-        // DRB since issue #44, because that is what `send_pending_status` keys and what
+        // DRB since issue #44, because that is what `send_pending_am_pdus` keys and what
         // a STATUS report has to go back out on.
         let mut pending_status_drb: Option<i32> = None;
 
@@ -1500,7 +1504,7 @@ impl RlsTask {
         }
 
         if let Some(drb_id) = pending_status_drb {
-            self.send_pending_status(drb_id).await;
+            self.send_pending_am_pdus(drb_id).await;
         }
     }
 
@@ -2920,6 +2924,52 @@ mod tests {
             panic!("not a PDU transmission");
         };
         assert_eq!(t.c_rnti, None, "a new serving cell clears it");
+    }
+
+    /// #919: a STATUS report that NACKs an SDU is acted on at once, not at the
+    /// next 500 ms tick. The SDUs a full transmitting window held back go out the
+    /// same way when a report opens it.
+    #[tokio::test]
+    async fn a_status_report_is_acted_on_from_the_receive_path_919() {
+        use nextgsim_rrc::procedures::DrbRlcMode;
+        let gnb = UdpSocket::bind("127.0.0.1:0").await.expect("gNB socket");
+        let gnb_addr = gnb.local_addr().unwrap();
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(
+            task_base,
+            RlsTaskConfig {
+                gnb_search_list: vec![gnb_addr],
+                ..Default::default()
+            },
+        );
+        task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let ack = nextgsim_rls::RlsHeartbeatAck::with_dbm(0x10, -60);
+        task.handle_heartbeat_ack(gnb_addr, &ack).await;
+        task.handle_rls_message(RlsMessage::AssignCurrentCell { cell_id: 0 })
+            .await;
+        configure_rlc(&mut task, 1, stated_rlc(DrbRlcMode::Acknowledged));
+
+        // Two SDUs of the bearer have gone out, and the first is lost.
+        let rlc = task.rlc_entity_for(1, 1);
+        rlc.submit_sdu(vec![0x45; 20]);
+        rlc.submit_sdu(vec![0x46; 20]);
+        while rlc.build_pdu(MAC_GRANT_BYTES).is_some() {}
+
+        let nack =
+            nextgsim_rlc::RlcStatusPdu::with_nacks(2, vec![nextgsim_rlc::RlcStatusNack::sdu(0)]);
+        rlc.receive_pdu(&nack.encode_sn12());
+        task.send_pending_am_pdus(1).await;
+
+        let mut buf = [0u8; 2048];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), gnb.recv(&mut buf))
+            .await
+            .expect("the retransmission")
+            .unwrap();
+        let Ok(RlsProtocolMessage::PduTransmission(t)) = nextgsim_rls::codec::decode(&buf[..n])
+        else {
+            panic!("not a PDU transmission");
+        };
+        assert_eq!(nextgsim_rlc::RlcAmPdu::decode_sn12(&t.pdu).unwrap().sn, 0);
     }
 
     /// #337: a serving gNB that restarted at the SAME address (same NCI, so the

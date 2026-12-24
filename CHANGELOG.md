@@ -360,6 +360,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Service Request at once. It used to wait for the next uplink packet: the aborted request's
   retry had been spent while barred, and the alleviation at T302's expiry was ignored once the
   resume had ended the barring. #742
+- RLC bearers keep working past the wrap of their sequence numbers and while acknowledgements are
+  missing (TS 38.322). An AM bearer still retransmits after its first 4096 SDUs (#917); it sends at
+  most `AM_Window_Size` SDUs without an acknowledgement, holds at most 2048 behind them and counts
+  what it then drops, and ignores a STATUS report that a newer one overtook (#919); it delivers an
+  SDU that comes twice once, and a gap that closes late no longer makes it report nearly every SN as
+  missing (#918). A STATUS report is acted on at once instead of at the next 500 ms tick. A UM bearer
+  no longer uses up a sequence number for an SDU sent whole, which made a RedCap UE lose its large
+  downlink packets for a while after a long run of small ones (#920).
 - With `sdap-dataplane`, bit 8 of the downlink SDAP header is RDI (TS 37.324 §6.2.2.2), not D/C.
   The UE used to drop every downlink packet with RDI = 0, which is what a conformant gNB sends, and
   the gNB set RDI on every downlink packet. `SdapHeader` has an `rdi` field, and the gNB sends

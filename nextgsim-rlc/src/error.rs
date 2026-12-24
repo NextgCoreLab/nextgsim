@@ -18,8 +18,10 @@ pub enum RlcError {
     #[error("invalid segmentation info field value: {0}")]
     InvalidSi(u8),
 
-    /// Sequence number in received PDU is outside the reassembly window
-    #[error("sequence number {sn} is outside the reassembly window")]
+    /// Sequence number in a received PDU is outside the window it is checked
+    /// against: the UM reassembly window, the AM receiving window, or for the
+    /// ACK_SN of a STATUS PDU the SNs awaiting acknowledgement
+    #[error("sequence number {sn} is outside the window")]
     SnOutsideWindow {
         /// The out-of-window sequence number
         sn: u32,
