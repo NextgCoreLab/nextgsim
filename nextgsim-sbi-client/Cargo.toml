@@ -18,6 +18,11 @@ roundtrip = []
 # records each client certificate, and a guard over the NEXTGCORE_NRF_TLS_*
 # variables, for the consumers' tests (nextgcore#1617). Never in a release build.
 test-support = ["dep:rcgen", "tokio/io-util"]
+# `SbiClient::request_with_raw_bearer`: sends a bearer token the NRF did not
+# issue, for a demo's negative arm (#485). Off by default and never in a release
+# build; only nextgsim-gnb's `demo-d446c-agent-oauth` may enable it. CI checks
+# both with scripts/check_raw_bearer.sh.
+raw-bearer = []
 
 [[bin]]
 name = "sbi-roundtrip"

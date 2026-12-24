@@ -21,7 +21,9 @@
 //! - **Fail closed:** with OAuth2 configured, a call either carries a token or is
 //!   not sent. A token the NRF refuses, or a call that names no scope, is an
 //!   error, never a silent tokenless call. Without OAuth2 configured, a producer's
-//!   401 is reported as [`SbiError::Unauthorized`] and never retried.
+//!   401 is reported as [`SbiError::Unauthorized`] and never retried. The one
+//!   exception is the `raw-bearer` feature: a negative test's call with a token
+//!   the NRF did not issue. No release build has it.
 //! - **No secret is logged:** tokens and keys have redacting `Debug`, and the
 //!   client logs only method, path and status.
 //! - **A callback listener** ([`callback`]): h2c, per-subscription tokens, an
@@ -34,6 +36,8 @@
 pub mod callback;
 pub mod nrf;
 pub mod oauth;
+#[cfg(feature = "raw-bearer")]
+mod raw_bearer;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod tls;
@@ -116,7 +120,8 @@ pub enum SbiError {
     TokenRefused {
         /// The NRF's status (400 for every TS 29.510 token error).
         status: u16,
-        /// The `error` member (`invalid_client`, `invalid_scope`, ...).
+        /// The `error` member if it is a code of TS 29.510 AccessTokenErr
+        /// (`invalid_client`, `invalid_scope`, ...), else `(unknown code)`.
         error: Option<String>,
     },
     /// The NRF's token response is not a usable bearer token.
@@ -222,7 +227,7 @@ impl Default for SbiClientConfig {
 }
 
 /// An SBI answer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SbiResponse {
     /// The status.
     pub status: StatusCode,
@@ -230,6 +235,19 @@ pub struct SbiResponse {
     pub headers: HeaderMap,
     /// The body.
     pub body: Bytes,
+}
+
+/// The status, the header names and the length of the body: a response can carry a
+/// token.
+impl std::fmt::Debug for SbiResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<&str> = self.headers.keys().map(http::HeaderName::as_str).collect();
+        f.debug_struct("SbiResponse")
+            .field("status", &self.status)
+            .field("headers", &headers)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl SbiResponse {
@@ -485,22 +503,12 @@ impl SbiClient {
                 timeout,
             )
             .await?;
-        match resp.status {
-            StatusCode::UNAUTHORIZED => {
-                if let (Some(_), Some(s)) = (&token, scope) {
-                    self.tokens.invalidate(s).await;
-                }
-                Err(SbiError::Unauthorized {
-                    www_authenticate: resp
-                        .headers
-                        .get(header::WWW_AUTHENTICATE)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string),
-                })
+        if resp.status == StatusCode::UNAUTHORIZED {
+            if let (Some(_), Some(s)) = (&token, scope) {
+                self.tokens.invalidate(s).await;
             }
-            StatusCode::FORBIDDEN => Err(SbiError::Forbidden),
-            _ => Ok(resp),
         }
+        authorized(resp)
     }
 
     async fn send_with_retries(
@@ -744,6 +752,21 @@ impl SbiClient {
             headers: parts.headers,
             body: buf.freeze(),
         })
+    }
+}
+
+/// `resp`, or the error for a producer's 401 or 403.
+fn authorized(resp: SbiResponse) -> SbiResult<SbiResponse> {
+    match resp.status {
+        StatusCode::UNAUTHORIZED => Err(SbiError::Unauthorized {
+            www_authenticate: resp
+                .headers
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+        }),
+        StatusCode::FORBIDDEN => Err(SbiError::Forbidden),
+        _ => Ok(resp),
     }
 }
 

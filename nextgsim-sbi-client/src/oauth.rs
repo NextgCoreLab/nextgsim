@@ -254,6 +254,23 @@ struct TokenErrorBody {
     error: Option<String>,
 }
 
+/// `code` if it is an error code of TS 29.510 AccessTokenErr (RFC 6749 §5.2).
+/// Callers log it, so no other text the peer sent in its place is kept (#842).
+fn known_error(code: &str) -> &'static str {
+    const CODES: [&str; 6] = [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    ];
+    CODES
+        .into_iter()
+        .find(|known| *known == code)
+        .unwrap_or("(unknown code)")
+}
+
 struct Cached {
     token: AccessToken,
     refresh_at: Instant,
@@ -393,20 +410,26 @@ async fn fetch(
     if resp.status != StatusCode::OK {
         let error = serde_json::from_slice::<TokenErrorBody>(&resp.body)
             .ok()
-            .and_then(|b| b.error);
+            .and_then(|b| b.error)
+            .map(|code| known_error(&code).to_string());
         return Err(SbiError::TokenRefused {
             status: resp.status.as_u16(),
             error,
         });
     }
     let _ = resp.headers.get(header::CACHE_CONTROL);
-    let t: TokenResponse = serde_json::from_slice(&resp.body)
-        .map_err(|e| SbiError::TokenInvalid(format!("not a token response: {e}")))?;
+    // Callers log these errors, and the answer holds a token: say where it is wrong
+    // and quote nothing of it, as serde's own message would (#842).
+    let t: TokenResponse = serde_json::from_slice(&resp.body).map_err(|e| {
+        SbiError::TokenInvalid(format!(
+            "not a token response ({:?} error at line {} column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    })?;
     if !t.token_type.eq_ignore_ascii_case("bearer") {
-        return Err(SbiError::TokenInvalid(format!(
-            "token_type {:?} is not Bearer",
-            t.token_type
-        )));
+        return Err(SbiError::TokenInvalid("token_type is not Bearer".into()));
     }
     if t.access_token.is_empty() {
         return Err(SbiError::TokenInvalid("empty access_token".into()));

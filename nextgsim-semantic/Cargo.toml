@@ -17,6 +17,10 @@ demo-d444a-ambr-adapt = ["dep:nextgsim-demo", "dep:serde_yaml", "dep:tracing-sub
 # Demo D444C (nextgsim#479): the crate-level seeded AWGN sweep
 # (`task_vs_raw` module) and the `task_vs_raw` example. Demo-only; off by default.
 demo-d444c-task-vs-raw = ["dep:nextgsim-demo", "dep:serde_yaml", "dep:tracing-subscriber", "dep:rand_chacha"]
+# Demo D443A's cascade run (nextgsim#474): the small and large linear models,
+# their committed weights and the frozen held-out set (`d443a_cascade` module)
+# and the generator example. Demo-only; off by default.
+demo-d443a-edge-budget = ["dep:sha2"]
 
 [dependencies]
 tokio = { workspace = true }
@@ -33,6 +37,7 @@ nextgsim-demo = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 rand_chacha = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 
 [[bin]]
 name = "semantic-sink"
@@ -42,6 +47,10 @@ required-features = ["demo-d444a-ambr-adapt"]
 [[example]]
 name = "task_vs_raw"
 required-features = ["demo-d444c-task-vs-raw"]
+
+[[example]]
+name = "d443a_cascade_weights"
+required-features = ["demo-d443a-edge-budget"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }

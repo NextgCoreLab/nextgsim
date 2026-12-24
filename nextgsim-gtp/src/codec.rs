@@ -909,10 +909,11 @@ impl GtpHeader {
     ///   sending it in the header as well would be wrong rather than redundant.
     /// - `teid_data_i` is the TEID from the *received* G-PDU — the one that could
     ///   not be found.
-    /// - `peer` is the address of the node that sent that G-PDU, i.e. the
-    ///   destination of this Error Indication. Together the two IEs name the tunnel
-    ///   the receiver must invalidate; the TEID alone does not, because TEIDs are
-    ///   only unique per node.
+    /// - `peer` is the destination address of that G-PDU: the address of the node
+    ///   that sends this Error Indication, as its peer knows it, not the address
+    ///   the message goes to. Together the two IEs name the tunnel the receiver
+    ///   must invalidate; the TEID alone does not, because TEIDs are only unique
+    ///   per node.
     ///
     /// A sequence number is set: §5.1 has the S flag at 1 for these messages, and
     /// says the receiver ignores the value.

@@ -729,6 +729,82 @@ async fn a_non_bearer_or_empty_token_is_rejected() {
     }
 }
 
+/// Callers log the error of a failed token request, so it quotes nothing of the
+/// answer, wherever in it the text stands.
+#[tokio::test]
+async fn a_token_error_quotes_nothing_of_the_answer_842() {
+    const TEXT: &str = "peer-text";
+    for (status, body, says) in [
+        (
+            200,
+            format!(r#"{{"access_token":"t","token_type":"Bearer","expires_in":"{TEXT}"}}"#),
+            "not a token response (Data error at line 1 column",
+        ),
+        (
+            200,
+            format!(r#"{{"access_token":"t","token_type":"{TEXT}"}}"#),
+            "token_type is not Bearer",
+        ),
+        (200, TEXT.to_string(), "not a token response (Syntax error"),
+        (400, format!(r#"{{"error":"{TEXT}"}}"#), "(unknown code)"),
+        (
+            400,
+            format!(r#"{{"error":"invalid_client {TEXT}"}}"#),
+            "(unknown code)",
+        ),
+        (400, TEXT.to_string(), "error None"),
+    ] {
+        let stub = nrf_and_producer(Reply::new(status, &body)).await;
+        let c = oauth_client(&stub, &CcaKey::generate());
+        let err = c
+            .get_json::<serde_json::Value>(&stub.url("/nnwdaf-x"), Some(&nwdaf()))
+            .await
+            .unwrap_err();
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains(TEXT), "{body}: {text}");
+        }
+        assert!(err.to_string().contains(says), "{body}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn every_token_error_code_is_kept_842() {
+    for code in [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    ] {
+        let stub = nrf_and_producer(Reply::new(400, &format!(r#"{{"error":"{code}"}}"#))).await;
+        let c = oauth_client(&stub, &CcaKey::generate());
+        let err = c
+            .get_json::<serde_json::Value>(&stub.url("/nnwdaf-x"), Some(&nwdaf()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, SbiError::TokenRefused { status: 400, error: Some(e) } if e == code),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_response_s_debug_shows_no_header_value_and_no_body_842() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("location", "header-value".parse().unwrap());
+    let r = SbiResponse {
+        status: StatusCode::OK,
+        headers,
+        body: Bytes::from_static(b"body-text"),
+    };
+    assert_eq!(
+        format!("{r:?}"),
+        r#"SbiResponse { status: 200, headers: ["location"], body_len: 9 }"#
+    );
+}
+
 #[tokio::test]
 async fn a_401_with_a_token_drops_it_so_the_next_call_fetches_a_fresh_one() {
     let reject_first = Arc::new(AtomicUsize::new(0));
@@ -1418,5 +1494,97 @@ mod https {
             !peers.is_empty() && peers.iter().all(|x| *x == gnb),
             "{peers:?}"
         );
+    }
+}
+
+// ---- raw-bearer (nextgsim#485) -----------------------------------------------
+
+#[cfg(feature = "raw-bearer")]
+mod raw_bearer {
+    use super::*;
+
+    const RAW: &str = "eyJhbGciOiJub25lIn0.cmF3LWJlYXJlci1jbGFpbXM.";
+
+    async fn get(c: &SbiClient, uri: &str, bearer: &str) -> SbiResult<SbiResponse> {
+        c.request_with_raw_bearer(Method::GET, uri, None, bearer)
+            .await
+    }
+
+    /// The header is the token as given; the 401 comes back with its challenge,
+    /// after one attempt, and the log names the producer but no part of the token.
+    #[tokio::test]
+    async fn it_is_sent_verbatim_once_and_never_logged() {
+        let cap = global_logs();
+        let stub = Stub::start(|_| {
+            Reply::new(401, "").header("www-authenticate", "Bearer error=\"invalid_token\"")
+        })
+        .await;
+        let c = SbiClient::new(fast());
+        match get(&c, &stub.url("/nnwdaf-x"), RAW).await {
+            Err(SbiError::Unauthorized { www_authenticate }) => {
+                assert!(www_authenticate.unwrap().contains("invalid_token"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let seen = stub.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].headers["authorization"], format!("Bearer {RAW}"));
+        let logs = String::from_utf8(cap.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains(&format!("raw bearer sent to {} (negative test)", stub.addr)));
+        for part in RAW.split('.').filter(|p| !p.is_empty()) {
+            assert!(!logs.contains(part), "{part} in the logs");
+        }
+    }
+
+    /// A 503, which an ordinary GET retries, is one attempt here.
+    #[tokio::test]
+    async fn it_is_never_retried() {
+        let stub = Stub::start(|_| Reply::new(503, "")).await;
+        let answer = get(&SbiClient::new(fast()), &stub.url("/x"), RAW).await;
+        assert_eq!(answer.unwrap().status, 503);
+        assert_eq!(stub.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_malformed_bearer_is_refused_unsent() {
+        let stub = Stub::start(|_| Reply::new(200, "{}")).await;
+        let c = SbiClient::new(fast());
+        for bad in ["", " ", "=", "a b", "a\r\nx-injected: 1", "a=b", "\u{e9}"] {
+            assert!(
+                matches!(
+                    get(&c, &stub.url("/x"), bad).await,
+                    Err(SbiError::TokenInvalid(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(stub.seen.lock().unwrap().is_empty());
+    }
+
+    /// With OAuth2 configured: no token request is made for it, and its 401 does
+    /// not drop the token the client holds.
+    #[tokio::test]
+    async fn the_client_s_own_tokens_are_neither_used_nor_dropped() {
+        let stub = Stub::start(|s| {
+            if s.path == TOKEN_PATH {
+                granted()
+            } else if s.headers["authorization"] == format!("Bearer {RAW}") {
+                Reply::new(401, "")
+            } else {
+                Reply::new(200, "{}")
+            }
+        })
+        .await;
+        let c = oauth_client(&stub, &CcaKey::generate());
+        let uri = stub.url("/nnwdaf-x");
+        assert!(get(&c, &uri, RAW).await.is_err());
+        assert_eq!(stub.count(TOKEN_PATH), 0);
+        for _ in 0..2 {
+            c.get_json::<serde_json::Value>(&uri, Some(&nwdaf()))
+                .await
+                .unwrap();
+            assert!(get(&c, &uri, RAW).await.is_err());
+        }
+        assert_eq!(stub.count(TOKEN_PATH), 1);
     }
 }
