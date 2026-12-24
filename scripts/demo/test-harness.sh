@@ -10,8 +10,8 @@
 # dirty tree, a TERM in the middle of the check), D441D's episode scorer and the
 # staging of every d441d-check.sh arm (dry run), its check that both gNBs run
 # the same shadowing seed, its check that the onnx arm's model is the pinned one,
-# that every committed patch under reverts/ still applies to this tree, and
-# D443F's verdict on canned timelines (d443f-selftest.sh) and its refusals.
+# that every committed patch under reverts/ still applies to this tree, D443A's
+# check against a stand-in docker, and D443F's verdict on canned timelines (d443f-selftest.sh) and its refusals.
 # `cond && ok ... || not_ok ...` throughout: ok only prints and cannot fail.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -986,5 +986,86 @@ $uuid|$work/two-placeholders.yaml|found 2
 $uuid|$work/absent.yaml|no config at
 REFUSALS
 ok "gnb-start.sh: refuses an empty or non-UUID id and a config without exactly one placeholder (exit 64)"
+
+# --- d443a-check.sh (NextgCoreLab/nextgcore#2571) ------------------------------
+# The whole check against a stand-in docker: which delay each act sets, and where.
+# Its logs hold every line the acts wait for; with --since, eas-local's hold none
+# (Act 2 asserts that it neither registered nor patched).
+mkdir -p "$work/d443a/bin" "$work/d443a/core/docker/rust/configs/demo-d443a"
+: > "$work/d443a/core/docker/rust/docker-compose.demo-d443a.yml"
+: > "$work/d443a/core/docker/rust/configs/demo-d443a/n3-relay.sh"
+{
+    for eas in eas-local eas-regional eas-cloud; do echo "EAS-REG eas=$eas registrationId=1"; done
+    echo 'EAS-KPI-PATCH eas=eas-local svcKpi.avlComp=5 (200)'
+    echo 'EEC eec-d443a-ue1 -> EES'
+    for _ in 1 2; do
+        printf 'QOS_MON rt=%s ms n6=[10.60.0.11=%sms\n' 3 3 3 11 23 3
+    done
+    echo 'EES-SEL a src=upf-n3+upf-n6 selected=[eas-local,eas-regional] result=201'
+    echo 'EES-SEL b src=upf-n3+upf-n6 selected=[eas-regional] result=201'
+    echo 'EES-SEL c selected=[] result=404'
+    for n in 1 2 3 4 5 6 7 8 9 10; do echo "JOB job=$n eas=eas-local x result=ok"; done
+    for n in 11 12 13 16 17; do echo "JOB job=$n eas=eas-regional x result=ok"; done
+    for n in 14 15; do echo "JOB job=$n on-device fallback reason=ees-404"; done
+} > "$work/d443a/lines"
+cat > "$work/d443a/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+a="$*"; a="${a#*docker-compose.demo-d443a.yml }"
+case "$a" in
+    "config --format json") echo '{"services":{"ue":{}}}' ;;
+    "config --services") echo ue ;;
+    "logs "*--since*eas-local) ;;
+    "logs "*) cat "$D443A_STUB/lines" "$D443A_STUB/extra" 2>/dev/null ;;
+    *) echo "$a [${COMPOSE_PROFILES:-}]" >> "$D443A_STUB/calls" ;;
+esac
+case "$a" in
+    *" ctl "*" set "*)
+        echo "ok relay route update name=a"
+        [ -e "$D443A_STUB/one-route" ] || echo "ok relay route update name=b" ;;
+    *" ctl "*" stats")
+        echo "ok relay stats name=n3-dl to_target=5 to_client=0"
+        echo "ok relay stats name=n3-ul to_target=$(cat "$D443A_STUB/ul" 2>/dev/null || echo 5) to_client=0" ;;
+esac
+STUB
+chmod +x "$work/d443a/bin/docker"
+d443a() {
+    : > "$work/d443a/calls"
+    env -u DEMO_D443A_DN_NET -u COMPOSE_PROFILES -u D443_NETEM -u D443A_KEEP PATH="$work/d443a/bin:$PATH" \
+        D443A_STUB="$work/d443a" NEXTGCORE_DIR="$work/d443a/core" NEXTGSIM_DIR="$repo" \
+        DEMO_ARTEFACTS="$work/d443a/out" "$@" "$here/d443a-check.sh" main > "$work/d443a.out" 2>&1
+}
+d443a env || not_ok "d443a-check.sh main under relay: $(tail -5 "$work/d443a.out")"
+grep -qF 'every act passed (delay=relay)' "$work/d443a.out" || not_ok "d443a relay verdict"
+grep -qF 'delay emulated in userspace relay' "$work/d443a.out" || not_ok "d443a relay label"
+want="exec -T eas-local nr-delay-relay ctl --control 127.0.0.1:9479 set eas-local-* delay_ms=10 []
+exec -T eas-local nr-delay-relay ctl --control 127.0.0.1:9479 set eas-local-* delay_ms=2 []
+exec -T n3-relay nr-delay-relay ctl --control 127.0.0.1:9478 set n3-* delay_ms=10 []
+exec -T n3-relay nr-delay-relay ctl --control 127.0.0.1:9478 set n3-* delay_ms=0 []"
+[ "$(grep ' set ' "$work/d443a/calls")" = "$want" ] && ! grep -qE ' tc |netem' "$work/d443a/calls" \
+    && ok "d443a-check.sh: relay by default, half of each delay each way, no tc" \
+    || not_ok "d443a relay calls: $(cat "$work/d443a/calls")"
+d443a env D443_NETEM=required || not_ok "d443a-check.sh main under netem: $(tail -5 "$work/d443a.out")"
+grep -qF 'every act passed (delay=netem)' "$work/d443a.out" \
+    && [ "$(grep -c ' tc qdisc .*\[netem\]$' "$work/d443a/calls")" = 4 ] \
+    && grep -q 'netem-preflight.sh ci-preflight' "$work/d443a/calls" && ! grep -q nr-delay-relay "$work/d443a/calls" \
+    && ok "d443a-check.sh: D443_NETEM=required runs the preflight and tc, in the netem profile" \
+    || not_ok "d443a netem calls: $(cat "$work/d443a/calls")"
+d443a_fails() {  # WHAT WANT ENV...
+    local what="$1" want="$2"
+    shift 2
+    if d443a env "$@"; then not_ok "d443a-check.sh passed with $what"; fi
+    grep -qF "DEMO CHECK FAILED: $want" "$work/d443a.out" || not_ok "d443a, $what: $(tail -5 "$work/d443a.out")"
+}
+d443a_fails "D443_NETEM=optional" 'D443_NETEM=optional: relay or required' D443_NETEM=optional
+echo 'D443A eas-cloud: FATAL: nr-delay-relay exited' > "$work/d443a/extra"
+d443a_fails "a relay that exited" 'eas-local: its nr-delay-relay exited'
+rm "$work/d443a/extra"
+echo 0 > "$work/d443a/ul"
+d443a_fails "no N3 uplink through the relay" 'n3-ul carried no packet'
+rm "$work/d443a/ul"
+: > "$work/d443a/one-route"
+d443a_fails "one route moved of two" 'Act 2: eas-local 20 ms away: not both routes'
+rm "$work/d443a/one-route"
+ok "d443a-check.sh: a bad D443_NETEM, an exited relay, an idle N3 leg and a half-set delay each fail by name"
 
 echo "all ${pass} harness checks passed"
