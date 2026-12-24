@@ -30,8 +30,12 @@ The arms:
                on another.
   pcf-restart  pcfd restarts under the cap: it reinstates the cap for the same
                app session, the traffic stays capped, and LEAVING restores.
-  off          no demo block and no geofence flags: the area events come, and
-               no app session, cap, drop or rate change does.
+  off          pcfd without its demo block and no geofence flags, D442A as it
+               is: the area events come, and no app session, cap, drop or rate
+               change does.
+  off-all      the unchanged default: no demo block in any NF and none of the
+               flags. D442A's off checks (nothing senses the drone), and the
+               same absence of any change.
   invalid      an unknown mode: pcfd names it and does not start. Only pcf.log
                is read.
 
@@ -58,7 +62,7 @@ import d442a_score as a  # noqa: E402
 
 # Bumped whenever the run layout changes; nextgcore's scenario checks for it.
 LAYOUT = "d442f-run/1"
-FLIGHT_ARMS = ("restrict", "observe", "track-lost", "pcf-restart", "off")
+FLIGHT_ARMS = ("restrict", "observe", "track-lost", "pcf-restart", "off", "off-all")
 ARMS = FLIGHT_ARMS + ("invalid",)
 CHECKS = ("cap", "restore")
 
@@ -317,6 +321,13 @@ def check_events(run, s, oid, leaving):
                 f"events: {d} obj={oid} seen {k} time(s), expected {want}")
 
 
+def check_no_policy(run, s, arm):
+    s.check(a.first(run.pcf, PCF_ANY) is None, f"{arm}: no demo line from pcfd", f"{arm}: pcfd logged a demo line")
+    s.check(not any("GEOFENCE" in t for _, t in run.af), f"{arm}: the AF has no geofence",
+            f"{arm}: the AF logged GEOFENCE")
+    check_nothing_changed(run, s, arm)
+
+
 def check_mode(run, s, mode, lives=1):
     on = [m.group(1) for _, m in a.every(run.pcf, PCF_ON)]
     s.check(on == [mode] * lives, f"mode: pcfd started in {mode}, {lives} time(s)",
@@ -364,15 +375,17 @@ def score(arm, d):
         return s, run
     drone, associated, ghosts, matched = a.associate(run)
     s.facts.update({"drone": drone, "associated": associated, "ghosts": len(ghosts), "matched": matched})
+    if arm == "off-all":
+        a.check_off(run, s, "both", associated)
+        check_no_policy(run, s, arm)
+        return s, run
     a.check_privacy(run, s)
     if not s.check(len(associated) == 1, f"track: the drone is object {drone}",
                    f"track: {len(associated)} objectIds associated with truth, expected 1"):
         return s, run
     check_events(run, s, drone, 0 if arm == "track-lost" else 1)
     if arm == "off":
-        s.check(a.first(run.pcf, PCF_ANY) is None, "off: no demo line from pcfd", "off: pcfd logged a demo line")
-        s.check(not any("GEOFENCE" in t for _, t in run.af), "off: the AF has no geofence", "off: the AF logged GEOFENCE")
-        check_nothing_changed(run, s, arm)
+        check_no_policy(run, s, arm)
         return s, run
     rejections(run, s)
     if arm == "observe":

@@ -51,8 +51,24 @@ class Flight(ta.Capture):
                     row[1] = CAP * 0.97
             for row in self.drops:
                 row[1] = 250 * max(0, min(row[0] - T0, self.up) - IN) // 1000
-        if arm not in ("off", "invalid"):
+        if arm == "off-all":
+            self.nothing_sensed()
+        elif arm not in ("off", "invalid"):
             self.policy(capped)
+
+    def nothing_sensed(self):
+        """Every demo off, as D442A's own off run of both sides
+        (test_d442a_score.py `_off`): no Echo, no capture, no validation."""
+        self.no_echo = self.no_capture = self.no_validation = True
+        self.sen2 = []
+        self.senf = [x for x in self.senf if "SENF validation" not in x[1]]
+        self.senf.append((T0 - 30_000, ta.W + "nextgcore_senfd::capture: senf.sen2.capture_path "
+                          "/var/lib/nextgcore/sen2.jsonl ignored: the SEN2 capture belongs to demo "
+                          "d442a-senf-tracking, which is not built or not active"))
+        self.af = [x for x in self.af if "EVENT" not in x[1]]
+        self.actions = []
+        for k in range(3):
+            self.act(2_000 + 1_000 * k, "assistance", sub="sp-1", n=10, status=404, cause="", dropped=True)
 
     def policy(self, capped):
         mode = "restrict" if capped else "observe"
@@ -94,7 +110,12 @@ class Flight(ta.Capture):
                         f"DL {value} (unit {unit}) / UL {value} (unit {unit})"))
 
     def write(self, d):
+        actions = list(self.actions)
         super().write(d)
+        if self.arm == "off-all":
+            open(os.path.join(d, "af-notifies.jsonl"), "w").close()
+            with open(os.path.join(d, "af.jsonl"), "w") as f:
+                f.writelines(json.dumps(x) + "\n" for x in actions)
         for name, lines in (("pcf", self.pcf), ("smf", self.smf)):
             with open(os.path.join(d, name + ".log"), "w") as f:
                 f.writelines(ta.stamp(ms, name, t) + "\n" for ms, t in sorted(lines, key=lambda x: x[0]))
@@ -288,6 +309,19 @@ class ScoreTest(unittest.TestCase):
         f = Flight("off")
         f.af.append((T0, "AF: GEOFENCE on afAppId=x"))
         self.fails(f, "off: the AF logged GEOFENCE")
+
+    def test_off_all(self):
+        for plant, text in (
+                (lambda f: f.pcf.append((T0, TAG + "on (mode=observe; x)")), "off-all: pcfd logged a demo line"),
+                (lambda f: f.af.append((T0, "AF: GEOFENCE on afAppId=x")), "off-all: the AF logged GEOFENCE"),
+                (lambda f: f.change(IN + 70, SUB, CAP, 1, 6), "off-all: smfd changed the Session-AMBR 1 time(s)"),
+                (lambda f: f.actions[0].update(status=200), "off: assistance POSTs 3, statuses"),
+                (lambda f: f.west.append((T0, ta.E + "nextgsim_gnb: [demo:d442a-senf-tracking] x")),
+                 "off: gnb-west ran the demo with it off")):
+            with self.subTest(text):
+                f = Flight("off-all")
+                plant(f)
+                self.fails(f, text)
 
     def test_each_check_is_needed(self):
         def act(f, action, **kv):

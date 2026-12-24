@@ -73,7 +73,8 @@ python3 -I scripts/demo/d442f_score.py --arm restrict --dir <run directory>
 | observe | pcfd logs the app session and caps nothing | no Session-AMBR change, no drop, full rate; scored as the story, it must fail the `cap` check |
 | track-lost | both gNBs stop sensing while the drone is inside | no LEAVING; the AF lifts with `reason=track-lost`, about the hold time after the last report that listed the drone |
 | pcf-restart | pcfd restarts under the cap | the cap is reinstated for the same app session, the uplink stays capped, LEAVING restores it |
-| off | no demo block, no geofence flags | the area events come; no app session, cap, drop or rate change |
+| off | D442A runs, pcfd has no demo block, the AF no geofence flags | the area events come; no app session, cap, drop or rate change |
+| off-all | the unchanged default: no demo block in any NF | the gNBs sense no drone; no app session, cap, drop or rate change |
 | invalid | an unknown mode | pcfd names it and does not start |
 
 **Revert arms.** Each takes one rule out of pcfd, and the run passes only if the named check then fails (`--expect-fail`):
