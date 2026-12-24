@@ -3570,6 +3570,44 @@ pub struct EecClientConfig {
     /// otherwise, so a D443A UE is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act1: Option<EecAct1Config>,
+    /// Demo D443A's cascade run (nextgsim#474). Absent: `she-offload cascade`
+    /// answers that it is not configured, and nothing is loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cascade: Option<EecCascadeConfig>,
+}
+
+/// Demo D443A's cascade run at the UE (nextgsim#474, non-normative): when a
+/// sample the UE's small model is unsure about goes to the selected EAS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EecCascadeConfig {
+    /// The SHA-256 the compiled-in small model must have (hexadecimal). With
+    /// another one no batch runs.
+    pub small_sha256: String,
+    /// Below this confidence (percent) the UE wants a second opinion.
+    pub tau_percent: u32,
+    /// The largest `achievableLatency` (ms) at which the UE still sends a
+    /// sample. It judges eesd's prediction, not the answer's round trip.
+    #[serde(default = "EecCascadeConfig::default_deadline_ms")]
+    pub deadline_ms: u32,
+    /// The UDP port of the EASes' infer listener.
+    #[serde(default = "EecCascadeConfig::default_infer_port")]
+    pub infer_port: u16,
+    /// How long to wait for an EAS's answer (ms).
+    #[serde(default = "EecCascadeConfig::default_answer_timeout_ms")]
+    pub answer_timeout_ms: u32,
+}
+
+impl EecCascadeConfig {
+    fn default_deadline_ms() -> u32 {
+        25
+    }
+    fn default_infer_port() -> u16 {
+        9474
+    }
+    fn default_answer_timeout_ms() -> u32 {
+        1000
+    }
 }
 
 /// Demo D443B's Act 1 (nextgsim#472, non-normative): the EAS discovery with
