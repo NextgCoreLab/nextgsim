@@ -986,7 +986,6 @@ mod tests {
         );
     }
 
-    /// The D443B knobs, one at a time, as (args, config).
     #[test]
     fn infer_parses_and_its_port_follows_the_listen_address_474() {
         assert_eq!(parse_args(&argv("-c e.yaml")).unwrap().infer, None);
@@ -1020,6 +1019,7 @@ mod tests {
         assert!(UdpSocket::bind(c.infer_addr()).await.is_err(), "bound");
     }
 
+    /// The D443B knobs, one at a time, as (args, config).
     fn d443b_knobs(base: &str) -> Vec<(&'static str, Args, String)> {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         vec![

@@ -45,6 +45,8 @@ demo-d443a-edge-budget = [
     "sbi-client",
     "nextgsim-she",
     "nextgsim-she/demo-d443a-edge-budget",
+    "nextgsim-semantic/demo-d443a-edge-budget",
+    "nextgsim-semantic",
 ]
 # Demo D443B (nextgsim#472): the EEC's Act 2. The EEC registration is kept,
 # the EEC subscribes to EAS availability changes with an h2c receiver
