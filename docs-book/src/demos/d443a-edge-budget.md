@@ -425,6 +425,70 @@ In a third run, Act 2 ran at 29/13/46 (eas-local's N6 at 12 ms), and Act 3 at 23
 
 **Earlier compose runs.** Runs on the unmerged branches needed nextgcore#2307 (a routable dn with no route off the host, the EAS healthcheck, the named netem preflight, the EES instance id) and nextgsim#597 (#596: the EES token target and the EEC's https NRF literal). No number on this page comes from them.
 
+## The cascade run (nextgsim#474)
+
+**Non-normative.** An extra run of D443A, off unless it is asked for. A small classifier on the UE keeps the samples it is sure about. For the others the UE asks eesd for a selection, as for a job, and sends the sample to the selected EAS, where a larger model answers. If eesd's `achievableLatency` is above the UE's own deadline, the UE keeps its own answer. So when the measured network delay rises, the UE stops offloading.
+
+**No live run yet.** The numbers below come from the unit tests and the offline table. The live arms are on nextgcore's Kubernetes overlay. There is no compose stack for this run: `d443a-check.sh` does not have it.
+
+**What decides, per sample:**
+1. The UE runs the small model (nearest centroid on 3 of 64 features) and gets a label and a confidence.
+2. Policy `cascade`: a confidence of at least τ = 0.88 keeps the label (`reason=confident`). The baselines are `ue-only` (keep all) and `always-offload` (send all).
+3. Otherwise the UE sends an Eees_EECRegistration with `easSelReqInd`, and takes the first `discoveredEas`. Nothing selected: `reason=ees-404`.
+4. `achievableLatency` above `eec.cascade.deadline_ms` (25): `reason=deadline`.
+5. Otherwise the sample goes to the EAS's infer port (UDP 9474) over the PDU session. An answer counts if it carries this batch, this sample's number and the selected EAS's id. With no such answer within `answer_timeout_ms` (1000), the local label stays.
+
+**The models** are linear, in pure Rust, and committed with their weights (`nextgsim-semantic/data/d443a-cascade`). There is no ONNX. The rule that picks the small model and τ was committed first and used validation samples only. The held-out samples were scored once, after that:
+
+| 200 held-out samples | correct |
+|---|---|
+| small model alone (`ue-only`) | 172 |
+| large model alone (`always-offload`) | 197 |
+| cascade, 77 samples escalated | 193 |
+
+Both ends check their weights by SHA-256 at start. If the UE's differ from `eec.cascade.small_sha256`, no batch runs. If the EAS's differ from its `--infer` hash, it opens no infer port and goes on as an EAS.
+
+**Settings, all absent by default:**
+
+```yaml
+eec:
+  cascade:
+    small_sha256: f891bbbe25b4a76a9db0309df5aa4bcbfd6175cbb2a30ce7d55c3e6e04848eb1
+    tau_percent: 88
+```
+
+- EAS: `nr-she-eas --infer 91c720c5d5d1bc958db8863e8e50a496dc699eaf14f21772a9d32fe8638dd5d3`, and `infer_port` in its config (default 9474).
+- eesd: `deadline_ms: 60` for this run only. With D443A's 15, eesd answers 404 in Act B, and the decline is eesd's, not the UE's.
+- Commands: `nr-cli <ue> she-offload cascade batch=<id> [count=<n>] [policy=<p>]`, `she-offload policy <p>` (from the next sample of the running batch), `she-offload status`.
+
+**Acts and what each must show:**
+
+| Act | Network | eesd selects, budget | The 77 unsure samples |
+|---|---|---|---|
+| A | D443A's base distances | eas-local, about 12 ms | escalated to eas-local; 193 correct |
+| A2 | eas-local's N6 delay raised (Act 2) | eas-regional, about 14 ms | escalated to eas-regional; 193 correct |
+| B | N3 delay raised (Act 3) | eas-local, above 25 ms | the same 77 declined, `reason=deadline`; 172 correct |
+
+**Revert arms:**
+
+| Arm | What it changes | What must fail |
+|---|---|---|
+| `cascade-tau0` | `tau_percent: 0` | Act A: nothing is escalated |
+| `cascade-small-sha` | another hash on the UE | every batch is refused |
+| `cascade-large-sha` | another hash on the EASes | no infer port, no answer |
+| `cascade-static-eas` | code: `reverts/d443a-cascade-static-eas.patch` | Act A2: the samples go to eas-local |
+| `cascade-no-deadline-gate` | code: `reverts/d443a-cascade-no-deadline-gate.patch` | Act B: nothing is declined |
+
+The two code reverts also run offline, against the gate's unit test: `scripts/demo/d443a-cascade-reverts.sh`.
+
+**Limits:**
+- The samples are synthetic (D444A's task), and the models are small enough that the EAS's compute time is well under a millisecond. The run shows where a sample goes and why. It makes no claim about inference latency.
+- eesd's budget includes the compute term of D443A's jobs (`reqComp`), which the infer port does not use.
+- The infer exchange is a demo wire format with no authentication. It is bound to dn, its answer is shorter than its request, and each source address gets 50 requests a second.
+- The UE starts escalations at least 40 ms apart, to stay below that rate.
+- The infer exchange has no retry. Act A wants all 77 answers and `always-offload` all 200, so one lost datagram fails the arm. It then shows as `no_answer` in the batch's summary.
+- No eesd budget was recorded on OpenShift before the 25 ms deadline was fixed; the budgets above come from other clusters. The scorer prints each batch's budgets and their distance from 25 ms, and its check `margins` fails when none is left. The deadline is not changed after a result.
+
 ## Honesty labels and limitations
 
 - **Non-normative.** TS 29.508 has no N6 member, so the N6 delay reaches the EES in a TS 29.500 §6.6.3 vendor-specific member, `vendorSpecific-032473` (PEN 32473 is the RFC 5612 documentation PEN). Per spec, the SMF uses N6 delay for PSA reselection or EAS rediscovery (TS 23.501 §5.8.2.23).
@@ -471,6 +535,6 @@ In a third run, Act 2 ran at 29/13/46 (eas-local's N6 at 12 ms), and Act 3 at 23
 - TS 38.415 §5.5.3.8, *QoS Monitoring Packet (QMP)*: the N3 probe that the gNB answers.
 
 ### Tickets and pull requests
-- Demo ticket: NextgCoreLab/nextgsim#471; follow-ups NextgCoreLab/nextgsim#596 (the EES token target and the EEC's https NRF) and NextgCoreLab/nextgsim#580 (the compose run and the CI preflight); program anchor NextgCoreLab/nextgsim#458
+- Demo ticket: NextgCoreLab/nextgsim#471; the cascade run NextgCoreLab/nextgsim#474; follow-ups NextgCoreLab/nextgsim#596 (the EES token target and the EEC's https NRF) and NextgCoreLab/nextgsim#580 (the compose run and the CI preflight); program anchor NextgCoreLab/nextgsim#458
 - Enablers: NextgCoreLab/nextgcore#1389 (upfd GTP-U path, N6 delay and per-QoS-flow monitoring; built by NextgCoreLab/nextgcore#1417, NextgCoreLab/nextgcore#1429, NextgCoreLab/nextgcore#1451), NextgCoreLab/nextgcore#1390 (smfd QOS_MON exposure; built by NextgCoreLab/nextgcore#1468), NextgCoreLab/nextgcore#1502 (smfd N6 delay provisioning; built by NextgCoreLab/nextgcore#1503), NextgCoreLab/nextgcore#1455 (upfd `--nat-exclude`; built by NextgCoreLab/nextgcore#1463), NextgCoreLab/nextgsim#509 (the gNB's QMP; built by NextgCoreLab/nextgsim#519), NextgCoreLab/nextgcore#1540 (EndPoint has no port; fixed by NextgCoreLab/nextgcore#1578), NextgCoreLab/nextgcore#1648 (smfd's Namf requests carry the NRF token; fixed by NextgCoreLab/nextgcore#1669)
 - Built by: NextgCoreLab/nextgsim#555, NextgCoreLab/nextgsim#562, NextgCoreLab/nextgsim#578, NextgCoreLab/nextgsim#597, NextgCoreLab/nextgsim#598, NextgCoreLab/nextgcore#1523, NextgCoreLab/nextgcore#1552, NextgCoreLab/nextgcore#1555, NextgCoreLab/nextgcore#1581, NextgCoreLab/nextgcore#2307; later changes to its code: NextgCoreLab/nextgsim#582 (https toward the NRF for every NRF consumer, nextgcore#1617)
