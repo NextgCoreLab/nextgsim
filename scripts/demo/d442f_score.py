@@ -241,7 +241,7 @@ def check_policy(run, s, app, restart_ms=None):
     if down:
         policy, sub = down[0][1].group(4), (int(down[0][1].group(7)), int(down[0][1].group(8)))
         s.facts["subscribed_bps"] = list(sub)
-        s.check(sub > cap and sub[1] > cap[1], f"cap: the subscribed {sub} bps is above it",
+        s.check(sub[0] > cap[0] and sub[1] > cap[1], f"cap: the subscribed {sub} bps is above it",
                 f"cap: the subscribed {sub} bps is not above the cap {cap}")
     in_force = [t for t, p, c, v in conf if c == "in-force" and v == cap and p == policy]
     lifted = [t for t, p, c, v in conf if c == "lifted" and v == sub and p == policy]
