@@ -632,11 +632,17 @@ impl RrcTask {
     /// RLS reports every UE that was in range. One without a context has nothing to
     /// release, and neither has one in RRC_INACTIVE: it may leave the cell, and its
     /// context has moved to the suspended store.
-    fn handle_signal_lost(&mut self, ue_id: i32, now: std::time::Instant) {
+    async fn handle_signal_lost(&mut self, ue_id: i32, now: std::time::Instant) {
         let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
             debug!("UE[{ue_id}] is out of range; it has no RRC connection here");
+            self.forget_lost_ue(ue_id).await;
             return;
         };
+        if ctx.radio_lost_since.is_some() {
+            // Heard for a moment, but it did not use its connection: the time it has
+            // still runs from the first loss.
+            return;
+        }
         ctx.radio_lost_since = Some(now);
         info!(
             "UE[{ue_id}]: radio link lost; its release is requested in {} s unless it returns",
@@ -644,8 +650,17 @@ impl RrcTask {
         );
     }
 
-    /// Ends `ue_id`'s radio link guard, if one runs, because of `reason`.
-    fn cancel_radio_link_guard(&mut self, ue_id: i32, reason: &str) {
+    /// Tells RLS that lost UE `ue_id` is not awaited any more: heard again, it is a
+    /// new UE.
+    async fn forget_lost_ue(&self, ue_id: i32) {
+        let msg = RlsMessage::ForgetLostUe { ue_id };
+        if let Err(e) = self.task_base.rls_tx.send(msg).await {
+            warn!("UE[{ue_id}]: could not tell RLS that it is not awaited: {e}");
+        }
+    }
+
+    /// Ends `ue_id`'s radio link guard because of `reason`; `false` if none ran.
+    fn cancel_radio_link_guard(&mut self, ue_id: i32, reason: &str) -> bool {
         let lost = self
             .ue_manager
             .try_find_ue_mut(ue_id)
@@ -656,6 +671,7 @@ impl RrcTask {
                 since.elapsed().as_secs_f64()
             );
         }
+        lost.is_some()
     }
 
     /// Hands every UE whose guard has run out at `now` to the NGAP task, which
@@ -674,6 +690,7 @@ impl RrcTask {
             })
             .collect();
         for ue_id in expired {
+            self.forget_lost_ue(ue_id).await;
             let msg = NgapMessage::RadioLinkFailure { ue_id };
             if let Err(e) = self.task_base.ngap_tx.send(msg).await {
                 error!("UE[{ue_id}]: could not ask NGAP for the release: {e}");
@@ -3019,6 +3036,10 @@ impl RrcTask {
     /// The fallback matters: a UE told nothing would stay in RRC_CONNECTED talking to
     /// a gNB that had already moved on.
     async fn handle_suspend_ue(&mut self, ue_id: i32, params: SuspendParams) {
+        // In RRC_INACTIVE the UE may be out of range; it returns with a resume.
+        if self.cancel_radio_link_guard(ue_id, "the UE is suspended") {
+            self.forget_lost_ue(ue_id).await;
+        }
         let cell_identity = self.cell_identity();
         if let Some(result) = self.connection_manager.initiate_rrc_suspend(
             &mut self.ue_manager,
@@ -4282,7 +4303,10 @@ impl Task for RrcTask {
                             RrcMessage::RadioPowerOff => self.handle_radio_power_off(),
                             RrcMessage::SignalDetected { ue_id } => self.handle_signal_detected(ue_id),
                             RrcMessage::SignalLost { ue_id } => {
-                                self.handle_signal_lost(ue_id, std::time::Instant::now());
+                                self.handle_signal_lost(ue_id, std::time::Instant::now()).await;
+                            }
+                            RrcMessage::SignalRestored { ue_id } => {
+                                self.cancel_radio_link_guard(ue_id, "the UE is heard again");
                             }
                             RrcMessage::UplinkRrc { ue_id, rrc_channel, data, c_rnti } => {
                                 self.handle_uplink_rrc_with_c_rnti(ue_id, rrc_channel, data, c_rnti)
@@ -9677,7 +9701,7 @@ mod tests {
         let (mut task, mut ngap_rx, _rls_rx) = rrc_task_with_connected_ue(test_config(), 1);
         let lost = std::time::Instant::now();
         run_async(async {
-            task.handle_signal_lost(1, lost);
+            task.handle_signal_lost(1, lost).await;
             task.expire_radio_link_guards(lost + GUARD - Duration::from_millis(1))
                 .await;
             assert!(asked_to_release(&mut ngap_rx).is_empty(), "too early");
@@ -9700,8 +9724,8 @@ mod tests {
         run_async(async {
             task.handle_suspend_ue(1, SuspendParams::default()).await;
             assert_eq!(task.ue_manager.suspended_count(), 1, "UE 1 is suspended");
-            task.handle_signal_lost(1, lost);
-            task.handle_signal_lost(2, lost);
+            task.handle_signal_lost(1, lost).await;
+            task.handle_signal_lost(2, lost).await;
             task.expire_radio_link_guards(lost + GUARD).await;
             assert!(asked_to_release(&mut ngap_rx).is_empty());
             assert_eq!(task.ue_manager.suspended_count(), 1, "it may still resume");
@@ -9722,7 +9746,7 @@ mod tests {
             establish_with_security(&mut task, 1, [0xA1; 16], 6).await;
             while rls_rx.try_recv().is_ok() {}
             let lost = std::time::Instant::now();
-            task.handle_signal_lost(1, lost);
+            task.handle_signal_lost(1, lost).await;
             task.handle_uplink_rrc(
                 5,
                 RrcChannel::UlCcch,
@@ -9761,11 +9785,60 @@ mod tests {
         let (mut task, mut ngap_rx, _rls_rx) = rrc_task_with_connected_ue(test_config(), 1);
         let lost = std::time::Instant::now();
         run_async(async {
-            task.handle_signal_lost(1, lost);
+            task.handle_signal_lost(1, lost).await;
             task.handle_an_release(1).await;
             task.seed_connected_ue(1);
             task.expire_radio_link_guards(lost + GUARD).await;
             assert!(asked_to_release(&mut ngap_rx).is_empty());
         });
+    }
+
+    /// The UEs RLS was told to await no longer.
+    fn not_awaited(rls_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<RlsMessage>>) -> Vec<i32> {
+        std::iter::from_fn(|| rls_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                TaskMessage::Message(RlsMessage::ForgetLostUe { ue_id }) => Some(ue_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// RLS remembers the id of a lost UE as long as the guard runs, and no longer:
+    /// not after its end, and never for a UE without a connection or one that is
+    /// suspended.
+    #[test]
+    fn rls_awaits_a_lost_ue_only_while_the_guard_runs() {
+        let (mut task, _ngap_rx, mut rls_rx) = rrc_task_with_connected_ue(test_config(), 2);
+        secured_context(&mut task);
+        let lost = std::time::Instant::now();
+        run_async(async {
+            task.handle_signal_lost(2, lost).await;
+            assert!(not_awaited(&mut rls_rx).is_empty(), "the guard runs");
+            task.expire_radio_link_guards(lost + GUARD).await;
+            assert_eq!(not_awaited(&mut rls_rx), [2], "the guard ended");
+            task.handle_signal_lost(3, lost).await;
+            assert_eq!(not_awaited(&mut rls_rx), [3], "no connection");
+            task.handle_signal_lost(1, lost).await;
+            task.handle_suspend_ue(1, SuspendParams::default()).await;
+            assert_eq!(not_awaited(&mut rls_rx), [1], "suspended");
+        });
+    }
+
+    /// The UE is back on its connection: the guard ends. Heard for a moment only, it
+    /// gets no new time.
+    #[tokio::test]
+    async fn a_restored_link_cancels_the_guard_and_a_short_return_does_not() {
+        for (restored, asked) in [(true, vec![]), (false, vec![1])] {
+            let (mut task, mut ngap_rx, _rls_rx) = rrc_task_with_connected_ue(test_config(), 1);
+            let lost = std::time::Instant::now();
+            task.handle_signal_lost(1, lost).await;
+            if restored {
+                assert!(task.cancel_radio_link_guard(1, "test"));
+            } else {
+                task.handle_signal_lost(1, lost + GUARD / 2).await;
+            }
+            task.expire_radio_link_guards(lost + GUARD).await;
+            assert_eq!(asked_to_release(&mut ngap_rx), asked);
+        }
     }
 }

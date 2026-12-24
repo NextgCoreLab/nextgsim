@@ -344,6 +344,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   A UE the AMF has no id for is released in the gNB. A UE in RRC_INACTIVE may leave the cell, and a
   UE that is being handed over stays with the handover timers. A UE process that is stopped without
   deregistering is therefore released as well.
+- A UE that only the gNB lost, for example while the host stalled, keeps its connection (#915). Heard
+  again, it was given a new id, and its uplink led to no context. It now goes on under its old id
+  while the gNB still waits for it, and its first uplink signalling or data stops the release. A
+  connected UE that sends nothing in that time is released to RRC_IDLE and comes back with a Service
+  Request.
 - The gNB's user plane no longer stops for good when heavy traffic in both directions fills the
   queues of the GTP and RLS tasks (#868). A user data packet that finds the next queue full is
   dropped and counted, in both directions; `nr-cli <gnb> -e status` shows the counts as

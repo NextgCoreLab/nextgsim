@@ -162,6 +162,16 @@ pub struct RlsTask {
     /// incarnation's tracker had not timed out yet. Their eventual loss is the
     /// stale incarnation's, not the UE's, and is not reported.
     retired_trackers: std::collections::HashSet<i32>,
+    /// STI of each lost UE that may still come back -> the id it had (#915). The
+    /// tracker gives a UE that is heard again a new id, but if only this cell missed
+    /// its heartbeats, the UE knows of no loss and goes on with its connection.
+    ///
+    /// An entry ends when it is used, when the RRC task awaits the UE no longer, when
+    /// the UE is released, and when another UE is bound to the id.
+    lost_ues: HashMap<u64, i32>,
+    /// STI -> tracker id of each UE that is back under its old id but has sent no
+    /// uplink yet, so that it is not known whether it still has its connection.
+    returned_ues: HashMap<u64, i32>,
     /// Demo D441A (nextgsim#465): the capacity-C downlink queue and its
     /// measurement window. `None` unless that demo is active.
     #[cfg(feature = "demo-d441a-congestion-loop")]
@@ -252,6 +262,8 @@ impl RlsTask {
             ue_grant_ceiling: HashMap::new(),
             ue_alias: HashMap::new(),
             retired_trackers: std::collections::HashSet::new(),
+            lost_ues: HashMap::new(),
+            returned_ues: HashMap::new(),
             #[cfg(feature = "demo-d441a-congestion-loop")]
             congestion: None,
         }
@@ -298,6 +310,8 @@ impl RlsTask {
             ue_grant_ceiling: HashMap::new(),
             ue_alias: HashMap::new(),
             retired_trackers: std::collections::HashSet::new(),
+            lost_ues: HashMap::new(),
+            returned_ues: HashMap::new(),
             #[cfg(feature = "demo-d441a-congestion-loop")]
             congestion: None,
         }
@@ -312,6 +326,7 @@ impl RlsTask {
         #[cfg(feature = "drb-pdcp")]
         self.pdcp_entities.retain(|(u, _), _| *u != ue_id);
         self.drb_to_psi.retain(|(u, _), _| *u != ue_id);
+        self.forget_lost_ue(ue_id);
         let released = before - self.rlc_entities.len();
         if released > 0 {
             debug!("UE[{ue_id}]: released the L2 entities of {released} DRB(s)");
@@ -733,6 +748,15 @@ impl RlsTask {
                     self.ue_addresses.insert(ue_id_i32, source);
                     self.sti_to_ue_id.insert(sti, ue_id_i32);
 
+                    if let Some(old_id) = self.lost_ues.remove(&sti) {
+                        info!(
+                            "UE[{old_id}] is heard again, as tracked UE[{ue_id}]: it keeps its id"
+                        );
+                        self.rebind_ue(ue_id_i32, old_id);
+                        self.returned_ues.insert(sti, ue_id_i32);
+                        continue;
+                    }
+
                     // Notify RRC task about signal detection
                     self.to_rrc
                         .send(RrcMessage::SignalDetected { ue_id: ue_id_i32 });
@@ -980,6 +1004,8 @@ impl RlsTask {
         source: SocketAddr,
         pdu: &RlsPduTransmission,
     ) {
+        self.settle_returned_ue(sti, pdu);
+
         // Get UE ID from STI
         let ue_id = match self.sti_to_ue_id.get(&sti) {
             Some(&id) => id,
@@ -1007,6 +1033,54 @@ impl RlsTask {
             PduType::Reserved => {
                 warn!("Received reserved PDU type from UE[{}]", ue_id);
             }
+        }
+    }
+
+    /// The first uplink of a UE that is back under its old id says whether it still
+    /// has the connection it had (#915).
+    ///
+    /// On a dedicated channel it does, and the RRC task ends the guard. A heartbeat
+    /// does not say so: a UE that went to RRC_IDLE meanwhile sends those too, and the
+    /// guard must still release its old context. On UL-CCCH the UE sets up,
+    /// re-establishes or resumes, which RRC answers under an id without a context, so
+    /// the UE goes on under the tracker's new id.
+    fn settle_returned_ue(&mut self, sti: u64, pdu: &RlsPduTransmission) {
+        let on_ccch = match pdu.pdu_type {
+            PduType::Data => false,
+            PduType::Rrc => match RrcChannel::from_u32(pdu.payload) {
+                Some(RrcChannel::UlCcch | RrcChannel::UlCcch1) => true,
+                Some(RrcChannel::UlDcch) => false,
+                _ => return,
+            },
+            PduType::Reserved => return,
+        };
+        let Some(tracker_id) = self.returned_ues.remove(&sti) else {
+            return;
+        };
+        let old_id = self.external_ue_id(tracker_id);
+        if !on_ccch {
+            self.to_rrc
+                .send(RrcMessage::SignalRestored { ue_id: old_id });
+            return;
+        }
+        info!("UE[{old_id}] starts anew, as UE[{tracker_id}]");
+        self.ue_alias.remove(&tracker_id);
+        self.sti_to_ue_id.insert(sti, tracker_id);
+        self.ue_addresses.remove(&old_id);
+        self.pending_acks.remove(&old_id);
+        self.ue_grant_ceiling.remove(&old_id);
+        self.task_base.ue_distances.remove(old_id);
+        self.to_rrc
+            .send(RrcMessage::SignalDetected { ue_id: tracker_id });
+    }
+
+    /// `RlsMessage::ForgetLostUe`: UE `ue_id` is not awaited any more.
+    fn forget_lost_ue(&mut self, ue_id: i32) {
+        let before = self.lost_ues.len();
+        self.lost_ues.retain(|_, id| *id != ue_id);
+        if self.lost_ues.len() < before {
+            // Kept for its return (see `handle_tracker_ue_lost`).
+            self.ue_grant_ceiling.remove(&ue_id);
         }
     }
 
@@ -1507,9 +1581,11 @@ impl RlsTask {
             .or_else(|| (self.cell_tracker.get_ue(to as u32).is_some()).then_some(to));
         if let Some(old) = old_tracker.filter(|old| *old != tracker) {
             self.ue_alias.remove(&old);
+            self.returned_ues.retain(|_, id| *id != old);
             self.retired_trackers.insert(old);
         }
         self.sti_to_ue_id.retain(|_, id| *id != to);
+        self.lost_ues.retain(|_, id| *id != to);
         self.ue_alias.insert(tracker, to);
         if let Some(addr) = self.ue_addresses.remove(&from) {
             self.ue_addresses.insert(to, addr);
@@ -1580,11 +1656,6 @@ impl RlsTask {
         self.ue_addresses.remove(&ue_id_i32);
         self.pending_acks.remove(&ue_id_i32);
         self.task_base.ue_distances.remove(ue_id_i32);
-        // A capability-derived ceiling belongs to the UE, not to the id. Left
-        // behind, it would narrow the grants of whichever UE is allocated this
-        // id next -- which may not be RedCap at all.
-        self.ue_grant_ceiling.remove(&ue_id_i32);
-
         // Find and remove STI mapping
         let sti_to_remove: Vec<u64> = self
             .sti_to_ue_id
@@ -1593,8 +1664,17 @@ impl RlsTask {
             .map(|(&sti, _)| sti)
             .collect();
 
+        // A capability-derived ceiling belongs to the UE, not to the id. It stays for
+        // the UE's return and goes with `lost_ues`: left behind, it would narrow the
+        // grants of whichever UE is allocated this id next -- which may not be RedCap
+        // at all.
+        if sti_to_remove.is_empty() {
+            self.ue_grant_ceiling.remove(&ue_id_i32);
+        }
         for sti in sti_to_remove {
             self.sti_to_ue_id.remove(&sti);
+            self.returned_ues.remove(&sti);
+            self.lost_ues.insert(sti, ue_id_i32);
         }
 
         // RRC knows whether the UE has a connection here, and guards it (#915).
@@ -1703,6 +1783,7 @@ impl Task for RlsTask {
                                 RlsMessage::ReleaseUeDrbs { ue_id } => {
                                     self.release_ue_drbs(ue_id);
                                 }
+                                RlsMessage::ForgetLostUe { ue_id } => self.forget_lost_ue(ue_id),
                                 RlsMessage::RegisterSessionDrbs { ue_id, psi, drb_ids } => {
                                     self.register_session_drbs(ue_id, psi, &drb_ids);
                                 }
@@ -4370,7 +4451,166 @@ mod tests {
                 ("grant ceilings", self.ue_grant_ceiling.len()),
                 ("aliases", self.ue_alias.len()),
                 ("retired trackers", self.retired_trackers.len()),
+                ("lost UEs", self.lost_ues.len()),
+                ("returned UEs", self.returned_ues.len()),
             ]
         }
+    }
+
+    /// A cell that has just lost its only UE, `STI`, which had id `LOST` and a grant
+    /// ceiling. The queue is the RRC task's.
+    async fn cell_with_a_lost_ue() -> (RlsTask, mpsc::Receiver<TaskMessage<RrcMessage>>) {
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut task = RlsTask::new(task_base);
+        hear(&mut task).await;
+        task.set_ue_grant_ceiling(LOST, Some(300));
+        task.cell_tracker.set_heartbeat_threshold(Duration::ZERO);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        task.check_lost_ues().await;
+        task.cell_tracker
+            .set_heartbeat_threshold(Duration::from_secs(60));
+        assert_eq!(to_rrc(&mut rrc_rx), ["detected 0", "lost 0"]);
+        (task, rrc_rx)
+    }
+
+    const STI: u64 = 0x0915;
+    const LOST: i32 = 0;
+
+    fn ue_addr() -> SocketAddr {
+        "127.0.0.1:4915".parse().unwrap()
+    }
+
+    async fn hear(task: &mut RlsTask) {
+        let hb = nextgsim_rls::RlsHeartbeat::new(STI);
+        task.handle_heartbeat(STI, ue_addr(), &hb).await;
+    }
+
+    async fn uplink(task: &mut RlsTask, pdu_type: PduType, payload: u32) {
+        let pdu = RlsPduTransmission {
+            sti: STI,
+            pdu_type,
+            pdu_id: 0,
+            payload,
+            pdu: Bytes::from_static(&[0, 0, 0]),
+            c_rnti: None,
+        };
+        task.handle_pdu_transmission(STI, ue_addr(), &pdu).await;
+    }
+
+    fn to_rrc(rrc_rx: &mut mpsc::Receiver<TaskMessage<RrcMessage>>) -> Vec<String> {
+        std::iter::from_fn(|| rrc_rx.try_recv().ok())
+            .map(|msg| match msg {
+                TaskMessage::Message(RrcMessage::SignalDetected { ue_id }) => {
+                    format!("detected {ue_id}")
+                }
+                TaskMessage::Message(RrcMessage::SignalLost { ue_id }) => format!("lost {ue_id}"),
+                TaskMessage::Message(RrcMessage::SignalRestored { ue_id }) => {
+                    format!("restored {ue_id}")
+                }
+                TaskMessage::Message(RrcMessage::UplinkRrc { ue_id, .. }) => {
+                    format!("uplink {ue_id}")
+                }
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A UE that only this cell lost goes on under its id: it is reachable there at
+    /// once, and its first uplink on a dedicated channel says so to RRC, once.
+    #[tokio::test]
+    async fn a_lost_ue_heard_again_keeps_its_id() {
+        let dcch = (PduType::Rrc, RrcChannel::UlDcch as u32);
+        for (channel, first, second) in [
+            (dcch, vec!["restored 0", "uplink 0"], vec!["uplink 0"]),
+            ((PduType::Data, 1), vec!["restored 0"], vec![]),
+        ] {
+            let (mut task, mut rrc_rx) = cell_with_a_lost_ue().await;
+            hear(&mut task).await;
+            assert_eq!(task.sti_to_ue_id.get(&STI), Some(&LOST));
+            assert_eq!(task.ue_addresses.get(&LOST), Some(&ue_addr()));
+            assert_eq!(task.ue_addresses.len(), 1, "no second id");
+            assert_eq!(task.mac_grant_for(LOST), 300, "its ceiling is kept");
+            assert!(task.lost_ues.is_empty(), "the entry is used up");
+            assert!(
+                to_rrc(&mut rrc_rx).is_empty(),
+                "a heartbeat does not say whether the UE still has its connection"
+            );
+            uplink(&mut task, channel.0, channel.1).await;
+            assert_eq!(to_rrc(&mut rrc_rx), first);
+            uplink(&mut task, channel.0, channel.1).await;
+            assert_eq!(to_rrc(&mut rrc_rx), second);
+        }
+    }
+
+    /// A UE that starts on UL-CCCH does not use its old connection. It goes on under
+    /// a new id, and nothing leads to the old one.
+    #[tokio::test]
+    async fn a_returned_ue_that_starts_anew_gets_a_new_id() {
+        for channel in [RrcChannel::UlCcch, RrcChannel::UlCcch1] {
+            let (mut task, mut rrc_rx) = cell_with_a_lost_ue().await;
+            hear(&mut task).await;
+            uplink(&mut task, PduType::Rrc, channel as u32).await;
+            assert_eq!(to_rrc(&mut rrc_rx), ["detected 1", "uplink 1"]);
+            assert_eq!(task.external_ue_id(1), 1);
+            assert_eq!(task.ue_addresses.get(&1), Some(&ue_addr()));
+            assert!(!task.ue_addresses.contains_key(&LOST));
+            assert!(!task.ue_grant_ceiling.contains_key(&LOST));
+            uplink(&mut task, PduType::Rrc, RrcChannel::UlDcch as u32).await;
+            assert_eq!(to_rrc(&mut rrc_rx), ["uplink 1"], "and stays there");
+        }
+    }
+
+    /// The old id is kept only as long as the UE is awaited. After the guard's end,
+    /// a release, or a re-establishment under another id, the same STI is a new UE
+    /// and gets nothing of the old one.
+    #[tokio::test]
+    async fn a_ue_heard_too_late_is_a_new_ue() {
+        for end in ["guard", "release", "rebind"] {
+            let (mut task, mut rrc_rx) = cell_with_a_lost_ue().await;
+            match end {
+                "guard" => task.forget_lost_ue(LOST),
+                "release" => task.release_ue_drbs(LOST),
+                _ => task.rebind_ue(77, LOST),
+            }
+            assert!(task.lost_ues.is_empty(), "{end}");
+            hear(&mut task).await;
+            uplink(&mut task, PduType::Rrc, RrcChannel::UlDcch as u32).await;
+            assert_eq!(
+                to_rrc(&mut rrc_rx),
+                ["detected 1", "uplink 1"],
+                "{end}: under a new id"
+            );
+            assert_eq!(task.external_ue_id(1), 1, "{end}");
+            assert!(!task.ue_addresses.contains_key(&LOST), "{end}");
+            if end != "rebind" {
+                assert!(task.ue_grant_ceiling.is_empty(), "{end}");
+            }
+        }
+    }
+
+    /// The UE re-establishes under another STI after its old one was heard again: the
+    /// old incarnation stands for nobody, and nothing of it is kept.
+    #[tokio::test]
+    async fn a_returned_ue_that_is_replaced_leaves_nothing() {
+        let (mut task, _rrc_rx) = cell_with_a_lost_ue().await;
+        hear(&mut task).await;
+        assert_eq!(task.returned_ues.get(&STI), Some(&1));
+        task.rebind_ue(77, LOST);
+        assert!(task.returned_ues.is_empty());
+        assert!(task.retired_trackers.contains(&1));
+    }
+
+    /// Lost again before it sent anything: still the same UE.
+    #[tokio::test]
+    async fn a_returned_ue_can_be_lost_again() {
+        let (mut task, mut rrc_rx) = cell_with_a_lost_ue().await;
+        hear(&mut task).await;
+        task.cell_tracker.set_heartbeat_threshold(Duration::ZERO);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        task.check_lost_ues().await;
+        assert_eq!(to_rrc(&mut rrc_rx), ["lost 0"]);
+        assert!(task.returned_ues.is_empty());
+        assert_eq!(task.lost_ues.get(&STI), Some(&LOST));
     }
 }

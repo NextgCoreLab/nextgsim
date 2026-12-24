@@ -12,9 +12,10 @@ use nextgsim_common::OctetString;
 use nextgsim_ngap::procedures::ng_setup::{NasCause, NgSetupFailureCause, RadioNetworkCause};
 use nextgsim_ngap::procedures::ue_context_release::{
     decode_ue_context_release_request, encode_ue_context_release_command,
-    UeContextReleaseCommandParams, UeNgapIds,
+    UeContextReleaseCommandParams, UeContextReleaseRequestData, UeNgapIds,
 };
 use nextgsim_rls::{codec, PduType, RlsHeartbeat, RlsMessage as Wire, RlsPduTransmission};
+use nextgsim_rrc::procedures::rrc_release::decode_rrc_release;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -39,6 +40,24 @@ fn sti(ue_id: i32) -> u64 {
     0x9150_0000 + ue_id as u64
 }
 
+/// One uplink PDU of `ue_id` on DRB 1.
+fn uplink(ue_id: i32) -> Bytes {
+    let rlc = nextgsim_rlc::RlcUmPdu {
+        si: nextgsim_rlc::SegmentationInfo::FullSdu,
+        sn: 0,
+        so: None,
+        data: vec![0x80, 0, 0, 0x45, 0, 0, 0],
+    };
+    codec::encode(&Wire::PduTransmission(RlsPduTransmission {
+        sti: sti(ue_id),
+        pdu_type: PduType::Data,
+        pdu_id: 0,
+        payload: 1,
+        pdu: Bytes::from(rlc.encode_sn12()),
+        c_rnti: None,
+    }))
+}
+
 /// All UEs on one socket: UE `ue_id` is the one the cell hears as number `ue_id`.
 async fn ues_on_the_cell(gnb: SocketAddr) -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
@@ -52,24 +71,27 @@ async fn ues_on_the_cell(gnb: SocketAddr) -> UdpSocket {
                 break;
             }
         }
-        // One uplink PDU on DRB 1, so that the UE has L2 entities.
-        let rlc = nextgsim_rlc::RlcUmPdu {
-            si: nextgsim_rlc::SegmentationInfo::FullSdu,
-            sn: 0,
-            so: None,
-            data: vec![0x80, 0, 0, 0x45, 0, 0, 0],
-        };
-        let data = codec::encode(&Wire::PduTransmission(RlsPduTransmission {
-            sti: sti(ue_id),
-            pdu_type: PduType::Data,
-            pdu_id: 0,
-            payload: 1,
-            pdu: Bytes::from(rlc.encode_sn12()),
-            c_rnti: None,
-        }));
-        socket.send_to(&data, gnb).await.expect("uplink");
+        // So that the UE has L2 entities.
+        socket.send_to(&uplink(ue_id), gnb).await.expect("uplink");
     }
     socket
+}
+
+/// The AMF's answer to `request`.
+fn release_command(request: &UeContextReleaseRequestData) -> NgapMessage {
+    let command = encode_ue_context_release_command(&UeContextReleaseCommandParams {
+        ue_ngap_ids: UeNgapIds::Pair {
+            amf_ue_ngap_id: request.amf_ue_ngap_id,
+            ran_ue_ngap_id: request.ran_ue_ngap_id,
+        },
+        cause: NgSetupFailureCause::Nas(NasCause::NormalRelease),
+    })
+    .expect("a command");
+    NgapMessage::ReceiveNgapPdu {
+        client_id: 1,
+        stream: 1,
+        pdu: OctetString::from_slice(&command),
+    }
 }
 
 #[tokio::test]
@@ -150,19 +172,7 @@ async fn a_hundred_losses_leave_nothing_behind() {
             if ue_id % 4 == UNANSWERED {
                 continue;
             }
-            let command = encode_ue_context_release_command(&UeContextReleaseCommandParams {
-                ue_ngap_ids: UeNgapIds::Pair {
-                    amf_ue_ngap_id: request.amf_ue_ngap_id,
-                    ran_ue_ngap_id: request.ran_ue_ngap_id,
-                },
-                cause: NgSetupFailureCause::Nas(NasCause::NormalRelease),
-            })
-            .expect("a command");
-            let msg = NgapMessage::ReceiveNgapPdu {
-                client_id: 1,
-                stream: 1,
-                pdu: OctetString::from_slice(&command),
-            };
+            let msg = release_command(&request);
             ngap_tx.send(msg).await.expect("the NGAP task runs");
         }
         asked.sort_unstable();
@@ -206,4 +216,104 @@ async fn a_hundred_losses_leave_nothing_behind() {
     for ue_id in 0..UES {
         assert_eq!(base.ue_distances.get(ue_id), None);
     }
+}
+
+/// A UE is heard again within the guard, from another address, but sends nothing: it
+/// may have gone to RRC_IDLE, so it is released. The RRCRelease reaches it at the new
+/// address, so a UE that was still connected goes to RRC_IDLE as well.
+#[tokio::test]
+async fn a_returned_ue_that_stays_silent_receives_the_release() {
+    returned_ue_is_released(false, STOPPED)
+        .await
+        .expect("the RRCRelease must reach the UE where it is now");
+}
+
+/// The same UE is not released if it sends user data.
+#[tokio::test]
+async fn a_returned_ue_that_sends_data_is_not_released() {
+    // The guard ends 4 to 4.5 s after the last heartbeat, 2.7 s of which are over.
+    returned_ue_is_released(true, Duration::from_secs(4))
+        .await
+        .expect_err("a UE that uses its connection must keep it");
+}
+
+/// A connected UE falls silent until the cell has lost it, and comes back on another
+/// address with heartbeats and, if `sends_data`, one uplink PDU. Waits for an
+/// RRCRelease there for `limit`.
+async fn returned_ue_is_released(
+    sends_data: bool,
+    limit: Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
+    let config = GnbConfig {
+        link_ip: "127.0.0.1".parse().unwrap(),
+        ngap_ip: "127.0.0.1".parse().unwrap(),
+        gtp_ip: "127.0.0.1".parse().unwrap(),
+        radio_link_loss_guard_secs: 2,
+        ..Default::default()
+    };
+    let (base, _app_rx, ngap_rx, rrc_rx, _gtp_rx, rls_rx, mut sctp_rx) =
+        GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
+    let gnb = {
+        let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
+        probe.local_addr().unwrap()
+    };
+    let mut rls = RlsTask::with_bind_address(base.clone(), gnb);
+    let mut rrc = RrcTask::new(base.clone());
+    let mut ngap = NgapTask::new(base.clone());
+    ngap.seed_ready_amf();
+    ngap.seed_ue(0, Some(1000)).await;
+    rrc.seed_connected_ue(0);
+    tokio::spawn(async move { rls.run(rls_rx).await });
+    tokio::spawn(async move { rrc.run(rrc_rx).await });
+    tokio::spawn(async move { ngap.run(ngap_rx).await });
+
+    // Heard once, then silent until the cell has lost it (2 to 2.5 s).
+    let heartbeat = codec::encode(&Wire::Heartbeat(RlsHeartbeat::new(sti(0))));
+    let mut buf = [0u8; 2048];
+    let before = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
+    let heard = async {
+        loop {
+            let _ = before.send_to(&heartbeat, gnb).await;
+            if let Ok(Ok(_)) = timeout(Duration::from_millis(200), before.recv(&mut buf)).await {
+                break;
+            }
+        }
+    };
+    timeout(STOPPED, heard).await.expect("the cell runs");
+    tokio::time::sleep(Duration::from_millis(2700)).await;
+
+    // Back, from another address, with heartbeats only.
+    let after = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
+    after.send_to(&heartbeat, gnb).await.expect("heartbeat");
+    if sends_data {
+        after.send_to(&uplink(0), gnb).await.expect("uplink");
+    }
+    let released = async {
+        let mut beat = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                _ = beat.tick() => {
+                    after.send_to(&heartbeat, gnb).await.expect("heartbeat");
+                }
+                Some(msg) = sctp_rx.recv() => {
+                    let TaskMessage::Message(SctpMessage::SendMessage { buffer, .. }) = msg else {
+                        continue;
+                    };
+                    let Ok(request) = decode_ue_context_release_request(buffer.data()) else {
+                        continue;
+                    };
+                    base.ngap_tx.send(release_command(&request)).await.expect("runs");
+                }
+                Ok(len) = after.recv(&mut buf) => {
+                    let pdu = codec::decode(&Bytes::copy_from_slice(&buf[..len]));
+                    if let Ok(Wire::PduTransmission(pdu)) = pdu {
+                        if decode_rrc_release(&pdu.pdu).is_ok() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    timeout(limit, released).await
 }
