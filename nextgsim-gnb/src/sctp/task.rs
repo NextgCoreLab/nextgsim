@@ -1060,6 +1060,138 @@ mod tests {
         let _ = runner.await;
     }
 
+    /// CRC32c (Castagnoli, reflected), as RFC 9260 Appendix A computes it.
+    fn crc32c(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |crc, &b| {
+            (0..8).fold(crc ^ u32::from(b), |c, _| {
+                (c >> 1) ^ if c & 1 != 0 { 0x82F6_3B78 } else { 0 }
+            })
+        })
+    }
+
+    /// Carry packets between a gNB and `amf`, but answer the gNB's first DATA with an ABORT,
+    /// cause "Out of Resource" (RFC 9260 §3.3.10.4), and drop that DATA.
+    async fn relay_that_aborts_once(amf: SocketAddr) -> SocketAddr {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind the relay");
+        let bound = socket.local_addr().expect("address");
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            let mut gnb = None;
+            let mut gnb_tag = [0u8; 4];
+            let mut aborted = false;
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                if from == amf {
+                    gnb_tag.copy_from_slice(&buf[4..8]);
+                    let _ = socket.send_to(&buf[..n], gnb.expect("a gNB")).await;
+                    continue;
+                }
+                gnb = Some(from);
+                if aborted || buf[12] != 0 {
+                    let _ = socket.send_to(&buf[..n], amf).await;
+                    continue;
+                }
+                aborted = true;
+                let mut abort = [&buf[2..4], &buf[0..2], &gnb_tag[..], &[0; 4]].concat();
+                abort.extend_from_slice(&[6, 0, 0, 8, 0, 4, 0, 4]);
+                let crc = crc32c(&abort);
+                abort[8..12].copy_from_slice(&crc.to_le_bytes());
+                let _ = socket.send_to(&abort, from).await;
+            }
+        });
+        bound
+    }
+
+    /// An AMF that ends the association with an ABORT "Out of Resource" (RFC 9260 §3.3.10.4)
+    /// gets a new one: the gNB connects again and sends NG Setup on it (TS 38.413 §8.7.1).
+    /// The SCTP and the NGAP task run together, as in the gNB.
+    #[tokio::test]
+    async fn after_an_abort_out_of_resource_the_gnb_connects_again_and_sends_ng_setup() {
+        let mut server =
+            nextgsim_sctp::SctpServer::bind("127.0.0.1:0".parse().unwrap(), Default::default())
+                .await
+                .expect("bind AMF stand-in");
+        let amf = server.local_addr();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        server.set_event_sender(ev_tx);
+        let _amf_task = tokio::spawn(async move {
+            loop {
+                let _ = server.recv(Duration::from_millis(20)).await;
+            }
+        });
+        let relay = relay_that_aborts_once(amf).await;
+
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut sctp = SctpTask::new(task_base.clone());
+        sctp.reconnect_delay = Duration::from_millis(100);
+        let mut ngap = crate::ngap::NgapTask::new(task_base.clone());
+        let sctp_runner = tokio::spawn(async move { sctp.run(sctp_rx).await });
+        // What the SCTP task reports passes through here on its way to the NGAP task.
+        let (to_ngap, from_sctp) = mpsc::channel(16);
+        let ngap_runner = tokio::spawn(async move { ngap.run(from_sctp).await });
+        let (link_tx, mut link_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(message) = ngap_rx.recv().await {
+                match &message {
+                    TaskMessage::Message(NgapMessage::SctpAssociationUp { .. }) => {
+                        let _ = link_tx.send("up");
+                    }
+                    TaskMessage::Message(NgapMessage::SctpAssociationDown { .. }) => {
+                        let _ = link_tx.send("down");
+                    }
+                    _ => {}
+                }
+                if to_ngap.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let request = SctpMessage::ConnectionRequest {
+            client_id: 0,
+            local_address: "127.0.0.1".into(),
+            local_port: 0,
+            remote_address: relay.ip().to_string(),
+            remote_port: relay.port(),
+            ppid: nextgsim_sctp::NGAP_PPID,
+        };
+        let to_sctp = &task_base.sctp_tx;
+        to_sctp.send(request).await.unwrap();
+
+        // The first NG Setup Request was dropped with the ABORT, so the one that arrives is
+        // the one on the second association.
+        let mut associations = 0;
+        let (on, message) = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match ev_rx.recv().await.expect("the AMF stand-in runs") {
+                    nextgsim_sctp::ServerEvent::NewAssociation { association_id, .. } => {
+                        associations = association_id;
+                    }
+                    nextgsim_sctp::ServerEvent::DataReceived {
+                        association_id,
+                        message,
+                    } => break (association_id, message),
+                    nextgsim_sctp::ServerEvent::AssociationClosed { .. } => {}
+                }
+            }
+        })
+        .await
+        .expect("a message from the gNB within 4 s");
+        assert_eq!((on, associations), (2, 2), "on a new association");
+        // initiatingMessage (0x00), procedureCode 21 (NG Setup).
+        assert_eq!(&message.data[..2], &[0x00, 0x15]);
+        let mut link = Vec::new();
+        while let Ok(state) = link_rx.try_recv() {
+            link.push(state);
+        }
+        assert_eq!(link, ["up", "down", "up"], "the loss is reported once");
+
+        sctp_runner.abort();
+        ngap_runner.abort();
+    }
+
     /// #342 review: a connection request for a client that is already associated
     /// replaces the association. The old one is reported down to NGAP and closed,
     /// and only then does the new one come up. It used to be overwritten in the map
