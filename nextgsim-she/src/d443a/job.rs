@@ -182,7 +182,7 @@ pub async fn serve(
     }
 }
 
-fn canonical(ip: IpAddr) -> IpAddr {
+pub(super) fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_canonical(),
         v4 => v4,

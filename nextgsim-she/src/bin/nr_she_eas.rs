@@ -8,6 +8,7 @@
 //! nr-she-eas -c eas.yaml --load 10 --no-kpi-patch      # revert arm: load applied, the EES not told
 //! nr-she-eas -c eas.yaml --load 5 --load-file /run/d443f/eas-load [--refresh-s 5]
 //!                                                      # D443F: export the load to the co-located upfd
+//! nr-she-eas -c eas.yaml --infer <sha256>              # the cascade run: also serve inference
 //! kill -USR2 <pid>                                     # D443B: unload (deregister, exit 0)
 //! nr-she-eas -c eas.yaml --load-in /run/d443b/load [--kpi-log-s 5]
 //!                                                      # D443B: on SIGUSR1, the load in the file
@@ -18,6 +19,12 @@
 //! UDP listeners, the STAMP Session-Reflector and the job listener, both on
 //! the configured `address` only (loopback by default; the `dn` address in
 //! the demo), and no published port. It listens for no HTTP.
+//!
+//! `--infer` (the cascade run, nextgsim#474) opens a third UDP listener on the
+//! same address, `infer_port`, that classifies samples with the large model
+//! compiled into this binary; see `nextgsim_she::d443a::infer`. The argument is
+//! the SHA-256 the weights must have. If they do not, an ERROR says so and no
+//! infer listener is opened; the rest of the sidecar runs as without the flag.
 //!
 //! `--load-file` (demo D443F, nextgsim#476, feature `demo-d443f-compute-upf`)
 //! writes the EAS's load for its co-located upfd; see `nextgsim_she::d443f`.
@@ -49,7 +56,7 @@ use std::time::Duration;
 use nextgsim_demo::{demo_log, DemoRegistry, DemoRuntime, DemoSpec};
 use nextgsim_she::d443a::eas::{Check, EasConfig, Registrar};
 use nextgsim_she::d443a::job::JobStats;
-use nextgsim_she::d443a::{ees_client, job, stamp, KEY, MODES};
+use nextgsim_she::d443a::{ees_client, infer, job, stamp, KEY, MODES};
 use tokio::net::UdpSocket;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::Notify;
@@ -97,11 +104,12 @@ struct Args {
     refresh_s: Option<u64>,
     load_in: Option<String>,
     kpi_log_s: Option<u64>,
+    infer: Option<String>,
 }
 
 const USAGE: &str = "usage: nr-she-eas -c <eas.yaml> [--load <avlComp> [--load-after <s>] \
                      [--no-kpi-patch]] [--load-file <path> [--refresh-s <s>]] \
-                     [--load-in <path>] [--kpi-log-s <s>]";
+                     [--load-in <path>] [--kpi-log-s <s>] [--infer <sha256>]";
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
@@ -113,6 +121,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         refresh_s: None,
         load_in: None,
         kpi_log_s: None,
+        infer: None,
     };
     let mut config = None;
     let mut it = args.iter().skip(1);
@@ -143,6 +152,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 a.refresh_s = Some(v.parse().map_err(|_| format!("--refresh-s {v}: seconds"))?);
             }
             "--load-in" => a.load_in = Some(value()?),
+            "--infer" => a.infer = Some(value()?),
             "--kpi-log-s" => {
                 let v = value()?;
                 a.kpi_log_s = Some(v.parse().map_err(|_| format!("--kpi-log-s {v}: seconds"))?);
@@ -345,6 +355,9 @@ async fn run() -> Result<(), String> {
         avl.clone(),
         stats.clone(),
     ));
+    if let Some(sha256) = &args.infer {
+        start_inference(&config, sha256).await?;
+    }
     let load_in = match lifecycle {
         Some((load_in, period)) => {
             spawn_kpi_log(&config.eas_id, &avl, &stats, period);
@@ -439,6 +452,38 @@ async fn run() -> Result<(), String> {
         demo_log!(warn, KEY, "EAS-DEREG eas={}: {e}", config.eas_id);
     }
     Ok(())
+}
+
+/// `--infer`: serve inference with the large model if it has `sha256`, else
+/// open no infer listener and say why. Whether it was opened.
+async fn start_inference(config: &EasConfig, sha256: &str) -> Result<bool, String> {
+    let model = match infer::large_model(sha256) {
+        Ok(m) => m,
+        Err(e) => {
+            demo_log!(
+                error,
+                KEY,
+                "cascade weights refused: id=large {e}; no infer listener"
+            );
+            return Ok(false);
+        }
+    };
+    let addr = config.infer_addr();
+    let socket = bind_when_available(addr).await?;
+    demo_log!(
+        info,
+        KEY,
+        "cascade weights verified id=large k={} sha256={sha256}; EAS {} serves inference on {addr}",
+        model.k(),
+        config.eas_id
+    );
+    tokio::spawn(infer::serve(
+        socket,
+        config.eas_id.clone(),
+        model,
+        Arc::default(),
+    ));
+    Ok(true)
 }
 
 /// SIGUSR2, D443B's unload, when that demo is enabled. Otherwise no handler
@@ -867,6 +912,7 @@ mod tests {
                 refresh_s: None,
                 load_in: None,
                 kpi_log_s: None,
+                infer: None,
             }
         );
         assert!(parse_args(&argv("-c e.yaml --no-kpi-patch")).is_err());
@@ -941,6 +987,39 @@ mod tests {
     }
 
     /// The D443B knobs, one at a time, as (args, config).
+    #[test]
+    fn infer_parses_and_its_port_follows_the_listen_address_474() {
+        assert_eq!(parse_args(&argv("-c e.yaml")).unwrap().infer, None);
+        let a = parse_args(&argv("-c e.yaml --load 5 --infer ab12")).unwrap();
+        assert_eq!((a.infer.as_deref(), a.load), (Some("ab12"), Some(5)));
+        assert!(parse_args(&argv("-c e.yaml --infer")).is_err());
+        let (c, _, _) = prepare(&format!(
+            "address: 10.60.0.11\nbind_address: 127.0.0.1\n{ON}"
+        ))
+        .unwrap();
+        assert_eq!(c.infer_addr(), "127.0.0.1:9474".parse().unwrap());
+        let (c, _, _) = prepare(&format!("infer_port: 9500\n{ON}")).unwrap();
+        assert_eq!(c.infer_addr().port(), 9500);
+    }
+
+    /// Weights that do not have the given hash open no listener; the right
+    /// hash does.
+    #[tokio::test]
+    async fn refused_weights_open_no_infer_listener_474() {
+        use nextgsim_semantic::d443a_cascade::LARGE_SHA256;
+        let free = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let (c, _, _) = prepare(&format!("infer_port: {port}\n{ON}")).unwrap();
+        let wrong = LARGE_SHA256.replace('9', "8");
+        for bad in ["", "ab12", wrong.as_str()] {
+            assert_eq!(start_inference(&c, bad).await, Ok(false), "{bad:?}");
+        }
+        drop(UdpSocket::bind(c.infer_addr()).await.expect("still free"));
+        assert_eq!(start_inference(&c, LARGE_SHA256).await, Ok(true));
+        assert!(UdpSocket::bind(c.infer_addr()).await.is_err(), "bound");
+    }
+
     fn d443b_knobs(base: &str) -> Vec<(&'static str, Args, String)> {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         vec![
