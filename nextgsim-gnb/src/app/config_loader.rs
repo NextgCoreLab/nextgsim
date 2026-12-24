@@ -252,6 +252,18 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
             "gtp_ip cannot be unspecified (0.0.0.0 or ::)".to_string(),
         ));
     }
+    // #834: the core sends the downlink to this address. It may be of the other
+    // IP version than gtp_ip, because it can be a translator's or a relay's.
+    if config
+        .gtp_advertise_ip
+        .is_some_and(|ip| ip.is_unspecified())
+    {
+        return Err(ConfigValidationError::InvalidIpConfig(
+            "gtp_advertise_ip cannot be unspecified (0.0.0.0 or ::); leave it out to announce \
+             gtp_ip"
+                .to_string(),
+        ));
+    }
 
     // #462: checked in every build, though only a D440A build reads it, so a
     // malformed grid cannot hide behind a demo that is off.
@@ -543,6 +555,34 @@ mod tests {
             result,
             Err(ConfigValidationError::InvalidIpConfig(_))
         ));
+    }
+
+    /// #834: an advertised N3 address the core cannot send to is refused. One of
+    /// the other IP version than `gtp_ip` is not: a translator can have it.
+    #[test]
+    fn an_unspecified_gtp_advertise_ip_is_refused_834() {
+        for ip in ["0.0.0.0", "::"] {
+            let mut config = valid_config();
+            config.gtp_advertise_ip = Some(ip.parse().unwrap());
+            match validate_gnb_config(&config) {
+                Err(ConfigValidationError::InvalidIpConfig(e)) => {
+                    assert!(e.starts_with("gtp_advertise_ip "), "{e}");
+                }
+                other => panic!("{ip}: {other:?}"),
+            }
+        }
+        for (gtp_ip, advertised) in [
+            ("172.23.0.100", None),
+            ("172.23.0.100", Some("203.0.113.7")),
+            ("172.23.0.100", Some("2001:db8::7")),
+            ("2001:db8::100", Some("203.0.113.7")),
+        ] {
+            let mut config = valid_config();
+            config.gtp_ip = gtp_ip.parse().unwrap();
+            config.gtp_advertise_ip = advertised.map(|ip| ip.parse().unwrap());
+            let result = validate_gnb_config(&config);
+            assert!(result.is_ok(), "{gtp_ip}, {advertised:?}: {result:?}");
+        }
     }
 
     #[test]
