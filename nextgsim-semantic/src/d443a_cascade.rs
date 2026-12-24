@@ -91,6 +91,16 @@ const HELDOUT_HEADER: usize = 12;
 /// A sample's octets on the wire and in the held-out file: the scale (f32) and
 /// the features (i16).
 pub const SAMPLE_LEN: usize = 4 + 2 * FEATURE_DIM;
+/// The largest feature magnitude a sample may state: the generator cannot make
+/// a larger one. A feature is a row of an orthonormal matrix times the latent
+/// `z = mu + n`, so it is at most `|mu| + |n|`. The generator's uniform draws
+/// are at least `2^-53`, so its normal draws are at most `sqrt(106 ln 2)`, 8.6.
+/// Hence `|n| <= sqrt(128) * 8.6 = 97` and, with means `1.6 * 0.93^k * g`,
+/// `|mu| <= 1.6 * 8.6 * 2.72 = 38`: 135 in all, and 256 is the next power of
+/// two. Samples come from the network, and a much larger scale overflows `f32`
+/// in the models.
+pub const MAX_FEATURE: f32 = 256.0;
+const MAX_SCALE: f32 = MAX_FEATURE / i16::MAX as f32;
 
 /// The committed weights of the UE's model.
 pub const SMALL_WEIGHTS: &[u8] = include_bytes!("../data/d443a-cascade/small.weights");
@@ -129,7 +139,8 @@ pub struct WireSample {
 }
 
 impl WireSample {
-    /// Quantise [`FEATURE_DIM`] features.
+    /// Quantise [`FEATURE_DIM`] features. [`WireSample::from_bytes`] refuses
+    /// the result if one is beyond [`MAX_FEATURE`]; none of the generator's is.
     pub fn from_features(x: &[f32]) -> Self {
         let (scale, q) = quantise(x);
         Self { scale, q }
@@ -151,13 +162,14 @@ impl WireSample {
     }
 
     /// Parse [`SAMPLE_LEN`] octets. `None` for another length, or a scale that
-    /// is not finite and positive, or so large that a feature overflows.
+    /// is not positive, or that states features beyond [`MAX_FEATURE`].
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         if b.len() != SAMPLE_LEN {
             return None;
         }
         let scale = f32::from_be_bytes(b[..4].try_into().ok()?);
-        if !(scale > 0.0 && (scale * f32::from(i16::MAX)).is_finite()) {
+        // A NaN is in no range.
+        if !(scale > 0.0 && scale <= MAX_SCALE) {
             return None;
         }
         let q = b[4..]
@@ -304,13 +316,14 @@ impl LinearModel {
     }
 
     /// Classify `x` ([`FEATURE_DIM`] features) in `f32`, as the demo does.
-    pub fn infer(&self, x: &[f32]) -> Decision {
+    /// `None` if a logit is not finite: the model has no answer for `x`.
+    pub fn infer(&self, x: &[f32]) -> Option<Decision> {
         decide(&self.logits(x))
     }
 
     /// [`LinearModel::infer`] in `f64`: the reference the `f32` result is
     /// checked against.
-    pub fn infer_f64(&self, x: &[f32]) -> Decision {
+    pub fn infer_f64(&self, x: &[f32]) -> Option<Decision> {
         let z: Vec<f64> = self
             .projection
             .chunks_exact(FEATURE_DIM)
@@ -336,7 +349,13 @@ impl LinearModel {
     }
 }
 
-fn decide(logits: &[f64]) -> Decision {
+/// `None` unless every logit, the confidence and the margin are finite. With a
+/// NaN no comparison holds: class 0 would win, and its NaN confidence would not
+/// be below any threshold.
+fn decide(logits: &[f64]) -> Option<Decision> {
+    if !logits.iter().all(|l| l.is_finite()) {
+        return None;
+    }
     let mut top = 0;
     for (c, l) in logits.iter().enumerate() {
         if *l > logits[top] {
@@ -347,11 +366,12 @@ fn decide(logits: &[f64]) -> Decision {
     // The softmax relative to the top logit, so no exponential overflows.
     let others: f64 = rest().map(|(_, l)| (l - logits[top]).exp()).sum();
     let second = rest().map(|(_, l)| *l).fold(f64::NEG_INFINITY, f64::max);
-    Decision {
+    let d = Decision {
         label: top as u8,
         confidence: 1.0 / (1.0 + others),
         margin: logits[top] - second,
-    }
+    };
+    (d.confidence.is_finite() && d.margin.is_finite()).then_some(d)
 }
 
 /// A labelled sample in its wire form.
@@ -400,7 +420,7 @@ fn likelihood(model: &LinearModel, set: &[(u8, Vec<f32>)]) -> (f64, f64) {
         let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let log_sum = max + logits.iter().map(|l| (l - max).exp()).sum::<f64>().ln();
         nll += log_sum - logits[usize::from(*truth)];
-        correct += usize::from(decide(&logits).label == *truth);
+        correct += usize::from(decide(&logits).is_some_and(|d| d.label == *truth));
     }
     let n = set.len().max(1) as f64;
     (nll / n, correct as f64 / n)
@@ -468,8 +488,9 @@ fn select_from(base: &LinearModel, validation: &[Labelled]) -> Result<Selection,
     );
     let decisions: Vec<_> = set
         .iter()
-        .map(|(l, x)| (*l, small.infer(x), large.infer(x)))
-        .collect();
+        .map(|(l, x)| Some((*l, small.infer(x)?, large.infer(x)?)))
+        .collect::<Option<_>>()
+        .ok_or("a model has no finite answer for a validation sample")?;
     let n = decisions.len().max(1) as f64;
     let mut tau_percent = None;
     for tau in TAU_GRID {
@@ -566,15 +587,26 @@ impl Cascade {
     }
 
     /// Score the small model, the large model and the cascade on `set`.
-    pub fn score(&self, set: &[Labelled]) -> Report {
+    ///
+    /// # Errors
+    /// A model has no finite answer for a sample.
+    pub fn score(&self, set: &[Labelled]) -> Result<Report, String> {
         let tau = self.tau();
         let mut decisions = Vec::with_capacity(set.len());
         let (mut tau_gap, mut logit_gap) = (f64::INFINITY, f64::INFINITY);
         let mut f64_disagreements = 0;
-        for (truth, wire) in set {
+        for (i, (truth, wire)) in set.iter().enumerate() {
             let x = wire.features();
-            let (s, l) = (self.small.infer(&x), self.large.infer(&x));
-            let (s64, l64) = (self.small.infer_f64(&x), self.large.infer_f64(&x));
+            let answers = || {
+                Some((
+                    self.small.infer(&x)?,
+                    self.large.infer(&x)?,
+                    self.small.infer_f64(&x)?,
+                    self.large.infer_f64(&x)?,
+                ))
+            };
+            let (s, l, s64, l64) =
+                answers().ok_or_else(|| format!("no finite answer for sample {i}"))?;
             tau_gap = smaller(tau_gap, (s.confidence - tau).abs());
             logit_gap = smaller(smaller(logit_gap, s.margin), l.margin);
             f64_disagreements += usize::from(
@@ -585,7 +617,7 @@ impl Cascade {
             decisions.push((*truth, s, l));
         }
         let (escalated, correct_cascade) = cascade_counts(&decisions, self.tau_percent);
-        Report {
+        Ok(Report {
             n: set.len(),
             escalated,
             correct_small: decisions.iter().filter(|(t, s, _)| s.label == *t).count(),
@@ -594,7 +626,7 @@ impl Cascade {
             tau_gap,
             logit_gap,
             f64_disagreements,
-        }
+        })
     }
 }
 

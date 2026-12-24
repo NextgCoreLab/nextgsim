@@ -28,17 +28,17 @@ fn point(v: f32) -> Vec<f32> {
 fn the_nearest_centroid_wins_and_a_midpoint_is_a_coin_toss_474() {
     let m = toy(2);
     for c in 0..CLASSES {
-        let d = m.infer(&point(4.0 * c as f32));
+        let d = m.infer(&point(4.0 * c as f32)).unwrap();
         assert_eq!(usize::from(d.label), c);
         assert!(d.confidence > 0.99, "{d:?}");
-        assert_eq!(m.infer_f64(&point(4.0 * c as f32)).label, d.label);
+        assert_eq!(m.infer_f64(&point(4.0 * c as f32)).unwrap().label, d.label);
     }
-    let d = m.infer(&point(2.0));
+    let d = m.infer(&point(2.0)).unwrap();
     assert!(
         (d.confidence - 0.5).abs() < 0.01 && d.margin.abs() < 1e-6,
         "{d:?}"
     );
-    let far = m.infer(&point(1e6));
+    let far = m.infer(&point(1e6)).unwrap();
     assert!(far.confidence.is_finite() && far.label == 7, "{far:?}");
 }
 
@@ -89,6 +89,79 @@ fn a_wire_sample_round_trips_and_a_bad_scale_is_refused_474() {
         b[..4].copy_from_slice(&bad.to_be_bytes());
         assert_eq!(WireSample::from_bytes(&b), None, "{bad}");
     }
+}
+
+/// The octets of a sample: `scale`, and every feature `q`.
+fn wire(scale: f32, q: impl Fn(usize) -> i16) -> Vec<u8> {
+    let mut b = scale.to_be_bytes().to_vec();
+    b.extend((0..FEATURE_DIM).flat_map(|i| q(i).to_be_bytes()));
+    b
+}
+
+/// Extreme features at the largest scale give finite answers; one step above,
+/// the sample is refused.
+#[test]
+fn the_scale_is_bounded_where_the_models_stay_finite_474() {
+    let c = committed();
+    let above = f32::from_bits(MAX_SCALE.to_bits() + 1);
+    let patterns: [fn(usize) -> i16; 4] = [
+        |_| i16::MIN,
+        |_| i16::MAX,
+        |i| if i % 2 == 0 { i16::MIN } else { i16::MAX },
+        |i| if i < 64 { i16::MIN } else { 0 },
+    ];
+    for (n, q) in patterns.into_iter().enumerate() {
+        let x = WireSample::from_bytes(&wire(MAX_SCALE, q))
+            .unwrap()
+            .features();
+        assert!(x.iter().all(|v| v.abs() <= MAX_FEATURE * 1.0001), "{n}");
+        for m in [&c.small, &c.large] {
+            let d = m.infer(&x).unwrap();
+            assert!((1.0 / 8.0..=1.0).contains(&d.confidence), "{n}: {d:?}");
+            assert_eq!(d.label, m.infer_f64(&x).unwrap().label, "{n}");
+        }
+        for scale in [above, 1.0, f32::MAX / 32768.0, f32::MAX / 32767.0] {
+            assert_eq!(WireSample::from_bytes(&wire(scale, q)), None, "{scale}");
+        }
+    }
+}
+
+/// The bound does not touch the task: its samples stay well inside.
+#[test]
+fn the_generators_samples_are_within_the_bound_474() {
+    for (base, n) in [(VALIDATION_BASE, 2000), (HELDOUT_BASE, 200)] {
+        for (_, w) in samples(base, n) {
+            assert!(w.scale < MAX_SCALE / 4.0, "{}", w.scale);
+            assert_eq!(WireSample::from_bytes(&w.to_bytes()), Some(w));
+        }
+    }
+}
+
+/// Without a bound on its input, a model still never passes an overflow off as
+/// an answer.
+#[test]
+fn a_result_that_is_not_finite_is_no_answer_474() {
+    let c = committed();
+    for m in [&c.small, &c.large] {
+        for v in [f32::MAX, f32::MIN, f32::NAN, f32::INFINITY] {
+            assert_eq!(m.infer(&vec![v; FEATURE_DIM]), None, "k={} {v}", m.k);
+        }
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for at in 0..CLASSES {
+            let mut logits = [0.0; CLASSES];
+            logits[at] = bad;
+            assert_eq!(decide(&logits), None, "{bad} at {at}");
+        }
+    }
+    // Finite logits whose difference is not.
+    assert_eq!(decide(&[f64::MAX, f64::MIN]), None);
+    let far = WireSample {
+        scale: f32::MAX / 32768.0,
+        q: vec![i16::MIN; FEATURE_DIM],
+    };
+    let err = c.score(&[(0, far)]).unwrap_err();
+    assert_eq!(err, "no finite answer for sample 0");
 }
 
 #[test]
@@ -226,7 +299,7 @@ fn the_manifest_states_the_compiled_in_data_474() {
     assert_eq!(held["first_seq"], HELDOUT_BASE);
     assert_eq!(held["sha256"], HELDOUT_SHA256);
     assert_eq!(held["truth_sha256"], HELDOUT_TRUTH_SHA256);
-    let r = c.score(&committed_heldout().unwrap());
+    let r = c.score(&committed_heldout().unwrap()).unwrap();
     assert_eq!(held["n"], r.n);
     assert_eq!(held["escalated"], r.escalated);
     assert_eq!(held["correct_small"], r.correct_small);
@@ -237,7 +310,7 @@ fn the_manifest_states_the_compiled_in_data_474() {
 /// The table a live run is compared with.
 #[test]
 fn the_heldout_results_are_pinned_and_meet_the_rule_474() {
-    let r = committed().score(&committed_heldout().unwrap());
+    let r = committed().score(&committed_heldout().unwrap()).unwrap();
     assert_eq!(r.accept(), Ok(()), "{r:?}");
     assert_eq!(
         (

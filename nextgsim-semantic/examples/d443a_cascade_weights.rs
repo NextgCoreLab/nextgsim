@@ -73,7 +73,7 @@ fn run_heldout(dir: &Path) -> Result<(), String> {
             .ok_or("manifest.json: tau_percent")?,
     };
     let set = samples(HELDOUT_BASE, HELDOUT_SAMPLES as u64);
-    let report = cascade.score(&set);
+    let report = cascade.score(&set)?;
     println!("{report:?}");
     let (file, truth) = (heldout_file(&set), truth_list(&set));
     write(dir, "heldout.bin", &file)?;
