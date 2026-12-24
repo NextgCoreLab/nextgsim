@@ -7732,12 +7732,12 @@ mod tests {
     #[cfg(feature = "nextgsim-nkef")]
     #[test]
     fn a_measurement_report_reaches_the_knowledge_demo() {
-        use crate::nkef::live::{Event, KNOWLEDGE_MODE_IN_TEST};
+        use crate::nkef::live::{Event, KnowledgeModeInTest};
         let (mut task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), 16);
         let mut sixg = task_base.init_6g_tasks(16);
         let mut task = RrcTask::new(task_base);
-        KNOWLEDGE_MODE_IN_TEST.set(Some("on"));
+        let _mode = KnowledgeModeInTest::new("on");
         run_async(async {
             establish_pending_setup(&mut task, 7).await;
             if let Some(ctx) = task.ue_manager.try_find_ue_mut(7) {
@@ -7749,7 +7749,6 @@ mod tests {
                     .await;
             }
         });
-        KNOWLEDGE_MODE_IN_TEST.set(None);
         let mut seen = Vec::new();
         while let Ok(TaskMessage::Message(m)) = sixg.nkef_rx.try_recv() {
             if let crate::tasks::NkefMessage::Saw { ue_id, event, .. } = m {

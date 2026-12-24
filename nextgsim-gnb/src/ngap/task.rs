@@ -14031,6 +14031,7 @@ pub(crate) mod tests {
     struct OnItsWay {
         task: NgapTask,
         ran_ue_ngap_id: u32,
+        _mode: crate::nkef::live::KnowledgeModeInTest,
     }
 
     #[cfg(feature = "nextgsim-nkef")]
@@ -14039,7 +14040,7 @@ pub(crate) mod tests {
 
         async fn new() -> Self {
             use crate::nkef::live;
-            live::KNOWLEDGE_MODE_IN_TEST.set(Some("on"));
+            let mode = live::KnowledgeModeInTest::new("on");
             let config = GnbConfig {
                 nkef_enabled: true,
                 ..test_config()
@@ -14088,6 +14089,7 @@ pub(crate) mod tests {
             let mut this = Self {
                 task,
                 ran_ue_ngap_id,
+                _mode: mode,
             };
             this.prepare().await;
             this.command(executable_container()).await;
@@ -14244,7 +14246,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_arrival_reaches_the_knowledge_demo() {
         use crate::nkef::live;
-        live::KNOWLEDGE_MODE_IN_TEST.set(Some("on"));
+        let _mode = live::KnowledgeModeInTest::new("on");
         let config = GnbConfig {
             nkef_enabled: true,
             ..test_config()

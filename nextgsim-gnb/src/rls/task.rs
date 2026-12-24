@@ -2562,7 +2562,7 @@ mod tests {
     #[cfg(feature = "nextgsim-nkef")]
     #[tokio::test]
     async fn an_answered_heartbeat_reaches_the_knowledge_demo_with_its_position() {
-        use crate::nkef::live::{Event, KNOWLEDGE_MODE_IN_TEST};
+        use crate::nkef::live::{Event, KnowledgeModeInTest};
         let (mut task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), 32);
         let mut sixg = task_base.init_6g_tasks(32);
@@ -2581,7 +2581,7 @@ mod tests {
             None
         };
         assert!(hear(false).await.is_none(), "the demo is off");
-        KNOWLEDGE_MODE_IN_TEST.set(Some("legacy"));
+        let _mode = KnowledgeModeInTest::new("legacy");
         let Some(Event::Heartbeat { sti, x_m, rsrp_dbm }) = hear(false).await else {
             panic!("no heartbeat for NKEF");
         };

@@ -38,8 +38,33 @@ pub fn knowledge_mode() -> Option<String> {
 thread_local! {
     /// The demo's mode for one test: the installed state is one per process, and
     /// the tests of D447A need it without this demo.
-    pub static KNOWLEDGE_MODE_IN_TEST: std::cell::Cell<Option<&'static str>> =
+    static KNOWLEDGE_MODE_IN_TEST: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// The knowledge demo's mode for as long as this lives. Tests may share a thread,
+/// so a test that ends, or panics, must not leave its mode behind.
+#[cfg(test)]
+pub struct KnowledgeModeInTest(());
+
+#[cfg(test)]
+impl KnowledgeModeInTest {
+    pub fn new(mode: &'static str) -> Self {
+        KNOWLEDGE_MODE_IN_TEST.set(Some(mode));
+        Self(())
+    }
+
+    /// A runtime switch.
+    pub fn switch(&self, mode: &'static str) {
+        KNOWLEDGE_MODE_IN_TEST.set(Some(mode));
+    }
+}
+
+#[cfg(test)]
+impl Drop for KnowledgeModeInTest {
+    fn drop(&mut self) {
+        KNOWLEDGE_MODE_IN_TEST.set(None);
+    }
 }
 
 /// Tee messages this gNB dropped because NKEF's inbox was full or closed. Only
@@ -366,6 +391,19 @@ mod tests {
             Some("d442s-sense-to-connect triggers handovers".to_string())
         );
         assert_eq!(boundary_off_if(|key| key == D447A_KEY), None);
+    }
+
+    #[test]
+    fn a_test_leaves_no_mode_behind_even_when_it_panics() {
+        let panicked = std::panic::catch_unwind(|| {
+            let mode = KnowledgeModeInTest::new("on");
+            assert_eq!(knowledge_mode().as_deref(), Some("on"));
+            mode.switch("legacy");
+            assert_eq!(knowledge_mode().as_deref(), Some("legacy"));
+            panic!("a failed test");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(KNOWLEDGE_MODE_IN_TEST.get(), None);
     }
 
     #[test]

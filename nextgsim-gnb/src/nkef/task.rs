@@ -226,6 +226,7 @@ impl NkefTask {
             history: &self.history,
             route: &self.route,
             boundary_off: self.boundary_off.as_deref(),
+            tees_dropped: tees_dropped(&self.task_base),
         }
     }
 
@@ -417,6 +418,7 @@ impl NkefTask {
             history: &self.history,
             route: &self.route,
             boundary_off: self.boundary_off.as_deref(),
+            tees_dropped: tees_dropped(&self.task_base),
         };
         match self
             .catalogue
@@ -757,6 +759,7 @@ impl Task for NkefTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nkef::live::KnowledgeModeInTest;
     use crate::tasks::{GnbTaskBase, DEFAULT_CHANNEL_CAPACITY};
     use nextgsim_common::config::GnbConfig;
     use nextgsim_common::Plmn;
@@ -861,9 +864,10 @@ mod tests {
         );
     }
 
-    /// A task in mode `on`, 20 s after its start, and a moment so many seconds ago.
-    fn task_running_for_20_s() -> (NkefTask, impl Fn(u64) -> Seen) {
-        crate::nkef::live::KNOWLEDGE_MODE_IN_TEST.set(Some("on"));
+    /// A task in mode `on`, 20 s after its start, a moment so many seconds ago,
+    /// and the mode.
+    fn task_running_for_20_s() -> (NkefTask, impl Fn(u64) -> Seen, KnowledgeModeInTest) {
+        let mode = KnowledgeModeInTest::new("on");
         let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
         let mut task = NkefTask::new(task_base);
@@ -874,7 +878,7 @@ mod tests {
         };
         task.started = ago(20).instant;
         task.follow_mode();
-        (task, ago)
+        (task, ago, mode)
     }
 
     fn heartbeat(x_m: f64) -> Event {
@@ -901,7 +905,7 @@ mod tests {
     /// what they tell, not when NKEF reads it.
     #[tokio::test]
     async fn the_route_goes_by_when_things_were_seen() {
-        let (mut task, ago) = task_running_for_20_s();
+        let (mut task, ago, _mode) = task_running_for_20_s();
         for (event, s) in [
             (heartbeat(70.0), 6),
             (a3(), 6),
@@ -931,7 +935,7 @@ mod tests {
         assert!(task.bins(Some(2)).starts_with("NKEF bins count=0 "));
 
         // A position 3 s old at the report is not where the UE reported from.
-        let (mut task, ago) = task_running_for_20_s();
+        let (mut task, ago, _mode) = task_running_for_20_s();
         for (event, s) in [
             (heartbeat(70.0), 9),
             (a3(), 6),
@@ -950,7 +954,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_without_a_release_is_given_up() {
-        let (mut task, ago) = task_running_for_20_s();
+        let (mut task, ago, _mode) = task_running_for_20_s();
         task.handle_saw(1, TO_EAST, ago(12));
         task.handle_saw(1, Event::HandoverCommand, ago(9));
         task.follow_mode();
@@ -974,8 +978,8 @@ mod tests {
                 RELEASED,
             ]
         };
-        let (mut task, ago) = task_running_for_20_s();
-        crate::nkef::live::KNOWLEDGE_MODE_IN_TEST.set(Some("legacy"));
+        let (mut task, ago, mode) = task_running_for_20_s();
+        mode.switch("legacy");
         task.follow_mode();
         for event in all() {
             task.handle_saw(1, event, ago(3));
@@ -990,7 +994,7 @@ mod tests {
         // The bins are a measurement, not the rule.
         assert!(task.bins(None).contains(" count=1 "));
 
-        let (mut task, ago) = task_running_for_20_s();
+        let (mut task, ago, _mode) = task_running_for_20_s();
         task.boundary_off = Some("d442s triggers handovers".to_string());
         for event in all() {
             task.handle_saw(1, event, ago(3));

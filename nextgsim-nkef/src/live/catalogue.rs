@@ -20,6 +20,9 @@
 //!   location (TS 23.502 §4.15.7): the load and the changes, as levels per area.
 //! - **A consumer's name is its own claim.** Nothing authenticates it here.
 //! - **The budget is a hard cap** on the whole answer, header included.
+//! - **An answer says when something may be missing.** Its first line has
+//!   `tees_dropped=<n>` once a message to NKEF was lost, unless the source is the
+//!   NRF's.
 //! - **A retrieval reads what is stored.** It asks no network function anything.
 //! - **Usage is counters.** This is not charging.
 
@@ -112,6 +115,12 @@ impl Source {
         }
     }
 
+    /// Whether the gNB's own tasks tell NKEF what it holds, or a part of it. They
+    /// do not wait, so a message of theirs may be lost. The NRF's answers wait.
+    fn told_by_the_gnb(self) -> bool {
+        !matches!(self, Self::NrfProfiles)
+    }
+
     /// Whether a third party may be granted it.
     fn may_be_external(self) -> bool {
         matches!(self, Self::RanLoad | Self::NetworkChanges)
@@ -184,6 +193,8 @@ pub struct Knowledge<'a> {
     pub route: &'a RouteStore,
     /// Set when boundaries are not derived on this gNB: why.
     pub boundary_off: Option<&'a str>,
+    /// Messages to NKEF that were lost, so that what it holds may lack something.
+    pub tees_dropped: u64,
 }
 
 /// The answer to one retrieval.
@@ -369,9 +380,13 @@ impl Catalogue {
             return Err(Denied::Restriction);
         }
         let (lines, _) = content(source, grant.class, from, now_ms);
+        let lost = match from.tees_dropped {
+            n if n > 0 && source.told_by_the_gnb() => format!(" tees_dropped={n}"),
+            _ => String::new(),
+        };
         let header = |entries: usize| {
             format!(
-                "NKEF retrieval consumer={consumer} source={} entries={entries}",
+                "NKEF retrieval consumer={consumer} source={} entries={entries}{lost}",
                 source.as_str()
             )
         };
