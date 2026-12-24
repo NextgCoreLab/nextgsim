@@ -1185,6 +1185,22 @@ impl RlcEntity {
         let polled = pdu.p;
         trace!(si = ?pdu.si, sn, poll = polled, "RLC AM receive data PDU");
 
+        // TS 38.322 §5.2.3.2.2: a PDU outside the receiving window, or of an SDU
+        // already received, is discarded. §5.3.4: a poll in it still triggers a
+        // STATUS report, or the sender would ask forever.
+        let outside = self.am_sn_distance(self.am_rx_next, sn) >= self.sn_size.am_window_size();
+        if outside || self.am_received.contains(&sn) {
+            self.am_status_triggered |= polled;
+            return Err(if outside {
+                RlcError::SnOutsideWindow { sn }
+            } else {
+                RlcError::DuplicateSegment {
+                    sn,
+                    so: pdu.so.unwrap_or(0),
+                }
+            });
+        }
+
         let complete = if pdu.si == SegmentationInfo::FullSdu {
             self.rx_ready.push_back(pdu.data);
             self.rx_reassembly.remove(&sn);
@@ -1290,13 +1306,17 @@ impl RlcEntity {
     fn am_update_reassembly_timer(&mut self) {
         let modulus = self.sn_size.modulus();
         if self.t_reassembly_deadline.is_some() {
-            // Stop when what the timer was waiting past has been reached.
+            // Stop when what the timer was waiting past has been reached, or when
+            // RX_Next has gone beyond it: the trigger is then outside the
+            // receiving window (and not at its upper edge).
             let trigger_reached = self.am_rx_next_status_trigger % modulus
                 == self.am_rx_next % modulus
                 || (self.am_sn_distance(self.am_rx_next, self.am_rx_next_status_trigger) == 1
                     && !self
                         .rx_reassembly
-                        .contains_key(&(self.am_rx_next % modulus)));
+                        .contains_key(&(self.am_rx_next % modulus)))
+                || self.am_sn_distance(self.am_rx_next, self.am_rx_next_status_trigger)
+                    > self.sn_size.am_window_size();
             if trigger_reached {
                 self.t_reassembly_deadline = None;
             }
@@ -3101,6 +3121,110 @@ mod tests {
             drain_919(&mut tx).iter().map(|p| p.sn).collect::<Vec<_>>(),
             [0, 1]
         );
+    }
+
+    /// A 12-bit-SN AMD PDU.
+    fn amd_918(sn: u32, si: SegmentationInfo, so: Option<u16>, p: bool) -> Vec<u8> {
+        RlcAmPdu {
+            dc: true,
+            p,
+            si,
+            sn,
+            so,
+            data: vec![sn as u8; 4],
+        }
+        .encode_sn12()
+    }
+
+    /// #918, TS 38.322 §5.2.3.2.2: an SDU that comes twice is delivered once,
+    /// below `RX_Next` and above it, and the poll in the copy is answered.
+    #[test]
+    fn a_repeated_sdu_is_delivered_once_918() {
+        let (_tx, mut rx) = am_pair();
+        // SN 0 moves RX_Next to 1; SN 2 is held above the gap at 1.
+        for sn in [0, 2] {
+            let pdu = amd_918(sn, SegmentationInfo::FullSdu, None, false);
+            rx.receive_pdu_checked(&pdu).unwrap();
+            assert_eq!(rx.poll_reassembled(), Some(vec![sn as u8; 4]));
+
+            let copy = amd_918(sn, SegmentationInfo::FullSdu, None, true);
+            assert!(rx.receive_pdu_checked(&copy).is_err(), "SN {sn} again");
+            assert_eq!(
+                rx.poll_reassembled(),
+                None,
+                "SN {sn} is not delivered twice"
+            );
+            assert!(rx.build_status_pdu().is_some(), "the poll is answered");
+        }
+    }
+
+    /// #918: a segment of an SDU already delivered leaves nothing in the
+    /// reassembly buffer, where it could never complete.
+    #[test]
+    fn a_repeated_segment_of_a_delivered_sdu_is_not_buffered_918() {
+        let (_tx, mut rx) = am_pair();
+        for sn in [0, 2] {
+            let first = amd_918(sn, SegmentationInfo::FirstSegment, None, false);
+            let last = amd_918(sn, SegmentationInfo::LastSegment, Some(4), false);
+            rx.receive_pdu_checked(&first).unwrap();
+            rx.receive_pdu_checked(&last).unwrap();
+            assert_eq!(rx.poll_reassembled(), Some(vec![sn as u8; 8]));
+            assert!(rx.receive_pdu_checked(&first).is_err());
+            assert_eq!(rx.reassembly_buffer_len(), 0, "SN {sn}");
+        }
+    }
+
+    /// #918: the same after the SN wrap, where the copy has the SN of an SDU of
+    /// the round before too.
+    #[test]
+    fn a_repeated_sdu_is_delivered_once_after_the_sn_wrap_918() {
+        let (mut tx, mut rx) = am_pair();
+        let count = SnSize::Sn12.modulus() + 3;
+        assert_eq!(
+            run_am_917(&mut tx, &mut rx, count, &[]).len(),
+            count as usize
+        );
+        assert_eq!(rx.am_rx_next(), 3);
+        for sn in [2, 1, 4095] {
+            let copy = amd_918(sn, SegmentationInfo::FullSdu, None, false);
+            assert!(rx.receive_pdu_checked(&copy).is_err(), "SN {sn} again");
+        }
+        assert_eq!(rx.poll_reassembled(), None);
+    }
+
+    /// #918: the receiving window is `RX_Next <= SN < RX_Next + AM_Window_Size`.
+    #[test]
+    fn an_sn_outside_the_receiving_window_is_discarded_918() {
+        let (_tx, mut rx) = am_pair();
+        let window = SnSize::Sn12.am_window_size();
+        let beyond = amd_918(window, SegmentationInfo::FullSdu, None, true);
+        assert!(matches!(
+            rx.receive_pdu_checked(&beyond),
+            Err(RlcError::SnOutsideWindow { sn }) if sn == window
+        ));
+        assert_eq!(rx.poll_reassembled(), None);
+        assert!(rx.status_report_pending(), "the poll is answered");
+
+        let highest = amd_918(window - 1, SegmentationInfo::FullSdu, None, false);
+        rx.receive_pdu_checked(&highest).unwrap();
+        assert!(rx.poll_reassembled().is_some());
+    }
+
+    /// #918, TS 38.322 §5.2.3.2.3: `t-Reassembly` stops when `RX_Next` goes past
+    /// the SN it waited for. Left running, its expiry put `RX_Highest_Status`
+    /// behind `RX_Next`, and the report NACKed nearly the whole SN space.
+    #[test]
+    fn t_reassembly_stops_when_rx_next_passes_its_trigger_918() {
+        let (_tx, mut rx) = am_pair();
+        // SN 0 is late: the timer starts at SN 1 with 2 as its trigger.
+        for sn in [1, 2, 3, 0] {
+            rx.receive_pdu(&amd_918(sn, SegmentationInfo::FullSdu, None, sn == 0));
+        }
+        assert_eq!(rx.am_rx_next(), 4);
+        assert!(!rx.t_reassembly_running(), "nothing is missing");
+        rx.poll_timers(Instant::now());
+        let status = RlcStatusPdu::decode_sn12(&rx.build_status_pdu().unwrap()).unwrap();
+        assert_eq!((status.ack_sn, status.nacks.len()), (4, 0));
     }
 
     #[test]
