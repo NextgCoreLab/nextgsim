@@ -12,6 +12,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- `raw-bearer` feature of `nextgsim-sbi-client` (#485, off by default):
+  `SbiClient::request_with_raw_bearer` sends a request with a caller-supplied bearer token, for a
+  demo's negative arm that shows a NF refusing a token the NRF did not issue. Each use is one WARN
+  line without the token. `scripts/check_raw_bearer.sh` fails CI when a release build, the default
+  build or any crate feature outside its list enables it.
 - Demo D443A on the gNB (#795, feature `demo-d443a-edge-budget`): with the demo enabled, the new
   `n3_relay` block puts N3 behind an `nr-delay-relay` in the gNB's network namespace, so Act 3's N3
   delay needs no `tc netem`. The gNB binds a loopback address and sends its uplink to the relay; the
@@ -285,10 +290,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   clears it. #745
 
 ### Fixed
+- The gNB's GTP-U Error Indication names its own N3 address (`gtp_advertise_ip`, else `gtp_ip`) as
+  GTP-U Peer Address, as TS 29.281 §7.3.1 asks (#826). It named the UPF, so nextgcore's SMF found no
+  tunnel toward that address and left the session's user plane active.
 - Demo D443B's UE leaves an EAS that stops answering (#472): after two unanswered jobs in a row it
   now forgets what a notification said of that EAS before it selects again. Before, the re-selection
   was re-ranked back to it on its advertised estimate, so an EAS that went away without a DISABLED
   notification kept getting the jobs. Behind `demo-d443b-eas-lifecycle`.
+- The gNB refuses to start with an unspecified `gtp_advertise_ip` (`0.0.0.0` or `::`), as it does
+  for `gtp_ip` (#834). It announced that address to the core, which gave a dead N3 tunnel.
 - **The UE's simulated position travels to the millimetre** (NextgCoreLab/nextgcore#2582). An RLS
   heartbeat carried whole metres, so a moving UE's sensing echoes were up to half a metre off for a
   second at a time, and `sim_truth_log` with them. The heartbeat now ends in three optional

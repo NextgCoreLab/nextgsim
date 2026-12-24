@@ -103,7 +103,7 @@ si_broadcast_period_ms: 80
 | `link_ip` | IP | Yes | - | Local address of the RLS (radio) UDP socket, port 4997 |
 | `ngap_ip` | IP | Yes | - | Local address for N2 |
 | `gtp_ip` | IP | Yes | - | Local address for N3 GTP-U (port 2152) |
-| `gtp_advertise_ip` | IP | No | none | GTP-U address advertised to the core instead of `gtp_ip` (NAT) |
+| `gtp_advertise_ip` | IP | No | none | GTP-U address advertised to the core instead of `gtp_ip` (NAT). It may be of the other IP version than `gtp_ip` (a translator in front of the gNB); `0.0.0.0` and `::` are refused |
 | `ignore_stream_ids` | bool | Yes | - | Ignore SCTP stream-id mismatches |
 | `sctp_backend` | `userspace` \| `kernel` | No | `userspace` | `userspace` is the in-process `sctp-proto` over UDP, which only nextgcore's matching backend speaks. `kernel` is real SCTP (IP protocol 132) via libsctp; it needs a Linux build with `--features kernel-sctp` and fails loudly at run time otherwise. Use it for a real AMF |
 | `test_faults` | bool | No | `false` | Allow the test-fault `nr-cli` commands (`up-setup-fail`). Leave off outside tests: with it on, the CLI can make the gNB fail sessions it could set up |

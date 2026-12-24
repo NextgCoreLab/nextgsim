@@ -989,6 +989,12 @@ impl GnbConfig {
         ((self.nci & 0xFFFFFFFFF) >> shift) as u32
     }
 
+    /// The N3 address this gNB announces to the core over NGAP, and names itself
+    /// by in GTP-U: [`Self::gtp_advertise_ip`], else [`Self::gtp_ip`].
+    pub fn n3_address(&self) -> IpAddr {
+        self.gtp_advertise_ip.unwrap_or(self.gtp_ip)
+    }
+
     /// Why [`Self::paging_grid`] is unusable, if it is (nextgsim#462): an NCI
     /// wider than 36 bits, a gNB ID length outside 22..32, a cell listed twice,
     /// this gNB's own cell, or more than [`PAGING_GRID_MAX_ENTRIES`] entries.
