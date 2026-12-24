@@ -2755,16 +2755,20 @@ mod tests {
     #[tokio::test]
     async fn a_full_rrc_queue_does_not_stop_the_task_and_loses_nothing() {
         const MESSAGES: u16 = crate::queues::OUTBOX_LIMIT as u16 + 30;
-        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, mut gtp_rx, rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), 1);
-        let (ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+        let (mut ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
         for n in 0..MESSAGES {
             ue.send_rrc(n.to_be_bytes().to_vec()).await;
             if n % 16 == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
+        // With so many messages kept, the task leaves the rest in the socket, this
+        // packet included, until RRC has taken some.
+        ue.send_data(&[7; 8]).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(gtp_rx.try_recv().is_err(), "the socket must not be read on");
 
         for n in 0..5u8 {
             let msg = RlsMessage::DownlinkRrc {
@@ -2795,6 +2799,7 @@ mod tests {
         for n in 0..MESSAGES {
             assert_eq!(next_uplink_rrc(&mut rrc_rx).await, n.to_be_bytes());
         }
+        assert_eq!(next_uplink(&mut gtp_rx).await, [7; 8]);
     }
 
     /// Packets PDCP held for reordering and releases at once, more than the GTP
