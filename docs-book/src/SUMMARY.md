@@ -43,6 +43,7 @@
 - [D444A: app adaptation to a network-signalled Session-AMBR](demos/d444a-ambr-adapt.md)
 - [D444C: task-oriented classification vs raw under an emulated AWGN sweep](demos/d444c-task-vs-raw.md)
 - [D445A: network-assisted federated learning over PDU sessions](demos/d445a-fl-t8.md)
+- [D445E: horizontal federated learning among NWDAFs](demos/d445e-nwdaf-hfl.md)
 - [D446A: agent conflict over a booster cell](demos/d446a-agent-conflict.md)
 - [D447A: live-state knowledge exposure](demos/d447a-nkef-live.md)
 
