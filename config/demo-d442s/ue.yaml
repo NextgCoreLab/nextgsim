@@ -127,9 +127,9 @@ sim_route:
     - { x: 85, y: 0, z: 40 }
   speed_mps: 2.5
   start_after_secs: 30
-# The simulated ground truth (#469 S1): one JSON line per heartbeat round. On
-# the d442a-truth volume, which the AF reads (read-only) and feeds to senfd as
-# assistance.
+# The simulated ground truth (#469 S1): one JSON line per heartbeat round
+# (1 s) and one at each change of velocity (#825). On the d442a-truth volume,
+# which the AF reads (read-only) and feeds to senfd as assistance.
 sim_truth_log: /var/lib/nextgsim/d442a/truth.jsonl
 
 # Default PDU sessions to establish after registration

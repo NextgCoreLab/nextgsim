@@ -167,6 +167,22 @@ pub struct RlsHeartbeat {
     /// older UE decodes with zeros. The received level still comes from
     /// `sim_pos` alone.
     pub offset_mm: [i16; 3],
+    /// How the UE is moving (nextgsim#825), from a UE with a simulated route or
+    /// movement. Trailing and optional on the wire: a UE without one sends the
+    /// octets it always did, and an older gNB ignores it.
+    pub motion: Option<Motion>,
+}
+
+/// A UE's motion at the moment of its heartbeat (nextgsim#825).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Motion {
+    /// Velocity per axis, mm/s; zero while the UE stands still.
+    pub velocity_mmps: [i32; 3],
+    /// A motion update: sent between two regular heartbeats because the
+    /// velocity changed. It tells a sensing gNB how the UE moves now; it is
+    /// not answered and is no measurement, so cell search, the received level
+    /// and mobility keep the regular heartbeats' pace.
+    pub update: bool,
 }
 
 /// The most a heartbeat's position is off its whole metre, mm per axis.
@@ -179,6 +195,7 @@ impl RlsHeartbeat {
             sti,
             sim_pos: SimCoord::default(),
             offset_mm: [0; 3],
+            motion: None,
         }
     }
 
@@ -188,6 +205,7 @@ impl RlsHeartbeat {
             sti,
             sim_pos,
             offset_mm: [0; 3],
+            motion: None,
         }
     }
 
@@ -198,7 +216,24 @@ impl RlsHeartbeat {
             sti,
             sim_pos: SimCoord::new(whole[0] as i32, whole[1] as i32, whole[2] as i32),
             offset_mm: std::array::from_fn(|i| ((p[i] - whole[i]) * 1000.0).round() as i16),
+            motion: None,
         }
+    }
+
+    /// This heartbeat with the UE's velocity in m/s, as a motion update or not
+    #[must_use]
+    pub fn with_motion(mut self, velocity_mps: [f64; 3], update: bool) -> Self {
+        self.motion = Some(Motion {
+            velocity_mmps: velocity_mps.map(|v| (v * 1000.0).round() as i32),
+            update,
+        });
+        self
+    }
+
+    /// The UE's velocity in m/s, if the heartbeat carries one
+    pub fn velocity_mps(&self) -> Option<[f64; 3]> {
+        self.motion
+            .map(|m| m.velocity_mmps.map(|v| f64::from(v) / 1000.0))
     }
 
     /// The UE's position in metres, to the millimetre

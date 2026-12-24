@@ -1162,6 +1162,153 @@ impl SimRoute {
     }
 }
 
+/// The least time between two motion updates of a UE (nextgsim#825): however
+/// often its velocity changes, it sends at most ten a second.
+pub const MIN_MOTION_UPDATE_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// When the velocity of a UE changes, and to what (m/s), along `points` from
+/// `start` at `speed_mps`, leaving after `start_after_secs`: at the start, at
+/// each turn and at the stop. A point on the way that changes nothing is left
+/// out. Empty for a UE that never moves.
+fn velocity_changes(
+    start: SimPosition,
+    points: &[SimPosition],
+    speed_mps: f64,
+    start_after_secs: f64,
+) -> Vec<(std::time::Duration, [f64; 3])> {
+    if !speed_mps.is_finite() || speed_mps <= 0.0 {
+        return Vec::new();
+    }
+    let mut changes = Vec::new();
+    let mut velocity = [0.0; 3];
+    let mut at = start_after_secs;
+    let mut change = |at: f64, to: [f64; 3]| {
+        if to.iter().zip(&velocity).any(|(a, b)| (a - b).abs() > 1e-6) {
+            if let Ok(at) = std::time::Duration::try_from_secs_f64(at) {
+                changes.push((at, to));
+            }
+            velocity = to;
+        }
+    };
+    let mut from = start.metres();
+    for to in points.iter().map(|p| p.metres()) {
+        let d: [f64; 3] = std::array::from_fn(|i| to[i] - from[i]);
+        let length = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if length > 0.0 {
+            change(at, d.map(|v| v / length * speed_mps));
+            at += length / speed_mps;
+        }
+        from = to;
+    }
+    change(at, [0.0; 3]);
+    changes
+}
+
+#[cfg(test)]
+mod motion_update_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn at(x: i32, y: i32) -> SimPosition {
+        SimPosition { x, y, z: 0 }
+    }
+
+    fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
+
+    /// Hover 2.5 s, 10 m east with a point on the way, 6 m north, stop, at 2 m/s.
+    fn route() -> UeConfig {
+        UeConfig {
+            sim_position: at(0, 0),
+            sim_route: Some(SimRoute {
+                waypoints: vec![at(4, 0), at(4, 0), at(10, 0), at(10, 6)],
+                speed_mps: 2.0,
+                start_after_secs: 2.5,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_route_changes_velocity_at_the_start_each_turn_and_the_stop() {
+        let c = route();
+        for (t, v) in [
+            (0, [0.0, 0.0, 0.0]),
+            (2_499, [0.0, 0.0, 0.0]),
+            (2_500, [2.0, 0.0, 0.0]),
+            (7_499, [2.0, 0.0, 0.0]),
+            (7_501, [0.0, 2.0, 0.0]),
+            (10_501, [0.0, 0.0, 0.0]),
+        ] {
+            assert_eq!(c.sim_velocity_mps_at(ms(t)), Some(v), "{t} ms");
+        }
+        // Three updates: the point on the straight line is none.
+        let mut due = c.next_motion_update(Duration::ZERO, None);
+        let mut seen = Vec::new();
+        while let Some(d) = due {
+            seen.push(d.as_millis());
+            due = c.next_motion_update(d, Some(d));
+        }
+        assert_eq!(seen, [2_500, 7_500, 10_500]);
+    }
+
+    #[test]
+    fn a_movement_changes_velocity_twice_and_a_still_ue_never() {
+        let mut c = UeConfig {
+            sim_position: at(0, 0),
+            sim_movement: Some(SimMovement {
+                target: at(0, 3),
+                speed_mps: 1.5,
+                start_after_secs: 1.0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(c.next_motion_update(Duration::ZERO, None), Some(ms(1_000)));
+        assert_eq!(c.sim_velocity_mps_at(ms(1_500)), Some([0.0, 1.5, 0.0]));
+        assert_eq!(
+            c.next_motion_update(ms(1_000), Some(ms(1_000))),
+            Some(ms(3_000))
+        );
+        assert_eq!(c.next_motion_update(ms(3_000), Some(ms(3_000))), None);
+        // A movement that goes nowhere stands still; no movement has no velocity.
+        for speed in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            c.sim_movement.as_mut().unwrap().speed_mps = speed;
+            assert_eq!(c.next_motion_update(Duration::ZERO, None), None);
+            assert_eq!(c.sim_velocity_mps_at(ms(9_000)), Some([0.0; 3]));
+        }
+        c.sim_movement = None;
+        assert_eq!(c.sim_velocity_mps_at(ms(9_000)), None);
+        assert_eq!(c.next_motion_update(Duration::ZERO, None), None);
+    }
+
+    /// A route that turns every 10 ms gives at most ten updates a second, and
+    /// the last one still tells the stop.
+    #[test]
+    fn motion_updates_are_at_least_100_ms_apart() {
+        let c = UeConfig {
+            sim_position: at(0, 0),
+            sim_route: Some(SimRoute {
+                waypoints: (1..=1_000).map(|i| at((i + 1) / 2, i / 2)).collect(),
+                speed_mps: 100.0,
+                start_after_secs: 0.05,
+            }),
+            ..Default::default()
+        };
+        let mut sent: Vec<Duration> = Vec::new();
+        let mut due = c.next_motion_update(Duration::ZERO, None);
+        while let Some(d) = due {
+            sent.push(d);
+            due = c.next_motion_update(d, Some(d));
+        }
+        assert!(sent
+            .windows(2)
+            .all(|w| w[1] - w[0] >= MIN_MOTION_UPDATE_GAP));
+        assert!((95..=102).contains(&sent.len()), "{} in 10 s", sent.len());
+        assert_eq!(c.sim_velocity_mps_at(*sent.last().unwrap()), Some([0.0; 3]));
+    }
+}
+
 /// The gNB's `shadowing:` block (nextgsim#467): seeded, spatially consistent
 /// log-normal shadowing added to the RLS received level, applied once where the
 /// gNB computes the heartbeat ack, so the UE's A3 evaluation and the gNB's own
@@ -3592,6 +3739,53 @@ impl UeConfig {
             Some(movement) => movement.position_m_at(self.sim_position, elapsed),
             None => self.sim_position.metres(),
         }
+    }
+
+    /// [`velocity_changes`] of the configured route or movement; `None` with
+    /// neither.
+    fn sim_velocity_changes(&self) -> Option<Vec<(std::time::Duration, [f64; 3])>> {
+        if let Some(route) = &self.sim_route {
+            if route.validate().is_err() {
+                return Some(Vec::new());
+            }
+            return Some(velocity_changes(
+                self.sim_position,
+                &route.waypoints,
+                route.speed_mps,
+                route.start_after_secs,
+            ));
+        }
+        self.sim_movement.map(|m| {
+            velocity_changes(
+                self.sim_position,
+                &[m.target],
+                m.speed_mps,
+                m.start_after_secs.max(0.0),
+            )
+        })
+    }
+
+    /// The UE's simulated velocity `elapsed` after start-up, m/s (nextgsim#825):
+    /// zero before the start and after the stop, `None` for a UE with neither
+    /// `sim_route` nor `sim_movement`.
+    pub fn sim_velocity_mps_at(&self, elapsed: std::time::Duration) -> Option<[f64; 3]> {
+        let changes = self.sim_velocity_changes()?;
+        let last = changes.iter().rev().find(|(at, _)| *at <= elapsed);
+        Some(last.map_or([0.0; 3], |(_, v)| *v))
+    }
+
+    /// When the UE's next motion update is due (nextgsim#825), after start-up:
+    /// at the first change of velocity after `sent`, when it last told the gNBs
+    /// its motion, and at least [`MIN_MOTION_UPDATE_GAP`] after its last update.
+    /// `None` once the velocity changes no more.
+    pub fn next_motion_update(
+        &self,
+        sent: std::time::Duration,
+        last_update: Option<std::time::Duration>,
+    ) -> Option<std::time::Duration> {
+        let changes = self.sim_velocity_changes()?;
+        let (at, _) = changes.iter().find(|(at, _)| *at > sent)?;
+        Some(last_update.map_or(*at, |u| (*at).max(u + MIN_MOTION_UPDATE_GAP)))
     }
 
     /// Whether the configured route or movement has left `sim_position` by

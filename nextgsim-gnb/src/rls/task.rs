@@ -695,6 +695,16 @@ impl RlsTask {
             }
             return;
         }
+        if heartbeat.motion.is_some_and(|m| m.update) {
+            // The UE took off, turned or stopped between two heartbeats
+            // (nextgsim#825). Only sensing takes it: no answer and no
+            // measurement, so mobility keeps the heartbeats' pace.
+            #[cfg(feature = "demo-d442a-senf-tracking")]
+            if self.cell_tracker.hears_update(sti, source, heartbeat) {
+                self.offer_echo(sti, heartbeat);
+            }
+            return;
+        }
         let (ack, events) = self.cell_tracker.process_heartbeat(sti, source, heartbeat);
 
         // Process tracker events
@@ -738,7 +748,7 @@ impl RlsTask {
         if let Some(ack) = ack {
             // Demo D442A (#469): where and when, not who.
             #[cfg(feature = "demo-d442a-senf-tracking")]
-            self.offer_echo(sti, heartbeat.position_m());
+            self.offer_echo(sti, heartbeat);
             self.forward_measurement_to_nwdaf(sti, &ack, heartbeat)
                 .await;
             self.send_heartbeat_ack(source, &ack).await;
@@ -746,9 +756,9 @@ impl RlsTask {
     }
 
     /// Demo D442A (nextgsim#469 S2b): while the demo is active, give the ISAC
-    /// task an Echo of the position `position_m` an acknowledged heartbeat
-    /// carried, for the SEN2 scene. It is built from the position and the
-    /// clock alone, so it carries no STI, UE id or address, and it is offered
+    /// task an Echo of the position and velocity a heartbeat carried, for the
+    /// SEN2 scene: each acknowledged one, and each motion update heard. It is
+    /// built from the motion and the clock alone, so it carries no STI, UE id or address, and it is offered
     /// with `try_send`: a full ISAC queue drops it (counted, DEBUG) and the
     /// RLS loop never waits on sensing.
     ///
@@ -757,7 +767,7 @@ impl RlsTask {
     /// a consenting UE. The id stays in the gNB: nothing the SEN2 client sends
     /// is built from it.
     #[cfg(feature = "demo-d442a-senf-tracking")]
-    fn offer_echo(&mut self, sti: u64, position_m: [f64; 3]) {
+    fn offer_echo(&mut self, sti: u64, heartbeat: &nextgsim_rls::RlsHeartbeat) {
         if !crate::demo::d442a_active_in(self.d442a_demo) {
             return;
         }
@@ -766,7 +776,8 @@ impl RlsTask {
         };
         let msg = crate::tasks::IsacMessage::Echo {
             t_ms: crate::sene::unix_ms(),
-            sim_pos: position_m.into(),
+            sim_pos: heartbeat.position_m().into(),
+            velocity: heartbeat.velocity_mps().map(Into::into),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             ue_id: if crate::demo::d442s_active_in(self.d442a_demo) {
                 self.sti_to_ue_id.get(&sti).copied()
@@ -2450,6 +2461,7 @@ mod tests {
             sti: 0xFEED,
             sim_pos: SimCoord::new(30, 40, 0),
             offset_mm: [0; 3],
+            motion: None,
         }));
         let measured = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -2476,6 +2488,7 @@ mod tests {
             sti,
             sim_pos: SimCoord::new(30, 40, 0),
             offset_mm: [0; 3],
+            motion: None,
         };
         let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
         task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
@@ -2522,9 +2535,11 @@ mod tests {
             Ok(TaskMessage::Message(IsacMessage::Echo {
                 t_ms,
                 sim_pos,
+                velocity,
                 #[cfg(feature = "demo-d442s-sense-to-connect")]
                 ue_id,
             })) => {
+                assert_eq!(velocity, None, "the heartbeat carried none");
                 assert_eq!(sim_pos, (30.25, -40.0, 24.9), "to the millimetre");
                 assert!((before..=after).contains(&t_ms), "{t_ms}");
                 #[cfg(feature = "demo-d442s-sense-to-connect")]
@@ -2536,6 +2551,66 @@ mod tests {
 
         task.off_air = true;
         task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
+        assert!(sixg.isac_rx.try_recv().is_err(), "off the air: no Echo");
+    }
+
+    /// nextgsim#825: a motion update gives sensing one Echo with the velocity,
+    /// and nothing else: no answer to the UE, no measurement to the NWDAF, and
+    /// no Echo from a UE the cell does not track or while off the air.
+    #[cfg(feature = "demo-d442a-senf-tracking")]
+    #[tokio::test]
+    async fn a_motion_update_only_echoes() {
+        use crate::tasks::IsacMessage;
+        let (mut task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut sixg = task_base.init_6g_tasks(32);
+        let mut task = RlsTask::new(task_base);
+        task.d442a_demo = Some(crate::demo::d442a_test_runtime(true, "honest"));
+        let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        task.socket = Some(Arc::new(gnb));
+        let ue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let src = ue.local_addr().unwrap();
+        let hb = |update| {
+            nextgsim_rls::RlsHeartbeat::with_position_m(0xA1, [30.0, -40.0, 25.0])
+                .with_motion([2.5, 0.0, -0.5], update)
+        };
+
+        task.handle_heartbeat(0xA1, src, &hb(true)).await;
+        assert!(task.ue_addresses.is_empty(), "an update detects no UE");
+        assert!(sixg.isac_rx.try_recv().is_err(), "not a tracked UE");
+
+        for update in [false, true] {
+            task.handle_heartbeat(0xA1, src, &hb(update)).await;
+            match sixg.isac_rx.try_recv() {
+                Ok(TaskMessage::Message(IsacMessage::Echo {
+                    sim_pos, velocity, ..
+                })) => {
+                    assert_eq!(sim_pos, (30.0, -40.0, 25.0));
+                    assert_eq!(velocity, Some((2.5, 0.0, -0.5)));
+                }
+                other => panic!("expected one Echo, got {other:?}"),
+            }
+            assert!(sixg.isac_rx.try_recv().is_err(), "one Echo each");
+        }
+        let mut measured = 0;
+        while sixg.nwdaf_rx.try_recv().is_ok() {
+            measured += 1;
+        }
+        assert_eq!(measured, 1, "the heartbeat alone is a measurement");
+        let mut buf = [0u8; 256];
+        let wait = Duration::from_millis(200);
+        assert!(tokio::time::timeout(wait, ue.recv_from(&mut buf))
+            .await
+            .is_ok());
+        assert!(
+            tokio::time::timeout(wait, ue.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "the heartbeat alone is answered"
+        );
+
+        task.off_air = true;
+        task.handle_heartbeat(0xA1, src, &hb(true)).await;
         assert!(sixg.isac_rx.try_recv().is_err(), "off the air: no Echo");
     }
 
@@ -2556,6 +2631,7 @@ mod tests {
                 sti,
                 sim_pos: SimCoord::new(30, -40, 25),
                 offset_mm: [0; 3],
+                motion: None,
             };
             task.handle_heartbeat(sti, src, &hb).await;
             let want = task.sti_to_ue_id.get(&sti).copied();
@@ -2583,6 +2659,7 @@ mod tests {
             sti: 0xA1,
             sim_pos: SimCoord::new(1, 2, 3),
             offset_mm: [0; 3],
+            motion: None,
         };
         let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
         for _ in 0..3 {
@@ -2610,6 +2687,7 @@ mod tests {
             sti: 0xDEAD_BEEF,
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
+            motion: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -2869,6 +2947,7 @@ mod tests {
             sti: 0x0BAD_CAFE,
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
+            motion: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -2931,6 +3010,7 @@ mod tests {
             sti: 0x0BAD_F00D,
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
+            motion: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -3101,6 +3181,7 @@ mod tests {
             sti: 0x0C0F_FEE0,
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
+            motion: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -3166,6 +3247,7 @@ mod tests {
             sti: 0x0C0F_FEE0,
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
+            motion: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 

@@ -78,7 +78,7 @@ pub mod transport;
 pub use channel::{ChannelModel, DistanceModel, FreeSpaceModel, ShadowedModel, Shadowing};
 pub use codec::{decode, encode, RlsCodecError};
 pub use protocol::{
-    MessageType, PduInfo, PduType, RlfCause, RlsHeartbeat, RlsHeartbeatAck, RlsMessage,
+    MessageType, Motion, PduInfo, PduType, RlfCause, RlsHeartbeat, RlsHeartbeatAck, RlsMessage,
     RlsPduTransmission, RlsPduTransmissionAck, SimCoord,
 };
 

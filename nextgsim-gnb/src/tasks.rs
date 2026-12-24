@@ -1464,6 +1464,9 @@ pub enum IsacMessage {
         t_ms: u64,
         /// The UE's simulated position (m).
         sim_pos: (f64, f64, f64),
+        /// The UE's simulated velocity (m/s), if its heartbeat carried one
+        /// (nextgsim#825).
+        velocity: Option<(f64, f64, f64)>,
         /// Demo D442S (nextgsim#451): the gNB-internal id of the UE heard, set
         /// only while D442S is active, so the scene can link a detection to a
         /// consenting UE. Never leaves the gNB.

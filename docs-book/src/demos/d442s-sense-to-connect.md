@@ -104,7 +104,7 @@ OpenShift, 2026-12-23. Images from nextgcore main `12ba1fa4` and nextgsim main `
 | no-hints | p1 | Passed. No HINT on the wire; A3 handed the UE over |
 | runtime switch (`observe`) | p1 | Passed |
 | truth-offset | p1 | Passed. The HINT said `validation=FAIL` and gnb-west refused it |
-| consent-off | p1 | **Failed**: the drone got two objectIds. The gNB's detections lagged the take-off by up to a second and then jumped, and the tracker started a new track. The consent checks themselves passed. Every arm has the jump, so any of them can fail this way |
+| consent-off | p1 | **Failed**: the drone got two objectIds. The gNB's detections lagged the take-off by up to a second and then jumped, and the tracker started a new track. The consent checks themselves passed. Every arm has the jump, so any of them can fail this way. nextgsim#825 removes the jump; these runs were made before it |
 
 Each arm ran once. An earlier senf-restart run on p1 failed, because positions were rounded to a metre before the validation (nextgcore#2582); the run above is with the fix.
 
@@ -114,6 +114,7 @@ Each arm ran once. An earlier senf-restart run on p1 failed, because positions w
 
 - **Non-normative.** The use case is TR 22.870 §7.20, a 6G study. The TR's example is beam management: the network delivers sensing results to the serving base station "to optimise the beam management procedure and other procedures". Triggering a handover is this project's application of "other procedures". TS 23.137 V20.0.0 exposes sensing results to AFs only; it has no hint to a gNB, and it leaves SEN2 undefined.
 - **The detection-to-UE link is exact by construction.** The simulator makes each detection from a UE's own heartbeat position, so the gNB knows which UE caused it. A real gNB would have to associate a radar detection with a UE, and could get it wrong.
+- **The motion between heartbeats is the UE's own.** This is a property of the simulator, not of radar. The gNB moves the drone on from its last heartbeat at the velocity the UE states, and the reported Doppler comes from that velocity too; the UE sends an extra heartbeat when its velocity changes (nextgsim#825). The gNB does not estimate the motion, so a take-off or a turn reaches senfd without the lag a real sensing gNB would have. [D442A](d442a-senf-tracking.md#honesty-labels-and-limitations) has the details.
 - **Consent is a local stand-in.** TR 22.870 §7.20.5 quotes TS 22.137: linking a sensing result to a subscriber identity needs user consent. Here that is a gNB setting (`sen2.link_consent.default`, off unless set; the demo's configs set it on) and `isac-consent`. TS 33.501 Annex V's consent, kept with the subscription in the core, is not used.
 - **Truth is simulator ground truth.** The verdict needs an AF that knows where the drone is. Without it the verdict stays UNKNOWN and the gNB never acts.
 - **One clock.** The window compares amfd's log time with the UE's truth, so all pods of the run sit on one node.

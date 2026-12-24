@@ -5,7 +5,7 @@
 
 Inputs:
   truth.jsonl  the UE's sim_truth_log (#469): {"t_ms": <Unix-epoch ms>, "x", "y", "z"},
-               one line per heartbeat round.
+               one line per heartbeat round, and one per change of velocity (#825).
   *.tlog       `docker compose logs -t --no-color <service>`: each line carries
                docker's receive time (RFC 3339, UTC) after the `<service> | ` prefix.
 

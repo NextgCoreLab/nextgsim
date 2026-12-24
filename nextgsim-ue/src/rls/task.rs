@@ -1045,11 +1045,14 @@ impl RlsTask {
         // level from it, so a moving UE's measurements change and a handover can
         // be driven. Carried in every heartbeat.
         // #462: or along `sim_route`, a route through waypoints.
-        let pos = self.motion_position(self.started_at.elapsed());
+        let elapsed = self.started_at.elapsed();
+        let pos = self.motion_position(elapsed);
         // Between waypoints it goes out to the millimetre: rounded to whole
         // metres it gave every sensing report of a second the same error, which
         // a tracker cannot tell from motion (nextgcore#2582).
         self.cell_search.set_position_m(pos);
+        self.cell_search
+            .set_velocity_mps(self.task_base.config.sim_velocity_mps_at(elapsed));
         // nextgsim#469: the truth a sensing demo scores against, once per
         // round, whatever the number of cells this round reaches.
         if let Some(log) = self.truth_log.as_mut() {
@@ -1059,6 +1062,30 @@ impl RlsTask {
             self.send_rls_message(addr, &RlsProtocolMessage::Heartbeat(heartbeat))
                 .await;
         }
+    }
+
+    /// Tell the gNBs that the UE's velocity changed (nextgsim#825): it took off,
+    /// turned or stopped. Without this a sensing gNB moves the UE on at its old
+    /// velocity until the next heartbeat, up to a second, and then corrects
+    /// metres in one step. Returns when it was sent, after start-up.
+    ///
+    /// The truth log gets the same line, so the truth between two lines is a
+    /// straight one.
+    async fn send_motion_update(&mut self) -> Duration {
+        let elapsed = self.started_at.elapsed();
+        let cfg = &self.task_base.config;
+        let pos = cfg.sim_position_m_at(elapsed);
+        self.cell_search.set_position_m(pos);
+        self.cell_search
+            .set_velocity_mps(cfg.sim_velocity_mps_at(elapsed));
+        if let Some(log) = self.truth_log.as_mut() {
+            log.record(crate::sim_truth::unix_ms(std::time::SystemTime::now()), pos);
+        }
+        for (addr, update) in self.cell_search.create_motion_updates() {
+            self.send_rls_message(addr, &RlsProtocolMessage::Heartbeat(update))
+                .await;
+        }
+        elapsed
     }
 
     /// The UE's simulated position `elapsed` after start-up (#324, #462), and the
@@ -1834,8 +1861,17 @@ impl Task for RlsTask {
         // heartbeat timer above deliberately keeps its immediate tick: that one
         // starts cell discovery.
         lost_cell_timer.tick().await;
+        // The next motion update (nextgsim#825), after start-up. A change before
+        // now is in the first heartbeat.
+        let mut motion_due = self
+            .task_base
+            .config
+            .next_motion_update(self.started_at.elapsed(), None);
 
         loop {
+            let motion_at = motion_due
+                .and_then(|due| self.started_at.checked_add(due))
+                .map(tokio::time::Instant::from_std);
             tokio::select! {
                 Some(msg) = rx.recv() => {
                     match msg {
@@ -1854,6 +1890,15 @@ impl Task for RlsTask {
                     }
                 }
                 _ = heartbeat_timer.tick() => self.send_heartbeats().await,
+                () = async {
+                    match motion_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let sent = self.send_motion_update().await;
+                    motion_due = self.task_base.config.next_motion_update(sent, Some(sent));
+                }
                 _ = resolve_timer.tick(), if has_hosts => self.start_reresolve(),
                 Some(results) = self.resolve_rx.recv() => self.apply_resolutions(results),
                 _ = lost_cell_timer.tick() => {
@@ -2088,6 +2133,76 @@ mod tests {
             "not rounded to a metre (nextgcore#2582)"
         );
         assert!(task.motion_started);
+    }
+
+    /// nextgsim#825: the running task sends a motion update at the take-off, the
+    /// turn and the stop, between regular heartbeats that keep their second, and
+    /// writes the truth for each. A UE without a motion sends neither.
+    #[tokio::test]
+    async fn the_task_tells_the_gnb_each_change_of_velocity() {
+        use nextgsim_common::config::{SimPosition, SimRoute};
+        let at = |x, y| SimPosition { x, y, z: 0 };
+        for moves in [true, false] {
+            let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "nextgsim-rls-motion-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let config = UeConfig {
+                sim_position: at(0, 0),
+                sim_route: moves.then(|| SimRoute {
+                    waypoints: vec![at(3, 0), at(3, 3)],
+                    speed_mps: 3.0,
+                    start_after_secs: 0.4,
+                }),
+                sim_truth_log: Some(path.display().to_string()),
+                ..test_config()
+            };
+            let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(config, 16);
+            let mut task = RlsTask::from_ue_config(task_base);
+            task.config.gnb_search_list = vec![gnb.local_addr().unwrap()];
+            task.cell_search
+                .set_search_space(vec![gnb.local_addr().unwrap()]);
+            let (tx, rx) = mpsc::channel(4);
+            let run = tokio::spawn(async move { task.run(rx).await });
+
+            let mut regular = Vec::new();
+            let mut updates = Vec::new();
+            let mut buf = [0u8; 256];
+            while regular.len() < 4 {
+                let (n, _) = tokio::time::timeout(Duration::from_secs(10), gnb.recv_from(&mut buf))
+                    .await
+                    .expect("a heartbeat every second")
+                    .unwrap();
+                let Ok(RlsProtocolMessage::Heartbeat(hb)) = codec::decode(&buf[..n]) else {
+                    panic!("a heartbeat");
+                };
+                if hb.motion.is_some_and(|m| m.update) {
+                    updates.push(hb);
+                } else {
+                    regular.push(hb);
+                }
+            }
+            tx.send(TaskMessage::Shutdown).await.unwrap();
+            run.await.unwrap();
+            let truth = std::fs::read_to_string(&path).expect("read");
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(truth.lines().count(), regular.len() + updates.len());
+            if !moves {
+                assert!(updates.is_empty());
+                assert!(regular.iter().all(|hb| hb.motion.is_none()));
+                continue;
+            }
+            let velocities: Vec<_> = updates.iter().map(|u| u.velocity_mps().unwrap()).collect();
+            assert_eq!(
+                velocities,
+                [[3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 0.0]]
+            );
+            assert_eq!(updates[2].position_m(), [3.0, 3.0, 0.0]);
+            assert_eq!(regular[0].velocity_mps(), Some([0.0; 3]), "hovering");
+            assert_eq!(regular[3].velocity_mps(), Some([0.0; 3]), "stopped");
+        }
     }
 
     /// nextgsim#469 S1, off: a config without `sim_truth_log` gives the task

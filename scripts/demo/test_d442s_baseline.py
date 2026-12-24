@@ -153,6 +153,10 @@ class Baseline(unittest.TestCase):
         a = (55.0, 0.0, 0.0)  # d_w 55, d_e 65
         b = (65.0, 0.0, 0.0)  # d_w 65, d_e 55
         self.assertAlmostEqual(s.crossing_ms([(0.0, a), (1000.0, b)]), 500.0)
+        # An extra sample on the way (nextgsim#825) leaves the crossing there.
+        for t in (100.0, 499.0, 500.0, 900.0):
+            extra = (t, (55.0 + t / 100.0, 0.0, 0.0))
+            self.assertAlmostEqual(s.crossing_ms([(0.0, a), extra, (1000.0, b)]), 500.0)
 
     def test_without_the_meas_config_line_there_is_no_condition_time(self):
         tl, fails = self.run_score(ue=ue_log()[:1] + ue_log()[2:])

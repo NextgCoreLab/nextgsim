@@ -10,8 +10,8 @@ use thiserror::Error;
 const C_RNTI_TRAILER_TAG: u8 = 0x01;
 
 use crate::protocol::{
-    version, MessageType, PduType, RlsHeartbeat, RlsHeartbeatAck, RlsMessage, RlsPduTransmission,
-    RlsPduTransmissionAck, SimCoord, MAX_OFFSET_MM,
+    version, MessageType, Motion, PduType, RlsHeartbeat, RlsHeartbeatAck, RlsMessage,
+    RlsPduTransmission, RlsPduTransmissionAck, SimCoord, MAX_OFFSET_MM,
 };
 
 /// Maximum PDU length allowed (16KB)
@@ -94,10 +94,17 @@ pub fn encode_into(msg: &RlsMessage, buf: &mut BytesMut) {
             buf.put_i32(m.sim_pos.x);
             buf.put_i32(m.sim_pos.y);
             buf.put_i32(m.sim_pos.z);
-            if m.offset_mm != [0; 3] {
+            // The motion follows the offset, so with one the offset is always there.
+            if m.offset_mm != [0; 3] || m.motion.is_some() {
                 for mm in m.offset_mm {
                     buf.put_i16(mm);
                 }
+            }
+            if let Some(motion) = m.motion {
+                for v in motion.velocity_mmps {
+                    buf.put_i32(v);
+                }
+                buf.put_u8(u8::from(motion.update));
             }
         }
         RlsMessage::HeartbeatAck(m) => {
@@ -204,6 +211,13 @@ fn decode_heartbeat(sti: u64, mut buf: &[u8]) -> Result<RlsMessage> {
             return Err(RlsCodecError::PositionOffset(bad));
         }
         heartbeat.offset_mm = mm;
+    }
+    // Then, optionally, the velocity and whether this is a motion update.
+    if buf.len() >= 13 {
+        heartbeat.motion = Some(Motion {
+            velocity_mmps: [buf.get_i32(), buf.get_i32(), buf.get_i32()],
+            update: buf.get_u8() != 0,
+        });
     }
 
     Ok(RlsMessage::Heartbeat(heartbeat))
@@ -345,6 +359,31 @@ mod tests {
                 assert_eq!(old.position_m(), [48.0, -15.0, 40.0]);
             }
             other => panic!("not a heartbeat: {other:?}"),
+        }
+    }
+
+    /// The motion trails the position (nextgsim#825): 19 octets more, the offset
+    /// included even when it is zero, and what an older gNB reads is unchanged.
+    #[test]
+    fn a_heartbeat_carries_its_velocity_after_its_position() {
+        for (pos, update) in [
+            ([100.0, -200.0, 300.0], false),
+            ([48.25, -14.5, 40.0], true),
+        ] {
+            let hb = RlsHeartbeat::with_position_m(7, pos).with_motion([2.5, -0.125, 0.0], update);
+            assert_eq!(hb.velocity_mps(), Some([2.5, -0.125, 0.0]));
+            let msg = RlsMessage::Heartbeat(hb.clone());
+            let bytes = encode(&msg);
+            assert_eq!(bytes.len(), 44);
+            assert_eq!(decode(&bytes).unwrap(), msg);
+            // The octets up to the motion: a heartbeat without one.
+            match decode(&bytes[..31]).unwrap() {
+                RlsMessage::Heartbeat(old) => {
+                    assert_eq!(old.position_m(), pos);
+                    assert_eq!(old.motion, None);
+                }
+                other => panic!("not a heartbeat: {other:?}"),
+            }
         }
     }
 

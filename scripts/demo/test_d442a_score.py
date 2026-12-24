@@ -1283,6 +1283,18 @@ class ScoreTest(unittest.TestCase):
         self.assertIsNone(s.truth_at(tr, 4402))
         self.assertIsNone(s.truth_at([], 1000))
 
+    def test_an_extra_sample_at_a_take_off_puts_the_truth_on_the_real_path(self):
+        # nextgsim#825: the UE adds a sample when its velocity changes, here a
+        # 2.5 m/s take-off at 1900, 100 ms before the next heartbeat's sample.
+        heartbeats = [(1000, 0.0, 0.0, 30.0), (2000, 0.25, 0.0, 30.0), (3000, 2.75, 0.0, 30.0)]
+        both = sorted(heartbeats + [(1900, 0.0, 0.0, 30.0)])
+        self.assertEqual(s.truth_at(both, 1500), (0.0, 0.0, 30.0))
+        self.assertEqual(s.truth_at(both, 1900), (0.0, 0.0, 30.0))
+        self.assertAlmostEqual(s.truth_at(both, 1960)[0], 0.15)
+        # Every other time reads as before.
+        for t in (1000, 2000, 2400, 3000):
+            self.assertEqual(s.truth_at(both, t), s.truth_at(heartbeats, t))
+
     # senfd's alignment.rs has the same rows (the_golden_rows_g1_to_g8_2536).
     GOLDEN = {
         # row: (theta, truth, err_h, err_v, q, acc_h, acc_v, cov95); the
