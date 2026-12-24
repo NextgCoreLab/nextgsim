@@ -606,7 +606,7 @@ impl RlsTask {
             return;
         };
         // Cell load (issue #18): this path carries the RLC STATUS PDUs and AM
-        // retransmissions `poll_rlc_timers` and `send_pending_status` produce,
+        // retransmissions `poll_rlc_timers` and `send_pending_am_pdus` produce,
         // which occupy the downlink as much as first transmissions do. First
         // transmissions of user data are counted in `handle_downlink_data`,
         // which sends without coming through here, so nothing is counted twice.
@@ -623,15 +623,20 @@ impl RlsTask {
             .await;
     }
 
-    /// Sends the STATUS report an AM bearer owes its peer, if one is due
-    /// (TS 38.322 §5.3.4). A no-op for a UM bearer, which has no STATUS PDU.
-    async fn send_pending_status(&mut self, ue_id: i32, drb_id: i32) {
-        let status = self
-            .rlc_entities
-            .get_mut(&(ue_id, drb_id))
-            .and_then(RlcEntity::build_status_pdu);
-        if let Some(status) = status {
-            self.send_rlc_pdu(ue_id, drb_id, status).await;
+    /// Sends what an AM bearer has to send after a PDU from its peer: the STATUS
+    /// report it owes, if one is due (TS 38.322 §5.3.4), and, when that PDU was a
+    /// STATUS report, the SDUs it NACKed and the ones it opened the transmitting
+    /// window for (§5.3.2, §5.2.3.1.1, #919). A no-op for a UM bearer, which has
+    /// no STATUS PDU and sends all it has at once.
+    async fn send_pending_am_pdus(&mut self, ue_id: i32, drb_id: i32) {
+        let grant = self.mac_grant_for(ue_id);
+        let Some(rlc) = self.rlc_entities.get_mut(&(ue_id, drb_id)) else {
+            return;
+        };
+        let mut pdus: Vec<Vec<u8>> = rlc.build_status_pdu().into_iter().collect();
+        pdus.extend(std::iter::from_fn(|| rlc.build_pdu(grant)));
+        for pdu in pdus {
+            self.send_rlc_pdu(ue_id, drb_id, pdu).await;
         }
     }
 
@@ -1079,7 +1084,7 @@ impl RlsTask {
         // An AM bearer answers a poll (or a detected gap) with a STATUS report
         // (TS 38.322 §5.3.4); without this the peer's ARQ never learns anything
         // and its t-PollRetransmit fires forever.
-        self.send_pending_status(ue_id, drb_id).await;
+        self.send_pending_am_pdus(ue_id, drb_id).await;
 
         // PDCP receive (issue #33): what RLC reassembled is a PDCP PDU, so it goes
         // through the reordering entity and only in-order SDUs reach GTP-U. Without
@@ -3020,6 +3025,51 @@ mod tests {
 
         let decoded = nextgsim_rlc::RlcStatusPdu::decode_sn12(&status).unwrap();
         assert_eq!(decoded.ack_sn, 1, "the polled SDU is acknowledged");
+    }
+
+    /// #919: a STATUS report that NACKs an SDU is acted on at once, not at the
+    /// next 500 ms tick. The SDUs a full transmitting window held back go out the
+    /// same way when a report opens it.
+    #[tokio::test]
+    async fn a_status_report_is_acted_on_from_the_receive_path_919() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(am_config(), 32);
+        let mut task = RlsTask::new(task_base);
+        task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let ue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        task.ue_addresses.insert(1, ue.local_addr().unwrap());
+
+        for _ in 0..2 {
+            task.handle_downlink_data(1, 5, 5, OctetString::from_slice(&[0x45; 20]))
+                .await;
+        }
+        let nack =
+            nextgsim_rlc::RlcStatusPdu::with_nacks(2, vec![nextgsim_rlc::RlcStatusNack::sdu(0)]);
+        let pdu = RlsPduTransmission {
+            sti: 0,
+            pdu_type: PduType::Data,
+            pdu_id: 0,
+            payload: 5,
+            pdu: Bytes::from(nack.encode_sn12()),
+            c_rnti: None,
+        };
+        task.handle_uplink_data(1, &pdu).await;
+
+        let mut sns = Vec::new();
+        for _ in 0..3 {
+            let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+            let len = tokio::time::timeout(Duration::from_secs(2), ue.recv(&mut buf))
+                .await
+                .expect("two SDUs and one retransmission")
+                .unwrap();
+            buf.truncate(len);
+            let Ok(RlsProtocolMessage::PduTransmission(sent)) = codec::decode(&Bytes::from(buf))
+            else {
+                panic!("not a PDU transmission");
+            };
+            sns.push(nextgsim_rlc::RlcAmPdu::decode_sn12(&sent.pdu).unwrap().sn);
+        }
+        assert_eq!(sns, [0, 1, 0]);
     }
 
     /// The AM loop end to end through the running task, with a PDU dropped on

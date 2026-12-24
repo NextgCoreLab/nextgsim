@@ -223,4 +223,8 @@ asn1-compiler = { git = "https://github.com/NextgCoreLab/asn1-codegen.git", rev 
 # §8.5.1 B: an ABORT or SHUTDOWN COMPLETE with the T bit is routed by remote
 # address and accepted under the peer's tag, so a restarted AMF's ABORT for an
 # old association's packet ends that association at once (nextgsim #411).
-sctp-proto = { git = "https://github.com/NextgCoreLab/nextgcore", rev = "66128cd8c1d31fc3b1eef9eaa34a20cabb3c277d" }
+#
+# 8999e52 (nextgcore #3143 / #3154) reports every end of an association once, with
+# its reason, no longer ends one on an ERROR chunk (RFC 9260 §3.3.10), and checks
+# lengths before reading.
+sctp-proto = { git = "https://github.com/NextgCoreLab/nextgcore", rev = "8999e523db014ae7b8bbdcb181ab4d3473f1afa6" }

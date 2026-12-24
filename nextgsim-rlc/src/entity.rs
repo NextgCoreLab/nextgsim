@@ -55,6 +55,15 @@ pub const DEFAULT_MAX_RETX_THRESHOLD: NonZeroU8 = match NonZeroU8::new(32) {
     None => unreachable!(),
 };
 
+/// The SDUs an AM entity holds behind a full transmitting window; one that
+/// arrives when this many wait is dropped and counted
+/// ([`RlcEntity::am_sdus_dropped`]).
+///
+/// The window fills only when acknowledgements stop, so this bounds the memory a
+/// bearer takes while its peer is silent. It is `AM_Window_Size` of the 12-bit SN
+/// the DRBs use (TS 38.322 §7.2): as much waiting as can be in flight.
+pub const AM_TX_QUEUE_SDUS: usize = 2048;
+
 /// The AM parameters RRC configures for one RLC entity (TS 38.331 `RLC-Config`,
 /// TS 38.322 §7.3 timers and §7.4 configurable parameters).
 ///
@@ -258,7 +267,8 @@ pub struct RlcEntity {
     // ── TX side ──────────────────────────────────────────────────────────────
     /// SDUs waiting to be segmented and sent
     pub tx_buffer: VecDeque<Vec<u8>>,
-    /// Next TX sequence number to assign
+    /// `TX_Next` (TS 38.322 §7.1): the SN the next new SDU gets, always below
+    /// the modulus of the SN size
     pub tx_next: u32,
     /// The SDU currently being segmented (may have bytes already sent)
     tx_current_sdu: Option<Vec<u8>>,
@@ -316,6 +326,8 @@ pub struct RlcEntity {
     /// SNs whose `RETX_COUNT` reached `maxRetxThreshold`, not yet taken by
     /// upper layers ([`RlcEntity::take_max_retx_reached`])
     am_max_retx_reached: VecDeque<u32>,
+    /// SDUs dropped because [`AM_TX_QUEUE_SDUS`] were waiting
+    am_sdus_dropped: u64,
 
     // ── RX side ───────────────────────────────────────────────────────────────
     /// Reassembly state per SN: `BTreeMap<sn, Reassembly>`
@@ -388,6 +400,7 @@ impl RlcEntity {
             am_poll_pending: false,
             am_retx_count: BTreeMap::new(),
             am_max_retx_reached: VecDeque::new(),
+            am_sdus_dropped: 0,
             rx_reassembly: BTreeMap::new(),
             rx_ready: VecDeque::new(),
             rx_next_reassembly: 0,
@@ -403,10 +416,24 @@ impl RlcEntity {
     /// Accept an SDU from PDCP / upper layer.
     ///
     /// In TM mode the SDU is passed through unchanged.
-    /// In UM/AM mode it is queued for segmented transmission.
+    /// In UM/AM mode it is queued for segmented transmission. An AM entity whose
+    /// transmitting window is full holds at most [`AM_TX_QUEUE_SDUS`] and drops
+    /// what comes after.
     pub fn submit_sdu(&mut self, data: Vec<u8>) {
         if data.is_empty() {
             warn!("RLC: empty SDU submitted, dropping");
+            return;
+        }
+        if self.mode == RlcMode::AcknowledgedMode && self.tx_buffer.len() >= AM_TX_QUEUE_SDUS {
+            self.am_sdus_dropped += 1;
+            // At 1, 2, 4, 8, ... so a dead peer does not fill the log.
+            if self.am_sdus_dropped.is_power_of_two() {
+                warn!(
+                    dropped = self.am_sdus_dropped,
+                    unacked = self.am_unacked.len(),
+                    "RLC AM: no acknowledgements and the transmission queue is full, dropping SDU"
+                );
+            }
             return;
         }
         trace!(mode = ?self.mode, len = data.len(), "RLC submit_sdu");
@@ -575,7 +602,12 @@ impl RlcEntity {
         // Advance state
         self.tx_current_offset += payload_len;
         if is_last {
-            self.tx_next += 1;
+            // TS 38.322 §5.2.2.1.1: TX_Next moves after the SEGMENT that ends an
+            // SDU. An SDU sent whole has no SN on the wire, so counting it would
+            // move the sender out of the receiver's window unseen (#920).
+            if si != SegmentationInfo::FullSdu {
+                self.tx_next = (self.tx_next + 1) % self.sn_size.modulus();
+            }
             self.tx_current_sdu = None;
             self.tx_current_offset = 0;
         }
@@ -930,8 +962,9 @@ impl RlcEntity {
             // TS 38.322 §5.3.2: the P field of the new AMD PDU is set per §5.3.3.
             // A retransmission adds no new bytes, so the counters do not move
             // (§5.3.3.2, first paragraph); it carries a poll when it empties the
-            // buffers or a t-PollRetransmit expiry asked for one (§5.3.3.4).
-            let poll = self.am_poll_pending || self.am_buffers_empty();
+            // buffers, when the window is stalled, or when a t-PollRetransmit
+            // expiry asked for one (§5.3.3.4).
+            let poll = self.am_poll_pending || self.am_buffers_empty() || self.am_window_stalled();
             let pdu = RlcAmPdu {
                 dc: true,
                 p: poll,
@@ -952,8 +985,13 @@ impl RlcEntity {
             return Some(encoded);
         }
 
-        // New data
+        // New data. TS 38.322 §5.2.3.1.1: no SN outside the transmitting window is
+        // submitted, so a new SDU waits until TX_Next_Ack moves. The segments of an
+        // SDU already begun have an SN inside it.
         if self.tx_current_sdu.is_none() {
+            if self.am_window_stalled() {
+                return None;
+            }
             let sdu = self.tx_buffer.pop_front()?;
             self.tx_current_sdu = Some(sdu);
             self.tx_current_offset = 0;
@@ -992,11 +1030,13 @@ impl RlcEntity {
         // TS 38.322 §5.3.3.2: every new AMD PDU counts towards pollPDU, and its
         // data bytes towards pollByte. A poll goes in when either threshold is
         // reached, when this PDU empties the transmission and retransmission
-        // buffers, or when a t-PollRetransmit expiry asked for one (§5.3.3.4).
-        // This entity has no transmitting window, so it never stalls.
+        // buffers, when no new SDU can follow it because the window is full, or
+        // when a t-PollRetransmit expiry asked for one (§5.3.3.4).
         self.am_pdu_without_poll = self.am_pdu_without_poll.saturating_add(1);
         self.am_byte_without_poll = self.am_byte_without_poll.saturating_add(payload_len as u64);
         let empties_buffers = is_last && self.tx_buffer.is_empty() && self.am_retx_queue.is_empty();
+        let fills_window = is_last
+            && self.am_sn_distance(self.tx_next_ack, sn) + 1 >= self.sn_size.am_window_size();
         let p = self
             .poll_pdu
             .is_some_and(|n| self.am_pdu_without_poll >= n.get())
@@ -1004,6 +1044,7 @@ impl RlcEntity {
                 .poll_byte
                 .is_some_and(|n| self.am_byte_without_poll >= n.get())
             || empties_buffers
+            || fills_window
             || self.am_poll_pending;
 
         let am_pdu = RlcAmPdu {
@@ -1039,7 +1080,9 @@ impl RlcEntity {
 
         self.tx_current_offset += payload_len;
         if is_last {
-            self.tx_next += 1;
+            // TS 38.322 §7.1: AM state variables are modulo the SN space, so the
+            // SNs `am_unacked` is keyed by are the ones a STATUS PDU names (#917).
+            self.tx_next = (self.tx_next + 1) % self.sn_size.modulus();
             self.tx_current_sdu = None;
             self.tx_current_offset = 0;
         }
@@ -1073,6 +1116,14 @@ impl RlcEntity {
     /// (TS 38.322 §5.3.3.2, §5.3.3.4), PDUs awaiting acknowledgement aside.
     fn am_buffers_empty(&self) -> bool {
         self.tx_current_sdu.is_none() && self.tx_buffer.is_empty() && self.am_retx_queue.is_empty()
+    }
+
+    /// Whether no new SDU can be sent because `TX_Next` is outside the
+    /// transmitting window, `TX_Next_Ack <= SN < TX_Next_Ack + AM_Window_Size`
+    /// (TS 38.322 §5.2.3.1.1).
+    fn am_window_stalled(&self) -> bool {
+        self.tx_current_sdu.is_none()
+            && self.am_sn_distance(self.tx_next_ack, self.tx_next) >= self.sn_size.am_window_size()
     }
 
     /// Considers bytes `[bytes.0, bytes.1)` of `sn` for retransmission
@@ -1138,6 +1189,22 @@ impl RlcEntity {
         let sn = pdu.sn;
         let polled = pdu.p;
         trace!(si = ?pdu.si, sn, poll = polled, "RLC AM receive data PDU");
+
+        // TS 38.322 §5.2.3.2.2: a PDU outside the receiving window, or of an SDU
+        // already received, is discarded. §5.3.4: a poll in it still triggers a
+        // STATUS report, or the sender would ask forever.
+        let outside = self.am_sn_distance(self.am_rx_next, sn) >= self.sn_size.am_window_size();
+        if outside || self.am_received.contains(&sn) {
+            self.am_status_triggered |= polled;
+            return Err(if outside {
+                RlcError::SnOutsideWindow { sn }
+            } else {
+                RlcError::DuplicateSegment {
+                    sn,
+                    so: pdu.so.unwrap_or(0),
+                }
+            });
+        }
 
         let complete = if pdu.si == SegmentationInfo::FullSdu {
             self.rx_ready.push_back(pdu.data);
@@ -1244,13 +1311,17 @@ impl RlcEntity {
     fn am_update_reassembly_timer(&mut self) {
         let modulus = self.sn_size.modulus();
         if self.t_reassembly_deadline.is_some() {
-            // Stop when what the timer was waiting past has been reached.
+            // Stop when what the timer was waiting past has been reached, or when
+            // RX_Next has gone beyond it: the trigger is then outside the
+            // receiving window (and not at its upper edge).
             let trigger_reached = self.am_rx_next_status_trigger % modulus
                 == self.am_rx_next % modulus
                 || (self.am_sn_distance(self.am_rx_next, self.am_rx_next_status_trigger) == 1
                     && !self
                         .rx_reassembly
-                        .contains_key(&(self.am_rx_next % modulus)));
+                        .contains_key(&(self.am_rx_next % modulus)))
+                || self.am_sn_distance(self.am_rx_next, self.am_rx_next_status_trigger)
+                    > self.sn_size.am_window_size();
             if trigger_reached {
                 self.t_reassembly_deadline = None;
             }
@@ -1346,6 +1417,22 @@ impl RlcEntity {
             "RLC AM received STATUS PDU"
         );
 
+        // ACK_SN lies between TX_Next_Ack and one past the highest SN submitted.
+        // One behind that is a report overtaken by a newer one, and says nothing
+        // new; taken modulo the SN space it would acknowledge everything
+        // outstanding, received or not (#919).
+        let submitted_end = self.am_tx_highest_sn.map_or(self.tx_next, |sn| sn + 1);
+        if self.am_sn_distance(self.tx_next_ack, ack_sn)
+            > self.am_sn_distance(self.tx_next_ack, submitted_end)
+        {
+            debug!(
+                ack_sn,
+                tx_next_ack = self.tx_next_ack,
+                "RLC AM: discarding a STATUS PDU whose ACK_SN is not outstanding"
+            );
+            return Err(RlcError::SnOutsideWindow { sn: ack_sn });
+        }
+
         // §6.2.3.10: everything below ACK_SN is acknowledged EXCEPT the NACKed
         // SNs. Clearing them all would drop exactly the PDUs that need resending.
         //
@@ -1373,8 +1460,10 @@ impl RlcEntity {
         }
         let acked: Vec<u32> = self
             .am_unacked
-            .keys()
-            .copied()
+            .iter()
+            // An SDU with segments still to be sent cannot have been received.
+            .filter(|(_, entry)| entry.sent == entry.sdu.len())
+            .map(|(sn, _)| *sn)
             .filter(|sn| {
                 self.am_sn_distance(self.tx_next_ack, *sn)
                     < self.am_sn_distance(self.tx_next_ack, ack_sn)
@@ -1441,15 +1530,16 @@ impl RlcEntity {
             if now >= deadline {
                 self.t_poll_retransmit_deadline = None;
                 expired = true;
-                // §5.3.3.4: with both buffers empty, consider the highest SN
+                // §5.3.3.4: with both buffers empty, or with the window stalled so
+                // that nothing new can carry the poll, consider the highest SN
                 // submitted for retransmission; in every case, include a poll in
                 // the next AMD PDU, which restarts the timer (§5.3.3.2). With
                 // new data queued, that next PDU is new data.
-                if self.am_buffers_empty() {
+                if self.am_buffers_empty() || self.am_window_stalled() {
                     let highest = self
                         .am_tx_highest_sn
                         .filter(|sn| self.am_unacked.contains_key(sn))
-                        .or_else(|| self.am_unacked.keys().next_back().copied());
+                        .or_else(|| self.am_highest_unacked());
                     if let Some(sn) = highest {
                         debug!(sn, "RLC AM: t-PollRetransmit expired, re-offering PDU");
                         self.am_consider_for_retransmission(sn, (0, usize::MAX));
@@ -1481,6 +1571,15 @@ impl RlcEntity {
         expired
     }
 
+    /// The unacknowledged SN furthest from `TX_Next_Ack`. Not the largest key:
+    /// the SNs outstanding can lie on both sides of the wrap.
+    fn am_highest_unacked(&self) -> Option<u32> {
+        self.am_unacked
+            .keys()
+            .copied()
+            .max_by_key(|sn| self.am_sn_distance(self.tx_next_ack, *sn))
+    }
+
     /// `RX_Next` (TS 38.322 §7.1): the SN of the next AM SDU awaited in
     /// sequence.
     pub fn am_rx_next(&self) -> u32 {
@@ -1491,6 +1590,11 @@ impl RlcEntity {
     /// acknowledgement.
     pub fn tx_next_ack(&self) -> u32 {
         self.tx_next_ack
+    }
+
+    /// SDUs dropped because [`AM_TX_QUEUE_SDUS`] were already waiting.
+    pub fn am_sdus_dropped(&self) -> u64 {
+        self.am_sdus_dropped
     }
 
     /// Number of AM PDUs sent and not yet acknowledged.
@@ -2829,6 +2933,330 @@ mod tests {
         um.receive_pdu(&umd(SegmentationInfo::FullSdu, 0, None, &[1, 2]));
         assert!(um.build_status_pdu().is_none());
         assert!(!um.poll_am_timers(Instant::now()));
+    }
+
+    /// Sends SDUs `0..count` (each its own number) from `tx` to `rx`, one at a
+    /// time and with every STATUS report carried back, and loses the first
+    /// transmission of those in `lost`. Returns the numbers delivered, sorted.
+    fn run_am_917(tx: &mut RlcEntity, rx: &mut RlcEntity, count: u32, lost: &[u32]) -> Vec<u32> {
+        let mut delivered = Vec::new();
+        for number in 0..count {
+            tx.submit_sdu(number.to_be_bytes().to_vec());
+            let mut first = lost.contains(&number);
+            // The first round sends the new SDU, the second what was NACKed.
+            for _ in 0..2 {
+                while let Some(pdu) = tx.build_pdu(64) {
+                    if std::mem::take(&mut first) {
+                        continue;
+                    }
+                    rx.receive_pdu(&pdu);
+                }
+                rx.poll_timers(Instant::now());
+                while let Some(status) = rx.build_status_pdu() {
+                    tx.receive_pdu(&status);
+                }
+            }
+            while let Some(sdu) = rx.poll_reassembled() {
+                delivered.push(u32::from_be_bytes(sdu.try_into().unwrap()));
+            }
+        }
+        delivered.sort_unstable();
+        delivered
+    }
+
+    /// #917: an SDU lost just before, at and after the SN wrap is NACKed and
+    /// comes back, for both AM SN sizes. The store was keyed by a number that
+    /// never wrapped, so no NACK matched after the first 4096 SDUs.
+    #[test]
+    fn lost_sdus_around_the_sn_wrap_are_recovered_917() {
+        for sn_size in [SnSize::Sn12, SnSize::Sn18] {
+            let mut tx = RlcEntity::new(RlcMode::AcknowledgedMode, sn_size);
+            let mut rx = RlcEntity::new(RlcMode::AcknowledgedMode, sn_size);
+            rx.set_t_status_prohibit(None);
+            rx.set_t_reassembly(Some(Duration::ZERO));
+            let modulus = sn_size.modulus();
+            let count = modulus + 20;
+
+            let lost = [modulus - 1, modulus, modulus + 7];
+            let delivered = run_am_917(&mut tx, &mut rx, count, &lost);
+
+            assert!(
+                delivered.iter().copied().eq(0..count),
+                "{sn_size:?}: every SDU is delivered once, got {} of {count}",
+                delivered.len()
+            );
+            assert_eq!(tx.unacked_len(), 0, "{sn_size:?}: all acknowledged");
+            assert_eq!(tx.tx_next, 20, "{sn_size:?}: TX_Next wrapped");
+            assert_eq!(tx.tx_next_ack(), 20, "{sn_size:?}: and TX_Next_Ack");
+        }
+    }
+
+    /// Every PDU `tx` has to send now.
+    fn drain_919(tx: &mut RlcEntity) -> Vec<RlcAmPdu> {
+        std::iter::from_fn(|| tx.build_pdu(64))
+            .map(|pdu| RlcAmPdu::decode_sn12(&pdu).unwrap())
+            .collect()
+    }
+
+    /// An AM sender that has sent a full window with `waiting` SDUs behind it.
+    fn stalled_919(waiting: u32) -> RlcEntity {
+        let mut tx = RlcEntity::new(RlcMode::AcknowledgedMode, SnSize::Sn12);
+        tx.set_t_poll_retransmit(Some(Duration::ZERO));
+        let window = SnSize::Sn12.am_window_size();
+        for number in 0..window {
+            tx.submit_sdu(number.to_be_bytes().to_vec());
+            assert_eq!(drain_919(&mut tx).len(), 1, "SN {number} is in the window");
+        }
+        for number in 0..waiting {
+            tx.submit_sdu(number.to_be_bytes().to_vec());
+        }
+        tx
+    }
+
+    /// #919, TS 38.322 §5.2.3.1.1: without acknowledgements exactly
+    /// `AM_Window_Size` SDUs go out, and an acknowledgement of ten opens the
+    /// window for ten.
+    #[test]
+    fn no_sn_outside_the_transmitting_window_is_sent_919() {
+        let window = SnSize::Sn12.am_window_size();
+        let mut tx = stalled_919(100);
+        assert!(tx.build_pdu(64).is_none(), "the window is full");
+        assert_eq!(tx.unacked_len(), window as usize);
+
+        tx.receive_pdu(&RlcStatusPdu::with_nacks(10, vec![]).encode_sn12());
+        let sent = drain_919(&mut tx);
+        assert_eq!(
+            sent.iter().map(|pdu| pdu.sn).collect::<Vec<_>>(),
+            (window..window + 10).collect::<Vec<_>>()
+        );
+        assert_eq!(tx.unacked_len(), window as usize);
+    }
+
+    /// #919, TS 38.322 §5.3.3.2: the PDU that fills the window has a poll even
+    /// with more data waiting, or nothing would ask for the report that opens it.
+    #[test]
+    fn the_pdu_that_fills_the_window_polls_919() {
+        let window = SnSize::Sn12.am_window_size();
+        let mut tx = RlcEntity::new(RlcMode::AcknowledgedMode, SnSize::Sn12);
+        tx.apply_am_config(RlcAmConfig {
+            poll_pdu: None,
+            poll_byte: None,
+            ..RlcAmConfig::default()
+        });
+        // One more than fits, so no PDU empties the buffers.
+        tx.submit_sdu(vec![0; 4]);
+        for _ in 0..window - 1 {
+            tx.submit_sdu(vec![0; 4]);
+            let pdu = RlcAmPdu::decode_sn12(&tx.build_pdu(64).unwrap()).unwrap();
+            assert!(!pdu.p, "SN {} leaves room in the window", pdu.sn);
+        }
+        tx.submit_sdu(vec![0; 4]);
+        let last = drain_919(&mut tx);
+        assert_eq!(last.len(), 1);
+        assert_eq!((last[0].sn, last[0].p), (window - 1, true));
+    }
+
+    /// #919, TS 38.322 §5.3.3.4: with the window full and data waiting, a lost
+    /// report is asked for again, and a NACKed SDU is still resent.
+    #[test]
+    fn a_stalled_sender_polls_again_and_retransmits_919() {
+        let window = SnSize::Sn12.am_window_size();
+        let mut tx = stalled_919(5);
+        assert!(tx.poll_timers(Instant::now()), "t-PollRetransmit expired");
+        let polls = drain_919(&mut tx);
+        assert_eq!(polls.len(), 1);
+        assert_eq!((polls[0].sn, polls[0].p), (window - 1, true));
+
+        // SN 0 is missing, the rest arrived: TX_Next_Ack stays, so only SN 0 goes.
+        let status = RlcStatusPdu::with_nacks(window, vec![RlcStatusNack::sdu(0)]);
+        tx.receive_pdu(&status.encode_sn12());
+        assert_eq!(tx.tx_next_ack(), 0);
+        let resent = drain_919(&mut tx);
+        assert_eq!(resent.iter().map(|pdu| pdu.sn).collect::<Vec<_>>(), [0]);
+        assert!(resent[0].p, "the window is still full");
+    }
+
+    /// #919: what waits behind the window is bounded, and drops are counted.
+    #[test]
+    fn the_queue_behind_the_window_is_bounded_919() {
+        let mut tx = stalled_919(AM_TX_QUEUE_SDUS as u32 + 7);
+        assert_eq!(tx.tx_buffer.len(), AM_TX_QUEUE_SDUS);
+        assert_eq!(tx.am_sdus_dropped(), 7);
+        // The ones kept are the oldest.
+        assert_eq!(tx.tx_buffer.pop_front(), Some(0u32.to_be_bytes().to_vec()));
+    }
+
+    /// #919: a STATUS PDU overtaken by a newer one acknowledges nothing. Its
+    /// ACK_SN is behind `TX_Next_Ack`, which modulo the SN space is far ahead.
+    #[test]
+    fn an_overtaken_status_report_acknowledges_nothing_919() {
+        let (mut tx, _rx) = am_pair();
+        for _ in 0..5 {
+            tx.submit_sdu(vec![1; 8]);
+        }
+        assert_eq!(drain_919(&mut tx).len(), 5);
+        tx.receive_pdu(&RlcStatusPdu::with_nacks(3, vec![]).encode_sn12());
+        assert_eq!(tx.unacked_len(), 2);
+
+        for ack_sn in [1, 6] {
+            let status = RlcStatusPdu::with_nacks(ack_sn, vec![]).encode_sn12();
+            assert!(
+                matches!(
+                    tx.receive_pdu_checked(&status),
+                    Err(RlcError::SnOutsideWindow { sn }) if sn == ack_sn
+                ),
+                "ACK_SN {ack_sn} with 3 and 4 outstanding"
+            );
+            assert_eq!(tx.unacked_len(), 2);
+            assert_eq!(tx.tx_next_ack(), 3);
+        }
+    }
+
+    /// #919: an acknowledgement of an SDU whose last segment has not been sent
+    /// does not move `TX_Next_Ack` past `TX_Next`, which would close the window.
+    #[test]
+    fn a_partly_sent_sdu_cannot_be_acknowledged_919() {
+        let (mut tx, _rx) = am_pair();
+        tx.submit_sdu(vec![1; 100]);
+        tx.build_pdu(60).expect("the first segment");
+        tx.receive_pdu(&RlcStatusPdu::with_nacks(1, vec![]).encode_sn12());
+        assert_eq!((tx.unacked_len(), tx.tx_next_ack()), (1, 0));
+        tx.submit_sdu(vec![2; 10]);
+        assert_eq!(
+            drain_919(&mut tx).iter().map(|p| p.sn).collect::<Vec<_>>(),
+            [0, 1]
+        );
+    }
+
+    /// A 12-bit-SN AMD PDU.
+    fn amd_918(sn: u32, si: SegmentationInfo, so: Option<u16>, p: bool) -> Vec<u8> {
+        RlcAmPdu {
+            dc: true,
+            p,
+            si,
+            sn,
+            so,
+            data: vec![sn as u8; 4],
+        }
+        .encode_sn12()
+    }
+
+    /// #918, TS 38.322 §5.2.3.2.2: an SDU that comes twice is delivered once,
+    /// below `RX_Next` and above it, and the poll in the copy is answered.
+    #[test]
+    fn a_repeated_sdu_is_delivered_once_918() {
+        let (_tx, mut rx) = am_pair();
+        // SN 0 moves RX_Next to 1; SN 2 is held above the gap at 1.
+        for sn in [0, 2] {
+            let pdu = amd_918(sn, SegmentationInfo::FullSdu, None, false);
+            rx.receive_pdu_checked(&pdu).unwrap();
+            assert_eq!(rx.poll_reassembled(), Some(vec![sn as u8; 4]));
+
+            let copy = amd_918(sn, SegmentationInfo::FullSdu, None, true);
+            assert!(rx.receive_pdu_checked(&copy).is_err(), "SN {sn} again");
+            assert_eq!(
+                rx.poll_reassembled(),
+                None,
+                "SN {sn} is not delivered twice"
+            );
+            assert!(rx.build_status_pdu().is_some(), "the poll is answered");
+        }
+    }
+
+    /// #918: a segment of an SDU already delivered leaves nothing in the
+    /// reassembly buffer, where it could never complete.
+    #[test]
+    fn a_repeated_segment_of_a_delivered_sdu_is_not_buffered_918() {
+        let (_tx, mut rx) = am_pair();
+        for sn in [0, 2] {
+            let first = amd_918(sn, SegmentationInfo::FirstSegment, None, false);
+            let last = amd_918(sn, SegmentationInfo::LastSegment, Some(4), false);
+            rx.receive_pdu_checked(&first).unwrap();
+            rx.receive_pdu_checked(&last).unwrap();
+            assert_eq!(rx.poll_reassembled(), Some(vec![sn as u8; 8]));
+            assert!(rx.receive_pdu_checked(&first).is_err());
+            assert_eq!(rx.reassembly_buffer_len(), 0, "SN {sn}");
+        }
+    }
+
+    /// #918: the same after the SN wrap, where the copy has the SN of an SDU of
+    /// the round before too.
+    #[test]
+    fn a_repeated_sdu_is_delivered_once_after_the_sn_wrap_918() {
+        let (mut tx, mut rx) = am_pair();
+        let count = SnSize::Sn12.modulus() + 3;
+        assert_eq!(
+            run_am_917(&mut tx, &mut rx, count, &[]).len(),
+            count as usize
+        );
+        assert_eq!(rx.am_rx_next(), 3);
+        for sn in [2, 1, 4095] {
+            let copy = amd_918(sn, SegmentationInfo::FullSdu, None, false);
+            assert!(rx.receive_pdu_checked(&copy).is_err(), "SN {sn} again");
+        }
+        assert_eq!(rx.poll_reassembled(), None);
+    }
+
+    /// #918: the receiving window is `RX_Next <= SN < RX_Next + AM_Window_Size`.
+    #[test]
+    fn an_sn_outside_the_receiving_window_is_discarded_918() {
+        let (_tx, mut rx) = am_pair();
+        let window = SnSize::Sn12.am_window_size();
+        let beyond = amd_918(window, SegmentationInfo::FullSdu, None, true);
+        assert!(matches!(
+            rx.receive_pdu_checked(&beyond),
+            Err(RlcError::SnOutsideWindow { sn }) if sn == window
+        ));
+        assert_eq!(rx.poll_reassembled(), None);
+        assert!(rx.status_report_pending(), "the poll is answered");
+
+        let highest = amd_918(window - 1, SegmentationInfo::FullSdu, None, false);
+        rx.receive_pdu_checked(&highest).unwrap();
+        assert!(rx.poll_reassembled().is_some());
+    }
+
+    /// #918, TS 38.322 §5.2.3.2.3: `t-Reassembly` stops when `RX_Next` goes past
+    /// the SN it waited for. Left running, its expiry put `RX_Highest_Status`
+    /// behind `RX_Next`, and the report NACKed nearly the whole SN space.
+    #[test]
+    fn t_reassembly_stops_when_rx_next_passes_its_trigger_918() {
+        let (_tx, mut rx) = am_pair();
+        // SN 0 is late: the timer starts at SN 1 with 2 as its trigger.
+        for sn in [1, 2, 3, 0] {
+            rx.receive_pdu(&amd_918(sn, SegmentationInfo::FullSdu, None, sn == 0));
+        }
+        assert_eq!(rx.am_rx_next(), 4);
+        assert!(!rx.t_reassembly_running(), "nothing is missing");
+        rx.poll_timers(Instant::now());
+        let status = RlcStatusPdu::decode_sn12(&rx.build_status_pdu().unwrap()).unwrap();
+        assert_eq!((status.ack_sn, status.nacks.len()), (4, 0));
+    }
+
+    /// #920, TS 38.322 §5.2.2.1.1: SDUs sent whole do not use up SNs, so any
+    /// number of them between two segmented SDUs leaves the second one in the
+    /// receiver's window, and starts no `t-Reassembly`.
+    #[test]
+    fn whole_um_sdus_do_not_advance_tx_next_920() {
+        for (sn_size, between) in [(SnSize::Sn6, 5), (SnSize::Sn6, 48), (SnSize::Sn12, 3000)] {
+            let mut tx = RlcEntity::new(RlcMode::UnacknowledgedMode, sn_size);
+            let mut rx = RlcEntity::new(RlcMode::UnacknowledgedMode, sn_size);
+            let large = vec![0x5A; 100];
+            let small = vec![0xA5; 10];
+
+            let mut sdus = vec![large.clone()];
+            sdus.extend(std::iter::repeat_n(small, between));
+            sdus.push(large);
+            for (index, sdu) in sdus.iter().enumerate() {
+                tx.submit_sdu(sdu.clone());
+                while let Some(pdu) = tx.build_pdu(64) {
+                    rx.receive_pdu_checked(&pdu)
+                        .unwrap_or_else(|e| panic!("{sn_size:?} SDU {index}: {e}"));
+                }
+                assert_eq!(rx.poll_reassembled().as_ref(), Some(sdu));
+                assert!(!rx.t_reassembly_running(), "{sn_size:?} SDU {index}");
+            }
+            assert_eq!(tx.tx_next, 2, "{sn_size:?}: two SDUs were segmented");
+        }
     }
 
     #[test]
