@@ -46,6 +46,7 @@
 - [D445E: horizontal federated learning among NWDAFs](demos/d445e-nwdaf-hfl.md)
 - [D446A: agent conflict over a booster cell](demos/d446a-agent-conflict.md)
 - [D447A: live-state knowledge exposure](demos/d447a-nkef-live.md)
+- [D447F: what changed, what was, and where a UE is handed over](demos/d447f-nkef-knowledge.md)
 
 # Community
 
