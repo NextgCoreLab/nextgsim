@@ -1,0 +1,14 @@
+diff --git a/nextgsim-nkef/src/live/history.rs b/nextgsim-nkef/src/live/history.rs
+index 0e2422d..5121d8b 100644
+--- a/nextgsim-nkef/src/live/history.rs
++++ b/nextgsim-nkef/src/live/history.rs
+@@ -336,7 +336,8 @@ impl History {
+         if !self.is_recording() {
+             return None;
+         }
+-        let (seq, limit) = (self.last_seq + 1, self.limits.per_subject);
++        // REVERT ARM 447f-evict: a subject keeps every change.
++        let (seq, limit) = (self.last_seq + 1, usize::MAX);
+         let entry = self.observe(subject, at);
+         if entry.current.get(key) == Some(&new) {
+             return None;

@@ -1,0 +1,15 @@
+diff --git a/nextgsim-gnb/src/nkef/task.rs b/nextgsim-gnb/src/nkef/task.rs
+index 9d68b67..ef3bdd5 100644
+--- a/nextgsim-gnb/src/nkef/task.rs
++++ b/nextgsim-gnb/src/nkef/task.rs
+@@ -185,6 +185,10 @@ impl NkefTask {
+                 if let Some(why) = self.route.handover_command(ue_id, target_nci, pci, at) {
+                     self.log_not_derived(ue_id, why);
+                 }
++                // REVERT ARM 447f-release-gate: derived at the HANDOVER COMMAND.
++                if let Some(Ok(boundary)) = self.route.released(ue_id, true, true, at) {
++                    nextgsim_demo::demo_log!(info, D447F_KEY, "NKEF {boundary}");
++                }
+             }
+             Event::HandoverCancelled => {
+                 if let Some(why) = self.route.handover_cancelled(ue_id) {

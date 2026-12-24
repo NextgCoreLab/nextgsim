@@ -199,6 +199,10 @@ python3 -I "$here/test_d442s_baseline.py" >"$work/d442s-score.out" 2>&1 \
 python3 -I "$here/test_d442s_score.py" >"$work/d442s-run-score.out" 2>&1 \
     && ok "d442s_score.py: layout d442s-run/1, each arm's healthy run and every planted failure (test_d442s_score.py)" \
     || { cat "$work/d442s-run-score.out" >&2; not_ok "test_d442s_score.py"; }
+# --- d447f (#491): the scorer -------------------------------------------------
+python3 -I "$here/test_d447f_score.py" >"$work/d447f-score.out" 2>&1 \
+    && ok "d447f_score.py: layout d447f-run/1, each arm's healthy run and one planted fault per check (test_d447f_score.py)" \
+    || { cat "$work/d447f-score.out" >&2; not_ok "test_d447f_score.py"; }
 for path in p1 p2; do
     out="$(D442S_DRY_RUN=1 DEMO_ARTEFACTS="$work/d442s" "$here/d442s-check.sh" baseline "$path" 2>&1)" \
         || not_ok "d442s-check.sh baseline $path dry run: $out"
