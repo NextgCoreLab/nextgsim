@@ -5294,8 +5294,6 @@ impl NgapTask {
     /// and continue to serve the UE" (#538). The return is an RRC re-establishment
     /// committed on this gNB, for example after T304 expired at the target.
     fn handle_ue_reestablished(&mut self, ue_id: i32) {
-        #[cfg(feature = "nextgsim-nkef")]
-        self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCancelled);
         if self
             .guard_timers
             .cancel(GuardTimer::HandoverOverall { ue_id })
@@ -5305,6 +5303,8 @@ impl NgapTask {
                  TNGRELOCoverall stopped, the UE is served here"
             );
         }
+        #[cfg(feature = "nextgsim-nkef")]
+        self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCancelled);
     }
 
     /// TNGRELOCoverall expired at the source (TS 38.413 §8.3.3.4, §8.4.1.2; #538):
