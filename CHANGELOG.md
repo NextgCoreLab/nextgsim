@@ -236,6 +236,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - `SbiClient::post_json_within` (#472 P3b): a POST with its own attempt timeout, still sent once.
 
 ### Changed
+- `sctp-proto` comes from nextgcore 8999e523. The gNB's userspace SCTP reports each end of an
+  association once, with its reason, and an ERROR chunk no longer ends one (RFC 9260 §3.3.10). A
+  handshake that the AMF refuses with an ABORT fails at once instead of after the connect timeout,
+  and the gNB's own shutdown ends with the AMF's answer.
 - D442A's scorer follows senfd's new per-epoch rule (nextgcore#2536): the truth is interpolated at
   the report's own time (samples at most 1.2 s apart, never extrapolated), the estimate is no
   longer moved along its velocity, and `cov95` is the reported 95 % ellipsoid without widening.
