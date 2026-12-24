@@ -632,6 +632,12 @@ jobs:
           cargo test -p nextgsim-fl --features revert-hooks
           cargo test -p nextgsim-ue --features demo-d445a-fl-t8
           cargo test -p nextgsim-ue --features revert-hooks --lib fl_participant
+      # Demo d445d-fl-handover (#481): the hold of one round's update and its
+      # release extend D445A's FL client.
+      - name: cargo test (demo-d445d-fl-handover)
+        run: |
+          cargo test -p nextgsim-fl --features demo-d445d-fl-handover --lib d445
+          cargo test -p nextgsim-ue --features demo-d445d-fl-handover --lib d445
       # The T8 listener's churn smoke tests flood loopback, so they are
       # #[ignore]d in the suites above and run here on their own, serially.
       - name: D445A T8 listener churn smoke tests (serial)
@@ -698,6 +704,8 @@ jobs:
           cargo clippy -p nextgsim-fl --features revert-hooks --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features demo-d445a-fl-t8 --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features revert-hooks --all-targets -- -D warnings
+          cargo clippy -p nextgsim-ue --features demo-d445d-fl-handover --all-targets -- -D warnings
+          cargo clippy -p nextgsim-fl --no-deps --features demo-d445d-fl-handover --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443f-compute-upf,demo-d443b-eas-lifecycle --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443a-edge-budget --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443b-eas-lifecycle --all-targets -- -D warnings

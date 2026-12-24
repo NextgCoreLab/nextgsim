@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use nextgsim_common::config::FlClientConfig;
 use nextgsim_demo::demo_log;
-use nextgsim_fl::d445a::client::{run_session, ClientParams, ClientStatus, Trainer};
+use nextgsim_fl::d445a::client::{run_session_with, ClientParams, ClientStatus, Trainer};
 use nextgsim_fl::d445a::KEY;
 use nextgsim_fl::mlp::TrainConfig;
 use tokio::net::{TcpSocket, TcpStream};
@@ -53,6 +53,23 @@ pub fn params(config: &FlClientConfig) -> Result<ClientParams, String> {
     Ok(p)
 }
 
+/// Refuse `fl.hold_submit_round` unless demo D445D (nextgsim#481) is there to
+/// hold and release the update.
+#[cfg(not(feature = "demo-d445d-fl-handover"))]
+fn check_hold(config: &FlClientConfig) -> Result<(), String> {
+    match config.hold_submit_round {
+        None => Ok(()),
+        Some(_) => Err("fl.hold_submit_round needs a demo-d445d-fl-handover build".to_string()),
+    }
+}
+#[cfg(feature = "demo-d445d-fl-handover")]
+use super::d445d::check_hold;
+
+#[cfg(not(feature = "demo-d445d-fl-handover"))]
+async fn before_send(_config: &FlClientConfig, _round: u32) {}
+#[cfg(feature = "demo-d445d-fl-handover")]
+use super::d445d::before_send;
+
 /// Install the client if demo D445A is active and `config` is present, and
 /// connect it unless `autostart` is false. A UE without the demo is unchanged.
 pub fn start(config: Option<&FlClientConfig>) {
@@ -74,6 +91,10 @@ pub fn start(config: Option<&FlClientConfig>) {
             return;
         }
     };
+    if let Err(e) = check_hold(&config) {
+        demo_log!(error, KEY, "fl block refused: {e}; no FL client runs");
+        return;
+    }
     let Ok(mut slot) = CLIENT.lock() else { return };
     if slot.is_some() {
         return; // another UE instance of this process runs the client
@@ -181,11 +202,12 @@ async fn run(shared: Arc<Mutex<Shared>>) {
             config.server,
             trainer.label()
         );
-        let end = run_session(
+        let end = run_session_with(
             stream,
             &trainer,
             idle,
             || nextgsim_demo::active_mode(KEY),
+            |round| before_send(&config, round),
             |u| {
                 demo_log!(
                     info,
@@ -292,6 +314,15 @@ mod tests {
             params(&config("leak_raw: true\n")).is_ok(),
             cfg!(feature = "revert-hooks")
         );
+    }
+
+    /// A hold (demo D445D, nextgsim#481) without that demo is refused, in a build
+    /// without it and in one where it is not enabled.
+    #[test]
+    fn a_hold_without_its_demo_is_refused() {
+        assert!(check_hold(&config("")).is_ok());
+        let e = check_hold(&config("hold_submit_round: 4\n")).unwrap_err();
+        assert!(e.contains("hold_submit_round needs"), "{e}");
     }
 
     /// Without the client installed, `fl-train` / `fl-status` say why; other

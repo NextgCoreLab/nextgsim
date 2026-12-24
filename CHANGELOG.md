@@ -17,6 +17,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   demo's negative arm that shows a NF refusing a token the NRF did not issue. Each use is one WARN
   line without the token. `scripts/check_raw_bearer.sh` fails CI when a release build, the default
   build or any crate feature outside its list enables it.
+- Demo D445D in the UE's FL client (#481, feature `demo-d445d-fl-handover`, modes `handover`,
+  `no-handover` and `rolling`; it needs D445A in `t8-exclusion`). `fl.hold_submit_round` holds the
+  update of one round until `nr-cli <ue> fl-release <round>`, at most `fl.hold_timeout_s` (75 s), so
+  that an N2 handover falls inside the round. Without the demo a hold is refused and the client is
+  unchanged. The overlay follows in nextgcore. Part of #481
 - Demo D443A on the gNB (#795, feature `demo-d443a-edge-budget`): with the demo enabled, the new
   `n3_relay` block puts N3 behind an `nr-delay-relay` in the gNB's network namespace, so Act 3's N3
   delay needs no `tc netem`. The gNB binds a loopback address and sends its uplink to the relay; the

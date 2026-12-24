@@ -3508,9 +3508,20 @@ pub struct FlClientConfig {
     /// append a training row to every update.
     #[serde(default)]
     pub leak_raw: bool,
+    /// Demo D445D (nextgsim#481): keep back the update of this round until
+    /// `nr-cli <ue> fl-release <round>`. Refused unless that demo is enabled.
+    #[serde(default)]
+    pub hold_submit_round: Option<u32>,
+    /// Send a held update after this many seconds without a release. Keep it
+    /// below the AF's `round_deadline_ms`.
+    #[serde(default = "FlClientConfig::default_hold_timeout")]
+    pub hold_timeout_s: u64,
 }
 
 impl FlClientConfig {
+    fn default_hold_timeout() -> u64 {
+        75
+    }
     fn default_seed() -> u64 {
         480
     }

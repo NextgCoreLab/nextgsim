@@ -102,6 +102,8 @@ pub mod synthetic;
 /// callback listener, and the UE FL client. Demo-only, off by default.
 #[cfg(feature = "demo-d445a-fl-t8")]
 pub mod d445a;
+#[cfg(feature = "demo-d445d-fl-handover")]
+pub mod d445d;
 
 // ---------------------------------------------------------------------------
 // Core data structures

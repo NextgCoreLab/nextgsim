@@ -232,11 +232,40 @@ pub async fn run_session<S, M, U>(
     trainer: &Trainer,
     idle: std::time::Duration,
     mode: M,
+    on_update: U,
+) -> SessionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    M: Fn() -> Option<String>,
+    U: FnMut(&LocalUpdate),
+{
+    run_session_with(
+        stream,
+        trainer,
+        idle,
+        mode,
+        |_| std::future::ready(()),
+        on_update,
+    )
+    .await
+}
+
+/// [`run_session`] with a step before each update is written: `before_send` gets
+/// the round, and the update, already computed, waits until it returns. The
+/// connection is not read meanwhile, so a close by the AF shows afterwards.
+pub async fn run_session_with<S, M, B, F, U>(
+    stream: S,
+    trainer: &Trainer,
+    idle: std::time::Duration,
+    mode: M,
+    mut before_send: B,
     mut on_update: U,
 ) -> SessionEnd
 where
     S: AsyncRead + AsyncWrite + Unpin,
     M: Fn() -> Option<String>,
+    B: FnMut(u32) -> F,
+    F: std::future::Future<Output = ()>,
     U: FnMut(&LocalUpdate),
 {
     let (mut rd, mut wr) = tokio::io::split(stream);
@@ -270,6 +299,7 @@ where
             Ok(b) => b,
             Err(e) => return SessionEnd::Failed(format!("encode update: {e}")),
         };
+        before_send(round).await;
         if let Err(e) = wr.write_all(&bytes).await {
             return SessionEnd::Failed(format!("send update: {e}"));
         }

@@ -712,3 +712,7 @@ async fn configs_that_cannot_run_are_refused() {
         .await
         .is_ok());
 }
+
+#[cfg(feature = "demo-d445d-fl-handover")]
+#[path = "server_hold_tests.rs"]
+mod hold;
