@@ -4,15 +4,22 @@ use std::collections::HashMap;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
+use nextgsim_nkef::live::catalogue::{Catalogue, Knowledge};
 use nextgsim_nkef::live::history::{Change, History, Limits, StateAt};
-use nextgsim_nkef::live::route::At;
+use nextgsim_nkef::live::route::{At, NotDerived, RouteStore};
 use nextgsim_nkef::live::{rfc3339_millis, rfc3339_ms, Consumer, FactKind, LiveStore};
 use nextgsim_nkef::{Entity, EntityType, KnowledgeGraph};
 
-use super::cli::{newest_that_fit, Ask};
-use super::live::{knowledge_mode, mode, now_ms, tees_dropped, tees_on};
+use super::cli::{reply, Ask};
+use super::live::{
+    boundary_off, catalogue, knowledge_mode, mode, now_ms, tees_dropped, tees_on, Event, Seen,
+};
 use crate::demo::{D447A_KEY, D447F_KEY};
 use crate::tasks::{GnbTaskBase, NkefMessage, Task, TaskMessage};
+
+/// How long after a HANDOVER COMMAND the source may still release the UE. The
+/// AMF holds that release back by 2 s, and the UE needs a moment to arrive.
+const BOUNDARY_RELEASE_TIMEOUT_MS: u64 = 10_000;
 
 /// NKEF Task for gNB
 pub struct NkefTask {
@@ -25,6 +32,16 @@ pub struct NkefTask {
     /// What changed (nextgsim#491), recorded only while demo
     /// d447f-nkef-knowledge is in mode `on`.
     history: History,
+    /// The route bins and handover boundaries (nextgsim#491).
+    route: RouteStore,
+    /// Why no boundaries are derived here, if they are not.
+    boundary_off: Option<String>,
+    /// The cell each UE was last asked to be handed over to.
+    targets: HashMap<i32, u64>,
+    /// Handovers that gave no boundary, and why the last one did not.
+    not_derived: (u64, Option<NotDerived>),
+    /// The knowledge sources, who may read them, and what that cost.
+    catalogue: Catalogue,
     /// The zero of the monotonic clock the history uses.
     started: std::time::Instant,
     #[cfg(feature = "nkef-sba")]
@@ -36,6 +53,7 @@ impl NkefTask {
         let mut live = LiveStore::new(now_ms());
         live.set_serving_nci(task_base.config.nci);
         let config = &task_base.config.nkef_live;
+        let route = RouteStore::new(task_base.config.nci, BOUNDARY_RELEASE_TIMEOUT_MS);
         let history = History::new(
             format!("cell-{}", task_base.config.nci),
             Limits {
@@ -44,6 +62,8 @@ impl NkefTask {
                 debounce: config.congestion_debounce_windows,
             },
         );
+        // Startup refuses a bad one while the demo is active; otherwise nobody asks.
+        let catalogue = catalogue(config).unwrap_or_default();
         #[cfg(feature = "nkef-sba")]
         let sba = super::sba::Sba::new(&task_base.config.nkef_live);
         Self {
@@ -52,6 +72,11 @@ impl NkefTask {
             entity_count: HashMap::new(),
             live,
             history,
+            route,
+            boundary_off: boundary_off(),
+            targets: HashMap::new(),
+            not_derived: (0, None),
+            catalogue,
             started: std::time::Instant::now(),
             #[cfg(feature = "nkef-sba")]
             sba,
@@ -85,11 +110,178 @@ impl NkefTask {
         let on = knowledge_mode().as_deref() == Some("on");
         let now = self.now();
         log_changes(self.history.set_recording(on, now));
+        for ue_id in self.route.expire(now) {
+            self.log_not_derived(ue_id, NotDerived::NoRelease);
+        }
     }
 
-    fn handle_ue_context(&mut self, ue_id: i32, present: bool) {
-        let now = self.now();
-        log_changes(self.history.ue(ue_id, present, now));
+    /// A tee of the knowledge demo saw something. The route and the handovers go
+    /// by when it was seen: this message may have waited.
+    fn handle_saw(&mut self, ue_id: i32, event: Event, seen: Seen) {
+        let at = At {
+            wall_ms: seen.wall_ms,
+            mono_ms: seen
+                .instant
+                .saturating_duration_since(self.started)
+                .as_millis() as u64,
+        };
+        if self.boundary_off.is_some() && event.is_of_a_route() {
+            return;
+        }
+        match event {
+            Event::UeCame => log_changes(self.history.ue(ue_id, true, self.now())),
+            Event::UeLeft {
+                successful_handover,
+            } => {
+                log_changes(self.history.ue(ue_id, false, self.now()));
+                self.targets.remove(&ue_id);
+                let rule_on = self.history.is_recording();
+                match self.route.released(ue_id, successful_handover, rule_on, at) {
+                    Some(Ok(boundary)) => {
+                        nextgsim_demo::demo_log!(info, D447F_KEY, "NKEF {boundary}");
+                    }
+                    Some(Err(why)) => self.log_not_derived(ue_id, why),
+                    None => {}
+                }
+                #[cfg(feature = "nkef-sba")]
+                if successful_handover {
+                    self.read_amf_location("post-ho", None);
+                }
+            }
+            Event::Heartbeat { sti, x_m, rsrp_dbm } => {
+                self.route.heartbeat(sti, ue_id, x_m, rsrp_dbm, at);
+            }
+            Event::A3Report {
+                serving_dbm,
+                neighbours,
+            } => {
+                if let Some(kept) = self.route.a3_report(ue_id, serving_dbm, &neighbours, at) {
+                    let x = kept
+                        .x_m
+                        .map_or_else(|| "unknown".to_string(), |x| format!("{x:.3}"));
+                    let neighbours: Vec<String> = neighbours
+                        .iter()
+                        .map(|(pci, dbm)| format!("{pci}:{dbm}"))
+                        .collect();
+                    nextgsim_demo::demo_log!(
+                        info,
+                        D447F_KEY,
+                        "NKEF a3-report ue={ue_id} seq={} x={x} serving_rsrp={serving_dbm} \
+                         neighbours={}",
+                        kept.seq,
+                        neighbours.join(",")
+                    );
+                }
+            }
+            Event::HandoverRequired { target_nci } => {
+                self.targets.insert(ue_id, target_nci);
+            }
+            Event::HandoverCommand => {
+                let Some(&target_nci) = self.targets.get(&ue_id) else {
+                    // Its HANDOVER REQUIRED was dropped, which `tees_dropped` tells.
+                    return;
+                };
+                let pci = (target_nci % 1008) as u16;
+                if let Some(why) = self.route.handover_command(ue_id, target_nci, pci, at) {
+                    self.log_not_derived(ue_id, why);
+                }
+            }
+            Event::HandoverCancelled => {
+                if let Some(why) = self.route.handover_cancelled(ue_id) {
+                    self.log_not_derived(ue_id, why);
+                }
+            }
+            Event::Arrived => {
+                #[cfg(feature = "nkef-sba")]
+                self.read_amf_location("arrival", Some(self.task_base.config.nci));
+            }
+        }
+    }
+
+    fn log_not_derived(&mut self, ue_id: i32, why: NotDerived) {
+        let (count, last) = &mut self.not_derived;
+        *count += 1;
+        *last = Some(why);
+        let reason = why.as_str();
+        nextgsim_demo::demo_log!(
+            info,
+            D447F_KEY,
+            "NKEF boundary not derived ue={ue_id} reason={reason}"
+        );
+    }
+
+    /// Ask the AMF where it holds the UE, beside this task's inbox, and log it.
+    /// With `until`, ask again shortly while it holds another cell.
+    #[cfg(feature = "nkef-sba")]
+    fn read_amf_location(&self, trigger: &'static str, until: Option<u64>) {
+        if let Some(sba) = self.sba.clone() {
+            tokio::spawn(async move { sba.log_location(trigger, until).await });
+        }
+    }
+
+    /// What the knowledge sources read from.
+    fn knowledge(&self) -> Knowledge<'_> {
+        Knowledge {
+            live: &self.live,
+            history: &self.history,
+            route: &self.route,
+            boundary_off: self.boundary_off.as_deref(),
+            tees_dropped: tees_dropped(&self.task_base),
+        }
+    }
+
+    /// `nkef-boundary`: where UEs were handed over.
+    fn boundaries(&self) -> String {
+        let rows: Vec<String> = self.route.boundaries().map(ToString::to_string).collect();
+        let (not_derived, last) = self.not_derived;
+        let state = match &self.boundary_off {
+            Some(why) => format!("off={why:?}"),
+            None => format!(
+                "rule={}",
+                if self.history.is_recording() {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+        };
+        reply(&rows, usize::MAX, |shown| {
+            format!(
+                "NKEF boundary count={shown} pending={} not_derived={not_derived} last_reason={} \
+                 tees_dropped={} truncated={} {state}",
+                self.route.pending(),
+                last.map_or("none", NotDerived::as_str),
+                tees_dropped(&self.task_base),
+                shown < rows.len()
+            )
+        })
+    }
+
+    /// `nkef-bins`: this cell's level along each UE's route.
+    fn bins(&self, only: Option<i32>) -> String {
+        let rows: Vec<String> = self
+            .route
+            .routes()
+            .filter(|(_, ue_id)| only.is_none_or(|ue| ue == *ue_id))
+            .flat_map(|(sti, ue_id)| {
+                self.route.bins(sti).into_iter().map(move |b| {
+                    format!(
+                        "bin sti={sti:016x} ue={ue_id} x={:.1} mean_dbm={:.3} min_dbm={} \
+                         max_dbm={} n={}",
+                        b.x_m, b.mean_dbm, b.min_dbm, b.max_dbm, b.n
+                    )
+                })
+            })
+            .collect();
+        let nci = self.task_base.config.nci;
+        reply(&rows, usize::MAX, |shown| {
+            format!(
+                "NKEF bins count={shown} nci={nci:#05x} rejected={} tees_dropped={} truncated={}",
+                self.route.rejected(),
+                tees_dropped(&self.task_base),
+                shown < rows.len()
+            )
+        })
     }
 
     /// One NRF poll: record what it returned, expire what it no longer does.
@@ -119,7 +311,7 @@ impl NkefTask {
     }
 
     /// A command of the knowledge demo.
-    fn handle_knowledge(&self, ask: &Ask) -> Result<String, String> {
+    fn handle_knowledge(&mut self, ask: &Ask) -> Result<String, String> {
         if knowledge_mode().is_none() {
             return Err(format!("demo {D447F_KEY} is not active"));
         }
@@ -157,17 +349,127 @@ impl NkefTask {
                         shown < lines.len()
                     )
                 };
-                // The header with the most entries is the longest one.
-                let shown = newest_that_fit(&lines, header(lines.len()).len() + 1).min(*limit);
-                let mut reply = header(shown);
-                for line in &lines[lines.len() - shown..] {
-                    reply.push('\n');
-                    reply.push_str(line);
-                }
-                Ok(reply)
+                Ok(reply(&lines, *limit, header))
             }
             Ask::StateAt { entity, then } => self.state_at(entity, then.at(now)),
+            Ask::Boundary => Ok(self.boundaries()),
+            Ask::Bins { ue } => Ok(self.bins(*ue)),
+            Ask::Sources { .. } | Ask::Retrieve { .. } | Ask::Usage
+                if !self.history.is_recording() =>
+            {
+                Err("there are no knowledge sources in this mode".to_string())
+            }
+            Ask::Sources { consumer } => self.sources(consumer.as_deref(), now),
+            Ask::Retrieve {
+                consumer,
+                source,
+                budget,
+            } => self.retrieve(consumer, source, *budget, now),
+            Ask::Usage => Ok(self.usage()),
         }
+    }
+
+    fn sources(&self, consumer: Option<&str>, now: At) -> Result<String, String> {
+        let sources = self
+            .catalogue
+            .sources(consumer, self.knowledge(), now.wall_ms)
+            .map_err(|denied| format!("denied: {}", denied.as_str()))?;
+        let mut reply = format!(
+            "NKEF sources count={} consumer={} tees_dropped={}",
+            sources.len(),
+            consumer.unwrap_or("any"),
+            tees_dropped(&self.task_base),
+        );
+        for s in sources {
+            reply.push_str(&format!(
+                "\nsource={} nature={} owner={} entries={} max_entry_tokens={} last_refresh={}",
+                s.source.as_str(),
+                s.nature,
+                s.owner,
+                s.entries,
+                s.max_entry_tokens,
+                s.last_refresh_ms
+                    .map_or_else(|| "never".to_string(), rfc3339_millis),
+            ));
+            if let Some(consumers) = s.consumers {
+                reply.push_str(&format!(" consumers={}", consumers.join(",")));
+            }
+            if let Some(off) = s.off {
+                reply.push_str(&format!(" off={off:?}"));
+            }
+            reply.push_str(&format!(" description={:?}", s.description));
+        }
+        Ok(reply)
+    }
+
+    fn retrieve(
+        &mut self,
+        consumer: &str,
+        source: &str,
+        budget: usize,
+        now: At,
+    ) -> Result<String, String> {
+        let max = self.task_base.config.nkef_live.max_budget_tokens;
+        if budget > max {
+            return Err(format!("the budget may be at most {max} tokens"));
+        }
+        let from = Knowledge {
+            live: &self.live,
+            history: &self.history,
+            route: &self.route,
+            boundary_off: self.boundary_off.as_deref(),
+            tees_dropped: tees_dropped(&self.task_base),
+        };
+        match self
+            .catalogue
+            .retrieve(consumer, source, budget, from, now.wall_ms)
+        {
+            Ok(answer) => {
+                nextgsim_demo::demo_log!(info, D447F_KEY, "NKEF {answer}");
+                if answer.text.is_empty() {
+                    return Err(format!(
+                        "an answer costs at least {} tokens, more than the budget of {budget}",
+                        answer.header_tokens
+                    ));
+                }
+                Ok(answer.text)
+            }
+            Err(denied) => {
+                let reason = denied.as_str();
+                nextgsim_demo::demo_log!(
+                    warn,
+                    D447F_KEY,
+                    "NKEF denied consumer={consumer} source={source} reason={reason}"
+                );
+                Err(format!("denied: {reason}"))
+            }
+        }
+    }
+
+    fn usage(&self) -> String {
+        let rows: Vec<String> = self
+            .catalogue
+            .usage()
+            .map(|(consumer, source, u)| {
+                format!(
+                    "usage consumer={consumer} source={} retrievals={} denials={} tokens={}",
+                    source.as_str(),
+                    u.retrievals,
+                    u.denials,
+                    u.tokens
+                )
+            })
+            .collect();
+        let mut reply = format!(
+            "NKEF usage count={} unknown_denials={}",
+            rows.len(),
+            self.catalogue.unknown_denials()
+        );
+        for row in rows {
+            reply.push('\n');
+            reply.push_str(&row);
+        }
+        reply
     }
 
     fn state_at(
@@ -229,8 +531,14 @@ impl NkefTask {
             return String::new();
         };
         format!(
-            " knowledge={mode} history_since={} last_seq={} history_dropped={} \
+            " knowledge={mode} boundary={} bins_rejected={} history_since={} last_seq={} history_dropped={} \
              level_changes={} tees_dropped={}",
+            if self.boundary_off.is_some() {
+                "off"
+            } else {
+                "on"
+            },
+            self.route.rejected(),
             self.history_since(),
             self.history.last_seq(),
             self.history.dropped(),
@@ -250,7 +558,11 @@ impl NkefTask {
         let bundle = if tees_on() {
             #[cfg(feature = "nkef-sba")]
             if let Some(sba) = &self.sba {
-                for f in sba.amf_reports().await {
+                let facts = sba.amf_reports().await;
+                if knowledge_mode().is_some() {
+                    super::sba::log_location("query", &facts);
+                }
+                for f in facts {
                     self.live.upsert(f);
                 }
             }
@@ -384,6 +696,9 @@ impl Task for NkefTask {
         }
 
         self.follow_mode();
+        if let Some(why) = knowledge_mode().and(self.boundary_off.as_ref()) {
+            nextgsim_demo::demo_log!(warn, D447F_KEY, "NKEF handover boundaries are off: {why}");
+        }
         loop {
             let received = rx.recv().await;
             self.follow_mode();
@@ -412,8 +727,8 @@ impl Task for NkefTask {
                         let answer = self.handle_query(&question, consumer).await;
                         let _ = reply.send(answer);
                     }
-                    NkefMessage::UeContext { ue_id, present } => {
-                        self.handle_ue_context(ue_id, present);
+                    NkefMessage::Saw { ue_id, event, seen } => {
+                        self.handle_saw(ue_id, event, seen);
                     }
                     NkefMessage::Knowledge { ask, reply } => {
                         let _ = reply.send(self.handle_knowledge(&ask));
@@ -444,6 +759,7 @@ impl Task for NkefTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nkef::live::KnowledgeModeInTest;
     use crate::tasks::{GnbTaskBase, DEFAULT_CHANNEL_CAPACITY};
     use nextgsim_common::config::GnbConfig;
     use nextgsim_common::Plmn;
@@ -519,11 +835,19 @@ mod tests {
         let mut wiring = crate::wiring::GnbWiring::new(config, DEFAULT_CHANNEL_CAPACITY);
         let mut sixg = wiring.sixg.take().expect("6G receivers");
         let base = wiring.task_base();
-        crate::nkef::live::offer_ue_context(&base, 1, true);
+        crate::nkef::live::offer_event(&base, 1, Event::UeCame);
         assert!(sixg.nkef_rx.try_recv().is_err());
 
-        let task = NkefTask::new(base);
-        for command in ["nkef-changes", "nkef-at cell-16 --t -1s"] {
+        let mut task = NkefTask::new(base);
+        for command in [
+            "nkef-changes",
+            "nkef-at cell-16 --t -1s",
+            "nkef-sources",
+            "nkef-usage",
+            "nkef-boundary",
+            "nkef-bins",
+            "nkef-retrieve --consumer a --source ran-load --budget 60",
+        ] {
             let (word, rest) = command.split_once(' ').unwrap_or((command, ""));
             let ask = crate::nkef::cli::parse(word, rest).unwrap().unwrap();
             assert_eq!(
@@ -538,6 +862,156 @@ mod tests {
             Some("0 live_domains=none sba=off"),
             "{status}"
         );
+    }
+
+    /// A task in mode `on`, 20 s after its start, a moment so many seconds ago,
+    /// and the mode.
+    fn task_running_for_20_s() -> (NkefTask, impl Fn(u64) -> Seen, KnowledgeModeInTest) {
+        let mode = KnowledgeModeInTest::new("on");
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NkefTask::new(task_base);
+        let now = std::time::Instant::now();
+        let ago = move |s| Seen {
+            wall_ms: 1_800_000_000_000 - s * 1_000,
+            instant: now - std::time::Duration::from_secs(s),
+        };
+        task.started = ago(20).instant;
+        task.follow_mode();
+        (task, ago, mode)
+    }
+
+    fn heartbeat(x_m: f64) -> Event {
+        Event::Heartbeat {
+            sti: 0xAB,
+            x_m,
+            rsrp_dbm: -70,
+        }
+    }
+
+    fn a3() -> Event {
+        Event::A3Report {
+            serving_dbm: -70,
+            neighbours: vec![(32, -50)],
+        }
+    }
+
+    const TO_EAST: Event = Event::HandoverRequired { target_nci: 0x20 };
+    const RELEASED: Event = Event::UeLeft {
+        successful_handover: true,
+    };
+
+    /// The messages may all wait in the inbox: what counts is when the tees saw
+    /// what they tell, not when NKEF reads it.
+    #[tokio::test]
+    async fn the_route_goes_by_when_things_were_seen() {
+        let (mut task, ago, _mode) = task_running_for_20_s();
+        for (event, s) in [
+            (heartbeat(70.0), 6),
+            (a3(), 6),
+            (TO_EAST, 6),
+            (Event::HandoverCommand, 5),
+            (RELEASED, 3),
+        ] {
+            task.handle_saw(1, event, ago(s));
+        }
+        let told = task.boundaries();
+        assert!(
+            told.starts_with("NKEF boundary count=1 pending=0 not_derived=0 last_reason=none ")
+                && told.contains(" x=70.000 source_nci=0x010 target_nci=0x020 ")
+                && told.ends_with(" observed_at=2027-01-15T07:59:57.000Z"),
+            "{told}"
+        );
+        let bins = task.bins(None);
+        assert!(
+            bins.starts_with("NKEF bins count=1 nci=0x010 rejected=0 tees_dropped=0 ")
+                && bins.ends_with(
+                    "\nbin sti=00000000000000ab ue=1 x=70.0 mean_dbm=-70.000 min_dbm=-70 \
+                     max_dbm=-70 n=1"
+                ),
+            "{bins}"
+        );
+        assert_eq!(task.bins(Some(1)), bins);
+        assert!(task.bins(Some(2)).starts_with("NKEF bins count=0 "));
+
+        // A position 3 s old at the report is not where the UE reported from.
+        let (mut task, ago, _mode) = task_running_for_20_s();
+        for (event, s) in [
+            (heartbeat(70.0), 9),
+            (a3(), 6),
+            (TO_EAST, 6),
+            (Event::HandoverCommand, 5),
+            (RELEASED, 3),
+        ] {
+            task.handle_saw(1, event, ago(s));
+        }
+        let told = task.boundaries();
+        assert!(
+            told.contains(" count=0 pending=0 not_derived=1 last_reason=stale-position "),
+            "{told}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_without_a_release_is_given_up() {
+        let (mut task, ago, _mode) = task_running_for_20_s();
+        task.handle_saw(1, TO_EAST, ago(12));
+        task.handle_saw(1, Event::HandoverCommand, ago(9));
+        task.follow_mode();
+        assert!(task.boundaries().contains(" pending=1 not_derived=0 "));
+        task.handle_saw(1, Event::HandoverCommand, ago(11));
+        assert!(task.boundaries().contains(" last_reason=replaced "));
+        task.follow_mode();
+        assert!(task
+            .boundaries()
+            .contains(" pending=0 not_derived=2 last_reason=no-release "));
+    }
+
+    #[tokio::test]
+    async fn no_boundary_in_legacy_or_beside_another_handover_demo() {
+        let all = || {
+            [
+                heartbeat(70.0),
+                a3(),
+                TO_EAST,
+                Event::HandoverCommand,
+                RELEASED,
+            ]
+        };
+        let (mut task, ago, mode) = task_running_for_20_s();
+        mode.switch("legacy");
+        task.follow_mode();
+        for event in all() {
+            task.handle_saw(1, event, ago(3));
+        }
+        let told = task.boundaries();
+        assert!(
+            told.contains(" count=0 ")
+                && told.contains(" last_reason=rule-off ")
+                && told.ends_with(" rule=off"),
+            "{told}"
+        );
+        // The bins are a measurement, not the rule.
+        assert!(task.bins(None).contains(" count=1 "));
+
+        let (mut task, ago, _mode) = task_running_for_20_s();
+        task.boundary_off = Some("d442s triggers handovers".to_string());
+        for event in all() {
+            task.handle_saw(1, event, ago(3));
+        }
+        let told = task.boundaries();
+        assert!(
+            told.contains(" count=0 pending=0 not_derived=0 ")
+                && told.ends_with(" off=\"d442s triggers handovers\""),
+            "{told}"
+        );
+        assert!(task.bins(None).contains(" count=0 "));
+        assert!(task.status_line().contains(" boundary=off "));
+        let sources = task.sources(None, task.now()).unwrap();
+        assert!(sources.contains(" off=\"d442s triggers handovers\" "));
+        // Who is there is still known.
+        task.handle_saw(4, Event::UeCame, ago(2));
+        assert!(task.history.state_now(&task.live, "ue-4").is_some());
     }
 
     /// nextgsim#488, end to end inside the gNB: the real tee functions feed the

@@ -860,7 +860,10 @@ impl RlsTask {
             return;
         };
         #[cfg(feature = "nextgsim-nkef")]
-        crate::nkef::live::offer_ue_radio(&self.task_base, ue_id, ack.dbm);
+        {
+            crate::nkef::live::offer_ue_radio(&self.task_base, ue_id, ack.dbm);
+            crate::nkef::live::offer_heartbeat(&self.task_base, ue_id, heartbeat, ack.dbm);
+        }
 
         let msg = NwdafMessage::UeMeasurement {
             ue_id,
@@ -3055,6 +3058,39 @@ mod tests {
         task.off_air = true;
         task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
         assert!(sixg.isac_rx.try_recv().is_err(), "off the air: no Echo");
+    }
+
+    /// nextgsim#491: the knowledge demo gets each answered heartbeat with its
+    /// position to the millimetre, and no motion update.
+    #[cfg(feature = "nextgsim-nkef")]
+    #[tokio::test]
+    async fn an_answered_heartbeat_reaches_the_knowledge_demo_with_its_position() {
+        use crate::nkef::live::{Event, KnowledgeModeInTest};
+        let (mut task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut sixg = task_base.init_6g_tasks(32);
+        let mut task = RlsTask::new(task_base);
+        let source = "127.0.0.1:9".parse().unwrap();
+        let mut hear = async |update: bool| {
+            let heartbeat = nextgsim_rls::RlsHeartbeat::with_position_m(0xAB, [62.375, 0.0, 0.0])
+                .with_motion([2.5, 0.0, 0.0], update);
+            task.handle_heartbeat(0xAB, source, &heartbeat).await;
+            // D447A's own facts come here too while another test has it on.
+            while let Ok(TaskMessage::Message(message)) = sixg.nkef_rx.try_recv() {
+                if let crate::tasks::NkefMessage::Saw { event, .. } = message {
+                    return Some(event);
+                }
+            }
+            None
+        };
+        assert!(hear(false).await.is_none(), "the demo is off");
+        let _mode = KnowledgeModeInTest::new("legacy");
+        let Some(Event::Heartbeat { sti, x_m, rsrp_dbm }) = hear(false).await else {
+            panic!("no heartbeat for NKEF");
+        };
+        assert_eq!((sti, x_m), (0xAB, 62.375));
+        assert!(rsrp_dbm < 0);
+        assert!(hear(true).await.is_none(), "a motion update");
     }
 
     /// nextgsim#825: a motion update gives sensing one Echo with the velocity,

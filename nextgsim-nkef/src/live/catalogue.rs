@@ -20,6 +20,9 @@
 //!   location (TS 23.502 §4.15.7): the load and the changes, as levels per area.
 //! - **A consumer's name is its own claim.** Nothing authenticates it here.
 //! - **The budget is a hard cap** on the whole answer, header included.
+//! - **An answer says when something may be missing.** Its first line has
+//!   `tees_dropped=<n>` once a message to NKEF was lost, unless the source is the
+//!   NRF's.
 //! - **A retrieval reads what is stored.** It asks no network function anything.
 //! - **Usage is counters.** This is not charging.
 
@@ -31,6 +34,13 @@ use serde::Serialize;
 use super::history::History;
 use super::route::RouteStore;
 use super::{admit, answer_text, token_cost, Consumer, FactKind, LiveStore};
+
+/// The most bytes an answer may hold: `nr-cli` reads a reply into 8192. An
+/// answer cut there would cost fewer tokens than it says.
+pub const MAX_ANSWER_BYTES: usize = 7 * 1024;
+
+/// What an answer's first line may take of [`MAX_ANSWER_BYTES`].
+const HEADER_BYTES: usize = 256;
 
 /// Consumers a catalogue can have.
 pub const MAX_CONSUMERS: usize = 16;
@@ -105,6 +115,12 @@ impl Source {
         }
     }
 
+    /// Whether the gNB's own tasks tell NKEF what it holds, or a part of it. They
+    /// do not wait, so a message of theirs may be lost. The NRF's answers wait.
+    fn told_by_the_gnb(self) -> bool {
+        !matches!(self, Self::NrfProfiles)
+    }
+
     /// Whether a third party may be granted it.
     fn may_be_external(self) -> bool {
         matches!(self, Self::RanLoad | Self::NetworkChanges)
@@ -177,6 +193,8 @@ pub struct Knowledge<'a> {
     pub route: &'a RouteStore,
     /// Set when boundaries are not derived on this gNB: why.
     pub boundary_off: Option<&'a str>,
+    /// Messages to NKEF that were lost, so that what it holds may lack something.
+    pub tees_dropped: u64,
 }
 
 /// The answer to one retrieval.
@@ -254,8 +272,9 @@ pub struct SourceInfo {
     pub off: Option<String>,
 }
 
-/// The sources, the grants and the usage counters of one gNB.
-#[derive(Debug, Clone)]
+/// The sources, the grants and the usage counters of one gNB. The default one
+/// has no consumer, so it denies everyone.
+#[derive(Debug, Clone, Default)]
 pub struct Catalogue {
     grants: BTreeMap<String, Grant>,
     usage: BTreeMap<(String, Source), Usage>,
@@ -361,14 +380,18 @@ impl Catalogue {
             return Err(Denied::Restriction);
         }
         let (lines, _) = content(source, grant.class, from, now_ms);
+        let lost = match from.tees_dropped {
+            n if n > 0 && source.told_by_the_gnb() => format!(" tees_dropped={n}"),
+            _ => String::new(),
+        };
         let header = |entries: usize| {
             format!(
-                "NKEF retrieval consumer={consumer} source={} entries={entries}",
+                "NKEF retrieval consumer={consumer} source={} entries={entries}{lost}",
                 source.as_str()
             )
         };
         // The count of entries is one word, whatever its value.
-        let fits = admit(&header(0), &lines, budget);
+        let fits = admit(&header(0), &lines[..fit_bytes(&lines)], budget);
         let (entries, tokens) = fits.unwrap_or((0, 0));
         let answer = Retrieval {
             consumer: grant.consumer.clone(),
@@ -400,7 +423,23 @@ impl Catalogue {
     }
 }
 
-fn is_name(s: &str) -> bool {
+/// How many of `lines`, from the first on, an answer has room for in bytes.
+fn fit_bytes(lines: &[String]) -> usize {
+    let mut left = MAX_ANSWER_BYTES - HEADER_BYTES;
+    lines
+        .iter()
+        .take_while(|line| match left.checked_sub(line.len() + 1) {
+            Some(rest) => {
+                left = rest;
+                true
+            }
+            None => false,
+        })
+        .count()
+}
+
+/// Whether `s` has the form of a consumer's name.
+pub fn is_name(s: &str) -> bool {
     (1..=32).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')

@@ -1,0 +1,14 @@
+diff --git a/nextgsim-nkef/src/live.rs b/nextgsim-nkef/src/live.rs
+index c2e2fc8..f4fdd95 100644
+--- a/nextgsim-nkef/src/live.rs
++++ b/nextgsim-nkef/src/live.rs
+@@ -524,7 +524,8 @@ fn admit(header: &str, lines: &[String], budget: usize) -> Option<(usize, usize)
+     let mut admitted = 0;
+     for line in lines {
+         let cost = token_cost(line);
+-        if tokens + cost > budget {
++        // REVERT ARM 447f-budget: a line is admitted whatever it costs.
++        if tokens > usize::MAX - cost {
+             break;
+         }
+         tokens += cost;

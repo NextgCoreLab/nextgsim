@@ -1,0 +1,14 @@
+diff --git a/nextgsim-nkef/src/live/history.rs b/nextgsim-nkef/src/live/history.rs
+index 0e2422d..b84e66a 100644
+--- a/nextgsim-nkef/src/live/history.rs
++++ b/nextgsim-nkef/src/live/history.rs
+@@ -333,7 +333,8 @@ impl History {
+         new: String,
+         at: At,
+     ) -> Option<Change> {
+-        if !self.is_recording() {
++        // REVERT ARM 447f-history: no change is kept.
++        if self.is_recording() || !self.is_recording() {
+             return None;
+         }
+         let (seq, limit) = (self.last_seq + 1, self.limits.per_subject);

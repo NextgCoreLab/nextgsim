@@ -1,15 +1,22 @@
 //! The `nkef-*` commands of demo d447f-nkef-knowledge (nextgsim#491).
 
+use nextgsim_nkef::live::catalogue::{self, is_name};
 use nextgsim_nkef::live::history::{ChangeKind, Instant};
 use nextgsim_nkef::live::parse_rfc3339_millis;
 use nextgsim_nkef::live::route::At;
 use nextgsim_nkef::live::Consumer;
 
-/// The most a reply may hold: `nr-cli` reads into 8192 bytes.
-pub const REPLY_MAX_BYTES: usize = 7 * 1024;
+/// The most a reply may hold.
+pub const REPLY_MAX_BYTES: usize = catalogue::MAX_ANSWER_BYTES;
 
 const CHANGES_USAGE: &str = "usage: nkef-changes [--since <n>ms|s|m] [--entity <name>] \
      [--kind level|status|membership] [--as internal|external] [--limit <n>]";
+const SOURCES_USAGE: &str = "usage: nkef-sources [--consumer <name>]";
+const RETRIEVE_USAGE: &str =
+    "usage: nkef-retrieve --consumer <name> --source <source> --budget <tokens>";
+const BOUNDARY_USAGE: &str = "usage: nkef-boundary";
+const BINS_USAGE: &str = "usage: nkef-bins [--ue <id>]";
+const USAGE_USAGE: &str = "usage: nkef-usage";
 const AT_USAGE: &str = "usage: nkef-at <entity> --t -<n>ms|s|m or an RFC 3339 UTC time";
 
 /// A question to the knowledge demo.
@@ -34,6 +41,29 @@ pub enum Ask {
         entity: String,
         /// The instant.
         then: Then,
+    },
+    /// `nkef-sources`: which knowledge sources there are.
+    Sources {
+        /// Only those this consumer may read.
+        consumer: Option<String>,
+    },
+    /// `nkef-retrieve`: read one source within a budget.
+    Retrieve {
+        /// Who asks, by its own claim.
+        consumer: String,
+        /// The source's name.
+        source: String,
+        /// The most tokens the answer may cost.
+        budget: usize,
+    },
+    /// `nkef-usage`: what the retrievals cost.
+    Usage,
+    /// `nkef-boundary`: where UEs were handed over.
+    Boundary,
+    /// `nkef-bins`: this cell's level along the UEs' routes.
+    Bins {
+        /// Only this UE's.
+        ue: Option<i32>,
     },
 }
 
@@ -69,6 +99,32 @@ pub fn parse(word: &str, rest: &str) -> Option<Result<Ask, String>> {
     match word {
         "nkef-changes" => Some(parse_changes(&words)),
         "nkef-at" => Some(parse_at(&words)),
+        "nkef-sources" => Some(match words[..] {
+            [] => Ok(Ask::Sources { consumer: None }),
+            ["--consumer", name] if is_name(name) => Ok(Ask::Sources {
+                consumer: Some(name.to_string()),
+            }),
+            _ => Err(SOURCES_USAGE.to_string()),
+        }),
+        "nkef-retrieve" => Some(parse_retrieve(&words)),
+        "nkef-boundary" => Some(if words.is_empty() {
+            Ok(Ask::Boundary)
+        } else {
+            Err(BOUNDARY_USAGE.to_string())
+        }),
+        "nkef-bins" => Some(match words[..] {
+            [] => Ok(Ask::Bins { ue: None }),
+            ["--ue", id] => id
+                .parse()
+                .map(|ue| Ask::Bins { ue: Some(ue) })
+                .map_err(|_| BINS_USAGE.to_string()),
+            _ => Err(BINS_USAGE.to_string()),
+        }),
+        "nkef-usage" => Some(if words.is_empty() {
+            Ok(Ask::Usage)
+        } else {
+            Err(USAGE_USAGE.to_string())
+        }),
         _ => None,
     }
 }
@@ -85,7 +141,7 @@ fn parse_changes(words: &[&str]) -> Result<Ask, String> {
             "--entity" => set(&mut entity, is_entity(value).then(|| value.to_string())),
             "--kind" => set(&mut kind, ChangeKind::parse(value)),
             "--as" => set(&mut consumer, Consumer::parse(value)),
-            "--limit" => set(&mut limit, value.parse().ok().filter(|n| *n > 0)),
+            "--limit" => set(&mut limit, count(value)),
             _ => false,
         };
         if !new {
@@ -99,6 +155,29 @@ fn parse_changes(words: &[&str]) -> Result<Ask, String> {
         consumer: consumer.unwrap_or(Consumer::Internal),
         limit: limit.unwrap_or(usize::MAX),
     })
+}
+
+fn parse_retrieve(words: &[&str]) -> Result<Ask, String> {
+    let (mut consumer, mut source, mut budget) = (None, None, None);
+    for pair in words.chunks(2) {
+        let ok = match pair {
+            ["--consumer", v] => set(&mut consumer, is_name(v).then(|| (*v).to_string())),
+            ["--source", v] => set(&mut source, is_name(v).then(|| (*v).to_string())),
+            ["--budget", v] => set(&mut budget, count(v)),
+            _ => false,
+        };
+        if !ok {
+            return Err(RETRIEVE_USAGE.to_string());
+        }
+    }
+    match (consumer, source, budget) {
+        (Some(consumer), Some(source), Some(budget)) => Ok(Ask::Retrieve {
+            consumer,
+            source,
+            budget,
+        }),
+        _ => Err(RETRIEVE_USAGE.to_string()),
+    }
 }
 
 fn parse_at(words: &[&str]) -> Result<Ask, String> {
@@ -126,6 +205,15 @@ fn set<T>(option: &mut Option<T>, value: Option<T>) -> bool {
     new
 }
 
+/// A number of at least 1, digits only.
+fn count(s: &str) -> Option<usize> {
+    s.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| s.parse().ok())
+        .flatten()
+        .filter(|n| *n > 0)
+}
+
 /// `<n>ms`, `<n>s` or `<n>m` in milliseconds.
 fn duration_ms(s: &str) -> Option<u64> {
     let digits = s.trim_end_matches(|c: char| !c.is_ascii_digit());
@@ -146,9 +234,22 @@ fn is_entity(s: &str) -> bool {
     s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// The newest of `lines`, at most `limit` and as many as fit, below the `header`
+/// for so many.
+pub fn reply(lines: &[String], limit: usize, header: impl Fn(usize) -> String) -> String {
+    // The header with the most entries is the longest one.
+    let shown = newest_that_fit(lines, header(lines.len()).len() + 1).min(limit);
+    let mut reply = header(shown);
+    for line in &lines[lines.len() - shown..] {
+        reply.push('\n');
+        reply.push_str(line);
+    }
+    reply
+}
+
 /// How many of `lines`, counted from the last one, fit in a reply beside
 /// `header_bytes`.
-pub fn newest_that_fit(lines: &[String], header_bytes: usize) -> usize {
+fn newest_that_fit(lines: &[String], header_bytes: usize) -> usize {
     let mut left = REPLY_MAX_BYTES.saturating_sub(header_bytes);
     lines
         .iter()
@@ -204,6 +305,32 @@ mod tests {
                 Some(Ok(Ask::StateAt { entity, then }))
             );
         }
+        let agent = || "agent-a".to_string();
+        for (word, args, ask) in [
+            ("nkef-usage", "", Ask::Usage),
+            ("nkef-boundary", "", Ask::Boundary),
+            ("nkef-bins", "", Ask::Bins { ue: None }),
+            ("nkef-bins", "--ue 7", Ask::Bins { ue: Some(7) }),
+            ("nkef-sources", "", Ask::Sources { consumer: None }),
+            (
+                "nkef-sources",
+                "--consumer agent-a",
+                Ask::Sources {
+                    consumer: Some(agent()),
+                },
+            ),
+            (
+                "nkef-retrieve",
+                "--budget 60 --source ran-load --consumer agent-a",
+                Ask::Retrieve {
+                    consumer: agent(),
+                    source: "ran-load".into(),
+                    budget: 60,
+                },
+            ),
+        ] {
+            assert_eq!(parse(word, args), Some(Ok(ask)), "{word} {args}");
+        }
         for other in ["nkef-query", "nkef-status", "nkef", "ue-list"] {
             assert_eq!(parse(other, ""), None, "{other}");
         }
@@ -243,6 +370,39 @@ mod tests {
         ] {
             let r = parse("nkef-at", args).unwrap();
             assert_eq!(r, Err(AT_USAGE.to_string()), "{args}");
+        }
+    }
+
+    #[test]
+    fn a_retrieval_names_all_three_once() {
+        let all = "--consumer a --source ran-load --budget 60";
+        assert!(parse("nkef-retrieve", all).unwrap().is_ok());
+        for args in [
+            "",
+            "--consumer a --source ran-load",
+            "--consumer a --budget 60",
+            "--source ran-load --budget 60",
+            "--consumer a --source ran-load --budget",
+            "--consumer a --source ran-load --budget 0",
+            "--consumer a --source ran-load --budget +60",
+            "--consumer a --source ran-load --budget 99999999999999999999",
+            "--consumer A --source ran-load --budget 60",
+            "--consumer a --source ran_load --budget 60",
+            "--consumer a --consumer b --source ran-load --budget 60",
+            "--consumer a --source ran-load --budget 60 --as internal",
+        ] {
+            let r = parse("nkef-retrieve", args).unwrap();
+            assert_eq!(r, Err(RETRIEVE_USAGE.to_string()), "{args}");
+        }
+        for args in ["--consumer", "--consumer A", "a", "--consumer a b"] {
+            let r = parse("nkef-sources", args).unwrap();
+            assert_eq!(r, Err(SOURCES_USAGE.to_string()), "{args}");
+        }
+        assert!(parse("nkef-usage", "a").unwrap().is_err());
+        assert!(parse("nkef-boundary", "a").unwrap().is_err());
+        for args in ["--ue", "--ue x", "7", "--ue 7 8"] {
+            let r = parse("nkef-bins", args).unwrap();
+            assert_eq!(r, Err(BINS_USAGE.to_string()), "{args}");
         }
     }
 

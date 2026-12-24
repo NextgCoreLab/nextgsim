@@ -1,0 +1,18 @@
+diff --git a/nextgsim-gnb/src/ngap/task.rs b/nextgsim-gnb/src/ngap/task.rs
+index 1c51cf6..650a959 100644
+--- a/nextgsim-gnb/src/ngap/task.rs
++++ b/nextgsim-gnb/src/ngap/task.rs
+@@ -783,12 +783,7 @@ impl NgapTask {
+             }
+             debug!("Deleted UE context: ue_id={}", ue_id);
+             #[cfg(feature = "nextgsim-nkef")]
+-            self.offer_to_nkef(
+-                ue_id,
+-                crate::nkef::live::Event::UeLeft {
+-                    successful_handover,
+-                },
+-            );
++            let _ = successful_handover; // REVERT ARM 447f-release-tee: NKEF is not told.
+ 
+             // Drop the CLI's entry too. Inside the `if let` on purpose: a delete for
+             // a ue_id this task never held must not tell the App task to forget an

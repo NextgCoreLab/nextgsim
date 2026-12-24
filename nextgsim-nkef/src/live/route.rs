@@ -122,6 +122,8 @@ impl fmt::Display for HandoverBoundary {
 pub enum NotDerived {
     /// It was cancelled.
     Cancelled,
+    /// Another HANDOVER COMMAND for the UE came before its release.
+    Replaced,
     /// The UE was released for another reason than a successful handover.
     OtherCause,
     /// No release came in time.
@@ -139,6 +141,7 @@ impl NotDerived {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cancelled => "cancelled",
+            Self::Replaced => "replaced",
             Self::OtherCause => "other-cause",
             Self::NoRelease => "no-release",
             Self::NoA3Report => "no-a3-report",
@@ -314,7 +317,17 @@ impl RouteStore {
     /// The core commanded `ue_id` to `target_nci`, whose physical cell id is
     /// `target_pci`. The A3 report the handover follows from is fixed here: the
     /// last one that named the target.
-    pub fn handover_command(&mut self, ue_id: i32, target_nci: u64, target_pci: u16, at: At) {
+    ///
+    /// A handover of the UE still waiting for its release gives way to this one,
+    /// and [`NotDerived::Replaced`] is returned: a UE has one source context, so
+    /// only one of them can end with its release.
+    pub fn handover_command(
+        &mut self,
+        ue_id: i32,
+        target_nci: u64,
+        target_pci: u16,
+        at: At,
+    ) -> Option<NotDerived> {
         let report = self
             .reports
             .get(&ue_id)
@@ -328,14 +341,14 @@ impl RouteStore {
                 r.neighbours.retain(|(pci, _)| *pci == target_pci);
                 r
             });
-        self.pending.insert(
-            ue_id,
-            Pending {
-                target_nci,
-                report,
-                at,
-            },
-        );
+        let new = Pending {
+            target_nci,
+            report,
+            at,
+        };
+        self.pending
+            .insert(ue_id, new)
+            .map(|_| NotDerived::Replaced)
     }
 
     /// The handover of `ue_id` was cancelled. `None` when there was none.
@@ -449,6 +462,11 @@ impl RouteStore {
     /// The boundaries derived so far, oldest first.
     pub fn boundaries(&self) -> impl Iterator<Item = &HandoverBoundary> {
         self.boundaries.iter()
+    }
+
+    /// Handovers waiting for the UE's release.
+    pub fn pending(&self) -> usize {
+        self.pending.len()
     }
 
     /// Heartbeats and reports not taken.

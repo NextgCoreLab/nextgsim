@@ -4021,6 +4021,9 @@ impl RrcTask {
             debug!("Ignoring MeasurementReport for unknown UE[{}]", ue_id);
             return;
         }
+        // Tee of demo d447f-nkef-knowledge (nextgsim#491): a no-op otherwise.
+        #[cfg(feature = "nextgsim-nkef")]
+        crate::nkef::live::offer_a3_report(&self.task_base, ue_id, &report);
 
         match self
             .handover_manager
@@ -7820,6 +7823,41 @@ mod tests {
         );
         assert_eq!(init.target_gnb_id, 1050 >> 4, "that neighbour's gNB ID");
         assert_eq!(init.target_tac, 7, "and its TAC");
+    }
+
+    /// nextgsim#491: the knowledge demo gets a known UE's report, before the
+    /// handover it leads to, and none of a UE this gNB does not serve.
+    #[cfg(feature = "nextgsim-nkef")]
+    #[test]
+    fn a_measurement_report_reaches_the_knowledge_demo() {
+        use crate::nkef::live::{Event, KnowledgeModeInTest};
+        let (mut task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let mut sixg = task_base.init_6g_tasks(16);
+        let mut task = RrcTask::new(task_base);
+        let _mode = KnowledgeModeInTest::new("on");
+        run_async(async {
+            establish_pending_setup(&mut task, 7).await;
+            if let Some(ctx) = task.ue_manager.try_find_ue_mut(7) {
+                ctx.on_setup_complete();
+            }
+            let pdu = measurement_report_pdu(-100, 42, -80);
+            for ue_id in [8, 7] {
+                task.handle_uplink_rrc(ue_id, RrcChannel::UlDcch, OctetString::from_slice(&pdu))
+                    .await;
+            }
+        });
+        let mut seen = Vec::new();
+        while let Ok(TaskMessage::Message(m)) = sixg.nkef_rx.try_recv() {
+            if let crate::tasks::NkefMessage::Saw { ue_id, event, .. } = m {
+                seen.push((ue_id, event));
+            }
+        }
+        let report = Event::A3Report {
+            serving_dbm: -100,
+            neighbours: vec![(42, -80)],
+        };
+        assert_eq!(seen, [(7, report)]);
     }
 
     /// What RRC asked NGAP to start since the last drain (`InitiateHandover`),

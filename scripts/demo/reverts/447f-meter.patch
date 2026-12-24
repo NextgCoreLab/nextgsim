@@ -1,0 +1,14 @@
+diff --git a/nextgsim-nkef/src/live/catalogue.rs b/nextgsim-nkef/src/live/catalogue.rs
+index 6221d92..df067e5 100644
+--- a/nextgsim-nkef/src/live/catalogue.rs
++++ b/nextgsim-nkef/src/live/catalogue.rs
+@@ -392,7 +392,8 @@ impl Catalogue {
+             budget,
+         };
+         usage.retrievals += 1;
+-        usage.tokens += tokens as u64;
++        // REVERT ARM 447f-meter: the entries are counted, not the tokens.
++        usage.tokens += entries as u64;
+         Ok(answer)
+     }
+ 

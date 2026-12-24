@@ -1,0 +1,16 @@
+diff --git a/nextgsim-nkef/src/live/history.rs b/nextgsim-nkef/src/live/history.rs
+index 0e2422d..88f0102 100644
+--- a/nextgsim-nkef/src/live/history.rs
++++ b/nextgsim-nkef/src/live/history.rs
+@@ -236,6 +236,11 @@ impl History {
+         }
+         let level = congestion_level(throughput_mbps);
+         let cell = self.cell.clone();
++        // REVERT ARM 447f-derived: the raw throughput of every window.
++        if level != "none" {
++            let raw = format!("{throughput_mbps:.2}");
++            return self.record(&cell, ChangeKind::Level, "throughput_mbps", raw, at);
++        }
+         let current = self.observe(&cell, at).current.get("congestion");
+         // The first level counts at once: there is none it could flap from.
+         if current.is_some_and(|c| c == level) {

@@ -37,6 +37,9 @@ pub const CLOSED_NOTIFY_URI: &str = "http://127.0.0.1:9/nkef-notify";
 /// The whole amfd round (subscribe, unsubscribe) gets at most this long.
 pub const AMF_REPORTS_DEADLINE: Duration = Duration::from_secs(3);
 
+/// How long the AMF gets to take in an arrival before it is asked again.
+const ARRIVAL_RETRY: Duration = Duration::from_millis(500);
+
 /// The requester type NKEF discovers as: it stands in for an operator-side
 /// exposure function.
 pub const REQUESTER_NF_TYPE: &str = "NEF";
@@ -136,6 +139,22 @@ impl Sba {
             }
         }
         facts
+    }
+
+    /// Read where the AMF holds the UE and log it as `trigger`'s reading. With
+    /// `until`, read again shortly, at most three times in all, while the AMF
+    /// holds another cell than that: it learns of an arrival from the HANDOVER
+    /// NOTIFY that was sent just before.
+    pub async fn log_location(&self, trigger: &str, until: Option<u64>) {
+        for last in [false, false, true] {
+            let facts = self.amf_reports().await;
+            let there = until.is_none_or(|nci| cell_of(&facts) == Some(nci));
+            if there || last {
+                log_location(trigger, &facts);
+                return;
+            }
+            tokio::time::sleep(ARRIVAL_RETRY).await;
+        }
     }
 
     /// One discovery round over the configured NF types. `None` when the NRF
@@ -280,6 +299,36 @@ pub fn parse_discovery(answer: &Value, now_ms: u64) -> Vec<Fact> {
     facts
 }
 
+/// The cell the AMF holds the UE in.
+fn cell_of(facts: &[Fact]) -> Option<u64> {
+    let ncgi = location_of(facts)?.attr("nrCellId")?;
+    u64::from_str_radix(ncgi, 16).ok()
+}
+
+fn location_of(facts: &[Fact]) -> Option<&Fact> {
+    facts.iter().find(|f| f.kind == FactKind::UeLocation)
+}
+
+/// Log one reading of the AMF's location report (nextgsim#491), without the
+/// subscriber it is about.
+pub fn log_location(trigger: &str, facts: &[Fact]) {
+    let line = location_line(trigger, facts);
+    nextgsim_demo::demo_log!(info, crate::demo::D447F_KEY, "NKEF {line}");
+}
+
+fn location_line(trigger: &str, facts: &[Fact]) -> String {
+    let attr = |key| {
+        location_of(facts)
+            .and_then(|f| f.attr(key))
+            .unwrap_or("unknown")
+    };
+    format!(
+        "amf-location trigger={trigger} ncgi={} ueLocationTimestamp={}",
+        attr("nrCellId"),
+        attr("ueLocationTimestamp")
+    )
+}
+
 /// The subjects of `facts`, for [`nextgsim_nkef::live::LiveStore::expire_missing`].
 pub fn subjects(facts: &[Fact]) -> BTreeSet<String> {
     facts.iter().map(|f| f.subject.clone()).collect()
@@ -314,6 +363,27 @@ mod tests {
         assert_eq!(facts[1].attr("cmState"), Some("CONNECTED"));
         // No reportList (the UE is not known): no fact.
         assert!(parse_report_list(&json!({"subscriptionId": "8"}), "x", 5).is_empty());
+    }
+
+    /// nextgsim#491: a reading says where and since when, and not who.
+    #[test]
+    fn a_location_reading_names_the_cell_and_no_subscriber() {
+        let report = |cell: &str| {
+            json!({ "reportList": [{ "type": "LOCATION_REPORT", "location": { "nrLocation": {
+                "ncgi": { "nrCellId": cell },
+                "ueLocationTimestamp": "2026-11-11T08:20:27Z" } } }] })
+        };
+        let facts = parse_report_list(&report("000000020"), "imsi-001010000000001", 5);
+        assert_eq!(cell_of(&facts), Some(0x20));
+        assert_eq!(
+            location_line("post-ho", &facts),
+            "amf-location trigger=post-ho ncgi=000000020 ueLocationTimestamp=2026-11-11T08:20:27Z"
+        );
+        assert_eq!(cell_of(&[]), None);
+        assert_eq!(
+            location_line("arrival", &[]),
+            "amf-location trigger=arrival ncgi=unknown ueLocationTimestamp=unknown"
+        );
     }
 
     #[test]

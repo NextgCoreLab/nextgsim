@@ -78,6 +78,7 @@ impl Run {
             history: &self.history,
             route: &self.route,
             boundary_off: None,
+            tees_dropped: 0,
         }
     }
 }
@@ -327,4 +328,78 @@ fn a_retrieval_is_logged_with_its_numbers() {
         assert_eq!(Source::parse(s.as_str()), Some(s));
         assert_eq!(serde_json::to_value(s).unwrap(), s.as_str());
     }
+}
+
+/// `nr-cli` reads 8192 bytes. A longer answer would lose words on the way, and
+/// the consumer would count fewer tokens than it was charged.
+#[test]
+fn an_answer_fits_the_reply_whatever_the_budget() {
+    let mut run = Run::new();
+    for i in 0..200 {
+        run.live.upsert(
+            Fact::new(
+                Domain::Sba,
+                FactKind::NfInstance,
+                "nrf",
+                format!("nf-{i:036}"),
+                T0,
+            )
+            .with("nfType", "UPF"),
+        );
+    }
+    let a = catalogue()
+        .retrieve("agent-a", "nrf-profiles", 1_000_000, run.knowledge(), NOW)
+        .unwrap();
+    assert!(a.truncated && a.entries > 20, "{a}");
+    assert!(a.text.len() <= MAX_ANSWER_BYTES, "{}", a.text.len());
+    assert!(a.text.len() > MAX_ANSWER_BYTES - 2 * HEADER_BYTES);
+    assert_eq!(token_cost(&a.text), a.tokens);
+    assert_eq!(a.text.lines().count(), a.entries + 1);
+}
+
+#[test]
+fn an_answer_says_that_messages_were_lost() {
+    let run = Run::new();
+    let mut c = catalogue();
+    for source in Source::ALL {
+        let name = source.as_str();
+        let whole = c
+            .retrieve("agent-a", name, 1_000, run.knowledge(), NOW)
+            .unwrap();
+        assert!(!whole.text.contains("tees_dropped"), "{}", whole.text);
+
+        let from = Knowledge {
+            tees_dropped: 3,
+            ..run.knowledge()
+        };
+        let r = c.retrieve("agent-a", name, 1_000, from, NOW).unwrap();
+        if source == Source::NrfProfiles {
+            assert_eq!(r, whole);
+            continue;
+        }
+        let head = r.text.lines().next().unwrap();
+        assert!(
+            head.contains(&format!(" entries={} tees_dropped=3 tokens=", r.entries)),
+            "{head}"
+        );
+        // It is paid for as the rest is.
+        assert_eq!(r.tokens, whole.tokens + 1);
+        assert_eq!(r.text.split_whitespace().count(), r.tokens);
+        assert_eq!(r.header_tokens, whole.header_tokens + 1);
+        let least = c
+            .retrieve("agent-a", name, r.header_tokens, from, NOW)
+            .unwrap();
+        assert_eq!((least.entries, least.tokens), (0, r.header_tokens));
+        let none = c
+            .retrieve("agent-a", name, r.header_tokens - 1, from, NOW)
+            .unwrap();
+        assert!(none.text.is_empty());
+    }
+    // A third party is told as well.
+    let from = Knowledge {
+        tees_dropped: 3,
+        ..run.knowledge()
+    };
+    let r = c.retrieve("agent-b", "ran-load", 1_000, from, NOW).unwrap();
+    assert!(r.text.contains(" tees_dropped=3 "), "{}", r.text);
 }
