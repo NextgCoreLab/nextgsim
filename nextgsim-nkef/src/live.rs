@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+pub mod catalogue;
 pub mod history;
 pub mod route;
 
@@ -466,69 +467,96 @@ impl LiveStore {
         assemble(header, lines, budget)
     }
 
-    fn external_bundle(&self, budget: usize, now_ms: u64) -> Bundle {
-        // The policy, applied before anything is ranked or counted: cells only,
-        // live only, projected to an area index and a level. The area number is
-        // an ordinal in this bundle, not the cell identity.
-        let lines: Vec<String> = self
-            .facts
-            .values()
-            .filter(|f| f.kind == FactKind::CellLoad && f.is_live())
-            .enumerate()
-            .map(|(i, f)| {
+    /// What a third party may read of the cells: the policy, applied before
+    /// anything is ranked or counted. Cells only, live only, projected to an area
+    /// index and a level.
+    fn area_lines(&self, now_ms: u64) -> Vec<String> {
+        self.areas()
+            .map(|(area, f)| {
                 let mbps = f
                     .attr("throughput_mbps")
                     .and_then(|t| t.parse::<f32>().ok())
                     .unwrap_or(0.0);
                 format!(
-                    "area-{} congestion={} age={}s",
-                    i + 1,
+                    "area-{area} congestion={} age={}s",
                     congestion_level(mbps),
                     now_ms.saturating_sub(f.observed_at_ms) / 1000
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    /// The live cells with their area numbers. The number is an ordinal among
+    /// them, not the cell identity.
+    fn areas(&self) -> impl Iterator<Item = (usize, &Fact)> {
+        self.facts
+            .values()
+            .filter(|f| f.kind == FactKind::CellLoad && f.is_live())
+            .enumerate()
+            .map(|(i, f)| (i + 1, f))
+    }
+
+    /// The facts of `kind`, live or expired, the newest first.
+    fn newest(&self, kind: FactKind) -> Vec<&Fact> {
+        let mut facts: Vec<&Fact> = self.facts.values().filter(|f| f.kind == kind).collect();
+        facts.sort_by_key(|f| std::cmp::Reverse(f.observed_at_ms));
+        facts
+    }
+
+    fn external_bundle(&self, budget: usize, now_ms: u64) -> Bundle {
+        let lines = self.area_lines(now_ms);
         let header = format!("NKEF bundle consumer=external areas={}", lines.len());
         assemble(header, lines, budget)
     }
 }
 
-/// Header plus as many lines as fit in `budget`, in order. The header is always
-/// counted, and a line that does not fit is not admitted, first one included.
-fn assemble(header: String, lines: Vec<String>, budget: usize) -> Bundle {
+/// How much of an answer fits in `budget`: the lines admitted, in order, and the
+/// tokens they and the header cost. The header is always counted, and a line that
+/// does not fit is not admitted, first one included. `None` when not even the
+/// header fits.
+fn admit(header: &str, lines: &[String], budget: usize) -> Option<(usize, usize)> {
     // Room for the trailer `tokens=N/B`.
     let trailer = 1;
-    let mut tokens = token_cost(&header) + trailer;
-    let mut text = header;
-    let mut facts = 0;
+    let mut tokens = token_cost(header) + trailer;
     if tokens > budget {
-        // Not even the header fits: an empty bundle, which the caller reports.
-        return Bundle {
-            text: String::new(),
-            tokens: 0,
-            facts: 0,
-        };
+        return None;
     }
+    let mut admitted = 0;
     for line in lines {
-        let cost = token_cost(&line);
+        let cost = token_cost(line);
         if tokens + cost > budget {
             break;
         }
         tokens += cost;
+        admitted += 1;
+    }
+    Some((admitted, tokens))
+}
+
+/// The header with its trailer, which reports the true total, then `lines`.
+fn answer_text(header: &str, lines: &[String], tokens: usize, budget: usize) -> String {
+    let mut text = format!("{header} tokens={tokens}/{budget}");
+    for line in lines {
         text.push('\n');
-        text.push_str(&line);
-        facts += 1;
+        text.push_str(line);
     }
-    // The header's trailer token, appended last so it reports the true total.
-    if let Some(end) = text.find('\n') {
-        text.insert_str(end, &format!(" tokens={tokens}/{budget}"));
-    } else {
-        let _ = write!(text, " tokens={tokens}/{budget}");
-    }
-    Bundle {
-        text,
-        tokens,
-        facts,
+    text
+}
+
+/// Header plus as many lines as fit in `budget`. When not even the header fits,
+/// an empty bundle, which the caller reports.
+fn assemble(header: String, lines: Vec<String>, budget: usize) -> Bundle {
+    match admit(&header, &lines, budget) {
+        Some((facts, tokens)) => Bundle {
+            text: answer_text(&header, &lines[..facts], tokens, budget),
+            tokens,
+            facts,
+        },
+        None => Bundle {
+            text: String::new(),
+            tokens: 0,
+            facts: 0,
+        },
     }
 }
 
