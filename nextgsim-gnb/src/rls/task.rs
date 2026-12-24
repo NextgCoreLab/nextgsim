@@ -2459,7 +2459,10 @@ mod tests {
         const STI: u64 = 0x0868;
 
         /// Runs an RLS task on the queues of `task_base` and lets it find the UE.
-        /// Returns the UE and its id, from the RRC task's queue.
+        /// Returns the UE and its id, from the RRC task's queue. From then on the UE
+        /// sends heartbeats, as a real one does: the cell forgets a silent UE after
+        /// two seconds, which is less than a bearer with PDCP may need to go on
+        /// after an overload.
         async fn on_a_running_cell(
             task_base: &GnbTaskBase,
             rls_rx: mpsc::Receiver<TaskMessage<RlsMessage>>,
@@ -2485,10 +2488,11 @@ mod tests {
                 offset_mm: [0; 3],
                 motion: None,
             });
+            let heartbeat = codec::encode(&heartbeat);
             let found = async {
                 loop {
                     // Again until the task has bound its socket.
-                    let _ = ue.socket.send_to(&codec::encode(&heartbeat), gnb).await;
+                    let _ = ue.socket.send_to(&heartbeat, gnb).await;
                     let wait = Duration::from_millis(100);
                     if let Ok(msg) = tokio::time::timeout(wait, rrc_rx.recv()).await {
                         return msg;
@@ -2496,7 +2500,16 @@ mod tests {
                 }
             };
             match tokio::time::timeout(STOPPED, found).await {
-                Ok(Some(TaskMessage::Message(RrcMessage::SignalDetected { ue_id }))) => (ue, ue_id),
+                Ok(Some(TaskMessage::Message(RrcMessage::SignalDetected { ue_id }))) => {
+                    let socket = ue.socket.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            let _ = socket.send_to(&heartbeat, gnb).await;
+                        }
+                    });
+                    (ue, ue_id)
+                }
                 other => panic!("the cell must find the UE, got {other:?}"),
             }
         }
@@ -2583,7 +2596,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_overload_in_both_directions_does_not_stop_the_user_plane() {
         use nextgsim_gtp::codec::{GtpHeader, PduSessionInfo};
-        const FLOOD: usize = 4000;
+        // Fewer than half of the 12-bit PDCP SNs: with more, the COUNT of a later
+        // packet is ambiguous when all of these are lost (TS 38.323 §5.2.1 NOTE 1).
+        const FLOOD: usize = 1500;
         const LATER: &[u8] = b"after the overload";
 
         let (task_base, _app_rx, _ngap_rx, mut rrc_rx, gtp_rx, rls_rx, _sctp_rx) =
