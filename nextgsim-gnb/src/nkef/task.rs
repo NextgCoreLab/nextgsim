@@ -204,6 +204,7 @@ impl NkefTask {
             history: &self.history,
             route: &self.route,
             boundary_off: BOUNDARY_OFF,
+            tees_dropped: tees_dropped(&self.task_base),
         };
         let sources = self
             .catalogue
@@ -253,6 +254,7 @@ impl NkefTask {
             history: &self.history,
             route: &self.route,
             boundary_off: BOUNDARY_OFF,
+            tees_dropped: tees_dropped(&self.task_base),
         };
         match self
             .catalogue

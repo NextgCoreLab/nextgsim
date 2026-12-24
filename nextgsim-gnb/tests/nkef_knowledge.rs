@@ -242,6 +242,23 @@ async fn an_answer_after_a_dropped_message_is_not_complete() {
         let changes = gnb.cli("nkef-changes").await.unwrap();
         assert!(changes.contains(" tees_dropped=2 truncated=false\n"));
     }
+    // A consumer is told as well, unless the NRF is the source.
+    for (consumer, source, told) in [
+        ("agent-a", "ran-load", true),
+        ("agent-a", "network-changes", true),
+        ("agent-b", "ran-load", true),
+        ("agent-a", "nrf-profiles", false),
+    ] {
+        let answer = gnb
+            .cli(&format!(
+                "nkef-retrieve --consumer {consumer} --source {source} --budget 500"
+            ))
+            .await
+            .unwrap();
+        let head = answer.lines().next().unwrap();
+        assert_eq!(head.contains(" tees_dropped=2 tokens="), told, "{head}");
+        assert_eq!(answer.split_whitespace().count(), number(head, "tokens"));
+    }
     assert!(gnb.status().await.ends_with(" tees_dropped=2"));
 }
 
