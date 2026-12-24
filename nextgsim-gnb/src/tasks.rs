@@ -1654,6 +1654,13 @@ impl<T> TaskHandle<T> {
         self.tx.send(TaskMessage::Shutdown).await
     }
 
+    /// Waits for room for one message and reserves it.
+    pub async fn reserve_owned(
+        self,
+    ) -> Result<mpsc::OwnedPermit<TaskMessage<T>>, mpsc::error::SendError<()>> {
+        self.tx.reserve_owned().await
+    }
+
     /// Returns true if the task channel is closed.
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
@@ -1692,6 +1699,9 @@ pub struct GnbTaskBase {
     /// How far each UE the RLS hears is from this gNB (written by RLS, read by
     /// NGAP for the NRPPa gNB Rx-Tx measurement, #347).
     pub ue_distances: UeDistances,
+    /// User data dropped between the GTP and RLS tasks (written by them, read by
+    /// the CLI's `status`, #868).
+    pub user_plane_drops: crate::queues::UserPlaneDrops,
     /// Demo D442S (nextgsim#451): consent, the linkable UEs, the hold-offs and
     /// the hint ledger, shared by the SEN2 client, RRC, NGAP and the CLI.
     #[cfg(feature = "demo-d442s-sense-to-connect")]
@@ -1813,6 +1823,7 @@ impl GnbTaskBase {
             sixg: None,
             rel18: None,
             ue_distances: UeDistances::default(),
+            user_plane_drops: crate::queues::UserPlaneDrops::default(),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             sensing_hints: crate::sensing_hints::SensingHints::new(consent_default),
         };

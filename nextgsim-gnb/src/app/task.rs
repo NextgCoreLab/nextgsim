@@ -699,6 +699,7 @@ mod tests {
             sixg: None,
             rel18: None,
             ue_distances: crate::tasks::UeDistances::default(),
+            user_plane_drops: crate::queues::UserPlaneDrops::default(),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             sensing_hints: crate::sensing_hints::SensingHints::default(),
         }

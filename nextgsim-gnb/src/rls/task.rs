@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio::time::interval;
 use tracing::{debug, error, info, trace, warn};
 
+use crate::queues::{Outbox, UserDataSender};
 use crate::tasks::{
     AgentMessage, GnbTaskBase, GtpMessage, NwdafMessage, RlsMessage, RrcMessage, Task, TaskMessage,
 };
@@ -63,6 +64,10 @@ const NWDAF_DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
 pub struct RlsTask {
     /// Task base for inter-task communication
     task_base: GnbTaskBase,
+    /// Uplink user data to the GTP task: dropped when its queue is full (#868).
+    to_gtp: UserDataSender<GtpMessage>,
+    /// Signalling to the RRC task: kept while its queue is full (#868).
+    to_rrc: Outbox<RrcMessage>,
     /// Cell tracker for UE discovery
     cell_tracker: GnbCellTracker,
     /// Mapping from UE ID to socket address
@@ -216,6 +221,8 @@ impl RlsTask {
         let bind_address = SocketAddr::new(task_base.config.link_ip, DEFAULT_RLS_PORT);
 
         Self {
+            to_gtp: task_base.user_plane_drops.uplink_sender(&task_base.gtp_tx),
+            to_rrc: Outbox::new("RRC", &task_base.rrc_tx),
             task_base,
             cell_tracker,
             ue_addresses: HashMap::new(),
@@ -260,6 +267,8 @@ impl RlsTask {
         let cell_tracker = build_cell_tracker(&task_base.config, sti, phy_location);
 
         Self {
+            to_gtp: task_base.user_plane_drops.uplink_sender(&task_base.gtp_tx),
+            to_rrc: Outbox::new("RRC", &task_base.rrc_tx),
             task_base,
             cell_tracker,
             ue_addresses: HashMap::new(),
@@ -555,7 +564,7 @@ impl RlsTask {
     /// very case reordering exists to bound. Ticked from the same timer that drives
     /// the RLC timers.
     #[cfg(feature = "drb-pdcp")]
-    async fn poll_pdcp_timers(&mut self) {
+    fn poll_pdcp_timers(&mut self) {
         let now_ms = self.pdcp_now_ms();
         let mut delivered: Vec<(i32, i32, Vec<u8>)> = Vec::new();
         for ((ue_id, drb_id), pdcp) in &mut self.pdcp_entities {
@@ -589,9 +598,7 @@ impl RlsTask {
                 psi: self.psi_for_drb(ue_id, drb_id),
                 pdu: OctetString::from_slice(&sdu),
             };
-            if let Err(e) = self.task_base.gtp_tx.send(msg).await {
-                error!("Failed to send a reordered uplink SDU to GTP: {e}");
-            }
+            self.to_gtp.offer(msg);
         }
     }
 
@@ -717,14 +724,8 @@ impl RlsTask {
                     self.sti_to_ue_id.insert(sti, ue_id_i32);
 
                     // Notify RRC task about signal detection
-                    if let Err(e) = self
-                        .task_base
-                        .rrc_tx
-                        .send(RrcMessage::SignalDetected { ue_id: ue_id_i32 })
-                        .await
-                    {
-                        error!("Failed to send SignalDetected to RRC: {}", e);
-                    }
+                    self.to_rrc
+                        .send(RrcMessage::SignalDetected { ue_id: ue_id_i32 });
                 }
                 GnbTrackerEvent::UeLost { ue_id } => {
                     info!("UE lost: ue_id={}", ue_id);
@@ -988,7 +989,7 @@ impl RlsTask {
 
         match pdu.pdu_type {
             PduType::Rrc => {
-                self.handle_uplink_rrc(ue_id, pdu).await;
+                self.handle_uplink_rrc(ue_id, pdu);
             }
             PduType::Data => {
                 self.handle_uplink_data(ue_id, pdu).await;
@@ -1000,7 +1001,7 @@ impl RlsTask {
     }
 
     /// Handles uplink RRC message from UE
-    async fn handle_uplink_rrc(&self, ue_id: i32, pdu: &RlsPduTransmission) {
+    fn handle_uplink_rrc(&mut self, ue_id: i32, pdu: &RlsPduTransmission) {
         let channel = match RrcChannel::from_u32(pdu.payload) {
             Some(ch) => ch,
             None => {
@@ -1025,9 +1026,7 @@ impl RlsTask {
             c_rnti: pdu.c_rnti,
         };
 
-        if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-            error!("Failed to send uplink RRC to RRC task: {}", e);
-        }
+        self.to_rrc.send(msg);
     }
 
     /// Handles uplink user plane data from UE.
@@ -1138,9 +1137,7 @@ impl RlsTask {
                 psi,
                 pdu: data,
             };
-            if let Err(e) = self.task_base.gtp_tx.send(msg).await {
-                error!("Failed to send uplink data to GTP task: {}", e);
-            }
+            self.to_gtp.offer(msg);
         }
     }
 
@@ -1633,6 +1630,10 @@ impl Task for RlsTask {
             return;
         }
 
+        let Some(socket) = self.socket.clone() else {
+            return;
+        };
+
         info!("RLS task started on {}", self.bind_address);
 
         let mut heartbeat_timer = interval(Duration::from_millis(HEARTBEAT_CHECK_INTERVAL_MS));
@@ -1709,16 +1710,12 @@ impl Task for RlsTask {
                                 RlsMessage::UplinkRrc { ue_id, rrc_channel, data } => {
                                     // Internal uplink RRC (forwarded from receive handler)
                                     let msg = RrcMessage::UplinkRrc { ue_id, rrc_channel, data, c_rnti: None };
-                                    if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                                        error!("Failed to forward uplink RRC: {}", e);
-                                    }
+                                    self.to_rrc.send(msg);
                                 }
                                 RlsMessage::UplinkData { ue_id, psi, pdu } => {
                                     // Internal uplink data (forwarded from receive handler)
                                     let msg = GtpMessage::DataPduDelivery { ue_id, psi, pdu };
-                                    if let Err(e) = self.task_base.gtp_tx.send(msg).await {
-                                        error!("Failed to forward uplink data: {}", e);
-                                    }
+                                    self.to_gtp.offer(msg);
                                 }
                                 RlsMessage::RadioLinkFailure { ue_id, cause } => {
                                     warn!("Radio link failure for UE[{}]: {:?}", ue_id, cause);
@@ -1735,18 +1732,18 @@ impl Task for RlsTask {
                     }
                 }
 
-                // Handle incoming UDP packets
+                // Signalling the RRC task had no room for (#868).
+                () = self.to_rrc.deliver_next() => {}
+
+                // Handle incoming UDP packets. While too much signalling waits for
+                // the RRC task, they wait in the socket's own buffer.
                 result = async {
-                    if let Some(socket) = &self.socket {
-                        let mut buf = vec![0u8; UDP_BUFFER_SIZE];
-                        socket.recv_from(&mut buf).await.ok().map(|(len, addr)| {
-                            buf.truncate(len);
-                            (OctetString::from_slice(&buf), addr)
-                        })
-                    } else {
-                        None
-                    }
-                } => {
+                    let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+                    socket.recv_from(&mut buf).await.ok().map(|(len, addr)| {
+                        buf.truncate(len);
+                        (OctetString::from_slice(&buf), addr)
+                    })
+                }, if !self.to_rrc.is_full() => {
                     if let Some((data, source)) = result {
                         self.handle_receive_rls_message(data, source).await;
                     }
@@ -1758,7 +1755,7 @@ impl Task for RlsTask {
                     self.send_pending_acks().await;
                     self.poll_rlc_timers().await;
                     #[cfg(feature = "drb-pdcp")]
-                    self.poll_pdcp_timers().await;
+                    self.poll_pdcp_timers();
                     // Cell load rides the same tick rather than owning a timer:
                     // it is a rate over the elapsed window, which is measured,
                     // so the period only sets the reporting granularity.
@@ -2440,6 +2437,386 @@ mod tests {
         {
             payload
         }
+    }
+
+    // ========================================================================
+    // Full queues between the tasks (#868)
+    // ========================================================================
+
+    /// No step of the tests below takes this long unless a task has stopped.
+    const STOPPED: Duration = Duration::from_secs(10);
+
+    /// A UE on the wire with one bearer, DRB 1, and what it sends on it.
+    struct TestUe {
+        socket: Arc<UdpSocket>,
+        gnb: SocketAddr,
+        sn: u16,
+        #[cfg(feature = "drb-pdcp")]
+        pdcp: nextgsim_pdcp::Pdcp,
+    }
+
+    impl TestUe {
+        const STI: u64 = 0x0868;
+
+        /// Runs an RLS task on the queues of `task_base` and lets it find the UE.
+        /// Returns the UE and its id, from the RRC task's queue.
+        async fn on_a_running_cell(
+            task_base: &GnbTaskBase,
+            rls_rx: mpsc::Receiver<TaskMessage<RlsMessage>>,
+            rrc_rx: &mut mpsc::Receiver<TaskMessage<RrcMessage>>,
+        ) -> (Self, i32) {
+            let gnb = {
+                let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
+                probe.local_addr().unwrap()
+            };
+            let mut task = RlsTask::with_bind_address(task_base.clone(), gnb);
+            tokio::spawn(async move { task.run(rls_rx).await });
+            let socket = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
+            let ue = Self {
+                socket: Arc::new(socket),
+                gnb,
+                sn: 0,
+                #[cfg(feature = "drb-pdcp")]
+                pdcp: nextgsim_pdcp::Pdcp::new(nextgsim_pdcp::PdcpConfig::default()),
+            };
+            let heartbeat = RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
+                sti: Self::STI,
+                sim_pos: SimCoord::new(0, 0, 0),
+                offset_mm: [0; 3],
+                motion: None,
+            });
+            let found = async {
+                loop {
+                    // Again until the task has bound its socket.
+                    let _ = ue.socket.send_to(&codec::encode(&heartbeat), gnb).await;
+                    let wait = Duration::from_millis(100);
+                    if let Ok(msg) = tokio::time::timeout(wait, rrc_rx.recv()).await {
+                        return msg;
+                    }
+                }
+            };
+            match tokio::time::timeout(STOPPED, found).await {
+                Ok(Some(TaskMessage::Message(RrcMessage::SignalDetected { ue_id }))) => (ue, ue_id),
+                other => panic!("the cell must find the UE, got {other:?}"),
+            }
+        }
+
+        /// The next uplink PDU on the bearer, carrying `payload`.
+        fn uplink_pdu(&mut self, payload: &[u8]) -> Bytes {
+            #[cfg(feature = "sdap-dataplane")]
+            let payload = &nextgsim_pdcp::sdap::build_ul_pdu(TEST_QFI, payload).expect("SDAP")[..];
+            #[cfg(feature = "drb-pdcp")]
+            let data = {
+                self.pdcp.submit_sdu(payload, 0);
+                self.pdcp.take_transmittable(0).pop().expect("a PDCP PDU")
+            };
+            #[cfg(not(feature = "drb-pdcp"))]
+            let data = payload.to_vec();
+            let rlc = nextgsim_rlc::RlcUmPdu {
+                si: nextgsim_rlc::SegmentationInfo::FullSdu,
+                sn: self.sn,
+                so: None,
+                data,
+            };
+            self.sn = (self.sn + 1) % 4096;
+            self.framed(PduType::Data, 1, rlc.encode_sn12())
+        }
+
+        fn framed(&self, pdu_type: PduType, payload: u32, pdu: Vec<u8>) -> Bytes {
+            codec::encode(&RlsProtocolMessage::PduTransmission(RlsPduTransmission {
+                sti: Self::STI,
+                pdu_type,
+                pdu_id: 0,
+                payload,
+                pdu: Bytes::from(pdu),
+                c_rnti: None,
+            }))
+        }
+
+        async fn send_data(&mut self, payload: &[u8]) {
+            let pdu = self.uplink_pdu(payload);
+            self.socket.send_to(&pdu, self.gnb).await.expect("uplink");
+        }
+
+        async fn send_rrc(&self, pdu: Vec<u8>) {
+            let framed = self.framed(PduType::Rrc, RrcChannel::UlDcch as u32, pdu);
+            self.socket.send_to(&framed, self.gnb).await.expect("RRC");
+        }
+    }
+
+    /// The payload of the next user data packet in the GTP task's queue.
+    async fn next_uplink(rx: &mut mpsc::Receiver<TaskMessage<GtpMessage>>) -> Vec<u8> {
+        match tokio::time::timeout(STOPPED, rx.recv()).await {
+            Ok(Some(TaskMessage::Message(GtpMessage::DataPduDelivery { pdu, .. }))) => {
+                pdu.into_vec()
+            }
+            other => panic!("expected uplink user data, got {other:?}"),
+        }
+    }
+
+    /// The PDU of the next uplink RRC message in the RRC task's queue.
+    async fn next_uplink_rrc(rx: &mut mpsc::Receiver<TaskMessage<RrcMessage>>) -> Vec<u8> {
+        match tokio::time::timeout(STOPPED, rx.recv()).await {
+            Ok(Some(TaskMessage::Message(RrcMessage::UplinkRrc { data, .. }))) => data.into_vec(),
+            other => panic!("expected uplink RRC, got {other:?}"),
+        }
+    }
+
+    async fn wait_for_uplink_drops(task_base: &GnbTaskBase, expected: u64) {
+        let drops = &task_base.user_plane_drops;
+        let reached = async {
+            while drops.uplink() < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let reached = tokio::time::timeout(STOPPED, reached).await;
+        assert!(
+            reached.is_ok(),
+            "{} packet(s) dropped, expected {expected}",
+            drops.uplink()
+        );
+    }
+
+    /// The GTP and RLS tasks together, with room for one message in each queue and
+    /// more traffic in both directions than they can take: neither stops, and
+    /// packets sent afterwards arrive on both sides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_overload_in_both_directions_does_not_stop_the_user_plane() {
+        use nextgsim_gtp::codec::{GtpHeader, PduSessionInfo};
+        const FLOOD: usize = 4000;
+        const LATER: &[u8] = b"after the overload";
+
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 1);
+        let (mut ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+        let upf = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (mut gtp, gnb_n3) = crate::gtp::GtpTask::with_test_session(
+            task_base.clone(),
+            ue_id as u32,
+            upf.local_addr().unwrap(),
+        )
+        .await;
+        tokio::spawn(async move { gtp.run(gtp_rx).await });
+
+        // Whoever sees `LATER` in a datagram is done.
+        let arrival = |socket: Arc<UdpSocket>| {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+                loop {
+                    let len = socket.recv(&mut buf).await.expect("recv");
+                    if buf[..len].windows(LATER.len()).any(|w| w == LATER) {
+                        return;
+                    }
+                }
+            })
+        };
+        let at_ue = arrival(ue.socket.clone());
+        let at_upf = arrival(upf.clone());
+
+        let downlink = |payload: &'static [u8]| {
+            GtpHeader::g_pdu(0x2000, Bytes::from_static(payload))
+                .with_pdu_session_info(PduSessionInfo::downlink(9))
+                .encode()
+        };
+        let down = {
+            let (upf, gpdu) = (upf.clone(), downlink(b"flood"));
+            tokio::spawn(async move {
+                for _ in 0..FLOOD {
+                    let _ = upf.send_to(&gpdu, gnb_n3).await;
+                }
+            })
+        };
+        for _ in 0..FLOOD {
+            let pdu = ue.uplink_pdu(b"flood");
+            let _ = ue.socket.send_to(&pdu, ue.gnb).await;
+        }
+        down.await.unwrap();
+
+        let later = async {
+            while !(at_ue.is_finished() && at_upf.is_finished()) {
+                ue.send_data(LATER).await;
+                upf.send_to(&downlink(LATER), gnb_n3).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let arrived = tokio::time::timeout(STOPPED, later).await;
+        assert!(
+            arrived.is_ok(),
+            "a later packet must get through; at the UE: {}, at the UPF: {}",
+            at_ue.is_finished(),
+            at_upf.is_finished()
+        );
+        at_ue.await.unwrap();
+        at_upf.await.unwrap();
+    }
+
+    /// Traffic that fits the queues loses nothing and counts nothing.
+    #[tokio::test]
+    async fn traffic_that_fits_the_queues_is_not_dropped() {
+        use nextgsim_gtp::codec::{GtpHeader, PduSessionInfo};
+        const PACKETS: usize = 100;
+
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), crate::tasks::DEFAULT_CHANNEL_CAPACITY);
+        let (mut ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut gtp, gnb_n3) = crate::gtp::GtpTask::with_test_session(
+            task_base.clone(),
+            ue_id as u32,
+            upf.local_addr().unwrap(),
+        )
+        .await;
+        tokio::spawn(async move { gtp.run(gtp_rx).await });
+        let gpdu = GtpHeader::g_pdu(0x2000, Bytes::from_static(b"down"))
+            .with_pdu_session_info(PduSessionInfo::downlink(9))
+            .encode();
+        for _ in 0..PACKETS {
+            ue.send_data(b"up").await;
+            upf.send_to(&gpdu, gnb_n3).await.unwrap();
+        }
+
+        let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+        let all = async {
+            for _ in 0..PACKETS {
+                upf.recv(&mut buf).await.unwrap();
+            }
+            let mut at_ue = 0;
+            while at_ue < PACKETS {
+                let len = ue.socket.recv(&mut buf).await.unwrap();
+                at_ue += usize::from(buf[..len].ends_with(b"down"));
+            }
+        };
+        tokio::time::timeout(STOPPED, all)
+            .await
+            .expect("every packet arrives");
+        let drops = &task_base.user_plane_drops;
+        assert_eq!((drops.uplink(), drops.downlink()), (0, 0));
+    }
+
+    /// With the GTP queue full, uplink user data is dropped and counted while
+    /// signalling arrives: from the UE to the RRC task, and from another task to
+    /// the GTP task, ahead of user data that comes later.
+    #[tokio::test]
+    async fn signalling_arrives_while_uplink_user_data_is_dropped() {
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, mut gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 1);
+        let (mut ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+        for n in 0..10u8 {
+            ue.send_data(&[n; 8]).await;
+        }
+        wait_for_uplink_drops(&task_base, 9).await;
+
+        for n in 0..3u8 {
+            ue.send_rrc(vec![n]).await;
+            assert_eq!(next_uplink_rrc(&mut rrc_rx).await, [n]);
+        }
+
+        let gtp_tx = task_base.gtp_tx.clone();
+        let release = tokio::spawn(async move {
+            gtp_tx
+                .send(GtpMessage::SessionRelease { ue_id, psi: 1 })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for n in 10..15u8 {
+            ue.send_data(&[n; 8]).await;
+        }
+        wait_for_uplink_drops(&task_base, 14).await;
+        assert_eq!(next_uplink(&mut gtp_rx).await, [0; 8]);
+        assert!(matches!(
+            tokio::time::timeout(STOPPED, gtp_rx.recv()).await,
+            Ok(Some(TaskMessage::Message(GtpMessage::SessionRelease {
+                psi: 1,
+                ..
+            })))
+        ));
+        release.await.unwrap().unwrap();
+        assert_eq!(task_base.user_plane_drops.downlink(), 0);
+
+        // The internal form of an uplink packet is user data too.
+        for n in 0..3u8 {
+            let msg = RlsMessage::UplinkData {
+                ue_id,
+                psi: 1,
+                pdu: vec![n].into(),
+            };
+            tokio::time::timeout(STOPPED, task_base.rls_tx.send(msg))
+                .await
+                .expect("the RLS task reads its queue")
+                .unwrap();
+        }
+        wait_for_uplink_drops(&task_base, 16).await;
+        assert_eq!(next_uplink(&mut gtp_rx).await, [0]);
+    }
+
+    /// An RRC task that does not read, and more uplink RRC than the RLS task keeps
+    /// for it: the RLS task still handles its own queue, and every message arrives
+    /// in order once the RRC task reads again.
+    #[tokio::test]
+    async fn a_full_rrc_queue_does_not_stop_the_task_and_loses_nothing() {
+        const MESSAGES: u16 = crate::queues::OUTBOX_LIMIT as u16 + 30;
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 1);
+        let (ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+        for n in 0..MESSAGES {
+            ue.send_rrc(n.to_be_bytes().to_vec()).await;
+            if n % 16 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        for n in 0..5u8 {
+            let msg = RlsMessage::DownlinkRrc {
+                ue_id,
+                rrc_channel: RrcChannel::DlDcch,
+                pdu_id: 0,
+                data: OctetString::from_slice(&[n]),
+            };
+            tokio::time::timeout(STOPPED, task_base.rls_tx.send(msg))
+                .await
+                .expect("the RLS task reads its queue")
+                .unwrap();
+        }
+        let mut downlink = Vec::new();
+        while downlink.len() < 5 {
+            let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+            let len = tokio::time::timeout(STOPPED, ue.socket.recv(&mut buf))
+                .await
+                .expect("the downlink RRC reaches the UE")
+                .unwrap();
+            buf.truncate(len);
+            if let Ok(RlsProtocolMessage::PduTransmission(pdu)) = codec::decode(&Bytes::from(buf)) {
+                downlink.push(pdu.pdu[0]);
+            }
+        }
+        assert_eq!(downlink, [0, 1, 2, 3, 4]);
+
+        for n in 0..MESSAGES {
+            assert_eq!(next_uplink_rrc(&mut rrc_rx).await, n.to_be_bytes());
+        }
+    }
+
+    /// Packets PDCP held for reordering and releases at once, more than the GTP
+    /// queue has room for: those that are not dropped keep their order.
+    #[cfg(feature = "drb-pdcp")]
+    #[tokio::test]
+    async fn reordered_sdus_keep_their_order_when_some_are_dropped() {
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, mut gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 2);
+        let (mut ue, _) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+        // The first PDU is lost, so the others wait for t-Reordering. They also
+        // arrive out of order.
+        let pdus: Vec<Bytes> = (0..=4u8).map(|n| ue.uplink_pdu(&[n; 8])).collect();
+        for n in [3, 1, 4, 2] {
+            ue.socket.send_to(&pdus[n], ue.gnb).await.unwrap();
+        }
+        wait_for_uplink_drops(&task_base, 2).await;
+        assert_eq!(next_uplink(&mut gtp_rx).await, [1; 8]);
+        assert_eq!(next_uplink(&mut gtp_rx).await, [2; 8]);
+        ue.send_data(&[5; 8]).await;
+        assert_eq!(next_uplink(&mut gtp_rx).await, [5; 8]);
+        assert_eq!(task_base.user_plane_drops.uplink(), 2);
     }
 
     /// #347: the RLS records how far each UE it hears is, from the position in

@@ -66,6 +66,7 @@ The gNB binary's own modules (`src/lib.rs` declares them all):
 | Module | Path | Responsibility |
 |---|---|---|
 | `app` | `src/app/` | Config load/validate (`config_loader`), command parsing/handling (`cmd_handler`), status reporting (`status`), App task loop (`task`), which hosts the UDP CLI server from `nextgsim-common/src/cli_server.rs`. Central coordinator. |
+| `queues` | `src/queues.rs` | How GTP and RLS send without waiting: user data is dropped and counted when the next queue is full, signalling is kept in order (#868). |
 | `tasks` | `src/tasks.rs` | Actor framework: `Task` trait, `GnbTaskBase`, `TaskHandle`, `TaskManager`, all inter-task message enums, and the constants (`DEFAULT_CHANNEL_CAPACITY = 256`, `NGAP_PPID = 60`). |
 | `ngap` | `src/ngap/` | N2 control plane: `NgapTask` (`task.rs`), AMF context (`amf_context.rs`), UE context (`ue_context.rs`), RACS capability cache (`racs.rs`), unknown-IE handling by criticality (`unknown_ies.rs`, TS 38.413 §10.3.4), NGAP timers, UP security indication. |
 | `rrc` | `src/rrc/` | Air-interface control: `RrcTask` (`task.rs`), connection/state management (`connection.rs`, `ue_context.rs`), transactions, handover, redcap, energy-saving, NTN (`ntn_gnb.rs`). |

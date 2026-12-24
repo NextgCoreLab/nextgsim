@@ -83,6 +83,7 @@ pub mod congestion;
 pub mod demo;
 pub mod gtp;
 pub mod ngap;
+pub mod queues;
 pub mod rls;
 pub mod rrc;
 pub mod sctp;

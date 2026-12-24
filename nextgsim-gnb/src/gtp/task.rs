@@ -26,6 +26,7 @@ use nextgsim_gtp::tunnel::{GtpTunnel, PduSession, TunnelError, TunnelManager, GT
 use nextgsim_ngap::procedures::pdu_session_resource_notify::NotifyCause;
 use nextgsim_ngap::procedures::transfer::QosMonitoringRequest;
 
+use crate::queues::{Outbox, UserDataSender};
 use crate::tasks::UeReleaseRequestCause;
 use crate::tasks::{
     GnbTaskBase, GtpMessage, GtpUeContextUpdate, NgapMessage, PduSessionResource, RlsMessage, Task,
@@ -99,6 +100,10 @@ const UPLINK_WITHOUT_SESSION_LOG_EVERY: u64 = 1000;
 pub struct GtpTask {
     /// Task base with handles to other tasks
     task_base: GnbTaskBase,
+    /// Downlink user data to the RLS task: dropped when its queue is full (#868).
+    to_rls: UserDataSender<RlsMessage>,
+    /// Signalling to the NGAP task: kept while its queue is full (#868).
+    to_ngap: Outbox<NgapMessage>,
     /// UDP socket for GTP-U
     udp_socket: Option<Arc<UdpSocket>>,
     /// UE contexts indexed by UE ID
@@ -200,6 +205,10 @@ impl GtpTask {
         });
         let path_supervisor = PathSupervisor::new(task_base.config.gtpu_echo_max_misses);
         Self {
+            to_rls: task_base
+                .user_plane_drops
+                .downlink_sender(&task_base.rls_tx),
+            to_ngap: Outbox::new("NGAP", &task_base.ngap_tx),
             task_base,
             udp_socket: None,
             ue_contexts: HashMap::new(),
@@ -298,7 +307,7 @@ impl GtpTask {
     /// the inactivity timer: UE CONTEXT RELEASE REQUEST, cause user-inactivity
     /// (TS 38.413 §8.3.2, §9.3.1.2). The AMF's UE CONTEXT RELEASE COMMAND then
     /// releases RRC through the existing path, and the UE goes to CM-IDLE.
-    async fn release_inactive_ues(&mut self) {
+    fn release_inactive_ues(&mut self) {
         for ue_id in self.take_inactive_ues(tokio::time::Instant::now()) {
             info!(
                 "UE[{ue_id}]: no user-plane activity for {:?}; requesting a release \
@@ -309,9 +318,7 @@ impl GtpTask {
                 ue_id,
                 cause: UeReleaseRequestCause::UserInactivity,
             };
-            if let Err(e) = self.task_base.ngap_tx.send(msg).await {
-                error!("Failed to request the user-inactivity release of UE[{ue_id}]: {e}");
-            }
+            self.to_ngap.send(msg);
         }
     }
 
@@ -989,9 +996,7 @@ impl GtpTask {
             pdu: response.into(),
         };
 
-        if let Err(e) = self.task_base.rls_tx.send(msg).await {
-            error!("Failed to send loopback data to RLS: {}", e);
-        } else {
+        if self.to_rls.offer(msg) {
             debug!(
                 "Sent loopback data: ue_id={}, psi={}, drb_id={}",
                 ue_id, psi, drb_id
@@ -1130,9 +1135,7 @@ impl GtpTask {
                     pdu: pdu.into(),
                 };
 
-                if let Err(e) = self.task_base.rls_tx.send(msg).await {
-                    error!("Failed to send downlink data to RLS: {}", e);
-                } else {
+                if self.to_rls.offer(msg) {
                     trace!(
                         "Forwarded downlink data: ue_id={}, psi={}, drb_id={}, qfi={:?}, rqi={}, \
                          {} bytes",
@@ -1324,8 +1327,7 @@ impl GtpTask {
                 // the other direction. Added here rather than left for the restart path
                 // alone, because a module where one purge reports and its neighbour does
                 // not is worse than either behaviour on its own.
-                self.report_released_sessions(vec![(ue_id, psi)], "an Error Indication")
-                    .await;
+                self.report_released_sessions(vec![(ue_id, psi)], "an Error Indication");
             }
             Err(e) => error!("Failed to release ue_id={ue_id} psi={psi}: {e}"),
         }
@@ -1403,7 +1405,7 @@ impl GtpTask {
             "Purged {} PDU session(s) toward {peer} after {reason} (TS 23.007 §20)",
             released.len()
         );
-        self.report_released_sessions(released, reason).await;
+        self.report_released_sessions(released, reason);
     }
 
     /// Tell the AMF about PDU sessions this gNB has already released, so the 5GC stops
@@ -1429,7 +1431,7 @@ impl GtpTask {
     /// message, so an AMF that is down when this is sent never learns. That ceiling is
     /// `send_pdu_session_resource_notify`'s and is recorded there; it is not made worse
     /// here.
-    async fn report_released_sessions(&self, released: Vec<(u32, u8)>, reason: &str) {
+    fn report_released_sessions(&mut self, released: Vec<(u32, u8)>, reason: &str) {
         let mut per_ue: BTreeMap<u32, Vec<(u8, NotifyCause)>> = BTreeMap::new();
         for (ue_id, psi) in released {
             per_ue
@@ -1446,12 +1448,8 @@ impl GtpTask {
                 // gone, not degraded.
                 notified_sessions: Vec::new(),
             };
-            if let Err(e) = self.task_base.ngap_tx.send(msg).await {
-                error!(
-                    "Could not report the sessions released for ue_id={ue_id} after \
-                     {reason} to the NGAP task: {e}"
-                );
-            }
+            debug!("Reporting the sessions released for ue_id={ue_id} after {reason}");
+            self.to_ngap.send(msg);
         }
     }
 
@@ -1619,8 +1617,13 @@ impl Task for GtpTask {
                     self.flush_due_qmp_responses().await;
                 }
 
-                _ = inactivity_check.tick(), if inactivity_enabled => {
-                    self.release_inactive_ues().await;
+                // Signalling the NGAP task had no room for (#868).
+                () = self.to_ngap.deliver_next() => {}
+
+                // Not while earlier signalling waits, so that a stuck NGAP task
+                // does not make it grow.
+                _ = inactivity_check.tick(), if inactivity_enabled && self.to_ngap.is_empty() => {
+                    self.release_inactive_ues();
                 }
 
                 // GTP-U Echo path supervision (never fires when disabled)
@@ -1934,7 +1937,7 @@ mod tests {
             .create_session(session_for(3, "127.0.0.1:2152".parse().unwrap()))
             .unwrap();
         last_activity_ago(&mut task, 3, std::time::Duration::from_secs(2));
-        task.release_inactive_ues().await;
+        task.release_inactive_ues();
         match ngap_rx.try_recv() {
             Ok(TaskMessage::Message(NgapMessage::UeContextReleaseRequest {
                 ue_id: 3,
@@ -2018,22 +2021,172 @@ mod tests {
         let mut config = test_config();
         config.qos_monitoring = qm;
         let (task_base, _, _, _, _, rls_rx, _) = GnbTaskBase::new(config, 16);
-        let mut task = GtpTask::with_loopback(task_base, false);
-        task.udp_socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
         let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let gnb_addr = SocketAddr::new(task.task_base.config.gtp_ip, GTP_U_PORT);
-        task.tunnel_manager
-            .create_session(
-                PduSession::new(
-                    1,
-                    1,
-                    GtpTunnel::new(0x1000, upf.local_addr().unwrap()),
-                    GtpTunnel::new(0x2000, gnb_addr),
-                )
-                .with_qfi(9),
-            )
-            .unwrap();
+        let (task, _) = GtpTask::with_test_session(task_base, 1, upf.local_addr().unwrap()).await;
         (task, upf, rls_rx)
+    }
+
+    impl GtpTask {
+        /// A task on an ephemeral port with one session, for `ue_id` and PSI 1, to
+        /// the UPF at `upf` (TEID 0x1000 up, 0x2000 down), and that port's address.
+        pub(crate) async fn with_test_session(
+            task_base: GnbTaskBase,
+            ue_id: u32,
+            upf: SocketAddr,
+        ) -> (Self, SocketAddr) {
+            let mut task = GtpTask::with_loopback(task_base, false);
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            task.udp_socket = Some(Arc::new(socket));
+            let gnb_addr = SocketAddr::new(task.task_base.config.gtp_ip, GTP_U_PORT);
+            task.tunnel_manager
+                .create_session(
+                    PduSession::new(
+                        ue_id,
+                        1,
+                        GtpTunnel::new(0x1000, upf),
+                        GtpTunnel::new(0x2000, gnb_addr),
+                    )
+                    .with_qfi(9),
+                )
+                .unwrap();
+            (task, addr)
+        }
+    }
+
+    /// Waits, for a limited time, until `count` reaches `expected`.
+    async fn wait_for_drops(count: impl Fn() -> u64, expected: u64) {
+        let reached = async {
+            while count() < expected {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached)
+            .await
+            .unwrap_or_else(|_| panic!("{} packet(s) dropped, expected {expected}", count()));
+    }
+
+    /// #868: with the RLS queue full, downlink packets are dropped and counted, and
+    /// the task goes on: signalling to it and the uplink are handled.
+    #[tokio::test]
+    async fn a_full_rls_queue_drops_the_downlink_and_nothing_else() {
+        let limit = std::time::Duration::from_secs(5);
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 1);
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut task, gnb) =
+            GtpTask::with_test_session(task_base.clone(), 1, upf.local_addr().unwrap()).await;
+        tokio::spawn(async move { task.run(gtp_rx).await });
+
+        for _ in 0..10 {
+            let gpdu = GtpHeader::g_pdu(0x2000, Bytes::from_static(b"down"))
+                .with_pdu_session_info(PduSessionInfo::downlink(9))
+                .encode();
+            upf.send_to(&gpdu, gnb).await.unwrap();
+        }
+        let drops = &task_base.user_plane_drops;
+        wait_for_drops(|| drops.downlink(), 9).await;
+
+        let work = async {
+            for pdu in [&b"up 1"[..], b"up 2", b"up 3"] {
+                let msg = GtpMessage::DataPduDelivery {
+                    ue_id: 1,
+                    psi: 1,
+                    pdu: pdu.to_vec().into(),
+                };
+                task_base.gtp_tx.send(msg).await.unwrap();
+                let sent = recv_gpdu(&upf, limit).await.expect("the uplink goes on");
+                assert_eq!(sent.payload.as_ref(), pdu);
+            }
+            let release = GtpMessage::SessionRelease { ue_id: 1, psi: 1 };
+            task_base.gtp_tx.send(release).await.unwrap();
+        };
+        tokio::time::timeout(limit, work)
+            .await
+            .expect("the GTP task reads its queue");
+        assert_eq!((drops.uplink(), drops.downlink()), (0, 9));
+        assert!(matches!(
+            rls_rx.try_recv(),
+            Ok(TaskMessage::Message(RlsMessage::DownlinkData { .. }))
+        ));
+    }
+
+    /// #868: the loopback echo is user data on the same queue.
+    #[tokio::test]
+    async fn a_full_rls_queue_drops_the_loopback_echo() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 1);
+        let drops = task_base.user_plane_drops.clone();
+        let mut task = GtpTask::with_loopback(task_base, true);
+        for _ in 0..3 {
+            let echo = task.handle_uplink_data(1, 1, vec![0x60; 40]);
+            tokio::time::timeout(std::time::Duration::from_secs(5), echo)
+                .await
+                .expect("the echo does not wait for the RLS task");
+        }
+        assert_eq!((drops.uplink(), drops.downlink()), (0, 2));
+    }
+
+    /// #868: sessions the UPF no longer knows and idle UEs give the NGAP task more
+    /// messages than its queue holds while it reads none. The GTP task goes on, and all of them
+    /// arrive, in order, once it reads.
+    #[tokio::test]
+    async fn a_full_ngap_queue_does_not_stop_the_task_and_loses_nothing() {
+        let limit = std::time::Duration::from_secs(5);
+        let mut config = test_config();
+        config.inactivity_timer_secs = Some(3600);
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 1);
+        let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut task, gnb) =
+            GtpTask::with_test_session(task_base.clone(), 1, upf.local_addr().unwrap()).await;
+        for ue_id in 2..=5 {
+            session_on_peer(&mut task, ue_id, 1, upf.local_addr().unwrap());
+        }
+        // Idle for longer than the timer when the loop first looks.
+        let idle_since = tokio::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(3601))
+            .expect("a clock that reaches back an hour");
+        for ue_id in 6..=8 {
+            task.last_user_plane_activity.insert(ue_id, idle_since);
+        }
+        tokio::spawn(async move { task.run(gtp_rx).await });
+        for ue_id in 2..=5 {
+            // The uplink TEID `session_on_peer` gave it.
+            let teid = 0x1100 + ue_id;
+            let indication = GtpHeader::error_indication(teid, upf.local_addr().unwrap().ip());
+            upf.send_to(&indication.encode(), gnb).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        for _ in 0..3 {
+            let msg = GtpMessage::DataPduDelivery {
+                ue_id: 1,
+                psi: 1,
+                pdu: b"up".to_vec().into(),
+            };
+            tokio::time::timeout(limit, task_base.gtp_tx.send(msg))
+                .await
+                .expect("the GTP task reads its queue")
+                .unwrap();
+            recv_gpdu(&upf, limit).await.expect("the uplink goes on");
+        }
+
+        let (mut released, mut idle) = (Vec::new(), Vec::new());
+        for _ in 0..7 {
+            match tokio::time::timeout(limit, ngap_rx.recv()).await {
+                Ok(Some(TaskMessage::Message(NgapMessage::PduSessionResourceNotify {
+                    ue_id,
+                    ..
+                }))) => released.push(ue_id),
+                Ok(Some(TaskMessage::Message(NgapMessage::UeContextReleaseRequest {
+                    ue_id,
+                    ..
+                }))) => idle.push(ue_id),
+                other => panic!("expected signalling to NGAP, got {other:?}"),
+            }
+        }
+        assert_eq!((released, idle), (vec![2, 3, 4, 5], vec![6, 7, 8]));
     }
 
     fn monitoring_on(dummy_after_ms: u64) -> nextgsim_common::config::QosMonitoringConfig {

@@ -27,6 +27,19 @@ pub struct GnbStatusInfo {
     /// Whether the NGAP connection to AMF is up
     #[serde(rename = "is-ngap-up")]
     pub is_ngap_up: bool,
+    /// User data packets dropped since the start because the next task's queue was
+    /// full (#868)
+    #[serde(rename = "user-plane-drops", default)]
+    pub user_plane_drops: UserPlaneDropCounts,
+}
+
+/// The dropped user data packets of [`GnbStatusInfo`], by direction.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserPlaneDropCounts {
+    /// From the UEs towards the UPF
+    pub uplink: u64,
+    /// From the UPF towards the UEs
+    pub downlink: u64,
 }
 
 impl GnbStatusInfo {
