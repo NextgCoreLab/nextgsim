@@ -128,6 +128,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   verdicts, the vacuous-pass, frame and identity checks, and each arm's
   signature (controls, off shapes, restarts, runtime switch, unlisted SenE, senfd's tracking modes).
   Two revert arms, `442a-echo` and `442a-frame`. Part of #469
+- Demo D442F's scorer (nextgsim#798): `scripts/demo/d442f_score.py` judges a run in which the drone
+  entering a no-fly area lowers its Session-AMBR, from the AF, pcfd, smfd, UE and upfd evidence, for
+  the arms `restrict`, `observe`, `track-lost`, `pcf-restart`, `off`, `off-all` and `invalid`, and for the two
+  revert arms with `--expect-fail`. The demo page says what is non-normative. Nothing in the gNB or
+  the UE changes. It runs on nextgcore's Kubernetes overlay; there is no compose stack
 - Demo D442S `d442s-sense-to-connect` on the gNB (`--features demo-d442s-sense-to-connect`, off
   by default; needs D442A on the same gNB and a `handover_neighbours` entry, and is one of the
   handover demos, at most one per gNB). senfd's SEN2 `HINT` (nextgcore sen2/v0 §5.4) names a

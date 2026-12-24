@@ -36,6 +36,7 @@
 - [D441D: predictive N2 handover vs A3](demos/d441d-predictive-ho.md)
 - [D441E: MTLF→AnLF model provisioning and retrain](demos/d441e-model-retrain.md)
 - [D442A: a core SenF tracks a drone across two gNB Sensing Entities](demos/d442a-senf-tracking.md)
+- [D442F: a sensed geofence breach lowers the drone's session rate](demos/d442f-geofence-policy.md)
 - [D442S: a sensing result hands the drone's UE over before its A3](demos/d442s-sense-to-connect.md)
 - [D443A: the EES picks the edge server on a UPF-measured budget](demos/d443a-edge-budget.md)
 - [D443B: an edge server starts on request, scales out and leaves](demos/d443b-eas-lifecycle.md)
