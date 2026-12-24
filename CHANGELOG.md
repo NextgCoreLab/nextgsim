@@ -289,6 +289,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   which could put part of a token in the log of a caller (#842). It says where the answer is wrong,
   and an `error` member that is not a code of TS 29.510 is shown as `(unknown code)`. The `Debug`
   output of `SbiResponse` no longer shows header values or the body.
+- The gNB's GTP-U Error Indication names its own N3 address (`gtp_advertise_ip`, else `gtp_ip`) as
+  GTP-U Peer Address, as TS 29.281 §7.3.1 asks (#826). It named the UPF, so nextgcore's SMF found no
+  tunnel toward that address and left the session's user plane active.
 - Demo D443B's UE leaves an EAS that stops answering (#472): after two unanswered jobs in a row it
   now forgets what a notification said of that EAS before it selects again. Before, the re-selection
   was re-ranked back to it on its advertised estimate, so an EAS that went away without a DISABLED
