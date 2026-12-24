@@ -1420,3 +1420,95 @@ mod https {
         );
     }
 }
+
+// ---- raw-bearer (nextgsim#485) -----------------------------------------------
+
+#[cfg(feature = "raw-bearer")]
+mod raw_bearer {
+    use super::*;
+
+    const RAW: &str = "eyJhbGciOiJub25lIn0.cmF3LWJlYXJlci1jbGFpbXM.";
+
+    async fn get(c: &SbiClient, uri: &str, bearer: &str) -> SbiResult<SbiResponse> {
+        c.request_with_raw_bearer(Method::GET, uri, None, bearer)
+            .await
+    }
+
+    /// The header is the token as given; the 401 comes back with its challenge,
+    /// after one attempt, and the log names the producer but no part of the token.
+    #[tokio::test]
+    async fn it_is_sent_verbatim_once_and_never_logged() {
+        let cap = global_logs();
+        let stub = Stub::start(|_| {
+            Reply::new(401, "").header("www-authenticate", "Bearer error=\"invalid_token\"")
+        })
+        .await;
+        let c = SbiClient::new(fast());
+        match get(&c, &stub.url("/nnwdaf-x"), RAW).await {
+            Err(SbiError::Unauthorized { www_authenticate }) => {
+                assert!(www_authenticate.unwrap().contains("invalid_token"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let seen = stub.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].headers["authorization"], format!("Bearer {RAW}"));
+        let logs = String::from_utf8(cap.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains(&format!("raw bearer sent to {} (negative test)", stub.addr)));
+        for part in RAW.split('.').filter(|p| !p.is_empty()) {
+            assert!(!logs.contains(part), "{part} in the logs");
+        }
+    }
+
+    /// A 503, which an ordinary GET retries, is one attempt here.
+    #[tokio::test]
+    async fn it_is_never_retried() {
+        let stub = Stub::start(|_| Reply::new(503, "")).await;
+        let answer = get(&SbiClient::new(fast()), &stub.url("/x"), RAW).await;
+        assert_eq!(answer.unwrap().status, 503);
+        assert_eq!(stub.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_malformed_bearer_is_refused_unsent() {
+        let stub = Stub::start(|_| Reply::new(200, "{}")).await;
+        let c = SbiClient::new(fast());
+        for bad in ["", " ", "=", "a b", "a\r\nx-injected: 1", "a=b", "\u{e9}"] {
+            assert!(
+                matches!(
+                    get(&c, &stub.url("/x"), bad).await,
+                    Err(SbiError::TokenInvalid(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(stub.seen.lock().unwrap().is_empty());
+    }
+
+    /// With OAuth2 configured: no token request is made for it, and its 401 does
+    /// not drop the token the client holds.
+    #[tokio::test]
+    async fn the_client_s_own_tokens_are_neither_used_nor_dropped() {
+        let stub = Stub::start(|s| {
+            if s.path == TOKEN_PATH {
+                granted()
+            } else if s.headers["authorization"] == format!("Bearer {RAW}") {
+                Reply::new(401, "")
+            } else {
+                Reply::new(200, "{}")
+            }
+        })
+        .await;
+        let c = oauth_client(&stub, &CcaKey::generate());
+        let uri = stub.url("/nnwdaf-x");
+        assert!(get(&c, &uri, RAW).await.is_err());
+        assert_eq!(stub.count(TOKEN_PATH), 0);
+        for _ in 0..2 {
+            c.get_json::<serde_json::Value>(&uri, Some(&nwdaf()))
+                .await
+                .unwrap();
+            assert!(get(&c, &uri, RAW).await.is_err());
+        }
+        assert_eq!(stub.count(TOKEN_PATH), 1);
+    }
+}
