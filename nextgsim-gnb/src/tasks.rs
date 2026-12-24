@@ -613,6 +613,19 @@ pub enum RrcMessage {
         /// UE ID
         ue_id: i32,
     },
+    /// The cell no longer hears a UE (from RLS): no heartbeat for the tracker's
+    /// time-out (#915). Sent for every UE that was in range, with or without an RRC
+    /// connection here.
+    SignalLost {
+        /// UE ID
+        ue_id: i32,
+    },
+    /// A UE reported lost is back and uses its connection (from RLS, #915): it sent
+    /// on a dedicated channel under the id it had.
+    SignalRestored {
+        /// UE ID
+        ue_id: i32,
+    },
     /// Uplink RRC message from UE (from RLS)
     UplinkRrc {
         /// UE ID
@@ -979,6 +992,13 @@ pub enum RlsMessage {
     /// up for the same UE id, so a DRB of the next connection starts from COUNT 0
     /// on both ends (TS 38.323 §5.1.1, TS 38.331 §5.3.11).
     ReleaseUeDrbs {
+        /// UE ID
+        ue_id: i32,
+    },
+    /// A lost UE is not awaited under its id any more (from RRC, #915): it has no
+    /// connection here, or its time to come back is over. If it is heard again it is
+    /// a new UE.
+    ForgetLostUe {
         /// UE ID
         ue_id: i32,
     },

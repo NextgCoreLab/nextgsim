@@ -306,6 +306,17 @@ impl GnbHandoverManager {
         None
     }
 
+    /// How many UEs have a handover context.
+    #[cfg(test)]
+    pub(crate) fn ue_count(&self) -> usize {
+        self.ue_contexts.len()
+    }
+
+    /// Forget a released UE: its id may be given to another one.
+    pub fn remove_ue(&mut self, ue_id: i32) {
+        self.ue_contexts.remove(&ue_id);
+    }
+
     /// Fail handover
     pub fn fail_handover(&mut self, ue_id: i32) -> Option<i32> {
         if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {

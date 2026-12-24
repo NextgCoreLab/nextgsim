@@ -70,6 +70,10 @@ pub enum ConfigValidationError {
     #[error("Invalid paging_grid: {0}")]
     InvalidPagingGrid(String),
 
+    /// A timer value that cannot be used
+    #[error("Invalid timer: {0}")]
+    InvalidTimer(String),
+
     /// Invalid `shadowing:` block (nextgsim#467)
     #[error("Invalid shadowing configuration: {0}")]
     InvalidShadowing(String),
@@ -262,6 +266,13 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
             "gtp_advertise_ip cannot be unspecified (0.0.0.0 or ::); leave it out to announce \
              gtp_ip"
                 .to_string(),
+        ));
+    }
+
+    // #915: every short gap in the heartbeats would release the UE.
+    if config.radio_link_loss_guard_secs == 0 {
+        return Err(ConfigValidationError::InvalidTimer(
+            "radio_link_loss_guard_secs must be at least 1".to_string(),
         ));
     }
 
@@ -723,6 +734,18 @@ upf_port: 2152
         assert!(matches!(
             validate_gnb_config(&config),
             Err(ConfigValidationError::InvalidPagingGrid(_))
+        ));
+    }
+
+    /// #915: a guard of 0 s would release a UE at the first gap in its heartbeats.
+    #[test]
+    fn a_radio_link_loss_guard_of_zero_fails_validation() {
+        let mut config = valid_config();
+        assert_eq!(config.radio_link_loss_guard_secs, 5, "the default");
+        config.radio_link_loss_guard_secs = 0;
+        assert!(matches!(
+            validate_gnb_config(&config),
+            Err(ConfigValidationError::InvalidTimer(_))
         ));
     }
 
