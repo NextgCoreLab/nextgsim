@@ -337,6 +337,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   clears it. #745
 
 ### Fixed
+- The gNB's user plane no longer stops for good when heavy traffic in both directions fills the
+  queues of the GTP and RLS tasks (#868). A user data packet that finds the next queue full is
+  dropped and counted, in both directions; `nr-cli <gnb> -e status` shows the counts as
+  `user-plane-drops`, and the log says so once per burst. The two tasks never wait for another task's
+  queue: signalling to RRC and NGAP is kept, in order, until there is room.
 - `nextgsim-sbi-client`: the error of a failed access token request no longer quotes the NRF's answer,
   which could put part of a token in the log of a caller (#842). It says where the answer is wrong,
   and an `error` member that is not a code of TS 29.510 is shown as `(unknown code)`. The `Debug`

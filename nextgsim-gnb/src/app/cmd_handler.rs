@@ -15,7 +15,7 @@
 
 use std::net::SocketAddr;
 
-use super::status::GnbStatusInfo;
+use super::status::{GnbStatusInfo, UserPlaneDropCounts};
 use crate::tasks::{GnbCliCommandType, GnbTaskBase};
 use nextgsim_rrc::procedures::suspend_config::T380_MINUTES_TO_INDEX;
 
@@ -226,7 +226,15 @@ impl<'a> GnbCmdHandler<'a> {
 
     /// Handles the STATUS command - shows gNB status.
     fn handle_status(&self, response_addr: Option<SocketAddr>) -> CliResponse {
-        match self.status_info.to_yaml() {
+        let drops = &self.task_base.user_plane_drops;
+        let status = GnbStatusInfo {
+            user_plane_drops: UserPlaneDropCounts {
+                uplink: drops.uplink(),
+                downlink: drops.downlink(),
+            },
+            ..self.status_info.clone()
+        };
+        match status.to_yaml() {
             Ok(yaml) => CliResponse::success(yaml, response_addr),
             Err(e) => CliResponse::error(format!("Failed to serialize status: {e}"), response_addr),
         }
@@ -555,6 +563,7 @@ mod tests {
             sixg: None,
             rel18: None,
             ue_distances: crate::tasks::UeDistances::default(),
+            user_plane_drops: crate::queues::UserPlaneDrops::default(),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             sensing_hints: crate::sensing_hints::SensingHints::default(),
         }
@@ -708,6 +717,24 @@ mod tests {
 
         assert!(!response.is_error);
         assert!(response.content.contains("is-ngap-up: true"));
+        assert!(response
+            .content
+            .contains("user-plane-drops:\n  uplink: 0\n  downlink: 0"));
+
+        // #868: the counters the GTP and RLS tasks write. Both queues are closed
+        // here, so every packet offered is dropped.
+        let drops = &task_base.user_plane_drops;
+        let mut uplink = drops.uplink_sender(&task_base.gtp_tx);
+        for _ in 0..2 {
+            uplink.offer(GtpMessage::UeContextRelease { ue_id: 1 });
+        }
+        drops
+            .downlink_sender(&task_base.rls_tx)
+            .offer(RlsMessage::SetOffAir);
+        let response = handler.handle_command(&GnbCliCommandType::Status, None);
+        assert!(response
+            .content
+            .contains("user-plane-drops:\n  uplink: 2\n  downlink: 1"));
     }
 
     #[test]
