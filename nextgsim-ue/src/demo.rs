@@ -31,6 +31,14 @@ pub fn registry() -> DemoRegistry {
         modes: nextgsim_fl::d445a::MODES,
         requires: &[],
     });
+    // D445D, an FL round survives an N2 handover (nextgsim#481); extends D445A's
+    // FL client, so it needs that demo active too.
+    #[cfg(feature = "demo-d445d-fl-handover")]
+    specs.push(DemoSpec {
+        key: nextgsim_fl::d445d::KEY,
+        modes: nextgsim_fl::d445d::MODES,
+        requires: &[nextgsim_fl::d445a::KEY],
+    });
     // D443A, EES selection on a UPF-measured comm + compute budget (nextgsim#471).
     #[cfg(feature = "demo-d443a-edge-budget")]
     specs.push(DemoSpec {
@@ -248,5 +256,42 @@ mod tests {
         assert!(rt
             .set_mode("d443b-eas-lifecycle", "bogus", "nr-cli")
             .is_err());
+    }
+
+    /// nextgsim#481: a `demo-d445d-fl-handover` build knows d445d-fl-handover
+    /// with its three modes, only beside an active d445a-fl-t8; `mode: bogus`
+    /// and a missing D445A fail startup, and the kill switch activates neither.
+    #[test]
+    #[cfg(feature = "demo-d445d-fl-handover")]
+    fn a_d445d_build_registers_its_modes_and_needs_d445a_481() {
+        let parse = |kill: bool, d445a: bool, mode: &str| {
+            let root: serde_yaml::Value = serde_yaml::from_str(&format!(
+                "demo:\n  enabled: {kill}\n  d445a-fl-t8:\n    enabled: {d445a}\n    \
+                 mode: t8-exclusion\n  d445d-fl-handover:\n    enabled: true\n    mode: {mode}\n"
+            ))
+            .unwrap();
+            DemoRuntime::from_root(&root, registry())
+        };
+        for mode in ["handover", "no-handover", "rolling"] {
+            let rt = parse(true, true, mode).unwrap();
+            assert_eq!(rt.mode("d445d-fl-handover").as_deref(), Some(mode));
+        }
+        match parse(true, true, "bogus") {
+            Err(DemoConfigError::UnknownMode { demo, mode, .. }) => {
+                assert_eq!(
+                    (demo.as_str(), mode.as_str()),
+                    ("d445d-fl-handover", "bogus")
+                );
+            }
+            other => panic!("expected UnknownMode, got {other:?}"),
+        }
+        assert!(matches!(
+            parse(true, false, "handover"),
+            Err(DemoConfigError::MissingDependency { .. })
+        ));
+        assert!(parse(false, true, "handover")
+            .unwrap()
+            .snapshot()
+            .is_empty());
     }
 }

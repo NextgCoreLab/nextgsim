@@ -271,6 +271,17 @@ jobs:
         run: cargo test -p nextgsim-sbi-client
       - name: cargo clippy
         run: cargo clippy -p nextgsim-sbi-client --no-deps --all-targets --features roundtrip -- -D warnings
+      # The raw-bearer feature (#485) sends tokens the NRF did not issue: tested
+      # here, and proven absent from every release build and the default build.
+      - name: cargo test and clippy (raw-bearer)
+        run: |
+          set -euo pipefail
+          cargo test -p nextgsim-sbi-client --features raw-bearer
+          cargo clippy -p nextgsim-sbi-client --no-deps --all-targets --features raw-bearer -- -D warnings
+      - name: Install libsctp (kernel-sctp)
+        run: sudo apt-get update && sudo apt-get install -y libsctp-dev
+      - name: No release or default build has raw-bearer
+        run: scripts/check_raw_bearer.sh --binaries
       - name: A default gNB / UE build has no h2 or hyper
         run: |
           set -euo pipefail
@@ -623,6 +634,12 @@ jobs:
           cargo test -p nextgsim-fl --features revert-hooks
           cargo test -p nextgsim-ue --features demo-d445a-fl-t8
           cargo test -p nextgsim-ue --features revert-hooks --lib fl_participant
+      # Demo d445d-fl-handover (#481): the hold of one round's update and its
+      # release extend D445A's FL client.
+      - name: cargo test (demo-d445d-fl-handover)
+        run: |
+          cargo test -p nextgsim-fl --features demo-d445d-fl-handover --lib d445
+          cargo test -p nextgsim-ue --features demo-d445d-fl-handover --lib d445
       # The T8 listener's churn smoke tests flood loopback, so they are
       # #[ignore]d in the suites above and run here on their own, serially.
       - name: D445A T8 listener churn smoke tests (serial)
@@ -642,6 +659,7 @@ jobs:
       - name: cargo test (demo-d443a-edge-budget, demo-d443f-compute-upf, demo-d443b-eas-lifecycle)
         run: |
           cargo test -p nextgsim-she --features demo-d443f-compute-upf,demo-d443b-eas-lifecycle
+          cargo test -p nextgsim-semantic --features demo-d443a-edge-budget
           cargo test -p nextgsim-she --features demo-d443a-edge-budget
           cargo test -p nextgsim-she --features demo-d443f-compute-upf
           cargo test -p nextgsim-she --features demo-d443b-eas-lifecycle
@@ -662,6 +680,12 @@ jobs:
         run: |
           cargo test -p nextgsim-gnb --features demo-d446b-agent-mbr
           cargo test -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr --lib agent::
+      # Demo d446c-agent-oauth (#485): the three agents against an in-process NRF
+      # (TLS, recording each client certificate) and NWDAF.
+      - name: cargo test (demo-d446c-agent-oauth)
+        run: |
+          cargo test -p nextgsim-gnb --features demo-d446c-agent-oauth
+          cargo test -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr,demo-d446c-agent-oauth --lib agent::
       # Every feature the tests above enable is linted too, alone and in the
       # combinations they are tested in. D446A was tested only together with
       # D441D and linted nowhere, so its lib stopped compiling under -D warnings
@@ -682,6 +706,8 @@ jobs:
           cargo clippy -p nextgsim-gnb --features demo-d441d-predictive-ho,demo-d446a-agent-conflict --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d446b-agent-mbr --all-targets -- -D warnings
           cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d446c-agent-oauth --all-targets -- -D warnings
+          cargo clippy -p nextgsim-gnb --features demo-d446a-agent-conflict,demo-d446b-agent-mbr,demo-d446c-agent-oauth --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features 6g,demo-d444a-ambr-adapt --all-targets -- -D warnings
           cargo clippy -p nextgsim-semantic --features demo-d444a-ambr-adapt --all-targets -- -D warnings
@@ -689,7 +715,10 @@ jobs:
           cargo clippy -p nextgsim-fl --features revert-hooks --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features demo-d445a-fl-t8 --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features revert-hooks --all-targets -- -D warnings
+          cargo clippy -p nextgsim-ue --features demo-d445d-fl-handover --all-targets -- -D warnings
+          cargo clippy -p nextgsim-fl --no-deps --features demo-d445d-fl-handover --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443f-compute-upf,demo-d443b-eas-lifecycle --all-targets -- -D warnings
+          cargo clippy -p nextgsim-semantic --no-deps --features demo-d443a-edge-budget --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443a-edge-budget --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443b-eas-lifecycle --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features demo-d443a-edge-budget --all-targets -- -D warnings

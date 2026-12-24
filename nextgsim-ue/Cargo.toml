@@ -36,6 +36,14 @@ demo-d444a-ambr-adapt = ["nextgsim-semantic"]
 # Demo-only, off by default; also needs the `demo:` block,
 # `federated_learning_enabled` and an `fl:` block. Not part of `6g`.
 demo-d445a-fl-t8 = ["nextgsim-fl", "nextgsim-fl/demo-d445a-fl-t8"]
+# Demo D445D (nextgsim#481): D445A's FL client holds its update of one round
+# (`fl.hold_submit_round`) until `nr-cli fl-release`, so that an N2 handover
+# falls inside the round. Needs D445A, whose client it extends. Demo-only, off
+# by default; also needs the `demo:` block. Not part of `6g`.
+demo-d445d-fl-handover = [
+    "demo-d445a-fl-t8",
+    "nextgsim-fl/demo-d445d-fl-handover",
+]
 # Demo D443A (nextgsim#471): the UE EEC client of the edge-budget demo (an
 # EEC registration at eesd with `easSelReqInd`, then the job on the selected
 # EAS, bound to the PDU session's TUN), plus `nr-cli she-offload`. Demo-only,
@@ -45,6 +53,8 @@ demo-d443a-edge-budget = [
     "sbi-client",
     "nextgsim-she",
     "nextgsim-she/demo-d443a-edge-budget",
+    "nextgsim-semantic/demo-d443a-edge-budget",
+    "nextgsim-semantic",
 ]
 # Demo D443B (nextgsim#472): the EEC's Act 2. The EEC registration is kept,
 # the EEC subscribes to EAS availability changes with an h2c receiver

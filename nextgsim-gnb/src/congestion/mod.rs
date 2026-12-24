@@ -375,12 +375,12 @@ mod tests {
         let key = dir.join("cca.key");
         std::fs::write(&key, "11".repeat(32)).unwrap();
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = exporter::check_existing_key_file(&key).unwrap_err();
+        let err = crate::cca_key::check_existing_key_file(&key).unwrap_err();
         assert!(err.contains("0600"), "{err}");
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(exporter::check_existing_key_file(&key), Ok(()));
+        assert_eq!(crate::cca_key::check_existing_key_file(&key), Ok(()));
         assert_eq!(
-            exporter::check_existing_key_file(&dir.join("absent")),
+            crate::cca_key::check_existing_key_file(&dir.join("absent")),
             Ok(())
         );
     }

@@ -27,6 +27,13 @@ pub const D446B_KEY: &str = "d446b-agent-mbr";
 /// `no-agents`: neither agent runs and nothing is requested (the baseline).
 pub const D446B_MODES: &[&str] = &["arbitrated", "no-agents"];
 
+/// D446C, third-party agents authorised by the core (nextgsim#485). Registered
+/// under the `demo-d446c-agent-oauth` cargo feature. It triggers no handover.
+pub const D446C_KEY: &str = "d446c-agent-oauth";
+/// D446C's modes, the ones nwdafd registers for the same key, so one `demo:` block
+/// reads the same on both. nwdafd acts on them; the gNB does the same in both.
+pub const D446C_MODES: &[&str] = &["granted", "deny-default"];
+
 /// The handover-triggering demos (#467 D441D, #483 D446A, #486 D446D, #487
 /// D446E). At most one of them may be active on one gNB: two would each drive
 /// handovers of the same UEs and neither demo's chain would mean anything.
@@ -212,6 +219,12 @@ pub fn registry() -> DemoRegistry {
         modes: D446B_MODES,
         requires: &[],
     });
+    #[cfg(feature = "demo-d446c-agent-oauth")]
+    specs.push(DemoSpec {
+        key: D446C_KEY,
+        modes: D446C_MODES,
+        requires: &[],
+    });
     #[cfg(feature = "demo-d440c-nwdaf-paging")]
     specs.push(DemoSpec {
         key: D440C_KEY,
@@ -274,6 +287,9 @@ pub enum GnbDemoError {
     /// D446B is active but the gNB config cannot run it.
     #[error("demo d446b-agent-mbr cannot start: {0}")]
     D446b(String),
+    /// D446C is active but the gNB config cannot run it.
+    #[error("demo d446c-agent-oauth cannot start: {0}")]
+    D446c(String),
 }
 
 /// D440A's `onnx` mode needs `d440b-model-verify` active in mode `verify` on
@@ -393,9 +409,11 @@ pub fn runtime(
     }
     // D440A's config part stays in `d440a_startup`, which also logs its line.
     let config = config.clone();
-    Ok(runtime.with_check(Box::new(move |state: &ActiveDemos| {
-        check_demo_state(&config, state).map_err(|e| e.to_string())
-    })))
+    Ok(runtime
+        .with_check(Box::new(move |s| check_d446c_mode_kept(&state, s)))
+        .with_check(Box::new(move |state: &ActiveDemos| {
+            check_demo_state(&config, state).map_err(|e| e.to_string())
+        })))
 }
 
 /// Read and install the `demo:` block of the gNB config text at startup. An
@@ -773,7 +791,7 @@ pub fn d443a_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), 
             relay.bind_ip,
             crate::gtp::GTP_U_PORT,
             relay.uplink,
-            config.gtp_advertise_ip.unwrap_or(config.gtp_ip)
+            config.n3_address()
         );
     }
     Ok(())
@@ -913,6 +931,74 @@ pub fn d446b_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), 
     #[cfg(not(feature = "demo-d446b-agent-mbr"))]
     let _ = config;
     Ok(())
+}
+
+/// What D446C needs of the gNB config, and the startup line it logs
+/// (nextgsim#485): the Agent task, and an `agent_oauth` block with a usable NRF
+/// and agents. `Ok(None)` when the demo is not active.
+pub fn d446c_check_config(
+    config: &nextgsim_common::config::GnbConfig,
+    mode: Option<&str>,
+) -> Result<Option<String>, GnbDemoError> {
+    use nextgsim_common::config::OauthAgentBehaviour;
+    let Some(mode) = mode else {
+        return Ok(None);
+    };
+    if !config.agent_enabled {
+        return Err(GnbDemoError::D446c(
+            "agent_enabled is false: the agents run in the Agent task".into(),
+        ));
+    }
+    let oauth = config.agent_oauth.as_ref().ok_or_else(|| {
+        GnbDemoError::D446c("agent_oauth: is required (the NRF and the agents)".into())
+    })?;
+    oauth
+        .validate()
+        .map_err(|e| GnbDemoError::D446c(format!("agent_oauth.{e}")))?;
+    let agents: Vec<String> = oauth
+        .agents
+        .iter()
+        .map(|a| {
+            let how = match a.behaviour {
+                OauthAgentBehaviour::ClientCredentials => "client-credentials",
+                OauthAgentBehaviour::ForgedBearer => "forged-bearer",
+            };
+            format!("{} ({how}, {})", a.id, a.nf_instance_id)
+        })
+        .collect();
+    Ok(Some(format!(
+        "agents mode={mode} (held by nwdafd: what the NRF grants does not depend on this gNB): \
+         [{}]; NRF {}; the agents run in the gNB process as stand-ins for third parties",
+        agents.join(", "),
+        oauth.nrf_uri
+    )))
+}
+
+/// D446C's startup check and line, against the installed demo state. Also loads
+/// each agent's keys and publishes its public one, so an unusable file fails
+/// startup. Silent and `Ok` when the demo is off.
+pub fn d446c_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), GnbDemoError> {
+    #[cfg(feature = "demo-d446c-agent-oauth")]
+    if let Some(line) =
+        d446c_check_config(config, nextgsim_demo::active_mode(D446C_KEY).as_deref())?
+    {
+        if let Some(oauth) = &config.agent_oauth {
+            crate::agent::d446c::Agents::from_config(oauth).map_err(GnbDemoError::D446c)?;
+        }
+        nextgsim_demo::demo_log!(info, D446C_KEY, "{line}");
+    }
+    #[cfg(not(feature = "demo-d446c-agent-oauth"))]
+    let _ = config;
+    Ok(())
+}
+
+/// D446C's mode is nwdafd's: it registers the grants when it starts. A switch on
+/// the gNB would change nothing but what the gNB says, so it is refused.
+fn check_d446c_mode_kept(startup: &ActiveDemos, state: &ActiveDemos) -> Result<(), String> {
+    if state.mode(D446C_KEY) == startup.mode(D446C_KEY) {
+        return Ok(());
+    }
+    Err("the mode is held by nwdafd (its config, read when it starts)".into())
 }
 
 /// Whether D446A is active in this process (its feature compiled in, and both
@@ -1760,6 +1846,85 @@ mod tests {
         );
     }
 
+    /// #485: the D446C build registers its key with nwdafd's modes, and a runtime
+    /// switch is refused: the mode is nwdafd's.
+    #[cfg(feature = "demo-d446c-agent-oauth")]
+    #[test]
+    fn the_d446c_build_registers_its_key_and_refuses_a_switch() {
+        let block = |mode: &str| {
+            format!(
+                "demo:\n  enabled: true\n  d446c-agent-oauth:\n    enabled: true\n    mode: {mode}\n"
+            )
+        };
+        let config = nextgsim_common::config::GnbConfig::default();
+        for mode in D446C_MODES {
+            let rt = runtime(&block(mode), &config).unwrap();
+            assert_eq!(rt.mode(D446C_KEY).as_deref(), Some(*mode));
+        }
+        assert!(matches!(
+            runtime(&block("bogus"), &config),
+            Err(GnbDemoError::Config(DemoConfigError::UnknownMode { demo, mode, .. }))
+                if demo == D446C_KEY && mode == "bogus"
+        ));
+        let rt = runtime(&block("granted"), &config).unwrap();
+        let e = rt
+            .set_mode(D446C_KEY, "deny-default", "test")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("the mode is held by nwdafd"), "{e}");
+        assert_eq!(rt.mode(D446C_KEY).as_deref(), Some("granted"));
+        assert!(!HANDOVER_DEMOS.contains(&D446C_KEY));
+    }
+
+    /// #485: D446C's startup check names what is missing.
+    #[test]
+    fn d446c_startup_check_names_the_field() {
+        use nextgsim_common::config::{AgentOauthConfig, GnbConfig};
+        let oauth: AgentOauthConfig = serde_yaml::from_str(
+            "nrf_uri: https://nrf:7777\nnrf_ca_cert: /ca.crt\nagents:\n  - id: agent-a\n    \
+             nf_instance_id: 0446c000-0000-4000-8000-00000000000a\n    \
+             behaviour: client-credentials\n    cca_key_file: /a.key\n    \
+             client_cert: /a.crt\n    client_key: /a.pem\n  - id: agent-c\n    \
+             nf_instance_id: 0446c000-0000-4000-8000-00000000000c\n    behaviour: forged-bearer\n",
+        )
+        .unwrap();
+        let good = GnbConfig {
+            agent_enabled: true,
+            agent_oauth: Some(oauth),
+            ..GnbConfig::default()
+        };
+        assert_eq!(
+            d446c_check_config(&GnbConfig::default(), None).unwrap(),
+            None
+        );
+        let line = d446c_check_config(&good, Some("granted")).unwrap().unwrap();
+        assert!(
+            line.starts_with("agents mode=granted (held by nwdafd")
+                && line.contains(
+                    "agent-a (client-credentials, 0446c000-0000-4000-8000-00000000000a), \
+                     agent-c (forged-bearer, "
+                ),
+            "{line}"
+        );
+        let fails = |edit: fn(&mut GnbConfig), want: &str| {
+            let mut c = good.clone();
+            edit(&mut c);
+            let e = d446c_check_config(&c, Some("granted"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.starts_with("demo d446c-agent-oauth cannot start: ") && e.contains(want),
+                "{e}"
+            );
+        };
+        fails(|c| c.agent_enabled = false, "agent_enabled is false");
+        fails(|c| c.agent_oauth = None, "agent_oauth: is required");
+        fails(
+            |c| c.agent_oauth.as_mut().unwrap().nrf_uri = "http://nrf:7777".into(),
+            "agent_oauth.nrf_uri",
+        );
+    }
+
     /// A default build knows no demo, so a `demo.<key>` block cannot switch
     /// anything on: it fails startup instead.
     #[cfg(not(any(
@@ -1767,6 +1932,7 @@ mod tests {
         feature = "demo-d440a-ai-paging",
         feature = "demo-d446a-agent-conflict",
         feature = "demo-d446b-agent-mbr",
+        feature = "demo-d446c-agent-oauth",
         feature = "model-registry",
         feature = "nkef-sba",
         feature = "demo-d441a-congestion-loop",

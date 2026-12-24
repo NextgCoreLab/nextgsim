@@ -15,6 +15,8 @@ default = []
 demo-d443a-edge-budget = [
     "dep:nextgsim-demo",
     "dep:nextgsim-sbi-client",
+    "dep:nextgsim-semantic",
+    "nextgsim-semantic/demo-d443a-edge-budget",
     "dep:serde_yaml",
     "dep:tracing-subscriber",
 ]
@@ -58,6 +60,7 @@ nextgsim-common = { workspace = true }
 nextgsim-demo = { workspace = true, optional = true }
 libc = { version = "0.2", optional = true }
 nextgsim-sbi-client = { workspace = true, optional = true }
+nextgsim-semantic = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 

@@ -22,7 +22,7 @@ pub struct AuditRecord {
     /// `Deferred`, `GuardrailHold`, `PolicyChanged`, `Executed`,
     /// `ActuationSucceeded` or `ActuationFailed`; D446B adds `Superseded`,
     /// `Blocked`, `Rejected`, `Failed`, `ActuationUnknown`, `ActuationLate` and
-    /// `Cancelled`.
+    /// `Cancelled`. D446C's are in its module.
     pub event: String,
     /// The agent (or `lb-1@gnb-2` for an inbound one) the entry is about.
     pub agent: String,

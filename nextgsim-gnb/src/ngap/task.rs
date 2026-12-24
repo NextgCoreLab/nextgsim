@@ -1566,11 +1566,7 @@ impl NgapTask {
         // the first PDU session this way during registration+PDU, so the N3
         // tunnel must be established here, not only on the dedicated PDU Session
         // Resource Setup procedure.
-        let gnb_ip = self
-            .task_base
-            .config
-            .gtp_advertise_ip
-            .unwrap_or(self.task_base.config.gtp_ip);
+        let gnb_ip = self.task_base.config.n3_address();
         let mut cxt_res_items = Vec::new();
         let mut cxt_failed_items = Vec::new();
         for item in &ics_req.pdu_session_setup_list {
@@ -2637,11 +2633,7 @@ impl NgapTask {
 
         let mut setup_response_items = Vec::new();
         let mut failed_items = Vec::new();
-        let gnb_ip = self
-            .task_base
-            .config
-            .gtp_advertise_ip
-            .unwrap_or(self.task_base.config.gtp_ip);
+        let gnb_ip = self.task_base.config.n3_address();
 
         for item in &setup_req.pdu_session_resource_setup_list {
             match self.setup_one_pdu_session(ue_id, item, gnb_ip).await {
@@ -2734,11 +2726,7 @@ impl NgapTask {
 
         let mut modify_response_items = Vec::new();
         let mut failed_items = Vec::new();
-        let gnb_ip = self
-            .task_base
-            .config
-            .gtp_advertise_ip
-            .unwrap_or(self.task_base.config.gtp_ip);
+        let gnb_ip = self.task_base.config.n3_address();
 
         for item in &modify_req.pdu_session_resource_modify_list {
             let psi = item.pdu_session_id;
@@ -5653,11 +5641,7 @@ impl NgapTask {
         // (TS 38.413 §8.4.2.2: "shall attempt to execute the requested PDU session
         // configuration and associated security"). Before this the gNB admitted a
         // hardcoded session 1 with a `vec![0x00]` transfer and allocated nothing.
-        let gnb_ip = self
-            .task_base
-            .config
-            .gtp_advertise_ip
-            .unwrap_or(self.task_base.config.gtp_ip);
+        let gnb_ip = self.task_base.config.n3_address();
         let mut admitted_list = Vec::new();
         let mut failed_list = Vec::new();
         for session in &ho_req.pdu_sessions {
@@ -6743,11 +6727,7 @@ impl NgapTask {
     /// for all PDU sessions of the given UE. The per-session
     /// `PathSwitchRequestTransfer` carries the real DL F-TEID allocated here.
     async fn send_path_switch_request(&mut self, ue_id: i32, source_amf_ue_ngap_id: u64) {
-        let gnb_ip = self
-            .task_base
-            .config
-            .gtp_advertise_ip
-            .unwrap_or(self.task_base.config.gtp_ip);
+        let gnb_ip = self.task_base.config.n3_address();
 
         let (amf_ctx_id, ran_ue_ngap_id, stream, sessions) = {
             let ctx = match self.ue_contexts.get(&ue_id) {

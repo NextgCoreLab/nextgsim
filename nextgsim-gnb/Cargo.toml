@@ -66,6 +66,14 @@ demo-d446a-agent-conflict = ["agent-demo"]
 # enables `d446b-agent-mbr`. Needs the Agent task.
 demo-d446b-agent-mbr = ["agent-demo", "sbi-client"]
 
+# Demo D446C (nextgsim#485, convention #458): three agents ask for the NWDAF's
+# analytics with identities of their own; the NRF authorises one, refuses one,
+# and the NWDAF refuses the third's forged token. The only feature that may
+# enable `raw-bearer` (scripts/check_raw_bearer.sh). Off by default; demo-only
+# code, inert unless the config's `demo:` block also enables `d446c-agent-oauth`.
+# Needs the Agent task.
+demo-d446c-agent-oauth = ["agent-demo", "sbi-client", "nextgsim-sbi-client/raw-bearer"]
+
 # Demo D440A (nextgsim#462, convention #458): model-predicted paging. Off by
 # default; demo-only code, inert unless the config's `demo:` block also enables
 # `d440a-ai-paging`. At UE CONTEXT RELEASE the NWDAF task predicts the UE's next

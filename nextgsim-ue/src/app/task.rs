@@ -340,6 +340,18 @@ impl AppTask {
             return;
         }
 
+        // `fl-release ...` (demo D445D, #481) is answered by the FL client's hold,
+        // and only while the demo is active.
+        #[cfg(feature = "demo-d445d-fl-handover")]
+        if let Some(out) = crate::fl_participant::d445d::route_cli(&cmd.command) {
+            if let Some(server) = &self.cli_server {
+                if let Err(e) = server.send_result(cmd.client_addr, out).await {
+                    warn!("Failed to send CLI response: {}", e);
+                }
+            }
+            return;
+        }
+
         // `she-offload ...` (demo D443A, #471) is answered by the EEC client,
         // and only while the demo is active.
         #[cfg(feature = "demo-d443a-edge-budget")]

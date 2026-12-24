@@ -10,6 +10,11 @@
 //!   (TS 24.558 EEC registration with `easSelReqInd`) through the PDU session
 //!   and runs the job on the first `discoveredEas`, or on-device on a 404
 //!   ([`nextgsim_she::d443a::eec`]). Each job logs one `JOB job=<n> ...` line.
+//! - `nr-cli <ue> she-offload cascade batch=<id> [count=<n>] [policy=<p>]`, with
+//!   an `eec.cascade` block: classify held-out samples, and send the unsure ones
+//!   to the selected EAS (nextgsim#474; the `cascade` module beside this one).
+//!   `p` is `cascade`, `ue-only` or `always-offload`. `she-offload policy <p>`
+//!   changes the running batch's.
 //! - `nr-cli <ue> she-offload status`: jobs run, on time, missed, on-device,
 //!   and the last job's line.
 //! - `nr-cli <ue> demo d443a-edge-budget set mode=static`: audited; the mode
@@ -24,7 +29,10 @@ use std::time::Duration;
 
 use nextgsim_common::config::EecClientConfig;
 use nextgsim_demo::demo_log;
+use nextgsim_she::d443a::cascade::Policy;
 use nextgsim_she::d443a::{eec, ees_client, KEY};
+
+use super::cascade::{self, Batch};
 
 /// The most jobs one `she-offload job` may ask for.
 pub const MAX_JOBS: u32 = 1000;
@@ -43,6 +51,8 @@ struct Client {
     config: EecClientConfig,
     sbi: tokio::sync::OnceCell<Arc<nextgsim_sbi_client::SbiClient>>,
     state: Mutex<State>,
+    /// The cascade run, or why it is refused; `None` without its block.
+    cascade: Option<Result<cascade::Runner, String>>,
 }
 
 #[derive(Debug, Default)]
@@ -101,7 +111,13 @@ fn install(active: bool, config: Option<&EecClientConfig>) -> bool {
         config.req_comp,
         config.deadline_ms
     );
+    let cascade = config.cascade.as_ref().map(|c| {
+        cascade::Runner::new(c).inspect_err(|e| {
+            demo_log!(error, KEY, "cascade refused: {e}; fallback=none");
+        })
+    });
     *slot = Some(Arc::new(Client {
+        cascade,
         config,
         sbi: tokio::sync::OnceCell::new(),
         state: Mutex::new(State::default()),
@@ -113,7 +129,20 @@ fn install(active: bool, config: Option<&EecClientConfig>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Jobs { count: u32, interval_ms: u64 },
+    Cascade(Batch),
+    Policy(Policy),
     Status,
+}
+
+impl Client {
+    /// The cascade run, or the answer to a command that needs it.
+    fn cascade(&self) -> Result<&cascade::Runner, String> {
+        match &self.cascade {
+            None => Err("cascade not configured (no eec.cascade block)".into()),
+            Some(Err(e)) => Err(format!("cascade refused: {e}")),
+            Some(Ok(r)) => Ok(r),
+        }
+    }
 }
 
 fn parse(args: &[&str]) -> Result<Command, String> {
@@ -142,9 +171,13 @@ fn parse(args: &[&str]) -> Result<Command, String> {
             }
             Ok(Command::Jobs { count, interval_ms })
         }
-        _ => {
-            Err("usage: she-offload job [count=<n>] [interval-ms=<ms>] | she-offload status".into())
-        }
+        Some("cascade") => cascade::parse_batch(&args[1..]).map(Command::Cascade),
+        Some("policy") if args.len() == 2 => args[1].parse().map(Command::Policy),
+        _ => Err(
+            "usage: she-offload job [count=<n>] [interval-ms=<ms>] | she-offload status | \
+             she-offload cascade batch=<id> [count=<n>] [policy=<p>] | she-offload policy <p>"
+                .into(),
+        ),
     }
 }
 
@@ -174,9 +207,14 @@ fn route_cli_with(active: bool, command: &str) -> Option<String> {
         Command::Status => {
             let s = client.state.lock().ok()?;
             let st = &s.stats;
+            let cascade = match &client.cascade {
+                None => String::new(),
+                Some(Err(_)) => " cascade=refused".into(),
+                Some(Ok(r)) => format!(" {}", r.status()),
+            };
             format!(
                 "{p} eec={} ees={} device={} mode={} running={} jobs={} on_time={} missed={} \
-                 on_device={} last={}",
+                 on_device={} last={}{cascade}",
                 client.config.eec_id,
                 client.config.ees,
                 client.config.device.as_deref().unwrap_or("-"),
@@ -187,6 +225,29 @@ fn route_cli_with(active: bool, command: &str) -> Option<String> {
                 st.missed,
                 st.on_device,
                 st.last.as_deref().unwrap_or("-")
+            )
+        }
+        Command::Policy(policy) => match client.cascade().and_then(|r| r.set_policy(policy)) {
+            Ok(line) => format!("{p} {line}"),
+            Err(e) => format!("{p} {e}"),
+        },
+        Command::Cascade(batch) => {
+            let begun = client.cascade().and_then(|r| {
+                let mut s = client.state.lock().map_err(|_| "EEC client state")?;
+                if s.running {
+                    return Err("jobs are running; try again when they finish".into());
+                }
+                r.begin(batch)?;
+                s.running = true;
+                Ok(())
+            });
+            if let Err(e) = begun {
+                return Some(format!("{p} {e}"));
+            }
+            tokio::spawn(run_batch(client, batch));
+            format!(
+                "{p} cascade batch={} started: {} sample(s), policy {}; see she-offload status",
+                batch.id, batch.count, batch.policy
             )
         }
         Command::Jobs { count, interval_ms } => {
@@ -256,6 +317,16 @@ fn record(client: &Client, job: u32, outcome: &eec::Outcome, mode: &str) {
             _ => st.on_time += 1,
         }
         st.last = Some(line);
+    }
+}
+
+async fn run_batch(client: Arc<Client>, batch: Batch) {
+    let sbi = sbi_of(&client).await;
+    if let Ok(runner) = client.cascade() {
+        runner.run(sbi.as_deref(), &client.config, batch).await;
+    }
+    if let Ok(mut s) = client.state.lock() {
+        s.running = false;
     }
 }
 
@@ -507,5 +578,182 @@ mod tests {
         let st = route_cli_with(true, "she-offload status").unwrap();
         assert!(st.contains("last=JOB job=1 "), "{st}");
         *CLIENT.lock().unwrap() = None;
+    }
+
+    // ---- the cascade run (#474) ----
+
+    use nextgsim_semantic::d443a_cascade::{SMALL_SHA256, TAU_PERCENT};
+
+    fn cascade_cfg(ees: &str, block: &str) -> EecClientConfig {
+        let mut c = cfg(ees);
+        c.device = None; // binding to a device needs Linux
+        c.cascade = Some(serde_yaml::from_str(block).unwrap());
+        c
+    }
+
+    fn pinned() -> String {
+        format!("small_sha256: {SMALL_SHA256}\ntau_percent: {TAU_PERCENT}\n")
+    }
+
+    /// Wait for the running batch and return `she-offload status`.
+    async fn settled() -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let s = route_cli_with(true, "she-offload status").unwrap();
+            if s.contains("running=false") {
+                return s;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{s}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn the_cascade_commands_parse_474() {
+        let batch = |id, count, policy| Ok(Command::Cascade(Batch { id, count, policy }));
+        assert_eq!(
+            parse(&["cascade", "batch=7"]),
+            batch(7, 200, Policy::Cascade)
+        );
+        assert_eq!(
+            parse(&["cascade", "policy=ue-only", "count=5", "batch=8"]),
+            batch(8, 5, Policy::UeOnly)
+        );
+        assert_eq!(
+            parse(&["policy", "always-offload"]),
+            Ok(Command::Policy(Policy::AlwaysOffload))
+        );
+        for bad in [
+            &["cascade"][..],
+            &["cascade", "batch=0"],
+            &["cascade", "batch=1", "count=0"],
+            &["cascade", "batch=1", "count=201"],
+            &["cascade", "batch=1", "policy=static"],
+            &["cascade", "batch=1", "x"],
+            &["policy"],
+            &["policy", "x"],
+            &["policy", "cascade", "x"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Without the block, or with one that cannot be used, no batch runs, and
+    /// the jobs are as they were.
+    #[test]
+    fn without_a_usable_block_the_cascade_is_refused_by_name_474() {
+        let _g = reset();
+        assert!(install(true, Some(&cfg("http://127.0.0.1:9"))));
+        let status = route_cli_with(true, "she-offload status").unwrap();
+        assert!(status.ends_with(" last=-"), "{status}");
+        for cmd in ["she-offload cascade batch=1", "she-offload policy ue-only"] {
+            let out = route_cli_with(true, cmd).unwrap();
+            assert!(out.contains("cascade not configured"), "{out}");
+        }
+        for (block, why) in [
+            (pinned().replace("f891", "0000"), "small weights: sha256"),
+            (pinned() + "deadline_ms: 0\n", "deadline_ms"),
+            (pinned() + "answer_timeout_ms: 0\n", "answer_timeout_ms"),
+            (pinned() + "infer_port: 0\n", "infer_port"),
+            (
+                format!("small_sha256: {SMALL_SHA256}\ntau_percent: 101\n"),
+                "tau_percent",
+            ),
+        ] {
+            clear();
+            assert!(install(
+                true,
+                Some(&cascade_cfg("http://127.0.0.1:9", &block))
+            ));
+            let out = route_cli_with(true, "she-offload cascade batch=1").unwrap();
+            assert!(
+                out.contains("cascade refused: ") && out.contains(why),
+                "{out}"
+            );
+            let status = route_cli_with(true, "she-offload status").unwrap();
+            assert!(
+                status.contains(" running=false ") && status.ends_with(" cascade=refused"),
+                "{status}"
+            );
+        }
+        clear();
+    }
+
+    /// Batches against an EES that does not answer: `cascade` escalates
+    /// nothing and says so, `ue-only` does not ask, a threshold of 0 neither.
+    /// The numbers of the first 40 samples are the small model's.
+    #[tokio::test]
+    async fn a_batch_runs_alone_and_reports_its_counts_474() {
+        let _g = reset_async().await;
+        let c = cascade_cfg("http://127.0.0.1:9", &pinned());
+        assert!(install(true, Some(&c)));
+        let out = route_cli_with(true, "she-offload cascade batch=1 count=40").unwrap();
+        assert!(
+            out.contains("cascade batch=1 started: 40 sample(s), policy cascade"),
+            "{out}"
+        );
+        for busy in ["she-offload cascade batch=2", "she-offload job"] {
+            let out = route_cli_with(true, busy).unwrap();
+            assert!(out.contains("jobs are running"), "{busy}: {out}");
+        }
+        let status = settled().await;
+        let field = |s: &str, name: &str| -> u32 {
+            let at = s.rfind(&format!(" {name}=")).expect(name) + name.len() + 2;
+            s[at..].split(' ').next().unwrap().parse().unwrap()
+        };
+        assert!(status.contains("cascade=idle batch=1 last_cascade=CASCADE-SUMMARY batch=1 n=40 "));
+        assert_eq!(field(&status, "escalated"), 0);
+        let unsure = field(&status, "declined_other");
+        assert!((1..40).contains(&unsure), "{status}");
+        assert_eq!(
+            field(&status, "correct"),
+            field(&status, "correct_ue_only"),
+            "nothing was escalated"
+        );
+
+        let out = route_cli_with(true, "she-offload cascade batch=1").unwrap();
+        assert!(out.contains("must be above the last one, 1"), "{out}");
+        let out = route_cli_with(true, "she-offload policy ue-only").unwrap();
+        assert!(out.contains("no batch is running"), "{out}");
+
+        route_cli_with(true, "she-offload cascade batch=2 count=40 policy=ue-only").unwrap();
+        let status = settled().await;
+        assert!(status.contains("last_cascade=CASCADE-SUMMARY batch=2 n=40 "));
+        assert_eq!(field(&status, "declined_other"), 0, "ue-only does not ask");
+
+        clear();
+        let zero = pinned().replace(&format!("tau_percent: {TAU_PERCENT}"), "tau_percent: 0");
+        assert!(install(
+            true,
+            Some(&cascade_cfg("http://127.0.0.1:9", &zero))
+        ));
+        route_cli_with(true, "she-offload cascade batch=1 count=40").unwrap();
+        assert_eq!(field(&settled().await, "declined_other"), 0, "tau 0");
+        clear();
+    }
+
+    /// The policy is read per sample: a change takes effect inside the batch.
+    #[tokio::test]
+    async fn a_policy_change_applies_inside_the_batch_474() {
+        let _g = reset_async().await;
+        // An EES that accepts and never answers holds the first unsure sample
+        // until the client's timeout, so the change surely comes mid-batch.
+        let ees = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", ees.local_addr().unwrap());
+        assert!(install(true, Some(&cascade_cfg(&root, &pinned()))));
+        route_cli_with(true, "she-offload cascade batch=3").unwrap();
+        let (_held, _) = ees.accept().await.unwrap();
+        let out = route_cli_with(true, "she-offload policy ue-only").unwrap();
+        assert!(
+            out.ends_with("CASCADE-POLICY batch=3 from=cascade to=ue-only"),
+            "{out}"
+        );
+        let status = settled().await;
+        assert!(
+            status.contains("CASCADE-SUMMARY batch=3 n=200 ")
+                && status.contains(" declined_other=1 "),
+            "{status}"
+        );
+        clear();
     }
 }
