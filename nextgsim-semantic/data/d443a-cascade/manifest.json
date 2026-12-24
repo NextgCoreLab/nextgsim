@@ -1,4 +1,14 @@
 {
+  "heldout": {
+    "correct_cascade": 193,
+    "correct_large": 197,
+    "correct_small": 172,
+    "escalated": 77,
+    "first_seq": 4398046511104,
+    "n": 200,
+    "sha256": "7880beb7e8cb7520204121983886eeb3bded48650160badc2c69568a372d41fd",
+    "truth_sha256": "1b989e2736edabd6e17c2149221cc98cb605637c2e3c9de41ea628176220bf98"
+  },
   "large": {
     "k": 64,
     "sha256": "91c720c5d5d1bc958db8863e8e50a496dc699eaf14f21772a9d32fe8638dd5d3",

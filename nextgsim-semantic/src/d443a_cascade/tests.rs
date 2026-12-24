@@ -198,3 +198,88 @@ fn a_task_without_a_gap_has_no_small_model_474() {
     let err = select_from(&toy(K_LARGE), &set).unwrap_err();
     assert!(err.starts_with("no small model"), "{err}");
 }
+
+fn committed() -> Cascade {
+    Cascade {
+        small: LinearModel::load(SMALL_WEIGHTS, SMALL_SHA256).expect("small weights"),
+        large: LinearModel::load(LARGE_WEIGHTS, LARGE_SHA256).expect("large weights"),
+        tau_percent: TAU_PERCENT,
+    }
+}
+
+#[test]
+fn the_manifest_states_the_compiled_in_data_474() {
+    let m: serde_json::Value =
+        serde_json::from_str(include_str!("../../data/d443a-cascade/manifest.json")).unwrap();
+    let c = committed();
+    for (name, model, sha) in [
+        ("small", &c.small, SMALL_SHA256),
+        ("large", &c.large, LARGE_SHA256),
+    ] {
+        assert_eq!(m[name]["sha256"], sha);
+        assert_eq!(m[name]["k"], model.k());
+        assert_eq!(m[name]["temperature"], f64::from(model.temperature()));
+    }
+    assert_eq!(m["seed"], DEFAULT_SEED);
+    assert_eq!(m["tau_percent"], TAU_PERCENT);
+    let held = &m["heldout"];
+    assert_eq!(held["first_seq"], HELDOUT_BASE);
+    assert_eq!(held["sha256"], HELDOUT_SHA256);
+    assert_eq!(held["truth_sha256"], HELDOUT_TRUTH_SHA256);
+    let r = c.score(&committed_heldout().unwrap());
+    assert_eq!(held["n"], r.n);
+    assert_eq!(held["escalated"], r.escalated);
+    assert_eq!(held["correct_small"], r.correct_small);
+    assert_eq!(held["correct_large"], r.correct_large);
+    assert_eq!(held["correct_cascade"], r.correct_cascade);
+}
+
+/// The table a live run is compared with.
+#[test]
+fn the_heldout_results_are_pinned_and_meet_the_rule_474() {
+    let r = committed().score(&committed_heldout().unwrap());
+    assert_eq!(r.accept(), Ok(()), "{r:?}");
+    assert_eq!(
+        (
+            r.n,
+            r.escalated,
+            r.correct_small,
+            r.correct_large,
+            r.correct_cascade
+        ),
+        (HELDOUT_SAMPLES, 77, 172, 197, 193)
+    );
+}
+
+/// The committed data comes from the generator and the rule. The values are
+/// compared within a tolerance because `ln` and `cos` are the platform's.
+#[test]
+fn the_rule_picks_the_committed_models_again_474() {
+    let chosen = select(&samples(VALIDATION_BASE, VALIDATION_SAMPLES))
+        .expect("an escalation window")
+        .cascade;
+    let c = committed();
+    assert_eq!(chosen.tau_percent, c.tau_percent);
+    for (new, old) in [(&chosen.small, &c.small), (&chosen.large, &c.large)] {
+        assert_eq!((new.k, new.temperature), (old.k, old.temperature));
+        let worst = new
+            .values()
+            .zip(old.values())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "k={} differs by {worst}", old.k);
+    }
+}
+
+#[test]
+fn the_heldout_samples_are_the_generators_474() {
+    let old = committed_heldout().unwrap();
+    let new = samples(HELDOUT_BASE, HELDOUT_SAMPLES as u64);
+    assert_eq!(old.len(), new.len());
+    for (n, ((l0, w0), (l1, w1))) in old.iter().zip(&new).enumerate() {
+        assert_eq!(l0, l1, "label of {n}");
+        for (a, b) in w0.features().iter().zip(w1.features()) {
+            assert!((a - b).abs() < 1e-3, "sample {n}: {a} {b}");
+        }
+    }
+}

@@ -33,6 +33,17 @@
 //! confidence is within [`MIN_MARGIN`] of `tau`, no top-two logit difference is
 //! within [`MIN_MARGIN`], and `f32` and `f64` arithmetic decide alike. The
 //! margins are what lets two CPU architectures give the same answers.
+//!
+//! # What it picked
+//!
+//! | | samples | small, k=3 | large, k=64 | cascade, tau 0.88 | escalated |
+//! |---|---|---|---|---|---|
+//! | validation | 4000 | 0.8405 | 0.9640 | 0.9543 | 0.4472 |
+//! | held-out | 200 | 172 | 197 | 193 | 77 |
+//!
+//! The first row holds shares, the second counts. On the validation samples a
+//! model with 8 components is as good as the one with 64: the large model is
+//! large by definition here, not because this task needs its size.
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
@@ -80,6 +91,24 @@ const HELDOUT_HEADER: usize = 12;
 /// A sample's octets on the wire and in the held-out file: the scale (f32) and
 /// the features (i16).
 pub const SAMPLE_LEN: usize = 4 + 2 * FEATURE_DIM;
+
+/// The committed weights of the UE's model.
+pub const SMALL_WEIGHTS: &[u8] = include_bytes!("../data/d443a-cascade/small.weights");
+/// Their SHA-256.
+pub const SMALL_SHA256: &str = "f891bbbe25b4a76a9db0309df5aa4bcbfd6175cbb2a30ce7d55c3e6e04848eb1";
+/// The committed weights of the EAS's model.
+pub const LARGE_WEIGHTS: &[u8] = include_bytes!("../data/d443a-cascade/large.weights");
+/// Their SHA-256.
+pub const LARGE_SHA256: &str = "91c720c5d5d1bc958db8863e8e50a496dc699eaf14f21772a9d32fe8638dd5d3";
+/// The committed threshold, in percent.
+pub const TAU_PERCENT: u32 = 88;
+/// SHA-256 of the committed held-out samples.
+pub const HELDOUT_SHA256: &str = "7880beb7e8cb7520204121983886eeb3bded48650160badc2c69568a372d41fd";
+/// SHA-256 of their truth list.
+pub const HELDOUT_TRUTH_SHA256: &str =
+    "1b989e2736edabd6e17c2149221cc98cb605637c2e3c9de41ea628176220bf98";
+const HELDOUT_FILE: &[u8] = include_bytes!("../data/d443a-cascade/heldout.bin");
+const HELDOUT_TRUTH: &str = include_str!("../data/d443a-cascade/heldout-truth.txt");
 
 /// The lower-case hexadecimal SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -632,6 +661,23 @@ pub fn read_heldout(file: &[u8], truth: &str) -> Result<Vec<Labelled>, String> {
             Ok((label, wire))
         })
         .collect()
+}
+
+/// The committed held-out samples with their labels.
+///
+/// # Errors
+/// The compiled-in files do not have the pinned hashes, or are malformed.
+pub fn committed_heldout() -> Result<Vec<Labelled>, String> {
+    for (name, bytes, want) in [
+        ("samples", HELDOUT_FILE, HELDOUT_SHA256),
+        ("truth", HELDOUT_TRUTH.as_bytes(), HELDOUT_TRUTH_SHA256),
+    ] {
+        let got = sha256_hex(bytes);
+        if got != want {
+            return Err(format!("held-out {name}: sha256 {got}, expected {want}"));
+        }
+    }
+    read_heldout(HELDOUT_FILE, HELDOUT_TRUTH)
 }
 
 #[cfg(test)]

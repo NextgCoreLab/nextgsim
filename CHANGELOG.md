@@ -25,6 +25,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `--src-map loopback24` (Linux) shows a client a.b.c.d to the target as 127.b.c.d. Its banner
   starts with "delay emulated in userspace relay (no tc/netem)" and every other INFO line ends
   with "(delay emulated in userspace relay)". Demo tooling, never published.
+- The models of demo D443A's cascade run (#474, feature `demo-d443a-edge-budget` of
+  `nextgsim-semantic`): a small linear classifier for the UE and a larger one for the EAS over
+  D444A's synthetic task, their committed weights (checked by SHA-256), 200 frozen held-out samples
+  and the generator of all three. On the held-out samples the small model alone answers 172
+  correctly and the cascade 193, escalating 77. Nothing uses them yet. Part of #474
 - Demo D443B on the EAS sidecar (#472, feature `demo-d443b-eas-lifecycle`, key `d443b-eas-lifecycle`,
   modes `lifecycle`, `lifecycle-sub` and `control`; it needs D443A). With the demo enabled,
   `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at

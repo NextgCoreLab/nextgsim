@@ -107,8 +107,8 @@ pub mod rate_adapt;
 #[cfg(feature = "demo-d444c-task-vs-raw")]
 pub mod task_vs_raw;
 
-/// The models and the frozen held-out set of demo D443A's cascade run
-/// (nextgsim#474). Demo-only.
+// Demo D443A's cascade run (nextgsim#474). Its documentation is in the module:
+// an outer doc comment here would resolve the module's links from this file.
 #[cfg(feature = "demo-d443a-edge-budget")]
 pub mod d443a_cascade;
 
