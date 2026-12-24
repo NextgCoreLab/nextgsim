@@ -289,6 +289,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   now forgets what a notification said of that EAS before it selects again. Before, the re-selection
   was re-ranked back to it on its advertised estimate, so an EAS that went away without a DISABLED
   notification kept getting the jobs. Behind `demo-d443b-eas-lifecycle`.
+- The gNB refuses to start with an unspecified `gtp_advertise_ip` (`0.0.0.0` or `::`), as it does
+  for `gtp_ip` (#834). It announced that address to the core, which gave a dead N3 tunnel.
 - **The UE's simulated position travels to the millimetre** (NextgCoreLab/nextgcore#2582). An RLS
   heartbeat carried whole metres, so a moving UE's sensing echoes were up to half a metre off for a
   second at a time, and `sim_truth_log` with them. The heartbeat now ends in three optional
