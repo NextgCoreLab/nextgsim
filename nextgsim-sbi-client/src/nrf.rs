@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode};
+use serde_json::Value;
 
-use crate::{SbiClient, SbiClientConfig};
+use crate::{SbiClient, SbiClientConfig, SbiError, SbiResult};
 
 /// The `heartBeatTimer` (s) an AF registers with. The NRF may answer another
 /// (§5.2.2.2.2), which then rules.
@@ -42,10 +43,59 @@ fn heartbeat_of(body: &[u8]) -> Option<u64> {
         .filter(|hb| *hb > 0)
 }
 
+/// The first producer in a TS 29.510 `SearchResult` offering `service`, at that
+/// service's first `ipEndPoints` entry with its `scheme` (http when it names none;
+/// port 7777, nextgcore's SBI port, when the entry names none), else at the
+/// instance's first IPv4 address on 7777.
+pub fn producer_in(result: &Value, service: &str) -> Option<String> {
+    for inst in result.get("nfInstances")?.as_array()? {
+        let services = inst
+            .get("nfServices")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let svc = services
+            .iter()
+            .find(|s| s.get("serviceName").and_then(Value::as_str) == Some(service));
+        let Some(svc) = svc else { continue };
+        let scheme = match svc.get("scheme").and_then(Value::as_str) {
+            Some("https") => "https",
+            _ => "http",
+        };
+        if let Some(ep) = svc
+            .get("ipEndPoints")
+            .and_then(Value::as_array)
+            .and_then(|e| e.first())
+        {
+            if let Some(ip) = ep.get("ipv4Address").and_then(Value::as_str) {
+                let port = ep.get("port").and_then(Value::as_u64).unwrap_or(7777);
+                return Some(format!("{scheme}://{ip}:{port}"));
+            }
+        }
+        if let Some(ip) = inst
+            .get("ipv4Addresses")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+        {
+            return Some(format!("{scheme}://{ip}:7777"));
+        }
+    }
+    None
+}
+
 /// NFRegister `id` as `nfType: AF` (PUT, §5.2.2.2). Returns the heartBeatTimer
 /// the NRF answered (it may change the requested one), or the requested one
 /// if it answered none.
 pub async fn register_af(nrf: &str, id: &str, base: SbiClientConfig) -> Result<u64, String> {
+    try_register_af(nrf, id, base).await.map_err(|e| match e {
+        SbiError::Status { status } => format!("NRF register: status {status}"),
+        e => format!("NRF register: {e}"),
+    })
+}
+
+/// [`register_af`] with the error itself, for a caller that does not log its text.
+pub async fn try_register_af(nrf: &str, id: &str, base: SbiClientConfig) -> SbiResult<u64> {
     let plain = SbiClient::new(base);
     let profile = serde_json::json!({
         "nfInstanceId": id,
@@ -55,10 +105,11 @@ pub async fn register_af(nrf: &str, id: &str, base: SbiClientConfig) -> Result<u
     });
     let r = plain
         .put_json(&instance_uri(nrf, id), &profile, None)
-        .await
-        .map_err(|e| format!("NRF register: {e}"))?;
+        .await?;
     if !r.status.is_success() {
-        return Err(format!("NRF register: status {}", r.status.as_u16()));
+        return Err(SbiError::Status {
+            status: r.status.as_u16(),
+        });
     }
     Ok(heartbeat_of(&r.body).unwrap_or(HEARTBEAT_SECS))
 }

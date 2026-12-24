@@ -44,6 +44,28 @@ impl SbiClient {
     }
 }
 
+impl CcaKey {
+    /// An access token signed with this key, which is not the NRF's: the form and
+    /// claims of TS 29.510 §6.3.5.2.4 (`iss`, `sub`, `aud`, `scope`, `exp`), so
+    /// that a producer refuses it for its signature and not for its shape.
+    pub fn forge_access_token(
+        &self,
+        nf_instance_id: &str,
+        target_nf_type: &str,
+        scope: &str,
+    ) -> String {
+        let now = oauth::now_secs();
+        self.sign_jwt(&serde_json::json!({
+            "iss": nf_instance_id,
+            "sub": nf_instance_id,
+            "aud": target_nf_type,
+            "scope": scope,
+            "iat": now,
+            "exp": now + 3600,
+        }))
+    }
+}
+
 /// RFC 6750 §2.1: `b64token = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="`.
 fn is_b64token(s: &str) -> bool {
     let body = s.trim_end_matches('=');

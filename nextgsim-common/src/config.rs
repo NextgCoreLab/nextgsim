@@ -675,6 +675,11 @@ pub struct GnbConfig {
     /// active; otherwise ignored. Absent by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_authorization: Option<PolicyAuthorizationConfig>,
+    /// Demo D446C's NRF and agents (nextgsim#485). Read only by a gNB built with
+    /// the `demo-d446c-agent-oauth` feature and with that demo active; otherwise
+    /// ignored. Absent by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_oauth: Option<AgentOauthConfig>,
     /// The neighbouring gNBs' cells a D440A paging recommendation may name, with
     /// where each stands (nextgsim#462): the "grid map" a trajectory prediction
     /// is resolved against, since [`Self::handover_neighbours`] carries no
@@ -970,6 +975,7 @@ impl Default for GnbConfig {
             agent_enabled: false,
             agents: Vec::new(),
             policy_authorization: None,
+            agent_oauth: None,
             paging_grid: Vec::new(),
             federated_learning_enabled: false,
             quic_enabled: false,
@@ -1547,6 +1553,171 @@ pub struct PolicyAuthorizationConfig {
     /// The AF's notification URI (`notifUri`), mandatory in the request. The gNB
     /// serves nothing there; the PCF's notifications to it fail and are logged.
     pub notif_uri: String,
+}
+
+/// Demo D446C's agents and the NRF that authorises them (nextgsim#485).
+///
+/// Read only by a gNB built with the `demo-d446c-agent-oauth` feature and with
+/// that demo active; otherwise ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentOauthConfig {
+    /// The NRF's apiRoot. `https://`: only over TLS can the NRF tie an agent's
+    /// NF instance ID to its certificate.
+    pub nrf_uri: String,
+    /// The CA the NRF's certificate must chain to (PEM).
+    pub nrf_ca_cert: std::path::PathBuf,
+    /// The name in the NRF's certificate, when it is not the host of `nrf_uri`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nrf_server_name: Option<String>,
+    /// Where each agent's public CCA key goes, as `<nf_instance_id>.jwk`. The
+    /// NRF trusts it only once it is in the NRF's own trusted-keys directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cca_public_jwk_dir: Option<std::path::PathBuf>,
+    /// How long the agents wait for an NWDAF at the NRF, in seconds.
+    #[serde(default = "default_agent_oauth_wait_s")]
+    pub discovery_timeout_s: u64,
+    /// How long an agent goes on when the NRF does not know its key yet
+    /// (`invalid_client`) or does not take its registration, in seconds. 0: one
+    /// attempt.
+    #[serde(default = "default_agent_oauth_wait_s")]
+    pub trust_timeout_s: u64,
+    /// The time between two such attempts, in seconds.
+    #[serde(default = "default_agent_oauth_retry_s")]
+    pub retry_interval_s: u64,
+    /// The agents.
+    pub agents: Vec<OauthAgentConfig>,
+}
+
+fn default_agent_oauth_wait_s() -> u64 {
+    120
+}
+
+fn default_agent_oauth_retry_s() -> u64 {
+    3
+}
+
+/// One agent of demo D446C.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OauthAgentConfig {
+    /// Its name in the log and the audit.
+    pub id: String,
+    /// Its NF instance ID: a lower-case UUID, the one its certificate names.
+    pub nf_instance_id: String,
+    /// How it asks for the analytics.
+    pub behaviour: OauthAgentBehaviour,
+    /// The file of its CCA signing key, created when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cca_key_file: Option<std::path::PathBuf>,
+    /// Its certificate chain (PEM), presented to the NRF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<std::path::PathBuf>,
+    /// The certificate's private key (PEM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<std::path::PathBuf>,
+}
+
+/// How an agent of demo D446C asks for the analytics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OauthAgentBehaviour {
+    /// Registers at the NRF as an AF, asks it for an access token and calls the
+    /// NWDAF with that token. Without a token it calls nothing.
+    ClientCredentials,
+    /// Never asks the NRF: calls the NWDAF with a token it signed itself.
+    ForgedBearer,
+}
+
+impl AgentOauthConfig {
+    /// Whether the block is usable; the error names the field.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.nrf_uri.strip_prefix("https://") {
+            Some(rest) if !rest.is_empty() && !rest.starts_with('/') => {}
+            _ => {
+                return Err(format!(
+                    "nrf_uri {:?}: an https:// URI with a host is required (the NRF ties an \
+                     agent's NF instance ID to its certificate only over TLS)",
+                    self.nrf_uri
+                ))
+            }
+        }
+        for (field, value, range) in [
+            ("discovery_timeout_s", self.discovery_timeout_s, 1..=600),
+            ("trust_timeout_s", self.trust_timeout_s, 0..=600),
+            ("retry_interval_s", self.retry_interval_s, 1..=60),
+        ] {
+            if !range.contains(&value) {
+                return Err(format!(
+                    "{field} {value}: {}..={} is allowed",
+                    range.start(),
+                    range.end()
+                ));
+            }
+        }
+        for (i, a) in self.agents.iter().enumerate() {
+            let name_ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+            if a.id.is_empty() || a.id.len() > 32 || !a.id.bytes().all(name_ok) {
+                return Err(format!(
+                    "agents[{i}].id {:?}: 1 to 32 of a-z, 0-9 and '-' are allowed",
+                    a.id
+                ));
+            }
+            let id = &a.id;
+            if !is_lower_case_uuid(&a.nf_instance_id) {
+                return Err(format!(
+                    "agents[{id}].nf_instance_id {:?} is not a lower-case UUID",
+                    a.nf_instance_id
+                ));
+            }
+            // Two agents with one key file would be one identity to the NRF.
+            for b in &self.agents[..i] {
+                if b.id == a.id {
+                    return Err(format!("agents[{id}] is there twice"));
+                }
+                if b.nf_instance_id == a.nf_instance_id {
+                    return Err(format!("agents[{id}] has the nf_instance_id of {}", b.id));
+                }
+                if a.cca_key_file.is_some() && a.cca_key_file == b.cca_key_file {
+                    return Err(format!("agents[{id}] has the cca_key_file of {}", b.id));
+                }
+            }
+            for (field, value) in [
+                ("cca_key_file", &a.cca_key_file),
+                ("client_cert", &a.client_cert),
+                ("client_key", &a.client_key),
+            ] {
+                match (a.behaviour, value) {
+                    (OauthAgentBehaviour::ClientCredentials, None) => {
+                        return Err(format!("agents[{id}].{field} is required"))
+                    }
+                    (OauthAgentBehaviour::ForgedBearer, Some(_)) => {
+                        return Err(format!(
+                            "agents[{id}].{field}: a forged-bearer agent has no identity at the NRF"
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A client-credentials agent's certificate is what discovery uses.
+        if !self
+            .agents
+            .iter()
+            .any(|a| a.behaviour == OauthAgentBehaviour::ClientCredentials)
+        {
+            return Err("agents: no client-credentials agent".into());
+        }
+        Ok(())
+    }
+}
+
+fn is_lower_case_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
 }
 
 /// A TS 29.571 `BitRate` (`"<number> <unit>"`, the unit one of bps, Kbps, Mbps,
@@ -5235,5 +5406,99 @@ policy_authorization:
         ] {
             assert!(bit_rate_bps(rate).is_err(), "{rate:?} accepted");
         }
+    }
+
+    // ---- nextgsim#485 S485-1: demo D446C's config ----
+
+    const D446C: &str = r#"
+nrf_uri: https://nrf.nextgcore:7777
+nrf_ca_cert: /etc/nextgsim/tls/ca.crt
+agents:
+  - id: agent-a
+    nf_instance_id: 0446c000-0000-4000-8000-00000000000a
+    behaviour: client-credentials
+    cca_key_file: /run/agents/a.key
+    client_cert: /tls/a/tls.crt
+    client_key: /tls/a/tls.key
+  - id: agent-c
+    nf_instance_id: 0446c000-0000-4000-8000-00000000000c
+    behaviour: forged-bearer
+"#;
+
+    #[test]
+    fn the_agent_oauth_block_parses_with_its_defaults_485() {
+        let c: AgentOauthConfig = serde_yaml::from_str(D446C).unwrap();
+        c.validate().unwrap();
+        assert_eq!(
+            (c.discovery_timeout_s, c.trust_timeout_s, c.retry_interval_s),
+            (120, 120, 3)
+        );
+        assert_eq!(c.agents[1].behaviour, OauthAgentBehaviour::ForgedBearer);
+        let again: AgentOauthConfig =
+            serde_yaml::from_str(&serde_yaml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(again, c);
+        assert!(serde_yaml::from_str::<AgentOauthConfig>(&format!("{D446C}token: x\n")).is_err());
+        let yaml = GnbConfig::default().to_yaml().unwrap();
+        assert!(!yaml.contains("agent_oauth"), "{yaml}");
+    }
+
+    #[test]
+    fn a_bad_agent_oauth_block_is_refused_by_field_485() {
+        let long = "a".repeat(33);
+        let long = format!("id: {long}");
+        for (from, to, want) in [
+            ("https://nrf", "http://nrf", "nrf_uri"),
+            ("https://nrf.nextgcore:7777", "https://", "nrf_uri"),
+            (
+                "nrf_ca_cert",
+                "discovery_timeout_s: 0\nnrf_ca_cert",
+                "1..=600",
+            ),
+            (
+                "nrf_ca_cert",
+                "trust_timeout_s: 601\nnrf_ca_cert",
+                "0..=600",
+            ),
+            ("nrf_ca_cert", "retry_interval_s: 0\nnrf_ca_cert", "1..=60"),
+            ("id: agent-a", "id: \"agent a\"", "agents[0].id"),
+            ("id: agent-a", long.as_str(), "agents[0].id"),
+            ("id: agent-c", "id: agent-a", "there twice"),
+            (
+                "00000000000c",
+                "00000000000C",
+                "agents[agent-c].nf_instance_id",
+            ),
+            ("00000000000c", "00000000000a", "nf_instance_id of agent-a"),
+            (
+                "    cca_key_file: /run/agents/a.key\n",
+                "",
+                "agents[agent-a].cca_key_file is required",
+            ),
+            (
+                "    client_key: /tls/a/tls.key\n",
+                "",
+                "agents[agent-a].client_key is required",
+            ),
+            (
+                "behaviour: forged-bearer",
+                "behaviour: forged-bearer\n    client_cert: /x",
+                "agents[agent-c].client_cert",
+            ),
+        ] {
+            assert!(D446C.contains(from), "{from}");
+            let c: AgentOauthConfig = serde_yaml::from_str(&D446C.replacen(from, to, 1)).unwrap();
+            let e = c.validate().unwrap_err();
+            assert!(e.contains(want), "{to:?}: {e}");
+        }
+        let mut c: AgentOauthConfig = serde_yaml::from_str(D446C).unwrap();
+        let mut twin = c.agents[0].clone();
+        twin.id = "agent-b".into();
+        twin.nf_instance_id = twin.nf_instance_id.replace("0000a", "0000b");
+        c.agents.push(twin);
+        let e = c.validate().unwrap_err();
+        assert!(e.contains("cca_key_file of agent-a"), "{e}");
+        c.agents.retain(|a| a.id == "agent-c");
+        let e = c.validate().unwrap_err();
+        assert!(e.contains("no client-credentials agent"), "{e}");
     }
 }

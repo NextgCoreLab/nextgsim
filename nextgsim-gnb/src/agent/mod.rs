@@ -6,5 +6,7 @@ pub mod audit;
 pub mod d446a;
 #[cfg(feature = "demo-d446b-agent-mbr")]
 pub mod d446b;
+#[cfg(feature = "demo-d446c-agent-oauth")]
+pub mod d446c;
 pub mod task;
 pub use task::AgentTask;
