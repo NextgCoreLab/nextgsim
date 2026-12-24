@@ -285,3 +285,40 @@ fn congestion_levels_follow_the_project_rule() {
     assert_eq!(congestion_level(LOW_BELOW_MBPS), "Medium");
     assert_eq!(congestion_level(MEDIUM_BELOW_MBPS), "High");
 }
+
+#[test]
+fn rfc3339_millis_round_trip_and_refuse_garbage() {
+    let ms = 1_800_000_000_037;
+    let text = rfc3339_millis(ms);
+    assert_eq!(text, "2027-01-15T08:00:00.037Z");
+    assert_eq!(parse_rfc3339_millis(&text), Some(ms));
+    for (s, ms) in [
+        ("2027-01-15T08:00:00Z", Some(1_800_000_000_000)),
+        ("2027-01-15T08:00:00.5Z", Some(1_800_000_000_500)),
+        ("2027-01-15T08:00:00.0379999Z", Some(1_800_000_000_037)),
+        ("2027-01-15T08:00:00.Z", None),
+        ("2027-01-15T08:00:00.1x3Z", None),
+        ("2027-01-15T08:00:00+01:00Z", None),
+        ("2027-01-15T08:00:00", None),
+        ("now", None),
+    ] {
+        assert_eq!(parse_rfc3339_millis(s), ms, "{s}");
+    }
+}
+
+/// D447A's answers, byte for byte as they were before the knowledge demo was
+/// added to this module (nextgsim#491), which must not change them.
+#[test]
+fn the_bundles_of_a_run_stay_as_they_were() {
+    let (s, now) = (full_run(), T0 + 5_000);
+    let q = "is my route congested?";
+    let bundles = [
+        s.bundle(q, Consumer::Internal, 400, now).text,
+        s.bundle(q, Consumer::Internal, 40, now).text,
+        s.bundle(q, Consumer::External, 400, now).text,
+    ];
+    assert_eq!(
+        bundles.join("\n--\n") + "\n",
+        include_str!("d447a-bundles.txt")
+    );
+}

@@ -47,6 +47,15 @@ pub const D447A_KEY: &str = "d447a-nkef-live";
 /// `internal` / `external` are per-query consumers, not modes.
 pub const D447A_MODES: &[&str] = &["on", "baseline"];
 
+/// D447F, knowledge from a live handover (nextgsim#491): what changed and what
+/// the state was then. Registered under the `nkef-sba` cargo feature. It reads
+/// what D447A collects, so it needs D447A in mode `on`.
+pub const D447F_KEY: &str = "d447f-nkef-knowledge";
+
+/// D447F's modes. `on`: changes are recorded. `legacy`: they are not, and only
+/// the current state can be told, as with D447A alone.
+pub const D447F_MODES: &[&str] = &["on", "legacy"];
+
 /// Held by every test that reads or switches D447A's process-global mode, so a
 /// test that switches it to `baseline` cannot race one that expects `on`.
 #[cfg(all(test, feature = "nkef-sba"))]
@@ -171,6 +180,12 @@ pub fn registry() -> DemoRegistry {
         modes: D447A_MODES,
         requires: &[],
     });
+    #[cfg(feature = "nkef-sba")]
+    specs.push(DemoSpec {
+        key: D447F_KEY,
+        modes: D447F_MODES,
+        requires: &[D447A_KEY],
+    });
     #[cfg(feature = "model-registry")]
     specs.push(DemoSpec {
         key: D440B_KEY,
@@ -253,6 +268,9 @@ pub enum GnbDemoError {
     /// D443A is active but the gNB config cannot run it.
     #[error("demo d443a-edge-budget cannot start: {0}")]
     D443a(String),
+    /// D447F is active but the gNB config cannot run it.
+    #[error("demo d447f-nkef-knowledge cannot start: {0}")]
+    D447f(String),
     /// D446B is active but the gNB config cannot run it.
     #[error("demo d446b-agent-mbr cannot start: {0}")]
     D446b(String),
@@ -284,6 +302,38 @@ pub fn check_d441d_dependencies(active: &ActiveDemos) -> Result<(), GnbDemoError
     Ok(())
 }
 
+/// D447F reads the facts D447A's mode `on` collects (nextgsim#491), so it needs
+/// that mode, at startup and through every switch of either side.
+pub fn check_d447f_dependencies(active: &ActiveDemos) -> Result<(), GnbDemoError> {
+    if active.is_active(D447F_KEY) && active.mode(D447A_KEY) != Some("on") {
+        return Err(GnbDemoError::Config(DemoConfigError::MissingDependency {
+            demo: D447F_KEY.to_string(),
+            requires: format!("{D447A_KEY} (mode on)"),
+        }));
+    }
+    Ok(())
+}
+
+/// What D447F needs of the gNB config: the NKEF task, and a history that can
+/// hold something. Checked once, at startup.
+fn d447f_check_config(config: &nextgsim_common::config::GnbConfig) -> Result<(), GnbDemoError> {
+    let nkef = &config.nkef_live;
+    if !config.nkef_enabled {
+        return Err(GnbDemoError::D447f("nkef_enabled is false".to_string()));
+    }
+    if nkef.history_max == 0
+        || nkef.history_subjects_max == 0
+        || nkef.congestion_debounce_windows == 0
+    {
+        return Err(GnbDemoError::D447f(
+            "nkef_live.history_max, history_subjects_max and congestion_debounce_windows must be \
+             at least 1"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Fails when more than one of [`HANDOVER_DEMOS`] is active.
 pub fn check_handover_demo_exclusive(active: &ActiveDemos) -> Result<(), GnbDemoError> {
     let mut on = HANDOVER_DEMOS.iter().filter(|k| active.is_active(k));
@@ -301,6 +351,7 @@ pub fn check_handover_demo_exclusive(active: &ActiveDemos) -> Result<(), GnbDemo
 /// - at most one handover-triggering demo;
 /// - D440A's and D441D's `onnx` need d440b-model-verify in `verify`, which a
 ///   switch of either side can break;
+/// - D447F needs d447a-nkef-live in `on`;
 /// - D440A's per-mode config needs ([`d440a_check_config`]): a predictor mode
 ///   needs the NWDAF task and a paging grid, which `page-all` does not.
 ///
@@ -313,6 +364,7 @@ pub fn check_demo_state(
     check_handover_demo_exclusive(state)?;
     check_d440a_dependencies(state)?;
     check_d441d_dependencies(state)?;
+    check_d447f_dependencies(state)?;
     d440a_check_config(config, state.mode(D440A_KEY))?;
     Ok(())
 }
@@ -333,6 +385,10 @@ pub fn runtime(
     check_handover_demo_exclusive(&state)?;
     check_d440a_dependencies(&state)?;
     check_d441d_dependencies(&state)?;
+    check_d447f_dependencies(&state)?;
+    if state.is_active(D447F_KEY) {
+        d447f_check_config(config)?;
+    }
     // D440A's config part stays in `d440a_startup`, which also logs its line.
     let config = config.clone();
     Ok(runtime.with_check(Box::new(move |state: &ActiveDemos| {
@@ -1452,6 +1508,61 @@ mod tests {
         let rt = DemoRuntime::from_root(&root, registry()).unwrap();
         assert!(rt.snapshot().is_empty());
         assert_eq!(rt.mode(D447A_KEY), None);
+    }
+
+    /// nextgsim#491: D447F needs d447a in mode `on`, at startup and at every
+    /// switch, and a gNB config that can hold a history.
+    #[test]
+    #[cfg(feature = "nkef-sba")]
+    fn d447f_needs_d447a_on() {
+        use nextgsim_common::config::GnbConfig;
+        let yaml = |d447a: &str, mode: &str| {
+            format!("demo:\n  enabled: true\n{d447a}  d447f-nkef-knowledge:\n    enabled: true\n    mode: {mode}\n")
+        };
+        let d447a =
+            |mode: &str| format!("  d447a-nkef-live:\n    enabled: true\n    mode: \"{mode}\"\n");
+        let config = || GnbConfig {
+            nkef_enabled: true,
+            ..GnbConfig::default()
+        };
+        let start = |d447a: &str, mode: &str| runtime(&yaml(d447a, mode), &config());
+
+        for missing in [String::new(), d447a("baseline")] {
+            for mode in D447F_MODES {
+                let err = start(&missing, &format!("\"{mode}\"")).unwrap_err();
+                assert!(
+                    matches!(&err, GnbDemoError::Config(DemoConfigError::MissingDependency { demo, .. })
+                        if demo == D447F_KEY),
+                    "{err}"
+                );
+            }
+        }
+        let err = start(&d447a("on"), "bogus").unwrap_err();
+        assert!(
+            matches!(&err, GnbDemoError::Config(DemoConfigError::UnknownMode { demo, mode, .. })
+                if demo == D447F_KEY && mode == "bogus"),
+            "{err}"
+        );
+
+        let rt = start(&d447a("on"), "\"on\"").unwrap();
+        assert!(rt.set_mode(D447A_KEY, "baseline", "test").is_err());
+        assert_eq!(rt.mode(D447A_KEY).as_deref(), Some("on"));
+        rt.set_mode(D447F_KEY, "legacy", "test").unwrap();
+        assert!(rt.set_mode(D447A_KEY, "baseline", "test").is_err());
+
+        // The kill switch: neither is active.
+        let off = yaml(&d447a("on"), "\"on\"").replacen("enabled: true", "enabled: false", 1);
+        assert!(runtime(&off, &config()).unwrap().snapshot().is_empty());
+
+        let mut bad = [config(), config(), config(), config()];
+        bad[0].nkef_enabled = false;
+        bad[1].nkef_live.history_max = 0;
+        bad[2].nkef_live.history_subjects_max = 0;
+        bad[3].nkef_live.congestion_debounce_windows = 0;
+        for (i, config) in bad.iter().enumerate() {
+            let err = runtime(&yaml(&d447a("on"), "\"on\""), config).unwrap_err();
+            assert!(matches!(err, GnbDemoError::D447f(_)), "{i}: {err}");
+        }
     }
 
     /// #484: the D446B build registers its key and two modes; `mode: bogus`

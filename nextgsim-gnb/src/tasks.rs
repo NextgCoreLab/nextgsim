@@ -1407,6 +1407,22 @@ pub enum NkefMessage {
         /// When the poll answered, ms since the epoch.
         at_ms: u64,
     },
+    /// A UE got a context on this gNB, or lost it (nextgsim#491).
+    #[cfg(feature = "nextgsim-nkef")]
+    UeContext {
+        /// The UE.
+        ue_id: i32,
+        /// Whether it has one now.
+        present: bool,
+    },
+    /// A command of demo d447f-nkef-knowledge (nextgsim#491).
+    #[cfg(feature = "nextgsim-nkef")]
+    Knowledge {
+        /// The question.
+        ask: crate::nkef::cli::Ask,
+        /// The answer, or why there is none.
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
     /// `nr-cli nkef-query`: answer `question` for `consumer` on `reply`.
     #[cfg(feature = "nextgsim-nkef")]
     Query {

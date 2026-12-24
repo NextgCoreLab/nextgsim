@@ -4,11 +4,14 @@ use std::collections::HashMap;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
-use nextgsim_nkef::live::{rfc3339_ms, Consumer, FactKind, LiveStore};
+use nextgsim_nkef::live::history::{Change, History, Limits, StateAt};
+use nextgsim_nkef::live::route::At;
+use nextgsim_nkef::live::{rfc3339_millis, rfc3339_ms, Consumer, FactKind, LiveStore};
 use nextgsim_nkef::{Entity, EntityType, KnowledgeGraph};
 
-use super::live::{mode, now_ms, tees_on};
-use crate::demo::D447A_KEY;
+use super::cli::{newest_that_fit, Ask};
+use super::live::{knowledge_mode, mode, now_ms, tees_dropped, tees_on};
+use crate::demo::{D447A_KEY, D447F_KEY};
 use crate::tasks::{GnbTaskBase, NkefMessage, Task, TaskMessage};
 
 /// NKEF Task for gNB
@@ -19,6 +22,11 @@ pub struct NkefTask {
     /// The live facts of this run (nextgsim#488), fed only while demo
     /// d447a-nkef-live is on.
     live: LiveStore,
+    /// What changed (nextgsim#491), recorded only while demo
+    /// d447f-nkef-knowledge is in mode `on`.
+    history: History,
+    /// The zero of the monotonic clock the history uses.
+    started: std::time::Instant,
     #[cfg(feature = "nkef-sba")]
     sba: Option<super::sba::Sba>,
 }
@@ -27,6 +35,15 @@ impl NkefTask {
     pub fn new(task_base: GnbTaskBase) -> Self {
         let mut live = LiveStore::new(now_ms());
         live.set_serving_nci(task_base.config.nci);
+        let config = &task_base.config.nkef_live;
+        let history = History::new(
+            format!("cell-{}", task_base.config.nci),
+            Limits {
+                per_subject: config.history_max,
+                subjects: config.history_subjects_max,
+                debounce: config.congestion_debounce_windows,
+            },
+        );
         #[cfg(feature = "nkef-sba")]
         let sba = super::sba::Sba::new(&task_base.config.nkef_live);
         Self {
@@ -34,6 +51,8 @@ impl NkefTask {
             knowledge_graph: KnowledgeGraph::new(),
             entity_count: HashMap::new(),
             live,
+            history,
+            started: std::time::Instant::now(),
             #[cfg(feature = "nkef-sba")]
             sba,
         }
@@ -43,8 +62,34 @@ impl NkefTask {
     /// so a runtime switch to `baseline` stops the store from growing.
     fn handle_live_fact(&mut self, fact: nextgsim_nkef::live::Fact) {
         if tees_on() {
+            if fact.kind == FactKind::CellLoad {
+                let mbps = fact.attr("throughput_mbps").and_then(|t| t.parse().ok());
+                let change = mbps.and_then(|mbps| self.history.cell_load(mbps, self.now()));
+                log_changes(change);
+            }
             self.live.upsert(fact);
         }
+    }
+
+    /// Now, on both clocks.
+    fn now(&self) -> At {
+        At {
+            wall_ms: now_ms(),
+            mono_ms: self.started.elapsed().as_millis() as u64,
+        }
+    }
+
+    /// Record from here on, or no longer, as the knowledge demo's mode says. It
+    /// is read at every message, so a switch counts from the next one on.
+    fn follow_mode(&mut self) {
+        let on = knowledge_mode().as_deref() == Some("on");
+        let now = self.now();
+        log_changes(self.history.set_recording(on, now));
+    }
+
+    fn handle_ue_context(&mut self, ue_id: i32, present: bool) {
+        let now = self.now();
+        log_changes(self.history.ue(ue_id, present, now));
     }
 
     /// One NRF poll: record what it returned, expire what it no longer does.
@@ -54,7 +99,9 @@ impl NkefTask {
         }
         let present: std::collections::BTreeSet<String> =
             facts.iter().map(|f| f.subject.clone()).collect();
+        let now = self.now();
         for f in facts {
+            log_changes(self.history.nf(&f.subject, true, now));
             self.live.upsert(f);
         }
         for subject in self
@@ -67,7 +114,122 @@ impl NkefTask {
                 "NKEF fact expired subject={subject} producer=nrf expired_at={}",
                 rfc3339_ms(at_ms)
             );
+            log_changes(self.history.nf(&subject, false, now));
         }
+    }
+
+    /// A command of the knowledge demo.
+    fn handle_knowledge(&self, ask: &Ask) -> Result<String, String> {
+        if knowledge_mode().is_none() {
+            return Err(format!("demo {D447F_KEY} is not active"));
+        }
+        let now = self.now();
+        match ask {
+            Ask::Changes {
+                since_ms,
+                entity,
+                kind,
+                consumer,
+                limit,
+            } => {
+                let wanted = |c: &Change| {
+                    since_ms.is_none_or(|ms| now.mono_ms.saturating_sub(c.at.mono_ms) <= ms)
+                        && entity.as_ref().is_none_or(|e| *e == c.subject)
+                        && kind.is_none_or(|k| k == c.kind)
+                };
+                let recording = self.history.is_recording();
+                let lines: Vec<String> = if recording {
+                    self.history
+                        .lines(*consumer, &self.live, wanted)
+                        .into_iter()
+                        .map(|(_, line)| line)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let header = |shown: usize| {
+                    format!(
+                        "NKEF changes count={shown} history={} history_since={} truncated={}",
+                        if recording { "on" } else { "off" },
+                        self.history_since(),
+                        shown < lines.len()
+                    )
+                };
+                // The header with the most entries is the longest one.
+                let shown = newest_that_fit(&lines, header(lines.len()).len() + 1).min(*limit);
+                let mut reply = header(shown);
+                for line in &lines[lines.len() - shown..] {
+                    reply.push('\n');
+                    reply.push_str(line);
+                }
+                Ok(reply)
+            }
+            Ask::StateAt { entity, then } => self.state_at(entity, then.at(now)),
+        }
+    }
+
+    fn state_at(
+        &self,
+        entity: &str,
+        (then, wall_ms): (nextgsim_nkef::live::history::Instant, u64),
+    ) -> Result<String, String> {
+        let no_such = || format!("no entity {entity:?}");
+        let answer = |source: &str, complete: bool, rest: String| {
+            format!(
+                "NKEF state subject={entity} at={} source={source} complete={complete} {rest}",
+                rfc3339_millis(wall_ms)
+            )
+        };
+        if !self.history.is_recording() {
+            // Without a history only the present can be told, whatever was asked.
+            let state = self
+                .history
+                .state_now(&self.live, entity)
+                .ok_or_else(no_such)?;
+            let values: Vec<String> = state.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            return Ok(answer("current", false, values.join(" ")));
+        }
+        match self.history.state_at(entity, then) {
+            StateAt::NoSuchSubject => Err(no_such()),
+            StateAt::NotRecorded => Ok(answer(
+                "history",
+                false,
+                format!("state=unknown history_since={}", self.history_since()),
+            )),
+            StateAt::Values(state) => {
+                let values: Vec<String> = state
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_deref().unwrap_or("unknown")))
+                    .collect();
+                Ok(answer(
+                    "history",
+                    state.values().all(Option::is_some),
+                    values.join(" "),
+                ))
+            }
+        }
+    }
+
+    fn history_since(&self) -> String {
+        self.history
+            .recording_since()
+            .map_or_else(|| "none".to_string(), |at| rfc3339_millis(at.wall_ms))
+    }
+
+    /// What `nkef-status` adds while the knowledge demo is in `knowledge_mode`.
+    fn knowledge_status(&self, knowledge_mode: Option<&str>) -> String {
+        let Some(mode) = knowledge_mode else {
+            return String::new();
+        };
+        format!(
+            " knowledge={mode} history_since={} last_seq={} history_dropped={} \
+             level_changes={} tees_dropped={}",
+            self.history_since(),
+            self.history.last_seq(),
+            self.history.dropped(),
+            self.history.level_changes(),
+            tees_dropped(),
+        )
     }
 
     /// `nkef-query`: one question, one bundle.
@@ -117,7 +279,7 @@ impl NkefTask {
         #[cfg(not(feature = "nkef-sba"))]
         let sba = "off";
         format!(
-            "NKEF status mode={} started_at={} facts={} live_domains={} sba={sba}",
+            "NKEF status mode={} started_at={} facts={} live_domains={} sba={sba}{}",
             mode().unwrap_or_else(|| "off".to_string()),
             rfc3339_ms(self.live.started_at_ms()),
             self.live.facts().count(),
@@ -126,6 +288,7 @@ impl NkefTask {
             } else {
                 domains.join(",")
             },
+            self.knowledge_status(knowledge_mode().as_deref()),
         )
     }
 
@@ -193,6 +356,12 @@ impl NkefTask {
     }
 }
 
+fn log_changes(changes: impl IntoIterator<Item = Change>) {
+    for change in changes {
+        nextgsim_demo::demo_log!(info, D447F_KEY, "NKEF {change}");
+    }
+}
+
 #[async_trait::async_trait]
 impl Task for NkefTask {
     type Message = NkefMessage;
@@ -207,8 +376,11 @@ impl Task for NkefTask {
             sba.spawn_nrf_poller(sixg.nkef_tx.clone());
         }
 
+        self.follow_mode();
         loop {
-            match rx.recv().await {
+            let received = rx.recv().await;
+            self.follow_mode();
+            match received {
                 Some(TaskMessage::Message(msg)) => match msg {
                     NkefMessage::UpdateKnowledge {
                         entity_type,
@@ -232,6 +404,12 @@ impl Task for NkefTask {
                     } => {
                         let answer = self.handle_query(&question, consumer).await;
                         let _ = reply.send(answer);
+                    }
+                    NkefMessage::UeContext { ue_id, present } => {
+                        self.handle_ue_context(ue_id, present);
+                    }
+                    NkefMessage::Knowledge { ask, reply } => {
+                        let _ = reply.send(self.handle_knowledge(&ask));
                     }
                     NkefMessage::Status { reply } => {
                         let _ = reply.send(self.status_line());
@@ -321,6 +499,38 @@ mod tests {
 
         let mut task = NkefTask::new(task_base);
         task.handle_semantic_query("high load cells".to_string(), 10);
+    }
+
+    /// nextgsim#491: without the knowledge demo its commands are refused, its
+    /// tee sends nothing, and `nkef-status` is what it was.
+    #[tokio::test]
+    async fn without_the_knowledge_demo_nothing_of_it_shows() {
+        let config = GnbConfig {
+            nkef_enabled: true,
+            ..test_config()
+        };
+        let mut wiring = crate::wiring::GnbWiring::new(config, DEFAULT_CHANNEL_CAPACITY);
+        let mut sixg = wiring.sixg.take().expect("6G receivers");
+        let base = wiring.task_base();
+        crate::nkef::live::offer_ue_context(&base, 1, true);
+        assert!(sixg.nkef_rx.try_recv().is_err());
+
+        let task = NkefTask::new(base);
+        for command in ["nkef-changes", "nkef-at cell-16 --t -1s"] {
+            let (word, rest) = command.split_once(' ').unwrap_or((command, ""));
+            let ask = crate::nkef::cli::parse(word, rest).unwrap().unwrap();
+            assert_eq!(
+                task.handle_knowledge(&ask),
+                Err("demo d447f-nkef-knowledge is not active".to_string())
+            );
+        }
+        assert_eq!(task.knowledge_status(None), "");
+        let status = task.status_line();
+        assert_eq!(
+            status.split_once(" facts=").map(|(_, rest)| rest),
+            Some("0 live_domains=none sba=off"),
+            "{status}"
+        );
     }
 
     /// nextgsim#488, end to end inside the gNB: the real tee functions feed the

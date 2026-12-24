@@ -9,7 +9,9 @@
 use nextgsim_common::Plmn;
 use nextgsim_nkef::live::{Domain, Fact, FactKind};
 
-use crate::demo::D447A_KEY;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::demo::{D447A_KEY, D447F_KEY};
 use crate::tasks::{GnbTaskBase, NkefMessage};
 
 /// The demo's active mode, if it is active.
@@ -20,6 +22,37 @@ pub fn mode() -> Option<String> {
 /// Whether the tees feed NKEF: the demo is active in mode `on`.
 pub fn tees_on() -> bool {
     mode().as_deref() == Some("on")
+}
+
+/// The knowledge demo's active mode (nextgsim#491), if it is active.
+pub fn knowledge_mode() -> Option<String> {
+    nextgsim_demo::active_mode(D447F_KEY)
+}
+
+/// What the tees could not hand to NKEF since the gNB started. Only the
+/// knowledge demo shows it.
+static TEES_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Tee messages dropped because NKEF's inbox was full or closed.
+pub fn tees_dropped() -> u64 {
+    TEES_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Hand `message` to NKEF without waiting.
+fn try_send(base: &GnbTaskBase, message: NkefMessage) {
+    if let Some(sixg) = &base.sixg {
+        if sixg.nkef_tx.try_send(message).is_err() {
+            TEES_DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// N2 tee of the knowledge demo: a UE got a context on this gNB, or lost it.
+/// Sent in every mode, so that a switch to `on` knows who is there.
+pub fn offer_ue_context(base: &GnbTaskBase, ue_id: i32, present: bool) {
+    if knowledge_mode().is_some() {
+        try_send(base, NkefMessage::UeContext { ue_id, present });
+    }
 }
 
 /// Now, in ms since the Unix epoch.
@@ -35,9 +68,7 @@ pub fn offer(base: &GnbTaskBase, fact: Fact) {
     if !tees_on() {
         return;
     }
-    if let Some(sixg) = &base.sixg {
-        let _ = sixg.nkef_tx.try_send(NkefMessage::LiveFact(fact));
-    }
+    try_send(base, NkefMessage::LiveFact(fact));
 }
 
 /// The GUAMI as both N2 and the NRF can name it: `<mcc>-<mnc>-<amfId>`, the

@@ -261,7 +261,7 @@ impl AppTask {
             return;
         }
 
-        // `nkef-query` / `nkef-status` (nextgsim#488) are answered by the NKEF
+        // The `nkef-*` commands (nextgsim#488, #491) are answered by the NKEF
         // task over a oneshot, never by the gNB command set.
         #[cfg(feature = "nextgsim-nkef")]
         if let Some(result) = self.route_nkef_cli(&cmd.command).await {
@@ -366,8 +366,8 @@ impl AppTask {
             .await;
     }
 
-    /// Run an `nkef-query` or `nkef-status` command against the NKEF task, or
-    /// `None` if `command` is neither.
+    /// Run an `nkef-*` command against the NKEF task, or `None` if `command` is
+    /// not one.
     #[cfg(feature = "nextgsim-nkef")]
     pub(crate) async fn route_nkef_cli(&self, command: &str) -> Option<Result<String, String>> {
         let request = match parse_nkef_cli(command)? {
@@ -380,6 +380,18 @@ impl AppTask {
             ));
         };
         let answer = match request {
+            NkefCli::Knowledge(ask) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let msg = crate::tasks::NkefMessage::Knowledge { ask, reply: tx };
+                if sixg.nkef_tx.send(msg).await.is_err() {
+                    return Some(Err("NKEF task not running".to_string()));
+                }
+                tokio::time::timeout(NKEF_CLI_TIMEOUT, rx)
+                    .await
+                    .map_err(|_| "NKEF did not answer".to_string())
+                    .and_then(|r| r.map_err(|_| "NKEF dropped the request".to_string()))
+                    .and_then(|r| r)
+            }
             NkefCli::Status => {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 if sixg
@@ -540,10 +552,12 @@ pub(crate) enum NkefCli {
         consumer: nextgsim_nkef::live::Consumer,
         question: String,
     },
+    /// A command of demo d447f-nkef-knowledge (nextgsim#491).
+    Knowledge(crate::nkef::cli::Ask),
 }
 
-/// Parse `nkef-status` / `nkef-query [--as internal|external] <question>`;
-/// `None` for any other command.
+/// Parse `nkef-status`, `nkef-query [--as internal|external] <question>` or a
+/// command of [`crate::nkef::cli`]; `None` for any other command.
 #[cfg(feature = "nextgsim-nkef")]
 pub(crate) fn parse_nkef_cli(command: &str) -> Option<Result<NkefCli, String>> {
     use nextgsim_nkef::live::Consumer;
@@ -584,7 +598,7 @@ pub(crate) fn parse_nkef_cli(command: &str) -> Option<Result<NkefCli, String>> {
                 question: question.to_string(),
             }))
         }
-        _ => None,
+        _ => crate::nkef::cli::parse(word, rest).map(|r| r.map(NkefCli::Knowledge)),
     }
 }
 

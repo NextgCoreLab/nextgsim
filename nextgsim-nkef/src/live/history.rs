@@ -1,6 +1,6 @@
 //! What changed, and what the state was at a past instant (nextgsim#491).
 //!
-//! [`LiveStore`](super::LiveStore) replaces a fact when a newer one comes in.
+//! [`LiveStore`] replaces a fact when a newer one comes in.
 //! This keeps the *changes*, for four things a gNB sees during a run:
 //!
 //! | subject | key | values |
@@ -26,7 +26,7 @@ use std::fmt;
 use serde::Serialize;
 
 use super::route::At;
-use super::{congestion_level, rfc3339_millis};
+use super::{congestion_level, rfc3339_millis, Consumer, FactKind, LiveStore};
 
 /// What sort of change a [`Change`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -265,8 +265,8 @@ impl History {
 
     /// The NF instance `subject` is listed by the NRF, or no longer.
     pub fn nf(&mut self, subject: &str, live: bool, at: At) -> Option<Change> {
-        let status = if live { "live" } else { "expired" };
-        self.record(subject, ChangeKind::Status, "status", status.into(), at)
+        let status = nf_status(live).into();
+        self.record(subject, ChangeKind::Status, "status", status, at)
     }
 
     /// `ue_id` got a context here, or lost it: the UE's change, then the cell's.
@@ -415,6 +415,65 @@ impl History {
         changes
     }
 
+    /// The changes `wanted` takes as `class` may read them, oldest first, each
+    /// with its time. A third party gets the congestion of the live cells, by
+    /// area, and no numbers: a gap would tell it of the other changes.
+    pub fn lines(
+        &self,
+        class: Consumer,
+        live: &LiveStore,
+        wanted: impl Fn(&Change) -> bool,
+    ) -> Vec<(At, String)> {
+        let changes = self.changes(wanted).into_iter();
+        if class == Consumer::Internal {
+            return changes.map(|c| (c.at, c.to_string())).collect();
+        }
+        changes
+            .filter(|c| c.kind == ChangeKind::Level)
+            .filter_map(|c| {
+                let (area, _) = live.areas().find(|(_, f)| f.subject == c.subject)?;
+                let line = format!(
+                    "area-{area} {} {}->{} at={}",
+                    c.key,
+                    c.old.as_deref().unwrap_or("none"),
+                    c.new,
+                    rfc3339_millis(c.at.wall_ms)
+                );
+                Some((c.at, line))
+            })
+            .collect()
+    }
+
+    /// The state of `subject` now, from the live facts alone: what can be said
+    /// without a history. `None` when there is no such entity now.
+    pub fn state_now(
+        &self,
+        live: &LiveStore,
+        subject: &str,
+    ) -> Option<BTreeMap<&'static str, String>> {
+        if let Some(cell) = live.get(FactKind::CellLoad, subject) {
+            let level = cell
+                .attr("throughput_mbps")
+                .and_then(|t| t.parse().ok())
+                .map(congestion_level);
+            let ues = ("ues", self.present.len().to_string());
+            return Some(
+                level
+                    .map(|l| ("congestion", l.to_string()))
+                    .into_iter()
+                    .chain([ues])
+                    .collect(),
+            );
+        }
+        if let Some(nf) = live.get(FactKind::NfInstance, subject) {
+            return Some(BTreeMap::from([("status", nf_status(nf.is_live()).into())]));
+        }
+        let ue = subject.strip_prefix("ue-")?.parse().ok()?;
+        self.present
+            .contains(&ue)
+            .then(|| BTreeMap::from([("membership", "present".to_string())]))
+    }
+
     /// When the recording under way began, or `None` while there is none.
     pub fn recording_since(&self) -> Option<At> {
         self.recordings
@@ -437,6 +496,14 @@ impl History {
     /// level of a recording is not counted, a change no longer kept is.
     pub fn level_changes(&self) -> u64 {
         self.level_changes
+    }
+}
+
+fn nf_status(live: bool) -> &'static str {
+    if live {
+        "live"
+    } else {
+        "expired"
     }
 }
 
