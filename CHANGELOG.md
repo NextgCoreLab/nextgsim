@@ -52,6 +52,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   an ERROR and opens none. Requests are fixed at 288 octets, answers at 64, and each source address
   gets 50 a second. `nextgsim_she::d443a::cascade` is the UE's gate: it keeps a sample or sends it to
   the first `discoveredEas`, and names the reason. No UE command uses it yet. Part of #474
+- `nr-cli <ue> she-offload cascade batch=<id> [count=<n>] [policy=<p>]` (#474 PR 3, feature
+  `demo-d443a-edge-budget`, new config block `eec.cascade`): the UE classifies the held-out samples
+  and sends the unsure ones to the EAS the EES selected, if eesd's `achievableLatency` is within the
+  UE's deadline. One `CASCADE` line per sample and a `CASCADE-SUMMARY` line per batch.
+  `she-offload policy <p>` changes the running batch's policy. If the small model's weights do not
+  have the configured hash, no batch runs. Without the block nothing changes. Part of #474
 - Demo D443B on the EAS sidecar (#472, feature `demo-d443b-eas-lifecycle`, key `d443b-eas-lifecycle`,
   modes `lifecycle`, `lifecycle-sub` and `control`; it needs D443A). With the demo enabled,
   `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at
