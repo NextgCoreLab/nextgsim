@@ -258,7 +258,8 @@ pub struct RlcEntity {
     // ── TX side ──────────────────────────────────────────────────────────────
     /// SDUs waiting to be segmented and sent
     pub tx_buffer: VecDeque<Vec<u8>>,
-    /// Next TX sequence number to assign
+    /// `TX_Next` (TS 38.322 §7.1): the SN the next new SDU gets, always below
+    /// the modulus of the SN size
     pub tx_next: u32,
     /// The SDU currently being segmented (may have bytes already sent)
     tx_current_sdu: Option<Vec<u8>>,
@@ -1039,7 +1040,9 @@ impl RlcEntity {
 
         self.tx_current_offset += payload_len;
         if is_last {
-            self.tx_next += 1;
+            // TS 38.322 §7.1: AM state variables are modulo the SN space, so the
+            // SNs `am_unacked` is keyed by are the ones a STATUS PDU names (#917).
+            self.tx_next = (self.tx_next + 1) % self.sn_size.modulus();
             self.tx_current_sdu = None;
             self.tx_current_offset = 0;
         }
@@ -1449,7 +1452,7 @@ impl RlcEntity {
                     let highest = self
                         .am_tx_highest_sn
                         .filter(|sn| self.am_unacked.contains_key(sn))
-                        .or_else(|| self.am_unacked.keys().next_back().copied());
+                        .or_else(|| self.am_highest_unacked());
                     if let Some(sn) = highest {
                         debug!(sn, "RLC AM: t-PollRetransmit expired, re-offering PDU");
                         self.am_consider_for_retransmission(sn, (0, usize::MAX));
@@ -1479,6 +1482,15 @@ impl RlcEntity {
         }
 
         expired
+    }
+
+    /// The unacknowledged SN furthest from `TX_Next_Ack`. Not the largest key:
+    /// the SNs outstanding can lie on both sides of the wrap.
+    fn am_highest_unacked(&self) -> Option<u32> {
+        self.am_unacked
+            .keys()
+            .copied()
+            .max_by_key(|sn| self.am_sn_distance(self.tx_next_ack, *sn))
     }
 
     /// `RX_Next` (TS 38.322 §7.1): the SN of the next AM SDU awaited in
@@ -2829,6 +2841,62 @@ mod tests {
         um.receive_pdu(&umd(SegmentationInfo::FullSdu, 0, None, &[1, 2]));
         assert!(um.build_status_pdu().is_none());
         assert!(!um.poll_am_timers(Instant::now()));
+    }
+
+    /// Sends SDUs `0..count` (each its own number) from `tx` to `rx`, one at a
+    /// time and with every STATUS report carried back, and loses the first
+    /// transmission of those in `lost`. Returns the numbers delivered, sorted.
+    fn run_am_917(tx: &mut RlcEntity, rx: &mut RlcEntity, count: u32, lost: &[u32]) -> Vec<u32> {
+        let mut delivered = Vec::new();
+        for number in 0..count {
+            tx.submit_sdu(number.to_be_bytes().to_vec());
+            let mut first = lost.contains(&number);
+            // The first round sends the new SDU, the second what was NACKed.
+            for _ in 0..2 {
+                while let Some(pdu) = tx.build_pdu(64) {
+                    if std::mem::take(&mut first) {
+                        continue;
+                    }
+                    rx.receive_pdu(&pdu);
+                }
+                rx.poll_timers(Instant::now());
+                while let Some(status) = rx.build_status_pdu() {
+                    tx.receive_pdu(&status);
+                }
+            }
+            while let Some(sdu) = rx.poll_reassembled() {
+                delivered.push(u32::from_be_bytes(sdu.try_into().unwrap()));
+            }
+        }
+        delivered.sort_unstable();
+        delivered
+    }
+
+    /// #917: an SDU lost just before, at and after the SN wrap is NACKed and
+    /// comes back, for both AM SN sizes. The store was keyed by a number that
+    /// never wrapped, so no NACK matched after the first 4096 SDUs.
+    #[test]
+    fn lost_sdus_around_the_sn_wrap_are_recovered_917() {
+        for sn_size in [SnSize::Sn12, SnSize::Sn18] {
+            let mut tx = RlcEntity::new(RlcMode::AcknowledgedMode, sn_size);
+            let mut rx = RlcEntity::new(RlcMode::AcknowledgedMode, sn_size);
+            rx.set_t_status_prohibit(None);
+            rx.set_t_reassembly(Some(Duration::ZERO));
+            let modulus = sn_size.modulus();
+            let count = modulus + 20;
+
+            let lost = [modulus - 1, modulus, modulus + 7];
+            let delivered = run_am_917(&mut tx, &mut rx, count, &lost);
+
+            assert!(
+                delivered.iter().copied().eq(0..count),
+                "{sn_size:?}: every SDU is delivered once, got {} of {count}",
+                delivered.len()
+            );
+            assert_eq!(tx.unacked_len(), 0, "{sn_size:?}: all acknowledged");
+            assert_eq!(tx.tx_next, 20, "{sn_size:?}: TX_Next wrapped");
+            assert_eq!(tx.tx_next_ack(), 20, "{sn_size:?}: and TX_Next_Ack");
+        }
     }
 
     #[test]
