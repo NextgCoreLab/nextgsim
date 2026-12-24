@@ -285,6 +285,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   clears it. #745
 
 ### Fixed
+- The gNB's GTP-U Error Indication names its own N3 address (`gtp_advertise_ip`, else `gtp_ip`) as
+  GTP-U Peer Address, as TS 29.281 §7.3.1 asks (#826). It named the UPF, so nextgcore's SMF found no
+  tunnel toward that address and left the session's user plane active.
 - Demo D443B's UE leaves an EAS that stops answering (#472): after two unanswered jobs in a row it
   now forgets what a notification said of that EAS before it selects again. Before, the re-selection
   was re-ranked back to it on its advertised estimate, so an EAS that went away without a DISABLED

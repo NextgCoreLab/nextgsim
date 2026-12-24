@@ -715,7 +715,7 @@ pub fn d443a_startup(config: &nextgsim_common::config::GnbConfig) -> Result<(), 
             relay.bind_ip,
             crate::gtp::GTP_U_PORT,
             relay.uplink,
-            config.gtp_advertise_ip.unwrap_or(config.gtp_ip)
+            config.n3_address()
         );
     }
     Ok(())
