@@ -217,7 +217,7 @@ async fn an_answer_after_a_dropped_message_is_not_complete() {
     // Nobody reads yet: three fit, two are lost.
     live::offer_cell_load(&base, 1, Some(0.0));
     for ue in 1..=4 {
-        live::offer_ue_context(&base, ue, true);
+        live::offer_event(&base, ue, live::Event::UeCame);
     }
     let mut task = NkefTask::new(base.clone());
     tokio::spawn(async move { task.run(nkef_rx).await });
@@ -374,7 +374,7 @@ async fn a_gnb_tells_what_changed_and_what_was() {
     let status = gnb.status().await;
     assert!(
         status.starts_with("NKEF status mode=on ")
-            && status.contains(" knowledge=on history_since=20")
+            && status.contains(" knowledge=on boundary=on bins_rejected=0 history_since=20")
             && status.ends_with(" last_seq=14 history_dropped=0 level_changes=1 tees_dropped=0"),
         "{status}"
     );

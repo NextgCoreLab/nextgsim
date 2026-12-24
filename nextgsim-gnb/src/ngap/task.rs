@@ -659,7 +659,7 @@ impl NgapTask {
         self.sync_ue_context_to_app(ue_id).await;
         // N2 tee of demo d447f-nkef-knowledge (nextgsim#491): a no-op otherwise.
         #[cfg(feature = "nextgsim-nkef")]
-        crate::nkef::live::offer_ue_context(&self.task_base, ue_id, true);
+        self.offer_to_nkef(ue_id, crate::nkef::live::Event::UeCame);
 
         Some(ran_ue_ngap_id)
     }
@@ -729,6 +729,20 @@ impl NgapTask {
     /// from here means no route can leave a released UE's ID on offer to
     /// `ue-suspend` (issue #199).
     async fn delete_ue_context(&mut self, ue_id: i32) {
+        self.delete_released_ue_context(ue_id, false).await;
+    }
+
+    /// Tee of demo d447f-nkef-knowledge (nextgsim#491): a no-op otherwise.
+    #[cfg(feature = "nextgsim-nkef")]
+    fn offer_to_nkef(&self, ue_id: i32, event: crate::nkef::live::Event) {
+        crate::nkef::live::offer_event(&self.task_base, ue_id, event);
+    }
+
+    /// [`Self::delete_ue_context`]. `successful_handover`: the AMF released the UE
+    /// with that cause, which only the NKEF tee asks for.
+    async fn delete_released_ue_context(&mut self, ue_id: i32, successful_handover: bool) {
+        #[cfg(not(feature = "nextgsim-nkef"))]
+        let _ = successful_handover;
         // D442S (#451): every release route converges here, and ids are reused:
         // a released UE takes its pending hint outcome, hold-off and consent
         // override with it.
@@ -769,7 +783,12 @@ impl NgapTask {
             }
             debug!("Deleted UE context: ue_id={}", ue_id);
             #[cfg(feature = "nextgsim-nkef")]
-            crate::nkef::live::offer_ue_context(&self.task_base, ue_id, false);
+            self.offer_to_nkef(
+                ue_id,
+                crate::nkef::live::Event::UeLeft {
+                    successful_handover,
+                },
+            );
 
             // Drop the CLI's entry too. Inside the `if let` on purpose: a delete for
             // a ue_id this task never held must not tell the App task to forget an
@@ -3266,7 +3285,12 @@ impl NgapTask {
         let recommended_paging = None;
 
         // Delete UE context
-        self.delete_ue_context(ue_id).await;
+        let successful_handover = matches!(
+            release_cmd.cause,
+            NgSetupFailureCause::RadioNetwork(RadioNetworkCause::SuccessfulHandover)
+        );
+        self.delete_released_ue_context(ue_id, successful_handover)
+            .await;
 
         // Send UE Context Release Complete
         let mut complete_params = UeContextReleaseCompleteParams {
@@ -4524,6 +4548,8 @@ impl NgapTask {
             return;
         };
 
+        #[cfg(feature = "nextgsim-nkef")]
+        self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCancelled);
         let params = HandoverCancelParams {
             amf_ue_ngap_id: amf_ue_ngap_id as u64,
             ran_ue_ngap_id: ran_ue_ngap_id as u32,
@@ -5280,6 +5306,8 @@ impl NgapTask {
     /// and continue to serve the UE" (#538). The return is an RRC re-establishment
     /// committed on this gNB, for example after T304 expired at the target.
     fn handle_ue_reestablished(&mut self, ue_id: i32) {
+        #[cfg(feature = "nextgsim-nkef")]
+        self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCancelled);
         if self
             .guard_timers
             .cancel(GuardTimer::HandoverOverall { ue_id })
@@ -5338,6 +5366,8 @@ impl NgapTask {
             .map(|ctx| ctx.ue_id);
 
         if let Some(ue_id) = ue_id {
+            #[cfg(feature = "nextgsim-nkef")]
+            self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCommand);
             // Preparation completed, so TNGRELOCprep is done (TS 38.413 §8.4.1.2).
             if !self
                 .guard_timers
@@ -6547,18 +6577,28 @@ impl NgapTask {
             request.target_cell_identity,
             pdu_sessions.len()
         );
-        self.send_handover_required(
-            request.trigger.cause.clone(),
-            amf_ctx_id,
-            amf_ue_ngap_id,
-            ran_ue_ngap_id,
-            &plmn_bytes,
-            request.target_gnb_id,
-            &target_tac_bytes,
-            &source_container,
-            &pdu_sessions,
-        )
-        .await
+        let sent = self
+            .send_handover_required(
+                request.trigger.cause.clone(),
+                amf_ctx_id,
+                amf_ue_ngap_id,
+                ran_ue_ngap_id,
+                &plmn_bytes,
+                request.target_gnb_id,
+                &target_tac_bytes,
+                &source_container,
+                &pdu_sessions,
+            )
+            .await;
+        #[cfg(feature = "nextgsim-nkef")]
+        if sent {
+            let target_nci = request.target_cell_identity;
+            self.offer_to_nkef(
+                ue_id,
+                crate::nkef::live::Event::HandoverRequired { target_nci },
+            );
+        }
+        sent
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6623,6 +6663,29 @@ impl NgapTask {
             }
         };
         sent
+    }
+
+    /// The UE has arrived on this cell, which TS 38.413 §8.4.3 has the target
+    /// tell the AMF: that is what makes the AMF switch the user plane.
+    async fn handle_handover_access_completed(&self, ue_id: i32) {
+        let target = self
+            .ue_contexts
+            .values()
+            .find(|c| c.ue_id == ue_id)
+            .map(|c| (c.amf_ctx_id, c.amf_ue_ngap_id, c.ran_ue_ngap_id as u32));
+        match target {
+            Some((amf_ctx_id, Some(amf_ue_ngap_id), ran_ue_ngap_id)) => {
+                self.send_handover_notify(amf_ctx_id, amf_ue_ngap_id as u64, ran_ue_ngap_id)
+                    .await;
+                #[cfg(feature = "nextgsim-nkef")]
+                self.offer_to_nkef(ue_id, crate::nkef::live::Event::Arrived);
+            }
+            Some((_, None, _)) => warn!(
+                "UE[{ue_id}] arrived on this cell but has no AMF UE NGAP ID, \
+                 so no HANDOVER NOTIFY can be sent"
+            ),
+            None => warn!("Handover access completed for unknown UE[{ue_id}]"),
+        }
     }
 
     /// Sends Handover Notify to AMF (target gNB side)
@@ -8012,29 +8075,7 @@ impl Task for NgapTask {
                         self.handle_initiate_handover(*request).await;
                     }
                     NgapMessage::HandoverAccessCompleted { ue_id } => {
-                        // TS 38.413 §8.4.3: the target tells the AMF the UE has arrived,
-                        // which is what makes the AMF switch the user plane. The
-                        // production caller `send_handover_notify` never had.
-                        let target = self
-                            .ue_contexts
-                            .values()
-                            .find(|c| c.ue_id == ue_id)
-                            .map(|c| (c.amf_ctx_id, c.amf_ue_ngap_id, c.ran_ue_ngap_id as u32));
-                        match target {
-                            Some((amf_ctx_id, Some(amf_ue_ngap_id), ran_ue_ngap_id)) => {
-                                self.send_handover_notify(
-                                    amf_ctx_id,
-                                    amf_ue_ngap_id as u64,
-                                    ran_ue_ngap_id,
-                                )
-                                .await;
-                            }
-                            Some((_, None, _)) => warn!(
-                                "UE[{ue_id}] arrived on this cell but has no AMF UE NGAP ID, \
-                                 so no HANDOVER NOTIFY can be sent"
-                            ),
-                            None => warn!("Handover access completed for unknown UE[{ue_id}]"),
-                        }
+                        self.handle_handover_access_completed(ue_id).await;
                     }
                     NgapMessage::SendPathSwitchRequest {
                         ue_id,
@@ -13981,6 +14022,256 @@ pub(crate) mod tests {
             .expect("encode the command"),
         )
         .expect("encode the container")
+    }
+
+    /// nextgsim#491: a source gNB whose UE 21 is on its way to cell 0x20, with
+    /// the NKEF task beside it. Every way that handover can end must take the
+    /// waiting entry with it.
+    #[cfg(feature = "nextgsim-nkef")]
+    struct OnItsWay {
+        task: NgapTask,
+        ran_ue_ngap_id: u32,
+    }
+
+    #[cfg(feature = "nextgsim-nkef")]
+    impl OnItsWay {
+        const UE: i32 = 21;
+
+        async fn new() -> Self {
+            use crate::nkef::live;
+            live::KNOWLEDGE_MODE_IN_TEST.set(Some("on"));
+            let config = GnbConfig {
+                nkef_enabled: true,
+                ..test_config()
+            };
+            let mut wiring = crate::wiring::GnbWiring::new(config, DEFAULT_CHANNEL_CAPACITY);
+            let base = wiring.task_base();
+            let sixg = wiring.sixg.take().expect("6G receivers");
+            // Nobody reads the core inboxes; they only have to stay open.
+            std::mem::forget(wiring);
+            let mut nkef = crate::nkef::NkefTask::new(base.clone());
+            tokio::spawn(async move { nkef.run(sixg.nkef_rx).await });
+
+            let mut task = NgapTask::new(base);
+            task.create_amf_context(1);
+            if let Some(ctx) = task.find_amf_context_mut(1) {
+                ctx.on_association_up(100, 8, 8);
+                ctx.state = AmfState::Ready;
+            }
+            task.create_ue_context(Self::UE, 1)
+                .await
+                .expect("ue context");
+            let ctx = task.find_ue_context_mut(Self::UE).unwrap();
+            ctx.amf_ue_ngap_id = Some(4242);
+            ctx.add_pdu_session(NgapPduSession {
+                psi: 5,
+                qfi: Some(9),
+                uplink_teid: 1,
+                downlink_teid: 2,
+                upf_address: "10.45.0.1".parse().unwrap(),
+                up_security_policy: UpSecurityPolicy::locally_configured_default(),
+                up_security: DrbSecurityDecision::default(),
+                drbs: Vec::new(),
+                drb_specs: Vec::new(),
+            });
+            let ran_ue_ngap_id = ctx.ran_ue_ngap_id as u32;
+            let heartbeat = nextgsim_rls::RlsHeartbeat::with_position_m(0xAB, [70.0, 0.0, 0.0]);
+            live::offer_heartbeat(&task.task_base, Self::UE, &heartbeat, -70);
+            live::offer_event(
+                &task.task_base,
+                Self::UE,
+                live::Event::A3Report {
+                    serving_dbm: -70,
+                    neighbours: vec![(32, -50)],
+                },
+            );
+            let mut this = Self {
+                task,
+                ran_ue_ngap_id,
+            };
+            this.prepare().await;
+            this.command(executable_container()).await;
+            this.boundary("count=0 pending=1 not_derived=0 last_reason=none")
+                .await;
+            this
+        }
+
+        async fn prepare(&mut self) {
+            assert!(
+                self.task
+                    .initiate_handover(HandoverInitiation {
+                        ue_id: Self::UE,
+                        target_gnb_id: 2,
+                        target_tac: 1,
+                        target_cell_identity: 0x20,
+                        ue_nr_capability: Some(vec![0xCA]),
+                        time_in_source_cell_s: 1,
+                        trigger: Default::default(),
+                    })
+                    .await
+            );
+        }
+
+        async fn command(&mut self, container: Vec<u8>) {
+            let command = HandoverCommandData {
+                amf_ue_ngap_id: 4242,
+                ran_ue_ngap_id: self.ran_ue_ngap_id,
+                handover_type: HandoverTypeValue::Intra5gs,
+                target_to_source_transparent_container: container,
+                pdu_session_resource_handover_list: None,
+                pdu_session_resource_to_release_list: None,
+            };
+            self.task.handle_handover_command(1, 0, command).await;
+        }
+
+        async fn release(&mut self, cause: NgSetupFailureCause) {
+            use nextgsim_ngap::procedures::ue_context_release::{
+                UeContextReleaseCommandData, UeNgapIds,
+            };
+            let command = UeContextReleaseCommandData {
+                ue_ngap_ids: UeNgapIds::Pair {
+                    amf_ue_ngap_id: 4242,
+                    ran_ue_ngap_id: self.ran_ue_ngap_id,
+                },
+                cause,
+            };
+            self.task
+                .handle_ue_context_release_command(1, 0, command)
+                .await;
+        }
+
+        /// `nkef-boundary` now, which has to begin with `wanted`.
+        async fn boundary(&self, wanted: &str) -> String {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let ask = crate::nkef::cli::Ask::Boundary;
+            let sixg = self.task.task_base.sixg.as_ref().unwrap();
+            sixg.nkef_tx
+                .send(crate::tasks::NkefMessage::Knowledge { ask, reply })
+                .await
+                .unwrap();
+            let told = answer.await.unwrap().unwrap();
+            assert!(
+                told.starts_with(&format!("NKEF boundary {wanted} ")),
+                "{told}"
+            );
+            told
+        }
+    }
+
+    #[cfg(feature = "nextgsim-nkef")]
+    #[tokio::test]
+    async fn a_successful_handover_gives_its_boundary() {
+        let mut h = OnItsWay::new().await;
+        h.release(NgSetupFailureCause::RadioNetwork(
+            RadioNetworkCause::SuccessfulHandover,
+        ))
+        .await;
+        let told = h
+            .boundary("count=1 pending=0 not_derived=0 last_reason=none")
+            .await;
+        assert!(told.contains(" ue=21 x=70.000 "), "{told}");
+    }
+
+    #[cfg(feature = "nextgsim-nkef")]
+    #[tokio::test]
+    async fn a_handover_that_ends_another_way_leaves_nothing_waiting() {
+        let ended = |reason: &str| format!("count=0 pending=0 not_derived=1 last_reason={reason}");
+
+        // Released for another reason.
+        let mut h = OnItsWay::new().await;
+        h.release(NgSetupFailureCause::Nas(NasCause::NormalRelease))
+            .await;
+        h.boundary(&ended("other-cause")).await;
+
+        // NG Reset.
+        let mut h = OnItsWay::new().await;
+        let reset = nextgsim_ngap::procedures::ng_reset::NgResetData {
+            cause: None,
+            scope: NgResetScope::All,
+        };
+        h.task.handle_ng_reset(1, 0, reset).await;
+        h.boundary(&ended("other-cause")).await;
+
+        // The association with the AMF is lost.
+        let mut h = OnItsWay::new().await;
+        h.task.handle_association_down(1).await;
+        h.boundary(&ended("other-cause")).await;
+
+        // The UE comes back.
+        let mut h = OnItsWay::new().await;
+        h.task.handle_ue_reestablished(OnItsWay::UE);
+        h.boundary(&ended("cancelled")).await;
+
+        // TNGRELOCoverall expires, and the AMF releases the UE for it.
+        let mut h = OnItsWay::new().await;
+        let later = Instant::now() + Duration::from_secs(3_600);
+        h.task.process_expired_guard_timers(later).await;
+        h.release(NgSetupFailureCause::RadioNetwork(
+            RadioNetworkCause::TngrelocOverallExpiry,
+        ))
+        .await;
+        h.boundary(&ended("other-cause")).await;
+
+        // It expires, and the AMF does not answer either.
+        let mut h = OnItsWay::new().await;
+        for hours in [1, 2] {
+            let later = Instant::now() + Duration::from_secs(3_600 * hours);
+            h.task.process_expired_guard_timers(later).await;
+        }
+        h.boundary(&ended("other-cause")).await;
+    }
+
+    /// A second handover of a UE whose first one still waits: one entry, and it
+    /// ends like any other.
+    #[cfg(feature = "nextgsim-nkef")]
+    #[tokio::test]
+    async fn a_second_handover_command_replaces_the_first() {
+        let mut h = OnItsWay::new().await;
+        h.prepare().await;
+        h.command(executable_container()).await;
+        h.boundary("count=0 pending=1 not_derived=1 last_reason=replaced")
+            .await;
+        // The third cannot be executed: HANDOVER CANCEL takes it back.
+        h.prepare().await;
+        h.command(vec![0x00]).await;
+        h.boundary("count=0 pending=0 not_derived=3 last_reason=cancelled")
+            .await;
+    }
+
+    /// nextgsim#491: the target tells NKEF of an arrival it told the AMF of, and
+    /// of no other.
+    #[cfg(feature = "nextgsim-nkef")]
+    #[tokio::test]
+    async fn an_arrival_reaches_the_knowledge_demo() {
+        use crate::nkef::live;
+        live::KNOWLEDGE_MODE_IN_TEST.set(Some("on"));
+        let config = GnbConfig {
+            nkef_enabled: true,
+            ..test_config()
+        };
+        let mut wiring = crate::wiring::GnbWiring::new(config, DEFAULT_CHANNEL_CAPACITY);
+        let mut sixg = wiring.sixg.take().expect("6G receivers");
+        let mut task = NgapTask::new(wiring.task_base());
+        task.create_amf_context(1);
+        for ue_id in [1, 2] {
+            task.create_ue_context(ue_id, 1).await.expect("ue context");
+        }
+        task.find_ue_context_mut(1).unwrap().amf_ue_ngap_id = Some(4242);
+        for ue_id in [1, 2, 3] {
+            task.handle_handover_access_completed(ue_id).await;
+        }
+        let mut arrived = Vec::new();
+        while let Ok(TaskMessage::Message(message)) = sixg.nkef_rx.try_recv() {
+            if let crate::tasks::NkefMessage::Saw {
+                ue_id,
+                event: live::Event::Arrived,
+                ..
+            } = message
+            {
+                arrived.push(ue_id);
+            }
+        }
+        assert_eq!(arrived, [1]);
     }
 
     /// The receivers a [`handed_over`] task keeps alive.

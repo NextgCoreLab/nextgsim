@@ -14,6 +14,8 @@ const CHANGES_USAGE: &str = "usage: nkef-changes [--since <n>ms|s|m] [--entity <
 const SOURCES_USAGE: &str = "usage: nkef-sources [--consumer <name>]";
 const RETRIEVE_USAGE: &str =
     "usage: nkef-retrieve --consumer <name> --source <source> --budget <tokens>";
+const BOUNDARY_USAGE: &str = "usage: nkef-boundary";
+const BINS_USAGE: &str = "usage: nkef-bins [--ue <id>]";
 const USAGE_USAGE: &str = "usage: nkef-usage";
 const AT_USAGE: &str = "usage: nkef-at <entity> --t -<n>ms|s|m or an RFC 3339 UTC time";
 
@@ -56,6 +58,13 @@ pub enum Ask {
     },
     /// `nkef-usage`: what the retrievals cost.
     Usage,
+    /// `nkef-boundary`: where UEs were handed over.
+    Boundary,
+    /// `nkef-bins`: this cell's level along the UEs' routes.
+    Bins {
+        /// Only this UE's.
+        ue: Option<i32>,
+    },
 }
 
 /// A past instant as it was asked for.
@@ -98,6 +107,19 @@ pub fn parse(word: &str, rest: &str) -> Option<Result<Ask, String>> {
             _ => Err(SOURCES_USAGE.to_string()),
         }),
         "nkef-retrieve" => Some(parse_retrieve(&words)),
+        "nkef-boundary" => Some(if words.is_empty() {
+            Ok(Ask::Boundary)
+        } else {
+            Err(BOUNDARY_USAGE.to_string())
+        }),
+        "nkef-bins" => Some(match words[..] {
+            [] => Ok(Ask::Bins { ue: None }),
+            ["--ue", id] => id
+                .parse()
+                .map(|ue| Ask::Bins { ue: Some(ue) })
+                .map_err(|_| BINS_USAGE.to_string()),
+            _ => Err(BINS_USAGE.to_string()),
+        }),
         "nkef-usage" => Some(if words.is_empty() {
             Ok(Ask::Usage)
         } else {
@@ -212,9 +234,22 @@ fn is_entity(s: &str) -> bool {
     s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// The newest of `lines`, at most `limit` and as many as fit, below the `header`
+/// for so many.
+pub fn reply(lines: &[String], limit: usize, header: impl Fn(usize) -> String) -> String {
+    // The header with the most entries is the longest one.
+    let shown = newest_that_fit(lines, header(lines.len()).len() + 1).min(limit);
+    let mut reply = header(shown);
+    for line in &lines[lines.len() - shown..] {
+        reply.push('\n');
+        reply.push_str(line);
+    }
+    reply
+}
+
 /// How many of `lines`, counted from the last one, fit in a reply beside
 /// `header_bytes`.
-pub fn newest_that_fit(lines: &[String], header_bytes: usize) -> usize {
+fn newest_that_fit(lines: &[String], header_bytes: usize) -> usize {
     let mut left = REPLY_MAX_BYTES.saturating_sub(header_bytes);
     lines
         .iter()
@@ -273,6 +308,9 @@ mod tests {
         let agent = || "agent-a".to_string();
         for (word, args, ask) in [
             ("nkef-usage", "", Ask::Usage),
+            ("nkef-boundary", "", Ask::Boundary),
+            ("nkef-bins", "", Ask::Bins { ue: None }),
+            ("nkef-bins", "--ue 7", Ask::Bins { ue: Some(7) }),
             ("nkef-sources", "", Ask::Sources { consumer: None }),
             (
                 "nkef-sources",
@@ -361,6 +399,11 @@ mod tests {
             assert_eq!(r, Err(SOURCES_USAGE.to_string()), "{args}");
         }
         assert!(parse("nkef-usage", "a").unwrap().is_err());
+        assert!(parse("nkef-boundary", "a").unwrap().is_err());
+        for args in ["--ue", "--ue x", "7", "--ue 7 8"] {
+            let r = parse("nkef-bins", args).unwrap();
+            assert_eq!(r, Err(BINS_USAGE.to_string()), "{args}");
+        }
     }
 
     #[test]

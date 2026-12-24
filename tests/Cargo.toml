@@ -105,6 +105,10 @@ path = "src/d441d_a3_replica.rs"
 required-features = ["demo-d441d-predictive-ho"]
 
 [[test]]
+name = "d447f_route_replay"
+path = "src/d447f_route_replay.rs"
+
+[[test]]
 name = "ue_registration"
 path = "src/ue_registration.rs"
 

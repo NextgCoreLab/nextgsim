@@ -288,3 +288,23 @@ fn a_delayed_link_stays_within_one_more_heartbeat() {
         }
     }
 }
+
+/// The second command counts: its target, and the report that led to it.
+#[test]
+fn a_second_command_replaces_the_one_that_waits() {
+    const OTHER: u64 = 0x30;
+    let mut s = store();
+    s.heartbeat(STI, UE, 70.0, -70, at(0));
+    s.a3_report(UE, -70, &[(EAST_PCI, -50)], at(100));
+    assert_eq!(s.handover_command(UE, EAST, EAST_PCI, at(200)), None);
+    s.heartbeat(STI, UE, 72.5, -73, at(1_000));
+    s.a3_report(UE, -73, &[(0x30, -48)], at(1_100));
+    let replaced = s.handover_command(UE, OTHER, 0x30, at(1_200));
+    assert_eq!(replaced, Some(NotDerived::Replaced));
+    assert_eq!(s.pending(), 1);
+
+    let b = s.released(UE, true, true, at(3_200)).unwrap().unwrap();
+    assert_eq!((b.target_nci, b.x_m, b.neighbour_dbm), (OTHER, 72.5, -48));
+    assert_eq!(s.pending(), 0);
+    assert!(s.released(UE, true, true, at(3_300)).is_none());
+}

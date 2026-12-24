@@ -1407,13 +1407,15 @@ pub enum NkefMessage {
         /// When the poll answered, ms since the epoch.
         at_ms: u64,
     },
-    /// A UE got a context on this gNB, or lost it (nextgsim#491).
+    /// What a tee of demo d447f-nkef-knowledge saw (nextgsim#491).
     #[cfg(feature = "nextgsim-nkef")]
-    UeContext {
-        /// The UE.
+    Saw {
+        /// The UE, as this gNB numbers it.
         ue_id: i32,
-        /// Whether it has one now.
-        present: bool,
+        /// What happened to it.
+        event: crate::nkef::live::Event,
+        /// When.
+        seen: crate::nkef::live::Seen,
     },
     /// A command of demo d447f-nkef-knowledge (nextgsim#491).
     #[cfg(feature = "nextgsim-nkef")]

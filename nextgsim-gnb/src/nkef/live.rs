@@ -27,7 +27,19 @@ pub fn tees_on() -> bool {
 
 /// The knowledge demo's active mode (nextgsim#491), if it is active.
 pub fn knowledge_mode() -> Option<String> {
+    #[cfg(test)]
+    if let Some(mode) = KNOWLEDGE_MODE_IN_TEST.get() {
+        return Some(mode.to_string());
+    }
     nextgsim_demo::active_mode(D447F_KEY)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The demo's mode for one test: the installed state is one per process, and
+    /// the tests of D447A need it without this demo.
+    pub static KNOWLEDGE_MODE_IN_TEST: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Tee messages this gNB dropped because NKEF's inbox was full or closed. Only
@@ -76,12 +88,129 @@ pub fn catalogue(config: &nextgsim_common::config::NkefLiveConfig) -> Result<Cat
     Catalogue::new(grants).map_err(|e| e.to_string())
 }
 
-/// N2 tee of the knowledge demo: a UE got a context on this gNB, or lost it.
-/// Sent in every mode, so that a switch to `on` knows who is there.
-pub fn offer_ue_context(base: &GnbTaskBase, ue_id: i32, present: bool) {
-    if knowledge_mode().is_some() {
-        try_send(base, NkefMessage::UeContext { ue_id, present });
+/// What the tees of the knowledge demo see (nextgsim#491).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// A UE got a context on this gNB.
+    UeCame,
+    /// A UE lost its context here. `successful_handover` is whether the AMF
+    /// released it with that cause (TS 38.413 §9.3.1.2).
+    UeLeft {
+        /// The AMF's cause was "Successful handover".
+        successful_handover: bool,
+    },
+    /// A heartbeat this cell answered.
+    Heartbeat {
+        /// The UE's RLS identifier, which a handover does not change.
+        sti: u64,
+        /// Where the UE says it is along the route, in metres.
+        x_m: f64,
+        /// This cell's level there.
+        rsrp_dbm: i32,
+    },
+    /// A measurement report: the serving level and the neighbours', by physical
+    /// cell id.
+    A3Report {
+        /// The serving cell's level.
+        serving_dbm: i32,
+        /// The neighbours'.
+        neighbours: Vec<(u16, i32)>,
+    },
+    /// HANDOVER REQUIRED was sent. It is what names the target cell; the
+    /// HANDOVER COMMAND does not.
+    HandoverRequired {
+        /// The cell the UE is to go to.
+        target_nci: u64,
+    },
+    /// A HANDOVER COMMAND came.
+    HandoverCommand,
+    /// The handover is off: HANDOVER CANCEL was sent, or the UE came back.
+    HandoverCancelled,
+    /// The UE arrived here by a handover, and HANDOVER NOTIFY was sent.
+    Arrived,
+}
+
+impl Event {
+    /// Whether only the handover boundaries need it.
+    pub fn is_of_a_route(&self) -> bool {
+        !matches!(self, Self::UeCame | Self::UeLeft { .. })
     }
+}
+
+/// A moment on both clocks. A tee reads it where something happens, because NKEF
+/// may get to the message later.
+#[derive(Debug, Clone, Copy)]
+pub struct Seen {
+    /// Milliseconds since the Unix epoch.
+    pub wall_ms: u64,
+    /// The monotonic clock.
+    pub instant: std::time::Instant,
+}
+
+impl Seen {
+    /// Now.
+    pub fn now() -> Self {
+        Self {
+            wall_ms: now_ms(),
+            instant: std::time::Instant::now(),
+        }
+    }
+}
+
+/// Why this gNB derives no handover boundaries, if it does not: another demo
+/// starts handovers here, so where they happen says nothing about the cells.
+/// Which demos are active is fixed at startup.
+pub fn boundary_off() -> Option<String> {
+    boundary_off_if(|key| nextgsim_demo::active_mode(key).is_some())
+}
+
+fn boundary_off_if(active: impl Fn(&str) -> bool) -> Option<String> {
+    crate::demo::HANDOVER_DEMOS
+        .iter()
+        .find(|key| active(key))
+        .map(|key| format!("{key} triggers handovers"))
+}
+
+/// The knowledge demo's tee. It sends in every mode, so that a switch to `on`
+/// knows who is there, and sends nothing while the demo is not active.
+pub fn offer_event(base: &GnbTaskBase, ue_id: i32, event: Event) {
+    if knowledge_mode().is_some() {
+        let seen = Seen::now();
+        try_send(base, NkefMessage::Saw { ue_id, event, seen });
+    }
+}
+
+/// The heartbeat tee of the knowledge demo.
+pub fn offer_heartbeat(
+    base: &GnbTaskBase,
+    ue_id: i32,
+    heartbeat: &nextgsim_rls::RlsHeartbeat,
+    rsrp_dbm: i32,
+) {
+    let [x_m, ..] = heartbeat.position_m();
+    let sti = heartbeat.sti;
+    offer_event(base, ue_id, Event::Heartbeat { sti, x_m, rsrp_dbm });
+}
+
+/// The measurement report tee of the knowledge demo.
+pub fn offer_a3_report(
+    base: &GnbTaskBase,
+    ue_id: i32,
+    report: &crate::rrc::handover::MeasurementReport,
+) {
+    let neighbours = report
+        .neighbors
+        .iter()
+        .filter_map(|n| Some((u16::try_from(n.pci).ok()?, n.rsrp)))
+        .collect();
+    offer_event(
+        base,
+        ue_id,
+        Event::A3Report {
+            serving_dbm: report.serving_rsrp,
+            neighbours,
+        },
+    );
 }
 
 /// Now, in ms since the Unix epoch.
@@ -228,6 +357,16 @@ pub fn offer_ue_n2(base: &GnbTaskBase, ue_id: i32, amf_ctx_id: i32, amf_ue_ngap_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_demo_that_hands_over_turns_the_boundaries_off() {
+        assert_eq!(boundary_off_if(|_| false), None);
+        assert_eq!(
+            boundary_off_if(|key| key == crate::demo::D442S_KEY),
+            Some("d442s-sense-to-connect triggers handovers".to_string())
+        );
+        assert_eq!(boundary_off_if(|key| key == D447A_KEY), None);
+    }
 
     #[test]
     fn an_ngap_guami_keys_as_the_nrf_names_it() {
