@@ -60,6 +60,9 @@ pub struct EasConfig {
     /// The job listener port.
     #[serde(default = "default_job_port")]
     pub job_port: u16,
+    /// The infer listener port, opened only with `--infer` (#474).
+    #[serde(default = "default_infer_port")]
+    pub infer_port: u16,
     /// `svcKpi.maxRespTime`, ms.
     pub max_resp_time_ms: u32,
     /// `svcKpi.avlComp`, unloaded.
@@ -101,6 +104,9 @@ fn default_stamp_port() -> u16 {
 }
 fn default_job_port() -> u16 {
     super::job::DEFAULT_PORT
+}
+fn default_infer_port() -> u16 {
+    super::infer::DEFAULT_PORT
 }
 fn default_check_interval() -> u64 {
     5
@@ -161,6 +167,10 @@ impl EasConfig {
 
     pub fn job_addr(&self) -> SocketAddr {
         SocketAddr::new(self.listen_ip(), self.job_port)
+    }
+
+    pub fn infer_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.listen_ip(), self.infer_port)
     }
 }
 

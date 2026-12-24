@@ -35,6 +35,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   D444A's synthetic task, their committed weights (checked by SHA-256), 200 frozen held-out samples
   and the generator of all three. On the held-out samples the small model alone answers 172
   correctly and the cascade 193, escalating 77. Nothing uses them yet. Part of #474
+- The cascade run's exchange and gate (#474 PR 2, feature `demo-d443a-edge-budget`):
+  `nr-she-eas --infer <sha256>` opens a third UDP listener (`infer_port`, default 9474) that
+  classifies samples with the large model, if the compiled-in weights have that hash; if not, it logs
+  an ERROR and opens none. Requests are fixed at 288 octets, answers at 64, and each source address
+  gets 50 a second. `nextgsim_she::d443a::cascade` is the UE's gate: it keeps a sample or sends it to
+  the first `discoveredEas`, and names the reason. No UE command uses it yet. Part of #474
 - Demo D443B on the EAS sidecar (#472, feature `demo-d443b-eas-lifecycle`, key `d443b-eas-lifecycle`,
   modes `lifecycle`, `lifecycle-sub` and `control`; it needs D443A). With the demo enabled,
   `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at
