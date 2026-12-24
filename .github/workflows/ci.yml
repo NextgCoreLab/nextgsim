@@ -651,6 +651,7 @@ jobs:
       - name: cargo test (demo-d443a-edge-budget, demo-d443f-compute-upf, demo-d443b-eas-lifecycle)
         run: |
           cargo test -p nextgsim-she --features demo-d443f-compute-upf,demo-d443b-eas-lifecycle
+          cargo test -p nextgsim-semantic --features demo-d443a-edge-budget
           cargo test -p nextgsim-she --features demo-d443a-edge-budget
           cargo test -p nextgsim-she --features demo-d443f-compute-upf
           cargo test -p nextgsim-she --features demo-d443b-eas-lifecycle
@@ -707,6 +708,7 @@ jobs:
           cargo clippy -p nextgsim-ue --features demo-d445a-fl-t8 --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features revert-hooks --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443f-compute-upf,demo-d443b-eas-lifecycle --all-targets -- -D warnings
+          cargo clippy -p nextgsim-semantic --no-deps --features demo-d443a-edge-budget --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443a-edge-budget --all-targets -- -D warnings
           cargo clippy -p nextgsim-she --no-deps --features demo-d443b-eas-lifecycle --all-targets -- -D warnings
           cargo clippy -p nextgsim-ue --features demo-d443a-edge-budget --all-targets -- -D warnings

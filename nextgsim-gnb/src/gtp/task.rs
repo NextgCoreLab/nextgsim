@@ -1262,11 +1262,16 @@ impl GtpTask {
     }
 
     /// Send a GTP-U Error Indication naming `teid` to `dest` (TS 29.281 §7.3.1).
+    ///
+    /// The GTP-U Peer Address is the destination address of the G-PDU that had no
+    /// tunnel: the N3 address this gNB announced (nextgsim#826). It is not read
+    /// from the socket, because behind a NAT or a relay the socket's address is not
+    /// the one the sender has for the tunnel.
     async fn send_error_indication(&self, teid: u32, dest: SocketAddr) {
         let Some(socket) = &self.udp_socket else {
             return;
         };
-        let indication = GtpHeader::error_indication(teid, dest.ip());
+        let indication = GtpHeader::error_indication(teid, self.task_base.config.n3_address());
         let encoded = indication.encode();
         if let Err(e) = socket.send_to(&encoded, dest).await {
             error!("Failed to send Error Indication to {dest}: {e}");
@@ -2769,10 +2774,11 @@ mod tests {
     }
 
     /// Criterion 1: an unknown, non-zero TEID must produce an Error Indication naming
-    /// that TEID and this node's peer address, sent to the source of the G-PDU.
+    /// that TEID and this gNB's own N3 address, sent to the source of the G-PDU.
     #[tokio::test]
     async fn an_unknown_teid_gpdu_returns_an_error_indication() {
         let (mut task, upf, upf_addr) = task_with_sockets().await;
+        Arc::make_mut(&mut task.task_base.config).gtp_ip = IpAddr::from([172, 23, 0, 100]);
         let gnb_addr = task
             .udp_socket
             .as_ref()
@@ -2800,10 +2806,46 @@ mod tests {
         );
         assert_eq!(
             decoded.error_indication_peer(),
-            Some(upf_addr.ip()),
-            "the GTP-U Peer Address must name the node that sent the G-PDU"
+            Some(IpAddr::from([172, 23, 0, 100])),
+            "the GTP-U Peer Address must be the G-PDU's destination, this gNB (#826)"
         );
         assert_eq!(decoded.teid, 0, "TS 29.281 §5.1: header TEID all zeros");
+    }
+
+    /// nextgsim#826: the GTP-U Peer Address is the N3 address the gNB announced over
+    /// NGAP, in its own family: `gtp_advertise_ip`, else `gtp_ip`. The UPF and the
+    /// gNB's socket are at other addresses, and neither may appear.
+    #[tokio::test]
+    async fn the_error_indication_names_the_announced_n3_address_826() {
+        let ip = |s: &str| s.parse::<IpAddr>().expect("an address");
+        for (gtp_ip, advertised, expected) in [
+            ("172.23.0.100", None, "172.23.0.100"),
+            ("172.23.0.100", Some("203.0.113.7"), "203.0.113.7"),
+            ("2001:db8::100", None, "2001:db8::100"),
+            ("2001:db8::100", Some("2001:db8:f::7"), "2001:db8:f::7"),
+        ] {
+            let (mut task, upf, upf_addr) = task_with_sockets().await;
+            let config = Arc::make_mut(&mut task.task_base.config);
+            config.gtp_ip = ip(gtp_ip);
+            config.gtp_advertise_ip = advertised.map(ip);
+
+            let gpdu = GtpHeader::g_pdu(0x0BAD_F00D, Bytes::from_static(b"payload"));
+            task.handle_udp_receive(&gpdu.encode(), upf_addr).await;
+
+            let mut buf = [0u8; 256];
+            let (len, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), upf.recv_from(&mut buf))
+                    .await
+                    .expect("an Error Indication")
+                    .expect("recv");
+            let decoded = GtpHeader::decode(&buf[..len]).expect("decode");
+            assert_eq!(decoded.error_indication_teid(), Some(0x0BAD_F00D));
+            assert_eq!(
+                decoded.error_indication_peer(),
+                Some(ip(expected)),
+                "gtp_ip {gtp_ip}, gtp_advertise_ip {advertised:?}"
+            );
+        }
     }
 
     /// Criterion 2: an all-zeros TEID names no tunnel, so nothing is owed and nothing

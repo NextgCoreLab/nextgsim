@@ -36,6 +36,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `--src-map loopback24` (Linux) shows a client a.b.c.d to the target as 127.b.c.d. Its banner
   starts with "delay emulated in userspace relay (no tc/netem)" and every other INFO line ends
   with "(delay emulated in userspace relay)". Demo tooling, never published.
+- The models of demo D443A's cascade run (#474, feature `demo-d443a-edge-budget` of
+  `nextgsim-semantic`): a small linear classifier for the UE and a larger one for the EAS over
+  D444A's synthetic task, their committed weights (checked by SHA-256), 200 frozen held-out samples
+  and the generator of all three. On the held-out samples the small model alone answers 172
+  correctly and the cascade 193, escalating 77. Nothing uses them yet. Part of #474
 - Demo D443B on the EAS sidecar (#472, feature `demo-d443b-eas-lifecycle`, key `d443b-eas-lifecycle`,
   modes `lifecycle`, `lifecycle-sub` and `control`; it needs D443A). With the demo enabled,
   `nr-she-eas` takes SIGUSR2 as the scale-in: it logs `EAS-UNLOAD`, deletes its EAS registration at
@@ -296,10 +301,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   clears it. #745
 
 ### Fixed
+- `nextgsim-sbi-client`: the error of a failed access token request no longer quotes the NRF's answer,
+  which could put part of a token in the log of a caller (#842). It says where the answer is wrong,
+  and an `error` member that is not a code of TS 29.510 is shown as `(unknown code)`. The `Debug`
+  output of `SbiResponse` no longer shows header values or the body.
+- The gNB's GTP-U Error Indication names its own N3 address (`gtp_advertise_ip`, else `gtp_ip`) as
+  GTP-U Peer Address, as TS 29.281 §7.3.1 asks (#826). It named the UPF, so nextgcore's SMF found no
+  tunnel toward that address and left the session's user plane active.
 - Demo D443B's UE leaves an EAS that stops answering (#472): after two unanswered jobs in a row it
   now forgets what a notification said of that EAS before it selects again. Before, the re-selection
   was re-ranked back to it on its advertised estimate, so an EAS that went away without a DISABLED
   notification kept getting the jobs. Behind `demo-d443b-eas-lifecycle`.
+- The gNB refuses to start with an unspecified `gtp_advertise_ip` (`0.0.0.0` or `::`), as it does
+  for `gtp_ip` (#834). It announced that address to the core, which gave a dead N3 tunnel.
 - **The UE's simulated position travels to the millimetre** (NextgCoreLab/nextgcore#2582). An RLS
   heartbeat carried whole metres, so a moving UE's sensing echoes were up to half a metre off for a
   second at a time, and `sim_truth_log` with them. The heartbeat now ends in three optional
