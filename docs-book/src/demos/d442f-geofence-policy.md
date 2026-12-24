@@ -57,7 +57,17 @@ senfd gives no LEAVING for a track it loses inside the area, which is why the AF
 
 ## How to run it
 
-**There is no compose stack for this demo.** It runs on Kubernetes only. The overlay comes with a later part of nextgsim#798; this page gets its commands then.
+**There is no compose stack for this demo.** It runs on Kubernetes only, from nextgcore's overlay `deploy/eks/overlays/demo-d442f-geofence-policy/`. Its `build-images.sh` builds and pushes the images and prints their tags; the UE image has iperf3. Deploy with the tags in the environment, then, in nextgcore:
+
+```sh
+k8s/demo-check.sh d442f-geofence-policy restrict                              # the story
+k8s/demo-check.sh d442f-geofence-policy observe
+DEMO_VARIANT=track-lost k8s/demo-check.sh d442f-geofence-policy restrict
+DEMO_VARIANT=pcf-restart k8s/demo-check.sh d442f-geofence-policy restrict
+DEMO_VARIANT=policy-off k8s/demo-check.sh d442f-geofence-policy restrict
+DEMO_VARIANT=invalid k8s/demo-check.sh d442f-geofence-policy restrict
+k8s/demo-check.sh d442f-geofence-policy off
+```
 
 **The scorer** reads a captured run directory. Its header has the layout:
 
@@ -73,16 +83,16 @@ python3 -I scripts/demo/d442f_score.py --arm restrict --dir <run directory>
 | observe | pcfd logs the app session and caps nothing | no Session-AMBR change, no drop, full rate; scored as the story, it must fail the `cap` check |
 | track-lost | both gNBs stop sensing while the drone is inside | no LEAVING; the AF lifts with `reason=track-lost`, about the hold time after the last report that listed the drone |
 | pcf-restart | pcfd restarts under the cap | the cap is reinstated for the same app session, the uplink stays capped, LEAVING restores it |
-| off | D442A runs, pcfd has no demo block, the AF no geofence flags | the area events come; no app session, cap, drop or rate change |
-| off-all | the unchanged default: no demo block in any NF | the gNBs sense no drone; no app session, cap, drop or rate change |
+| off (`DEMO_VARIANT=policy-off`) | D442A runs, pcfd has no demo block, the AF no geofence flags | the area events come; no app session, cap, drop or rate change |
+| off-all (mode `off`) | the unchanged default: no demo block in any NF | the gNBs sense no drone; no app session, cap, drop or rate change |
 | invalid | an unknown mode | pcfd names it and does not start |
 
-**Revert arms.** Each takes one rule out of pcfd, and the run passes only if the named check then fails (`--expect-fail`):
+**Revert arms.** Each takes one rule out of pcfd, and the run passes only if the named check then fails (`--expect-fail`) and the checks before it still pass. They need a pcf image built with the overlay's patch, tagged `<...>-revert-<patch>`:
 
-| Revert | The check that must fail |
-|---|---|
-| no cap when the app session is created | `cap` |
-| no restore when it is deleted | `restore` |
+| `DEMO_VARIANT` | Patch | What it removes | The check that must fail |
+|---|---|---|---|
+| `revert-cap` | `798-no-cap-on-create` | the cap when the app session is created | `cap` |
+| `revert-restore` | `798-no-restore-on-delete` | the restore when it is deleted | `restore` |
 
 ## Results
 
