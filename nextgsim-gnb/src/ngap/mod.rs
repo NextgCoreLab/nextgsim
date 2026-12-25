@@ -27,6 +27,7 @@
 
 mod amf_context;
 mod amf_selection;
+pub mod drb_identities;
 mod location_reporting;
 mod overload;
 mod positioning;

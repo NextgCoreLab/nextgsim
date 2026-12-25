@@ -4801,6 +4801,9 @@ impl RrcTask {
         // Regular reconfiguration (no handover)
         debug!("RRC Reconfiguration (no handover) - sending RRC Reconfiguration Complete");
 
+        // The DRBs that end and start, before what the message configures for them (#988)
+        self.change_drbs_of(reconfiguration).await;
+
         // Each DRB's PDCP, RLC and logical channel configuration (#681), first:
         // the keys below create a DRB's PDCP entity when it has none, and that
         // entity has to be the one the network configured.
@@ -4909,6 +4912,30 @@ impl RrcTask {
         // message and only worked because the gNB pinned the tid to 0 (issue #151).
         self.send_reconfiguration_complete(reconfiguration.rrc_transaction_id)
             .await;
+    }
+
+    /// [`Self::change_drbs`] for a reconfiguration without sync.
+    async fn change_drbs_of(&mut self, reconfiguration: &RrcReconfigurationData) {
+        if let Some(rbc) = reconfiguration
+            .radio_bearer_config
+            .as_ref()
+            .and_then(|bytes| decode_rrc::<RadioBearerConfig>(bytes).ok())
+        {
+            self.change_drbs(&rbc, reconfiguration.full_config).await;
+        }
+    }
+
+    /// Release the DRBs that `rbc` releases, with their entities and keys, and set up
+    /// the new ones (TS 38.331 §5.3.5.6.4, §5.3.5.6.5, #988).
+    async fn change_drbs(&mut self, rbc: &RadioBearerConfig, full_config: bool) {
+        let changes = self.drb_sessions.changes(rbc, full_config);
+        if changes == Default::default() {
+            return;
+        }
+        // A later re-key keys the DRBs that are left only.
+        self.keyed_drbs
+            .retain(|(_, drb_id, _)| !changes.released.contains(&i32::from(*drb_id)));
+        self.send_rls(RlsMessage::ChangeDrbs(changes)).await;
     }
 
     /// Apply a reconfiguration's DRB releases and additions to
@@ -5072,8 +5099,7 @@ impl RrcTask {
                         // BEARER is the radio bearer identity minus one
                         // (TS 33.501 Annex D.3.1.2) -- the `drb-Identity` the gNB put
                         // on the wire, which is the only value both ends can agree on
-                        // without a shared convention. The gNB's `drb_identity_for`
-                        // computes the same number.
+                        // without a shared convention.
                         bearer: drb_id.saturating_sub(1),
                         tx_direction: DIRECTION_UPLINK,
                     })),
@@ -5844,15 +5870,12 @@ impl RrcTask {
         master_cell_group: Option<&[u8]>,
         full_config: bool,
     ) {
-        if full_config {
-            // §5.3.5.11 released them: a later re-key keys the named DRBs only.
-            self.keyed_drbs.clear();
-        }
         let cell_group = master_cell_group.and_then(|mcg| {
             decode_rrc::<CellGroupConfig>(mcg)
                 .inspect_err(|e| warn!("Could not decode the CellGroupConfig: {e:?}"))
                 .ok()
         });
+        self.change_drbs(rbc, full_config).await;
         // Before the keys, as on the reconfiguration path (#681).
         self.apply_drb_l2_config(rbc, cell_group.as_ref()).await;
         #[cfg(feature = "up-security")]
@@ -11986,6 +12009,57 @@ mod tests {
                 }
             }
             assert_eq!(installed, vec![(7, 3, vec![9, 10], true)]);
+        });
+    }
+
+    /// #988: a DRB that a reconfiguration sets up is announced to the RLS task before its
+    /// configuration, one that it only changes is not, and one that it releases loses its
+    /// entities and is not keyed again.
+    #[test]
+    fn the_rls_task_learns_which_drbs_start_and_end_988() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_release_reconfiguration_params, encode_rrc_reconfiguration,
+        };
+        let (setup, update) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let release = encode_rrc_reconfiguration(
+            &build_drb_release_reconfiguration_params(2, &[(3, 6)]).expect("build"),
+        )
+        .expect("encode");
+        let changes =
+            |released: &[i32], established: &[(i32, i32)]| super::super::drb_sessions::DrbChanges {
+                released: released.to_vec(),
+                established: established.to_vec(),
+            };
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            while rls_rx.try_recv().is_ok() {}
+            for (pdu, expected) in [
+                (&setup, Some(changes(&[], &[(3, 7)]))),
+                (&update, None),
+                (&release, Some(changes(&[3], &[]))),
+                (&setup, Some(changes(&[], &[(3, 7)]))),
+            ] {
+                task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(pdu))
+                    .await;
+                let mut told = None;
+                while let Ok(TaskMessage::Message(msg)) = rls_rx.try_recv() {
+                    match msg {
+                        RlsMessage::ChangeDrbs(changes) => {
+                            assert!(told.replace(changes).is_none(), "once")
+                        }
+                        RlsMessage::ConfigureDrbL2 { .. } => assert_eq!(told, expected, "first"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(told, expected);
+                #[cfg(feature = "up-security")]
+                assert_eq!(
+                    task.keyed_drbs.is_empty(),
+                    task.drb_sessions.sessions() == 0
+                );
+            }
         });
     }
 

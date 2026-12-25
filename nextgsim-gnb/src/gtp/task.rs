@@ -17,8 +17,9 @@ use nextgsim_gtp::codec::{
     ntp_timestamp, GtpHeader, GtpMessageType, PduSessionInfo, QmpTimestamps,
 };
 use nextgsim_gtp::path::{EchoOutcome, PathSupervisor};
+use nextgsim_gtp::qfi_drb::allocate_drbs;
 #[cfg(feature = "sdap-dataplane")]
-use nextgsim_gtp::qfi_drb::{allocate_drbs, QfiDrbMap};
+use nextgsim_gtp::qfi_drb::{DrbChoice, QfiDrbMap};
 use nextgsim_gtp::qos::Dscp;
 #[cfg(feature = "sdap-dataplane")]
 use nextgsim_gtp::qos::QosFlowEnforcer;
@@ -29,6 +30,7 @@ use nextgsim_ngap::procedures::pdu_session_resource_notify::NotifyCause;
 use nextgsim_ngap::procedures::transfer::QosMonitoringRequest;
 
 use super::qos::{Direction, QosState};
+use crate::ngap::drb_identities::SessionDrbs;
 use crate::queues::{Outbox, UserDataSender};
 #[cfg(any(test, feature = "sdap-dataplane"))]
 use crate::tasks::QosFlow;
@@ -148,6 +150,8 @@ pub struct GtpTask {
     /// hot downlink path.
     #[cfg(feature = "sdap-dataplane")]
     sdap_sessions: HashMap<(i32, u8), SdapSessionState>,
+    /// The DRBs of each PDU session, by `(ue_id, psi)`, from NGAP (#988)
+    session_drbs: HashMap<(i32, u8), SessionDrbs>,
     /// When each UE with a PDU session last had a user-plane packet forwarded,
     /// in either direction (#352). Kept only while `inactivity_timer_secs` is
     /// set; see [`GtpTask::take_inactive_ues`].
@@ -247,6 +251,7 @@ impl GtpTask {
             path_supervisor,
             #[cfg(feature = "sdap-dataplane")]
             sdap_sessions: HashMap::new(),
+            session_drbs: HashMap::new(),
             last_user_plane_activity: HashMap::new(),
             qos_monitoring: HashMap::new(),
             n3_relay,
@@ -305,10 +310,26 @@ impl GtpTask {
         socket.send_to(message, dest).await
     }
 
+    /// The DRBs of a PDU session. One that NGAP did not set up has those that its
+    /// identity gives.
+    fn drbs_of(&self, ue_id: i32, psi: u8) -> SessionDrbs {
+        self.session_drbs
+            .get(&(ue_id, psi))
+            .copied()
+            .unwrap_or_else(|| {
+                let drbs = allocate_drbs(psi);
+                SessionDrbs {
+                    default_drb: drbs.default_drb_id,
+                    gbr_drb: Some(drbs.gbr_drb_id),
+                }
+            })
+    }
+
     /// Drop what this task keeps of a PDU session next to its tunnel.
     fn forget_session(&mut self, ue_id: i32, psi: u8) {
         #[cfg(feature = "sdap-dataplane")]
         self.sdap_sessions.remove(&(ue_id, psi));
+        self.session_drbs.remove(&(ue_id, psi));
         self.qos_monitoring.remove(&(ue_id, psi));
         self.qos.remove_session(ue_id, psi);
         // With no PDU session left there is no user plane to be inactive (#352)
@@ -407,6 +428,7 @@ impl GtpTask {
         // downlink packet could be steered onto a GBR bearer nobody established.
         #[cfg(feature = "sdap-dataplane")]
         self.sdap_sessions.retain(|(id, _), _| *id != ue_id);
+        self.session_drbs.retain(|(id, _), _| *id != ue_id);
         // Monitoring goes too, for the same reason: a reallocated id must not
         // inherit it.
         self.qos_monitoring.retain(|(id, _), _| *id != ue_id);
@@ -1108,10 +1130,10 @@ impl GtpTask {
             };
             resolved
         };
-        // Without the feature the bearer is the session, so the DRB id is the PSI and
-        // the payload is the bare IP packet -- unchanged from before #44.
+        // Without the feature the session has one bearer, and the payload is the bare IP
+        // packet.
         #[cfg(not(feature = "sdap-dataplane"))]
-        let drb_id = psi;
+        let drb_id = i32::from(self.drbs_of(ue_id, psi as u8).default_drb);
 
         // Send the response back to the UE via RLS
         let msg = RlsMessage::DownlinkData {
@@ -1239,11 +1261,13 @@ impl GtpTask {
                 // amfg-09: the DL QFI/RQI arrive in the PDU Session Container
                 // (TS 38.415 §5.5.2.1) and are what selects the QoS flow toward the
                 // UE. Without `sdap-dataplane` there is no SDAP sublayer to act on
-                // them: the radio bearer is the one-per-session bearer keyed by PSI,
-                // so `drb_id` IS the PSI and the metadata only reaches the log. This
-                // is the pre-#44 path, byte for byte.
+                // them: the session has one radio bearer, and the metadata only
+                // reaches the log.
                 #[cfg(not(feature = "sdap-dataplane"))]
-                let (drb_id, pdu) = (psi, dl.payload.to_vec());
+                let (drb_id, pdu) = (
+                    i32::from(self.drbs_of(ue_id, dl.psi).default_drb),
+                    dl.payload.to_vec(),
+                );
 
                 // With the feature the QFI does the two jobs TS 37.324 gives it: §5.1
                 // picks the DRB, and §6.2.2.2 puts the QFI and RQI on the wire so the
@@ -1323,11 +1347,8 @@ impl GtpTask {
         rqi: bool,
         payload: &[u8],
     ) -> Option<(i32, Vec<u8>)> {
-        // The DRB identities are a pure function of the PSI (see
-        // `nextgsim_gtp::qfi_drb::allocate_drbs`), so both ends compute the same
-        // numbers from the same input and nothing has to be signalled to keep the
-        // gNB's and the UE's entity maps in agreement.
-        let alloc = allocate_drbs(psi);
+        // The identities that the UE was told (#988)
+        let drbs = self.drbs_of(ue_id, psi);
 
         // Enforcement before the header, so a policed packet costs no allocation.
         //
@@ -1367,11 +1388,15 @@ impl GtpTask {
                     "No SDAP entity for ue_id={ue_id} psi={psi}; QFI {qfi} takes the default \
                      DRB (TS 37.324 §5.3.1)"
                 );
-                (nextgsim_gtp::qfi_drb::DrbChoice::Default, None)
+                (DrbChoice::Default, None)
             }
         };
 
-        let drb_id = alloc.id_of(drb_choice);
+        let drb_id = match drb_choice {
+            DrbChoice::Default => drbs.default_drb,
+            // A session without a GBR DRB has every flow on the default one.
+            DrbChoice::Gbr => drbs.gbr_drb.unwrap_or(drbs.default_drb),
+        };
         // A QFI wider than the six-bit field cannot be signalled at all
         // (TS 38.413 caps `QosFlowIdentifier` at 63, so this needs a non-conformant
         // peer). Dropped rather than truncated: a truncated QFI would have the UE
@@ -1833,6 +1858,9 @@ impl Task for GtpTask {
                                 }
                                 GtpMessage::UeContextRelease { ue_id } => {
                                     self.handle_ue_context_release(ue_id);
+                                }
+                                GtpMessage::SessionDrbs { ue_id, psi, drbs } => {
+                                    self.session_drbs.insert((ue_id, psi), drbs);
                                 }
                                 GtpMessage::SessionCreate { ue_id, resource } => {
                                     self.handle_session_create(ue_id, resource);

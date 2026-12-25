@@ -1011,6 +1011,16 @@ pub enum GtpMessage {
         /// UE ID
         ue_id: i32,
     },
+    /// The DRBs of a PDU session (from NGAP, #988): its downlink packets go on them.
+    /// Comes before the [`GtpMessage::SessionCreate`], and again when it gets another.
+    SessionDrbs {
+        /// UE ID
+        ue_id: i32,
+        /// PDU session ID
+        psi: u8,
+        /// Its DRB identities
+        drbs: crate::ngap::drb_identities::SessionDrbs,
+    },
     /// PDU session create (from NGAP)
     SessionCreate {
         /// UE ID
@@ -1214,6 +1224,14 @@ pub enum RlsMessage {
         /// PDU session ID
         psi: i32,
         /// The DRB identities the session's bearers were set up with
+        drb_ids: Vec<i32>,
+    },
+    /// DRBs of a UE are released (from NGAP, #988): their entities go, and what still
+    /// comes on them is discarded until one is set up again.
+    ReleaseSessionDrbs {
+        /// UE ID
+        ue_id: i32,
+        /// The DRB identities
         drb_ids: Vec<i32>,
     },
     /// Signal detected from UE

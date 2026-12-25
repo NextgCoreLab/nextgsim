@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio::time::interval;
 use tracing::{debug, error, info, trace, warn};
 
+use crate::rrc::drb_sessions::DrbChanges;
 use crate::tasks::{NasMessage, RlfCause, RlsMessage, RrcMessage, Task, TaskMessage, UeTaskBase};
 
 /// The level reported to RRC for a cell that stopped answering: below
@@ -223,6 +224,9 @@ pub struct RlsTask {
     /// identities into 1..=32, so inverting it would take a search that can match the
     /// wrong session.
     drb_to_psi: HashMap<i32, i32>,
+    /// The DRB of each PDU session that the network set up first (#988): the one its
+    /// uplink leaves on, when no QoS flow to DRB mapping tells another.
+    session_drb: HashMap<i32, i32>,
     /// What the network configured for each DRB's L2 entities (#681), from
     /// [`RlsMessage::ConfigureDrbL2`], keyed by DRB identity.
     ///
@@ -376,6 +380,7 @@ impl RlsTask {
             #[cfg(feature = "drb-pdcp")]
             pdcp_entities: HashMap::new(),
             drb_to_psi: HashMap::new(),
+            session_drb: HashMap::new(),
             drb_l2: HashMap::new(),
             #[cfg(feature = "sdap-dataplane")]
             sdap_uplink: HashMap::new(),
@@ -659,6 +664,7 @@ impl RlsTask {
         };
         drb(&|rules| rules.qfis.contains(&qfi))
             .or_else(|| drb(&|rules| rules.default_drb))
+            .or_else(|| self.drb_of_session(psi))
             .unwrap_or(psi)
     }
 
@@ -757,6 +763,7 @@ impl RlsTask {
         #[cfg(feature = "drb-pdcp")]
         self.pdcp_entities.clear();
         self.drb_to_psi.clear();
+        self.session_drb.clear();
         self.drb_l2.clear();
         #[cfg(feature = "sdap-dataplane")]
         {
@@ -766,6 +773,48 @@ impl RlsTask {
         if n > 0 {
             debug!("Released the L2 entities of {n} DRB(s)");
         }
+    }
+
+    /// See [`RlsMessage::ChangeDrbs`]. A released PDCP entity delivers what it holds
+    /// (TS 38.323 §5.1.3).
+    async fn change_drbs(&mut self, changes: DrbChanges) {
+        for &drb_id in &changes.released {
+            #[cfg(feature = "drb-pdcp")]
+            if let Some(mut pdcp) = self.pdcp_entities.remove(&drb_id) {
+                let held = pdcp.reestablish();
+                self.deliver_held_sdus(held.into_iter().map(|sdu| (drb_id, sdu)).collect())
+                    .await;
+            }
+            self.drop_drb(drb_id);
+        }
+        for &(drb_id, psi) in &changes.established {
+            // Of a packet that came before the DRB
+            self.drop_drb(drb_id);
+            self.drb_to_psi.insert(drb_id, psi);
+            self.session_drb.entry(psi).or_insert(drb_id);
+        }
+        debug!("DRBs changed: {changes:?}");
+    }
+
+    /// Drop the L2 entities of one DRB, with its keys, its configuration and its record.
+    fn drop_drb(&mut self, drb_id: i32) {
+        self.rlc_entities.remove(&drb_id);
+        #[cfg(feature = "drb-pdcp")]
+        self.pdcp_entities.remove(&drb_id);
+        self.drb_l2.remove(&drb_id);
+        self.drb_to_psi.remove(&drb_id);
+        self.session_drb.retain(|_, drb| *drb != drb_id);
+    }
+
+    /// The DRB that carries the uplink of session `psi` without a QoS flow to DRB
+    /// mapping. A session for which the network has set up none has the DRB of its own
+    /// number, unless that is another session's: then `None`.
+    fn drb_of_session(&self, psi: i32) -> Option<i32> {
+        if let Some(drb_id) = self.session_drb.get(&psi) {
+            return Some(*drb_id);
+        }
+        let own = self.drb_to_psi.get(&psi).is_none_or(|other| *other == psi);
+        own.then_some(psi)
     }
 
     /// Re-establish every DRB (#315) after a handover: RLC entities are dropped
@@ -1744,19 +1793,18 @@ impl RlsTask {
         let _ = qfi;
 
         // Which bearer this session's uplink rides, and what goes on the wire.
-        //
-        // Without the feature there is one DRB per session and its identity IS the
-        // PSI, so this is the number the pre-SDAP path always sent -- byte for byte.
+        let Some(session_drb) = self.drb_of_session(psi) else {
+            debug!("PDU session {psi} has no DRB; uplink packet discarded");
+            return;
+        };
+        // Without the feature there is one DRB per session.
         #[cfg(not(feature = "sdap-dataplane"))]
-        let drb_id = psi;
+        let drb_id = session_drb;
         // With it, the network told the UE which DRB carries the session's default flow
         // and which QFI names that flow. `None` when no mapping has arrived yet -- a
         // packet that beat its RRCReconfiguration -- and then the SDU goes out
-        // unstamped on the PSI-numbered bearer: that is the session's default DRB in
-        // every case (`allocate_drbs` keeps `default_drb_id == psi.clamp(1, 32)`), so
-        // the gNB's entity lookup still lands, and a gNB with the feature on will
-        // discard the headerless SDU rather than mis-deliver it. Dropping it here
-        // instead would lose the first packet of every session to a race.
+        // unstamped on the session's first bearer, and a gNB with the feature on will
+        // discard the headerless SDU rather than mis-deliver it.
         #[cfg(feature = "sdap-dataplane")]
         let (drb_id, sdap_qfi) = match (qfi, self.sdap_uplink.get(&psi)) {
             // TS 37.324 §5.2.1: the DRB that the flow is mapped to, else the default DRB
@@ -1764,10 +1812,10 @@ impl RlsTask {
             (None, Some(binding)) => (binding.drb_id, Some(binding.qfi)),
             (None, None) => {
                 debug!(
-                    "No SDAP uplink mapping for PSI {psi} yet; sending on the PSI-numbered \
-                     default DRB without a header"
+                    "No SDAP uplink mapping for PSI {psi} yet; sending on DRB {session_drb} \
+                     without a header"
                 );
-                (psi, None)
+                (session_drb, None)
             }
         };
 
@@ -1909,6 +1957,7 @@ impl RlsTask {
                 logical_channel,
             } => self.configure_drb_l2(drb_id, pdcp, rlc, logical_channel),
             RlsMessage::ReleaseDrbs => self.release_drbs(),
+            RlsMessage::ChangeDrbs(changes) => self.change_drbs(changes).await,
             RlsMessage::ReestablishDrbs => self.reestablish_drbs().await,
             RlsMessage::SetUplinkQos { psi, classifier } => {
                 match classifier {
@@ -2967,6 +3016,48 @@ mod tests {
             RlcMode::UnacknowledgedMode,
             "after a release the DRB has no configuration, and PSI 1 is not in rlc_am_psis"
         );
+    }
+
+    /// #988: a released DRB loses its entities and configuration, one that is set up
+    /// starts without those of before, and the session's uplink goes on its new DRB.
+    #[tokio::test]
+    async fn drbs_that_change_get_new_entities_988() {
+        use nextgsim_rrc::procedures::DrbRlcMode;
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        let change = |released: &[i32], established: &[(i32, i32)]| {
+            RlsMessage::ChangeDrbs(DrbChanges {
+                released: released.to_vec(),
+                established: established.to_vec(),
+            })
+        };
+        task.handle_rls_message(change(&[], &[(1, 1), (17, 1), (2, 2)]))
+            .await;
+        task.configure_drb_l2(1, None, Some(stated_rlc(DrbRlcMode::Acknowledged)), None);
+        for (drb, psi) in [(1, 1), (2, 2), (29, 29)] {
+            task.rlc_entity_for(drb, psi).submit_sdu(vec![1]);
+            #[cfg(feature = "drb-pdcp")]
+            task.pdcp_entity_for(drb).submit_sdu(&[1], 0);
+        }
+        assert_eq!(task.drb_of_session(1), Some(1), "the first one");
+
+        task.handle_rls_message(change(&[1, 17], &[(29, 1)])).await;
+        let left: Vec<i32> = task.rlc_entities.keys().copied().collect();
+        assert_eq!(left, vec![2], "DRB 29 is new too");
+        #[cfg(feature = "drb-pdcp")]
+        assert_eq!(task.pdcp_entities.keys().copied().collect::<Vec<_>>(), [2]);
+        assert!(!task.drb_l2.contains_key(&1));
+        assert_eq!(
+            (task.psi_for_drb(29), task.drb_of_session(1)),
+            (1, Some(29))
+        );
+
+        // DRB 1 is another session's now: session 1 does not fall back to it.
+        task.handle_rls_message(change(&[29], &[(1, 3)])).await;
+        assert_eq!(task.drb_of_session(1), None);
+        assert_eq!(task.drb_of_session(3), Some(1));
+        task.handle_rls_message(RlsMessage::ReleaseDrbs).await;
+        assert_eq!(task.drb_of_session(1), Some(1));
     }
 
     /// #681 with `drb-pdcp`: the DRB's PDCP entity is created from the received

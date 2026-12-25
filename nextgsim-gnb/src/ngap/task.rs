@@ -31,6 +31,7 @@ use nextgsim_common::OctetString;
 
 use super::amf_context::{AmfIdentity, AmfState, NgapAmfContext};
 use super::amf_selection::{AmfChoice, AmfSelector, NewUe};
+use super::drb_identities::SessionDrbs;
 use super::location_reporting::LocationReportDue;
 use super::ue_context::{AsSecurityContext, NgapPduSession, NgapUeContext, OpenModification};
 use super::up_security::{self, DrbSecurityDecision, UpSecurityRefusal};
@@ -41,6 +42,9 @@ use crate::rrc::transaction::RrcProcedure;
 use crate::rrc::warning::WarningCell;
 // The RLS task's RLC mode decision, which `establish_drb` states (issue #616).
 use crate::rls::task::drb_rlc_mode;
+use nextgsim_gtp::qfi_drb::lcid_for;
+#[cfg(feature = "sdap-dataplane")]
+use nextgsim_gtp::qfi_drb::{DrbChoice, QfiDrbMap};
 use nextgsim_ngap::procedures::mbs::{
     encode_multicast_session_activation_response, encode_multicast_session_deactivation_response,
     parse_multicast_group_paging, parse_multicast_session_activation_request,
@@ -1720,7 +1724,7 @@ impl NgapTask {
         // types both DL dispatchers.
         let rrc_transaction_id =
             if let Some(ctx) = self.ue_contexts.values_mut().find(|c| c.ue_id == ue_id) {
-                ctx.as_security = Some(sec_ctx);
+                ctx.set_as_security(sec_ctx);
                 ctx.transactions.allocate(RrcProcedure::SecurityMode)
             } else {
                 0
@@ -2260,26 +2264,70 @@ impl NgapTask {
     /// session without passing its NAS-PDU (TS 38.413 §8.2.1.2: the NG-RAN node
     /// "shall not send to the UE the PDU Session NAS PDUs associated to the failed
     /// PDU sessions").
-    /// The DRB set PDU session `psi` gets on this gNB. With `sdap-dataplane`
-    /// the QFI→DRB policy decides it (issue #44); without, it is the single
-    /// bearer keyed by PSI that the pre-SDAP path has always sent, byte for
-    /// byte. One place for the session setup and the handover-in (#626).
+    /// The DRBs of a PDU session that has the identities `drbs`, and which QFIs ride
+    /// each (issue #44). One place for the session setup, its modification and the
+    /// handover-in (#626).
+    ///
+    /// Without `sdap-dataplane`: a single bearer with all QFIs on it, and **no SDAP
+    /// header** (#696): this build puts no header on the wire in either direction, so
+    /// the message says `sdap-HeaderDL/UL absent` (TS 38.331 §6.3.2 SDAP-Config, TS
+    /// 37.324 §6.2.2.1). A DRB without the UL header cannot be the default DRB
+    /// (sdap-HeaderUL is "present if the field defaultDRB is set to true"), so every
+    /// admitted QFI is mapped to it in `mappedQoS-FlowsToAdd`, which is the mapping
+    /// rule the UE sends them by (TS 37.324 §5.2.1).
+    ///
+    /// With the feature: two bearers, split by the 5QI's resource type, and the
+    /// GBR one is **omitted when no admitted flow maps to it** — a DRB with no QoS
+    /// flow is an RLC and PDCP entity nothing would ever feed, and signalling it
+    /// would have the UE build the same pair of idle entities. A session without an
+    /// identity for the GBR bearer has every flow on the default one.
     fn session_drb_layout(
-        &self,
-        psi: u8,
+        drbs: SessionDrbs,
         accepted_flows: &[QosFlow],
         integrity_protection: DrbIntegrityProtection,
     ) -> Vec<DrbSpec> {
-        // One DRB per PDU session; DRB identity 1..=32, DTCH LCID above the SRBs.
-        let drb_id = Self::drb_identity_for(psi);
-        let lcid = (3 + drb_id).min(32);
-        self.drb_specs_for(psi, accepted_flows, drb_id, lcid, integrity_protection)
+        #[cfg(not(feature = "sdap-dataplane"))]
+        {
+            vec![DrbSpec {
+                drb_id: drbs.default_drb,
+                lcid: lcid_for(drbs.default_drb),
+                qfis: accepted_flows.iter().map(|f| f.qfi).collect(),
+                default_drb: false,
+                sdap_header: false,
+                integrity_protection,
+            }]
+        }
+        #[cfg(feature = "sdap-dataplane")]
+        {
+            let map = qfi_drb_map(accepted_flows);
+            let mut default_qfis = map.qfis_for(DrbChoice::Default);
+            let mut gbr_qfis = map.qfis_for(DrbChoice::Gbr);
+            if drbs.gbr_drb.is_none() {
+                default_qfis.append(&mut gbr_qfis);
+                default_qfis.sort_unstable();
+            }
+            let spec = |drb_id, qfis, default_drb| DrbSpec {
+                drb_id,
+                lcid: lcid_for(drb_id),
+                qfis,
+                default_drb,
+                // The SDAP entity of this build puts the header on both ways.
+                sdap_header: true,
+                integrity_protection,
+            };
+            let mut specs = vec![spec(drbs.default_drb, default_qfis, true)];
+            if let Some(gbr_drb) = drbs.gbr_drb.filter(|_| !gbr_qfis.is_empty()) {
+                specs.push(spec(gbr_drb, gbr_qfis, false));
+            }
+            specs
+        }
     }
 
     async fn establish_drb(
         &mut self,
         ue_id: i32,
         psi: u8,
+        drbs: SessionDrbs,
         accepted_flows: &[QosFlow],
         integrity_protection: DrbIntegrityProtection,
         nas_pdu: Option<&[u8]>,
@@ -2317,7 +2365,7 @@ impl NgapTask {
         // this message still goes out. See `rrc::meas::a3_meas_config_params`.
         let meas_config = a3_meas_config_params(&self.task_base.config);
 
-        let specs = self.session_drb_layout(psi, accepted_flows, integrity_protection);
+        let specs = Self::session_drb_layout(drbs, accepted_flows, integrity_protection);
         // The RLC mode the RLS task's entities for this session run, which the
         // message's `rlc-Config` must state (issue #616).
         let rlc_mode = drb_rlc_mode(&self.task_base.config, psi);
@@ -2356,9 +2404,6 @@ impl NgapTask {
         };
         match encode_rrc_reconfiguration(&params) {
             Ok(pdu) => {
-                // Before the reconfiguration reaches the RRC task, so the RLS task
-                // knows the bearers' session before the UE can send on them (#683).
-                self.register_session_drbs(ue_id, psi, &specs).await;
                 let msg = RrcMessage::RrcReconfiguration {
                     ue_id,
                     pdu: OctetString::from_slice(&pdu),
@@ -2441,11 +2486,6 @@ impl NgapTask {
         });
         match pdu {
             Ok(pdu) => {
-                // As at the session's setup: the RLS task knows the bearers' session
-                // before the UE can send on them (#683).
-                if !new_drbs.is_empty() {
-                    self.register_session_drbs(ue_id, psi, new_drbs).await;
-                }
                 let msg = RrcMessage::RrcReconfiguration {
                     ue_id,
                     pdu: OctetString::from_slice(&pdu),
@@ -2536,97 +2576,6 @@ impl NgapTask {
         }
     }
 
-    /// The DRB set one PDU session gets, and which QFIs ride each (issue #44).
-    ///
-    /// Without `sdap-dataplane`: the single bearer the pre-SDAP path sent, all QFIs
-    /// on it, with the PSI-derived identity and LCID, and **no SDAP header** (#696):
-    /// this build puts no header on the wire in either direction, so the message
-    /// says `sdap-HeaderDL/UL absent` (TS 38.331 §6.3.2 SDAP-Config, TS 37.324
-    /// §6.2.2.1). It said `present`, so a UE built to the specification dropped the
-    /// first octet of every downlink packet and put a header on every uplink one.
-    /// A DRB without the UL header cannot be the default DRB (sdap-HeaderUL is
-    /// "present if the field defaultDRB is set to true"), so the bearer is not
-    /// the default DRB either: every admitted QFI is mapped to it in
-    /// `mappedQoS-FlowsToAdd`, which is the mapping rule the UE sends them by (TS
-    /// 37.324 §5.2.1).
-    ///
-    /// With the feature: two bearers, split by the 5QI's resource type, and the
-    /// GBR one is **omitted when no admitted flow maps to it** — a DRB with no QoS
-    /// flow is an RLC and PDCP entity nothing would ever feed, and signalling it
-    /// would have the UE build the same pair of idle entities.
-    fn drb_specs_for(
-        &self,
-        psi: u8,
-        accepted_flows: &[QosFlow],
-        drb_id: u8,
-        lcid: u8,
-        integrity_protection: DrbIntegrityProtection,
-    ) -> Vec<DrbSpec> {
-        #[cfg(not(feature = "sdap-dataplane"))]
-        {
-            let _ = psi;
-            vec![DrbSpec {
-                drb_id,
-                lcid,
-                qfis: accepted_flows.iter().map(|f| f.qfi).collect(),
-                default_drb: false,
-                sdap_header: false,
-                integrity_protection,
-            }]
-        }
-        #[cfg(feature = "sdap-dataplane")]
-        {
-            use nextgsim_gtp::qfi_drb::{allocate_drbs, DrbChoice, QfiDrbMap};
-
-            let mut map = QfiDrbMap::new();
-            for flow in accepted_flows {
-                map.admit_flow(flow.qfi, flow.five_qi);
-            }
-            let alloc = allocate_drbs(psi);
-            debug_assert_eq!(
-                alloc.default_drb_id, drb_id,
-                "the default DRB must keep the identity the PSI produced, or a \
-                 session's bearer is renumbered by a cargo feature"
-            );
-            debug_assert_eq!(alloc.default_lcid, lcid);
-
-            let mut specs = vec![DrbSpec {
-                drb_id: alloc.default_drb_id,
-                lcid: alloc.default_lcid,
-                qfis: map.qfis_for(DrbChoice::Default),
-                default_drb: true,
-                // The SDAP entity of this build puts the header on both ways.
-                sdap_header: true,
-                integrity_protection,
-            }];
-            let gbr_qfis = map.qfis_for(DrbChoice::Gbr);
-            if !gbr_qfis.is_empty() {
-                specs.push(DrbSpec {
-                    drb_id: alloc.gbr_drb_id,
-                    lcid: alloc.gbr_lcid,
-                    qfis: gbr_qfis,
-                    default_drb: false,
-                    sdap_header: true,
-                    integrity_protection,
-                });
-            }
-            specs
-        }
-    }
-
-    /// The DRB identity carrying one PDU session.
-    ///
-    /// This simulator maps one DRB per PDU session, so the identity is the PSI —
-    /// clamped into `DRB-Identity`'s 1..=32 range (TS 38.331 §6.3.2). Named because
-    /// **two** places need the same answer: the RRCReconfiguration that establishes
-    /// the DRB, and the BEARER input to user-plane ciphering, which TS 33.501
-    /// Annex D.3.1.2 defines as the radio bearer identity minus one. The UE derives
-    /// BEARER from the `drb-Identity` it was sent, so a gNB that derived it from the
-    /// PSI instead would agree only by coincidence.
-    fn drb_identity_for(psi: u8) -> u8 {
-        psi.clamp(1, 32)
-    }
-
     /// Whether this build can protect a DRB at all: the `up-security` feature.
     ///
     /// A `const` read by [`up_security::resolve`] rather than a `cfg!` inside it, so
@@ -2679,15 +2628,61 @@ impl NgapTask {
     /// downlink SDU (or, with `up-security`, the keys), so a GBR DRB whose first
     /// packet was uplink fell back to its DRB identity as the PSI: another
     /// session's tunnel and RLC mode.
-    async fn register_session_drbs(&self, ue_id: i32, psi: u8, specs: &[DrbSpec]) {
+    /// The RLS task sets the bearers up anew.
+    async fn register_session_drbs(&self, ue_id: i32, psi: u8, drb_ids: &[u8]) {
         let msg = crate::tasks::RlsMessage::RegisterSessionDrbs {
             ue_id,
             psi: i32::from(psi),
-            drb_ids: specs.iter().map(|s| i32::from(s.drb_id)).collect(),
+            drb_ids: drb_ids.iter().copied().map(i32::from).collect(),
         };
         if let Err(e) = self.task_base.rls_tx.send(msg).await {
             error!("PDU session {psi} on UE {ue_id}: failed to register its DRBs with RLS: {e}");
         }
+    }
+
+    /// Gives PDU session `psi` the identities of the DRBs that `flows` need, and tells
+    /// the GTP task, which sends the downlink packets on them. `None` when the UE has
+    /// no identity left.
+    async fn assign_session_drbs(
+        &mut self,
+        ue_id: i32,
+        psi: u8,
+        flows: &[QosFlow],
+        decision: DrbSecurityDecision,
+    ) -> Option<SessionDrbs> {
+        let ids = &mut self.ue_contexts.get_mut(&ue_id)?.drb_identities;
+        let before = ids.of_session(psi);
+        let Some(drbs) = ids.assign(psi, wants_gbr_drb(flows), decision.any()) else {
+            warn!(
+                "PDU session {psi} on UE {ue_id}: every DRB identity is in use or was used \
+                 with the current K_gNB (TS 38.331 §5.3.1.2)"
+            );
+            return None;
+        };
+        if before != Some(drbs) {
+            let msg = GtpMessage::SessionDrbs { ue_id, psi, drbs };
+            if let Err(e) = self.task_base.gtp_tx.send(msg).await {
+                error!("PDU session {psi} on UE {ue_id}: GTP not told its DRBs: {e}");
+            }
+        }
+        Some(drbs)
+    }
+
+    /// Takes PDU session `psi` out of the context of `ue_id`, and releases its DRBs on
+    /// this side (TS 38.331 §5.3.5.6.4).
+    async fn remove_session(&mut self, ue_id: i32, psi: u8) -> Option<NgapPduSession> {
+        let ctx = self.ue_contexts.get_mut(&ue_id)?;
+        let session = ctx.remove_pdu_session(psi);
+        if let Some(drbs) = ctx.drb_identities.release(psi, std::time::Instant::now()) {
+            let msg = crate::tasks::RlsMessage::ReleaseSessionDrbs {
+                ue_id,
+                drb_ids: drbs.ids().map(i32::from).collect(),
+            };
+            if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                error!("PDU session {psi} on UE {ue_id}: DRBs not released in RLS: {e}");
+            }
+        }
+        session
     }
 
     /// Hand the user-plane keys of a session's DRBs `drb_ids` to the RLS task, which
@@ -2785,6 +2780,7 @@ impl NgapTask {
         &mut self,
         ue_id: i32,
         psi: u8,
+        drbs: SessionDrbs,
         accepted_flows: &[QosFlow],
         decision: DrbSecurityDecision,
         nas_pdu: Option<&[u8]>,
@@ -2794,14 +2790,15 @@ impl NgapTask {
         } else {
             DrbIntegrityProtection::Disabled
         };
-        let drb_ids: Vec<u8> = self
-            .session_drb_layout(psi, accepted_flows, integrity)
+        let drb_ids: Vec<u8> = Self::session_drb_layout(drbs, accepted_flows, integrity)
             .iter()
             .map(|s| s.drb_id)
             .collect();
+        // Before the keys, which are for the new bearers (#988)
+        self.register_session_drbs(ue_id, psi, &drb_ids).await;
         self.install_drb_security(ue_id, psi, &drb_ids, decision, false)
             .await;
-        self.establish_drb(ue_id, psi, accepted_flows, integrity, nas_pdu)
+        self.establish_drb(ue_id, psi, drbs, accepted_flows, integrity, nas_pdu)
             .await
     }
 
@@ -2892,6 +2889,19 @@ impl NgapTask {
         // RRCReconfiguration below describes -- the two must agree on the mapping or
         // the gNB sends an SDU down a bearer the UE was never told about.
         let accepted_flows: Vec<QosFlow> = request.qos_flows.iter().map(admitted_flow).collect();
+        let Some(drbs) = self
+            .assign_session_drbs(ue_id, psi, &accepted_flows, decision)
+            .await
+        else {
+            let transfer = encode_setup_unsuccessful_transfer(&NgSetupFailureCause::RadioNetwork(
+                RadioNetworkCause::RadioResourcesNotAvailable,
+            ))
+            .unwrap_or_default();
+            return Err(PduSessionResourceFailedToSetupItem {
+                pdu_session_id: psi,
+                transfer,
+            });
+        };
 
         // Allocate gNB DL TEID for the N3 tunnel
         let gnb_teid = self.next_downlink_teid();
@@ -2943,9 +2953,7 @@ impl NgapTask {
         let msg = GtpMessage::SessionCreate { ue_id, resource };
         if let Err(e) = self.task_base.gtp_tx.send(msg).await {
             error!("Failed to send SessionCreate to GTP: {}", e);
-            if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
-                ctx.remove_pdu_session(psi);
-            }
+            self.remove_session(ue_id, psi).await;
             let transfer = encode_setup_unsuccessful_transfer(&NgSetupFailureCause::RadioNetwork(
                 RadioNetworkCause::RadioResourcesNotAvailable,
             ))
@@ -2979,6 +2987,7 @@ impl NgapTask {
             .key_and_establish_drb(
                 ue_id,
                 psi,
+                drbs,
                 &accepted_flows,
                 decision,
                 item.nas_pdu.as_deref(),
@@ -2990,9 +2999,7 @@ impl NgapTask {
             // send to the UE the PDU Session NAS PDUs associated to the failed PDU
             // sessions"). The tunnel and the context entry made above go with it.
             warn!("PDU Session {psi} on UE {ue_id}: no DRB set up; the session failed");
-            if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
-                ctx.remove_pdu_session(psi);
-            }
+            self.remove_session(ue_id, psi).await;
             let msg = GtpMessage::SessionRelease {
                 ue_id,
                 psi: psi as i32,
@@ -3332,9 +3339,26 @@ impl NgapTask {
                 psi, upf_teid, gnb_teid
             );
 
+            // Before the GTP task learns of the flows
+            let Some(drbs) = self
+                .assign_session_drbs(ue_id, psi, &changed, existing.up_security)
+                .await
+            else {
+                if let Ok(transfer) =
+                    encode_modify_unsuccessful_transfer(&NgSetupFailureCause::RadioNetwork(
+                        RadioNetworkCause::RadioResourcesNotAvailable,
+                    ))
+                {
+                    failed_items.push(PduSessionResourceFailedToModifyItem {
+                        pdu_session_id: psi,
+                        transfer,
+                    });
+                }
+                continue;
+            };
+
             // Update UE context
             if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
-                ctx.remove_pdu_session(psi);
                 ctx.add_pdu_session(NgapPduSession {
                     psi,
                     qfi: Some(qfi),
@@ -3471,7 +3495,6 @@ impl NgapTask {
             // no mapping sends the NAS-PDU alone, in a DLInformationTransfer: "if
             // only N1 SM container is received in step 4 from AMF, RAN transports
             // only the N1 SM container to the UE".
-            let primary = Self::drb_identity_for(psi);
             let integrity = if existing.up_security.integrity {
                 DrbIntegrityProtection::Enabled
             } else {
@@ -3483,7 +3506,7 @@ impl NgapTask {
             let placed: Vec<(u8, Option<DrbSpec>)> = changed
                 .iter()
                 .map(|flow| {
-                    let layout = self.session_drb_layout(psi, &[*flow], integrity);
+                    let layout = Self::session_drb_layout(drbs, &[*flow], integrity);
                     let drb = layout.into_iter().find(|s| s.qfis.contains(&flow.qfi));
                     (flow.qfi, drb)
                 })
@@ -3492,11 +3515,12 @@ impl NgapTask {
                 updates,
                 new_drbs,
                 after: specs_after,
-            } = drb_mapping_updates(&existing.drb_specs, primary, &placed, &released);
+            } = drb_mapping_updates(&existing.drb_specs, drbs.default_drb, &placed, &released);
             // A new DRB is protected like the others of the session, and before the UE
             // learns of it.
             if !new_drbs.is_empty() {
                 let drb_ids: Vec<u8> = new_drbs.iter().map(|s| s.drb_id).collect();
+                self.register_session_drbs(ue_id, psi, &drb_ids).await;
                 self.install_drb_security(ue_id, psi, &drb_ids, existing.up_security, false)
                     .await;
             }
@@ -3613,11 +3637,7 @@ impl NgapTask {
             }
 
             // Remove from UE context
-            if let Some(session) = self
-                .ue_contexts
-                .get_mut(&ue_id)
-                .and_then(|ctx| ctx.remove_pdu_session(psi))
-            {
+            if let Some(session) = self.remove_session(ue_id, psi).await {
                 released_drbs.extend(session.drbs);
             }
 
@@ -4190,9 +4210,7 @@ impl NgapTask {
     #[allow(dead_code)]
     async fn handle_pdu_session_release(&mut self, ue_id: i32, psi: u8) {
         // Remove session from UE context
-        if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
-            ctx.remove_pdu_session(psi);
-        }
+        self.remove_session(ue_id, psi).await;
 
         // Notify GTP task
         let msg = GtpMessage::SessionRelease {
@@ -4363,13 +4381,10 @@ impl NgapTask {
     /// named it. The release of its DRBs also tells the UE's NAS that the user plane
     /// is gone (TS 24.501 §5.6.1.1 NOTE 1).
     async fn release_lost_sessions(&mut self, ue_id: i32, lost: &[(u8, NotifyCause)]) {
-        let Some(ctx) = self.ue_contexts.get_mut(&ue_id) else {
-            return;
-        };
-        let sessions: Vec<NgapPduSession> = lost
-            .iter()
-            .filter_map(|(psi, _)| ctx.remove_pdu_session(*psi))
-            .collect();
+        let mut sessions = Vec::new();
+        for (psi, _) in lost {
+            sessions.extend(self.remove_session(ue_id, *psi).await);
+        }
         for session in &sessions {
             let msg = GtpMessage::SessionRelease {
                 ue_id,
@@ -6567,6 +6582,14 @@ impl NgapTask {
         // below describe one mapping. A handover-in that got this wrong would hand the
         // UE a bearer set the target gNB does not route to.
         let accepted_flows: Vec<QosFlow> = request.qos_flows.iter().map(admitted_flow).collect();
+        let Some(drbs) = self
+            .assign_session_drbs(ue_id, psi, &accepted_flows, decision)
+            .await
+        else {
+            return Err(failed(NgSetupFailureCause::RadioNetwork(
+                RadioNetworkCause::RadioResourcesNotAvailable,
+            )));
+        };
         let gnb_teid = self.next_downlink_teid();
 
         if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
@@ -6607,9 +6630,7 @@ impl NgapTask {
             .await
         {
             error!("Handover session {psi}: failed to create the GTP session: {e}");
-            if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
-                ctx.remove_pdu_session(psi);
-            }
+            self.remove_session(ue_id, psi).await;
             return Err(failed(NgSetupFailureCause::RadioNetwork(
                 RadioNetworkCause::RadioResourcesNotAvailable,
             )));
@@ -6622,8 +6643,8 @@ impl NgapTask {
         // An RRCReconfiguration establishing them went to the RRC task here
         // before, for a UE that had not arrived: refused under AS security, sent
         // nowhere otherwise.
-        let specs = self.session_drb_layout(
-            psi,
+        let specs = Self::session_drb_layout(
+            drbs,
             &accepted_flows,
             if decision.integrity {
                 DrbIntegrityProtection::Enabled
@@ -6632,11 +6653,11 @@ impl NgapTask {
             },
         );
         let drb_ids: Vec<u8> = specs.iter().map(|s| s.drb_id).collect();
+        // The RLS task learns the bearers' session now, before the command that
+        // states them can reach the UE (#683), and before their keys (#988).
+        self.register_session_drbs(ue_id, psi, &drb_ids).await;
         self.install_drb_security(ue_id, psi, &drb_ids, decision, false)
             .await;
-        // The RLS task learns the bearers' session now, before the command that
-        // states them can reach the UE (#683).
-        self.register_session_drbs(ue_id, psi, &specs).await;
         if let Some(session) = self
             .ue_contexts
             .get_mut(&ue_id)
@@ -7102,7 +7123,7 @@ impl NgapTask {
         };
         let derived = AsSecurityContext::from_kgnb(kgnb_star, ciph_id, int_id);
         if let Some(ctx) = self.ue_contexts.values_mut().find(|c| c.ue_id == ue_id) {
-            ctx.as_security = Some(derived);
+            ctx.set_as_security(derived);
         }
     }
 
@@ -7116,11 +7137,9 @@ impl NgapTask {
     async fn rekey_as_context(&mut self, ue_id: i32, kgnb: [u8; 32], reestablish_drbs: bool) {
         if let Some(ctx) = self.ue_contexts.values_mut().find(|c| c.ue_id == ue_id) {
             if let Some(old) = ctx.as_security.as_ref() {
-                ctx.as_security = Some(AsSecurityContext::from_kgnb(
-                    kgnb,
-                    old.ciphering_alg_id,
-                    old.integrity_alg_id,
-                ));
+                let rekeyed =
+                    AsSecurityContext::from_kgnb(kgnb, old.ciphering_alg_id, old.integrity_alg_id);
+                ctx.set_as_security(rekeyed);
                 info!("UE[{ue_id}]: AS context re-keyed by RRC");
             }
         }
@@ -7787,6 +7806,11 @@ impl NgapTask {
                             s.up_security = decision;
                             drb_ids = s.drb_ids();
                         }
+                        if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
+                            if decision.any() {
+                                ctx.drb_identities.used_with_key(session.pdu_session_id);
+                            }
+                        }
                         self.install_drb_security(
                             ue_id,
                             session.pdu_session_id,
@@ -7892,9 +7916,7 @@ impl NgapTask {
                 "Releasing PDU session {} after path switch failure (cause: {:?})",
                 psi, cause
             );
-            if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
-                ctx.remove_pdu_session(*psi);
-            }
+            self.remove_session(ue_id, *psi).await;
             let msg = GtpMessage::SessionRelease {
                 ue_id,
                 psi: *psi as i32,
@@ -8815,6 +8837,25 @@ struct DrbChange {
     after: Vec<DrbSpec>,
 }
 
+/// The QFI→DRB policy (issue #44) on `flows`.
+#[cfg(feature = "sdap-dataplane")]
+fn qfi_drb_map(flows: &[QosFlow]) -> QfiDrbMap {
+    let mut map = QfiDrbMap::new();
+    for flow in flows {
+        map.admit_flow(flow.qfi, flow.five_qi);
+    }
+    map
+}
+
+/// Whether one of `flows` goes on the GBR DRB of its session.
+#[cfg_attr(not(feature = "sdap-dataplane"), allow(unused_variables))]
+fn wants_gbr_drb(flows: &[QosFlow]) -> bool {
+    #[cfg(feature = "sdap-dataplane")]
+    return !qfi_drb_map(flows).qfis_for(DrbChoice::Gbr).is_empty();
+    #[cfg(not(feature = "sdap-dataplane"))]
+    false
+}
+
 /// A QoS flow of a setup request, as admitted: this gNB refuses none.
 fn admitted_flow(flow: &nextgsim_ngap::procedures::transfer::QosFlowSetupInfo) -> QosFlow {
     QosFlow {
@@ -9160,6 +9201,7 @@ mod ap_id_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod drb_identities;
     mod location_reporting;
     mod qos_flows;
     mod tnl_associations;
@@ -9172,6 +9214,14 @@ pub(crate) mod tests {
     use nextgsim_ngap::procedures::initial_ue_message::{
         parse_initial_ue_message, InitialUeMessageData,
     };
+
+    /// The DRBs of a UE's first session with this identity
+    fn numbered(psi: u8) -> SessionDrbs {
+        SessionDrbs {
+            default_drb: psi,
+            gbr_drb: Some(psi + 16),
+        }
+    }
 
     fn test_config() -> GnbConfig {
         GnbConfig {
@@ -9296,6 +9346,7 @@ pub(crate) mod tests {
             task.establish_drb(
                 1,
                 1,
+                numbered(1),
                 &[QosFlow::new(1, None)],
                 DrbIntegrityProtection::Disabled,
                 None
@@ -9349,6 +9400,7 @@ pub(crate) mod tests {
             task.establish_drb(
                 1,
                 1,
+                numbered(1),
                 &[QosFlow::new(1, None)],
                 DrbIntegrityProtection::Disabled,
                 None
@@ -9389,8 +9441,15 @@ pub(crate) mod tests {
             GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
         let mut task = NgapTask::new(task_base);
         assert!(
-            task.establish_drb(1, 1, accepted_flows, integrity_protection, None)
-                .await
+            task.establish_drb(
+                1,
+                1,
+                numbered(1),
+                accepted_flows,
+                integrity_protection,
+                None
+            )
+            .await
         );
         let pdu = loop {
             match rrc_rx.try_recv() {
@@ -11605,14 +11664,21 @@ pub(crate) mod tests {
         // A non-GBR flow (5QI 9) and a GBR one (5QI 1).
         let flows = [QosFlow::new(1, Some(9)), QosFlow::new(2, Some(1))];
         assert!(
-            task.establish_drb(1, 1, &flows, DrbIntegrityProtection::Disabled, None)
-                .await
+            task.key_and_establish_drb(
+                1,
+                1,
+                numbered(1),
+                &flows,
+                DrbSecurityDecision::default(),
+                None
+            )
+            .await
         );
-        let stated: Vec<i32> = task
-            .session_drb_layout(1, &flows, DrbIntegrityProtection::Disabled)
-            .iter()
-            .map(|s| i32::from(s.drb_id))
-            .collect();
+        let stated: Vec<i32> =
+            NgapTask::session_drb_layout(numbered(1), &flows, DrbIntegrityProtection::Disabled)
+                .iter()
+                .map(|s| i32::from(s.drb_id))
+                .collect();
         #[cfg(feature = "sdap-dataplane")]
         assert_eq!(
             stated.len(),
@@ -13353,6 +13419,7 @@ pub(crate) mod tests {
             task.establish_drb(
                 40,
                 5,
+                numbered(5),
                 &[QosFlow::new(5, Some(9)), QosFlow::new(6, Some(8))],
                 DrbIntegrityProtection::Disabled,
                 None

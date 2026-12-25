@@ -181,10 +181,10 @@ async fn complete_discovery(h: &mut Harness) -> i32 {
     gnb_saw_ue
 }
 
-fn binding(integrity_alg_id: Option<u8>, tx_direction: u8) -> Box<PdcpSecurity> {
+fn binding(bearer: u8, integrity_alg_id: Option<u8>, tx_direction: u8) -> Box<PdcpSecurity> {
     Box::new(PdcpSecurity {
         security: UpSecurity::new(K_UP_ENC, K_UP_INT, 2, integrity_alg_id).expect("legal ids"),
-        bearer: BEARER,
+        bearer,
         tx_direction,
     })
 }
@@ -203,12 +203,12 @@ fn binding(integrity_alg_id: Option<u8>, tx_direction: u8) -> Box<PdcpSecurity> 
 /// The downlink needs no such thing: the UE resolves a DRB back to a PSI via
 /// `psi_for_drb`, which falls back to the DRB identity, and `DRB_ID == PSI` here.
 #[cfg(feature = "sdap-dataplane")]
-async fn key_both_ends(h: &Harness, ue_id: i32, integrity_alg_id: Option<u8>) {
-    install_security(h, ue_id, integrity_alg_id).await;
+async fn key_drb(h: &Harness, ue_id: i32, drb_id: i32, integrity_alg_id: Option<u8>) {
+    install_security(h, ue_id, drb_id, integrity_alg_id).await;
     h.ue_rls_tx
         .send(UeRlsMessage::InstallSdapMapping {
             psi: PSI,
-            drb_id: DRB_ID,
+            drb_id,
             qfis: vec![QFI_NON_GBR],
             // The session's default DRB, which is the bearer the UE's uplink rides:
             // it has no per-packet classifier to pick another with.
@@ -222,18 +222,20 @@ async fn key_both_ends(h: &Harness, ue_id: i32, integrity_alg_id: Option<u8>) {
 /// Without the feature there is no mapping to install, so keying is all there is —
 /// byte-identical to what this suite did before #44.
 #[cfg(not(feature = "sdap-dataplane"))]
-async fn key_both_ends(h: &Harness, ue_id: i32, integrity_alg_id: Option<u8>) {
-    install_security(h, ue_id, integrity_alg_id).await;
+async fn key_drb(h: &Harness, ue_id: i32, drb_id: i32, integrity_alg_id: Option<u8>) {
+    install_security(h, ue_id, drb_id, integrity_alg_id).await;
 }
 
 /// The keying itself, shared by both arms of `key_both_ends`.
-async fn install_security(h: &Harness, ue_id: i32, integrity_alg_id: Option<u8>) {
+async fn install_security(h: &Harness, ue_id: i32, drb_id: i32, integrity_alg_id: Option<u8>) {
+    // The radio bearer identity minus one
+    let bearer = drb_id as u8 - 1;
     h.gnb_rls_tx
         .send(GnbRlsMessage::InstallDrbSecurity {
             ue_id,
             psi: PSI,
-            drb_id: DRB_ID,
-            security: Some(binding(integrity_alg_id, DIRECTION_DOWNLINK)),
+            drb_id,
+            security: Some(binding(bearer, integrity_alg_id, DIRECTION_DOWNLINK)),
             reestablish: false,
         })
         .await
@@ -241,11 +243,16 @@ async fn install_security(h: &Harness, ue_id: i32, integrity_alg_id: Option<u8>)
     h.ue_rls_tx
         .send(UeRlsMessage::InstallDrbSecurity {
             psi: PSI,
-            drb_id: DRB_ID,
-            security: Some(binding(integrity_alg_id, DIRECTION_UPLINK)),
+            drb_id,
+            security: Some(binding(bearer, integrity_alg_id, DIRECTION_UPLINK)),
         })
         .await
         .expect("UE RLS task alive");
+}
+
+/// [`key_drb`] for the DRB of most of this suite
+async fn key_both_ends(h: &Harness, ue_id: i32, integrity_alg_id: Option<u8>) {
+    key_drb(h, ue_id, DRB_ID, integrity_alg_id).await;
 }
 
 /// What the gNB's RLS task expects in `DownlinkData.pdu`.
@@ -398,7 +405,7 @@ async fn an_unprotected_peer_cannot_read_a_protected_drb() {
             ue_id,
             psi: PSI,
             drb_id: DRB_ID,
-            security: Some(binding(Some(2), DIRECTION_DOWNLINK)),
+            security: Some(binding(BEARER, Some(2), DIRECTION_DOWNLINK)),
             reestablish: false,
         })
         .await
@@ -458,7 +465,7 @@ async fn an_unprotected_gnb_does_not_recover_a_protected_uplink() {
         .send(UeRlsMessage::InstallDrbSecurity {
             psi: PSI,
             drb_id: DRB_ID,
-            security: Some(binding(Some(2), DIRECTION_UPLINK)),
+            security: Some(binding(BEARER, Some(2), DIRECTION_UPLINK)),
         })
         .await
         .expect("UE RLS task alive");
@@ -579,4 +586,72 @@ async fn removing_the_binding_returns_the_drb_to_the_clear() {
         vec![b"in-the-clear".to_vec()],
         "both ends must drop protection together, or the DRB is dead"
     );
+}
+
+/// A session is released and set up again on the same connection (#988): the new DRB
+/// has another identity, with the BEARER of that identity, and starts at COUNT 0 on both
+/// ends, so traffic passes both ways. What the gNB still has for the old DRB is not sent.
+#[tokio::test]
+async fn a_session_set_up_again_has_a_new_drb_at_both_ends_988() {
+    use nextgsim_ue::rrc::drb_sessions::DrbChanges;
+    const NEW_DRB: i32 = 29;
+
+    let mut h = start_harness().await;
+    let ue_id = complete_discovery(&mut h).await;
+    let changes = |released: Vec<i32>, drb_id| {
+        UeRlsMessage::ChangeDrbs(DrbChanges {
+            released,
+            established: vec![(drb_id, PSI)],
+        })
+    };
+    let mut released = Vec::new();
+    for (drb_id, first) in [(DRB_ID, 0x10u8), (NEW_DRB, 0x20)] {
+        if !released.is_empty() {
+            let msg = GnbRlsMessage::ReleaseSessionDrbs {
+                ue_id,
+                drb_ids: released.clone(),
+            };
+            h.gnb_rls_tx.send(msg).await.expect("gNB RLS task alive");
+        }
+        let msg = GnbRlsMessage::RegisterSessionDrbs {
+            ue_id,
+            psi: PSI,
+            drb_ids: vec![drb_id],
+        };
+        h.gnb_rls_tx.send(msg).await.expect("gNB RLS task alive");
+        let msg = changes(std::mem::take(&mut released), drb_id);
+        h.ue_rls_tx.send(msg).await.expect("UE RLS task alive");
+        key_drb(&h, ue_id, drb_id, Some(2)).await;
+        released.push(drb_id);
+
+        // The first one is for the old DRB: nothing of it arrives.
+        let late = (drb_id != DRB_ID).then(|| (DRB_ID, vec![0xFF; 40]));
+        let sdus: Vec<Vec<u8>> = (0..8).map(|i| vec![first + i; 40]).collect();
+        for (drb_id, sdu) in late
+            .into_iter()
+            .chain(sdus.iter().map(|s| (drb_id, s.clone())))
+        {
+            h.gnb_rls_tx
+                .send(GnbRlsMessage::DownlinkData {
+                    ue_id,
+                    psi: PSI,
+                    drb_id,
+                    pdu: OctetString::from_slice(&framed(QFI_NON_GBR, &sdu)),
+                })
+                .await
+                .expect("gNB RLS task alive");
+        }
+        assert_eq!(collect_at_ue(&mut h.ue_nas_rx, sdus.len()).await, sdus);
+
+        for sdu in &sdus {
+            h.ue_rls_tx
+                .send(UeRlsMessage::DataPduDelivery {
+                    psi: PSI,
+                    pdu: OctetString::from_slice(sdu),
+                })
+                .await
+                .expect("UE RLS task alive");
+        }
+        assert_eq!(collect_at_gnb(&mut h.gnb_gtp_rx, sdus.len()).await, sdus);
+    }
 }

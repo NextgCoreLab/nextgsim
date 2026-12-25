@@ -88,12 +88,8 @@ pub struct NgapPduSession {
 }
 
 impl NgapPduSession {
-    /// The identities of the session's DRBs. Its default DRB, whose identity is the
-    /// PSI, when none is recorded yet.
+    /// The identities of the session's DRBs.
     pub fn drb_ids(&self) -> Vec<u8> {
-        if self.drbs.is_empty() {
-            return vec![self.psi];
-        }
         self.drbs.iter().map(|(drb_id, _)| *drb_id).collect()
     }
 }
@@ -229,6 +225,8 @@ pub struct NgapUeContext {
     /// Set while the UE is in RRC_INACTIVE: when it went there, as the Time Stamp
     /// of its last known location (TS 38.413 §9.3.1.75).
     pub inactive_since: Option<[u8; 4]>,
+    /// The DRB identities of the UE's PDU sessions, and those used with its key (#988).
+    pub drb_identities: super::drb_identities::DrbIdentities,
     /// The UE CONTEXT MODIFICATION REQUESTs without an answer, oldest first.
     pub open_modifications: std::collections::VecDeque<OpenModification>,
     /// Demo D440A (nextgsim#462): when this context was created (the UE's
@@ -259,6 +257,7 @@ impl NgapUeContext {
             release_if_handover_fails: false,
             location_reporting: LocationReporting::default(),
             inactive_since: None,
+            drb_identities: Default::default(),
             open_modifications: Default::default(),
             #[cfg(feature = "demo-d440a-ai-paging")]
             d440a_since: std::time::Instant::now(),
@@ -295,7 +294,7 @@ impl NgapUeContext {
         self.pdu_sessions.insert(session.psi, session);
     }
 
-    /// Removes a PDU session
+    /// Removes a PDU session. Its DRBs are the caller's to release.
     pub fn remove_pdu_session(&mut self, psi: u8) -> Option<NgapPduSession> {
         self.pdu_sessions.remove(&psi)
     }
@@ -303,6 +302,12 @@ impl NgapUeContext {
     /// Gets a PDU session by PSI
     pub fn get_pdu_session(&self, psi: u8) -> Option<&NgapPduSession> {
         self.pdu_sessions.get(&psi)
+    }
+
+    /// The UE runs on `security` from now on (#988).
+    pub fn set_as_security(&mut self, security: AsSecurityContext) {
+        self.as_security = Some(security);
+        self.drb_identities.key_changed(std::time::Instant::now());
     }
 
     /// Returns the number of active PDU sessions

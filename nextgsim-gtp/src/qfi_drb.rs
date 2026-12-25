@@ -113,7 +113,7 @@ pub fn allocate_drbs(psi: u8) -> DrbAllocation {
 /// this change, kept so the default DRB's LCID is unchanged. The `+ 3` clears the
 /// three SRBs (TS 38.331 `LogicalChannelIdentity ::= INTEGER (1..32)`, with 1..3
 /// reserved for SRB0..SRB2).
-fn lcid_for(drb_id: u8) -> u8 {
+pub fn lcid_for(drb_id: u8) -> u8 {
     (3 + drb_id).min(32)
 }
 

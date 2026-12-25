@@ -1196,6 +1196,10 @@ pub enum RlsMessage {
     /// released or lost, or a new one is being set up, and neither leaves a DRB
     /// behind (TS 38.331 §5.3.11, §5.3.3.4). The next DRB starts at COUNT 0.
     ReleaseDrbs,
+    /// Release some DRBs and set up others (from RRC, #988). A DRB that is set up starts
+    /// with new entities at COUNT 0 (TS 38.331 §5.3.5.6.5, TS 38.323 §5.1.1). Comes
+    /// before the configuration, the keys and the QoS flows of the DRBs.
+    ChangeDrbs(crate::rrc::drb_sessions::DrbChanges),
     /// Re-establish every DRB's PDCP and RLC entity (from RRC, #315): a
     /// reconfiguration with sync (handover) moved the UE to a target whose
     /// entities start fresh (TS 38.323 §5.1.2, TS 38.322 §5.1.2).
