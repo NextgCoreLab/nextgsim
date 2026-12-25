@@ -343,6 +343,10 @@ pub const RRC_CYCLE_INTERVAL_MS: u64 = 2500;
 /// Cell selection interval in milliseconds
 const CELL_SELECTION_INTERVAL_MS: u64 = 1000;
 
+/// How long a cell may be heard without its SIB1 before that is logged. A gNB sends
+/// SIB1 every 160 ms by default.
+const SIB1_WAIT_LOGGED_AFTER: Duration = Duration::from_secs(5);
+
 /// T300: RRCSetupRequest supervision timer, the PRE-SIB1 default (ms),
 /// TS 38.331 §5.3.3.2.
 ///
@@ -695,6 +699,9 @@ pub struct RrcTask {
     /// whose cell identity is the local cell index). A re-establishment's
     /// shortMAC-I needs the real one (#349 review).
     cells_with_broadcast_sib1: std::collections::HashSet<i32>,
+    /// Cells that wait for their SIB1 since then, until it comes or its absence is
+    /// logged (#972).
+    cells_waiting_for_sib1: std::collections::HashMap<i32, tokio::time::Instant>,
     /// What each cell last broadcast, so its system information is logged when
     /// first seen or changed rather than every 80-160 ms (#602).
     broadcast_log: BroadcastLog,
@@ -969,6 +976,7 @@ impl RrcTask {
             fallback_nas_deadline: None,
             cells_with_broadcast_si: std::collections::HashSet::new(),
             cells_with_broadcast_sib1: std::collections::HashSet::new(),
+            cells_waiting_for_sib1: std::collections::HashMap::new(),
             broadcast_log: BroadcastLog::default(),
             warnings: WarningReceiver::default(),
             #[cfg(test)]
@@ -1511,6 +1519,15 @@ impl RrcTask {
             }
         }
         self.last_cell_selection = Some(Instant::now());
+
+        for cell_id in self.cells_without_sib1(tokio::time::Instant::now()) {
+            warn!(
+                "Cell {cell_id} is heard but has sent no SIB1 for {} s, so this UE does not use \
+                 it. SIB1 is needed with as_security_enabled or require_broadcast_sib1 on; the \
+                 gNB sends it when its si_broadcast_period_ms is not 0",
+                SIB1_WAIT_LOGGED_AFTER.as_secs()
+            );
+        }
 
         // Run cell selection algorithm
         if let Some(selected_cell) = self.cell_selector.perform_cell_selection() {
@@ -2356,10 +2373,14 @@ impl RrcTask {
     pub async fn handle_signal_changed(&mut self, cell_id: i32, dbm: i32) {
         let event = self.cell_selector.handle_signal_change(cell_id, dbm);
         // A lost cell's broadcast is logged as new when it is heard again (#602).
-        match &event {
-            CellChangeEvent::CellLost(id) => self.broadcast_log.forget(*id),
-            CellChangeEvent::ActiveCellLost(lost) => self.broadcast_log.forget(lost.cell_id),
-            _ => {}
+        if let CellChangeEvent::CellLost(id)
+        | CellChangeEvent::ActiveCellLost(super::cell_selection::ActiveCellInfo {
+            cell_id: id,
+            ..
+        }) = &event
+        {
+            self.broadcast_log.forget(*id);
+            self.cells_waiting_for_sib1.remove(id);
         }
 
         match event {
@@ -2449,23 +2470,26 @@ impl RrcTask {
     /// A stand-in for the real broadcast: it invents the cell's PLMN (this UE's
     /// own HPLMN), TAC and NCI, so the cell cannot fail to look suitable — the UE
     /// is checking values it made up. Kept because heartbeat-only discovery has
-    /// nothing else to go on, and skipped in two cases:
+    /// nothing else to go on, and skipped in these cases:
     ///
     /// - the cell has broadcast real system information (#21), which must not be
     ///   overwritten by an assumption;
     /// - `require_broadcast_sib1` is configured, in which case the UE waits for
     ///   the real broadcast instead and an un-broadcasting cell never becomes
-    ///   selectable.
+    ///   selectable;
+    /// - AS security is on: the shortMAC-I, the resumeMAC-I and K_gNB* are computed
+    ///   over the cell's identity, which only its SIB1 gives (#972; TS 38.331
+    ///   §5.3.7.4, §5.3.13.3, TS 33.501 Annex A.11).
     fn provide_simulated_system_info(&mut self, cell_id: i32) {
         if self.cells_with_broadcast_si.contains(&cell_id) {
             debug!("Cell {cell_id} broadcasts its own system info; not simulating it");
             return;
         }
-        if self.task_base.config.require_broadcast_sib1 {
-            debug!(
-                "Cell {cell_id} has no broadcast SIB1 yet and require_broadcast_sib1 is set: \
-                 waiting for the real broadcast"
-            );
+        let config = &self.task_base.config;
+        if config.require_broadcast_sib1 || as_security_enabled(config) {
+            debug!("Cell {cell_id} has no broadcast SIB1 yet: waiting for it");
+            self.cells_waiting_for_sib1
+                .insert(cell_id, tokio::time::Instant::now());
             return;
         }
         // Get HPLMN from config to use for the cell
@@ -2505,6 +2529,19 @@ impl RrcTask {
             "Simulated system info provided for cell {}: plmn={}-{}",
             cell_id, hplmn.mcc, hplmn.mnc
         );
+    }
+
+    /// The cells that have sent no SIB1 for [`SIB1_WAIT_LOGGED_AFTER`], each once.
+    fn cells_without_sib1(&mut self, now: tokio::time::Instant) -> Vec<i32> {
+        let mut overdue = Vec::new();
+        self.cells_waiting_for_sib1.retain(|cell_id, since| {
+            let waits = now.duration_since(*since) < SIB1_WAIT_LOGGED_AFTER;
+            if !waits {
+                overdue.push(*cell_id);
+            }
+            waits
+        });
+        overdue
     }
 
     /// Handle downlink RRC message from RLS
@@ -3037,6 +3074,7 @@ impl RrcTask {
 
         self.cells_with_broadcast_si.insert(cell_id);
         self.cells_with_broadcast_sib1.insert(cell_id);
+        self.cells_waiting_for_sib1.remove(&cell_id);
         self.cell_selector.update_sib1(
             cell_id,
             Sib1Info {
@@ -4470,6 +4508,21 @@ impl RrcTask {
                 return;
             }
         };
+        // Encoded before the keys change, so that a failure leaves them as they are.
+        let request_params = RrcResumeRequest1Params {
+            resume_identity: ctx.full_i_rnti(),
+            resume_mac_i: params.resume_mac_i,
+            resume_cause: resume_cause_to_asn(cause),
+        };
+        let pdu = match encode_rrc_resume_request1(&request_params) {
+            Ok(bytes) => OctetString::from_slice(&bytes),
+            Err(e) => {
+                error!("Could not encode the RRCResumeRequest1: {e}; falling back to RRC_IDLE");
+                self.resume_proc.reset();
+                self.leave_rrc_inactive_to_idle().await;
+                return;
+            }
+        };
         // §5.3.13.3: the resumeMAC-I above is over the old K_RRCint. All that
         // follows runs on the keys of a new KgNB (TS 33.501 §6.8.2.1.3, #922).
         let ncc = ctx.next_hop_chaining_count();
@@ -4509,19 +4562,6 @@ impl RrcTask {
         // RNA update is no longer owed (nextgsim#745).
         self.pending_rna_update = false;
 
-        let request_params = RrcResumeRequest1Params {
-            resume_identity: full_i_rnti,
-            resume_mac_i: params.resume_mac_i,
-            resume_cause: resume_cause_to_asn(cause),
-        };
-        let pdu = match encode_rrc_resume_request1(&request_params) {
-            Ok(bytes) => OctetString::from_slice(&bytes),
-            Err(e) => {
-                error!("Could not encode the RRCResumeRequest1: {e}");
-                self.resume_proc.reset();
-                return;
-            }
-        };
         info!(
             "Sending RRCResumeRequest1: cause={cause}, I-RNTI={:#x}, resumeMAC-I={:#06x}",
             full_i_rnti, params.resume_mac_i
@@ -6643,6 +6683,7 @@ impl RrcTask {
         // The cell ids are reassigned with the STI, so what was read from a cell
         // under an old id says nothing about the cell under that id now.
         self.cells_with_broadcast_sib1.clear();
+        self.cells_waiting_for_sib1.clear();
         // So does what each cell last broadcast: a cell rediscovered under a
         // reused id is logged as new (#602).
         self.broadcast_log = BroadcastLog::default();
@@ -7564,6 +7605,15 @@ mod tests {
         rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
     ) -> Vec<u8> {
         task.handle_signal_changed(1, -60).await;
+        if as_security_enabled(&task.task_base.config) {
+            // The UE waits for the broadcast then (#972).
+            let plmn = task.task_base.config.hplmn;
+            let (mib, sib1) = broadcast_si(1, 1, plmn.mcc, plmn.mnc, plmn.long_mnc);
+            for (channel, pdu) in [(RrcChannel::BcchBch, mib), (RrcChannel::BcchDlSch, sib1)] {
+                task.handle_downlink_rrc(1, channel, OctetString::from_slice(&pdu))
+                    .await;
+            }
+        }
         task.perform_cycle().await;
 
         let nas = vec![0x7E, 0x00, 0x41, 0x79, 0x00, 0x0D];
@@ -13328,6 +13378,58 @@ mod tests {
             !cell.sib1.has_sib1,
             "no broadcast, no fabricated SIB1, so the cell is not selectable"
         );
+    }
+
+    /// #972: with AS security on, a cell is not used before its SIB1 is there, and it
+    /// is used with the broadcast identity. A cell that sends none is logged once.
+    #[test]
+    fn with_as_security_a_cell_is_used_only_after_its_sib1() {
+        let config = UeConfig {
+            as_security_enabled: true,
+            ..test_config()
+        };
+        let hplmn = config.hplmn;
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        let (mib, sib1) = broadcast_si(0x1234, 9, hplmn.mcc, hplmn.mnc, hplmn.long_mnc);
+
+        run_async(async {
+            let heard = tokio::time::Instant::now();
+            task.handle_signal_changed(3, -60).await;
+            task.handle_signal_changed(4, -60).await;
+            // The MIB alone is not enough.
+            task.handle_downlink_rrc(3, RrcChannel::BcchBch, OctetString::from_slice(&mib))
+                .await;
+            task.force_cell_selection_now();
+            task.perform_cycle().await;
+            assert_eq!(task.serving_cell_id, None);
+            assert!(nas_rx.try_recv().is_err(), "the NAS is not told of a cell");
+
+            task.handle_downlink_rrc(3, RrcChannel::BcchDlSch, OctetString::from_slice(&sib1))
+                .await;
+            task.force_cell_selection_now();
+            task.perform_cycle().await;
+            assert_eq!(task.serving_cell_id, Some(3));
+            assert_eq!(task.serving_cell_identity(), 0x1234);
+            assert!(matches!(
+                nas_rx.try_recv(),
+                Ok(TaskMessage::Message(NasMessage::ActiveCellChanged { .. }))
+            ));
+
+            // Cell 4 has still sent nothing.
+            assert_eq!(task.cells_without_sib1(heard), [0; 0]);
+            let late = tokio::time::Instant::now() + SIB1_WAIT_LOGGED_AFTER;
+            assert_eq!(task.cells_without_sib1(late), [4]);
+            assert_eq!(task.cells_without_sib1(late), [0; 0], "logged once");
+            task.handle_signal_changed(4, i32::MIN).await;
+            task.handle_signal_changed(4, -60).await;
+            assert!(
+                task.cells_waiting_for_sib1.contains_key(&4),
+                "heard again, it waits again"
+            );
+            task.handle_signal_changed(4, i32::MIN).await;
+            assert!(task.cells_waiting_for_sib1.is_empty());
+        });
     }
 
     /// Default configuration keeps the pre-#21 behaviour: the fallback fabricates

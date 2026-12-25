@@ -153,10 +153,12 @@ Until a broadcast arrives, a newly detected cell still gets
 `provide_simulated_system_info`, which **fabricates the MIB and SIB1 locally**
 (not barred, not reserved, `q_rx_lev_min = -70`, PLMN = the UE's configured
 HPLMN, and the SNPN NID only when `snpn_config` is set) so heartbeat-only
-discovery keeps working. Two things suppress the fabrication: a cell that has
+discovery keeps working. Three things suppress the fabrication: a cell that has
 broadcast its own system information (which must not be overwritten by an
-assumption), and `require_broadcast_sib1`, which makes the UE wait for the real
-broadcast and select on what the cell actually advertises.
+assumption); `as_security_enabled` (the default), because keys and MACs are
+computed over the cell identity in SIB1; and `require_broadcast_sib1`. With one
+of the last two, the UE waits for the real broadcast and selects on what the
+cell actually advertises.
 
 `perform_cell_selection` runs `CellSelector::perform_cell_selection` (cited
 against TS 38.304 §5.2 per code comments): after a 1 s startup delay it looks
@@ -412,7 +414,7 @@ registration:
   38.304 cell selection runs on the cell's advertised PLMN/TAC/NCI once a
   broadcast has been received. Before that, or with the broadcast disabled, the UE
   falls back to `provide_simulated_system_info`, which synthesises those values —
-  set `require_broadcast_sib1` to refuse the fallback.
+  only with AS security off, and `require_broadcast_sib1` refuses the fallback then.
 - **5G-AKA only on the live path.** `handle_authentication_request` runs
   MILENAGE-based 5G-AKA. `handle_eap_aka_prime_challenge` is only reached if the
   Authentication Request omits RAND/AUTN and carries an EAP-message IE, which the

@@ -32,6 +32,7 @@
 //! Reference: TS 38.331 §5.3.3 (RRC connection establishment), §6.2
 //! (UL-DCCH-Message / DL-DCCH-Message classes).
 
+use integration_tests::test_utils::hear_cell;
 use nextgsim_common::config::{GnbConfig, UeConfig};
 use nextgsim_common::{OctetString, Plmn};
 use nextgsim_gnb::tasks::{
@@ -170,9 +171,9 @@ async fn run_setup_handshake(h: &mut Harness) -> (OctetString, Vec<u8>) {
     // gNB: NG Setup done -> radio power on (unbars the cell).
     h.gnb.handle_radio_power_on();
 
-    // UE: camp on the simulated cell via the real cell-detection +
+    // UE: camp on the broadcasting cell via the real cell-detection +
     // cell-selection path (first perform_cycle call is not time-gated).
-    h.ue.handle_signal_changed(CELL_ID, -60).await;
+    hear_cell(&mut h.ue, CELL_ID, -60, gnb_config()).await;
     h.ue.perform_cycle().await;
 
     // NAS hands the initial Registration Request to RRC -> the UE encodes a
@@ -694,7 +695,7 @@ async fn after_a_radio_link_failure_the_ue_reselects_and_reaches_the_gnb_again()
 
     // The gNB comes back as a new cell; the UE selects it and tells NAS.
     const NEW_CELL: i32 = 2;
-    h.ue.handle_signal_changed(NEW_CELL, -60).await;
+    hear_cell(&mut h.ue, NEW_CELL, -60, gnb_config()).await;
     h.ue.perform_cycle().await;
     let mut changed = false;
     while let Ok(msg) = h.ue_nas_rx.try_recv() {

@@ -24,6 +24,7 @@
 //! the gNB only dispatches operational NGAP messages once the AMF context is
 //! `Ready`.
 
+use integration_tests::test_utils::hear_cell;
 use nextgsim_common::config::{GnbConfig, UeConfig};
 use nextgsim_common::{OctetString, Plmn};
 use nextgsim_gnb::tasks::{
@@ -116,6 +117,8 @@ fn amf_paging_pdu(tai: Tai) -> Vec<u8> {
 /// test found the first time it ran.
 fn ue_config_matching_gnb_paging() -> UeConfig {
     UeConfig {
+        // The gNB's PLMN, so that its cell is suitable (TS 38.304 §5.2.5)
+        hplmn: Plmn::new(1, 1, false),
         paging_default_cycle_frames: PAGING_DRX_FRAMES,
         ..UeConfig::default()
     }
@@ -226,7 +229,7 @@ const NEIGHBOUR_CELL_ID: i32 = 2;
 /// (TS 38.304 §5.2). Required since #514: a UE monitors only the paging
 /// channel of the cell it camps on (§5.2.5).
 async fn camp(ue_rrc: &mut UeRrcTask, cell: i32) {
-    ue_rrc.handle_signal_changed(cell, -60).await;
+    hear_cell(ue_rrc, cell, -60, gnb_config()).await;
     ue_rrc.perform_cycle().await;
     assert_eq!(
         ue_rrc.serving_cell_id(),

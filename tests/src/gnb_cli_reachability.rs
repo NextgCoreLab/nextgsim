@@ -74,6 +74,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
+use integration_tests::test_utils::hear_cell;
 use nextgsim_common::cli_server::{
     CliMessage, CliMessageType, ProcTableEntry, PROC_TABLE_DIR, VERSION_MAJOR, VERSION_MINOR,
     VERSION_PATCH,
@@ -670,7 +671,7 @@ async fn register_a_ue() -> RegisteredUe {
     // The real RRC connection establishment (TS 38.331 §5.3.3), exactly as
     // `rrc_handshake` drives it.
     gnb_rrc.handle_radio_power_on();
-    ue_rrc.handle_signal_changed(CELL_ID, -60).await;
+    hear_cell(&mut ue_rrc, CELL_ID, -60, registration_gnb_config()).await;
     ue_rrc.perform_cycle().await;
 
     let nas = registration_nas();

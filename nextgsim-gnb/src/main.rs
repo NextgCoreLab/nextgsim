@@ -120,6 +120,11 @@ impl GnbApp {
         );
         if !config.as_security_enabled {
             tracing::warn!("{}", nextgsim_common::config::AS_SECURITY_OFF_WARNING);
+        } else if config.si_broadcast_period_ms == 0 {
+            tracing::warn!(
+                "{}",
+                nextgsim_common::config::NO_SIB1_WITH_AS_SECURITY_WARNING
+            );
         }
         info!(
             "Network interfaces: link={}, ngap={}, gtp={}",
