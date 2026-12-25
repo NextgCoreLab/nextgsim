@@ -358,14 +358,9 @@ impl UeStateSnapshot {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        // A symbolic link stays one: the file that it names is replaced.
+        let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let new = new_file_beside(path);
-        // One that a killed UE left behind
-        match std::fs::remove_file(&new) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(StateFileError::Io(e));
-            }
-            _ => {}
-        }
         let write = || {
             use std::io::Write;
             let mut file = options.open(&new)?;
@@ -375,7 +370,7 @@ impl UeStateSnapshot {
             sync_directory_of(path)
         };
         write().map_err(|e| {
-            // Not there after the rename; else it is of no use
+            // Not there any more if the rename was done
             let _ = std::fs::remove_file(&new);
             StateFileError::Io(e)
         })
@@ -415,6 +410,33 @@ impl UeStateSnapshot {
         .store(path)
     }
 
+    /// Remove what a UE killed in the middle of [`Self::store`] left beside `path`.
+    pub fn remove_left_over(path: &Path) {
+        let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+            return;
+        };
+        let start = format!("{name}.");
+        let Ok(entries) = std::fs::read_dir(directory_of(path)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let entry_name = entry.file_name();
+            let entry_name = entry_name.to_string_lossy();
+            let ours = entry_name
+                .strip_prefix(start.as_str())
+                .and_then(|rest| rest.strip_suffix(NEW_FILE_SUFFIX))
+                .is_some_and(|id| id.chars().all(|c| c.is_ascii_digit() || c == '-'));
+            let old = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= LEFT_OVER_AFTER));
+            if ours && old {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Remove the stored state at `path`. A missing file is success.
     ///
     /// Called when the registration context is deleted, so a subsequent
@@ -432,21 +454,40 @@ impl UeStateSnapshot {
     }
 }
 
-/// The file that a snapshot for `path` is written to first.
+/// The end of the name of a file that a snapshot is written to first.
+const NEW_FILE_SUFFIX: &str = ".new";
+
+/// How old a file that a killed UE left behind is before another one removes it. A
+/// write takes much less.
+const LEFT_OVER_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The file that a snapshot for `path` is written to first: in the same directory,
+/// with a name that no other write uses, in this process or in another one.
 fn new_file_beside(path: &Path) -> std::path::PathBuf {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
     let mut name = path.as_os_str().to_owned();
-    name.push(".new");
+    name.push(format!(
+        ".{}-{nanos}-{write}{NEW_FILE_SUFFIX}",
+        std::process::id()
+    ));
     name.into()
+}
+
+/// The directory of `path`.
+fn directory_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 /// Sync the directory of `path`, so that a rename in it survives a power failure.
 #[cfg(unix)]
 fn sync_directory_of(path: &Path) -> std::io::Result<()> {
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::File::open(directory)?.sync_all()
+    std::fs::File::open(directory_of(path))?.sync_all()
 }
 
 #[cfg(not(unix))]
@@ -699,35 +740,92 @@ mod tests {
         assert_eq!(load(), None, "nothing to keep");
     }
 
-    /// #861: a UE killed in the middle of a write leaves the old file whole, and what
-    /// it wrote of the new one does not disturb the next write.
-    #[test]
-    fn an_interrupted_write_leaves_the_old_file_861() {
-        let path = temp_path("interrupted-861");
-        let new = new_file_beside(&path);
-        let supi = sample_snapshot().supi.unwrap();
-        sample_snapshot().store(&path).unwrap();
-        assert!(!new.exists());
+    fn files_beside(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
 
-        std::fs::write(&new, b"{\"guti\": [1, ").unwrap();
+    /// #861: a write that fails leaves the old file as it was, and nothing beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_leaves_the_old_file_861() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("failed-861");
+        let directory = path.parent().unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        sample_snapshot().store(&path).unwrap();
+        assert_eq!(files_beside(&path), ["state.json"]);
+
+        allow(0o500);
+        // Permissions do not hold for root
+        let enforced = std::fs::File::create(directory.join("probe")).is_err();
+        if enforced {
+            assert!(UeStateSnapshot::store_sqn_ms(&path, "999700000000001", [1; 6]).is_err());
+            assert_eq!(
+                UeStateSnapshot::load(&path).unwrap(),
+                Some(sample_snapshot())
+            );
+            assert_eq!(files_beside(&path), ["state.json"]);
+        }
+        allow(0o700);
+        let _ = std::fs::remove_file(directory.join("probe"));
+
+        // The write works and the rename fails
+        let taken = directory.join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        assert!(sample_snapshot().store(&taken).is_err());
+        assert_eq!(files_beside(&path), ["state.json", "taken"]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// #861: the start of a UE removes what a killed one left beside its file, and
+    /// not the file of a write that goes on, nor anything else.
+    #[test]
+    fn a_left_over_file_is_removed_at_the_start_861() {
+        let path = temp_path("left-over-861");
+        sample_snapshot().store(&path).unwrap();
+        let (old, now) = (new_file_beside(&path), new_file_beside(&path));
+        assert_ne!(old, now);
+        let other = path.with_file_name("state.json.backup.new");
+        for file in [&old, &now, &other] {
+            std::fs::write(file, b"{\"guti\": [1, ").unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - 2 * LEFT_OVER_AFTER;
+        for file in [&old, &other, &path] {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(long_ago).unwrap();
+        }
+        UeStateSnapshot::remove_left_over(&path);
+        assert!(!old.exists());
+        assert!(now.exists() && other.exists());
         assert_eq!(
             UeStateSnapshot::load(&path).unwrap(),
             Some(sample_snapshot())
         );
-        UeStateSnapshot::store_sqn_ms(&path, &supi, [0, 0, 0, 0, 3, 0]).unwrap();
-        assert_eq!(
-            UeStateSnapshot::load(&path).unwrap().unwrap().sqn_ms,
-            [0, 0, 0, 0, 3, 0]
-        );
-        assert!(!new.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
-        // A write that fails before the rename: here a directory has the name
-        std::fs::create_dir(&new).unwrap();
-        assert!(sample_snapshot().store(&path).is_err());
+    /// #861: a symbolic link as the state file stays one.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_state_file_is_replaced_at_its_place_861() {
+        let path = temp_path("link-861");
+        sample_snapshot().store(&path).unwrap();
+        let link = path.with_file_name("link.json");
+        std::os::unix::fs::symlink("state.json", &link).unwrap();
+        UeStateSnapshot::store_sqn_ms(&link, "999700000000001", [1; 6]).unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
         assert_eq!(
             UeStateSnapshot::load(&path).unwrap().unwrap().sqn_ms,
-            [0, 0, 0, 0, 3, 0]
+            [1; 6]
         );
+        assert_eq!(files_beside(&path), ["link.json", "state.json"]);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

@@ -1253,6 +1253,7 @@ impl MmOrchestrator {
             return orch;
         };
         orch.state_file = Some(path.clone());
+        UeStateSnapshot::remove_left_over(path);
         match UeStateSnapshot::load(path) {
             // TS 24.501 Annex C.1: parameters stored in the ME "can only be used
             // if the SUPI from the USIM matches the SUPI stored in the
