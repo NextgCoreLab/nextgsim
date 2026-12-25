@@ -347,8 +347,16 @@ impl AmfConnection {
         }
     }
 
+    /// Whether the association has ended. [`Self::next_event`] still returns what arrived before
+    /// the end. The kernel reports the end through `next_event` alone.
+    pub fn has_ended(&self) -> bool {
+        self.association
+            .as_ref()
+            .is_some_and(AssociationKind::is_closed)
+    }
+
     /// The next message from the AMF, or the end of the association (#338); `None` when there is
-    /// neither. What was not read when the association ended is gone with it.
+    /// neither. The messages that arrived before the end come before it.
     pub fn next_event(&mut self) -> Result<Option<AmfConnectionEvent>, SctpError> {
         if self.state == AmfConnectionState::Closed {
             return Ok(None);

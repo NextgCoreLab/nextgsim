@@ -159,6 +159,21 @@ pub enum SctpEvent {
     StreamClosed(u16),
 }
 
+/// Whether the packet holds an ABORT or a SHUTDOWN COMPLETE chunk (RFC 9260 §3.3.7, §3.3.13).
+fn may_end_association(packet: &[u8]) -> bool {
+    const COMMON_HEADER: usize = 12;
+    let mut rest = packet.get(COMMON_HEADER..).unwrap_or_default();
+    while let [kind, _, high, low, ..] = *rest {
+        if matches!(kind, 6 | 14) {
+            return true;
+        }
+        // The length does not count the padding to four bytes (§3.2).
+        let length = usize::from(u16::from_be_bytes([high, low])).max(4);
+        rest = rest.get(length.next_multiple_of(4)..).unwrap_or_default();
+    }
+    false
+}
+
 /// SCTP association wrapper for NGAP transport
 pub struct SctpAssociation {
     socket: Arc<UdpSocket>,
@@ -181,6 +196,9 @@ pub struct SctpAssociation {
     send_failing: bool,
     /// Why the association ended, if sctp-proto ended it.
     lost: Option<String>,
+    /// Messages taken out of `association` before a packet that may end it: sctp-proto drops
+    /// what was not read at the end.
+    received: VecDeque<ReceivedMessage>,
 }
 
 impl SctpAssociation {
@@ -253,6 +271,7 @@ impl SctpAssociation {
             recv_buf: vec![0; MAX_DATAGRAM],
             send_failing: false,
             lost: None,
+            received: VecDeque::new(),
         };
 
         // Perform handshake
@@ -341,6 +360,11 @@ impl SctpAssociation {
             trace!("Received {} bytes from {}", len, from);
 
             let data = Bytes::copy_from_slice(&self.recv_buf[..len]);
+            if may_end_association(&data) {
+                while let Some(message) = self.next_from_streams() {
+                    self.received.push_back(message);
+                }
+            }
             let received = self.endpoint.handle(Instant::now(), from, None, None, data);
             match received {
                 Some((handle, DatagramEvent::AssociationEvent(event))) if handle == self.handle => {
@@ -523,8 +547,20 @@ impl SctpAssociation {
     /// Try to receive a message (non-blocking)
     ///
     /// Returns what [`Self::service`] or [`Self::poll`] took from the socket; call it until it
-    /// has no more.
+    /// has no more. What arrived before the end of the association can still be read after it.
     pub fn try_recv(&mut self) -> Result<Option<ReceivedMessage>> {
+        let message = match self.received.pop_front() {
+            Some(message) => Some(message),
+            None => self.next_from_streams(),
+        };
+        if let (Some(message), Some(tx)) = (&message, &self.event_tx) {
+            let _ = tx.send(SctpEvent::DataReceived(message.clone()));
+        }
+        Ok(message)
+    }
+
+    /// The next complete message of the association's streams.
+    fn next_from_streams(&mut self) -> Option<ReceivedMessage> {
         // Accept any incoming streams
         while let Some(stream) = self.association.accept_stream() {
             let stream_id = stream.stream_identifier();
@@ -566,18 +602,14 @@ impl SctpAssociation {
                                 msg.ppid
                             );
 
-                            if let Some(tx) = &self.event_tx {
-                                let _ = tx.send(SctpEvent::DataReceived(msg.clone()));
-                            }
-
-                            return Ok(Some(msg));
+                            return Some(msg);
                         }
                     }
                 }
             }
         }
 
-        Ok(None)
+        None
     }
 
     /// Initiate graceful shutdown

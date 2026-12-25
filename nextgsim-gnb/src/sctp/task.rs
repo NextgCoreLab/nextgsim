@@ -201,9 +201,24 @@ impl SctpTask {
     ///
     /// Before issue #286 there was no reconnect at all: a gNB whose AMF
     /// restarted stayed disconnected until it was itself restarted.
+    ///
+    /// NGAP gets the messages that arrived before the end first, even when its outbox is full:
+    /// they are at most one receive buffer, and nothing more comes from this connection.
     fn on_link_lost(&mut self, client_id: i32) {
-        self.connections.remove(&client_id);
         self.unread.remove(&client_id);
+        if let Some(mut connection) = self.connections.remove(&client_id) {
+            loop {
+                match connection.next_event() {
+                    Ok(Some(AmfConnectionEvent::MessageReceived {
+                        client_id,
+                        stream,
+                        data,
+                    })) => self.route_ngap_pdu(client_id, stream, data),
+                    Ok(Some(AmfConnectionEvent::AssociationDown { .. }) | None) | Err(_) => break,
+                    Ok(Some(_)) => {}
+                }
+            }
+        }
         self.route_association_down(client_id);
         if self.targets.contains_key(&client_id) {
             self.reconnect_due
@@ -652,15 +667,19 @@ impl SctpTask {
 
     /// Take in what has arrived on every connection and run the SCTP timers.
     async fn service_connections(&mut self) {
-        let mut failed = Vec::new();
+        let mut lost = Vec::new();
         for (client_id, connection) in &mut self.connections {
             if let Err(e) = connection.service().await {
                 error!("Error polling connection {client_id}: {e}");
-                failed.push(*client_id);
+                lost.push(*client_id);
+            } else if connection.has_ended() {
+                // `ready` of an ended association returns at once. Kept until NGAP has room, it
+                // would have the loop turn without a pause, and NGAP might never run.
+                lost.push(*client_id);
             }
             self.unread.insert(*client_id);
         }
-        for client_id in failed {
+        for client_id in lost {
             self.on_link_lost(client_id);
         }
     }
@@ -1105,6 +1124,50 @@ mod tests {
         })
     }
 
+    /// The ABORT, cause "Out of Resource", that answers `packet` of the gNB with this tag.
+    fn abort_for(packet: &[u8], gnb_tag: [u8; 4]) -> Vec<u8> {
+        let mut abort = [&packet[2..4], &packet[0..2], &gnb_tag[..], &[0; 4]].concat();
+        abort.extend_from_slice(&[6, 0, 0, 8, 0, 4, 0, 4]);
+        let crc = crc32c(&abort);
+        abort[8..12].copy_from_slice(&crc.to_le_bytes());
+        abort
+    }
+
+    /// Carry packets between a gNB and `amf`, and send the gNB an ABORT when told to.
+    async fn relay_that_aborts_on_request(amf: SocketAddr) -> (SocketAddr, mpsc::Sender<()>) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind the relay");
+        let bound = socket.local_addr().expect("address");
+        let (tx, mut abort_now) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            let mut gnb = None;
+            let mut gnb_tag = [0u8; 4];
+            let mut from_gnb = Vec::new();
+            loop {
+                tokio::select! {
+                    received = socket.recv_from(&mut buf) => {
+                        let Ok((n, from)) = received else { continue };
+                        if from == amf {
+                            gnb_tag.copy_from_slice(&buf[4..8]);
+                            let _ = socket.send_to(&buf[..n], gnb.expect("a gNB")).await;
+                        } else {
+                            gnb = Some(from);
+                            from_gnb = buf[..n].to_vec();
+                            let _ = socket.send_to(&buf[..n], amf).await;
+                        }
+                    }
+                    Some(()) = abort_now.recv() => {
+                        let abort = abort_for(&from_gnb, gnb_tag);
+                        let _ = socket.send_to(&abort, gnb.expect("a gNB")).await;
+                    }
+                }
+            }
+        });
+        (bound, tx)
+    }
+
     /// Carry packets between a gNB and `amf`, but answer the gNB's first DATA with an ABORT,
     /// cause "Out of Resource" (RFC 9260 §3.3.10.4), and drop that DATA.
     async fn relay_that_aborts_once(amf: SocketAddr) -> SocketAddr {
@@ -1129,10 +1192,7 @@ mod tests {
                     continue;
                 }
                 aborted = true;
-                let mut abort = [&buf[2..4], &buf[0..2], &gnb_tag[..], &[0; 4]].concat();
-                abort.extend_from_slice(&[6, 0, 0, 8, 0, 4, 0, 4]);
-                let crc = crc32c(&abort);
-                abort[8..12].copy_from_slice(&crc.to_le_bytes());
+                let abort = abort_for(&buf, gnb_tag);
                 let _ = socket.send_to(&abort, from).await;
             }
         });
@@ -1472,7 +1532,7 @@ mod tests {
     }
 
     /// An AMF stand-in that sends each payload it is given on stream 0 of its association, and
-    /// counts the messages it receives.
+    /// counts the messages it receives. An empty payload has it shut the association down.
     async fn amf_that_sends() -> (
         SocketAddr,
         mpsc::UnboundedSender<Vec<u8>>,
@@ -1499,6 +1559,10 @@ mod tests {
                 }
                 if server.num_associations() > 0 {
                     while let Ok(payload) = payloads.try_recv() {
+                        if payload.is_empty() {
+                            server.shutdown_association(1).await.expect("shutdown");
+                            continue;
+                        }
                         server.send(1, 0, &payload).await.expect("send");
                     }
                 }
@@ -1694,6 +1758,127 @@ mod tests {
             task.read_messages();
             assert_eq!(next_pdu(&mut ngap_rx).await, n.to_be_bytes());
         }
+    }
+
+    /// The association ends, by a shutdown or an ABORT, while the NGAP task takes nothing and
+    /// the outbox is full. The loop then waits instead of turning on the ended association, and
+    /// NGAP gets every message that arrived, then the end.
+    #[tokio::test]
+    async fn an_association_that_ends_while_ngap_is_full_does_not_keep_the_task_busy() {
+        for abort in [false, true] {
+            let (amf, to_gnb, _, _amf_task) = amf_that_sends().await;
+            let (relay, abort_now) = relay_that_aborts_on_request(amf).await;
+            let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(test_config(), 1);
+            let mut task = SctpTask::new(base);
+            task.handle_connection_request(
+                0,
+                "127.0.0.1".into(),
+                0,
+                relay.ip().to_string(),
+                relay.port(),
+                nextgsim_sctp::NGAP_PPID,
+            )
+            .await;
+            let outcome = task.connect_rx.recv().await.expect("connected");
+            task.on_connect_outcome(outcome).await;
+            let sent = u16::try_from(OUTBOX_LIMIT).unwrap() + 10;
+            for n in 0..sent {
+                to_gnb.send(n.to_be_bytes().to_vec()).unwrap();
+            }
+            // The turns of `run`, without the branch that hands messages to NGAP.
+            async fn turns(task: &mut SctpTask, time: Duration) -> u32 {
+                let until = tokio::time::Instant::now() + time;
+                let mut turns = 0;
+                loop {
+                    task.read_messages();
+                    let ready = SctpTask::any_ready(&task.connections);
+                    if tokio::time::timeout_at(until, ready).await.is_err()
+                        || tokio::time::Instant::now() >= until
+                    {
+                        return turns;
+                    }
+                    task.service_connections().await;
+                    turns += 1;
+                    tokio::task::yield_now().await;
+                }
+            }
+            turns(&mut task, Duration::from_millis(500)).await;
+            assert_eq!(task.to_ngap.len(), OUTBOX_LIMIT, "the outbox is full");
+            assert_eq!(task.connections.len(), 1);
+
+            if abort {
+                abort_now.send(()).await.unwrap();
+            } else {
+                to_gnb.send(Vec::new()).unwrap();
+            }
+            turns(&mut task, Duration::from_millis(500)).await;
+            assert!(task.connections.is_empty(), "the end is seen");
+            let busy = turns(&mut task, Duration::from_millis(200)).await;
+            assert_eq!(busy, 0, "turns with nothing to do (abort: {abort})");
+
+            assert!(matches!(
+                next_association_event(&mut ngap_rx).await,
+                NgapMessage::SctpAssociationUp { .. }
+            ));
+            for n in 0..sent {
+                tokio::time::timeout(Duration::from_secs(10), task.to_ngap.deliver_next())
+                    .await
+                    .expect("the next message");
+                assert_eq!(next_pdu(&mut ngap_rx).await, n.to_be_bytes(), "{abort}");
+            }
+            task.to_ngap.deliver_next().await;
+            assert!(matches!(
+                next_association_event(&mut ngap_rx).await,
+                NgapMessage::SctpAssociationDown { client_id: 0 }
+            ));
+            assert!(task.to_ngap.is_empty());
+        }
+    }
+
+    /// The same end with the task's own loop, on a runtime with one thread: the NGAP side gets
+    /// its turn. A loop that turns without a pause never gives the thread back, so no timeout
+    /// of the runtime would fire; the limit is on another thread.
+    #[test]
+    fn ngap_runs_after_the_association_ended_with_a_full_outbox() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let (amf, to_gnb, _, _amf_task) = amf_that_sends().await;
+                let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, sctp_rx) =
+                    GnbTaskBase::new(test_config(), 1);
+                let to_sctp = base.sctp_tx.clone();
+                let mut task = SctpTask::new(base);
+                tokio::spawn(async move { task.run(sctp_rx).await });
+                to_sctp.send(connect_to(0, amf)).await.unwrap();
+                let sent = u16::try_from(OUTBOX_LIMIT).unwrap() + 10;
+                for n in 0..sent {
+                    to_gnb.send(n.to_be_bytes().to_vec()).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                to_gnb.send(Vec::new()).unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(matches!(
+                    next_association_event(&mut ngap_rx).await,
+                    NgapMessage::SctpAssociationUp { .. }
+                ));
+                for n in 0..sent {
+                    assert_eq!(next_pdu(&mut ngap_rx).await, n.to_be_bytes());
+                }
+                assert!(matches!(
+                    next_association_event(&mut ngap_rx).await,
+                    NgapMessage::SctpAssociationDown { client_id: 0 }
+                ));
+            });
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the NGAP side ran to the end");
     }
 
     /// #914: an AMF that falls silent while the gNB has nothing to send is lost, after the time
