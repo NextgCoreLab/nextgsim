@@ -1275,7 +1275,8 @@ impl MmOrchestrator {
                 path.display()
             ),
             Err(e) => warn!(
-                "stored 5GMM state at {} not usable ({e}); registering with SUCI",
+                "stored 5GMM state at {} not usable ({e}); registering with SUCI, and the \
+                 accepted SQN starts at 0",
                 path.display()
             ),
         }
