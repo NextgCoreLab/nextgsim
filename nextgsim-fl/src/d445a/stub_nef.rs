@@ -168,7 +168,9 @@ fn route(
             }
         }
         ("POST", "/3gpp-monitoring-event/v1/fl-af/subscriptions") => {
-            if v["monitoringType"] != "LOSS_OF_CONNECTIVITY" {
+            // TS 29.122 Table 5.3.2.1.2-1 NOTE 2: one of the two limits is mandatory.
+            let ends = v["maximumNumberOfReports"].is_u64() || v["monitorExpireTime"].is_string();
+            if v["monitoringType"] != "LOSS_OF_CONNECTIVITY" || !ends {
                 return (StatusCode::BAD_REQUEST, None, None);
             }
             let mut s = subs.lock().unwrap();
