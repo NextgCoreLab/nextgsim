@@ -4454,6 +4454,9 @@ impl MmOrchestrator {
                 // EAP-AKA' primary auth (TS 24.501 5.4.1.2, TS 33.501 6.1.3.1):
                 // RAND/AUTN are carried inside the EAP-Request/AKA'-Challenge.
                 if let Some(ref eap_ie) = req.eap_message {
+                    if self.ng_ksi_in_use(req.ng_ksi) {
+                        return self.send_authentication_failure(MmCause::NgKsiAlreadyInUse, None);
+                    }
                     return self.handle_eap_aka_prime_challenge(&eap_ie.data, req.ng_ksi, abba);
                 }
                 warn!("Authentication Request without RAND/AUTN and without EAP message: ignored");
@@ -4472,6 +4475,9 @@ impl MmOrchestrator {
                 );
                 return self.send_authentication_response(res_star);
             }
+        }
+        if self.ng_ksi_in_use(req.ng_ksi) {
+            return self.send_authentication_failure(MmCause::NgKsiAlreadyInUse, None);
         }
         if autn.len() != 16 {
             warn!("AUTN has invalid length {} (expected 16)", autn.len());
@@ -4551,6 +4557,21 @@ impl MmOrchestrator {
             abba, req.ng_ksi.ksi
         );
         self.send_authentication_response(res_star)
+    }
+
+    /// Whether the ngKSI of an AUTHENTICATION REQUEST names the context in use, which
+    /// the ME checks before the USIM gets the challenge (TS 24.501 §5.4.1.2.4.5 a),
+    /// §5.4.1.3.6 c)). A context that no SECURITY MODE COMMAND has taken into use
+    /// does not count: a new authentication replaces it (§4.4.2.1.1).
+    fn ng_ksi_in_use(&self, ng_ksi: NasKeySetIdentifier) -> bool {
+        let in_use = self.sec.is_active() && self.sec.nas_ksi() == ng_ksi;
+        if in_use {
+            warn!(
+                "Authentication Request with ngKSI {}, which is already in use",
+                ng_ksi.ksi
+            );
+        }
+        in_use
     }
 
     /// Send an AUTHENTICATION RESPONSE with RES*.
@@ -11890,6 +11911,62 @@ mod tests {
         orch.res_star_rand = Some([0xEE; 16]);
         let outs = orch.handle_downlink(&request);
         assert_eq!(failure_cause(&outs), MmCause::SynchFailure);
+    }
+
+    /// TS 24.501 §5.4.1.3.6 c), §5.4.1.2.4.5 a): a challenge with the ngKSI in use
+    /// is answered with #71 under T3520, and the UE keeps its context and its SQN.
+    /// The same challenge with a free ngKSI is accepted then (#851).
+    #[test]
+    fn a_challenge_with_the_ngksi_in_use_is_refused_851() {
+        for eap in [false, true] {
+            let mut orch = registered_ue_in(CmState::Connected);
+            let old = orch.security_context().clone();
+            let sqn_ms = orch.sqn_ms;
+            let request = |orch: &MmOrchestrator, ksi: u8| {
+                if eap {
+                    eap_auth_request_665(orch, ksi, &REAUTH_ABBA_637, REAUTH_SQN_637)
+                } else {
+                    auth_request_637(ksi, &REAUTH_ABBA_637, REAUTH_SQN_637, [0x80, 0x00], false)
+                }
+            };
+
+            let refused = request(&orch, 0);
+            let outs = orch.handle_downlink(&protected_with_637(&old, &refused, 2));
+            let (_, plain) = opened_637(&old, first_sent_pdu(&outs));
+            assert_eq!(plain[2], u8::from(MmMessageType::AuthenticationFailure));
+            let failure = AuthenticationFailure::decode(&mut &plain[3..]).unwrap();
+            assert_eq!(failure.mm_cause.value, MmCause::NgKsiAlreadyInUse, "{eap}");
+            assert!(orch.timers().t3520.is_running(), "{eap}");
+            assert!(orch.partial_native.is_none(), "{eap}");
+            assert_eq!(orch.sqn_ms, sqn_ms, "{eap}");
+            assert_old_context_in_use_637(&orch, &old, "after #71");
+
+            let accepted = request(&orch, 1);
+            orch.handle_downlink(&protected_with_637(&old, &accepted, 3));
+            assert!(!orch.timers().t3520.is_running(), "{eap}");
+            let partial = orch.partial_native.as_ref().expect("a new context");
+            assert_eq!(partial.ng_ksi(), 1, "{eap}");
+            assert_eq!(orch.sqn_ms, REAUTH_SQN_637, "{eap}");
+        }
+    }
+
+    /// Only the context in use holds its ngKSI: that of a context which no SECURITY
+    /// MODE COMMAND has taken into use is free, and so is the same number of a
+    /// mapped context (#851).
+    #[test]
+    fn an_ngksi_of_no_context_in_use_is_free_851() {
+        let ksi = |tsc, ksi| NasKeySetIdentifier::new(tsc, ksi);
+        let mut orch = new_orch();
+        assert!(!orch.ng_ksi_in_use(ksi(SecurityContextType::Native, 0)));
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]));
+        assert!(!orch.ng_ksi_in_use(ksi(SecurityContextType::Native, 0)));
+
+        let (orch, _, _) = reauthenticated_637();
+        assert!(orch.partial_native.is_some());
+        assert!(orch.ng_ksi_in_use(ksi(SecurityContextType::Native, 0)));
+        assert!(!orch.ng_ksi_in_use(ksi(SecurityContextType::Native, 1)));
+        assert!(!orch.ng_ksi_in_use(ksi(SecurityContextType::Mapped, 0)));
     }
 
     /// The RAND and RES* go with T3516, a SECURITY MODE COMMAND, 5GMM-IDLE and a
