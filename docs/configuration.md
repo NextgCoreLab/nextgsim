@@ -294,9 +294,9 @@ nextgcore. Each is inert unless set.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `redcap` | bool | false | **RedCap** (Rel-17). The UE signals reduced capability in the Registration Request; the AMF caps UE-AMBR and the SMF reduces session-AMBR (nextgcore knobs `REDCAP_SESS_AMBR_DL_BPS` / `REDCAP_SESS_AMBR_UL_BPS`) |
+| `redcap` | bool | false | **RedCap** (Rel-17). The UE sets up its connection as a RedCap UE and declares it in its capabilities, and the gNB tells the AMF with the NGAP RedCap Indication; the AMF caps UE-AMBR and the SMF reduces session-AMBR (nextgcore knobs `REDCAP_SESS_AMBR_DL_BPS` / `REDCAP_SESS_AMBR_UL_BPS`) |
 | `redcap_r18` | object | none | Rel-18 RedCap extensions |
-| `snpn_config` | object | none | **SNPN** (TS 23.501 §5.30). The UE includes the NID in the Registration Request and only selects a cell broadcasting a matching NID |
+| `snpn_config` | object | none | **SNPN** (TS 23.501 §5.30). The UE only selects a cell broadcasting a matching NID. The gNB names the SNPN to the AMF (NID in the NGAP User Location Information); the UE sends a NID only with a 5G-GUTI that another SNPN assigned (TS 24.501 §8.2.6.36) |
 | `snpn_config.nid` | string | - | Network Identifier (required inside the block), for example `"7AB01234567"`. The AMF accepts it only if it is in `AMF_SNPN_ALLOWED_NIDS` (or that variable is unset), otherwise rejects with 5GMM cause #75 |
 | `snpn_config.cag_ids` | list of u32 | `[]` | Closed Access Group IDs |
 | `snpn_config.onboarding_enabled` | bool | false | Request SNPN onboarding |
@@ -305,7 +305,8 @@ nextgcore. Each is inert unless set.
 | `mint_config.secondary_supis` | list of string | `[]` | Secondary SUPIs; each must be provisioned in the core |
 | `mint_config.active_subscription` | u8 | 0 | The subscription an instance is; set by the UE per instance, leave 0 |
 | `mint_config.simultaneous_registration` | bool | false | Run the secondary subscriptions' instances alongside the primary; without it only the primary registers |
-| `mint_config.disaster_roaming` | bool | false | Set the disaster-roaming indication on secondary registrations |
+| `mint_config.disaster_roaming` | bool | false | The secondary subscriptions register for disaster roaming services: 5GS registration type "disaster roaming initial registration" (TS 24.501 §5.5.1.2.1) |
+| `mint_config.disaster_plmn` | `{mcc, mnc, long_mnc}` | none | The PLMN with disaster condition that the UE has determined. It goes into the Registration Request, except when it is the home PLMN and the UE sends its SUCI, or when the UE sends a 5G-GUTI of it (TS 24.501 §5.5.1.2.2) |
 | `mint_config.dnn_subscription_map` | list of `{dnn, subscription_index}` | `[]` | Which subscription's instance establishes a DNN's PDU session |
 | `uav_config` | object | none | **UAV** (TS 23.256). Registers an aerial UE and periodically sends a tracking report the AMF checks against its geofence |
 | `uav_config.is_aerial_ue` | bool | false | Register as an aerial UE |

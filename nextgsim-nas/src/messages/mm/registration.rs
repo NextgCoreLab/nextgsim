@@ -15,10 +15,6 @@ use crate::ies::ie1::{
     Ie5gsRegistrationType, IeMicoIndication, InformationElement1, NssaiInclusionMode,
     PayloadContainerType,
 };
-use crate::ies::ie4::{
-    IeAiMlCapability, IeIsacParameter, IeNtnAccessBarring, IeNtnTimingAdvance,
-    IeSemanticCommParameter, IeSubThzBandParameter,
-};
 use crate::ies::service_level_aa::ServiceLevelAaContainer;
 use crate::security::NasKeySetIdentifier;
 
@@ -516,39 +512,19 @@ mod registration_request_iei {
     pub const UPDATE_TYPE: u8 = 0x53;
     /// NAS message container
     pub const NAS_MESSAGE_CONTAINER: u8 = 0x71;
-    /// AI/ML capability (6G extension)
-    pub const AI_ML_CAPABILITY: u8 = 0xA0;
-    /// ISAC parameter (6G extension)
-    pub const ISAC_PARAMETER: u8 = 0xA1;
-    /// Semantic communication parameter (6G extension)
-    pub const SEMANTIC_COMM_PARAMETER: u8 = 0xA2;
-    /// Sub-THz band parameter (6G extension)
-    pub const SUB_THZ_BAND_PARAMETER: u8 = 0xA3;
-    /// NTN timing advance (6G extension)
-    pub const NTN_TIMING_ADVANCE: u8 = 0xA4;
-    /// NTN access barring (6G extension)
-    pub const NTN_ACCESS_BARRING: u8 = 0xA5;
-    /// SNPN NID (Rel-17, TS 23.501 §5.30 / TS 24.501). UE-included Network
-    /// Identifier of the SNPN being accessed, carried as a TLV whose value is
-    /// the 44-bit packed NID of TS 23.003 §12.7 (6 octets: assignment-mode
-    /// nibble first, then the 10-digit NID value MSB-first, trailing nibble
-    /// spare). See [`encode_nid_44bit`] / [`decode_nid_44bit`].
-    pub const SNPN_NID: u8 = 0xA6;
-    /// MINT disaster-roaming indication (Rel-18, TS 23.761 §4.2 / TS 24.501).
-    /// Type-4 TLV; a single value octet whose bit 1 carries the
-    /// disaster-roaming registration indication so the AMF applies MINT /
-    /// minimization-of-service-interruption handling for this subscription.
-    pub const MINT_DISASTER_ROAMING: u8 = 0xA7;
+    /// N5GC indication (Table 8.2.6.1.1 IEI `A-`, type 1 TV, §9.11.3.72)
+    pub const N5GC_INDICATION: u8 = 0xA;
+    /// NID (Table 8.2.6.1.1, §8.2.6.36, TLV of 8 octets, §9.11.3.79)
+    pub const NID: u8 = 0x32;
+    /// UE determined PLMN with disaster condition (Table 8.2.6.1.1, §8.2.6.37,
+    /// TLV of 5 octets, PLMN identity of §9.11.3.85)
+    pub const DISASTER_PLMN: u8 = 0x16;
     /// Service-level-AA container (Rel-17/18, TS 24.501 §9.11.2.10 / §8.2.6).
     /// Type 6 (TLV-E) IE included when a UAS-capable UE registers for UAS
     /// services; carries the CAA-level UAV ID as the Service-level device ID
     /// parameter (§9.11.2.11, param IEI 0x10, UTF-8) so the AMF can grant and
-    /// geofence UAV flight authorization. (Replaces the prior bespoke 0xA8 TLV.)
+    /// geofence UAV flight authorization.
     pub const SERVICE_LEVEL_AA_CONTAINER: u8 = 0x72;
-    /// RedCap (Reduced Capability) indication (Rel-17, TS 38.101): TLV whose
-    /// single value octet carries bit 0 = reduced-capability device, so the AMF
-    /// can apply a reduced UE/session-AMBR.
-    pub const REDCAP_INDICATION: u8 = 0xA9;
 }
 
 /// Registration Request message (UE to network)
@@ -584,26 +560,16 @@ pub struct RegistrationRequest {
     pub mico_indication: Option<IeMicoIndication>,
     /// LADN indication (optional, Type 6, IEI 0x74)
     pub ladn_indication: Option<Vec<u8>>,
-    /// AI/ML capability (optional, Type 4, IEI 0xA0) - 6G extension
-    pub ai_ml_capability: Option<IeAiMlCapability>,
-    /// ISAC parameter (optional, Type 4, IEI 0xA1) - 6G extension
-    pub isac_parameter: Option<IeIsacParameter>,
-    /// Semantic communication parameter (optional, Type 4, IEI 0xA2) - 6G extension
-    pub semantic_comm_parameter: Option<IeSemanticCommParameter>,
-    /// Sub-THz band parameter (optional, Type 4, IEI 0xA3) - 6G extension
-    pub sub_thz_band_parameter: Option<IeSubThzBandParameter>,
-    /// NTN timing advance (optional, Type 4, IEI 0xA4) - 6G extension
-    pub ntn_timing_advance: Option<IeNtnTimingAdvance>,
-    /// NTN access barring (optional, Type 4, IEI 0xA5) - 6G extension
-    pub ntn_access_barring: Option<IeNtnAccessBarring>,
-    /// SNPN NID (optional, Type 4, IEI 0xA6) - Rel-17 (TS 23.501 §5.30).
-    /// Network Identifier of the SNPN the UE is requesting access to,
-    /// as an 11-hex-char string (44 bits per TS 23.003 §12.7).
-    pub snpn_nid: Option<String>,
-    /// MINT disaster-roaming indication (optional, Type 4, IEI 0xA7) - Rel-18
-    /// (TS 23.761 §4.2). Set when this registration is for a MINT secondary
-    /// subscription requesting disaster-roaming / service-continuity handling.
-    pub disaster_roaming: bool,
+    /// The UE is an N5GC device (optional, Type 1, IEI `A-`, §9.11.3.72)
+    pub n5gc_indication: bool,
+    /// NID (optional, Type 4, IEI 0x32): the SNPN that assigned the 5G-GUTI in
+    /// `mobile_identity`, when that is another SNPN than the one the UE registers
+    /// with (§8.2.6.36). It does not name the SNPN of this registration; the gNB
+    /// gives that one to the AMF (TS 38.413 §8.6.1.2). 11 hexadecimal digits.
+    pub nid: Option<String>,
+    /// UE determined PLMN with disaster condition (optional, Type 4, IEI 0x16,
+    /// §8.2.6.37), as the three octets of §9.11.3.85
+    pub disaster_plmn: Option<[u8; 3]>,
     /// UAV CAA-level ID (optional) — Rel-17/18 (TS 24.501 §9.11.2.10). When
     /// `Some`, the UE registers for UAS services; the value is the CAA-level
     /// UAV ID (may be empty when only the UAS-capability is signalled), carried
@@ -611,12 +577,6 @@ pub struct RegistrationRequest {
     /// Service-level-AA container (IEI 0x72). Drives the AMF's UAV
     /// flight-authorization (geofence) context.
     pub uav_indication: Option<String>,
-    /// RedCap (Reduced Capability) indication (optional, Type 4, IEI 0xA9) -
-    /// Rel-17 (TS 38.101). Set when the UE is a reduced-capability device so
-    /// the AMF can apply a reduced UE/session-AMBR. (The RRCSetupComplete AS
-    /// signalling is modelled separately; this NAS indication is what reaches
-    /// the core in the simulator's runtime registration path.)
-    pub redcap: bool,
     /// Payload container type (optional, Type 1 TV, IEI `8-`) — TS 24.501
     /// §8.2.6.17A. "This IE shall be included if the UE includes the Payload
     /// container IE", and in this version of the protocol its only value here is
@@ -739,13 +699,12 @@ fn racs_hex_digit(nibble: u8) -> char {
     char::from_digit(u32::from(nibble), 16).unwrap_or('?')
 }
 
-/// Encode an 11-hex-digit SNPN NID into the 44-bit packed form of TS 23.003
-/// §12.7: the assignment-mode nibble first, then the 10-digit NID value,
-/// MSB-first (high nibble of each octet carries the earlier digit). The result
-/// is 6 octets; the low nibble of the 6th octet is spare and set to 0. Returns
-/// `None` if `nid` is not exactly 11 hexadecimal digits.
-pub(crate) fn encode_nid_44bit(nid: &str) -> Option<[u8; 6]> {
-    let digits: Vec<u8> = nid
+/// The value of the NID IE (TS 24.501 §9.11.3.79, TS 24.502 §9.2.7): the 11
+/// hexadecimal digits of TS 23.003 §12.7.1, the assignment mode first, two in an
+/// octet with the earlier one in bits 1 to 4. The last four bits are spare. `None`
+/// if `nid` is not 11 hexadecimal digits.
+fn encode_nid(nid: &str) -> Option<[u8; 6]> {
+    let digits = nid
         .chars()
         .map(|c| c.to_digit(16).map(|d| d as u8))
         .collect::<Option<Vec<u8>>>()?;
@@ -753,27 +712,51 @@ pub(crate) fn encode_nid_44bit(nid: &str) -> Option<[u8; 6]> {
         return None;
     }
     let mut out = [0u8; 6];
-    for (i, slot) in out.iter_mut().take(5).enumerate() {
-        *slot = (digits[2 * i] << 4) | digits[2 * i + 1];
+    for (i, digit) in digits.iter().enumerate() {
+        out[i / 2] |= digit << (4 * (i % 2));
     }
-    out[5] = digits[10] << 4; // 11th nibble; low nibble spare (0)
     Some(out)
 }
 
-/// Decode the 44-bit packed SNPN NID (TS 23.003 §12.7) back to its canonical
-/// 11-uppercase-hex-digit string. Requires at least 6 octets; only the first
-/// 44 bits are significant (the trailing nibble is spare and ignored).
-pub(crate) fn decode_nid_44bit(octets: &[u8]) -> Option<String> {
-    if octets.len() < 6 {
+/// The NID in a value of [`encode_nid`], in upper-case digits. `None` if the value
+/// is too short for one.
+fn decode_nid(value: &[u8]) -> Option<String> {
+    let digits = value.get(..6)?.iter().flat_map(|o| [o & 0x0F, o >> 4]);
+    digits
+        .take(11)
+        .map(|d| char::from_digit(u32::from(d), 16).map(|c| c.to_ascii_uppercase()))
+        .collect()
+}
+
+/// Takes a type 4 IE (TLV) from `buf` and returns its value; `None` if the message
+/// ends before it does.
+fn take_tlv<B: Buf>(buf: &mut B) -> Option<Vec<u8>> {
+    if buf.remaining() < 2 {
         return None;
     }
-    let mut s = String::with_capacity(11);
-    for &b in &octets[..5] {
-        s.push(char::from_digit((b >> 4) as u32, 16)?.to_ascii_uppercase());
-        s.push(char::from_digit((b & 0x0F) as u32, 16)?.to_ascii_uppercase());
+    buf.advance(1);
+    let len = usize::from(buf.get_u8());
+    if buf.remaining() < len {
+        return None;
     }
-    s.push(char::from_digit((octets[5] >> 4) as u32, 16)?.to_ascii_uppercase());
-    Some(s)
+    let mut value = vec![0u8; len];
+    buf.copy_to_slice(&mut value);
+    Some(value)
+}
+
+/// Skips an IE that this decoder does not know (TS 24.007 §11.2.4): one octet if bit
+/// 8 of the IEI is 1, a length of two octets if bits 5 to 8 are 0111, else a length
+/// of one octet. A length past the end of the message skips the rest of it.
+fn skip_unknown_ie<B: Buf>(buf: &mut B) {
+    let iei = buf.get_u8();
+    let len = match iei >> 4 {
+        0x8..=0xF => 0,
+        0x7 if buf.remaining() >= 2 => usize::from(buf.get_u16()),
+        0x7 => buf.remaining(),
+        _ if buf.has_remaining() => usize::from(buf.get_u8()),
+        _ => 0,
+    };
+    buf.advance(len.min(buf.remaining()));
 }
 
 /// Encode the *contents* of a Service-level-AA container (TS 24.501 §9.11.2.10)
@@ -818,16 +801,10 @@ impl Default for RegistrationRequest {
             nas_message_container: None,
             mico_indication: None,
             ladn_indication: None,
-            ai_ml_capability: None,
-            isac_parameter: None,
-            semantic_comm_parameter: None,
-            sub_thz_band_parameter: None,
-            ntn_timing_advance: None,
-            ntn_access_barring: None,
-            snpn_nid: None,
-            disaster_roaming: false,
+            n5gc_indication: false,
+            nid: None,
+            disaster_plmn: None,
             uav_indication: None,
-            redcap: false,
             payload_container_type: None,
             payload_container: None,
             ue_radio_capability_id: None,
@@ -898,6 +875,10 @@ impl RegistrationRequest {
                 0x9 => {
                     // Network slicing indication
                     buf.advance(1);
+                    continue;
+                }
+                registration_request_iei::N5GC_INDICATION => {
+                    msg.n5gc_indication = buf.get_u8() & 0x01 == 0x01;
                     continue;
                 }
                 registration_request_iei::PAYLOAD_CONTAINER_TYPE => {
@@ -1064,75 +1045,13 @@ impl RegistrationRequest {
                     buf.copy_to_slice(&mut data);
                     msg.payload_container = Some(data);
                 }
-                // 6G extension IEs
-                registration_request_iei::AI_ML_CAPABILITY => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeAiMlCapability::decode(buf) {
-                        msg.ai_ml_capability = Some(ie);
-                    }
+                registration_request_iei::NID => {
+                    let Some(value) = take_tlv(buf) else { break };
+                    msg.nid = decode_nid(&value);
                 }
-                registration_request_iei::ISAC_PARAMETER => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeIsacParameter::decode(buf) {
-                        msg.isac_parameter = Some(ie);
-                    }
-                }
-                registration_request_iei::SEMANTIC_COMM_PARAMETER => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeSemanticCommParameter::decode(buf) {
-                        msg.semantic_comm_parameter = Some(ie);
-                    }
-                }
-                registration_request_iei::SUB_THZ_BAND_PARAMETER => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeSubThzBandParameter::decode(buf) {
-                        msg.sub_thz_band_parameter = Some(ie);
-                    }
-                }
-                registration_request_iei::NTN_TIMING_ADVANCE => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeNtnTimingAdvance::decode(buf) {
-                        msg.ntn_timing_advance = Some(ie);
-                    }
-                }
-                registration_request_iei::NTN_ACCESS_BARRING => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeNtnAccessBarring::decode(buf) {
-                        msg.ntn_access_barring = Some(ie);
-                    }
-                }
-                // SNPN NID (Rel-17, TS 23.501 §5.30): TLV carrying the 44-bit
-                // packed NID per TS 23.003 §12.7 (6 octets).
-                registration_request_iei::SNPN_NID => {
-                    buf.advance(1);
-                    if buf.remaining() == 0 {
-                        break;
-                    }
-                    let len = buf.get_u8() as usize;
-                    if buf.remaining() < len {
-                        break;
-                    }
-                    let mut data = vec![0u8; len];
-                    buf.copy_to_slice(&mut data);
-                    if let Some(nid) = decode_nid_44bit(&data) {
-                        msg.snpn_nid = Some(nid);
-                    }
-                }
-                // MINT disaster-roaming indication (Rel-18, TS 23.761): TLV
-                // with a single value octet; bit 1 is the indication flag.
-                registration_request_iei::MINT_DISASTER_ROAMING => {
-                    buf.advance(1);
-                    if buf.remaining() == 0 {
-                        break;
-                    }
-                    let len = buf.get_u8() as usize;
-                    if buf.remaining() < len || len < 1 {
-                        break;
-                    }
-                    msg.disaster_roaming = buf.get_u8() & 0x01 == 0x01;
-                    if len > 1 {
-                        buf.advance(len - 1);
-                    }
+                registration_request_iei::DISASTER_PLMN => {
+                    let Some(value) = take_tlv(buf) else { break };
+                    msg.disaster_plmn = value.try_into().ok();
                 }
                 // Service-level-AA container (Rel-17/18, TS 24.501 §9.11.2.10):
                 // type-6 (TLV-E, 2-octet length) container carrying the UAS
@@ -1150,34 +1069,7 @@ impl RegistrationRequest {
                     buf.copy_to_slice(&mut data);
                     msg.uav_indication = decode_service_level_aa_container(&data);
                 }
-                // RedCap indication (Rel-17, TS 38.101): TLV with a single
-                // value octet; bit 0 is the reduced-capability flag.
-                registration_request_iei::REDCAP_INDICATION => {
-                    buf.advance(1);
-                    if buf.remaining() == 0 {
-                        break;
-                    }
-                    let len = buf.get_u8() as usize;
-                    if buf.remaining() < len || len < 1 {
-                        break;
-                    }
-                    msg.redcap = buf.get_u8() & 0x01 == 0x01;
-                    if len > 1 {
-                        buf.advance(len - 1);
-                    }
-                }
-                _ => {
-                    // Skip unknown IEs
-                    buf.advance(1);
-                    // Try to determine length and skip
-                    if buf.remaining() > 0 {
-                        // Assume Type 4 format (1-byte length)
-                        let len = buf.get_u8() as usize;
-                        if buf.remaining() >= len {
-                            buf.advance(len);
-                        }
-                    }
-                }
+                _ => skip_unknown_ie(buf),
             }
         }
 
@@ -1307,49 +1199,21 @@ impl RegistrationRequest {
             }
         }
 
-        // 6G extension IEs
-        if let Some(ref ie) = self.ai_ml_capability {
-            buf.put_u8(registration_request_iei::AI_ML_CAPABILITY);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.isac_parameter {
-            buf.put_u8(registration_request_iei::ISAC_PARAMETER);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.semantic_comm_parameter {
-            buf.put_u8(registration_request_iei::SEMANTIC_COMM_PARAMETER);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.sub_thz_band_parameter {
-            buf.put_u8(registration_request_iei::SUB_THZ_BAND_PARAMETER);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.ntn_timing_advance {
-            buf.put_u8(registration_request_iei::NTN_TIMING_ADVANCE);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.ntn_access_barring {
-            buf.put_u8(registration_request_iei::NTN_ACCESS_BARRING);
-            ie.encode(buf);
+        if self.n5gc_indication {
+            buf.put_u8((registration_request_iei::N5GC_INDICATION << 4) | 0x01);
         }
 
-        // SNPN NID (Rel-17, TS 23.501 §5.30 / TS 24.501): TLV carrying the NID
-        // in the 44-bit packed form of TS 23.003 §12.7 (6 octets). A NID that
-        // is not 11 hex digits is invalid and simply omitted.
-        if let Some(ref nid) = self.snpn_nid {
-            if let Some(packed) = encode_nid_44bit(nid) {
-                buf.put_u8(registration_request_iei::SNPN_NID);
-                buf.put_u8(packed.len() as u8);
-                buf.put_slice(&packed);
-            }
+        // A NID that is not 11 hexadecimal digits is not one, and is left out.
+        if let Some(value) = self.nid.as_deref().and_then(encode_nid) {
+            buf.put_u8(registration_request_iei::NID);
+            buf.put_u8(value.len() as u8);
+            buf.put_slice(&value);
         }
 
-        // MINT disaster-roaming indication (Rel-18, TS 23.761 §4.2): TLV with
-        // a single value octet; bit 1 set means disaster-roaming requested.
-        if self.disaster_roaming {
-            buf.put_u8(registration_request_iei::MINT_DISASTER_ROAMING);
-            buf.put_u8(1);
-            buf.put_u8(0x01);
+        if let Some(ref plmn) = self.disaster_plmn {
+            buf.put_u8(registration_request_iei::DISASTER_PLMN);
+            buf.put_u8(plmn.len() as u8);
+            buf.put_slice(plmn);
         }
 
         // Service-level-AA container (Rel-17/18, TS 24.501 §9.11.2.10 / §8.2.6):
@@ -1361,14 +1225,6 @@ impl RegistrationRequest {
             buf.put_u8(registration_request_iei::SERVICE_LEVEL_AA_CONTAINER);
             buf.put_u16(contents.len() as u16);
             buf.put_slice(&contents);
-        }
-
-        // RedCap (Reduced Capability) indication (Rel-17, TS 38.101): TLV with
-        // a single value octet; bit 0 set means reduced-capability device.
-        if self.redcap {
-            buf.put_u8(registration_request_iei::REDCAP_INDICATION);
-            buf.put_u8(1);
-            buf.put_u8(0x01);
         }
     }
 
@@ -1435,18 +1291,6 @@ mod registration_accept_iei {
     pub const OPERATOR_DEFINED_ACCESS_CATEGORY_DEFINITIONS: u8 = 0x76;
     /// Negotiated DRX parameters
     pub const NEGOTIATED_DRX_PARAMETERS: u8 = 0x51;
-    /// AI/ML capability (6G extension)
-    pub const AI_ML_CAPABILITY: u8 = 0xA0;
-    /// ISAC parameter (6G extension)
-    pub const ISAC_PARAMETER: u8 = 0xA1;
-    /// Semantic communication parameter (6G extension)
-    pub const SEMANTIC_COMM_PARAMETER: u8 = 0xA2;
-    /// Sub-THz band parameter (6G extension)
-    pub const SUB_THZ_BAND_PARAMETER: u8 = 0xA3;
-    /// NTN timing advance (6G extension)
-    pub const NTN_TIMING_ADVANCE: u8 = 0xA4;
-    /// NTN access barring (6G extension)
-    pub const NTN_ACCESS_BARRING: u8 = 0xA5;
     /// UE radio capability ID (RACS, TS 24.501 Table 8.2.7.1.1, IEI 0x67, TLV,
     /// 9.11.3.68)
     pub const UE_RADIO_CAPABILITY_ID: u8 = 0x67;
@@ -1508,18 +1352,6 @@ pub struct RegistrationAccept {
     /// RACS, TS 24.501 §8.2.7.33 / §9.11.3.69: the 3-bit value (1 = delete the
     /// network-assigned IDs).
     pub ue_radio_capability_id_deletion: Option<u8>,
-    /// AI/ML capability (optional, Type 4, IEI 0xA0) - 6G extension
-    pub ai_ml_capability: Option<IeAiMlCapability>,
-    /// ISAC parameter (optional, Type 4, IEI 0xA1) - 6G extension
-    pub isac_parameter: Option<IeIsacParameter>,
-    /// Semantic communication parameter (optional, Type 4, IEI 0xA2) - 6G extension
-    pub semantic_comm_parameter: Option<IeSemanticCommParameter>,
-    /// Sub-THz band parameter (optional, Type 4, IEI 0xA3) - 6G extension
-    pub sub_thz_band_parameter: Option<IeSubThzBandParameter>,
-    /// NTN timing advance (optional, Type 4, IEI 0xA4) - 6G extension
-    pub ntn_timing_advance: Option<IeNtnTimingAdvance>,
-    /// NTN access barring (optional, Type 4, IEI 0xA5) - 6G extension
-    pub ntn_access_barring: Option<IeNtnAccessBarring>,
 }
 
 impl RegistrationAccept {
@@ -1786,53 +1618,7 @@ impl RegistrationAccept {
                     buf.copy_to_slice(&mut data);
                     msg.ladn_information = Some(data);
                 }
-                // 6G extension IEs
-                registration_accept_iei::AI_ML_CAPABILITY => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeAiMlCapability::decode(buf) {
-                        msg.ai_ml_capability = Some(ie);
-                    }
-                }
-                registration_accept_iei::ISAC_PARAMETER => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeIsacParameter::decode(buf) {
-                        msg.isac_parameter = Some(ie);
-                    }
-                }
-                registration_accept_iei::SEMANTIC_COMM_PARAMETER => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeSemanticCommParameter::decode(buf) {
-                        msg.semantic_comm_parameter = Some(ie);
-                    }
-                }
-                registration_accept_iei::SUB_THZ_BAND_PARAMETER => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeSubThzBandParameter::decode(buf) {
-                        msg.sub_thz_band_parameter = Some(ie);
-                    }
-                }
-                registration_accept_iei::NTN_TIMING_ADVANCE => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeNtnTimingAdvance::decode(buf) {
-                        msg.ntn_timing_advance = Some(ie);
-                    }
-                }
-                registration_accept_iei::NTN_ACCESS_BARRING => {
-                    buf.advance(1);
-                    if let Ok(ie) = IeNtnAccessBarring::decode(buf) {
-                        msg.ntn_access_barring = Some(ie);
-                    }
-                }
-                _ => {
-                    // Skip unknown IEs
-                    buf.advance(1);
-                    if buf.remaining() > 0 {
-                        let len = buf.get_u8() as usize;
-                        if buf.remaining() >= len {
-                            buf.advance(len);
-                        }
-                    }
-                }
+                _ => skip_unknown_ie(buf),
             }
         }
 
@@ -1967,32 +1753,6 @@ impl RegistrationAccept {
             buf.put_u8(
                 (registration_accept_iei::UE_RADIO_CAPABILITY_ID_DELETION << 4) | (value & 0x07),
             );
-        }
-
-        // 6G extension IEs
-        if let Some(ref ie) = self.ai_ml_capability {
-            buf.put_u8(registration_accept_iei::AI_ML_CAPABILITY);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.isac_parameter {
-            buf.put_u8(registration_accept_iei::ISAC_PARAMETER);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.semantic_comm_parameter {
-            buf.put_u8(registration_accept_iei::SEMANTIC_COMM_PARAMETER);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.sub_thz_band_parameter {
-            buf.put_u8(registration_accept_iei::SUB_THZ_BAND_PARAMETER);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.ntn_timing_advance {
-            buf.put_u8(registration_accept_iei::NTN_TIMING_ADVANCE);
-            ie.encode(buf);
-        }
-        if let Some(ref ie) = self.ntn_access_barring {
-            buf.put_u8(registration_accept_iei::NTN_ACCESS_BARRING);
-            ie.encode(buf);
         }
     }
 
@@ -2498,50 +2258,140 @@ mod tests {
         assert_eq!(decoded.ue_security_capability, Some(vec![0xE0, 0xE0]));
     }
 
-    #[test]
-    fn test_registration_request_snpn_nid_roundtrip() {
-        // SNPN (Rel-17, TS 23.501 §5.30): NID included in the Registration
-        // Request must survive an encode/decode roundtrip.
-        let reg_type = Ie5gsRegistrationType::new(
-            FollowOnRequest::NoPending,
-            RegistrationType::InitialRegistration,
-        );
-        let ng_ksi = NasKeySetIdentifier::no_key();
-        let mobile_id = Ie5gsMobileIdentity::new(MobileIdentityType::Suci, vec![0x01, 0x02, 0x03]);
+    /// REGISTRATION REQUEST octets up to the optional IEs: registration type 1, no
+    /// key, and a 5G-GUTI of 999-70.
+    const REQUEST_860: [u8; 17] = [
+        0x7E, 0x00, 0x41, 0x71, 0x00, 0x0B, 0xF2, 0x99, 0xF9, 0x07, 0x01, 0x00, 0x40, 0xDE, 0xAD,
+        0xBE, 0xEF,
+    ];
 
-        let mut msg = RegistrationRequest::new(reg_type, ng_ksi, mobile_id);
-        msg.ue_security_capability = Some(vec![0xE0, 0xE0]);
-        msg.snpn_nid = Some("7AB01234567".to_string());
-
-        let mut buf = Vec::new();
-        msg.encode(&mut buf);
-
-        // IEI 0xA6 + length 6 (the 44-bit packed NID per TS 23.003 §12.7).
-        assert!(buf.windows(2).any(|w| w[0] == 0xA6 && w[1] == 6));
-
-        let decoded = RegistrationRequest::decode(&mut buf[3..].as_ref()).unwrap();
-        assert_eq!(decoded.snpn_nid.as_deref(), Some("7AB01234567"));
+    fn request_860() -> RegistrationRequest {
+        RegistrationRequest::new(
+            Ie5gsRegistrationType::new(
+                FollowOnRequest::NoPending,
+                RegistrationType::InitialRegistration,
+            ),
+            NasKeySetIdentifier::no_key(),
+            Ie5gsMobileIdentity::new(MobileIdentityType::Guti, REQUEST_860[6..].to_vec()),
+        )
     }
 
+    /// #860: the NID, the disaster PLMN and the N5GC indication have the IEIs and
+    /// the octets of TS 24.501 table 8.2.6.1.1, TS 24.502 figure 9.2.7-2 and TS
+    /// 24.501 figure 9.11.3.85.1. The AMF of nextgcore has the same octets in its
+    /// tests.
     #[test]
-    fn test_nid_44bit_codec() {
-        // TS 23.003 §12.7: 11 hex digits pack MSB-first into 6 octets, the
-        // last nibble spare. Verify the exact wire bytes and round-trip.
-        let packed = encode_nid_44bit("7AB01234567").unwrap();
-        assert_eq!(packed, [0x7A, 0xB0, 0x12, 0x34, 0x56, 0x70]);
-        assert_eq!(decode_nid_44bit(&packed).as_deref(), Some("7AB01234567"));
+    fn the_nid_and_the_disaster_plmn_have_the_standard_octets_860() {
+        let nid = [0x32, 0x06, 0xA7, 0x0B, 0x21, 0x43, 0x65, 0x07];
+        let mut with_nid = request_860();
+        with_nid.nid = Some("7AB01234567".to_string());
 
-        for nid in ["7AB01234567", "0A000000000", "FFFFFFFFFFF", "00000000000"] {
-            let p = encode_nid_44bit(nid).unwrap();
-            assert_eq!(p.len(), 6);
-            assert_eq!(decode_nid_44bit(&p).as_deref(), Some(nid));
+        let mut two_digits = request_860();
+        two_digits.disaster_plmn = Some([0x99, 0xF9, 0x07]);
+
+        let mut three_digits = request_860();
+        three_digits.disaster_plmn = Some([0x13, 0x00, 0x14]);
+
+        let mut n5gc = request_860();
+        n5gc.n5gc_indication = true;
+
+        for (msg, ie) in [
+            (request_860(), &[][..]),
+            (with_nid, &nid[..]),
+            (two_digits, &[0x16, 0x03, 0x99, 0xF9, 0x07][..]),
+            (three_digits, &[0x16, 0x03, 0x13, 0x00, 0x14][..]),
+            (n5gc, &[0xA1][..]),
+        ] {
+            let wire = [&REQUEST_860[..], ie].concat();
+            let mut encoded = Vec::new();
+            msg.encode(&mut encoded);
+            assert_eq!(encoded, wire);
+            assert_eq!(RegistrationRequest::decode(&mut &wire[3..]).unwrap(), msg);
         }
+    }
 
-        // Non-conformant inputs are rejected (strict).
-        assert!(encode_nid_44bit("SHORT").is_none());
-        assert!(encode_nid_44bit("ZZZZZZZZZZ1").is_none());
-        assert!(encode_nid_44bit("7AB012345678").is_none()); // 12 digits
-        assert!(decode_nid_44bit(&[0x00; 5]).is_none()); // too short
+    /// #860: an octet `A-` is the one-octet N5GC indication, so the IE after it is
+    /// read. The private 0xA6 took it for the start of a TLV.
+    #[test]
+    fn an_n5gc_indication_does_not_hide_the_next_ie_860() {
+        for (octet, n5gc) in [(0xA0, false), (0xA1, true), (0xA6, false), (0xA7, true)] {
+            let wire = [&REQUEST_860[..], &[octet, 0x2E, 0x02, 0xE0, 0xE0]].concat();
+            let msg = RegistrationRequest::decode(&mut &wire[3..]).unwrap();
+            assert_eq!(msg.n5gc_indication, n5gc, "{octet:02X}");
+            assert_eq!(
+                msg.ue_security_capability,
+                Some(vec![0xE0, 0xE0]),
+                "{octet:02X}"
+            );
+            assert_eq!((msg.nid, msg.disaster_plmn), (None, None), "{octet:02X}");
+        }
+    }
+
+    /// #860: a NID or a disaster PLMN of a wrong length, or cut off, is not taken.
+    #[test]
+    fn a_malformed_nid_or_disaster_plmn_is_not_taken_860() {
+        for ie in [
+            &[0x32][..],
+            &[0x32, 0x06][..],
+            &[0x32, 0x06, 0xA7, 0x0B, 0x21, 0x43, 0x65][..],
+            &[0x32, 0x05, 0xA7, 0x0B, 0x21, 0x43, 0x65][..],
+            &[0x16, 0x03, 0x99, 0xF9][..],
+            &[0x16, 0x02, 0x99, 0xF9][..],
+            &[0x16, 0x04, 0x99, 0xF9, 0x07, 0x00][..],
+        ] {
+            let wire = [&REQUEST_860[..], ie].concat();
+            let msg = RegistrationRequest::decode(&mut &wire[3..]).unwrap();
+            assert_eq!((msg.nid, msg.disaster_plmn), (None, None), "{ie:02X?}");
+        }
+    }
+
+    /// An unknown IE is skipped by the form that its IEI says (TS 24.007 §11.2.4).
+    #[test]
+    fn an_unknown_ie_is_skipped_by_its_form_860() {
+        for unknown in [
+            &[0xD5][..],
+            &[0x3E, 0x02, 0x2E, 0x01][..],
+            &[0x7F, 0x00, 0x03, 0x2E, 0x01, 0x02][..],
+        ] {
+            let wire = [&REQUEST_860[..], unknown, &[0x2E, 0x02, 0xE0, 0xE0]].concat();
+            let msg = RegistrationRequest::decode(&mut &wire[3..]).unwrap();
+            assert_eq!(
+                msg.ue_security_capability,
+                Some(vec![0xE0, 0xE0]),
+                "{unknown:02X?}"
+            );
+        }
+        for cut in [
+            &[0x3E][..],
+            &[0x7F][..],
+            &[0x7F, 0x00][..],
+            &[0x3E, 0x09, 0x01][..],
+        ] {
+            let wire = [&REQUEST_860[..], cut].concat();
+            assert_eq!(
+                RegistrationRequest::decode(&mut &wire[3..]).unwrap(),
+                request_860(),
+                "{cut:02X?}"
+            );
+        }
+    }
+
+    /// TS 24.502 §9.2.7: the coding of the NID, and what is not one.
+    #[test]
+    fn the_nid_value_is_coded_low_nibble_first_860() {
+        for (nid, value) in [
+            ("7AB01234567", [0xA7, 0x0B, 0x21, 0x43, 0x65, 0x07]),
+            ("00000000001", [0x00, 0x00, 0x00, 0x00, 0x00, 0x01]),
+            ("FFFFFFFFFFF", [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]),
+        ] {
+            assert_eq!(encode_nid(nid), Some(value));
+            assert_eq!(encode_nid(&nid.to_lowercase()), Some(value));
+            assert_eq!(decode_nid(&value).as_deref(), Some(nid));
+        }
+        for wrong in ["", "SHORT", "ZZZZZZZZZZ1", "7AB012345678"] {
+            assert_eq!(encode_nid(wrong), None, "{wrong}");
+        }
+        assert_eq!(decode_nid(&[0; 5]), None);
     }
 
     #[test]
@@ -2595,40 +2445,6 @@ mod tests {
             decode_service_level_aa_container(&mixed).as_deref(),
             Some("ABC")
         );
-    }
-
-    #[test]
-    fn test_registration_request_mint_disaster_roaming_roundtrip() {
-        // MINT (Rel-18, TS 23.761 §4.2): the disaster-roaming indication on a
-        // secondary subscription's Registration Request must survive a
-        // roundtrip and only be emitted when set.
-        let reg_type = Ie5gsRegistrationType::new(
-            FollowOnRequest::NoPending,
-            RegistrationType::InitialRegistration,
-        );
-        let ng_ksi = NasKeySetIdentifier::no_key();
-        let mobile_id = Ie5gsMobileIdentity::new(MobileIdentityType::Suci, vec![0x01, 0x02, 0x03]);
-
-        // Not set: IEI 0xA7 must be absent.
-        let mut msg = RegistrationRequest::new(reg_type, ng_ksi, mobile_id.clone());
-        msg.ue_security_capability = Some(vec![0xE0, 0xE0]);
-        let mut buf = Vec::new();
-        msg.encode(&mut buf);
-        assert!(!buf.contains(&0xA7));
-        let decoded = RegistrationRequest::decode(&mut buf[3..].as_ref()).unwrap();
-        assert!(!decoded.disaster_roaming);
-
-        // Set: IEI 0xA7, length 1, value 0x01 must appear and decode true.
-        let mut msg = RegistrationRequest::new(reg_type, ng_ksi, mobile_id);
-        msg.ue_security_capability = Some(vec![0xE0, 0xE0]);
-        msg.disaster_roaming = true;
-        let mut buf = Vec::new();
-        msg.encode(&mut buf);
-        assert!(buf
-            .windows(3)
-            .any(|w| w[0] == 0xA7 && w[1] == 1 && w[2] == 0x01));
-        let decoded = RegistrationRequest::decode(&mut buf[3..].as_ref()).unwrap();
-        assert!(decoded.disaster_roaming);
     }
 
     #[test]

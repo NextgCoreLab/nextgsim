@@ -1,7 +1,7 @@
 # Rel-17/18 feature test — MINT / disaster-roaming, Rel-18 (TS 23.761).
 # Baseline 999-70 UE holding a secondary SUPI 999700000000002 (seeded in Mongo).
 # After the primary registers, the UE initiates a simultaneous registration for
-# the secondary SUPI with the disaster-roaming indication (IEI 0xA7), and the
+# the secondary SUPI as a disaster roaming initial registration (type 7), and the
 # enterprise DNN session is established under the secondary subscription.
 # Exercises:
 #   UE  : "MINT task spawned", "MINT enabled:",

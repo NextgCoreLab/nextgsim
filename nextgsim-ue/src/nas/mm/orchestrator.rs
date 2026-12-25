@@ -409,25 +409,24 @@ pub struct MmUeIdentity {
     pub requested_nssai: Option<Vec<u8>>,
     /// Home PLMN encoded as BCD (3 octets, TS 24.501 Section 9.11.3.4)
     pub plmn_bcd: [u8; 3],
-    /// SNPN NID (Rel-17, TS 23.501 §5.30) when the UE is configured to access
-    /// a Standalone Non-Public Network; included in the Registration Request.
+    /// NID of the SNPN that the UE accesses (TS 23.501 §5.30), in upper case as the
+    /// serving network name has it (TS 24.501 §9.12.1); `None` for a PLMN. The gNB
+    /// names it to the AMF.
     pub snpn_nid: Option<String>,
     /// The UE is configured for high priority access in the selected PLMN
     /// (`UeConfig::high_priority_access`; TS 24.501 §5.6.1.7 c) 4)).
     pub high_priority_access: bool,
-    /// MINT disaster-roaming indication (Rel-18, TS 23.761 §4.2). Set on the
-    /// identity of a MINT secondary subscription so its Registration Request
-    /// carries the disaster-roaming indication. Independent of the SNPN field.
+    /// The UE registers for disaster roaming services (`MintConfig::disaster_roaming`,
+    /// a secondary subscription only)
     pub disaster_roaming: bool,
+    /// The PLMN with disaster condition that the UE has determined, as in TS 24.501
+    /// §9.11.3.85 (`MintConfig::disaster_plmn`)
+    pub disaster_plmn: Option<[u8; 3]>,
     /// UAV indication (Rel-18, TS 23.256). `Some(caa_id)` when the UE registers
     /// as an aerial UE; the Registration Request then advertises the aerial-UE
     /// flag plus the UAV CAA-level ID so the AMF creates the UAV flight
     /// authorization (geofence) context.
     pub uav_indication: Option<String>,
-    /// RedCap (Reduced Capability) indication (Rel-17, TS 38.101). Set from the
-    /// UE config so the Registration Request carries the reduced-capability NAS
-    /// indication and the AMF/SMF apply a reduced session-AMBR.
-    pub redcap: bool,
 }
 
 impl MmUeIdentity {
@@ -490,10 +489,6 @@ impl MmUeIdentity {
             ia_cap,
             requested_nssai,
             plmn_bcd: encode_plmn_bcd(mcc, mnc, config.hplmn.long_mnc),
-            // SNPN access (Rel-17, TS 23.501 §5.30): carry the configured NID
-            // so the Registration Request advertises the SNPN being accessed.
-            // In upper case, the form the serving network name needs (TS 24.501
-            // Table 9.12.1.1): the AMF builds its name from the NID sent here.
             snpn_nid: config
                 .snpn_config
                 .as_ref()
@@ -507,6 +502,11 @@ impl MmUeIdentity {
                     .mint_config
                     .as_ref()
                     .is_some_and(|m| m.disaster_roaming),
+            disaster_plmn: config
+                .mint_config
+                .as_ref()
+                .and_then(|m| m.disaster_plmn)
+                .map(|p| encode_plmn_bcd(p.mcc, p.mnc, p.long_mnc)),
             // UAV (Rel-18, TS 23.256): aerial UE registers with its CAA-level
             // ID so the AMF grants/tracks flight authorization. Inert (None)
             // unless the UE config enables the UAV feature.
@@ -515,9 +515,6 @@ impl MmUeIdentity {
                 .as_ref()
                 .filter(|u| u.is_aerial_ue)
                 .map(|u| u.uav_id.clone().unwrap_or_default()),
-            // RedCap (Rel-17, TS 38.101): carry the reduced-capability flag from
-            // config so the Registration Request signals it to the AMF.
-            redcap: config.redcap,
         }
     }
 }
@@ -933,6 +930,8 @@ pub struct MmOrchestrator {
     pending_reg_type: RegistrationType,
     registration_attempt_counter: u32,
     stored_guti: Option<Ie5gsMobileIdentity>,
+    /// The NID of the SNPN that assigned `stored_guti`; `None` if a PLMN did
+    guti_nid: Option<String>,
     /// The paging identity last handed to the AS
     /// ([`MmOrchestrator::take_paging_identity_update`]). Kept separately from
     /// `stored_guti` so a change can be detected by difference rather than by
@@ -1166,6 +1165,7 @@ impl MmOrchestrator {
             pending_reg_type: RegistrationType::InitialRegistration,
             registration_attempt_counter: 0,
             stored_guti: None,
+            guti_nid: None,
             signalled_paging_identity: None,
             signalled_registered_identity: None,
             registration_without_identity: false,
@@ -1468,12 +1468,22 @@ impl MmOrchestrator {
     /// pre-existing behaviour, not a regression.
     pub fn restore_stored_state(&mut self, snapshot: UeStateSnapshot) {
         self.usim_invalid_events = snapshot.usim_invalid_events.min(USIM_INVALID_EVENTS_MAX);
-        if let Some(guti) = snapshot.guti_ie() {
+        // §5.5.1.2.2 b) to d): a 5G-GUTI of a PLMN is for a PLMN, one of an SNPN for
+        // an SNPN. With another one the UE registers with its SUCI.
+        let usable = self.guti_is_usable(snapshot.guti.as_deref(), snapshot.guti_nid.as_deref());
+        if snapshot.guti.is_some() && !usable {
+            info!(
+                "the stored 5G-GUTI is of a network of another kind, or of an SNPN without a \
+                 globally unique identity: not used (TS 24.501 §5.5.1.2.2)"
+            );
+        }
+        if let Some(guti) = snapshot.guti_ie().filter(|_| usable) {
             info!(
                 "restored 5G-GUTI from non-volatile state: registration will be GUTI-first \
                  (TS 24.501 §5.5.1.2.2)"
             );
             self.stored_guti = Some(guti);
+            self.guti_nid.clone_from(&snapshot.guti_nid);
         }
         if let Some(tai_list) = snapshot.tai_list.clone() {
             self.current_tai = parse_first_tai(&tai_list);
@@ -1505,10 +1515,63 @@ impl MmOrchestrator {
         }
     }
 
+    /// Whether a 5G-GUTI may go to the network that the UE registers with (TS 24.501
+    /// §5.5.1.2.2 b) to d)). `guti_nid` names the SNPN that assigned it.
+    fn guti_is_usable(&self, guti: Option<&[u8]>, guti_nid: Option<&str>) -> bool {
+        match (self.identity.snpn_nid.as_deref(), guti_nid) {
+            (None, None) => true,
+            // Another SNPN must have a globally unique identity: a NID that is not
+            // self-assigned, which is assignment mode 1 (TS 23.003 §12.7.1).
+            (Some(_), Some(nid)) => {
+                !self.assigned_by_another_snpn(guti, guti_nid) || !nid.starts_with('1')
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the SNPN that assigned a 5G-GUTI is another one than the UE registers
+    /// with. An SNPN is a PLMN identity and a NID (TS 23.003 §12.7.1).
+    fn assigned_by_another_snpn(&self, guti: Option<&[u8]>, guti_nid: Option<&str>) -> bool {
+        guti_nid.is_some()
+            && (guti_nid != self.identity.snpn_nid.as_deref()
+                || guti.and_then(|g| g.get(1..4)) != Some(&self.selected_plmn_bcd()[..]))
+    }
+
+    /// The NID IE of a REGISTRATION REQUEST with `identity` (TS 24.501 §8.2.6.36).
+    fn registration_nid(&self, identity: &Ie5gsMobileIdentity) -> Option<String> {
+        self.guti_nid.clone().filter(|nid| {
+            identity.identity_type == MobileIdentityType::Guti
+                && self.assigned_by_another_snpn(Some(&identity.data), Some(nid))
+        })
+    }
+
+    /// Whether a registration of `reg_type` is for disaster roaming services. An SNPN
+    /// offers none (TS 24.501 §5.5.1.2.5, #80).
+    fn is_for_disaster_roaming(&self, reg_type: RegistrationType) -> bool {
+        self.identity.disaster_roaming
+            && self.identity.snpn_nid.is_none()
+            && reg_type == RegistrationType::InitialRegistration
+    }
+
+    /// The UE determined PLMN with disaster condition IE of a registration for
+    /// disaster roaming services with `identity` (TS 24.501 §5.5.1.2.2): left out if
+    /// `identity` already says which PLMN it is.
+    fn registration_disaster_plmn(&self, identity: &Ie5gsMobileIdentity) -> Option<[u8; 3]> {
+        self.identity.disaster_plmn.filter(|plmn| {
+            let named = match identity.identity_type {
+                MobileIdentityType::Guti => identity.data.get(1..4) == Some(&plmn[..]),
+                MobileIdentityType::Suci => *plmn == self.identity.plmn_bcd,
+                _ => false,
+            };
+            !named
+        })
+    }
+
     /// Capture the current Annex C.1 parameters.
     pub fn state_snapshot(&self) -> UeStateSnapshot {
         UeStateSnapshot {
             guti: self.stored_guti.as_ref().map(|g| g.data.clone()),
+            guti_nid: self.guti_nid.clone().filter(|_| self.stored_guti.is_some()),
             tai_list: self.tai_list.clone(),
             last_visited_tai: self.current_tai,
             update_status: self.state.update_status().into(),
@@ -1763,6 +1826,7 @@ impl MmOrchestrator {
                 guti.data.len()
             );
             self.stored_guti = Some(guti.clone());
+            self.guti_nid.clone_from(&self.identity.snpn_nid);
             persist = true;
         }
 
@@ -2848,7 +2912,11 @@ impl MmOrchestrator {
         // 23.003 §6.4).
         let mobile_identity = if no_usim {
             build_imeisv_identity(&self.identity.imei_sv)
-        } else if let Some(ref guti) = self.stored_guti {
+        } else if let Some(guti) = self
+            .stored_guti
+            .as_ref()
+            .filter(|g| self.guti_is_usable(Some(&g.data), self.guti_nid.as_deref()))
+        {
             guti.clone()
         } else if let Some(suci) = self.stored_suci_while_t3519_running() {
             Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci)
@@ -2901,11 +2969,21 @@ impl MmOrchestrator {
         } else {
             FollowOnRequest::NoPending
         };
-        let mut req = RegistrationRequest::new(
-            Ie5gsRegistrationType::new(follow_on, reg_type),
-            ng_ksi,
-            mobile_identity.clone(),
+        // §5.5.1.2.1: the type says that the registration is for disaster roaming.
+        let disaster = self.is_for_disaster_roaming(reg_type);
+        let registration_type = Ie5gsRegistrationType::new(
+            follow_on,
+            if disaster {
+                RegistrationType::DisasterRoamingInitialRegistration
+            } else {
+                reg_type
+            },
         );
+        let nid = self.registration_nid(&mobile_identity);
+        let disaster_plmn = disaster
+            .then(|| self.registration_disaster_plmn(&mobile_identity))
+            .flatten();
+        let mut req = RegistrationRequest::new(registration_type, ng_ksi, mobile_identity.clone());
         req.uplink_data_status = uplink_data_status;
         // TS 24.501 §5.5.1.3.2: a mobility or periodic update initiated in
         // 5GMM-IDLE "may include a PDU session status IE ... indicating which
@@ -2938,37 +3016,23 @@ impl MmOrchestrator {
             req.payload_container_type = Some(PayloadContainerType::UePolicyContainer);
             req.payload_container = Some(indication);
         }
-        // SNPN access (Rel-17, TS 23.501 §5.30): when configured, advertise the
-        // NID so the AMF can validate SNPN authorization (TS 24.501).
-        if let Some(ref nid) = self.identity.snpn_nid {
-            req.snpn_nid = Some(nid.clone());
-            info!("SNPN registration: including NID={nid}");
+        if let Some(ref selected) = self.identity.snpn_nid {
+            info!("SNPN registration: NID={selected}, named to the AMF by the gNB");
         }
-        // MINT disaster-roaming indication (Rel-18, TS 23.761 §4.2): a MINT
-        // secondary subscription advertises disaster-roaming so the AMF can
-        // apply minimization-of-service-interruption handling.
-        if self.identity.disaster_roaming {
-            req.disaster_roaming = true;
-            info!(
-                "MINT registration: including disaster-roaming indication (SUPI={})",
-                self.identity.supi
-            );
+        if let Some(ref nid) = nid {
+            info!("SNPN registration: the 5G-GUTI is of the SNPN with NID={nid}");
         }
+        req.nid.clone_from(&nid);
+        if disaster {
+            info!("MINT registration: including disaster-roaming indication");
+        }
+        req.disaster_plmn = disaster_plmn;
         // UAV indication (Rel-18, TS 23.256): an aerial UE advertises the
         // aerial-UE flag plus its CAA-level ID so the AMF creates the UAV
         // flight-authorization context for this registration.
         if let Some(ref caa_id) = self.identity.uav_indication {
             req.uav_indication = Some(caa_id.clone());
             info!("UAV registration: including aerial-UE indication (CAA-ID={caa_id})");
-        }
-        // RedCap (Rel-17, TS 38.101): a reduced-capability UE advertises the
-        // indication so the AMF caps UE-AMBR and the SMF reduces session-AMBR.
-        // (The RRCSetupComplete AS signalling is modelled in the lib RrcTask but
-        // the runtime binary's RRC path does not exercise it; this NAS
-        // indication is what actually reaches the core.)
-        if self.identity.redcap {
-            req.redcap = true;
-            info!("RedCap registration: including reduced-capability indication");
         }
         // RACS (Rel-16, TS 23.501 §5.4.4.1a / TS 24.501 §8.2.6): present the
         // network-assigned UE radio capability ID so the AMF can resolve the
@@ -3032,23 +3096,15 @@ impl MmOrchestrator {
         // and is ciphered as usual.
         let cleartext_request = |ksi: NasKeySetIdentifier| {
             let mut ct = RegistrationRequest::new(
-                // The registration type IE is cleartext; its follow-on bit is the
-                // full request's.
-                Ie5gsRegistrationType::new(follow_on, reg_type),
+                // The registration type IE is cleartext, its follow-on bit too.
+                registration_type,
                 ksi,
                 mobile_identity.clone(),
             );
             ct.ue_security_capability = Some(vec![self.identity.ea_cap, self.identity.ia_cap]);
-            if let Some(ref nid) = self.identity.snpn_nid {
-                ct.snpn_nid = Some(nid.clone());
-            }
-            // ue-05: "UE determined PLMN with disaster condition" is a permitted
-            // cleartext IE (TS 24.501 §4.4.6), so when MINT disaster roaming is
-            // active it stays in the unprotected initial request rather than
-            // being deferred to the Security Mode Complete container.
-            if self.identity.disaster_roaming {
-                ct.disaster_roaming = true;
-            }
+            // Cleartext IEs too (§4.4.6)
+            ct.nid.clone_from(&nid);
+            ct.disaster_plmn = disaster_plmn;
             ct
         };
         let initial_protected = self.sec.is_active() && self.state.is_idle() && !no_usim;
@@ -3324,6 +3380,7 @@ impl MmOrchestrator {
                 guti.data.len()
             );
             self.stored_guti = Some(guti);
+            self.guti_nid.clone_from(&self.identity.snpn_nid);
         }
         if needs_ack {
             let mut complete = Vec::new();
@@ -3506,12 +3563,15 @@ impl MmOrchestrator {
     /// 24.501 §9.12.1, §5.4.1.3.3; TS 33.501 §6.1.1.4.2), with the NID in SNPN
     /// access mode. 5G AKA and EAP-AKA' both use it.
     fn serving_network_name(&self) -> String {
+        serving_network_name(self.selected_plmn_bcd(), self.identity.snpn_nid.as_deref())
+    }
+
+    /// The PLMN of the cell, the home PLMN while there is none.
+    fn selected_plmn_bcd(&self) -> [u8; 3] {
         // The cell's TAI only: the TAI of the last registration may be of
         // another PLMN than the one now selected.
-        let plmn = self
-            .serving_tai
-            .map_or(self.identity.plmn_bcd, |tai| [tai[0], tai[1], tai[2]]);
-        serving_network_name(plmn, self.identity.snpn_nid.as_deref())
+        self.serving_tai
+            .map_or(self.identity.plmn_bcd, |tai| [tai[0], tai[1], tai[2]])
     }
 
     /// Reset the attempt counter of the procedure a reject ended.
@@ -8447,8 +8507,8 @@ mod tests {
             snpn_nid: None,
             high_priority_access: false,
             disaster_roaming: false,
+            disaster_plmn: None,
             uav_indication: None,
-            redcap: false,
         }
     }
 
@@ -9660,59 +9720,178 @@ mod tests {
         let outs = orch.start_registration(RegistrationType::InitialRegistration);
         let wire = first_sent_pdu(&outs).to_vec();
         let decoded = RegistrationRequest::decode(&mut &wire[3..]).unwrap();
-        assert!(decoded.disaster_roaming, "the indication is in its request");
-    }
-
-    #[test]
-    fn test_cleartext_registration_omits_disaster_ie_by_default() {
-        // ue-05 baseline: with disaster roaming inactive, the unprotected
-        // initial Registration Request carries no disaster-condition IE.
-        let mut orch = new_orch();
-        let outs = orch.start_registration(RegistrationType::InitialRegistration);
-        let wire = first_sent_pdu(&outs).to_vec();
-        // Not security-protected yet, so the wire is the raw cleartext request.
-        assert_eq!(wire[1], 0x00, "initial request must be plain (SHT 0)");
-        let decoded = RegistrationRequest::decode(&mut &wire[3..]).unwrap();
-        assert!(!decoded.disaster_roaming);
-        // MINT disaster-roaming IE (IEI 0xA7, TLV) must be absent.
-        assert!(
-            find_subseq(&wire, &[0xA7, 0x01, 0x01]).is_none(),
-            "no disaster-condition IE expected by default"
-        );
-    }
-
-    #[test]
-    fn test_cleartext_registration_includes_disaster_ie_when_active() {
-        // ue-05: when MINT disaster roaming is active the "UE determined PLMN
-        // with disaster condition" IE is a permitted cleartext IE (TS 24.501
-        // §4.4.6) and must appear in the unprotected initial request, which
-        // must remain decodable.
-        let mut id = test_identity();
-        id.disaster_roaming = true;
-        let mut orch = MmOrchestrator::new(id);
-        let outs = orch.start_registration(RegistrationType::InitialRegistration);
-        let wire = first_sent_pdu(&outs).to_vec();
-        assert_eq!(wire[1], 0x00, "initial request must be plain (SHT 0)");
-        let decoded = RegistrationRequest::decode(&mut &wire[3..]).unwrap();
-        assert!(
-            decoded.disaster_roaming,
-            "decoded request must carry the IE"
-        );
-        let ie_pos = find_subseq(&wire, &[0xA7, 0x01, 0x01])
-            .expect("disaster-condition IE must be present in the cleartext request");
-
-        // "Byte-identical to today" guarantee: the ONLY difference from the
-        // disaster-inactive cleartext request is the inserted 3-byte IE.
-        let mut baseline = new_orch();
-        let baseline_wire =
-            first_sent_pdu(&baseline.start_registration(RegistrationType::InitialRegistration))
-                .to_vec();
-        let mut without_ie = wire.clone();
-        without_ie.drain(ie_pos..ie_pos + 3);
         assert_eq!(
-            without_ie, baseline_wire,
-            "disaster IE must be the sole addition to the cleartext request"
+            decoded.registration_type.registration_type,
+            RegistrationType::DisasterRoamingInitialRegistration
         );
+    }
+
+    /// #860: the plain request of a UE with `identity`, decoded, and its octets.
+    fn plain_request_860(identity: MmUeIdentity) -> (RegistrationRequest, Vec<u8>) {
+        let mut orch = MmOrchestrator::new(identity);
+        let outs = orch.start_registration(RegistrationType::InitialRegistration);
+        let wire = first_sent_pdu(&outs).to_vec();
+        assert_eq!(wire[1], 0x00, "no security context: a plain request");
+        (RegistrationRequest::decode(&mut &wire[3..]).unwrap(), wire)
+    }
+
+    /// #860: a registration for disaster roaming services has its own 5GS
+    /// registration type, and names the PLMN with disaster condition if the SUCI
+    /// does not (TS 24.501 §5.5.1.2.1, §5.5.1.2.2). Both are cleartext (§4.4.6).
+    #[test]
+    fn a_disaster_roaming_request_has_its_type_and_the_plmn_860() {
+        let home = encode_plmn_bcd(999, 70, false);
+        let other = encode_plmn_bcd(1, 1, false);
+        for (disaster_roaming, disaster_plmn, reg_type, ie) in [
+            (false, None, 1, None),
+            (false, Some(other), 1, None),
+            (true, None, 7, None),
+            (true, Some(home), 7, None),
+            (true, Some(other), 7, Some(other)),
+        ] {
+            let (request, wire) = plain_request_860(MmUeIdentity {
+                disaster_roaming,
+                disaster_plmn,
+                ..test_identity()
+            });
+            let case = format!("{disaster_roaming} {disaster_plmn:02X?}");
+            assert_eq!(wire[3] & 0x07, reg_type, "{case}");
+            assert_eq!(request.disaster_plmn, ie, "{case}");
+            assert_eq!(
+                find_subseq(&wire, &[0x16, 0x03, 0x00, 0xF1, 0x10]).is_some(),
+                ie.is_some(),
+                "{case}"
+            );
+        }
+    }
+
+    /// #860: only an initial registration with a PLMN is for disaster roaming; an
+    /// SNPN offers none, and an update of a registered UE says "mobility".
+    #[test]
+    fn other_registrations_are_not_for_disaster_roaming_860() {
+        let identity = MmUeIdentity {
+            disaster_roaming: true,
+            disaster_plmn: Some(encode_plmn_bcd(1, 1, false)),
+            ..test_identity()
+        };
+        let orch = MmOrchestrator::new(identity.clone());
+        for (reg_type, disaster) in [
+            (RegistrationType::InitialRegistration, true),
+            (RegistrationType::MobilityRegistrationUpdating, false),
+            (RegistrationType::PeriodicRegistrationUpdating, false),
+            (RegistrationType::EmergencyRegistration, false),
+        ] {
+            assert_eq!(
+                orch.is_for_disaster_roaming(reg_type),
+                disaster,
+                "{reg_type:?}"
+            );
+        }
+        let (request, wire) = plain_request_860(MmUeIdentity {
+            snpn_nid: Some("7AB01234567".to_string()),
+            ..identity
+        });
+        assert_eq!(wire[3] & 0x07, 1);
+        assert_eq!(request.disaster_plmn, None);
+    }
+
+    /// #860: the PLMN of the 5G-GUTI is not named again, another one is.
+    #[test]
+    fn the_disaster_plmn_is_left_out_with_a_5g_guti_of_it_860() {
+        let home = encode_plmn_bcd(999, 70, false);
+        let other = encode_plmn_bcd(1, 1, false);
+        for (guti_plmn, disaster, ie) in [
+            (home, home, None),
+            (other, home, Some(home)),
+            (other, other, None),
+            (home, other, Some(other)),
+        ] {
+            let mut orch = MmOrchestrator::new(MmUeIdentity {
+                disaster_roaming: true,
+                disaster_plmn: Some(disaster),
+                ..test_identity()
+            });
+            orch.stored_guti = Some(guti_860(guti_plmn));
+            let outs = orch.start_registration(RegistrationType::InitialRegistration);
+            let wire = first_sent_pdu(&outs).to_vec();
+            let request = RegistrationRequest::decode(&mut &wire[3..]).unwrap();
+            assert_eq!(
+                request.disaster_plmn, ie,
+                "{guti_plmn:02X?} {disaster:02X?}"
+            );
+        }
+    }
+
+    fn guti_860(plmn: [u8; 3]) -> Ie5gsMobileIdentity {
+        let rest = [0x01, 0x00, 0x40, 0xDE, 0xAD, 0xBE, 0xEF];
+        Ie5gsMobileIdentity::new(
+            MobileIdentityType::Guti,
+            [&[0xF2][..], &plmn, &rest].concat(),
+        )
+    }
+
+    /// #860: a UE that registers with an SNPN and its SUCI sends no NID: the IE is
+    /// about the 5G-GUTI, and the gNB names the SNPN.
+    #[test]
+    fn a_first_registration_with_an_snpn_has_no_nid_860() {
+        let (request, wire) = plain_request_860(MmUeIdentity {
+            snpn_nid: Some("7AB01234567".to_string()),
+            ..test_identity()
+        });
+        let (_, without) = plain_request_860(test_identity());
+        assert_eq!(request.nid, None);
+        assert_eq!(wire, without);
+    }
+
+    /// #860: the UE keeps with its 5G-GUTI which SNPN assigned it, over a restart
+    /// too, and what it sends after it follows TS 24.501 §5.5.1.2.2 b) to e).
+    #[test]
+    fn the_nid_of_the_snpn_that_assigned_the_5g_guti_is_sent_860() {
+        const A: &str = "7AB01234567";
+        const B: &str = "00000000001";
+        const SELF_ASSIGNED: &str = "10000000001";
+        let (home, other) = (
+            encode_plmn_bcd(999, 70, false),
+            encode_plmn_bcd(1, 1, false),
+        );
+        let guti = Some(MobileIdentityType::Guti);
+        for (assigned_by, selected, cell, identity_type, nid) in [
+            (None, None, home, guti, None),
+            (None, None, other, guti, None),
+            (Some(A), Some(A), home, guti, None),
+            (Some(A), Some(A), other, guti, Some(A)),
+            (Some(A), Some(B), home, guti, Some(A)),
+            (Some(SELF_ASSIGNED), Some(SELF_ASSIGNED), home, guti, None),
+            (Some(SELF_ASSIGNED), Some(A), home, None, None),
+            (Some(SELF_ASSIGNED), Some(SELF_ASSIGNED), other, None, None),
+            (Some(A), None, home, None, None),
+            (None, Some(A), home, None, None),
+        ] {
+            let case = format!("{assigned_by:?} {selected:?} {cell:02X?}");
+            let identity = |nid: Option<&str>| MmUeIdentity {
+                snpn_nid: nid.map(str::to_string),
+                ..test_identity()
+            };
+            let (config, path) = state_file_config("nid-860");
+            let mut first = establish_security_context();
+            first.identity = identity(assigned_by);
+            first.state_file = Some(path.clone());
+            let accept = protect_downlink(&first, &build_registration_accept_pdu(true), 1);
+            first.handle_downlink(&accept);
+            first.persist_state();
+
+            let mut second = MmOrchestrator::from_config(identity(selected), &config);
+            UeStateSnapshot::remove(&path).unwrap();
+            second.serving_tai = Some([cell[0], cell[1], cell[2], 0, 0, 1]);
+            let outs = second.start_registration(RegistrationType::InitialRegistration);
+            let pdu = first_sent_pdu(&outs).to_vec();
+            let (outer, full) = open_registration_request(&second, &pdu);
+            let expected = identity_type.unwrap_or(MobileIdentityType::Suci);
+            for request in [outer, full] {
+                assert_eq!(request.mobile_identity.identity_type, expected, "{case}");
+                assert_eq!(request.nid.as_deref(), nid, "{case}");
+            }
+        }
     }
 
     #[test]

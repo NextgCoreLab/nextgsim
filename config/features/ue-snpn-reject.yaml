@@ -3,7 +3,7 @@
 # (gnb-snpn-reject.yaml), but the AMF is started with
 # AMF_SNPN_ALLOWED_NIDS=7AB01234567, so the NID fails validation and the AMF
 # returns Registration Reject (5GMM cause #75). Exercises:
-#   UE  : "SNPN registration: including NID=00000000000"
+#   UE  : "SNPN registration: NID=00000000000, named to the AMF by the gNB"
 #   AMF : "SNPN registration rejected: NID=00000000000 not in allowed list"
 supi:
   supi_type: Imsi

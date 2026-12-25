@@ -2,7 +2,7 @@
 # UE carries NID 7AB01234567; gNB broadcasts the same NID (gnb-snpn-accept.yaml),
 # and the AMF is started with AMF_SNPN_ALLOWED_NIDS=7AB01234567 so the NID
 # validates and registration proceeds. Exercises:
-#   UE  : "SNPN registration: including NID=7AB01234567"
+#   UE  : "SNPN registration: NID=7AB01234567, named to the AMF by the gNB"
 #   AMF : "SNPN registration authorized for NID=7AB01234567"
 supi:
   supi_type: Imsi

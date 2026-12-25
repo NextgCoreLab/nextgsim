@@ -1,6 +1,5 @@
 # Rel-17/18 feature test — RedCap (Reduced Capability) UE, Rel-17 (TS 38.101).
 # Baseline 999-70 UE + redcap: true. Exercises:
-#   UE  : "Signalling RedCap (Reduced Capability) indication in RRCSetupComplete"
 #   gNB : "RedCap UE[..]: scheduler bandwidth restricted to .. MHz"
 #   AMF : "UE indicates RedCap (Reduced Capability) device" + "redcap=true"
 #   SMF : "RedCap UE: session-AMBR reduced from UL/DL .."

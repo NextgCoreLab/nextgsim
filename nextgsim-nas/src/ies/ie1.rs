@@ -62,6 +62,12 @@ pub enum RegistrationType {
     PeriodicRegistrationUpdating = 0b011,
     /// Emergency registration
     EmergencyRegistration = 0b100,
+    /// SNPN onboarding registration
+    SnpnOnboardingRegistration = 0b101,
+    /// Disaster roaming mobility registration updating
+    DisasterRoamingMobilityRegistrationUpdating = 0b110,
+    /// Disaster roaming initial registration
+    DisasterRoamingInitialRegistration = 0b111,
 }
 
 /// Access Type (3GPP TS 24.501 Section 9.11.2.1A)
@@ -436,8 +442,9 @@ impl InformationElement1 for Ie5gsRegistrationType {
         // Bit 3: follow-on request, Bits 2-0: registration type
         let follow_on_request_pending = FollowOnRequest::try_from((val >> 3) & 0x01)
             .map_err(|_| Ie1Error::InvalidValue(val, "FollowOnRequest"))?;
-        let registration_type = RegistrationType::try_from(val & 0x07)
-            .map_err(|_| Ie1Error::InvalidValue(val, "RegistrationType"))?;
+        // "All other values are unused and shall be interpreted as "initial
+        // registration", if received by the network" (table 9.11.3.7.1): the 0
+        let registration_type = RegistrationType::try_from(val & 0x07).unwrap_or_default();
         Ok(Self {
             follow_on_request_pending,
             registration_type,
@@ -1037,6 +1044,9 @@ mod tests {
             RegistrationType::MobilityRegistrationUpdating,
             RegistrationType::PeriodicRegistrationUpdating,
             RegistrationType::EmergencyRegistration,
+            RegistrationType::SnpnOnboardingRegistration,
+            RegistrationType::DisasterRoamingMobilityRegistrationUpdating,
+            RegistrationType::DisasterRoamingInitialRegistration,
         ] {
             for for_req in [FollowOnRequest::NoPending, FollowOnRequest::Pending] {
                 let ie = Ie5gsRegistrationType::new(for_req, reg_type);
@@ -1275,8 +1285,11 @@ mod tests {
         let result = Ie5gsIdentityType::decode(0b111);
         assert!(result.is_err());
 
-        // Test invalid registration type
-        let result = Ie5gsRegistrationType::decode(0b0000);
-        assert!(result.is_err());
+        // The unused registration type 0 is an initial registration (#860)
+        let result = Ie5gsRegistrationType::decode(0b0000).unwrap();
+        assert_eq!(
+            result.registration_type,
+            RegistrationType::InitialRegistration
+        );
     }
 }
