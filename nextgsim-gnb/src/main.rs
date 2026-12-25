@@ -118,6 +118,9 @@ impl GnbApp {
             "Configuration loaded: NCI={:#x}, PLMN={}-{}, TAC={}",
             config.nci, config.plmn.mcc, config.plmn.mnc, config.tac
         );
+        if !config.as_security_enabled {
+            tracing::warn!("{}", nextgsim_common::config::AS_SECURITY_OFF_WARNING);
+        }
         info!(
             "Network interfaces: link={}, ngap={}, gtp={}",
             config.link_ip, config.ngap_ip, config.gtp_ip

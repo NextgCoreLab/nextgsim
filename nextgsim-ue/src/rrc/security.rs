@@ -36,8 +36,7 @@ use nextgsim_rrc::procedures::security_mode::{CipheringAlgorithmType, IntegrityA
 /// Kept as a named helper rather than an inline field read so the three call sites
 /// share one predicate and a reader searching for the old constant lands here.
 ///
-/// See `UeConfig::as_security_enabled` for why the default is `false` and what
-/// enabling it requires.
+/// On by default (#923); see `UeConfig::as_security_enabled`.
 #[must_use]
 pub fn as_security_enabled(config: &nextgsim_common::config::UeConfig) -> bool {
     config.as_security_enabled

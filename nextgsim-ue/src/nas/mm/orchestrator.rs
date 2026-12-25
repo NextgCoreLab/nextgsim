@@ -167,7 +167,7 @@ pub enum MmOutput {
     /// Produced whenever NAS security is active, in EVERY configuration (issue
     /// #201). It used to be gated on `UeConfig::as_security_enabled`, which starved
     /// the RRC plane of the key an RRC resume's `resumeMAC-I` needs
-    /// (TS 38.331 §5.3.13.3) under both shipped configs. `KgNB` never crosses the
+    /// (TS 38.331 §5.3.13.3) with the flag off. `KgNB` never crosses the
     /// air — both ends derive it from KAMF (TS 33.501 §6.2) — so this is in-process
     /// only and carrying it changes nothing on the wire. The wire gate still
     /// governs what RRC applies with it.
@@ -5357,8 +5357,7 @@ impl MmOrchestrator {
         //
         // UNGATED since issue #201. This used to be behind `as_security_enabled`,
         // which made it the third and innermost of three gates that together made
-        // RRC_INACTIVE unresumable in every shipped configuration: with the flag
-        // off the RRC plane never received a KgNB, so it could derive no K_RRCint,
+        // RRC_INACTIVE unresumable with the flag off: the RRC plane never received a KgNB, so it could derive no K_RRCint,
         // so `initiate_resume` had no `resumeMAC-I` to present and fell back to
         // RRC_IDLE — while the gNB, which derives the same key with no such check
         // (`activate_as_security`, nextgsim-gnb), had already committed to holding

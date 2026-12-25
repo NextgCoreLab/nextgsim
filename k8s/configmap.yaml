@@ -27,6 +27,9 @@ data:
     ignore_stream_ids: false
     upf_addr: upf.nextg-system.svc.cluster.local
     upf_port: 2152
+    # AS security (SRB1 integrity protection and ciphering, TS 33.501 §6.5). The gNB
+    # and the UE must be set the same way.
+    as_security_enabled: true
 
   ue.yaml: |
     # UE Configuration for Kubernetes deployment
@@ -68,3 +71,6 @@ data:
         - sst: 1
           sd: null
     tun_name: "uesimtun"
+    # AS security (SRB1 integrity protection and ciphering, TS 33.501 §6.5). The gNB
+    # and the UE must be set the same way.
+    as_security_enabled: true

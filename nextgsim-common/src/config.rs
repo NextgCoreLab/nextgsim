@@ -510,26 +510,20 @@ pub struct GnbConfig {
     /// NTN (Non-Terrestrial Network) configuration (optional)
     #[serde(default)]
     pub ntn_config: Option<NtnConfig>,
-    /// Activate AS (Access Stratum) security end to end: SRB1 PDCP integrity
-    /// protection and ciphering (TS 33.501 §6.5, TS 38.331 §5.3.4, issue #31).
+    /// AS (Access Stratum) security: SRB1 PDCP integrity protection and ciphering
+    /// (TS 33.501 §6.5, TS 38.331 §5.3.4).
     ///
-    /// **`false` by default**, a deliberate deviation from #31's criterion 1
-    /// ("defaults to on") under the runtime-switch rule's carve-out: default-ON
-    /// *except where the behaviour drops traffic*. Since #285 both ends protect
-    /// SRB1 through registration, PDU session setup, RRC re-establishment and
-    /// resume; what still drops traffic is a HANDOVER with it on: the target gNB
-    /// does not activate SRB1 protection with the re-derived keys, so the UE (which
-    /// does) and the target disagree (#325).
+    /// **`true` by default** (#923): TS 33.501 §5.3.3 has all RRC signalling
+    /// integrity protected "except those explicitly listed in TS 38.331 as
+    /// exceptions". The gNB integrity-protects the SecurityModeCommand and does
+    /// not cipher it (TS 38.331 §5.3.4.2), the UE verifies it before replying, and
+    /// every later SRB1 PDU is integrity protected and ciphered in both
+    /// directions. A PDU failing integrity is discarded.
     ///
-    /// With it on, both ends protect and verify SRB1: the gNB integrity-protects
-    /// the SecurityModeCommand (integrity only, not ciphered — TS 38.331
-    /// §5.3.4.2), the UE verifies it before replying, and every subsequent SRB1
-    /// PDU is integrity-protected and ciphered in both directions. A PDU failing
-    /// integrity is discarded.
-    ///
-    /// Both the gNB and the UE must be set the same way. A gNB with it on and a UE
-    /// with it off would have the UE read a MAC-I as message content.
-    #[serde(default)]
+    /// `false` is for debugging, and the program logs a warning at start. Both the
+    /// gNB and the UE must be set the same way: with only one end on, the
+    /// activation fails.
+    #[serde(default = "default_true")]
     pub as_security_enabled: bool,
 
     /// Downlink `ARFCN-ValueNR` of this cell (0..3279165).
@@ -995,7 +989,7 @@ impl Default for GnbConfig {
             handover_neighbours: Vec::new(),
             pqc_config: PqcConfig::default(),
             ntn_config: None,
-            as_security_enabled: false,
+            as_security_enabled: true,
             dl_arfcn: default_dl_arfcn(),
             nrppa_serving_rsrp_dbm: default_nrppa_serving_rsrp_dbm(),
             nrppa_trp_ids: default_nrppa_trp_ids(),
@@ -2150,6 +2144,11 @@ fn default_ntn_ul_sync_validity_s() -> u16 {
     // short enough to be a plausible LEO value (a 600 km pass lasts minutes).
     30
 }
+
+/// What the gNB and the UE log at start when `as_security_enabled` is `false`.
+pub const AS_SECURITY_OFF_WARNING: &str = "AS security is OFF (as_security_enabled: false): \
+     RRC messages go without integrity protection and ciphering, against TS 33.501 §5.3.3. \
+     Use this for debugging only, with the same setting on the gNB and the UE";
 
 fn default_true() -> bool {
     true
@@ -3352,26 +3351,20 @@ pub struct UeConfig {
     /// neighbour worth going to crosses it and a marginal one does not.
     #[serde(default = "default_eutra_b1_threshold_dbm")]
     pub eutra_b1_threshold_dbm: i32,
-    /// Activate AS (Access Stratum) security end to end: SRB1 PDCP integrity
-    /// protection and ciphering (TS 33.501 §6.5, TS 38.331 §5.3.4, issue #31).
+    /// AS (Access Stratum) security: SRB1 PDCP integrity protection and ciphering
+    /// (TS 33.501 §6.5, TS 38.331 §5.3.4).
     ///
-    /// **`false` by default**, a deliberate deviation from #31's criterion 1
-    /// ("defaults to on") under the runtime-switch rule's carve-out: default-ON
-    /// *except where the behaviour drops traffic*. Since #285 both ends protect
-    /// SRB1 through registration, PDU session setup, RRC re-establishment and
-    /// resume; what still drops traffic is a HANDOVER with it on: the target gNB
-    /// does not activate SRB1 protection with the re-derived keys, so the UE (which
-    /// does) and the target disagree (#325).
+    /// **`true` by default** (#923): TS 33.501 §5.3.3 has all RRC signalling
+    /// integrity protected "except those explicitly listed in TS 38.331 as
+    /// exceptions". The gNB integrity-protects the SecurityModeCommand and does
+    /// not cipher it (TS 38.331 §5.3.4.2), the UE verifies it before replying, and
+    /// every later SRB1 PDU is integrity protected and ciphered in both
+    /// directions. A PDU failing integrity is discarded.
     ///
-    /// With it on, both ends protect and verify SRB1: the gNB integrity-protects
-    /// the SecurityModeCommand (integrity only, not ciphered — TS 38.331
-    /// §5.3.4.2), the UE verifies it before replying, and every subsequent SRB1
-    /// PDU is integrity-protected and ciphered in both directions. A PDU failing
-    /// integrity is discarded.
-    ///
-    /// Both the gNB and the UE must be set the same way. A gNB with it on and a UE
-    /// with it off would have the UE read a MAC-I as message content.
-    #[serde(default)]
+    /// `false` is for debugging, and the program logs a warning at start. Both the
+    /// gNB and the UE must be set the same way: with only one end on, the
+    /// activation fails.
+    #[serde(default = "default_true")]
     pub as_security_enabled: bool,
 
     /// Downlink `ARFCN-ValueNR` of this cell (0..3279165).
@@ -3879,7 +3872,7 @@ impl Default for UeConfig {
             plmn_user_preferred: Vec::new(),
             plmn_operator_preferred: Vec::new(),
             plmn_hp_search_interval_secs: None,
-            as_security_enabled: false,
+            as_security_enabled: true,
             dl_arfcn: default_dl_arfcn(),
             racs_store_assigned_id: default_racs_store_assigned_id(),
             require_broadcast_sib1: false,
@@ -5604,5 +5597,75 @@ agents:
         c.agents.retain(|a| a.id == "agent-c");
         let e = c.validate().unwrap_err();
         assert!(e.contains("no client-credentials agent"), "{e}");
+    }
+
+    /// Every YAML document in `dir` and its sub-directories, with its path.
+    fn shipped_documents(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                shipped_documents(&path, out);
+            } else if path.extension().is_some_and(|e| e == "yaml") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                out.push((path.display().to_string(), text));
+            }
+        }
+    }
+
+    /// #923: AS security is on when a file does not name it, and every shipped
+    /// gNB and UE file says so itself.
+    #[test]
+    fn as_security_is_on_by_default_and_in_every_shipped_file_923() {
+        assert!(GnbConfig::default().as_security_enabled);
+        assert!(UeConfig::default().as_security_enabled);
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut documents = Vec::new();
+        for dir in ["config", "docker/exit-gate"] {
+            shipped_documents(&root.join(dir), &mut documents);
+        }
+        let map = std::fs::read_to_string(root.join("k8s/configmap.yaml")).unwrap();
+        let map: serde_yaml::Value = serde_yaml::from_str(&map).unwrap();
+        for file in ["gnb.yaml", "ue.yaml"] {
+            let text = map["data"][file].as_str().unwrap().to_string();
+            documents.push((format!("k8s/configmap.yaml {file}"), text));
+        }
+
+        let (mut gnbs, mut ues) = (0, 0);
+        for (path, text) in documents {
+            let value: serde_yaml::Value =
+                serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+            // The LTE files configure other programs, which have no such switch,
+            // and a scenario file only names some settings of its gNBs.
+            let is_gnb = value.get("amf_configs").is_some();
+            let is_ue = value.get("configured_nssai").is_some();
+            if !is_gnb && !is_ue {
+                continue;
+            }
+            assert_eq!(
+                value.get("as_security_enabled"),
+                Some(&serde_yaml::Value::Bool(true)),
+                "{path}"
+            );
+            let line = "as_security_enabled: true";
+            for (text, want) in [
+                (text.clone(), true),
+                (text.replace(line, ""), true),
+                (text.replace(line, "as_security_enabled: false"), false),
+            ] {
+                let on = if is_gnb {
+                    serde_yaml::from_str::<GnbConfig>(&text).map(|c| c.as_security_enabled)
+                } else {
+                    serde_yaml::from_str::<UeConfig>(&text).map(|c| c.as_security_enabled)
+                };
+                assert_eq!(on.map_err(|e| format!("{path}: {e}")), Ok(want), "{path}");
+            }
+            if is_gnb {
+                gnbs += 1;
+            } else {
+                ues += 1;
+            }
+        }
+        assert!(gnbs > 10 && ues > 10, "{gnbs} gNB and {ues} UE files read");
     }
 }
