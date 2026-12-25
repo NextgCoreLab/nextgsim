@@ -33,7 +33,8 @@ use bytes::Bytes;
 use nextgsim_common::config::{GnbConfig, UeConfig};
 use nextgsim_common::Plmn;
 use nextgsim_gnb::tasks::{
-    AgentMessage, NwdafMessage, TaskMessage as GnbTaskMessage, DEFAULT_CHANNEL_CAPACITY,
+    AgentMessage, NwdafMessage, RrcMessage as GnbRrcMessage, TaskMessage as GnbTaskMessage,
+    DEFAULT_CHANNEL_CAPACITY,
 };
 use nextgsim_gnb::GnbWiring;
 use nextgsim_rls::{codec, RlsHeartbeat, RlsMessage as RlsProtocolMessage, SimCoord};
@@ -287,7 +288,7 @@ async fn ue_shutdown_reaches_the_6g_tasks() {
 
 /// #459: the UE NWDAF reporter gets its first message from its production
 /// producer. A real gNB (library wiring) and a real UE (library wiring) run on
-/// loopback; once the UE RRC selects the cell from the RLS heartbeat exchange,
+/// loopback; once the UE RRC selects the cell, from the RLS heartbeat exchange and SIB1,
 /// its cycle sends the serving cell's RSRP to the reporter. Nothing else sends
 /// `ReportMeasurement`, so the probe seeing one is the producer working.
 #[tokio::test]
@@ -297,7 +298,16 @@ async fn the_ue_rrc_cycle_feeds_the_ue_nwdaf_reporter() {
     if !loopback_or_skip(gnb_ip, "the_ue_rrc_cycle_feeds_the_ue_nwdaf_reporter") {
         return;
     }
-    let gnb_manager = GnbWiring::new(gnb_config, DEFAULT_CHANNEL_CAPACITY).spawn(true);
+    let gnb_wiring = GnbWiring::new(gnb_config, DEFAULT_CHANNEL_CAPACITY);
+    let gnb_base = gnb_wiring.task_base();
+    let gnb_manager = gnb_wiring.spawn(true);
+    // In place of an AMF: what the NGAP task sends the RRC task after NG Setup. Before
+    // it the cell is off the air, and the UE uses no cell whose SIB1 it has not read.
+    gnb_base
+        .rrc_tx
+        .send(GnbRrcMessage::RadioPowerOn)
+        .await
+        .expect("send to the gNB RRC task");
 
     let ue_config = UeConfig {
         ai_ml_enabled: true,
