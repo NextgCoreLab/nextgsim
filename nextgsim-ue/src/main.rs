@@ -1589,16 +1589,7 @@ async fn process_mm_outputs(
                     .await;
             }
             MmOutput::AsSecurityKgnb(kgnb) => {
-                // Wave-6 I5: hand the KgNB to the RRC plane for AS-security key
-                // derivation on the next AS SecurityModeCommand (TS 33.501 §6.7).
-                let _ = task_base
-                    .rrc_tx
-                    .send(RrcMessage::AsSecurityKey {
-                        kgnb,
-                        // The NH chain's root (#325, TS 33.501 Annex A.10)
-                        kamf: orch.security_context().keys().kamf().copied(),
-                    })
-                    .await;
+                send_kgnb(kgnb, orch, task_base).await;
             }
             MmOutput::NetworkPduSessionStatus { status, message } => {
                 // TS 24.501 §5.5.1.3.4 a) / §5.6.1.4.1 a) / §5.6.1.5 a): the
@@ -1632,6 +1623,13 @@ async fn process_mm_outputs(
                 // TS 24.501 §5.3.1.4 b) (#726): uplink user data for a suspended
                 // user plane; RRC resumes the connection (TS 38.331 §5.3.13.2).
                 let _ = task_base.rrc_tx.send(RrcMessage::ResumeRrcConnection).await;
+            }
+            MmOutput::ReleaseConnectionAndBarCell => {
+                // TS 24.501 §5.4.1.3.7 g): cell selection leaves the cell out.
+                let _ = task_base
+                    .rrc_tx
+                    .send(RrcMessage::LocalReleaseConnection { treat_barred: true })
+                    .await;
             }
             MmOutput::ReleaseConnectionLocally => {
                 // TS 24.501 §5.5.1.2.7 c) / §5.5.1.3.7 c) (nextgsim #275): drop the
@@ -1673,6 +1671,56 @@ async fn process_mm_outputs(
     // here rather than at each of those sites; the orchestrator reports only a
     // real change.
     sync_as_identities(orch, task_base).await;
+}
+
+/// Hands the KgNB to the RRC plane, for the keys of the next AS
+/// SecurityModeCommand (TS 33.501 §6.7), with the root of the NH chain (#325,
+/// Annex A.10).
+async fn send_kgnb(
+    kgnb: [u8; 32],
+    orch: &nextgsim_ue::nas::mm::MmOrchestrator,
+    task_base: &UeTaskBase,
+) {
+    let _ = task_base
+        .rrc_tx
+        .send(RrcMessage::AsSecurityKey {
+            kgnb,
+            kamf: orch.security_context().keys().kamf().copied(),
+        })
+        .await;
+}
+
+/// Sends what [`MmOrchestrator::start_registration`] returned: the REGISTRATION
+/// REQUEST, and the KgNB of the connection it opens. For the callers that
+/// [`process_mm_outputs`] itself calls.
+///
+/// [`MmOrchestrator::start_registration`]: nextgsim_ue::nas::mm::MmOrchestrator::start_registration
+async fn send_registration(
+    outputs: Vec<nextgsim_ue::nas::mm::MmOutput>,
+    orch: &mut nextgsim_ue::nas::mm::MmOrchestrator,
+    task_base: &UeTaskBase,
+    pdu_counter: &mut u32,
+) {
+    use nextgsim_ue::nas::mm::MmOutput;
+    // Before the request, which may open an RRC connection
+    sync_as_identities(orch, task_base).await;
+    for output in outputs {
+        match output {
+            MmOutput::SendNasPdu(nas_pdu) => {
+                *pdu_counter += 1;
+                let _ = task_base
+                    .rrc_tx
+                    .send(RrcMessage::UplinkNasDelivery {
+                        pdu_id: *pdu_counter,
+                        pdu: nas_pdu.into(),
+                        access_category: orch.access_category(),
+                    })
+                    .await;
+            }
+            MmOutput::AsSecurityKgnb(kgnb) => send_kgnb(kgnb, orch, task_base).await,
+            other => warn!("Output of a registration start not handled: {other:?}"),
+        }
+    }
 }
 
 /// Hands the AS the 5G-S-TMSI to match PCCH paging records against (TS 38.331
@@ -1838,7 +1886,6 @@ async fn perform_plmn_selection(
     pdu_counter: &mut u32,
 ) {
     use nextgsim_nas::ies::RegistrationType;
-    use nextgsim_ue::nas::mm::MmOutput;
     use nextgsim_ue::rrc::cell_selection::plmn_from_bcd;
 
     // Consume the MM orchestrator's forbidden-PLMN list (TS 24.501 5.3.13)
@@ -1887,19 +1934,7 @@ async fn perform_plmn_selection(
                 RegistrationType::InitialRegistration
             };
             let outs = orch.start_registration(registration_type);
-            for out in outs {
-                if let MmOutput::SendNasPdu(nas_pdu) = out {
-                    *pdu_counter += 1;
-                    let _ = task_base
-                        .rrc_tx
-                        .send(RrcMessage::UplinkNasDelivery {
-                            pdu_id: *pdu_counter,
-                            pdu: nas_pdu.into(),
-                            access_category: orch.access_category(),
-                        })
-                        .await;
-                }
-            }
+            send_registration(outs, orch, task_base, pdu_counter).await;
         }
         None => {
             warn!(
@@ -1965,7 +2000,7 @@ async fn handle_unmanaged_mm_message(
     use nextgsim_nas::messages::mm::{
         DlNasTransport, IdentityRequest, IdentityResponse, Ie5gsMobileIdentity, MobileIdentityType,
     };
-    use nextgsim_ue::nas::mm::{MmOutput, MmSubState};
+    use nextgsim_ue::nas::mm::MmSubState;
 
     let Ok(msg_type) = MmMessageType::try_from(plain[2]) else {
         warn!("Unknown NAS message type: 0x{:02x}", plain[2]);
@@ -2223,19 +2258,7 @@ async fn handle_unmanaged_mm_message(
                 orch.state_mut()
                     .switch_mm_state(MmSubState::RegisteredUpdateNeeded);
                 let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
-                for out in outs {
-                    if let MmOutput::SendNasPdu(nas_pdu) = out {
-                        *pdu_counter += 1;
-                        let _ = task_base
-                            .rrc_tx
-                            .send(RrcMessage::UplinkNasDelivery {
-                                pdu_id: *pdu_counter,
-                                pdu: nas_pdu.into(),
-                                access_category: orch.access_category(),
-                            })
-                            .await;
-                    }
-                }
+                send_registration(outs, orch, task_base, pdu_counter).await;
             }
         }
         _ => {

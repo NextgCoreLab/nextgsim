@@ -134,8 +134,8 @@ pub use security::{
 
 // Re-export EAP types
 pub use eap::{
-    decode_eap, encode_eap, encode_eap_to_vec, Eap, EapAkaPrime, EapAkaSubType, EapAttributeType,
-    EapAttributes, EapCode, EapError, EapIdentity, EapNotification, EapType,
+    decode_eap, eap_aka_mac_input, encode_eap, encode_eap_to_vec, Eap, EapAkaPrime, EapAkaSubType,
+    EapAttributeType, EapAttributes, EapCode, EapError, EapIdentity, EapNotification, EapType,
 };
 
 // Re-export message types

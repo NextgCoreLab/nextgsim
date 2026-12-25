@@ -44,6 +44,10 @@ pub const DEFAULT_Q_HYST_DB: i32 = 4;
 /// Minimum time a cell must be better before reselection
 pub const CELL_RESELECTION_TIME_TO_TRIGGER_MS: u64 = 1000;
 
+/// How long a cell NAS had barred is left out of cell selection: the "up to 300
+/// seconds" of TS 38.304 §5.3.1 for a cell treated as barred.
+pub const NAS_BARRED_CELL_TIME: Duration = Duration::from_secs(300);
+
 /// PLMN (Public Land Mobile Network) identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Plmn {
@@ -304,6 +308,9 @@ pub struct CellSelector {
     forbidden_tai_roaming: Vec<Tai>,
     /// Forbidden TAIs for regional provision of service
     forbidden_tai_rps: Vec<Tai>,
+    /// Cells NAS had barred, by PLMN and NR Cell Identity, and until when. Not
+    /// by `cell_id`: the local release that bars a cell gives it a new one.
+    barred_by_nas: HashMap<(Plmn, i64), Instant>,
     /// Time when cell selector was started
     started_time: Instant,
     /// Last time cell selection failure was logged
@@ -347,6 +354,7 @@ impl CellSelector {
             required_nid: None,
             forbidden_tai_roaming: Vec::new(),
             forbidden_tai_rps: Vec::new(),
+            barred_by_nas: HashMap::new(),
             started_time: Instant::now(),
             last_failure_logged: None,
             reselection_params: CellReselectionParams::default(),
@@ -523,6 +531,24 @@ impl CellSelector {
         self.current_cell = None;
         self.reselection_params.reselection_candidate = None;
         self.reselection_params.candidate_better_since = None;
+    }
+
+    /// Treats a cell as barred because NAS asked for it (TS 24.501 §5.4.1.3.7
+    /// g)), for [`NAS_BARRED_CELL_TIME`]. It outlives [`Self::forget_cells`].
+    pub fn bar_cell(&mut self, cell_id: i32) {
+        let Some(cell) = self.cells.get(&cell_id).filter(|c| c.sib1.has_sib1) else {
+            return;
+        };
+        let now = Instant::now();
+        self.barred_by_nas.retain(|_, until| *until > now);
+        self.barred_by_nas
+            .insert((cell.sib1.plmn, cell.sib1.nci), now + NAS_BARRED_CELL_TIME);
+    }
+
+    fn is_barred_by_nas(&self, cell: &CellDescription) -> bool {
+        self.barred_by_nas
+            .get(&(cell.sib1.plmn, cell.sib1.nci))
+            .is_some_and(|until| *until > Instant::now())
     }
 
     /// Forgets every detected cell and the camp, so cell selection starts over
@@ -958,7 +984,7 @@ impl CellSelector {
         }
 
         // Check barred
-        if cell.mib.is_barred {
+        if cell.mib.is_barred || self.is_barred_by_nas(cell) {
             report.barred_cells += 1;
             return false;
         }
@@ -1024,7 +1050,7 @@ impl CellSelector {
             }
 
             // Check barred
-            if cell.mib.is_barred {
+            if cell.mib.is_barred || self.is_barred_by_nas(cell) {
                 report.barred_cells += 1;
                 continue;
             }
@@ -1714,6 +1740,39 @@ mod tests {
 
         let result = selector.perform_cell_selection();
         assert!(result.is_none() || result.unwrap().cell_id == 0);
+    }
+
+    /// A cell NAS had barred is left out while the time runs, for a suitable and
+    /// an acceptable camp, also when it comes back under another id; other cells
+    /// are not touched (TS 24.501 §5.4.1.3.7 g), nextgsim #850).
+    #[test]
+    fn a_cell_barred_by_nas_is_not_selected_850() {
+        let mut selector = CellSelector::new();
+        let plmn = Plmn::new(999, 70, false);
+        selector.set_selected_plmn(Some(plmn));
+        let cell = |nci: i64, dbm: i32| {
+            let mut cell = make_cell_with_sib1(dbm, plmn, 1, false, false);
+            cell.sib1.nci = nci;
+            cell
+        };
+        selector.started_time = Instant::now() - Duration::from_secs(10);
+        selector.bar_cell(1); // not known: nothing to bar
+        selector.cells.insert(1, cell(0x10, -60));
+        assert_eq!(selector.perform_cell_selection().unwrap().cell_id, 1);
+
+        selector.bar_cell(1);
+        selector.forget_cells();
+        selector.cells.insert(7, cell(0x10, -60));
+        assert!(selector.perform_cell_selection().is_none());
+        selector.cells.insert(8, cell(0x20, -90));
+        assert_eq!(selector.perform_cell_selection().unwrap().cell_id, 8);
+
+        // The time is over.
+        for until in selector.barred_by_nas.values_mut() {
+            *until = Instant::now();
+        }
+        selector.clear_camp();
+        assert_eq!(selector.perform_cell_selection().unwrap().cell_id, 7);
     }
 
     #[test]

@@ -202,6 +202,10 @@ pub enum MmOutput {
     /// already in CM-IDLE when this is emitted, so the next NAS message it
     /// builds is an initial NAS message on a fresh RRC connection.
     ReleaseConnectionLocally,
+    /// The network failed the authentication check (TS 24.501 §5.4.1.3.7 g)):
+    /// release the RRC connection locally and treat the active cell as barred
+    /// (TS 38.304 §5.3.1).
+    ReleaseConnectionAndBarCell,
     /// The "5GS forbidden tracking areas for roaming" or "... for regional
     /// provision of service" list changed (TS 24.501 §5.3.13, §5.5.1.2.5,
     /// §5.6.1.5). Both lists, whole, as 6-octet TAIs (PLMN BCD + TAC). The caller
@@ -394,8 +398,6 @@ pub struct MmUeIdentity {
     pub k: [u8; 16],
     /// Operator key OPc (already converted from OP if needed)
     pub opc: [u8; 16],
-    /// Serving network name ("5G:mnc...mcc....3gppnetwork.org")
-    pub sn_name: String,
     /// IMEISV digits (16) for the Security Mode Complete
     pub imei_sv: String,
     /// Advertised 5G-EA capability octet (bit 7 = EA0 ... bit 0 = EA7)
@@ -438,8 +440,6 @@ impl MmUeIdentity {
 
         let mcc = config.hplmn.mcc;
         let mnc = config.hplmn.mnc;
-        let sn_name = format!("5G:mnc{mnc:03}.mcc{mcc:03}.3gppnetwork.org");
-
         let supi = if let Some(ref supi) = config.supi {
             supi.value.clone()
         } else {
@@ -484,7 +484,6 @@ impl MmUeIdentity {
             suci,
             k: config.key,
             opc,
-            sn_name,
             imei_sv,
             ea_cap,
             ia_cap,
@@ -492,7 +491,12 @@ impl MmUeIdentity {
             plmn_bcd: encode_plmn_bcd(mcc, mnc, config.hplmn.long_mnc),
             // SNPN access (Rel-17, TS 23.501 §5.30): carry the configured NID
             // so the Registration Request advertises the SNPN being accessed.
-            snpn_nid: config.snpn_config.as_ref().map(|s| s.nid.clone()),
+            // In upper case, the form the serving network name needs (TS 24.501
+            // Table 9.12.1.1): the AMF builds its name from the NID sent here.
+            snpn_nid: config
+                .snpn_config
+                .as_ref()
+                .map(|s| s.nid.to_ascii_uppercase()),
             high_priority_access: config.high_priority_access,
             // MINT (TS 23.761 §4.2, #419): a secondary subscription's UE
             // instance sets the disaster-roaming indication when configured;
@@ -514,6 +518,28 @@ impl MmUeIdentity {
             // config so the Registration Request signals it to the AMF.
             redcap: config.redcap,
         }
+    }
+}
+
+/// The serving network name (SNN) of a PLMN, or of an SNPN when `nid` is given
+/// (TS 24.501 §9.12.1): an MNC of two digits gets a leading zero, and the NID is
+/// in upper-case hexadecimal digits.
+pub(crate) fn serving_network_name(plmn_bcd: [u8; 3], nid: Option<&str>) -> String {
+    let [a, b, c] = plmn_bcd;
+    let mcc = [a & 0x0F, a >> 4, b & 0x0F];
+    let mnc = match b >> 4 {
+        0x0F => [0, c & 0x0F, c >> 4],
+        d3 => [c & 0x0F, c >> 4, d3],
+    };
+    let digits = |d: [u8; 3]| {
+        d.map(|d| char::from(b'0' + d % 10))
+            .iter()
+            .collect::<String>()
+    };
+    let name = format!("5G:mnc{}.mcc{}.3gppnetwork.org", digits(mnc), digits(mcc));
+    match nid {
+        Some(nid) => format!("{name}:{}", nid.to_ascii_uppercase()),
+        None => name,
     }
 }
 
@@ -877,6 +903,13 @@ pub struct MmOrchestrator {
     sqn_ms: [u8; 6],
     /// Stored RES* (deleted on T3516 expiry, TS 24.501 Section 5.4.1.3.3)
     res_star: Option<[u8; 16]>,
+    /// The RAND `res_star` answers (TS 24.501 §5.4.1.3.3), kept and deleted with
+    /// it: the same challenge again gets the same response.
+    res_star_rand: Option<[u8; 16]>,
+    /// The retransmission timers (T3510, T3517, T3521) an authentication failure
+    /// stopped (§5.4.1.3.7 c) to f)). They start again once the network is
+    /// validated or deemed to have failed the check.
+    timers_stopped_by_auth_failure: Vec<u16>,
     /// Consecutive authentication failure counter (Section 5.4.1.3.7)
     auth_failure_count: u32,
 
@@ -1116,6 +1149,8 @@ impl MmOrchestrator {
             abba: vec![0x00, 0x00],
             sqn_ms: [0u8; 6],
             res_star: None,
+            res_star_rand: None,
+            timers_stopped_by_auth_failure: Vec::new(),
             auth_failure_count: 0,
             last_registration_request: None,
             registration_sent_without_context: false,
@@ -2493,8 +2528,8 @@ impl MmOrchestrator {
             }
             TIMER_T3516 => {
                 // TS 24.501 5.4.1.3.3: delete the stored RES* on expiry
-                debug!("T3516 expired: deleting stored RES*");
-                self.res_star = None;
+                debug!("T3516 expired: deleting stored RAND and RES*");
+                self.forget_res_star();
                 Vec::new()
             }
             TIMER_T3519 => {
@@ -2506,11 +2541,8 @@ impl MmOrchestrator {
                 Vec::new()
             }
             TIMER_T3520 => {
-                // TS 24.501 5.4.1.3.7: network failed to react to the
-                // authentication failure in time
-                warn!("T3520 expired: authentication failure procedure timed out");
-                self.auth_failure_count = 0;
-                Vec::new()
+                warn!("T3520 expired: no new challenge after the authentication failure");
+                self.network_failed_authentication_check()
             }
             TIMER_T3521 => {
                 // Only a de-registration still in progress retransmits or ends
@@ -2981,6 +3013,9 @@ impl MmOrchestrator {
         self.registration_sent_without_context = !sent_protected;
         self.registration_ul_count =
             sent_protected.then(|| (self.sec.nas_ksi(), self.sec.uplink_count().to_u32()));
+        let kgnb = initial_protected
+            .then(|| self.kgnb_for_initial_nas())
+            .flatten();
         let pdu = if no_usim {
             // No NAS security context without the USIM: the cleartext IEs,
             // unprotected (§4.4.6), as with no context at all.
@@ -3004,7 +3039,9 @@ impl MmOrchestrator {
         } else {
             self.protect_if_active(plain)
         };
-        vec![MmOutput::SendNasPdu(pdu)]
+        std::iter::once(MmOutput::SendNasPdu(pdu))
+            .chain(kgnb)
+            .collect()
     }
 
     /// Build a UAV tracking report uplink NAS PDU (Rel-18, TS 23.256).
@@ -3392,6 +3429,33 @@ impl MmOrchestrator {
             .is_none_or(|tai| tai[..3] == self.identity.plmn_bcd)
     }
 
+    /// The PLMN of the serving cell, the home PLMN while none is known.
+    fn serving_plmn_bcd(&self) -> [u8; 3] {
+        self.current_tai_for_reject()
+            .map_or(self.identity.plmn_bcd, |tai| [tai[0], tai[1], tai[2]])
+    }
+
+    /// Store the PLMN that sent a reject #11 or #73 in the forbidden PLMN list
+    /// (TS 24.501 §5.3.13A), once. Call before the current TAI is deleted.
+    fn forbid_serving_plmn(&mut self) {
+        let plmn = self.serving_plmn_bcd();
+        if !self.forbidden_plmns.contains(&plmn) {
+            self.forbidden_plmns.push(plmn);
+        }
+    }
+
+    /// The serving network name of the network the UE authenticates to (TS
+    /// 24.501 §9.12.1, §5.4.1.3.3; TS 33.501 §6.1.1.4.2), with the NID in SNPN
+    /// access mode. 5G AKA and EAP-AKA' both use it.
+    fn serving_network_name(&self) -> String {
+        // The cell's TAI only: the TAI of the last registration may be of
+        // another PLMN than the one now selected.
+        let plmn = self
+            .serving_tai
+            .map_or(self.identity.plmn_bcd, |tai| [tai[0], tai[1], tai[2]]);
+        serving_network_name(plmn, self.identity.snpn_nid.as_deref())
+    }
+
     /// Reset the attempt counter of the procedure a reject ended.
     fn reset_attempt_counter_for(&mut self, service: bool) {
         if service {
@@ -3777,9 +3841,9 @@ impl MmOrchestrator {
             MmCause::PlmnNotAllowed => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
+                self.forbid_serving_plmn();
                 self.delete_registration_area_context();
                 let mut outs: Vec<MmOutput> = self.delete_equivalent_plmns().into_iter().collect();
-                self.forbidden_plmns.push(self.identity.plmn_bcd);
                 self.registration_attempt_counter = 0;
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
@@ -4003,8 +4067,8 @@ impl MmOrchestrator {
             MmCause::ServingNetworkNotAuthorized => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
+                self.forbid_serving_plmn();
                 self.delete_registration_context();
-                self.forbidden_plmns.push(self.identity.plmn_bcd);
                 self.registration_attempt_counter = 0;
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
@@ -4205,6 +4269,7 @@ impl MmOrchestrator {
 
     /// Delete the stored registration context (5G-GUTI, TAI list, ngKSI)
     fn delete_registration_context(&mut self) {
+        self.end_authentication();
         self.stored_guti = None;
         self.tai_list = None;
         // De-registered: no session has uplink waiting for a service request,
@@ -4244,7 +4309,11 @@ impl MmOrchestrator {
             }
         };
 
-        // A new authentication request stops T3520 (TS 24.501 5.4.1.3.6 h)
+        // TS 24.501 §5.4.1.3.7: failures are consecutive only while the T3520 of
+        // the previous one runs. A new authentication request stops it.
+        if !self.timers.t3520.is_running() {
+            self.auth_failure_count = 0;
+        }
         self.timers.stop(TIMER_T3520, true);
 
         // The network-signalled ABBA is an input to this authentication's KAMF
@@ -4267,6 +4336,17 @@ impl MmOrchestrator {
         };
         let rand = &rand_ie.value;
         let autn = &autn_ie.value;
+        // §5.4.1.3.3: the challenge the stored RES* answers, sent again because
+        // the response was lost. It does not go to the USIM, whose SQN check it
+        // would fail; keys and SQN stay as they are.
+        if let (Some(res_star), Some(stored)) = (self.res_star, self.res_star_rand) {
+            if stored == *rand {
+                info!(
+                    "Authentication Request repeats the last RAND: the stored RES* is sent again"
+                );
+                return self.send_authentication_response(res_star);
+            }
+        }
         if autn.len() != 16 {
             warn!("AUTN has invalid length {} (expected 16)", autn.len());
             return self.send_authentication_failure(MmCause::MacFailure, None);
@@ -4290,19 +4370,10 @@ impl MmOrchestrator {
         // 1) MAC check (TS 24.501 5.4.1.3.6 c: cause #20)
         let expected_mac = m.f1(rand, &sqn, &amf_autn);
         if expected_mac != mac_autn {
-            warn!(
-                "AUTN MAC failure: expected {:02x?}, got {:02x?}",
-                expected_mac, mac_autn
-            );
-            self.auth_failure_count += 1;
-            let mut outs = self.send_authentication_failure(MmCause::MacFailure, None);
-            if self.auth_failure_count >= MAX_AUTH_FAILURES {
-                // TS 24.501 5.4.1.3.7: after the third consecutive failure
-                // the UE may treat the network as failed and reselect
-                warn!("{MAX_AUTH_FAILURES} consecutive authentication failures: network considered invalid");
-                outs.push(MmOutput::PlmnSearchNeeded);
-            }
-            return outs;
+            // Neither MAC is logged: the expected one makes a valid AUTN of a
+            // forged one.
+            warn!("AUTN MAC failure");
+            return self.send_authentication_failure(MmCause::MacFailure, None);
         }
         // Log the success case too. This is where the UE decides the network
         // proved knowledge of K (TS 33.501 §6.1.3.2), so it is as diagnostic as
@@ -4314,18 +4385,13 @@ impl MmOrchestrator {
         // for 5G authentication; cause #26 otherwise)
         if amf_autn[0] & 0x80 == 0 {
             warn!("AMF separation bit not set: non-5G authentication unacceptable");
-            self.auth_failure_count += 1;
             return self
                 .send_authentication_failure(MmCause::Non5gAuthenticationUnacceptable, None);
         }
 
         // 3) SQN range check (TS 33.102 Annex C.2: cause #21 with AUTS)
         if !self.sqn_in_range(&sqn) {
-            warn!(
-                "SQN out of range (received {:02x?}, SQN_MS {:02x?}): synch failure",
-                sqn, self.sqn_ms
-            );
-            self.auth_failure_count += 1;
+            warn!("SQN out of range: synch failure");
             let auts = self.compute_auts(&m, rand);
             return self.send_authentication_failure(MmCause::SynchFailure, Some(auts));
         }
@@ -4333,15 +4399,18 @@ impl MmOrchestrator {
         // Authentication accepted
         self.sqn_ms = sqn;
         self.auth_failure_count = 0;
+        self.restart_timers_stopped_by_auth_failure();
 
         let res = m.f2(rand);
         let ck = m.f3(rand);
         let ik = m.f4(rand);
 
-        let sn_name = self.identity.sn_name.as_bytes();
+        let sn_name = self.serving_network_name();
+        let sn_name = sn_name.as_bytes();
         let res_star = derive_res_star(&ck, &ik, sn_name, rand, &res);
         self.res_star = Some(res_star);
-        // TS 24.501 5.4.1.3.3: RES* is kept while T3516 runs
+        self.res_star_rand = Some(*rand);
+        // TS 24.501 5.4.1.3.3: RAND and RES* are kept while T3516 runs
         self.timers.start(TIMER_T3516, true);
 
         // Key hierarchy (TS 33.501 Annex A): KAUSF -> KSEAF -> KAMF with
@@ -4355,7 +4424,11 @@ impl MmOrchestrator {
             "5G-AKA succeeded: RES* computed, key hierarchy derived (ABBA {:02x?}, ngKSI {})",
             abba, req.ng_ksi.ksi
         );
+        self.send_authentication_response(res_star)
+    }
 
+    /// Send an AUTHENTICATION RESPONSE with RES*.
+    fn send_authentication_response(&mut self, res_star: [u8; 16]) -> Vec<MmOutput> {
         let response = AuthenticationResponse::with_res_star(res_star.to_vec());
         let mut pdu = Vec::new();
         response.encode(&mut pdu);
@@ -4382,36 +4455,67 @@ impl MmOrchestrator {
         use nextgsim_crypto::eap_aka_prime::run_eap_aka_prime;
         use nextgsim_crypto::kdf::hmac_sha256;
         use nextgsim_nas::{
-            decode_eap, encode_eap_to_vec, Eap, EapAkaPrime, EapAkaSubType, EapCode,
+            decode_eap, eap_aka_mac_input, encode_eap_to_vec, Eap, EapAkaPrime, EapAkaSubType,
+            EapCode, EapType,
         };
 
-        let Ok(eap) = decode_eap(&mut &eap_bytes[..]) else {
-            warn!("EAP-AKA': failed to decode EAP message");
-            return Vec::new();
+        // RFC 5448 §3.5: "unable to process packet".
+        const UNABLE_TO_PROCESS: u16 = 0;
+        let ch = match decode_eap(&mut &eap_bytes[..]) {
+            Ok(Eap::AkaPrime(ch)) if ch.code == EapCode::Request => ch,
+            // A request of this method that does not decode still has its
+            // identifier, which the error response needs.
+            Err(e)
+                if eap_bytes.first() == Some(&u8::from(EapCode::Request))
+                    && eap_bytes.get(4) == Some(&u8::from(EapType::EapAkaPrime)) =>
+            {
+                warn!("EAP-AKA': failed to decode the request: {e:?}");
+                return self.eap_challenge_failed(EapAkaPrime::client_error(
+                    EapCode::Response,
+                    eap_bytes[1],
+                    UNABLE_TO_PROCESS,
+                ));
+            }
+            other => {
+                warn!("EAP message is not an EAP-AKA' request: ignored ({other:?})");
+                return Vec::new();
+            }
         };
-        let Eap::AkaPrime(ch) = eap else {
-            warn!("EAP-AKA': EAP message is not AKA'");
-            return Vec::new();
-        };
+        let client_error =
+            || EapAkaPrime::client_error(EapCode::Response, ch.id, UNABLE_TO_PROCESS);
         if ch.sub_type != EapAkaSubType::AkaChallenge {
             warn!("EAP-AKA': expected AKA-Challenge, got {:?}", ch.sub_type);
-            return Vec::new();
+            return self.eap_challenge_failed(client_error());
         }
-        let (Some(rand_v), Some(autn_v), Some(net_name)) = (
-            ch.attributes.get_rand(),
-            ch.attributes.get_autn(),
+        let (Some(rand_v), Some(autn_v), Some(net_name), Some(kdf), Some((mac_input, mac))) = (
+            ch.attributes.get_rand().filter(|v| v.len() == 16),
+            ch.attributes.get_autn().filter(|v| v.len() == 16),
             ch.attributes.get_kdf_input(),
+            ch.attributes.get_kdf(),
+            eap_aka_mac_input(eap_bytes),
         ) else {
-            warn!("EAP-AKA' Challenge missing AT_RAND/AT_AUTN/AT_KDF_INPUT");
-            return Vec::new();
-        };
-        if rand_v.len() != 16 || autn_v.len() != 16 {
             warn!(
-                "EAP-AKA' RAND/AUTN length mismatch: rand={}, autn={}",
-                rand_v.len(),
-                autn_v.len()
+                "EAP-AKA' Challenge without a valid AT_RAND, AT_AUTN, AT_KDF_INPUT, AT_KDF or \
+                 AT_MAC"
             );
-            return Vec::new();
+            return self.eap_challenge_failed(client_error());
+        };
+        let reject = || EapAkaPrime::authentication_reject(EapCode::Response, ch.id);
+        // TS 24.501 §5.4.1.2.2.12 a): another key derivation function than 1 is
+        // treated like an incorrect AUTN.
+        if kdf != 1 {
+            warn!("EAP-AKA': key derivation function {kdf} is not supported");
+            return self.eap_challenge_failed(reject());
+        }
+        // §5.4.1.2.2.2 a), b): the name binds the authentication to the serving
+        // network, so it must be the one of the network the UE selected.
+        let own_name = self.serving_network_name();
+        if net_name != own_name.as_bytes() {
+            warn!(
+                "EAP-AKA': the challenge is for the network {:?}, the UE is on {own_name}",
+                String::from_utf8_lossy(&net_name)
+            );
+            return self.eap_challenge_failed(reject());
         }
         let mut rand = [0u8; 16];
         rand.copy_from_slice(&rand_v);
@@ -4429,30 +4533,17 @@ impl MmOrchestrator {
 
         if m.f1(&rand, &sqn, &amf_autn) != mac_autn {
             warn!("EAP-AKA' AUTN MAC failure");
-            let rej = EapAkaPrime::authentication_reject(EapCode::Response, ch.id);
-            let resp =
-                AuthenticationResponse::with_eap_message(encode_eap_to_vec(&Eap::AkaPrime(rej)));
-            let mut pdu = Vec::new();
-            resp.encode(&mut pdu);
-            return vec![MmOutput::SendNasPdu(self.protect_if_active(pdu))];
+            return self.eap_challenge_failed(reject());
         }
 
         if !self.sqn_in_range(&sqn) {
-            warn!(
-                "EAP-AKA' SQN out of range (received {:02x?}, SQN_MS {:02x?}): synch failure",
-                sqn, self.sqn_ms
-            );
+            warn!("EAP-AKA' SQN out of range: synch failure");
             let auts = self.compute_auts(&m, &rand);
             let mut sync = EapAkaPrime::synchronization_failure(EapCode::Response, ch.id);
             sync.attributes.put_auts(auts);
-            let resp =
-                AuthenticationResponse::with_eap_message(encode_eap_to_vec(&Eap::AkaPrime(sync)));
-            let mut pdu = Vec::new();
-            resp.encode(&mut pdu);
-            return vec![MmOutput::SendNasPdu(self.protect_if_active(pdu))];
+            return self.eap_challenge_failed(sync);
         }
 
-        self.sqn_ms = sqn;
         let res = m.f2(&rand);
         let ck = m.f3(&rand);
         let ik = m.f4(&rand);
@@ -4468,6 +4559,14 @@ impl MmOrchestrator {
             &sqn_xor_ak,
             self.identity.supi.as_bytes(),
         );
+
+        // §5.4.1.2.2.4: the last check, on a challenge whose AUTN is good. Only
+        // the AT_MAC covers the rest of the message.
+        if hmac_sha256(&keys.k_aut, &mac_input)[..16] != mac {
+            warn!("EAP-AKA' AT_MAC of the challenge is wrong");
+            return self.eap_challenge_failed(client_error());
+        }
+        self.sqn_ms = sqn;
 
         // Build EAP-Response/AKA'-Challenge with AT_RES and AT_MAC (RFC 9048 §9.4)
         let mut resp_eap = EapAkaPrime::new(EapCode::Response, ch.id, EapAkaSubType::AkaChallenge);
@@ -4485,6 +4584,7 @@ impl MmOrchestrator {
         let kamf = derive_kamf(&kseaf, self.identity.supi.as_bytes(), &abba);
         self.keep_new_native_context(ng_ksi, &abba, &kausf, &kseaf, &kamf);
         self.auth_failure_count = 0;
+        self.restart_timers_stopped_by_auth_failure();
 
         info!(
             "EAP-AKA' challenge accepted; EAP-Response/AKA'-Challenge built, key hierarchy derived"
@@ -4493,6 +4593,22 @@ impl MmOrchestrator {
         let mut pdu = Vec::new();
         resp.encode(&mut pdu);
         vec![MmOutput::SendNasPdu(self.protect_if_active(pdu))]
+    }
+
+    /// Answer a failed EAP-request/AKA'-challenge with `response` in an
+    /// AUTHENTICATION RESPONSE (TS 24.501 §5.4.1.2.2.4). No key and no SQN has
+    /// changed.
+    fn eap_challenge_failed(&mut self, response: nextgsim_nas::EapAkaPrime) -> Vec<MmOutput> {
+        use nextgsim_nas::{encode_eap_to_vec, Eap};
+        info!(
+            "Answering the EAP-AKA' challenge with {:?}",
+            response.sub_type
+        );
+        let message =
+            AuthenticationResponse::with_eap_message(encode_eap_to_vec(&Eap::AkaPrime(response)));
+        let mut pdu = Vec::new();
+        message.encode(&mut pdu);
+        self.authentication_failed(pdu)
     }
 
     /// Keep the 5G NAS security context a successful primary authentication
@@ -4578,11 +4694,69 @@ impl MmOrchestrator {
         };
         let mut pdu = Vec::new();
         failure.encode(&mut pdu);
-        // TS 24.501 5.4.1.3.6: start T3520 when sending Authentication Failure
-        self.timers.start(TIMER_T3520, true);
         info!("Sending Authentication Failure (cause #{})", cause as u8);
-        let pdu = self.protect_if_active(pdu);
-        vec![MmOutput::SendNasPdu(pdu)]
+        self.authentication_failed(pdu)
+    }
+
+    /// Send `pdu`, the message that tells the network its challenge failed (an
+    /// AUTHENTICATION FAILURE, or an AUTHENTICATION RESPONSE with the EAP
+    /// response for it), and do what goes with it (TS 24.501 §5.4.1.3.6,
+    /// §5.4.1.3.7 c) to f), §5.4.1.2.2.4): RAND and RES* go, the retransmission
+    /// timers stop and T3520 starts. After the third failure in a row, of any
+    /// kind, the network has failed the authentication check (item g)).
+    fn authentication_failed(&mut self, pdu: Vec<u8>) -> Vec<MmOutput> {
+        self.forget_res_star();
+        for timer in [TIMER_T3510, TIMER_T3517, TIMER_T3521] {
+            if self.timers.is_running(timer) == Some(true) {
+                self.timers.stop(timer, false);
+                self.timers_stopped_by_auth_failure.push(timer);
+            }
+        }
+        self.timers.start(TIMER_T3520, true);
+        self.auth_failure_count += 1;
+        let mut outs = vec![MmOutput::SendNasPdu(self.protect_if_active(pdu))];
+        if self.auth_failure_count >= MAX_AUTH_FAILURES {
+            warn!("{MAX_AUTH_FAILURES} consecutive authentication failures");
+            outs.extend(self.network_failed_authentication_check());
+        }
+        outs
+    }
+
+    /// Delete the stored RAND and RES* and stop T3516 (TS 24.501 §5.4.1.3.3).
+    fn forget_res_star(&mut self) {
+        self.timers.stop(TIMER_T3516, true);
+        self.res_star = None;
+        self.res_star_rand = None;
+    }
+
+    /// Start the retransmission timers an authentication failure stopped (TS
+    /// 24.501 §5.4.1.3.7): the network has been validated since, or is deemed to
+    /// have failed the check.
+    fn restart_timers_stopped_by_auth_failure(&mut self) {
+        for timer in std::mem::take(&mut self.timers_stopped_by_auth_failure) {
+            self.timers.start(timer, false);
+        }
+    }
+
+    /// TS 24.501 §5.4.1.3.7 g): the network failed the authentication check. The
+    /// RRC connection is released locally and the active cell barred; the
+    /// procedure the authentication belonged to goes on under its
+    /// retransmission timer.
+    fn network_failed_authentication_check(&mut self) -> Vec<MmOutput> {
+        warn!("The network failed the authentication check (TS 24.501 §5.4.1.3.7 g))");
+        self.timers.stop(TIMER_T3520, true);
+        self.auth_failure_count = 0;
+        if self.in_emergency_context() {
+            // Item g) is for a UE with no emergency service started or ongoing.
+            info!("Emergency service ongoing: the connection stays");
+            self.restart_timers_stopped_by_auth_failure();
+            return Vec::new();
+        }
+        let stopped = std::mem::take(&mut self.timers_stopped_by_auth_failure);
+        self.enter_5gmm_idle();
+        self.timers_stopped_by_auth_failure = stopped;
+        self.restart_timers_stopped_by_auth_failure();
+        vec![MmOutput::ReleaseConnectionAndBarCell]
     }
 
     /// Authentication Reject handling (TS 24.501 Section 5.4.1.3.5)
@@ -4621,7 +4795,7 @@ impl MmOrchestrator {
         self.timers.stop(TIMER_T3520, true);
         self.timers.stop(TIMER_T3521, true);
         self.stored_suci = None;
-        self.res_star = None;
+        self.end_authentication();
         if protected {
             // §5.4.1.3.5 1): the event counters set to their maximum.
             self.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
@@ -5127,8 +5301,11 @@ impl MmOrchestrator {
         self.sec.update_downlink_count(&count);
         self.secure_exchange = true;
         self.sec.activate();
-        // TS 24.501 5.4.1.3.3: stop T3516 on Security Mode Command
-        self.timers.stop(TIMER_T3516, true);
+        // TS 24.501 5.4.1.3.3: RAND, RES* and T3516 go on a Security Mode
+        // Command. One the network may send after an AUTHENTICATION FAILURE,
+        // under a context both have, validates it as a challenge would.
+        self.restart_timers_stopped_by_auth_failure();
+        self.end_authentication();
         info!(
             "Security Mode Command accepted: security context activated (NEA{} / NIA{}, ngKSI {})",
             cipher_alg as u8, integ_alg as u8, smc.ng_ksi.ksi
@@ -5370,6 +5547,7 @@ impl MmOrchestrator {
             .switch_mm_state(MmSubState::ServiceRequestInitiated);
         self.timers.start(TIMER_T3517, true);
         info!("Sending Service Request ({service_type:?}), T3517 started");
+        let kgnb = initial.then(|| self.kgnb_for_initial_nas()).flatten();
         let pdu = if initial && self.sec.is_active() {
             self.protect_initial_nas(plain, cleartext, |container| {
                 cleartext_only.nas_message_container = Some(container);
@@ -5380,7 +5558,24 @@ impl MmOrchestrator {
         } else {
             self.protect_if_active(plain)
         };
-        vec![MmOutput::SendNasPdu(pdu)]
+        std::iter::once(MmOutput::SendNasPdu(pdu))
+            .chain(kgnb)
+            .collect()
+    }
+
+    /// The K_gNB of the connection that the protected initial NAS message sent
+    /// next opens (TS 33.501 §6.8.1.2.2): "When the UE receives the AS SMC
+    /// without having received a NAS Security Mode Command, it shall use the NAS
+    /// uplink COUNT corresponding to the NAS message that initiated transition
+    /// from CM-IDLE to CM-CONNECTED state as freshness parameter". Call before
+    /// the message is protected, which advances the COUNT. A NAS security mode
+    /// procedure on the connection replaces it.
+    fn kgnb_for_initial_nas(&self) -> Option<MmOutput> {
+        if !self.sec.is_active() {
+            return None;
+        }
+        self.derive_kgnb_for_as_security(self.sec.uplink_count().to_u32())
+            .map(MmOutput::AsSecurityKgnb)
     }
 
     /// Protect an initial NAS message sent from 5GMM-IDLE with a valid 5G NAS
@@ -5927,9 +6122,7 @@ impl MmOrchestrator {
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 self.delete_registration_context();
                 self.equivalent_plmns.clear();
-                if !self.forbidden_plmns.contains(&self.identity.plmn_bcd) {
-                    self.forbidden_plmns.push(self.identity.plmn_bcd);
-                }
+                self.forbid_serving_plmn();
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
                 outs.push(MmOutput::ReleasePduSessionsLocally);
@@ -6845,8 +7038,22 @@ impl MmOrchestrator {
     }
 
     /// No secure exchange of NAS messages any more on this connection (#603).
+    ///
+    /// Called when the UE enters 5GMM-IDLE, which also ends an authentication in
+    /// progress: RAND and RES* go (TS 24.501 §5.4.1.3.3 d)) and T3520 stops
+    /// (§5.4.1.3.7).
     fn forget_secure_exchange(&mut self) {
         self.secure_exchange = false;
+        self.end_authentication();
+    }
+
+    /// The authentication procedure is over: RAND, RES* and T3516 go, T3520
+    /// stops, and no timer waits to be started again.
+    fn end_authentication(&mut self) {
+        self.forget_res_star();
+        self.timers.stop(TIMER_T3520, true);
+        self.auth_failure_count = 0;
+        self.timers_stopped_by_auth_failure.clear();
     }
 
     /// 5GMM-CONNECTED mode with RRC inactive indication (TS 24.501 §5.3.1.4,
@@ -7169,7 +7376,23 @@ impl MmOrchestrator {
     /// messages owned by the orchestrator and returns
     /// [`MmOutput::NotHandled`] with the deciphered plain PDU for
     /// everything else.
+    ///
+    /// A message that leaves the UE in 5GMM-DEREGISTERED while it holds PDU
+    /// sessions releases them locally, whatever the message was and protected or
+    /// not (TS 24.501 §5.1.3.2.1.2.2: no 5GMM context, so no sessions). First of
+    /// all outputs: a PLMN selection among them may register the UE again.
     pub fn handle_downlink(&mut self, raw: &[u8]) -> Vec<MmOutput> {
+        let mut outs = self.process_downlink(raw);
+        if self.active_pdu_sessions != 0
+            && self.state.is_deregistered()
+            && !outs.contains(&MmOutput::ReleasePduSessionsLocally)
+        {
+            outs.insert(0, MmOutput::ReleasePduSessionsLocally);
+        }
+        outs
+    }
+
+    fn process_downlink(&mut self, raw: &[u8]) -> Vec<MmOutput> {
         if raw.len() < 3 || raw[0] != 0x7E {
             warn!("Downlink NAS PDU too short or not 5GMM");
             return Vec::new();
@@ -7359,6 +7582,20 @@ impl MmOrchestrator {
                  TS 24.501 §4.4.4.2 allow-list: discarded"
             );
             return Vec::new();
+        }
+
+        // TS 24.501 §5.4.1.3.3 a): the answer to the procedure ends an
+        // authentication run inside it. The timer of the procedure is its
+        // handler's to stop.
+        if matches!(
+            msg_type,
+            MmMessageType::RegistrationAccept
+                | MmMessageType::RegistrationReject
+                | MmMessageType::ServiceAccept
+                | MmMessageType::ServiceReject
+        ) {
+            self.restart_timers_stopped_by_auth_failure();
+            self.end_authentication();
         }
 
         match msg_type {
@@ -8145,7 +8382,6 @@ mod tests {
             ],
             k: TEST_K,
             opc: compute_opc(&TEST_K, &TEST_OP),
-            sn_name: "5G:mnc070.mcc999.3gppnetwork.org".to_string(),
             imei_sv: DEFAULT_IMEISV.to_string(),
             ea_cap: 0xF0, // EA0-EA3
             ia_cap: 0x70, // IA1-IA3 (no IA0)
@@ -11286,7 +11522,9 @@ mod tests {
             u8::from(MmMessageType::AuthenticationResponse)
         );
 
-        // Replay with SQN = 3 (not greater than SQN_MS) -> synch failure
+        // Replay with SQN = 3 (not greater than SQN_MS) -> synch failure. The
+        // stored RAND is gone; with it the stored RES* would be sent (#849).
+        orch.forget_res_star();
         let pdu = build_auth_request_pdu([0, 0, 0, 0, 0, 3], [0x80, 0x00]);
         let outs = orch.handle_downlink(&pdu);
         let failure = first_sent_pdu(&outs);
@@ -11318,27 +11556,482 @@ mod tests {
         assert_eq!(decoded.mm_cause.value, MmCause::SynchFailure);
     }
 
+    /// An AUTHENTICATION REQUEST that fails in the given way.
+    fn failing_auth_request(cause: MmCause) -> Vec<u8> {
+        match cause {
+            MmCause::MacFailure => {
+                let mut autn = build_autn([0, 0, 0, 0, 0, 1], [0x80, 0x00]);
+                autn[15] ^= 0xFF;
+                let mut pdu = Vec::new();
+                AuthenticationRequest::for_5g_aka(
+                    NasKeySetIdentifier::new(
+                        nextgsim_nas::security::SecurityContextType::Native,
+                        0,
+                    ),
+                    Abba::new(vec![0x00, 0x00]),
+                    TEST_RAND,
+                    autn,
+                )
+                .encode(&mut pdu);
+                pdu
+            }
+            MmCause::Non5gAuthenticationUnacceptable => {
+                build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x00, 0x00])
+            }
+            MmCause::SynchFailure => build_auth_request_pdu([0; 6], [0x80, 0x00]),
+            other => panic!("not an authentication failure: {other:?}"),
+        }
+    }
+
+    fn failure_cause(outs: &[MmOutput]) -> MmCause {
+        let pdu = first_sent_pdu(outs);
+        assert_eq!(pdu[2], u8::from(MmMessageType::AuthenticationFailure));
+        AuthenticationFailure::decode(&mut &pdu[3..])
+            .unwrap()
+            .mm_cause
+            .value
+    }
+
+    /// TS 24.501 §5.4.1.3.7: three failures in a row of any kinds, and the
+    /// network has failed the check: local release, the cell barred, and the
+    /// registration goes on under T3510 (#850).
     #[test]
-    fn test_three_consecutive_mac_failures_trigger_plmn_search() {
+    fn three_consecutive_failures_of_any_kind_bar_the_cell_850() {
+        use MmCause::{MacFailure, Non5gAuthenticationUnacceptable, SynchFailure};
+        for causes in [
+            [MacFailure; 3],
+            [Non5gAuthenticationUnacceptable; 3],
+            [SynchFailure; 3],
+            [SynchFailure, MacFailure, Non5gAuthenticationUnacceptable],
+        ] {
+            let mut orch = new_orch();
+            orch.start_registration(RegistrationType::InitialRegistration);
+            orch.on_rrc_connection_setup();
+            for (i, cause) in causes.into_iter().enumerate() {
+                let outs = orch.handle_downlink(&failing_auth_request(cause));
+                assert_eq!(failure_cause(&outs), cause);
+                let third = i == 2;
+                assert_eq!(outs.contains(&MmOutput::ReleaseConnectionAndBarCell), third);
+                assert_eq!(orch.timers().t3510.is_running(), third, "{causes:?} {i}");
+                assert_eq!(orch.timers().t3520.is_running(), !third);
+            }
+            assert!(orch.state().is_idle());
+        }
+    }
+
+    /// A failure after T3520 ended is not consecutive to the one before.
+    #[test]
+    fn failures_without_t3520_between_them_are_not_consecutive_850() {
         let mut orch = new_orch();
-        let mut autn = build_autn([0, 0, 0, 0, 0, 1], [0x80, 0x00]);
-        autn[15] ^= 0xFF;
-        for i in 1..=MAX_AUTH_FAILURES {
-            let req = AuthenticationRequest::for_5g_aka(
-                NasKeySetIdentifier::new(nextgsim_nas::security::SecurityContextType::Native, 0),
-                Abba::new(vec![0x00, 0x00]),
-                TEST_RAND,
-                autn.clone(),
+        orch.start_registration(RegistrationType::InitialRegistration);
+        for _ in 0..4 {
+            let outs = orch.handle_downlink(&failing_auth_request(MmCause::MacFailure));
+            assert_eq!(outs.len(), 1, "{outs:?}");
+            orch.timers.stop(TIMER_T3520, true);
+        }
+    }
+
+    /// T3520 expiry: the network did not react to the failure (#850).
+    #[test]
+    fn t3520_expiry_releases_the_connection_and_bars_the_cell_850() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&failing_auth_request(MmCause::MacFailure));
+        assert!(!orch.timers().t3510.is_running());
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3520, true, 1));
+        assert_eq!(outs, vec![MmOutput::ReleaseConnectionAndBarCell]);
+        assert!(orch.timers().t3510.is_running());
+
+        // Not while an emergency service is ongoing.
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        orch.handle_downlink(&failing_auth_request(MmCause::MacFailure));
+        let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3520, true, 1));
+        assert!(outs.is_empty(), "{outs:?}");
+        assert!(orch.timers().t3510.is_running());
+    }
+
+    /// Each failure stops the retransmission timers and T3516 and deletes RES*;
+    /// a good challenge starts again only the timers that ran (#850).
+    #[test]
+    fn a_failed_challenge_stops_the_timers_and_a_good_one_restarts_them_850() {
+        for cause in [
+            MmCause::MacFailure,
+            MmCause::Non5gAuthenticationUnacceptable,
+            MmCause::SynchFailure,
+        ] {
+            let mut orch = new_orch();
+            orch.start_registration(RegistrationType::InitialRegistration);
+            orch.res_star = Some([1; 16]);
+            orch.res_star_rand = Some([2; 16]);
+            orch.timers.start(TIMER_T3516, true);
+
+            orch.handle_downlink(&failing_auth_request(cause));
+            assert!(!orch.timers().t3510.is_running(), "{cause:?}");
+            assert!(!orch.timers().t3516.is_running());
+            assert!(orch.res_star().is_none() && orch.res_star_rand.is_none());
+            assert!(orch.timers().t3520.is_running());
+
+            let good = build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]);
+            let outs = orch.handle_downlink(&good);
+            assert_eq!(
+                first_sent_pdu(&outs)[2],
+                u8::from(MmMessageType::AuthenticationResponse)
             );
-            let mut pdu = Vec::new();
-            req.encode(&mut pdu);
-            let outs = orch.handle_downlink(&pdu);
-            if i == MAX_AUTH_FAILURES {
-                assert!(outs.contains(&MmOutput::PlmnSearchNeeded));
+            assert!(orch.timers().t3510.is_running(), "{cause:?}");
+            assert!(!orch.timers().t3517.is_running() && !orch.timers().t3521.is_running());
+            assert!(!orch.timers().t3520.is_running());
+        }
+    }
+
+    /// TS 24.501 §5.4.1.3.3: the same RAND again gets the same RES*, with keys
+    /// and SQN as they were; another RAND goes to the USIM (#849).
+    #[test]
+    fn a_repeated_authentication_request_gets_the_stored_res_star_849() {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let request = build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]);
+        let first = orch.handle_downlink(&request);
+        let (kamf, sqn) = (orch.security_context().keys().kamf().copied(), orch.sqn_ms);
+        assert_eq!(orch.handle_downlink(&request), first);
+        assert_eq!(orch.security_context().keys().kamf().copied(), kamf);
+        assert_eq!(orch.sqn_ms, sqn);
+        assert!(!orch.timers().t3520.is_running());
+
+        orch.res_star_rand = Some([0xEE; 16]);
+        let outs = orch.handle_downlink(&request);
+        assert_eq!(failure_cause(&outs), MmCause::SynchFailure);
+    }
+
+    /// The RAND and RES* go with T3516, a SECURITY MODE COMMAND, 5GMM-IDLE and a
+    /// REGISTRATION REJECT (TS 24.501 §5.4.1.3.3 a) to d), #849).
+    #[test]
+    fn the_stored_rand_and_res_star_are_deleted_849() {
+        let gone = |orch: &MmOrchestrator, why: &str| {
+            assert!(
+                orch.res_star.is_none() && orch.res_star_rand.is_none(),
+                "{why}"
+            );
+            assert!(!orch.timers().t3516.is_running(), "{why}");
+        };
+        gone(&establish_security_context(), "SECURITY MODE COMMAND");
+
+        let authenticated = || {
+            let mut orch = new_orch();
+            orch.start_registration(RegistrationType::InitialRegistration);
+            orch.on_rrc_connection_setup();
+            orch.handle_downlink(&build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0]));
+            assert!(orch.res_star_rand.is_some());
+            orch
+        };
+        let mut orch = authenticated();
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3516, true, 1));
+        gone(&orch, "T3516");
+        let mut orch = authenticated();
+        orch.on_nas_signalling_connection_released();
+        gone(&orch, "5GMM-IDLE");
+        let mut orch = authenticated();
+        orch.handle_downlink(&build_registration_reject_pdu(MmCause::Congestion, None));
+        gone(&orch, "REGISTRATION REJECT");
+    }
+
+    /// TS 24.501 §9.12.1, examples 1 and 2, and an MNC of three digits (#844).
+    #[test]
+    fn the_serving_network_name_is_the_one_of_the_spec_844() {
+        let plmn = encode_plmn_bcd(234, 15, false);
+        assert_eq!(
+            serving_network_name(plmn, None),
+            "5G:mnc015.mcc234.3gppnetwork.org"
+        );
+        assert_eq!(
+            serving_network_name(plmn, Some("123456abcde")),
+            "5G:mnc015.mcc234.3gppnetwork.org:123456ABCDE"
+        );
+        assert_eq!(
+            serving_network_name(encode_plmn_bcd(310, 410, true), None),
+            "5G:mnc410.mcc310.3gppnetwork.org"
+        );
+        assert_eq!(
+            serving_network_name(encode_plmn_bcd(1, 1, true), None),
+            "5G:mnc001.mcc001.3gppnetwork.org"
+        );
+    }
+
+    /// RES* and the keys of 5G AKA are bound to the network the UE is on, not to
+    /// its home PLMN: the visited PLMN, and an SNPN with its NID (#844).
+    #[test]
+    fn five_g_aka_uses_the_name_of_the_serving_network_844() {
+        let visited = [0x32, 0xF4, 0x51, 0, 0, 1]; // 234/15
+        for (tai, nid, name) in [
+            (None, None, "5G:mnc070.mcc999.3gppnetwork.org"),
+            (Some(visited), None, "5G:mnc015.mcc234.3gppnetwork.org"),
+            (
+                Some(visited),
+                Some("7AB01234567"),
+                "5G:mnc015.mcc234.3gppnetwork.org:7AB01234567",
+            ),
+        ] {
+            let mut identity = test_identity();
+            identity.snpn_nid = nid.map(str::to_string);
+            let mut orch = MmOrchestrator::new(identity);
+            if let Some(tai) = tai {
+                orch.set_serving_tai(tai);
+            }
+            orch.start_registration(RegistrationType::InitialRegistration);
+            let request = build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]);
+            let outs = orch.handle_downlink(&request);
+            let pdu = first_sent_pdu(&outs);
+            let response = AuthenticationResponse::decode(&mut &pdu[3..]).unwrap();
+
+            // What the AUSF expects for the name the AMF gives it.
+            let m = Milenage::new(&TEST_K, &compute_opc(&TEST_K, &TEST_OP));
+            let (ck, ik) = (m.f3(&TEST_RAND), m.f4(&TEST_RAND));
+            let xres_star =
+                derive_res_star(&ck, &ik, name.as_bytes(), &TEST_RAND, &m.f2(&TEST_RAND));
+            assert_eq!(
+                response.auth_response_parameter.unwrap().value,
+                xres_star.to_vec(),
+                "{name}"
+            );
+            let mut sqn_xor_ak = TEST_AK;
+            sqn_xor_ak[5] ^= 1;
+            let kausf = derive_kausf(&ck, &ik, name.as_bytes(), &sqn_xor_ak);
+            assert_eq!(orch.security_context().keys().kausf(), Some(&kausf));
+        }
+    }
+
+    /// The configured NID goes to the AMF in the form the name has (#844).
+    #[test]
+    fn a_configured_nid_is_used_in_upper_case_844() {
+        let config = UeConfig {
+            snpn_config: Some(nextgsim_common::config::SnpnConfig {
+                nid: "7ab0123456f".to_string(),
+                cag_ids: Vec::new(),
+                onboarding_enabled: false,
+            }),
+            ..Default::default()
+        };
+        let identity = MmUeIdentity::from_config(&config, Vec::new());
+        assert_eq!(identity.snpn_nid.as_deref(), Some("7AB0123456F"));
+    }
+
+    /// The EAP response to `eap`, and the UE after it.
+    fn answer_eap(eap: Vec<u8>) -> (nextgsim_nas::EapAkaPrime, Vec<MmOutput>, MmOrchestrator) {
+        let mut orch = new_orch();
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let mut pdu = Vec::new();
+        AuthenticationRequest::for_eap_aka(
+            NasKeySetIdentifier::new(nextgsim_nas::security::SecurityContextType::Native, 0),
+            Abba::new(vec![0x00, 0x00]),
+            eap,
+        )
+        .encode(&mut pdu);
+        let outs = orch.handle_downlink(&pdu);
+        let sent = first_sent_pdu(&outs);
+        let message = AuthenticationResponse::decode(&mut &sent[3..])
+            .unwrap()
+            .eap_message
+            .unwrap()
+            .data;
+        match nextgsim_nas::decode_eap(&mut &message[..]).unwrap() {
+            nextgsim_nas::Eap::AkaPrime(response) => (response, outs, orch),
+            other => panic!("not EAP-AKA': {other:?}"),
+        }
+    }
+
+    /// TS 24.501 §5.4.1.2.2.2, §5.4.1.2.2.4, §5.4.1.2.2.12: a challenge for
+    /// another network, with another KDF, with a wrong AUTN or AT_MAC, or one
+    /// that does not decode is refused, with no new keys and the SQN as it was
+    /// (#846).
+    #[test]
+    fn a_bad_eap_aka_prime_challenge_is_refused_846() {
+        use nextgsim_nas::{Eap, EapAkaSubType, EapAttributeType, EapCode};
+        const NAME: &[u8] = b"5G:mnc070.mcc999.3gppnetwork.org";
+        const SQN: [u8; 6] = [0, 0, 0, 0, 0, 1];
+        let good = build_eap_aka_challenge(SQN, [0x80, 0], NAME);
+        let changed = |change: &dyn Fn(&mut nextgsim_nas::EapAkaPrime)| {
+            let Ok(Eap::AkaPrime(mut ch)) = nextgsim_nas::decode_eap(&mut &good[..]) else {
+                panic!("the good challenge decodes");
+            };
+            change(&mut ch);
+            sign_eap(ch, SQN, NAME)
+        };
+        let mut wrong_mac = good.clone();
+        *wrong_mac.last_mut().unwrap() ^= 1;
+        let mut cut = good.clone();
+        cut.truncate(good.len() - 4);
+        let mut second_kdf_only = changed(&|ch| ch.attributes.put_kdf(2));
+        // [2, 1]: the first function is the one the message is keyed with.
+        second_kdf_only.extend_from_slice(&[24, 1, 0, 1]);
+        let len = (second_kdf_only.len() as u16).to_be_bytes();
+        second_kdf_only[2..4].copy_from_slice(&len);
+
+        let reject = EapAkaSubType::AkaAuthenticationReject;
+        let client_error = EapAkaSubType::AkaClientError;
+        for (what, eap, expected) in [
+            (
+                "another network's name",
+                build_eap_aka_challenge(SQN, [0x80, 0], b"5G:mnc015.mcc234.3gppnetwork.org"),
+                reject,
+            ),
+            ("KDF 2", changed(&|ch| ch.attributes.put_kdf(2)), reject),
+            ("KDF 2, then 1", second_kdf_only, reject),
+            (
+                "wrong AUTN",
+                changed(&|ch| {
+                    ch.attributes
+                        .put_raw_attribute(EapAttributeType::AtAutn, vec![0; 18]);
+                }),
+                reject,
+            ),
+            ("wrong AT_MAC", wrong_mac, client_error),
+            ("cut short", cut, client_error),
+            (
+                "AT_RAND of a wrong length",
+                changed(&|ch| {
+                    ch.attributes
+                        .put_raw_attribute(EapAttributeType::AtRand, vec![0; 6]);
+                }),
+                client_error,
+            ),
+            (
+                "not a challenge",
+                changed(&|ch| ch.sub_type = EapAkaSubType::AkaNotification),
+                client_error,
+            ),
+            (
+                "SQN used before",
+                build_eap_aka_challenge([0; 6], [0x80, 0], NAME),
+                EapAkaSubType::AkaSynchronizationFailure,
+            ),
+        ] {
+            let (response, outs, orch) = answer_eap(eap);
+            assert_eq!(response.sub_type, expected, "{what}");
+            assert_eq!((response.code, response.id), (EapCode::Response, 42));
+            assert_eq!(outs.len(), 1, "{what}");
+            assert!(!orch.security_context().keys().has_kamf(), "{what}");
+            assert_eq!(orch.sqn_ms, [0; 6], "{what}");
+            assert!(orch.timers().t3520.is_running() && !orch.timers().t3510.is_running());
+        }
+        let (response, _, orch) = answer_eap(good);
+        assert_eq!(response.sub_type, EapAkaSubType::AkaChallenge);
+        assert!(orch.security_context().keys().has_kamf());
+        assert!(orch.timers().t3510.is_running());
+    }
+
+    /// The K_gNB the AMF derives at the uplink COUNT of the message that opens
+    /// the connection (TS 33.501 §6.8.1.2.2, #852).
+    #[test]
+    fn a_connection_opened_by_a_protected_message_gets_a_new_kgnb_852() {
+        let handed_down = |outs: &[MmOutput]| {
+            outs.iter().find_map(|out| match out {
+                MmOutput::AsSecurityKgnb(kgnb) => Some(*kgnb),
+                _ => None,
+            })
+        };
+        let mut seen = Vec::new();
+        for update in [false, true] {
+            let mut orch = registered_idle_updated();
+            let kamf = *orch.security_context().keys().kamf().unwrap();
+            let count = orch.security_context().uplink_count().to_u32();
+            let outs = if update {
+                orch.start_registration(RegistrationType::MobilityRegistrationUpdating)
             } else {
-                assert!(!outs.contains(&MmOutput::PlmnSearchNeeded));
+                orch.start_service_request(ServiceType::Data, Some(1 << 1))
+            };
+            // The COUNT of the message is its sequence number.
+            assert_eq!(u32::from(first_sent_pdu(&outs)[6]), count & 0xFF);
+            let kgnb = handed_down(&outs).expect("K_gNB for the new connection");
+            assert_eq!(kgnb, derive_kgnb(&kamf, count, ACCESS_TYPE_3GPP));
+            seen.push(kgnb);
+        }
+        // On the connection that is up already, the K_gNB in use stays.
+        let mut orch = registered_idle_updated();
+        orch.on_rrc_connection_setup();
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        assert!(!outs.is_empty() && handed_down(&outs).is_none());
+        // With no security context there is no K_AMF to derive one from.
+        let outs = new_orch().start_registration(RegistrationType::InitialRegistration);
+        assert!(handed_down(&outs).is_none());
+    }
+
+    /// #11 and #73 in a visited PLMN forbid that PLMN, once, and never the home
+    /// PLMN (TS 24.501 §5.5.1.2.5, #853).
+    #[test]
+    fn a_reject_in_a_visited_plmn_forbids_that_plmn_853() {
+        let visited = [0x32, 0xF4, 0x51];
+        for cause in [
+            MmCause::PlmnNotAllowed,
+            MmCause::ServingNetworkNotAuthorized,
+        ] {
+            for service in [false, true] {
+                let mut orch = registered_idle_updated();
+                orch.set_serving_tai([visited[0], visited[1], visited[2], 0, 0, 1]);
+                for _ in 0..2 {
+                    if service {
+                        orch.handle_service_reject(&plain_service_reject(cause), true);
+                    } else {
+                        orch.handle_registration_reject(
+                            &build_registration_reject_pdu(cause, None),
+                            true,
+                        );
+                    }
+                }
+                assert_eq!(orch.forbidden_plmns(), &[visited], "{cause:?} {service}");
             }
         }
+    }
+
+    /// A reject that takes a registered UE to 5GMM-DEREGISTERED releases its PDU
+    /// sessions, before anything that may register it again (#845).
+    #[test]
+    fn a_reject_that_deregisters_releases_the_pdu_sessions_845() {
+        let updating = || {
+            let mut orch = registered_idle_updated();
+            orch.on_pdu_session_established(1);
+            orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+            orch.on_rrc_connection_setup();
+            orch
+        };
+        for cause in [
+            MmCause::IllegalUe,
+            MmCause::IllegalMe,
+            MmCause::FiveGsServicesNotAllowed,
+            MmCause::PlmnNotAllowed,
+            MmCause::TrackingAreaNotAllowed,
+            MmCause::ServingNetworkNotAuthorized,
+        ] {
+            for protected in [true, false] {
+                let mut orch = updating();
+                let reject = build_registration_reject_pdu(cause, None);
+                let pdu = if protected {
+                    integrity_protected_662(&orch, &reject, 40)
+                } else {
+                    reject
+                };
+                let outs = orch.handle_downlink(&pdu);
+                assert!(orch.state().is_deregistered(), "{cause:?} {protected}");
+                assert_eq!(
+                    outs.iter()
+                        .position(|o| *o == MmOutput::ReleasePduSessionsLocally),
+                    Some(0),
+                    "{cause:?} {protected}: {outs:?}"
+                );
+            }
+        }
+        let mut orch = updating();
+        orch.usim_invalid_events = USIM_INVALID_EVENTS_MAX;
+        orch.timers.start(TIMER_T3516, true);
+        let outs = orch.handle_downlink(&plain_authentication_reject());
+        assert!(orch.state().is_deregistered());
+        assert_eq!(outs[0], MmOutput::ReleasePduSessionsLocally);
+
+        // A reject that keeps the UE registered keeps its sessions.
+        let mut orch = updating();
+        let congestion = build_registration_reject_pdu(MmCause::Congestion, Some(0x21));
+        let outs = orch.handle_downlink(&integrity_protected_662(&orch, &congestion, 40));
+        assert!(orch.state().is_registered());
+        assert!(!outs.contains(&MmOutput::ReleasePduSessionsLocally));
     }
 
     #[test]
@@ -12322,7 +13015,8 @@ mod tests {
         for i in 0..6 {
             sqn_xor_ak[i] = sqn[i] ^ ak[i];
         }
-        let sn_name = orch.identity.sn_name.as_bytes();
+        let sn_name = orch.serving_network_name();
+        let sn_name = sn_name.as_bytes();
         let kausf = derive_kausf(&ck, &ik, sn_name, &sqn_xor_ak);
         let kseaf = derive_kseaf(&kausf, sn_name);
         context_with_keys_637(orch, &kausf, &kseaf, abba)
@@ -12897,7 +13591,7 @@ mod tests {
 
         let mut orch = registered_ue_in(CmState::Connected);
         let mut old = orch.security_context().clone();
-        let net_name = orch.identity.sn_name.clone();
+        let net_name = orch.serving_network_name();
         let mut req = Vec::new();
         AuthenticationRequest::for_eap_aka(
             NasKeySetIdentifier::new(SecurityContextType::Native, 1),
@@ -12972,7 +13666,7 @@ mod tests {
     /// Annex F) (#665).
     fn eap_aka_prime_keys_665(orch: &MmOrchestrator, sqn: [u8; 6]) -> ([u8; 32], [u8; 32]) {
         use nextgsim_crypto::eap_aka_prime::run_eap_aka_prime;
-        let net_name = orch.identity.sn_name.clone();
+        let net_name = orch.serving_network_name();
         let m = Milenage::new(&TEST_K, &compute_opc(&TEST_K, &TEST_OP));
         let (ck, ik, ak) = (m.f3(&TEST_RAND), m.f4(&TEST_RAND), m.f5(&TEST_RAND));
         let mut sqn_xor_ak = [0u8; 6];
@@ -12997,7 +13691,7 @@ mod tests {
         AuthenticationRequest::for_eap_aka(
             NasKeySetIdentifier::new(SecurityContextType::Native, ksi),
             Abba::new(abba.to_vec()),
-            build_eap_aka_challenge(sqn, [0x80, 0x00], orch.identity.sn_name.as_bytes()),
+            build_eap_aka_challenge(sqn, [0x80, 0x00], orch.serving_network_name().as_bytes()),
         )
         .encode(&mut req);
         req
@@ -13393,6 +14087,8 @@ mod tests {
         const SECOND_ABBA: [u8; 2] = [0x00, 0x00];
         let (mut orch, mut old, _) = reauthenticated_637();
         old.increment_uplink_count().expect("COUNT");
+        // The vectors have one RAND only; the stored one would be a repeat (#849).
+        orch.forget_res_star();
         let req = auth_request_637(2, &SECOND_ABBA, SECOND_SQN, [0x80, 0x00], false);
         let outs = orch.handle_downlink(&protected_with_637(&old, &req, 3));
         let (_, plain) = opened_637(&old, first_sent_pdu(&outs));
@@ -16795,7 +17491,14 @@ mod tests {
         orch.state_mut().switch_cm_state(CmState::Idle);
 
         let first = orch.start_service_request(ServiceType::Data, uplink_data_status(&[1]));
-        assert_eq!(first.len(), 1, "{first:?}");
+        // The request, and the K_gNB of the connection it opens (#852).
+        assert!(
+            matches!(
+                first[..],
+                [MmOutput::SendNasPdu(_), MmOutput::AsSecurityKgnb(_)]
+            ),
+            "{first:?}"
+        );
         let count_after_first = orch.sec.uplink_count().to_u32();
         assert!(orch.service_request_in_progress());
 
@@ -20082,9 +20785,7 @@ mod tests {
     /// Build an EAP-Request/AKA'-Challenge using the TS 35.207 Test Set 1
     /// credentials. The AUTN is computed so it passes the f1 MAC check.
     fn build_eap_aka_challenge(sqn: [u8; 6], amf: [u8; 2], net_name: &[u8]) -> Vec<u8> {
-        use nextgsim_nas::{
-            encode_eap_to_vec, Eap, EapAkaPrime, EapAkaSubType, EapAttributeType, EapCode,
-        };
+        use nextgsim_nas::{EapAkaPrime, EapAkaSubType, EapAttributeType, EapCode};
 
         let autn_v = build_autn(sqn, amf);
         let mut ch = EapAkaPrime::new(EapCode::Request, 42, EapAkaSubType::AkaChallenge);
@@ -20105,15 +20806,38 @@ mod tests {
         let name_len = (net_name.len() as u16).to_be_bytes();
         let mut kdf_input = vec![name_len[0], name_len[1]];
         kdf_input.extend_from_slice(net_name);
+        while (kdf_input.len() + 2) % 4 != 0 {
+            kdf_input.push(0);
+        }
         ch.attributes
             .put_raw_attribute(EapAttributeType::AtKdfInput, kdf_input);
 
         // AT_KDF = 1 (RFC 9048 §3.3 key derivation function)
         ch.attributes.put_kdf(1);
 
-        // AT_MAC: zero placeholder (UE implementation does not verify challenge AT_MAC)
+        // AT_MAC over the packet with its value zero (RFC 5448 §3, RFC 4187 §10.15)
         ch.attributes.put_mac(&[0u8; 16]);
+        sign_eap(ch, sqn, net_name)
+    }
 
+    /// Encode `ch` with the AT_MAC the AUSF calculates for the test subscriber.
+    fn sign_eap(mut ch: nextgsim_nas::EapAkaPrime, sqn: [u8; 6], net_name: &[u8]) -> Vec<u8> {
+        use nextgsim_nas::{encode_eap_to_vec, Eap};
+        ch.attributes.replace_mac(&[0u8; 16]);
+        let m = Milenage::new(&TEST_K, &compute_opc(&TEST_K, &TEST_OP));
+        let sqn_xor_ak: Vec<u8> = sqn.iter().zip(TEST_AK).map(|(s, a)| s ^ a).collect();
+        let (keys, _) = nextgsim_crypto::eap_aka_prime::run_eap_aka_prime(
+            &m.f3(&TEST_RAND),
+            &m.f4(&TEST_RAND),
+            net_name,
+            &sqn_xor_ak,
+            b"999700000000001",
+        );
+        let mac = nextgsim_crypto::kdf::hmac_sha256(
+            &keys.k_aut,
+            &encode_eap_to_vec(&Eap::AkaPrime(ch.clone())),
+        );
+        ch.attributes.replace_mac(&mac[..16]);
         encode_eap_to_vec(&Eap::AkaPrime(ch))
     }
 

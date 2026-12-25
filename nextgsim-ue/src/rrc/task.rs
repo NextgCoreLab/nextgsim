@@ -6525,8 +6525,11 @@ impl RrcTask {
     }
 
     /// Handle local release connection request from NAS
-    async fn handle_local_release_connection(&mut self, _treat_barred: bool) {
-        info!("Local release connection requested");
+    async fn handle_local_release_connection(&mut self, treat_barred: bool) {
+        info!("Local release connection requested (cell treated as barred: {treat_barred})");
+        if let Some(cell_id) = self.serving_cell_id.filter(|_| treat_barred) {
+            self.cell_selector.bar_cell(cell_id);
+        }
 
         // Upper-layer abort of the connection: stop T300 if establishment was
         // in flight (TS 38.331 §5.3.3.2 stops T300 on abort by upper layers) so
