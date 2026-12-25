@@ -408,9 +408,18 @@ async fn the_ue_ambr_reaches_the_gtp_task_from_every_message_891() {
         assert_eq!(told_ambrs(&mut gtp), expected);
     }
 
+    // INITIAL CONTEXT SETUP REQUEST
+    let mut request = racs_ics(ran_ue_ngap_id, None, None);
+    request.ue_aggregate_max_bit_rate = ambr(1500, 150);
+    task.handle_initial_context_setup_request(1, 1, request)
+        .await;
+    assert!(told_ambrs(&mut gtp).contains(&(1500, 150)));
+
     // UE CONTEXT MODIFICATION REQUEST
+    let amf_ue_ngap_id = task.find_ue_context(UE).expect("UE").amf_ue_ngap_id;
+    let amf_ue_ngap_id = amf_ue_ngap_id.expect("AMF ID") as u64;
     let request = UeContextModificationRequestData {
-        amf_ue_ngap_id: 4242,
+        amf_ue_ngap_id,
         ran_ue_ngap_id,
         ue_aggregate_max_bit_rate: ambr(2000, 200),
         ue_security_capabilities: None,

@@ -1132,6 +1132,23 @@ pub fn is_pdu_session_resource_modify_response(pdu: &NGAP_PDU) -> bool {
 mod tests {
     use super::*;
 
+    /// #891: the UE-AMBR of a PDU SESSION RESOURCE SETUP REQUEST, given in octets.
+    #[test]
+    fn the_ue_ambr_of_a_setup_request_is_read_891() {
+        let ids = [0, 0x0a, 0, 2, 0, 7, 0, 0x55, 0, 2, 0, 1];
+        // DL 1000 bit/s in two octets, UL 100 bit/s in one
+        let ambr = [0, 0x6e, 0x40, 5, 0x04, 0x03, 0xe8, 0x00, 0x64];
+        let list = [0, 0x4a, 0, 7, 0, 0, 5, 0, 0x20, 1, 0xaa];
+        for (count, ambr) in [(4, &ambr[..]), (3, &[][..])] {
+            let body = [&[0, 0, count][..], &ids, ambr, &list].concat();
+            let pdu = [&[0, 29, 0, body.len() as u8][..], &body].concat();
+            let request = decode_pdu_session_resource_setup_request(&pdu).expect("decode");
+            assert_eq!(request.pdu_session_resource_setup_list.len(), 1);
+            let rate = request.ue_aggregate_max_bit_rate.map(|r| (r.dl, r.ul));
+            assert_eq!(rate, (count == 4).then_some((1000, 100)));
+        }
+    }
+
     fn create_test_setup_response_params() -> PduSessionResourceSetupResponseParams {
         PduSessionResourceSetupResponseParams {
             amf_ue_ngap_id: 12345,
