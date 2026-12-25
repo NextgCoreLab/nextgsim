@@ -422,6 +422,7 @@ impl RlsTask {
         ue_id: i32,
         drb_id: i32,
         security: Option<nextgsim_pdcp::PdcpSecurity>,
+        reestablish: bool,
     ) {
         let protected = security.is_some();
         self.pdcp_entity_for(ue_id, drb_id).set_security(security);
@@ -431,6 +432,34 @@ impl RlsTask {
             ue_id,
             drb_id
         );
+        if reestablish {
+            self.reestablish_drbs(ue_id, Some(drb_id));
+        }
+    }
+
+    /// Re-establish the DRBs of `ue_id`, or `only` one, after a reconfiguration with
+    /// sync, as the UE does (#994). The RLC entity is created anew on its next use
+    /// (TS 38.322 §5.1.2). PDCP keeps its keys and restarts its COUNTs, and delivers
+    /// what it held (TS 38.323 §5.1.2).
+    fn reestablish_drbs(&mut self, ue_id: i32, only: Option<i32>) {
+        let concerned =
+            |&(ue, drb): &(i32, i32)| ue == ue_id && only.is_none_or(|only| only == drb);
+        self.rlc_entities.retain(|key, _| !concerned(key));
+        #[cfg(feature = "drb-pdcp")]
+        {
+            let mut delivered = Vec::new();
+            for (key, pdcp) in &mut self.pdcp_entities {
+                if concerned(key) {
+                    delivered.extend(
+                        pdcp.reestablish()
+                            .into_iter()
+                            .map(|sdu| (key.0, key.1, sdu)),
+                    );
+                }
+            }
+            self.deliver_held_sdus(delivered);
+        }
+        debug!("UE[{ue_id}]: DRB L2 entities re-established");
     }
 
     /// Milliseconds since the task started, for the PDCP timers.
@@ -617,9 +646,15 @@ impl RlsTask {
                 delivered.push((*ue_id, *drb_id, sdu));
             }
         }
+        self.deliver_held_sdus(delivered);
+    }
+
+    /// Hands the uplink SDUs (UE, DRB, SDU) that PDCP held for reordering to GTP-U.
+    #[cfg(feature = "drb-pdcp")]
+    fn deliver_held_sdus(&mut self, delivered: Vec<(i32, i32, Vec<u8>)>) {
         for (ue_id, drb_id, sdu) in delivered {
             debug!(
-                "PDCP t-Reordering released an SDU: ue_id={ue_id}, drb_id={drb_id}, len={}",
+                "PDCP released a held SDU: ue_id={ue_id}, drb_id={drb_id}, len={}",
                 sdu.len()
             );
             // This is the SAME uplink SDU `handle_uplink_data` would have forwarded had
@@ -1960,13 +1995,16 @@ impl Task for RlsTask {
                                     self.handle_downlink_data(ue_id, psi, drb_id, pdu).await;
                                 }
                                 #[cfg(feature = "up-security")]
-                                RlsMessage::InstallDrbSecurity { ue_id, psi, drb_id, security } => {
+                                RlsMessage::InstallDrbSecurity { ue_id, psi, drb_id, security, reestablish } => {
                                     // The PSI is recorded alongside the entity so an
                                     // uplink SDU on this bearer can find its GTP-U
                                     // tunnel even when the keys arrive before any
                                     // traffic does -- which is the normal order.
                                     self.drb_to_psi.insert((ue_id, drb_id), psi);
-                                    self.install_drb_security(ue_id, drb_id, security.map(|b| *b));
+                                    self.install_drb_security(ue_id, drb_id, security.map(|b| *b), reestablish);
+                                }
+                                RlsMessage::ReestablishUeDrbs { ue_id } => {
+                                    self.reestablish_drbs(ue_id, None);
                                 }
                                 RlsMessage::ReleaseUeDrbs { ue_id } => {
                                     self.release_ue_drbs(ue_id);
@@ -3654,6 +3692,34 @@ mod tests {
             RlcMode::UnacknowledgedMode,
             "an unlisted PSI keeps the UM default"
         );
+    }
+
+    /// #994, TS 38.322 §5.1.2, TS 38.323 §5.1.2: a reconfiguration with sync restarts
+    /// the DRBs of that UE, as at the UE, and of no other.
+    #[test]
+    fn a_reconfiguration_with_sync_restarts_the_drbs_of_the_ue_994() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base);
+        for ue in [1, 2] {
+            task.register_session_drbs(ue, 5, &[5]);
+            task.rlc_entity_for(ue, 5, 5);
+            #[cfg(feature = "drb-pdcp")]
+            {
+                let pdcp = task.pdcp_entity_for(ue, 5);
+                pdcp.submit_sdu(b"packet", 0);
+                pdcp.take_transmittable(0);
+            }
+        }
+        task.reestablish_drbs(1, None);
+        assert!(!task.rlc_entities.contains_key(&(1, 5)));
+        assert!(task.rlc_entities.contains_key(&(2, 5)));
+        assert_eq!(task.psi_for_drb(1, 5), 5, "the DRB stays");
+        #[cfg(feature = "drb-pdcp")]
+        {
+            assert_eq!(task.pdcp_entity_for(1, 5).tx_count_for_next_sdu(), 0);
+            assert_eq!(task.pdcp_entity_for(2, 5).tx_count_for_next_sdu(), 1);
+        }
     }
 
     /// **#683**: a GBR DRB whose first packet is uplink goes to its own PDU

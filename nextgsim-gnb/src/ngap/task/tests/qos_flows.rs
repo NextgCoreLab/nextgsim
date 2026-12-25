@@ -239,7 +239,7 @@ async fn every_drb_of_a_session_gets_its_keys_952() {
         } else {
             assert_eq!(keyed(&mut rls), vec![(3, 2, true), (19, 18, true)]);
         }
-        task.handle_as_key_refreshed(UE, [0x5a; 32]).await;
+        task.handle_as_key_refreshed(UE, [0x5a; 32], false).await;
         assert_eq!(keyed(&mut rls), vec![(3, 2, true), (19, 18, true)]);
     }
 }

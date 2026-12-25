@@ -168,6 +168,9 @@ pub struct RrcUeContext {
     /// re-establishment then falls back to `RRCSetup` — a context the network
     /// cannot verify is a context it must not restore.
     pub reestablishment_security: Option<ReestablishmentSecurity>,
+    /// A new K_gNB of the AMF that the UE was not told of yet (TS 33.501 §6.9.4.4,
+    /// #994).
+    pub(crate) new_kgnb: Option<[u8; 32]>,
     /// Whether AS security is ACTIVE for this UE, i.e. the UE has answered the
     /// SecurityModeCommand with a SecurityModeComplete (TS 38.331 §5.3.4.3,
     /// issue #31).
@@ -255,6 +258,7 @@ impl RrcUeContext {
             nr_capability: None,
             transactions: RrcTransactionAllocator::new(),
             reestablishment_security: None,
+            new_kgnb: None,
             as_security_active: false,
             dl_pdcp_count: 1,
             ul_pdcp_count: 0,

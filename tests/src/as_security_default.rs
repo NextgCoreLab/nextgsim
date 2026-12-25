@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use nextgsim_common::config::{GnbConfig, UeConfig};
 use nextgsim_common::OctetString;
-use nextgsim_crypto::kdf::derive_kgnb;
+use nextgsim_crypto::kdf::{derive_kgnb, derive_kgnb_star};
 use nextgsim_gnb::app::load_and_validate_gnb_config;
 use nextgsim_gnb::tasks::{
     GnbTaskBase, NgapMessage, RlsMessage as GnbRlsMessage, RrcMessage as GnbRrcMessage,
@@ -27,6 +27,7 @@ use nextgsim_ngap::procedures::ue_context_release::{
     UeContextReleaseCommandParams, UeNgapIds,
 };
 use nextgsim_rls::RrcChannel;
+use nextgsim_rrc::procedures::rrc_reestablishment::phys_cell_id_from_nci;
 use nextgsim_rrc::procedures::system_information::decode_sib1;
 use nextgsim_ue::app::load_and_validate_ue_config;
 use nextgsim_ue::tasks::{NasMessage, RlfCause, RlsMessage as UeRlsMessage};
@@ -83,6 +84,12 @@ fn initial_context_setup(id: u8, kgnb: &[u8; 32]) -> Vec<u8> {
     )
 }
 
+/// UE CONTEXT MODIFICATION REQUEST with `kgnb` as Security Key.
+fn ue_context_modification(id: u8, kgnb: &[u8; 32]) -> Vec<u8> {
+    let caps = vec![0x18, 0, 0x0c, 0, 0, 0, 0, 0, 0];
+    ngap_request(40, id, &[(0x5e, 0, kgnb.to_vec()), (0x77, 0, caps)])
+}
+
 fn downlink_nas_transport(id: u8, nas: &[u8]) -> Vec<u8> {
     let mut value = vec![nas.len() as u8];
     value.extend(nas);
@@ -117,6 +124,8 @@ fn shipped() -> (GnbConfig, UeConfig) {
 }
 
 struct Stack {
+    nci: u64,
+    dl_arfcn: u32,
     ue: UeRrcTask,
     ue_rls_rx: Receiver<UeTaskMessage<UeRlsMessage>>,
     ue_nas_rx: Receiver<UeTaskMessage<NasMessage>>,
@@ -136,6 +145,7 @@ struct Stack {
 
 impl Stack {
     async fn start(gnb: GnbConfig, ue: UeConfig) -> Self {
+        let (nci, dl_arfcn) = (gnb.nci, gnb.dl_arfcn);
         let (base, app_rx, ngap_rx, rrc_rx, gtp_rx, gnb_rls_rx, sctp_rx) =
             GnbTaskBase::new(gnb, DEFAULT_CHANNEL_CAPACITY);
         let ngap_tx = base.ngap_tx.clone();
@@ -147,6 +157,8 @@ impl Stack {
         let (ue_base, ue_app_rx, ue_nas_rx, ue_rrc_rx, ue_rls_rx) =
             UeTaskBase::new(ue, DEFAULT_CHANNEL_CAPACITY);
         let mut stack = Self {
+            nci,
+            dl_arfcn,
             ue: UeRrcTask::new(ue_base),
             ue_rls_rx,
             ue_nas_rx,
@@ -245,7 +257,7 @@ impl Stack {
                     if rrc_channel == RrcChannel::DlDcch {
                         self.on_air.push(data.data().to_vec());
                     }
-                    self.ue.handle_downlink_rrc(CELL, rrc_channel, data).await;
+                    Box::pin(self.ue.handle_downlink_rrc(CELL, rrc_channel, data)).await;
                 }
                 msg = self.sctp_rx.recv() => {
                     if let Some(TaskMessage::Message(SctpMessage::SendMessage { buffer, .. })) = msg {
@@ -422,6 +434,90 @@ async fn a_suspend_a_resume_and_a_re_establishment_run_protected() {
     let after = s.ue.as_security().expect("still active").k_rrc_int;
     assert_ne!(before, after, "the re-establishment took new keys");
     s.both_ways_protected(1, 0x21).await;
+}
+
+/// #994: after a new authentication the AMF gives the gNB a K_gNB of the new K_AMF.
+/// The gNB changes the key with the UE in an intra-cell handover (TS 33.501
+/// §6.9.4.4), and the connection goes on: signalling both ways, no re-establishment,
+/// and the PDU session keeps its DRB. A handover after it is from the new key.
+#[tokio::test]
+async fn a_new_kgnb_of_the_amf_is_taken_into_use_by_both_ends_994() {
+    let (gnb, ue) = shipped();
+    let mut s = Box::pin(Stack::start(gnb, ue)).await;
+    s.connect(1, &REGISTRATION, 0).await;
+    s.amf_sends(pdu_session_setup(1, 5)).await;
+    s.both_ways_protected(1, 0x30).await;
+
+    for (mark, kamf) in [(0x31, [0x6B; 32]), (0x32, [0x7C; 32])] {
+        // NAS security mode procedure with the new K_AMF, at uplink COUNT 0
+        let kgnb = derive_kgnb(&kamf, 0, 1);
+        s.ue.set_pending_kgnb(kgnb);
+        s.ue.set_kamf(kamf);
+        s.ue.set_security_mode_kgnb(Some(kgnb));
+        s.to_ue_nas.clear();
+        s.to_amf.clear();
+        s.amf_sends(ue_context_modification(1, &kgnb)).await;
+
+        let response = s.to_amf.iter().any(|pdu| pdu[..2] == [0x20, 40]);
+        assert!(response, "UE CONTEXT MODIFICATION RESPONSE");
+        let star = derive_kgnb_star(&kgnb, phys_cell_id_from_nci(s.nci), s.dl_arfcn);
+        assert_eq!(s.ue.as_security().expect("active").kgnb, star);
+        assert!(
+            !s.to_ue_nas.iter().any(|m| matches!(
+                m,
+                NasMessage::UserPlaneIndication {
+                    established: false,
+                    ..
+                }
+            )),
+            "the session keeps its DRB: {:?}",
+            s.to_ue_nas
+        );
+        s.both_ways_protected(1, mark).await;
+    }
+
+    // The NCC and the K_gNB that both ends keep are of the new key
+    s.ue.handle_radio_link_failure(RlfCause::MaxRetransmissions)
+        .await;
+    s.ue.perform_cycle().await;
+    s.settle().await;
+    s.both_ways_protected(1, 0x33).await;
+}
+
+/// #994: a UE in RRC_INACTIVE is paged for the new key, and gets it when it is back.
+#[tokio::test]
+async fn a_new_kgnb_waits_for_a_suspended_ue_994() {
+    let (gnb, ue) = shipped();
+    let mut s = Box::pin(Stack::start(gnb, ue)).await;
+    s.connect(1, &REGISTRATION, 0).await;
+    let suspend = GnbRrcMessage::SuspendUe {
+        ue_id: UE_ID,
+        t380_minutes: Some(20),
+    };
+    s.gnb_rrc_tx.send(suspend).await.expect("sent");
+    s.settle().await;
+
+    let kamf = [0x6B; 32];
+    let kgnb = derive_kgnb(&kamf, 0, 1);
+    s.ue.set_kamf(kamf);
+    s.ue.set_security_mode_kgnb(Some(kgnb));
+    s.on_air.clear();
+    s.amf_sends(ue_context_modification(1, &kgnb)).await;
+    assert!(s.on_air.is_empty(), "nothing on SRB1 of a suspended UE");
+
+    s.uplink_nas(&SERVICE_REQUEST).await;
+    // The sweep of the gNB's RRC task
+    let mut key = None;
+    for _ in 0..20 {
+        s.settle().await;
+        key = s.ue.as_security().map(|keys| keys.kgnb);
+        let star = derive_kgnb_star(&kgnb, phys_cell_id_from_nci(s.nci), s.dl_arfcn);
+        if key == Some(star) {
+            s.both_ways_protected(1, 0x41).await;
+            return;
+        }
+    }
+    panic!("the UE has not got the new key: {}", key.is_some());
 }
 
 /// With only one end on, the activation fails. A gNB that has it on asks the AMF

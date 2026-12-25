@@ -2124,6 +2124,7 @@ impl RrcTask {
                 .send(NgapMessage::AsKeyRefreshed {
                     ue_id: context,
                     kgnb,
+                    reestablish_drbs: false,
                 })
                 .await;
         }
@@ -3173,7 +3174,7 @@ impl RrcTask {
     /// Re-keys SRB1 horizontally to KgNB* = KDF(KgNB, `pci`, ARFCN-DL)
     /// (TS 33.501 Annex A.11) and tells the NGAP task, which re-keys the AS
     /// context and the DRBs (#325).
-    async fn rekey_srb1(&mut self, ue_id: i32, pci: u16, why: &str) {
+    async fn rekey_srb1(&mut self, ue_id: i32, pci: u16, why: &str, reestablish_drbs: bool) {
         let arfcn = self.task_base.config.dl_arfcn;
         let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
             return;
@@ -3194,6 +3195,7 @@ impl RrcTask {
             .send(NgapMessage::AsKeyRefreshed {
                 ue_id,
                 kgnb: kgnb_star,
+                reestablish_drbs,
             })
             .await;
     }
@@ -3221,6 +3223,7 @@ impl RrcTask {
                     ue_id, security.c_rnti, security.phys_cell_id, security.next_hop_chaining_count
                 );
                 ctx.set_reestablishment_security(security);
+                ctx.new_kgnb = None;
             }
             None => warn!(
                 "Dropping re-establishment security for UE[{}]: no RRC context",
@@ -3340,7 +3343,8 @@ impl RrcTask {
                 // after it run on the keys of a new KgNB (TS 33.501 §6.8.2.1.3,
                 // #922).
                 let pci = phys_cell_id_from_nci(self.cell_identity());
-                self.rekey_srb1(result.ue_id, pci, "the RRC resume").await;
+                self.rekey_srb1(result.ue_id, pci, "the RRC resume", false)
+                    .await;
                 self.send_rrc_message(result.ue_id, result.channel, result.rrc_resume_pdu)
                     .await;
             }
@@ -3470,7 +3474,8 @@ impl RrcTask {
         let (RrcMessage::NasDelivery { ue_id, .. }
         | RrcMessage::RrcReconfiguration { ue_id, .. }
         | RrcMessage::UeCapabilityEnquiry { ue_id }
-        | RrcMessage::UeRadioCapability { ue_id, .. }) = &msg
+        | RrcMessage::UeRadioCapability { ue_id, .. }
+        | RrcMessage::ChangeKgnb { ue_id, .. }) = &msg
         else {
             error!("Not signalling for a UE; dropped");
             return;
@@ -3509,6 +3514,12 @@ impl RrcTask {
             } => {
                 self.apply_core_network_ue_radio_capability(ue_id, &ue_radio_capability)
                     .await;
+            }
+            RrcMessage::ChangeKgnb { ue_id, kgnb } => {
+                if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
+                    ctx.new_kgnb = Some(kgnb);
+                }
+                Box::pin(self.change_waiting_keys()).await;
             }
             _ => {}
         }
@@ -4659,51 +4670,18 @@ impl RrcTask {
             || target_cell == own_cell;
 
         if is_own_cell {
-            let Some(mut command) =
+            let Some(command) =
                 self.handover_manager
                     .initiate_handover(ue_id, own_cell, target_cell)
             else {
                 warn!("RRC: the handover manager declined to prepare UE {ue_id}");
                 return;
             };
-            // A horizontal re-key signals the UE's current NCC (#325)
-            let secured = self
-                .ue_manager
-                .try_find_ue(ue_id)
-                .filter(|c| c.as_security_active())
-                .and_then(|c| c.reestablishment_security.as_ref())
-                .map(|s| s.next_hop_chaining_count);
-            command.next_hop_chaining_count = secured.unwrap_or(0);
-            // The UE's DRBs, restated with the command's fullConfig so a UE applying
-            // TS 38.331 §5.3.5.11 keeps them (#725): what this gNB told it, as a
-            // resume restates them (#671). The target is a cell of this gNB, so the
-            // layout is the same one.
-            command.bearers = self
-                .ue_manager
-                .try_find_ue(ue_id)
-                .map(|c| c.drb_mirror.sessions())
-                .unwrap_or_default();
-            let Some(pdu) = command.build_rrc_pdu() else {
-                warn!("RRC: could not encode the handover command for UE {ue_id}");
-                return;
-            };
-            // The RRCReconfiguration with reconfigurationWithSync -- what actually moves
-            // the UE (TS 38.331 §5.3.5.5.2). The old code emitted nothing at all.
-            self.send_rrc_message(ue_id, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
-                .await;
-            // The command went out on the old keys. The UE re-keys to KgNB* for the
-            // target PCI and re-establishes SRB1 PDCP (TS 38.331 §5.3.5.7,
-            // §5.3.5.8.3), so this gNB does too, or it cannot read the
-            // RRCReconfigurationComplete (#325).
-            if secured.is_some() {
-                let pci = (command.target_pci % 1008) as u16;
-                self.rekey_srb1(ue_id, pci, "intra-gNB handover").await;
-                if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
-                    ctx.reestablish_srb1_pdcp();
-                }
+            if self.send_intra_gnb_handover(ue_id, command, None).await {
+                info!(
+                    "RRC: sent an intra-gNB handover command to UE {ue_id} for cell {target_cell}"
+                );
             }
-            self.handover_manager.mark_executing(ue_id);
-            info!("RRC: sent an intra-gNB handover command to UE {ue_id} for cell {target_cell}");
             return;
         }
 
@@ -4726,6 +4704,125 @@ impl RrcTask {
         let tac = self.task_base.config.tac;
         self.start_n2_handover_with(ue_id, target_cell as u32, target_cell as u64, tac, trigger)
             .await;
+    }
+
+    /// Sends `command` to a UE that stays with this gNB, and takes the new key into use.
+    /// With `new_kgnb`, a K_gNB from the AMF, that key comes from it (TS 33.501
+    /// §6.9.4.4), otherwise from the current one. `false` when nothing was sent.
+    async fn send_intra_gnb_handover(
+        &mut self,
+        ue_id: i32,
+        mut command: super::handover::HandoverCommand,
+        new_kgnb: Option<[u8; 32]>,
+    ) -> bool {
+        // A horizontal re-key signals the UE's current NCC (#325)
+        let secured = self
+            .ue_manager
+            .try_find_ue(ue_id)
+            .filter(|c| c.as_security_active())
+            .and_then(|c| c.reestablishment_security.as_ref())
+            .map(|s| s.next_hop_chaining_count);
+        command.key_set_change = new_kgnb.is_some();
+        // It keeps its C-RNTI
+        command.new_ue_id = self
+            .ue_manager
+            .try_find_ue(ue_id)
+            .and_then(|c| c.reestablishment_security.as_ref())
+            .map(|s| i32::from(s.c_rnti));
+        command.next_hop_chaining_count = match new_kgnb {
+            Some(_) => 0,
+            None => secured.unwrap_or(0),
+        };
+        // The UE's DRBs, restated with the command's fullConfig so a UE applying
+        // TS 38.331 §5.3.5.11 keeps them (#725): what this gNB told it, as a
+        // resume restates them (#671). The target is a cell of this gNB, so the
+        // layout is the same one.
+        command.bearers = self
+            .ue_manager
+            .try_find_ue(ue_id)
+            .map(|c| c.drb_mirror.sessions())
+            .unwrap_or_default();
+        let Some(pdu) = command.build_rrc_pdu() else {
+            warn!("RRC: could not encode the handover command for UE {ue_id}");
+            self.handover_manager.fail_handover(ue_id);
+            return false;
+        };
+        // The RRCReconfiguration with reconfigurationWithSync -- what actually moves
+        // the UE (TS 38.331 §5.3.5.5.2). The old code emitted nothing at all.
+        self.send_rrc_message(ue_id, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
+            .await;
+        // The command went out on the old keys. The UE re-keys to KgNB* for the
+        // target PCI and re-establishes SRB1 PDCP (TS 38.331 §5.3.5.7,
+        // §5.3.5.8.3), so this gNB does too, or it cannot read the
+        // RRCReconfigurationComplete (#325).
+        if secured.is_some() {
+            let pci = (command.target_pci % 1008) as u16;
+            if let (Some(kgnb), Some(sec)) = (
+                new_kgnb,
+                self.ue_manager
+                    .try_find_ue_mut(ue_id)
+                    .and_then(|ctx| ctx.reestablishment_security.as_mut()),
+            ) {
+                sec.kgnb = kgnb;
+                sec.next_hop_chaining_count = 0;
+            }
+            let why = match new_kgnb {
+                Some(_) => "a new K_gNB of the AMF",
+                None => "intra-gNB handover",
+            };
+            self.rekey_srb1(ue_id, pci, why, true).await;
+            if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
+                ctx.reestablish_srb1_pdcp();
+            }
+        } else {
+            // With keys NGAP does it, together with the new ones
+            let msg = RlsMessage::ReestablishUeDrbs { ue_id };
+            if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                error!("UE[{ue_id}]: could not re-establish its DRBs: {e}");
+            }
+        }
+        self.handover_manager.mark_executing(ue_id);
+        true
+    }
+
+    /// Changes the key of each UE for which the AMF sent a new K_gNB: an intra-cell
+    /// handover with keySetChangeIndicator true (TS 33.501 §6.9.4.4, #994).
+    ///
+    /// A UE waits while it cannot take one: its AS security is not active yet, or a
+    /// handover, a re-establishment or a resume runs. Tried again in the periodic sweep.
+    async fn change_waiting_keys(&mut self) {
+        let pci = phys_cell_id_from_nci(self.task_base.config.nci);
+        let own_cell = (self.task_base.config.nci & 0xF_FFFF_FFFF) as i32;
+        for ue_id in self.ue_manager.ue_ids() {
+            if self.handover_manager.is_in_progress(ue_id) {
+                continue;
+            }
+            let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
+                continue;
+            };
+            if !ctx.as_security_active()
+                || ctx.pending_reestablishment.is_some()
+                || ctx.is_resuming()
+            {
+                continue;
+            }
+            let Some(kgnb) = ctx.new_kgnb.take() else {
+                continue;
+            };
+            let Some(mut command) = self
+                .handover_manager
+                .initiate_handover(ue_id, own_cell, own_cell)
+            else {
+                continue;
+            };
+            command.target_pci = u32::from(pci);
+            if self
+                .send_intra_gnb_handover(ue_id, command, Some(kgnb))
+                .await
+            {
+                info!("UE[{ue_id}]: sent an intra-cell handover with the key change of the AMF");
+            }
+        }
     }
 
     /// Ask NGAP to send HANDOVER REQUIRED for `ue_id` toward `target_gnb_id`
@@ -4828,6 +4925,7 @@ impl Task for RrcTask {
                     self.expire_suspended(std::time::Instant::now()).await;
                     self.expire_ran_paging(std::time::Instant::now()).await;
                     self.handover_manager.check_timeouts(std::time::Instant::now());
+                    Box::pin(self.change_waiting_keys()).await;
                     self.report_connected_ues_to_agent();
                     #[cfg(feature = "demo-d442s-sense-to-connect")]
                     self.d442s_refresh_linkable(tokio::time::Instant::now());
@@ -4868,7 +4966,8 @@ impl Task for RrcTask {
                             msg @ (RrcMessage::NasDelivery { .. }
                             | RrcMessage::RrcReconfiguration { .. }
                             | RrcMessage::UeCapabilityEnquiry { .. }
-                            | RrcMessage::UeRadioCapability { .. }) => {
+                            | RrcMessage::UeRadioCapability { .. }
+                            | RrcMessage::ChangeKgnb { .. }) => {
                                 self.handle_ue_signalling(msg).await;
                             }
                             RrcMessage::DownlinkDataWaiting { ue_id } => self.page_in_ran(ue_id),
@@ -7623,7 +7722,9 @@ mod tests {
             let mut refreshed = Vec::new();
             while let Ok(TaskMessage::Message(m)) = ngap_rx.try_recv() {
                 match m {
-                    NgapMessage::AsKeyRefreshed { ue_id, kgnb } => refreshed.push((ue_id, kgnb)),
+                    NgapMessage::AsKeyRefreshed { ue_id, kgnb, .. } => {
+                        refreshed.push((ue_id, kgnb))
+                    }
                     NgapMessage::UeInactivity { .. } => panic!("not resumed yet"),
                     _ => {}
                 }
@@ -10053,6 +10154,72 @@ mod tests {
             derive_rrc_up_key(&kgnb_star, AlgorithmTypeDistinguisher::RrcInt, 2)
         );
         assert_eq!(ctx.pdcp_counts(), (0, 0), "SRB1 PDCP re-established");
+    }
+
+    /// #994, TS 33.501 §6.9.4.4: a new K_gNB of the AMF goes to the UE in an intra-cell
+    /// handover on the old keys. It waits while AS security is not active or a handover
+    /// runs, and is not sent twice.
+    #[test]
+    fn a_new_kgnb_of_the_amf_is_an_intra_cell_handover_994() {
+        use nextgsim_crypto::kdf::derive_kgnb_star;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_handover_command;
+        let config = GnbConfig {
+            as_security_enabled: true,
+            ..test_config()
+        };
+        let pci = phys_cell_id_from_nci(config.nci);
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config.clone(), 16);
+        let mut task = RrcTask::new(task_base);
+        let sec = arrival_security();
+        let kgnb = [0x78; 32];
+        {
+            let ctx = task.ue_manager.find_or_create_ue(5);
+            ctx.on_setup_complete();
+            ctx.set_reestablishment_security(sec.clone());
+        }
+        run_async(task.handle_ue_signalling(RrcMessage::ChangeKgnb { ue_id: 5, kgnb }));
+        assert!(rls_rx.try_recv().is_err(), "AS security is not active yet");
+
+        let ctx = task.ue_manager.try_find_ue_mut(5).unwrap();
+        ctx.on_as_security_activated();
+        assert!(task.handover_manager.initiate_handover(5, 1, 2).is_some());
+        run_async(task.change_waiting_keys());
+        assert!(rls_rx.try_recv().is_err(), "a handover runs");
+
+        task.handover_manager.remove_ue(5);
+        run_async(task.change_waiting_keys());
+        let Ok(TaskMessage::Message(RlsMessage::DownlinkRrc { data, .. })) = rls_rx.try_recv()
+        else {
+            panic!("no command");
+        };
+        let plain = arrival_srb(&sec)
+            .unprotect(1, SRB1_PDCP_BEARER, PDCP_DIRECTION_DOWNLINK, data.data())
+            .expect("protected with the old keys");
+        let command = decode_handover_command(&plain).expect("a handover command");
+        assert_eq!(command.target_phys_cell_id, pci);
+        assert_eq!(command.new_ue_identity, sec.c_rnti);
+        let update = command.master_key_update.expect("a masterKeyUpdate");
+        assert!(update.key_set_change_indicator);
+        assert_eq!(update.next_hop_chaining_count, 0);
+
+        let star = derive_kgnb_star(&kgnb, pci, config.dl_arfcn);
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        let now = ctx.reestablishment_security.as_ref().unwrap();
+        assert_eq!((now.kgnb, now.next_hop_chaining_count), (star, 0));
+        assert_eq!(ctx.pdcp_counts(), (0, 0));
+        assert!(matches!(
+            ngap_rx.try_recv(),
+            Ok(TaskMessage::Message(NgapMessage::AsKeyRefreshed {
+                ue_id: 5,
+                kgnb,
+                reestablish_drbs: true,
+            })) if kgnb == star
+        ));
+
+        task.handover_manager.remove_ue(5);
+        run_async(task.change_waiting_keys());
+        assert!(rls_rx.try_recv().is_err(), "once");
     }
 
     /// #725: the intra-gNB handover command restates the DRBs the UE was told

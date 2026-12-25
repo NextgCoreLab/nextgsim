@@ -1969,19 +1969,16 @@ impl NgapTask {
     ///
     /// Applies any updated UE Security Capabilities and replaced UE-AMBR to the
     /// stored UE context, and — when a new Security Key IE is present — re-derives
-    /// the AS keys (TS 33.501 §6.9.2) by reusing [`Self::activate_as_security`].
+    /// the AS keys.
     /// Replies with a UE CONTEXT MODIFICATION RESPONSE on success, or a UE CONTEXT
     /// MODIFICATION FAILURE — never an Error Indication — on error. Context state
     /// is mutated only after every failure precondition has passed, so a failed
     /// procedure leaves the UE context unchanged (TS 38.413 §8.3.4).
     ///
-    /// Simulator simplification: the AS re-key is signalled to the UE by reusing
-    /// [`Self::activate_as_security`]'s RRC Security Mode Command (TS 38.331
-    /// §5.3.4), rather than the spec-conformant key-change-on-the-fly carrier — an
-    /// RRCReconfiguration with `masterKeyUpdate` (TS 38.331 §5.3.5.3). This mirrors
-    /// how Initial Context Setup treats the Security Key IE as the KgNB and is
-    /// deliberate: `masterKeyUpdate` is modelled on neither the gNB RRC builder nor
-    /// the UE. The four AS keys are still correctly re-derived from the new KgNB.
+    /// A new Security Key for a UE with AS security goes to RRC, which changes the key
+    /// with the UE in an intra-cell handover (TS 33.501 §6.9.4.4, #994). Without
+    /// `as_security_enabled` nothing on the air is protected, and the key is taken as
+    /// at the Initial Context Setup.
     async fn handle_ue_context_modification_request(
         &mut self,
         amf_id: i32,
@@ -2071,7 +2068,14 @@ impl NgapTask {
 
         // AS re-keying (TS 33.501 §6.9.2): re-derive the AS key set from the new
         // KgNB. `rekey_caps` is guaranteed present here by the precondition above.
-        if let (Some(new_kgnb), Some(caps)) = (ucm_req.security_key, rekey_caps.as_ref()) {
+        let keyed = self.task_base.config.as_security_enabled
+            && self
+                .ue_contexts
+                .get(&ue_id)
+                .is_some_and(|c| c.as_security.is_some());
+        if let (true, Some(kgnb)) = (keyed, ucm_req.security_key) {
+            self.to_rrc.send(RrcMessage::ChangeKgnb { ue_id, kgnb });
+        } else if let (Some(new_kgnb), Some(caps)) = (ucm_req.security_key, rekey_caps.as_ref()) {
             self.activate_as_security(ue_id, new_kgnb, caps).await;
             info!("AS re-keying completed for UE {ue_id} via UE Context Modification");
         }
@@ -2597,6 +2601,7 @@ impl NgapTask {
         psi: u8,
         drb_ids: &[u8],
         decision: DrbSecurityDecision,
+        reestablish: bool,
     ) {
         #[cfg(feature = "up-security")]
         for &drb_id in drb_ids {
@@ -2652,6 +2657,7 @@ impl NgapTask {
                 // The DRB that `bearer` above was derived from (issue #44)
                 drb_id: i32::from(drb_id),
                 security,
+                reestablish,
             };
             if let Err(e) = self.task_base.rls_tx.send(msg).await {
                 error!("Failed to install DRB security on the RLS task: {e}");
@@ -2691,7 +2697,7 @@ impl NgapTask {
             .iter()
             .map(|s| s.drb_id)
             .collect();
-        self.install_drb_security(ue_id, psi, &drb_ids, decision)
+        self.install_drb_security(ue_id, psi, &drb_ids, decision, false)
             .await;
         self.establish_drb(ue_id, psi, accepted_flows, integrity, nas_pdu)
             .await
@@ -3389,7 +3395,7 @@ impl NgapTask {
             // learns of it.
             if !new_drbs.is_empty() {
                 let drb_ids: Vec<u8> = new_drbs.iter().map(|s| s.drb_id).collect();
-                self.install_drb_security(ue_id, psi, &drb_ids, existing.up_security)
+                self.install_drb_security(ue_id, psi, &drb_ids, existing.up_security, false)
                     .await;
             }
             let nas_rode = if updates.is_empty() && new_drbs.is_empty() {
@@ -6524,7 +6530,7 @@ impl NgapTask {
             },
         );
         let drb_ids: Vec<u8> = specs.iter().map(|s| s.drb_id).collect();
-        self.install_drb_security(ue_id, psi, &drb_ids, decision)
+        self.install_drb_security(ue_id, psi, &drb_ids, decision, false)
             .await;
         // The RLS task learns the bearers' session now, before the command that
         // states them can reach the UE (#683).
@@ -7002,7 +7008,15 @@ impl NgapTask {
     /// review): the AS context takes the new KgNB*, the algorithms stay, and the
     /// DRBs that survive run on the new K_UPenc / K_UPint (TS 33.501 §6.11, #325),
     /// or every PDU on them fails at the UE, which re-keys its side.
-    pub(crate) async fn handle_as_key_refreshed(&mut self, ue_id: i32, kgnb: [u8; 32]) {
+    ///
+    /// `reestablish_drbs`: it was a reconfiguration with sync, in which the UE
+    /// re-establishes its DRBs.
+    pub(crate) async fn handle_as_key_refreshed(
+        &mut self,
+        ue_id: i32,
+        kgnb: [u8; 32],
+        reestablish_drbs: bool,
+    ) {
         if let Some(ctx) = self.ue_contexts.values_mut().find(|c| c.ue_id == ue_id) {
             if let Some(old) = ctx.as_security.as_ref() {
                 ctx.as_security = Some(AsSecurityContext::from_kgnb(
@@ -7010,7 +7024,7 @@ impl NgapTask {
                     old.ciphering_alg_id,
                     old.integrity_alg_id,
                 ));
-                info!("UE[{ue_id}]: AS context re-keyed after RRC re-establishment");
+                info!("UE[{ue_id}]: AS context re-keyed by RRC");
             }
         }
         let sessions: Vec<(u8, Vec<u8>, DrbSecurityDecision)> = self
@@ -7025,8 +7039,14 @@ impl NgapTask {
             })
             .unwrap_or_default();
         for (psi, drb_ids, decision) in sessions {
-            self.install_drb_security(ue_id, psi, &drb_ids, decision)
+            self.install_drb_security(ue_id, psi, &drb_ids, decision, reestablish_drbs)
                 .await;
+        }
+        if reestablish_drbs && !cfg!(feature = "up-security") {
+            let msg = crate::tasks::RlsMessage::ReestablishUeDrbs { ue_id };
+            if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                error!("UE[{ue_id}]: could not re-establish its DRBs: {e}");
+            }
         }
     }
 
@@ -7670,6 +7690,7 @@ impl NgapTask {
                             session.pdu_session_id,
                             &drb_ids,
                             decision,
+                            false,
                         )
                         .await;
                     }
@@ -8888,8 +8909,13 @@ impl Task for NgapTask {
                     NgapMessage::RadioLinkFailure { ue_id } => {
                         self.handle_radio_link_failure(ue_id).await;
                     }
-                    NgapMessage::AsKeyRefreshed { ue_id, kgnb } => {
-                        self.handle_as_key_refreshed(ue_id, kgnb).await;
+                    NgapMessage::AsKeyRefreshed {
+                        ue_id,
+                        kgnb,
+                        reestablish_drbs,
+                    } => {
+                        self.handle_as_key_refreshed(ue_id, kgnb, reestablish_drbs)
+                            .await;
                     }
                     NgapMessage::WarningBroadcast {
                         amf_id,
@@ -10602,15 +10628,45 @@ pub(crate) mod tests {
             other => panic!("expected an outbound SCTP SendMessage, got {other:?}"),
         }
 
-        // (2) The AS keys were refreshed from the new KgNB.
-        let new = task
-            .find_ue_context(10)
-            .unwrap()
-            .as_security
-            .clone()
-            .unwrap();
-        assert_eq!(new.kgnb, [0x22u8; 32]);
-        assert_ne!(new.k_rrc_enc, old.k_rrc_enc, "AS keys must be re-derived");
+        // (2) The keys of the UE stay until RRC has sent it the change (#994).
+        let now = task.find_ue_context(10).unwrap().as_security.clone();
+        assert_eq!(now.unwrap().kgnb, old.kgnb);
+        task.handle_as_key_refreshed(10, [0x33; 32], true).await;
+        let now = task.find_ue_context(10).unwrap().as_security.clone();
+        assert_eq!(now.unwrap().kgnb, [0x33; 32]);
+    }
+
+    /// #994, TS 33.501 §6.9.4.4: a new K_gNB for a UE with AS security goes to RRC, and
+    /// no second SecurityModeCommand is sent.
+    #[tokio::test]
+    async fn a_new_security_key_goes_to_rrc_994() {
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(10).await;
+        let ran = task.find_ue_context(10).unwrap().ran_ue_ngap_id;
+        task.activate_as_security(10, [0x11; 32], &caps(0xC000, 0xC000))
+            .await;
+        while rrc_rx.try_recv().is_ok() {}
+        let request = encode_ucm_request(&UeContextModificationRequestData {
+            amf_ue_ngap_id: 4242,
+            ran_ue_ngap_id: ran as u32,
+            ue_aggregate_max_bit_rate: None,
+            ue_security_capabilities: Some(caps(0xC000, 0xC000)),
+            security_key: Some([0x22; 32]),
+            ue_radio_capability_id: None,
+        });
+        task.handle_ngap_pdu(1, 2, OctetString::from_slice(&request))
+            .await;
+        let mut changes = 0;
+        while let Ok(TaskMessage::Message(msg)) = rrc_rx.try_recv() {
+            match msg {
+                RrcMessage::ChangeKgnb { ue_id: 10, kgnb } => {
+                    assert_eq!(kgnb, [0x22; 32]);
+                    changes += 1;
+                }
+                RrcMessage::SecurityModeCommand { .. } => panic!("a second activation"),
+                _ => {}
+            }
+        }
+        assert_eq!(changes, 1);
     }
 
     /// A UE CONTEXT MODIFICATION REQUEST without a Security Key applies the
@@ -14478,8 +14534,10 @@ pub(crate) mod tests {
                 psi,
                 drb_id,
                 security,
+                reestablish,
             }) = msg
             {
+                assert!(!reestablish);
                 installed = Some((ue_id, psi, drb_id, security));
             }
         }
@@ -14558,7 +14616,7 @@ pub(crate) mod tests {
         while rls_rx.try_recv().is_ok() {}
 
         let new_kgnb = [0x5A; 32];
-        task.handle_as_key_refreshed(28, new_kgnb).await;
+        task.handle_as_key_refreshed(28, new_kgnb, true).await;
 
         let mut installed = None;
         while let Ok(msg) = rls_rx.try_recv() {
@@ -14566,9 +14624,11 @@ pub(crate) mod tests {
                 ue_id: 28,
                 psi: 9,
                 security,
+                reestablish,
                 ..
             }) = msg
             {
+                assert!(reestablish);
                 installed = security;
             }
         }
@@ -18531,8 +18591,6 @@ pub(crate) mod tests {
     async fn a_notify_ie_in_a_class_1_request_is_reported_in_its_response() {
         use nextgsim_ngap::procedures::error_indication::CriticalityValue;
         let (mut task, mut sctp_rx, ran) = seed_task_with_ue().await;
-        task.activate_as_security(10, [0x11u8; 32], &caps(0xC000, 0xC000))
-            .await;
         let request = crate::ngap::unknown_ies::tests::with_unknown_ie(
             &crate::ngap::unknown_ies::tests::ucm_request(555, ran as u32),
             9999,
