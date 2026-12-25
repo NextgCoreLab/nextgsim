@@ -9,7 +9,7 @@ use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
 use crate::procedures::initial_ue_message::UserLocationInfoNr;
 use crate::procedures::nas_transport::build_user_location_info;
-use crate::procedures::ng_setup::GnbId;
+use crate::procedures::ng_setup::{parse_global_gnb_id, GnbId};
 use crate::procedures::ue_context_release::{build_cause, UeContextReleaseCause};
 use bitvec::prelude::*;
 use thiserror::Error;
@@ -126,20 +126,8 @@ impl RequestedArea {
                 .area_of_interest_ran_node_list
                 .iter()
                 .flat_map(|list| &list.0)
-                .any(|item| is_gnb(&item.global_ran_node_id, gnb))
+                .any(|item| parse_global_gnb_id(&item.global_ran_node_id).as_ref() == Some(gnb))
     }
-}
-
-fn is_gnb(node: &GlobalRANNodeID, gnb: &GnbId) -> bool {
-    let GlobalRANNodeID::GlobalGNB_ID(node) = node else {
-        return false;
-    };
-    let GNB_ID::GNB_ID(id) = &node.gnb_id else {
-        return false;
-    };
-    node.plmn_identity.0 == gnb.plmn_identity
-        && id.0.len() == usize::from(gnb.gnb_id_length)
-        && id.0.load_be::<u32>() == gnb.gnb_id_value
 }
 
 /// A Location Reporting Request Type IE (TS 38.413 §9.3.1.65).
