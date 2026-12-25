@@ -31,6 +31,10 @@ pub struct GnbStatusInfo {
     /// full (#868)
     #[serde(rename = "user-plane-drops", default)]
     pub user_plane_drops: UserPlaneDropCounts,
+    /// How often since the start so much signalling waited for a task whose queue
+    /// stayed full that it was logged (#902). None of it is dropped.
+    #[serde(rename = "signalling-backlogs", default)]
+    pub signalling_backlogs: u64,
 }
 
 /// The dropped user data packets of [`GnbStatusInfo`], by direction.

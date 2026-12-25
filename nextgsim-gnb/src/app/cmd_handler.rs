@@ -232,6 +232,7 @@ impl<'a> GnbCmdHandler<'a> {
                 uplink: drops.uplink(),
                 downlink: drops.downlink(),
             },
+            signalling_backlogs: self.task_base.signalling_backlogs.count(),
             ..self.status_info.clone()
         };
         match status.to_yaml() {
@@ -564,6 +565,7 @@ mod tests {
             rel18: None,
             ue_distances: crate::tasks::UeDistances::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
+            signalling_backlogs: crate::queues::SignallingBacklogs::default(),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             sensing_hints: crate::sensing_hints::SensingHints::default(),
         }
@@ -720,6 +722,17 @@ mod tests {
         assert!(response
             .content
             .contains("user-plane-drops:\n  uplink: 0\n  downlink: 0"));
+        assert!(response.content.contains("signalling-backlogs: 0"));
+        // #902: a backlog towards a task that reads nothing.
+        let (stuck, _rx) = mpsc::channel(1);
+        let mut outbox = crate::queues::Outbox::new(
+            "test",
+            &TaskHandle::new(stuck),
+            &task_base.signalling_backlogs,
+        );
+        for m in 0..=crate::queues::OUTBOX_LIMIT {
+            outbox.send(m);
+        }
 
         // #868: the counters the GTP and RLS tasks write. Both queues are closed
         // here, so every packet offered is dropped.
@@ -735,6 +748,7 @@ mod tests {
         assert!(response
             .content
             .contains("user-plane-drops:\n  uplink: 2\n  downlink: 1"));
+        assert!(response.content.contains("signalling-backlogs: 1"));
     }
 
     #[test]

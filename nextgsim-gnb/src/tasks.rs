@@ -1876,6 +1876,9 @@ pub struct GnbTaskBase {
     /// User data dropped between the GTP and RLS tasks (written by them, read by
     /// the CLI's `status`, #868).
     pub user_plane_drops: crate::queues::UserPlaneDrops,
+    /// How often a task's queue stayed full for signalling (read by the CLI's `status`,
+    /// #902).
+    pub signalling_backlogs: crate::queues::SignallingBacklogs,
     /// Demo D442S (nextgsim#451): consent, the linkable UEs, the hold-offs and
     /// the hint ledger, shared by the SEN2 client, RRC, NGAP and the CLI.
     #[cfg(feature = "demo-d442s-sense-to-connect")]
@@ -2001,6 +2004,7 @@ impl GnbTaskBase {
             rel18: None,
             ue_distances: UeDistances::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
+            signalling_backlogs: crate::queues::SignallingBacklogs::default(),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             sensing_hints: crate::sensing_hints::SensingHints::new(consent_default),
         };

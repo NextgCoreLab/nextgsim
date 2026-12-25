@@ -234,7 +234,7 @@ impl GtpTask {
             to_rls: task_base
                 .user_plane_drops
                 .downlink_sender(&task_base.rls_tx),
-            to_ngap: Outbox::new("NGAP", &task_base.ngap_tx),
+            to_ngap: Outbox::new("NGAP", &task_base.ngap_tx, &task_base.signalling_backlogs),
             task_base,
             udp_socket: None,
             ue_contexts: HashMap::new(),

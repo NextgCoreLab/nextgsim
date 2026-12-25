@@ -238,7 +238,7 @@ impl RlsTask {
 
         Self {
             to_gtp: task_base.user_plane_drops.uplink_sender(&task_base.gtp_tx),
-            to_rrc: Outbox::new("RRC", &task_base.rrc_tx),
+            to_rrc: Outbox::new("RRC", &task_base.rrc_tx, &task_base.signalling_backlogs),
             task_base,
             cell_tracker,
             ue_addresses: HashMap::new(),
@@ -288,7 +288,7 @@ impl RlsTask {
 
         Self {
             to_gtp: task_base.user_plane_drops.uplink_sender(&task_base.gtp_tx),
-            to_rrc: Outbox::new("RRC", &task_base.rrc_tx),
+            to_rrc: Outbox::new("RRC", &task_base.rrc_tx, &task_base.signalling_backlogs),
             task_base,
             cell_tracker,
             ue_addresses: HashMap::new(),

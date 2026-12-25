@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
+use crate::queues::Outbox;
 use crate::tasks::{
     AppMessage, BitRates, GnbTaskBase, GtpMessage, GtpUeContextUpdate, HandoverInitiation,
     NgapMessage, PduSessionResource, QosFlow, RegisteredAmf, RrcMessage, SctpMessage, StatusType,
@@ -246,6 +247,11 @@ const INBOUND_ARBITRATION_TIMEOUT: std::time::Duration = std::time::Duration::fr
 pub struct NgapTask {
     /// Task base with handles to other tasks
     task_base: GnbTaskBase,
+    /// What the RRC task has no room for yet. The RRC task waits for room in this
+    /// task's queue, so this one does not wait for it (#902).
+    to_rrc: Outbox<RrcMessage>,
+    /// The same for the App task.
+    to_app: Outbox<AppMessage>,
     /// AMF contexts indexed by client ID
     amf_contexts: HashMap<i32, NgapAmfContext>,
     /// Selection of the AMF for new UEs
@@ -479,6 +485,8 @@ impl NgapTask {
     /// Creates a new NGAP task
     pub fn new(task_base: GnbTaskBase) -> Self {
         Self {
+            to_rrc: Outbox::new("RRC", &task_base.rrc_tx, &task_base.signalling_backlogs),
+            to_app: Outbox::new("App", &task_base.app_tx, &task_base.signalling_backlogs),
             task_base,
             amf_contexts: HashMap::new(),
             amf_selector: AmfSelector::default(),
@@ -682,11 +690,9 @@ impl NgapTask {
     /// is only complete after the AMF has answered, so a single send at creation
     /// would publish a UE whose `amf_ue_ngap_id` stayed `None` for its whole life.
     ///
-    /// A send failure is logged rather than propagated because the App task is not
-    /// load-bearing for the NGAP procedure in flight: a gNB whose CLI has gone away
-    /// must still serve the UE. It is logged at `warn` and not swallowed because the
-    /// consequence — a CLI that cannot see this UE — is the defect this fixes.
-    async fn sync_ue_context_to_app(&self, ue_id: i32) {
+    /// An App task that has ended is logged by the `Outbox` rather than propagated: a gNB
+    /// whose CLI has gone away must still serve the UE.
+    async fn sync_ue_context_to_app(&mut self, ue_id: i32) {
         let Some(ctx) = self.ue_contexts.get(&ue_id) else {
             return;
         };
@@ -695,9 +701,7 @@ impl NgapTask {
             ran_ue_ngap_id: ctx.ran_ue_ngap_id,
             amf_ue_ngap_id: ctx.amf_ue_ngap_id,
         });
-        if let Err(e) = self.task_base.app_tx.send(msg).await {
-            warn!("Failed to report UE[{ue_id}] to the App task, so the CLI cannot see it: {e}");
-        }
+        self.to_app.send(msg);
     }
 
     /// Finds a UE context by UE ID
@@ -959,17 +963,7 @@ impl NgapTask {
             // Drop the CLI's entry too. Inside the `if let` on purpose: a delete for
             // a ue_id this task never held must not tell the App task to forget an
             // id that belongs to a live UE, and ids are reused.
-            if let Err(e) = self
-                .task_base
-                .app_tx
-                .send(AppMessage::UeContextRemove { ue_id })
-                .await
-            {
-                warn!(
-                    "Failed to tell the App task UE[{ue_id}] is released; the CLI may \
-                     still offer its id: {e}"
-                );
-            }
+            self.to_app.send(AppMessage::UeContextRemove { ue_id });
         }
     }
 
@@ -1522,11 +1516,7 @@ impl NgapTask {
                 .is_some_and(|c| c.as_security.is_some());
             if secured {
                 info!("UE[{ue_id}]: UE Capability Info Request; enquiring the UE (TS 38.413 §8.6.2.2)");
-                let _ = self
-                    .task_base
-                    .rrc_tx
-                    .send(RrcMessage::UeCapabilityEnquiry { ue_id })
-                    .await;
+                self.to_rrc.send(RrcMessage::UeCapabilityEnquiry { ue_id });
             } else {
                 self.capability_info_requested.insert(ue_id);
             }
@@ -1544,8 +1534,7 @@ impl NgapTask {
             pdu: OctetString::from_slice(&dl_nas.nas_pdu),
         };
 
-        if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-            error!("Failed to send NAS delivery to RRC: {}", e);
+        if !self.to_rrc.send(msg) {
             // TS 38.413 §8.6.4: RRC could not accept the NAS-PDU for delivery to
             // the UE — report non-delivery to the AMF.
             self.send_nas_non_delivery_indication(
@@ -1660,8 +1649,8 @@ impl NgapTask {
             ue_id, ciph_id, int_id
         );
 
-        // The keys go to the RRC task BEFORE the SecurityModeCommand. `rrc_tx` is
-        // one FIFO channel, and the RRC task integrity-protects the command with
+        // The keys go to the RRC task BEFORE the SecurityModeCommand. `to_rrc` is
+        // one FIFO queue, and the RRC task integrity-protects the command with
         // the K_RRCint it holds when the command arrives: sent second, the keys
         // arrived after the command, so with `as_security_enabled` on the command
         // still went out bare ("no AS security keys yet") and every UE answered
@@ -1689,12 +1678,7 @@ impl NgapTask {
             next_hop_chaining_count: 0,
             kgnb,
         };
-        if let Err(e) = self.task_base.rrc_tx.send(reestablishment_security).await {
-            error!(
-                "Failed to hand the re-establishment security context to the RRC task: {}",
-                e
-            );
-        }
+        self.to_rrc.send(reestablishment_security);
 
         // Encode + send the RRC SecurityModeCommand (SRB1, DL-DCCH).
         let params = SecurityModeCommandParams {
@@ -1710,9 +1694,7 @@ impl NgapTask {
                     ue_id,
                     pdu: OctetString::from_slice(&pdu),
                 };
-                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                    error!("Failed to hand RRC SecurityModeCommand to RRC task: {}", e);
-                }
+                self.to_rrc.send(msg);
             }
             Err(e) => error!("Failed to encode RRC SecurityModeCommand: {}", e),
         }
@@ -1802,12 +1784,7 @@ impl NgapTask {
                 ue_id,
                 pdu: OctetString::from_slice(nas_pdu),
             };
-            if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                error!(
-                    "Failed to forward NAS PDU from InitialContextSetup to RRC: {}",
-                    e
-                );
-            }
+            self.to_rrc.send(msg);
         }
 
         // TS 38.413 §8.3.1.2 / TS 23.501 §5.4.4.1a: take the UE radio capability
@@ -1834,11 +1811,7 @@ impl NgapTask {
         // unless the resolution above already enquires the UE.
         if self.capability_info_requested.remove(&ue_id) && !resolve_enquires {
             info!("UE[{ue_id}]: deferred UE Capability Info Request; enquiring the UE");
-            let _ = self
-                .task_base
-                .rrc_tx
-                .send(RrcMessage::UeCapabilityEnquiry { ue_id })
-                .await;
+            self.to_rrc.send(RrcMessage::UeCapabilityEnquiry { ue_id });
         }
 
         // Transition to Active state (security context established)
@@ -2206,8 +2179,7 @@ impl NgapTask {
                     ue_id,
                     pdu: OctetString::from_slice(&pdu),
                 };
-                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                    error!("Failed to hand RRCReconfiguration to RRC task: {}", e);
+                if !self.to_rrc.send(msg) {
                     false
                 } else {
                     // What a release of the session's resources releases (#605).
@@ -2294,8 +2266,7 @@ impl NgapTask {
                     ue_id,
                     pdu: OctetString::from_slice(&pdu),
                 };
-                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                    error!("Failed to hand PSI {psi}'s DRB mapping update to RRC task: {e}");
+                if !self.to_rrc.send(msg) {
                     return false;
                 }
                 info!(
@@ -2361,8 +2332,7 @@ impl NgapTask {
                     ue_id,
                     pdu: OctetString::from_slice(&pdu),
                 };
-                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                    error!("Failed to hand the DRB release to RRC task: {e}");
+                if !self.to_rrc.send(msg) {
                     return false;
                 }
                 info!(
@@ -2973,7 +2943,7 @@ impl NgapTask {
         // The MESSAGE-level NAS-PDU (TS 38.413 §9.2.1.1, e.g. the SERVICE ACCEPT
         // of a connected-mode Service Request, TS 23.502 §4.2.3.2 step 12) goes to
         // the UE AFTER every session's GTP tunnel and DRB: it is queued on the
-        // same FIFO `rrc_tx` behind the RRCReconfiguration(s) above, so the UE
+        // same FIFO `to_rrc` behind the RRCReconfiguration(s) above, so the UE
         // learns its user plane is back only once the gNB can carry it. It used
         // to be dropped (only the per-item NAS-PDU was forwarded), and with the
         // AMF sending the Accept this way the UE would never have received it.
@@ -2982,12 +2952,7 @@ impl NgapTask {
                 ue_id,
                 pdu: OctetString::from_slice(nas_pdu),
             };
-            if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                error!(
-                    "Failed to forward the Setup Request's NAS-PDU to RRC: {}",
-                    e
-                );
-            }
+            self.to_rrc.send(msg);
         }
 
         // Build and send PDU Session Resource Setup Response
@@ -3373,9 +3338,7 @@ impl NgapTask {
                         ue_id,
                         pdu: OctetString::from_slice(nas_pdu),
                     };
-                    if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                        error!("Failed to hand PSI {psi}'s modify NAS-PDU to RRC task: {e}");
-                    }
+                    self.to_rrc.send(msg);
                 }
             }
         }
@@ -3528,12 +3491,7 @@ impl NgapTask {
                 ue_id,
                 pdu: OctetString::from_slice(nas_pdu),
             };
-            if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                error!(
-                    "The release's NAS-PDU for UE {ue_id} is not passed to the UE: \
-                     failed to hand it to RRC task: {e}"
-                );
-            }
+            self.to_rrc.send(msg);
         }
 
         let response_params = PduSessionResourceReleaseResponseParams {
@@ -4003,11 +3961,9 @@ impl NgapTask {
 
     /// Delivers downlink NAS to RRC
     #[allow(dead_code)]
-    async fn deliver_downlink_nas(&self, ue_id: i32, pdu: OctetString) {
+    async fn deliver_downlink_nas(&mut self, ue_id: i32, pdu: OctetString) {
         let msg = RrcMessage::NasDelivery { ue_id, pdu };
-        if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-            error!("Failed to deliver downlink NAS to RRC: {}", e);
-        }
+        self.to_rrc.send(msg);
     }
 
     // ========================================================================
@@ -4560,11 +4516,7 @@ impl NgapTask {
         }
 
         if enquire_if_absent && !already_known {
-            let _ = self
-                .task_base
-                .rrc_tx
-                .send(RrcMessage::UeCapabilityEnquiry { ue_id })
-                .await;
+            self.to_rrc.send(RrcMessage::UeCapabilityEnquiry { ue_id });
         }
     }
 
@@ -4575,14 +4527,10 @@ impl NgapTask {
             ctx.ue_radio_capability = Some(capability.clone());
         }
         self.answer_capability_check(ue_id).await;
-        let _ = self
-            .task_base
-            .rrc_tx
-            .send(RrcMessage::UeRadioCapability {
-                ue_id,
-                ue_radio_capability: capability,
-            })
-            .await;
+        self.to_rrc.send(RrcMessage::UeRadioCapability {
+            ue_id,
+            ue_radio_capability: capability,
+        });
     }
 
     /// A UE RADIO CAPABILITY ID MAPPING RESPONSE (TS 38.413 §8.14.3.2): cache the
@@ -4782,11 +4730,7 @@ impl NgapTask {
                 "UE[{ue_id}]: UE Radio Capability Check with no capability held; \
                  retrieving it from the UE (TS 38.413 §8.14.2.2)"
             );
-            let _ = self
-                .task_base
-                .rrc_tx
-                .send(RrcMessage::UeCapabilityEnquiry { ue_id })
-                .await;
+            self.to_rrc.send(RrcMessage::UeCapabilityEnquiry { ue_id });
         }
     }
 
@@ -4894,11 +4838,7 @@ impl NgapTask {
                              within {}s; retrieving the capability from the UE",
                             super::racs::RACS_MAPPING_TIMEOUT_SECS
                         );
-                        let _ = self
-                            .task_base
-                            .rrc_tx
-                            .send(RrcMessage::UeCapabilityEnquiry { ue_id })
-                            .await;
+                        self.to_rrc.send(RrcMessage::UeCapabilityEnquiry { ue_id });
                     }
                 }
                 GuardTimer::RadioCapabilityCheck { ue_id } => {
@@ -5511,9 +5451,7 @@ impl NgapTask {
         };
         match read {
             Ok(request) => {
-                if let Err(e) = self.task_base.rrc_tx.send(request).await {
-                    error!("Failed to hand a warning request to RRC: {e}");
-                }
+                self.to_rrc.send(request);
             }
             Err(WarningError::MissingMandatoryIe {
                 procedure_code,
@@ -5974,9 +5912,7 @@ impl NgapTask {
                 .paging_drx
                 .map(nextgsim_ngap::procedures::PagingDrxValue::radio_frames),
         };
-        if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-            error!("Failed to forward Paging to RRC: {}", e);
-        }
+        self.to_rrc.send(msg);
     }
 
     // ========================================================================
@@ -6090,17 +6026,15 @@ impl NgapTask {
                         ue_id,
                         pdu: OctetString::from_slice(&reconfiguration),
                     };
-                    match self.task_base.rrc_tx.send(msg).await {
-                        Ok(()) => None,
-                        Err(e) => {
-                            error!("Failed to forward handover command to RRC: {}", e);
-                            // A fault inside this gNB, not at the target: what the
-                            // target returned was executable (#570).
-                            Some((
-                                RadioNetworkCause::Unspecified,
-                                "the RRC task could not take the HANDOVER COMMAND",
-                            ))
-                        }
+                    if self.to_rrc.send(msg) {
+                        None
+                    } else {
+                        // A fault inside this gNB, not at the target: what the
+                        // target returned was executable (#570).
+                        Some((
+                            RadioNetworkCause::Unspecified,
+                            "the RRC task could not take the HANDOVER COMMAND",
+                        ))
                     }
                 }
                 None => {
@@ -6281,14 +6215,8 @@ impl NgapTask {
             ctx.amf_ue_ngap_id = Some(ho_req.amf_ue_ngap_id as i64);
         }
         if let Some((cell, hold)) = handback_hold {
-            if let Err(e) = self
-                .task_base
-                .rrc_tx
-                .send(RrcMessage::HandbackHold { ue_id, cell, hold })
-                .await
-            {
-                warn!("NGAP: handback hold for UE[{ue_id}] not delivered to RRC: {e}");
-            }
+            self.to_rrc
+                .send(RrcMessage::HandbackHold { ue_id, cell, hold });
         }
         // Republish to the CLI registry (issue #199). A handed-over UE arrives with
         // its AMF UE NGAP ID already known, so `create_ue_context`'s send above
@@ -6444,19 +6372,12 @@ impl NgapTask {
                 // Arm the arrival detection (TS 38.413 §8.4.3, issue #156). Only once the
                 // acknowledge is encoded AND away: an admission the AMF was never told
                 // about must not have the target report an arrival for it.
-                if let Err(e) = self
-                    .task_base
-                    .rrc_tx
-                    .send(RrcMessage::ExpectHandoverArrival {
-                        ue_id,
-                        c_rnti: handover_c_rnti(ue_id),
-                        security: self.handover_arrival_security(ue_id, ho_ncc),
-                        drbs: self.handover_bearer_sessions(ue_id),
-                    })
-                    .await
-                {
-                    error!("Could not arm the handover-arrival detection for UE[{ue_id}]: {e}");
-                }
+                self.to_rrc.send(RrcMessage::ExpectHandoverArrival {
+                    ue_id,
+                    c_rnti: handover_c_rnti(ue_id),
+                    security: self.handover_arrival_security(ue_id, ho_ncc),
+                    drbs: self.handover_bearer_sessions(ue_id),
+                });
                 self.keep_location_request(ue_id, ho_req.location_reporting.as_ref())
                     .await;
             }
@@ -8016,17 +7937,15 @@ impl NgapTask {
     }
 
     /// Sends AN release to RRC
-    async fn send_an_release(&self, ue_id: i32) {
+    async fn send_an_release(&mut self, ue_id: i32) {
         self.send_an_release_and_wait(ue_id, None).await;
     }
 
     /// Sends AN release to RRC, with the seconds that the UE has to wait before it
     /// tries again
-    async fn send_an_release_and_wait(&self, ue_id: i32, wait_time: Option<u8>) {
+    async fn send_an_release_and_wait(&mut self, ue_id: i32, wait_time: Option<u8>) {
         let msg = RrcMessage::AnRelease { ue_id, wait_time };
-        if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-            error!("Failed to send AN release to RRC: {}", e);
-        }
+        self.to_rrc.send(msg);
     }
 
     /// Store the UE-AMBR of a message from the AMF, if it has one, and hand it to the
@@ -8077,23 +7996,17 @@ impl NgapTask {
                 status_type: StatusType::NgapIsUp,
                 value: any_ready,
             });
-            if let Err(e) = self.task_base.app_tx.send(msg).await {
-                error!("Failed to send status update to App: {}", e);
-            }
+            self.to_app.send(msg);
 
             // If initialized, notify RRC to power on radio; when the last AMF goes,
             // power it off again, so the cell is barred instead of admitting RRC
             // connections nothing can serve (#336).
             if any_ready {
                 let msg = RrcMessage::RadioPowerOn;
-                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
-                    error!("Failed to send radio power on to RRC: {}", e);
-                }
+                self.to_rrc.send(msg);
                 info!("NGAP initialized, radio powered on");
             } else {
-                if let Err(e) = self.task_base.rrc_tx.send(RrcMessage::RadioPowerOff).await {
-                    error!("Failed to send radio power off to RRC: {}", e);
-                }
+                self.to_rrc.send(RrcMessage::RadioPowerOff);
                 warn!("No AMF is ready: radio powered off, the cell is barred");
             }
         }
@@ -8924,6 +8837,12 @@ impl Task for NgapTask {
 
         loop {
             let msg = tokio::select! {
+                // In this order: what waits for a task goes before the work that adds
+                // to it. This task reads its own queue however much waits, because the
+                // RRC and App tasks wait for room there (#902).
+                biased;
+                () = self.to_rrc.deliver_next() => continue,
+                () = self.to_app.deliver_next() => continue,
                 _ = guard_tick.tick() => {
                     self.process_expired_guard_timers(Instant::now()).await;
                     continue;

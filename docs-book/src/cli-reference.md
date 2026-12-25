@@ -159,7 +159,7 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | Command | Description |
 |---------|-------------|
 | `info` | gNB configuration as YAML |
-| `status` | gNB runtime status as YAML. `user-plane-drops` counts the user data packets the gNB dropped, by direction, because its next task's queue was full |
+| `status` | gNB runtime status as YAML. `user-plane-drops` counts the user data packets the gNB dropped, by direction, because its next task's queue was full. `signalling-backlogs` counts how often signalling had to wait for a task whose queue stayed full; none of it is dropped |
 | `amf-list` | Connected AMFs |
 | `ue-list` | UEs served by this gNB |
 | `ue-info <ue-id>` | One UE's details |

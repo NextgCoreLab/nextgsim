@@ -1,4 +1,4 @@
-//! How the GTP, RLS and SCTP tasks hand messages on without waiting for the receiver.
+//! How the gNB's tasks hand messages on without waiting for the receiver.
 //!
 //! The gNB's tasks talk over bounded queues, and a task that waits in
 //! [`TaskHandle::send`] does not read its own queue. Two tasks that wait for each
@@ -10,10 +10,16 @@
 //! - signalling goes through an `Outbox`: what the receiver has no room for is
 //!   kept, in order, and delivered from the task's own `select!` loop.
 //!
-//! The SCTP task uses an `Outbox` too, because the NGAP task waits for room in its queue
-//! (nextgsim#902).
+//! Between the control tasks a send may wait, but only in one direction of each pair
+//! (nextgsim#902). The order is App, Agent, RRC, NGAP, then GTP, RLS and SCTP, and last
+//! the other 6G tasks: a task waits only for tasks behind it. Towards a task before it, it
+//! uses an `Outbox`: SCTP and GTP to NGAP, RLS to RRC, NGAP to RRC and App. (NGAP's two
+//! questions to the Agent and NWDAF tasks have a time limit that covers the send.) So the
+//! waiting sends form no cycle, and a new waiting send against this order would make one
+//! possible.
 //!
-//! A wait cycle needs every task in it to wait, so none can pass through GTP, RLS or SCTP.
+//! RRC waits for NGAP and not the other way round, so that uplink signalling that NGAP
+//! cannot keep up with waits in the RLS task's UDP socket and not in the gNB's memory.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -65,6 +71,19 @@ impl UserPlaneDrops {
     /// The GTP task's sender of downlink user data.
     pub(crate) fn downlink_sender<T>(&self, to: &TaskHandle<T>) -> UserDataSender<T> {
         UserDataSender::new("downlink", "RLS", to.clone(), self.downlink.clone())
+    }
+}
+
+/// How often since the gNB started an `Outbox` got full: signalling waited for a task
+/// whose queue stayed full. Read by the CLI's `status`.
+#[derive(Debug, Clone, Default)]
+pub struct SignallingBacklogs(Arc<AtomicU64>);
+
+impl SignallingBacklogs {
+    /// The number of backlogs.
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -141,32 +160,39 @@ pub(crate) struct Outbox<T> {
     /// the line for the receiver's queue each time.
     slot: Option<Slot<T>>,
     full_logged: bool,
+    backlogs: SignallingBacklogs,
 }
 
 impl<T: Send + 'static> Outbox<T> {
-    pub(crate) fn new(receiver: &'static str, to: &TaskHandle<T>) -> Self {
+    pub(crate) fn new(
+        receiver: &'static str,
+        to: &TaskHandle<T>,
+        backlogs: &SignallingBacklogs,
+    ) -> Self {
         Self {
             receiver,
             to: to.clone(),
             waiting: VecDeque::new(),
             slot: None,
             full_logged: false,
+            backlogs: backlogs.clone(),
         }
     }
 
     /// Hands `msg` over now if the receiver has room and nothing waits before it;
-    /// otherwise keeps it for [`Outbox::deliver_next`].
-    pub(crate) fn send(&mut self, msg: T) {
+    /// otherwise keeps it for [`Outbox::deliver_next`]. `false` if the receiver has
+    /// ended, which is logged here.
+    pub(crate) fn send(&mut self, msg: T) -> bool {
         let msg = if self.waiting.is_empty() {
             match self.to.try_send(msg) {
-                Ok(()) => return,
+                Ok(()) => return true,
                 Err(mpsc::error::TrySendError::Full(TaskMessage::Message(msg))) => msg,
                 Err(_) => {
                     error!(
                         "Signalling to the {} task lost: the task has ended",
                         self.receiver
                     );
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -175,12 +201,14 @@ impl<T: Send + 'static> Outbox<T> {
         self.waiting.push_back(msg);
         if self.is_full() && !self.full_logged {
             self.full_logged = true;
+            self.backlogs.0.fetch_add(1, Ordering::Relaxed);
             warn!(
                 "{} signalling messages wait for the {} task, whose queue stays full",
                 self.waiting.len(),
                 self.receiver
             );
         }
+        true
     }
 
     /// Nothing waits.
@@ -291,7 +319,7 @@ mod tests {
     #[tokio::test]
     async fn signalling_waits_in_order_and_none_is_lost() {
         let (to, mut rx) = queue(1);
-        let mut outbox = Outbox::new("test", &to);
+        let mut outbox = Outbox::new("test", &to, &SignallingBacklogs::default());
         for m in 0..5 {
             outbox.send(m);
         }
@@ -316,7 +344,7 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_delivery_keeps_its_place() {
         let (to, mut rx) = queue(1);
-        let mut outbox = Outbox::new("test", &to);
+        let mut outbox = Outbox::new("test", &to, &SignallingBacklogs::default());
         outbox.send(0);
         outbox.send(1);
         let interrupted = tokio::time::timeout(Duration::from_millis(5), outbox.deliver_next());
@@ -337,13 +365,38 @@ mod tests {
     #[tokio::test]
     async fn an_ended_receiver_ends_the_wait() {
         let (to, rx) = queue(1);
-        let mut outbox = Outbox::new("test", &to);
+        let mut outbox = Outbox::new("test", &to, &SignallingBacklogs::default());
         for m in 0..=OUTBOX_LIMIT as u32 {
-            outbox.send(m);
+            assert!(outbox.send(m));
         }
         assert!(outbox.is_full());
         drop(rx);
         limited(outbox.deliver_next()).await;
         assert!(outbox.is_empty());
+        assert!(!outbox.send(0), "the sender learns it");
+    }
+
+    /// A backlog counts once, however much it grows, and again after it has ended.
+    #[tokio::test]
+    async fn a_backlog_is_counted_once() {
+        let (to, mut rx) = queue(1);
+        let backlogs = SignallingBacklogs::default();
+        let mut outbox = Outbox::new("test", &to, &backlogs);
+        for round in 1..=2 {
+            // One message is in the queue itself.
+            for m in 0..OUTBOX_LIMIT as u32 {
+                outbox.send(m);
+            }
+            assert_eq!(backlogs.count(), round - 1);
+            for m in 0..10 {
+                outbox.send(m);
+            }
+            assert_eq!(backlogs.count(), round);
+            while !outbox.is_empty() {
+                limited(rx.recv()).await;
+                limited(outbox.deliver_next()).await;
+            }
+            limited(rx.recv()).await;
+        }
     }
 }
