@@ -1148,16 +1148,50 @@ impl RlsTask {
                 .send(RrcMessage::SignalRestored { ue_id: old_id });
             return;
         }
-        info!("UE[{old_id}] starts anew, as UE[{tracker_id}]");
         self.ue_alias.remove(&tracker_id);
-        self.sti_to_ue_id.insert(sti, tracker_id);
+        self.leave_old_id(sti, old_id, tracker_id);
+    }
+
+    /// The UE with `sti` goes on as `new_id`. Nothing that RLS holds for `old_id` is its
+    /// any more, except the DRB entities, which end with `ReleaseUeDrbs`.
+    fn leave_old_id(&mut self, sti: u64, old_id: i32, new_id: i32) {
+        info!("UE[{old_id}] starts anew, as UE[{new_id}]");
+        self.sti_to_ue_id.insert(sti, new_id);
         self.ue_addresses.remove(&old_id);
         self.pending_acks.remove(&old_id);
         self.forget_srb_link(old_id);
         self.ue_grant_ceiling.remove(&old_id);
         self.task_base.ue_distances.remove(old_id);
         self.to_rrc
-            .send(RrcMessage::SignalDetected { ue_id: tracker_id });
+            .send(RrcMessage::SignalDetected { ue_id: new_id });
+    }
+
+    /// `RlsMessage::UeStartsAnew` (#916).
+    fn ue_starts_anew(&mut self, old_id: i32, rrc_channel: RrcChannel, data: OctetString) {
+        let sti = self
+            .sti_to_ue_id
+            .iter()
+            .find(|(_, id)| **id == old_id)
+            .map(|(sti, _)| *sti);
+        let address = self.ue_addresses.get(&old_id).copied();
+        let (Some(sti), Some(address)) = (sti, address) else {
+            debug!("UE[{old_id}] is gone; its new connection is not started");
+            return;
+        };
+        let Some(new_id) = self.cell_tracker.renumber_ue(sti).map(|id| id as i32) else {
+            debug!("UE[{old_id}] is not tracked; its new connection is not started");
+            return;
+        };
+        self.ue_alias.retain(|_, id| *id != old_id);
+        self.returned_ues.remove(&sti);
+        self.leave_old_id(sti, old_id, new_id);
+        self.ue_addresses.insert(new_id, address);
+        self.to_rrc.send(RrcMessage::UplinkRrc {
+            ue_id: new_id,
+            rrc_channel,
+            data,
+            c_rnti: None,
+        });
     }
 
     /// `RlsMessage::ForgetLostUe`: UE `ue_id` is not awaited any more.
@@ -1901,6 +1935,9 @@ impl Task for RlsTask {
                                     self.release_ue_drbs(ue_id);
                                 }
                                 RlsMessage::ForgetLostUe { ue_id } => self.forget_lost_ue(ue_id),
+                                RlsMessage::UeStartsAnew { ue_id, rrc_channel, pdu } => {
+                                    self.ue_starts_anew(ue_id, rrc_channel, pdu);
+                                }
                                 RlsMessage::RegisterSessionDrbs { ue_id, psi, drb_ids } => {
                                     self.register_session_drbs(ue_id, psi, &drb_ids);
                                 }
@@ -4882,5 +4919,42 @@ mod tests {
         assert_eq!(to_rrc(&mut rrc_rx), ["lost 0"]);
         assert!(task.returned_ues.is_empty());
         assert_eq!(task.lost_ues.get(&STI), Some(&LOST));
+    }
+
+    /// #916: a UE in range that starts a new connection gets a new id, also when it had
+    /// its id from a handover. RRC gets the message again, and a loss is reported for the
+    /// new id only.
+    #[tokio::test]
+    async fn a_connected_ue_that_starts_anew_gets_a_new_id() {
+        for old in [0, 77] {
+            let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(test_config(), 32);
+            let mut task = RlsTask::new(task_base);
+            hear(&mut task).await;
+            task.rebind_ue(0, old);
+            task.set_ue_grant_ceiling(old, Some(300));
+            let request = OctetString::from_slice(&[1, 2, 3]);
+            task.ue_starts_anew(old, RrcChannel::UlCcch, request.clone());
+            assert_eq!(
+                to_rrc(&mut rrc_rx),
+                ["detected 0", "detected 1", "uplink 1"]
+            );
+            assert_eq!(task.ue_addresses.get(&1), Some(&ue_addr()));
+            assert_eq!(task.ue_addresses.len(), 1, "the old id leads nowhere");
+            assert!(task.ue_grant_ceiling.is_empty());
+
+            hear(&mut task).await;
+            uplink(&mut task, PduType::Rrc, RrcChannel::UlDcch as u32).await;
+            assert_eq!(to_rrc(&mut rrc_rx), ["uplink 1"], "and it stays there");
+
+            // The old id stands for no UE any more.
+            task.ue_starts_anew(old, RrcChannel::UlCcch, request);
+            assert!(to_rrc(&mut rrc_rx).is_empty());
+
+            task.cell_tracker.set_heartbeat_threshold(Duration::ZERO);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            task.check_lost_ues().await;
+            assert_eq!(to_rrc(&mut rrc_rx), ["lost 1"]);
+        }
     }
 }

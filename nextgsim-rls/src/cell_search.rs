@@ -584,6 +584,20 @@ impl GnbCellTracker {
         }
     }
 
+    /// Gives the UE with `sti` the next free id, as if it was detected now, and returns
+    /// it. `None` if no such UE is tracked.
+    pub fn renumber_ue(&mut self, sti: u64) -> Option<u32> {
+        if !self.ues.contains_key(&sti) {
+            return None;
+        }
+        let new_id = self.allocate_ue_id();
+        let ue = self.ues.get_mut(&sti)?;
+        self.ue_id_to_sti.remove(&ue.ue_id);
+        ue.ue_id = new_id;
+        self.ue_id_to_sti.insert(new_id, sti);
+        Some(new_id)
+    }
+
     /// Checks for lost UEs and returns events for any that are lost
     pub fn check_lost_ues(&mut self) -> Vec<GnbTrackerEvent> {
         let mut events = Vec::new();

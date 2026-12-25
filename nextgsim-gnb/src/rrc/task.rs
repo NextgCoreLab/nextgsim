@@ -109,7 +109,8 @@ use super::system_info::{
 };
 use super::transaction::{RrcProcedure, TidVerification, C5_TYPED_DCCH_DISPATCH};
 use super::ue_context::{
-    PendingReestablishment, ReestablishmentSecurity, RrcUeContextManager, SuspendedIdentity,
+    PendingReestablishment, ReestablishmentSecurity, RrcUeContext, RrcUeContextManager,
+    SuspendedIdentity,
 };
 use super::warning::{WarningBroadcasts, WarningCell};
 use nextgsim_ngap::procedures::warning::{
@@ -194,6 +195,11 @@ const REESTABLISHMENT_SWEEP_PERIOD: Duration = Duration::from_millis(100);
 /// short enough that a silent UE is released well before an AMF's NAS timers
 /// (T3550, 6 s) would retry around it.
 const SECURITY_MODE_ANSWER_GUARD: Duration = Duration::from_secs(5);
+
+/// How long the gNB waits for the RRCSetupComplete or RRCResumeComplete (#916). No timer
+/// of the network is defined for it. The longest T300 and T319 are 2 s (TS 38.331
+/// §7.1.1), after which the UE does not send one any more.
+const SETUP_COMPLETE_GUARD: Duration = Duration::from_secs(5);
 
 /// RRC Task for managing UE RRC connections
 pub struct RrcTask {
@@ -802,6 +808,98 @@ impl RrcTask {
         }
     }
 
+    /// Whether NGAP may have an N2 connection for `ue_id`.
+    fn has_connection(&self, ue_id: i32) -> bool {
+        self.ue_manager
+            .try_find_ue(ue_id)
+            .is_some_and(RrcUeContext::was_connected)
+            || self.ue_manager.is_suspended(ue_id)
+    }
+
+    /// Sends RRCSetup to `ue_id` for the UL-CCCH message `data`: an RRCSetupRequest, or a
+    /// request that falls back to it (TS 38.331 §5.3.3.1).
+    ///
+    /// The network does not always see how a connection ends: a UE goes to RRC_IDLE by
+    /// itself after a radio link failure without AS security (§5.3.7.1) or when it
+    /// misses the RRCSetup. So a UE may have a context here (#916). When it has an N2
+    /// connection too, the UE gets a new id, because the old id stands for that
+    /// connection until the AMF has released it.
+    async fn start_rrc_setup(
+        &mut self,
+        ue_id: i32,
+        initial_id: i64,
+        is_stmsi: bool,
+        establishment_cause: i64,
+        data: &OctetString,
+    ) {
+        if !self.connection_manager.is_barred() {
+            if self.has_connection(ue_id) {
+                info!("UE[{ue_id}] starts a new RRC connection; the old one is released");
+                self.end_lost_connection(ue_id).await;
+                let msg = RlsMessage::UeStartsAnew {
+                    ue_id,
+                    rrc_channel: RrcChannel::UlCcch,
+                    pdu: data.clone(),
+                };
+                if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                    error!("UE[{ue_id}]: could not ask RLS for a new id: {e}");
+                }
+                return;
+            }
+            if self.ue_manager.delete_ue(ue_id).is_some() {
+                info!("UE[{ue_id}] asks again before its RRCSetupComplete; sending RRCSetup again");
+                self.forget_connection(ue_id);
+            }
+        }
+        if let Some(result) = self.connection_manager.process_rrc_setup_request(
+            &mut self.ue_manager,
+            ue_id,
+            initial_id,
+            is_stmsi,
+            establishment_cause,
+        ) {
+            self.release_ue_drbs(result.ue_id).await;
+            self.send_rrc_message(result.ue_id, result.channel, result.rrc_setup_pdu)
+                .await;
+        }
+    }
+
+    /// Ends the connection of `ue_id`, which the UE has left without a release: RRC and RLS
+    /// forget it, and NGAP asks the AMF for the release (TS 23.502 §4.2.6 step 1).
+    async fn end_lost_connection(&mut self, ue_id: i32) {
+        self.forget_connection(ue_id);
+        self.ue_manager.delete_ue(ue_id);
+        self.ue_manager.discard_suspended_for_ue(ue_id);
+        self.release_ue_drbs(ue_id).await;
+        let msg = NgapMessage::RadioLinkFailure { ue_id };
+        if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+            error!("UE[{ue_id}]: could not ask NGAP for the release: {e}");
+        }
+    }
+
+    /// Ends every connection whose RRCSetupComplete or RRCResumeComplete has not come
+    /// within [`SETUP_COMPLETE_GUARD`] at `now` (#916). Run from the RRC task's sweep.
+    async fn expire_setups(&mut self, now: std::time::Instant) {
+        let expired: Vec<i32> = self
+            .ue_manager
+            .iter()
+            .filter(|(_, ctx)| {
+                ctx.setup_sent_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= SETUP_COMPLETE_GUARD)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for ue_id in expired {
+            info!("UE[{ue_id}] has not completed its RRC setup or resume in time");
+            if self.has_connection(ue_id) {
+                self.end_lost_connection(ue_id).await;
+            } else {
+                self.forget_connection(ue_id);
+                self.ue_manager.delete_ue(ue_id);
+            }
+        }
+    }
+
     /// Handles `RrcMessage::UplinkRrc`: dispatches an uplink RRC PDU by
     /// logical channel (UL-CCCH / UL-DCCH).
     ///
@@ -876,7 +974,7 @@ impl RrcTask {
         // for the legacy fallback below rather than for the ASN.1 decoders (which
         // discriminate on the UL-CCCH c1 index and so reject each other's PDUs).
         if let Ok(request) = decode_rrc_reestablishment_request(bytes) {
-            self.handle_rrc_reestablishment_request(ue_id, &request)
+            self.handle_rrc_reestablishment_request(ue_id, &request, data)
                 .await;
             return;
         }
@@ -931,17 +1029,8 @@ impl RrcTask {
                 initial_id, is_stmsi, establishment_cause
             );
 
-            if let Some(result) = self.connection_manager.process_rrc_setup_request(
-                &mut self.ue_manager,
-                ue_id,
-                initial_id,
-                is_stmsi,
-                establishment_cause,
-            ) {
-                self.release_ue_drbs(result.ue_id).await;
-                self.send_rrc_message(result.ue_id, result.channel, result.rrc_setup_pdu)
-                    .await;
-            }
+            self.start_rrc_setup(ue_id, initial_id, is_stmsi, establishment_cause, data)
+                .await;
             return;
         }
 
@@ -969,17 +1058,8 @@ impl RrcTask {
                 let is_stmsi = (bytes[0] & 0x80) != 0;
                 let establishment_cause = bytes.get(6).copied().unwrap_or(3) as i64;
 
-                if let Some(result) = self.connection_manager.process_rrc_setup_request(
-                    &mut self.ue_manager,
-                    ue_id,
-                    initial_id,
-                    is_stmsi,
-                    establishment_cause,
-                ) {
-                    self.release_ue_drbs(result.ue_id).await;
-                    self.send_rrc_message(result.ue_id, result.channel, result.rrc_setup_pdu)
-                        .await;
-                }
+                self.start_rrc_setup(ue_id, initial_id, is_stmsi, establishment_cause, data)
+                    .await;
             }
             // No legacy arm for an RRCReestablishmentRequest. There was one, on
             // 0x24, and nothing ever reached it: the UE's bespoke framing put
@@ -2096,6 +2176,8 @@ impl RrcTask {
     /// allocated on the NGAP task context, so the RRC context typically reports
     /// `NoOutstanding` (framing/plumbing confirmation only).
     async fn handle_rrc_reconfiguration_complete_asn1(&mut self, ue_id: i32, echoed_tid: u8) {
+        // The handover command has a transaction id of its own (#932).
+        self.handover_manager.complete_handover(ue_id, echoed_tid);
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
             match ctx
                 .transactions
@@ -2820,6 +2902,7 @@ impl RrcTask {
         &mut self,
         ue_id: i32,
         request: &RrcReestablishmentRequestData,
+        data: &OctetString,
     ) {
         info!(
             "RRC Reestablishment Request on UE[{}]: c_rnti={:#06x}, pci={}, \
@@ -2934,35 +3017,12 @@ impl RrcTask {
                 // ue_id is the only identity available for a UE whose stored
                 // context could not be resolved, so the setup runs on that.
                 //
-                // Any context already on that ue_id is discarded first: §5.3.7.5
-                // has the UE leave RRC_IDLE through establishment, so the network
-                // starts a fresh context rather than reusing state it has just
-                // declined to restore. `process_rrc_setup_request` refuses
-                // outright when a context exists, so without this the fallback
-                // would send nothing at all.
-                if self.ue_manager.delete_ue(ue_id).is_some() {
-                    debug!(
-                        "Discarded the unverified context on UE[{}] before the \
-                         RRCSetup fallback",
-                        ue_id
-                    );
-                }
-                if let Some(result) = self.connection_manager.process_rrc_setup_request(
-                    &mut self.ue_manager,
-                    ue_id,
-                    0,
-                    false,
-                    // TS 38.413 §9.3.1.111 rrcCause: the UE is re-establishing an
-                    // existing connection, so mo-Signalling is the honest cause.
-                    3,
-                ) {
-                    info!(
-                        "RRCSetup fallback for UE[{}] after {:?} (TS 38.331 §5.3.3.1)",
-                        ue_id, rejection
-                    );
-                    self.send_rrc_message(result.ue_id, result.channel, result.rrc_setup_pdu)
-                        .await;
-                }
+                // An old context on that ue_id goes: §5.3.7.5 has the UE start a new
+                // connection.
+                info!("RRCSetup fallback for UE[{ue_id}] after {rejection:?} (TS 38.331 §5.3.3.1)");
+                // TS 38.413 §9.3.1.111 rrcCause: the UE is re-establishing an existing
+                // connection, so mo-Signalling (3) is the honest cause.
+                self.start_rrc_setup(ue_id, 0, false, 3, data).await;
             }
             Err(rejection) => {
                 warn!(
@@ -3093,6 +3153,7 @@ impl RrcTask {
             .connection_manager
             .process_rrc_reestablishment_complete(&mut self.ue_manager, ue_id, transaction_id)
         {
+            self.forget_mobility_configuration(ue_id);
             // If there's a NAS PDU, forward it to NGAP
             if let Some(nas_pdu) = result.nas_pdu {
                 self.send_uplink_nas_delivery(result.ue_id, nas_pdu).await;
@@ -3182,10 +3243,9 @@ impl RrcTask {
 
     /// Suspends a UE to RRC_INACTIVE (TS 38.331 §5.3.8.3, issue #38).
     ///
-    /// Falls back to a plain release when the UE cannot be suspended safely — see
-    /// [`RrcConnectionManager::initiate_rrc_suspend`] for what "safely" excludes.
-    /// The fallback matters: a UE told nothing would stay in RRC_CONNECTED talking to
-    /// a gNB that had already moved on.
+    /// A UE that cannot be suspended safely is released through the AMF (TS 23.502
+    /// §4.2.6) — see [`RrcConnectionManager::initiate_rrc_suspend`] for what "safely"
+    /// excludes.
     async fn handle_suspend_ue(&mut self, ue_id: i32, params: SuspendParams) {
         // In RRC_INACTIVE the UE may be out of range; it returns with a resume.
         if self.cancel_radio_link_guard(ue_id, "the UE is suspended") {
@@ -3201,11 +3261,28 @@ impl RrcTask {
             // Protected already, with the context that is now in the suspended store
             self.send_rrc_pdu(result.ue_id, result.channel, result.rrc_release_pdu)
                 .await;
+            // The RRCResume carries fullConfig, which releases both (#933).
+            self.forget_mobility_configuration(ue_id);
             self.tell_ngap_inactivity(ue_id, true).await;
             return;
         }
-        warn!("UE[{ue_id}] could not be suspended; releasing instead");
-        self.handle_an_release(ue_id, None).await;
+        if !self
+            .ue_manager
+            .try_find_ue(ue_id)
+            .is_some_and(RrcUeContext::is_connected)
+        {
+            warn!("UE[{ue_id}] is not in RRC_CONNECTED, so it is not suspended");
+            return;
+        }
+        // The AMF has to know: it would go on with a UE that is in RRC_IDLE (#931).
+        warn!("UE[{ue_id}] could not be suspended; asking the AMF for its release instead");
+        let msg = NgapMessage::UeContextReleaseRequest {
+            ue_id,
+            cause: UeReleaseRequestCause::RanOriginated,
+        };
+        if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+            error!("UE[{ue_id}]: could not ask NGAP for the release: {e}");
+        }
     }
 
     /// Handles an `RRCResumeComplete` (TS 38.331 §5.3.13.4).
@@ -3268,25 +3345,7 @@ impl RrcTask {
     /// Releases the RRC connection of a UE. With `wait_time` the UE makes no new
     /// attempt for that many seconds (TS 38.331 §5.3.8.3).
     async fn handle_an_release(&mut self, ue_id: i32, wait_time: Option<u8>) {
-        // D442S (#451): ids are reused; a released UE's consent override,
-        // hold-off and pending hint outcome go with it.
-        #[cfg(feature = "demo-d442s-sense-to-connect")]
-        self.task_base.sensing_hints.forget_ue(ue_id);
-        // A released handover-in admission (cancelled, failed, or released before
-        // the UE arrived) is no longer awaited, so nothing can be bound to it
-        // (#355 review).
-        if self.pending_handover_arrivals.remove(&ue_id).is_some() {
-            info!("UE[{ue_id}]: the pending handover arrival is withdrawn by the release");
-        }
-        self.pending_handover_drbs.remove(&ue_id);
-        self.pending_handover_security.remove(&ue_id);
-        // What the connection was configured with, or was doing, ends with it: a
-        // new one under the same id starts without (#915).
-        self.scell_configured_ues.remove(&ue_id);
-        self.cho_configured_ues.remove(&ue_id);
-        self.handover_manager.remove_ue(ue_id);
-        self.relay_local_ue_ids.remove(&ue_id);
-        self.cancel_radio_link_guard(ue_id, "the UE is released");
+        self.forget_connection(ue_id);
         // A pending re-establishment goes with the connection; the release is
         // sent, not held (#414 review)
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
@@ -3303,10 +3362,39 @@ impl RrcTask {
                 .await;
         }
         self.ue_manager.delete_ue(ue_id);
+        self.release_ue_drbs(ue_id).await;
+    }
+
+    /// The UE has released its SCells and its conditional handover candidates, and a
+    /// handover that was under way is over: at a re-establishment (TS 38.331 §5.3.7.2),
+    /// and at a resume with `fullConfig`.
+    fn forget_mobility_configuration(&mut self, ue_id: i32) {
+        self.scell_configured_ues.remove(&ue_id);
+        self.cho_configured_ues.remove(&ue_id);
+        self.handover_manager.remove_ue(ue_id);
+    }
+
+    /// Forgets what this task holds for the connection of `ue_id` outside its context:
+    /// a new one under the same id starts without (#915).
+    fn forget_connection(&mut self, ue_id: i32) {
+        // D442S (#451): ids are reused; a released UE's consent override,
+        // hold-off and pending hint outcome go with it.
+        #[cfg(feature = "demo-d442s-sense-to-connect")]
+        self.task_base.sensing_hints.forget_ue(ue_id);
+        // A released handover-in admission (cancelled, failed, or released before
+        // the UE arrived) is no longer awaited, so nothing can be bound to it
+        // (#355 review).
+        if self.pending_handover_arrivals.remove(&ue_id).is_some() {
+            info!("UE[{ue_id}]: the pending handover arrival is withdrawn by the release");
+        }
+        self.pending_handover_drbs.remove(&ue_id);
+        self.pending_handover_security.remove(&ue_id);
+        self.forget_mobility_configuration(ue_id);
+        self.relay_local_ue_ids.remove(&ue_id);
+        self.cancel_radio_link_guard(ue_id, "the connection has ended");
         self.handback_holds.remove(&ue_id);
         self.pending_reestablishment_binds
             .retain(|rls, (context, _)| *context != ue_id && *rls != ue_id);
-        self.release_ue_drbs(ue_id).await;
     }
 
     /// Handles `RrcMessage::Paging`: builds the TS 38.331 §5.3.2.2 `Paging`
@@ -4457,6 +4545,8 @@ impl Task for RrcTask {
                     self.expire_pending_reestablishments().await;
                     self.expire_security_mode_answers(std::time::Instant::now()).await;
                     self.expire_radio_link_guards(std::time::Instant::now()).await;
+                    self.expire_setups(std::time::Instant::now()).await;
+                    self.handover_manager.check_timeouts(std::time::Instant::now());
                     self.report_connected_ues_to_agent();
                     #[cfg(feature = "demo-d442s-sense-to-connect")]
                     self.d442s_refresh_linkable(tokio::time::Instant::now());
@@ -6902,15 +6992,16 @@ mod tests {
             establish_with_security(&mut task, 1, [0xA1; 16], 0).await;
             let _setup = try_take_downlink_rrc(&mut rls_rx, 1);
 
-            task.handle_uplink_rrc(
-                1,
-                RrcChannel::UlCcch,
-                reestablishment_request_pdu(nci, &[0xA1; 16], true),
-            )
-            .await;
+            let request = reestablishment_request_pdu(nci, &[0xA1; 16], true);
+            task.handle_uplink_rrc(1, RrcChannel::UlCcch, request.clone())
+                .await;
+            // UE 1 has an N2 connection, so the new RRC connection gets an id of its own
+            // (#916), under which RLS delivers the request again.
+            assert_eq!(to_rls(&mut rls_rx), ["1 anew"]);
+            task.handle_uplink_rrc(2, RrcChannel::UlCcch, request).await;
 
             let (channel, pdu) =
-                try_take_downlink_rrc(&mut rls_rx, 1).expect("the fallback is transmitted");
+                try_take_downlink_rrc(&mut rls_rx, 2).expect("the fallback is transmitted");
             assert_eq!(channel, RrcChannel::DlCcch, "an RRCSetup rides SRB0");
             assert!(
                 decode_rrc_reestablishment(pdu.data()).is_err(),
@@ -10312,5 +10403,202 @@ mod tests {
             task.expire_radio_link_guards(lost + GUARD).await;
             assert_eq!(asked_to_release(&mut ngap_rx), asked);
         }
+    }
+
+    // ========================================================================
+    // A new connection replaces the old one (#916, #931, #932, #933)
+    // ========================================================================
+
+    fn setup_request(random: u64) -> OctetString {
+        use nextgsim_rrc::procedures::rrc_setup::{
+            encode_rrc_setup_request, RrcSetupRequestParams,
+        };
+        let request = encode_rrc_setup_request(&RrcSetupRequestParams {
+            ue_identity: UeIdentity::RandomValue(random),
+            establishment_cause: AsnEstablishmentCause::MoSignalling,
+        });
+        OctetString::from_slice(&request.expect("encode RRCSetupRequest"))
+    }
+
+    /// What RLS was told, without the DRB releases.
+    fn to_rls(rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>) -> Vec<String> {
+        std::iter::from_fn(|| rls_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                TaskMessage::Message(RlsMessage::DownlinkRrc {
+                    ue_id, rrc_channel, ..
+                }) => Some(format!("{rrc_channel:?} to {ue_id}")),
+                TaskMessage::Message(RlsMessage::UeStartsAnew { ue_id, .. }) => {
+                    Some(format!("{ue_id} anew"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A request on the id of a connected or a suspended UE ends that connection, and
+    /// the UE is set up under the id it gets from RLS. A barred cell changes nothing.
+    #[tokio::test]
+    async fn a_setup_request_of_a_connected_ue_ends_its_old_connection() {
+        for (suspended, barred) in [(false, false), (true, false), (false, true)] {
+            let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+                GnbTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            secured_context(&mut task);
+            if suspended {
+                task.handle_suspend_ue(1, SuspendParams::default()).await;
+                assert_eq!(task.ue_manager.suspended_count(), 1);
+            }
+            if barred {
+                task.handle_radio_power_off();
+            }
+            to_rls(&mut rls_rx);
+            let request = setup_request(0x916);
+            task.handle_uplink_rrc(1, RrcChannel::UlCcch, request.clone())
+                .await;
+            if barred {
+                assert!(to_rls(&mut rls_rx).is_empty());
+                assert!(asked_to_release(&mut ngap_rx).is_empty());
+                assert_eq!(task.ue_manager.count(), 1);
+                continue;
+            }
+            assert_eq!(to_rls(&mut rls_rx), ["1 anew"]);
+            assert_eq!(asked_to_release(&mut ngap_rx), [1]);
+            assert!(
+                task.per_ue_entries().iter().all(|(_, n)| *n == 0),
+                "{:?}",
+                task.per_ue_entries()
+            );
+            // As RLS delivers it again.
+            task.handle_uplink_rrc(2, RrcChannel::UlCcch, request).await;
+            assert_eq!(to_rls(&mut rls_rx), ["DlCcch to 2"]);
+            assert!(asked_to_release(&mut ngap_rx).is_empty());
+        }
+    }
+
+    /// The RRCSetup was lost. A UE without an N2 connection keeps its id and gets the
+    /// RRCSetup again, for the same identity and for a new random one.
+    #[tokio::test]
+    async fn a_repeated_setup_request_gets_the_rrc_setup_again() {
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        task.handle_radio_power_on();
+        for random in [1, 1, 2] {
+            task.handle_uplink_rrc(1, RrcChannel::UlCcch, setup_request(random))
+                .await;
+            assert_eq!(to_rls(&mut rls_rx), ["DlCcch to 1"]);
+            let ctx = task.ue_manager.try_find_ue(1).expect("a context");
+            assert_eq!(ctx.initial_id, Some(random as i64));
+        }
+        assert!(ngap_rx.try_recv().is_err(), "NGAP does not know this UE");
+    }
+
+    /// No answer to the RRCSetup or RRCResume: the context ends with the guard, and NGAP
+    /// is asked for the release of the UE that it knows.
+    #[tokio::test]
+    async fn a_setup_without_its_complete_ends() {
+        for resumed in [false, true] {
+            let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            if resumed {
+                secured_context(&mut task);
+                let ctx = task.ue_manager.try_find_ue_mut(1).unwrap();
+                ctx.on_setup_sent();
+            } else {
+                task.handle_radio_power_on();
+                task.handle_uplink_rrc(1, RrcChannel::UlCcch, setup_request(1))
+                    .await;
+            }
+            let sent = task.ue_manager.try_find_ue(1).unwrap().setup_sent_at;
+            let sent = sent.expect("it waits");
+            task.expire_setups(sent + SETUP_COMPLETE_GUARD - Duration::from_millis(1))
+                .await;
+            assert_eq!(task.ue_manager.count(), 1, "too early");
+            task.expire_setups(sent + SETUP_COMPLETE_GUARD).await;
+            assert_eq!(task.ue_manager.count(), 0);
+            let expected: &[i32] = if resumed { &[1] } else { &[] };
+            assert_eq!(asked_to_release(&mut ngap_rx), expected);
+        }
+    }
+
+    /// A connected UE has no such guard.
+    #[tokio::test]
+    async fn a_completed_setup_does_not_expire() {
+        let (mut task, mut ngap_rx, _rls_rx) = rrc_task_with_connected_ue(test_config(), 1);
+        task.expire_setups(std::time::Instant::now() + SETUP_COMPLETE_GUARD * 10)
+            .await;
+        assert_eq!(task.ue_manager.count(), 1);
+        assert!(ngap_rx.try_recv().is_err());
+    }
+
+    /// #931: a UE that cannot be suspended stays connected, and the AMF is asked for its
+    /// release. A UE without a connection is left alone.
+    #[tokio::test]
+    async fn a_refused_suspend_asks_the_amf_for_the_release() {
+        let (mut task, mut ngap_rx, mut rls_rx) = rrc_task_with_connected_ue(test_config(), 1);
+        task.handle_suspend_ue(1, SuspendParams::default()).await;
+        assert!(matches!(
+            ngap_rx.try_recv(),
+            Ok(TaskMessage::Message(NgapMessage::UeContextReleaseRequest {
+                ue_id: 1,
+                cause: UeReleaseRequestCause::RanOriginated,
+            }))
+        ));
+        assert!(to_rls(&mut rls_rx).is_empty(), "no RRCRelease yet");
+        assert_eq!(task.ue_manager.count(), 1);
+
+        task.handle_suspend_ue(2, SuspendParams::default()).await;
+        assert!(ngap_rx.try_recv().is_err());
+        task.handle_an_release(1, None).await;
+        assert_eq!(to_rls(&mut rls_rx), ["DlDcch to 1"], "on the AMF's command");
+    }
+
+    /// #932: the RRCReconfigurationComplete ends an intra-gNB handover, so a second one
+    /// is possible.
+    #[tokio::test]
+    async fn two_intra_gnb_handovers_in_a_row() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            decode_handover_command, encode_rrc_reconfiguration_complete,
+            RrcReconfigurationCompleteParams,
+        };
+        let mut config = test_config();
+        config.scell_phys_cell_id = Some(42);
+        let (mut task, _ngap_rx, mut rls_rx) = rrc_task_with_connected_ue(config, 1);
+        for _ in 0..2 {
+            assert!(!task.handover_manager.is_in_progress(1));
+            task.execute_handover(1, 42, HandoverTrigger::default())
+                .await;
+            assert!(task.handover_manager.is_in_progress(1));
+            let (_, command) = try_take_downlink_rrc(&mut rls_rx, 1).expect("a command");
+            let tid = decode_handover_command(command.data())
+                .expect("a handover command")
+                .rrc_transaction_id;
+            let complete = encode_rrc_reconfiguration_complete(&RrcReconfigurationCompleteParams {
+                rrc_transaction_id: tid,
+            })
+            .expect("a Complete");
+            task.handle_uplink_rrc(1, RrcChannel::UlDcch, OctetString::from_slice(&complete))
+                .await;
+        }
+        assert!(!task.handover_manager.is_in_progress(1));
+    }
+
+    /// #933: after a suspend the UE is configured again. The RRCResume has released what
+    /// it had.
+    #[tokio::test]
+    async fn a_suspend_forgets_the_mobility_configuration() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        task.seed_connected_ue(1);
+        secured_context(&mut task);
+        task.handle_suspend_ue(1, SuspendParams::default()).await;
+        let left: Vec<_> = task
+            .per_ue_entries()
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        assert_eq!(left, [("suspended contexts", 1)]);
     }
 }

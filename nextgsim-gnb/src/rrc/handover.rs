@@ -98,7 +98,7 @@ impl Default for UeHandoverContext {
             target_cell_id: None,
             transaction_id: 0,
             start_time: None,
-            t304_duration: Duration::from_millis(100),
+            t304_duration: Duration::from_millis(u64::from(DEFAULT_T304_MS)),
         }
     }
 }
@@ -134,7 +134,7 @@ pub struct HandoverConfig {
     pub hysteresis: f64,
     /// Time-to-trigger (ms)
     pub time_to_trigger: u64,
-    /// T304 timer duration (ms)
+    /// T304 timer duration (ms), as the handover command states it
     pub t304_duration: u64,
 }
 
@@ -144,7 +144,7 @@ impl Default for HandoverConfig {
             a3_offset: 3.0,
             hysteresis: 1.0,
             time_to_trigger: 640,
-            t304_duration: 100,
+            t304_duration: u64::from(DEFAULT_T304_MS),
         }
     }
 }
@@ -179,7 +179,8 @@ impl GnbHandoverManager {
 
     /// Get next transaction ID
     fn next_transaction_id(&mut self) -> u8 {
-        self.transaction_counter = self.transaction_counter.wrapping_add(1);
+        // RRC-TransactionIdentifier is INTEGER (0..3) (TS 38.331 §6.3.2)
+        self.transaction_counter = (self.transaction_counter + 1) % 4;
         self.transaction_counter
     }
 
@@ -278,10 +279,11 @@ impl GnbHandoverManager {
         }
     }
 
-    /// Complete handover (RRC Reconfiguration Complete received)
-    pub fn complete_handover(&mut self, ue_id: i32) -> Option<i32> {
+    /// Complete handover: the RRCReconfigurationComplete of transaction
+    /// `transaction_id` was received. One of an earlier reconfiguration changes nothing.
+    pub fn complete_handover(&mut self, ue_id: i32, transaction_id: u8) -> Option<i32> {
         if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
-            if ctx.state == UeHandoverState::Executing {
+            if ctx.state == UeHandoverState::Executing && ctx.transaction_id == transaction_id {
                 ctx.state = UeHandoverState::Complete;
 
                 if let Some(start) = ctx.start_time {
@@ -333,14 +335,18 @@ impl GnbHandoverManager {
         None
     }
 
-    /// Check for timed out handovers
-    pub fn check_timeouts(&mut self) -> Vec<i32> {
+    /// Ends the handovers that the UE has not completed at `now`, after T304 and
+    /// `HANDOVER_GUARD_MARGIN`, as failed. The UE is on its way back with a
+    /// re-establishment then (TS 38.331 §5.3.5.8.3).
+    pub fn check_timeouts(&mut self, now: Instant) -> Vec<i32> {
         let mut timed_out = Vec::new();
 
         for (&ue_id, ctx) in self.ue_contexts.iter_mut() {
             if ctx.state == UeHandoverState::Executing {
                 if let Some(start) = ctx.start_time {
-                    if start.elapsed() >= ctx.t304_duration {
+                    if now.saturating_duration_since(start)
+                        >= ctx.t304_duration + HANDOVER_GUARD_MARGIN
+                    {
                         warn!("Handover timeout for UE {}", ue_id);
                         timed_out.push(ue_id);
                     }
@@ -807,6 +813,10 @@ const HORIZONTAL_NCC: u8 = 0;
 /// loaded host, and one of the values TS 38.331 enumerates.
 const DEFAULT_T304_MS: u16 = 1000;
 
+/// What a handover may take longer than T304 at the UE: the way of the command there
+/// and of the RRCReconfigurationComplete back.
+const HANDOVER_GUARD_MARGIN: Duration = Duration::from_secs(1);
+
 /// Rounds a configured DAPS T304 UP to the nearest value TS 38.331 enumerates.
 ///
 /// Rounding **up** rather than to the nearest: T304 is a failure deadline, so a
@@ -1080,6 +1090,45 @@ mod tests {
         ));
     }
 
+    /// #932: the Complete of another transaction does not end the handover. Without one
+    /// it ends as failed, after T304 and the margin, and reports count again.
+    #[test]
+    fn a_handover_without_its_complete_ends_as_failed() {
+        let mut manager = GnbHandoverManager::new(1);
+        let cmd = manager.initiate_handover(1, 1, 2).unwrap();
+        manager.mark_executing(1);
+        let start = manager.ue_contexts[&1].start_time.unwrap();
+        assert_eq!(
+            manager.complete_handover(1, (cmd.transaction_id + 1) % 4),
+            None
+        );
+        let guard = Duration::from_secs(2);
+        assert!(manager
+            .check_timeouts(start + guard - Duration::from_millis(1))
+            .is_empty());
+        assert!(manager.is_in_progress(1));
+        assert_eq!(manager.check_timeouts(start + guard), [1]);
+        assert!(!manager.is_in_progress(1));
+        let report = MeasurementReport {
+            meas_id: 1,
+            serving_rsrp: -100,
+            neighbors: vec![NeighborMeasurement { pci: 7, rsrp: -80 }],
+        };
+        assert!(matches!(
+            manager.process_measurement_report(1, &report),
+            HandoverDecision::IntraGnbHandover { target_cell_id: 7 }
+        ));
+    }
+
+    #[test]
+    fn transaction_ids_fit_the_message() {
+        let mut manager = GnbHandoverManager::new(1);
+        for _ in 0..9 {
+            let cmd = manager.initiate_handover(1, 1, 2).unwrap();
+            assert!(cmd.transaction_id < 4);
+        }
+    }
+
     #[test]
     fn test_handover_lifecycle() {
         let mut manager = GnbHandoverManager::new(1);
@@ -1094,7 +1143,7 @@ mod tests {
         assert_eq!(manager.get_state(1), UeHandoverState::Executing);
 
         // Complete
-        let target = manager.complete_handover(1);
+        let target = manager.complete_handover(1, cmd.transaction_id);
         assert_eq!(target, Some(2));
         assert_eq!(manager.get_state(1), UeHandoverState::Idle);
     }
