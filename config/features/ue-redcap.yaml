@@ -51,5 +51,9 @@ configured_nssai:
 
 tun_name: "uesimtun"
 
+# AS security (SRB1 integrity protection and ciphering, TS 33.501 §6.5). The gNB
+# and the UE must be set the same way.
+as_security_enabled: true
+
 # --- Feature under test ---
 redcap: true

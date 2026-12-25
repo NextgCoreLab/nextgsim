@@ -195,25 +195,18 @@ nkef_enabled: false             # Network Knowledge Exposure Function (Rel-20)
 isac_enabled: false             # Integrated Sensing and Communication (Rel-20)
 agent_enabled: true             # AI Agent Framework (Rel-20)
 
-# Activate AS (Access Stratum) security end to end: SRB1 PDCP integrity
-# protection and ciphering (TS 33.501 §6.5, TS 38.331 §5.3.4).
+# AS (Access Stratum) security: SRB1 PDCP integrity protection and ciphering
+# (TS 33.501 §5.3.3 and §6.5, TS 38.331 §5.3.4). On by default.
 #
-# false by default. Since nextgsim#285 both ends protect SRB1 end to end
-# (registration, PDU sessions, RRC re-establishment, resume) when it is on. Kept
-# off because a HANDOVER with it on still loses SRB1: the target gNB does not yet
-# activate protection with the re-derived keys while the UE does (#325,
-# nextgsim). With it off the UE answers the unprotected AS SecurityModeCommand
-# with SecurityModeFailure, which is expected.
+# THE gNB AND THE UE MUST BE SET THE SAME WAY. With only one end on, the AS
+# security activation fails. `false` is for debugging, for example to read RRC
+# messages in a packet capture; both programs then log a warning at start.
 #
-# THE gNB AND THE UE MUST BE SET THE SAME WAY. A gNB with it on and a UE with it
-# off would have the UE read a MAC-I as message content.
-#
-# With it on (gNB side): the SecurityModeCommand is integrity protected and not
-# ciphered (TS 38.331 §5.3.4.2), the UE verifies it before replying and answers
-# SecurityModeFailure if it does not verify, every later SRB1 PDU is integrity
-# protected and ciphered in both directions, a PDU failing integrity is
-# discarded, and no DRB is established until activation completes.
-as_security_enabled: false
+# The SecurityModeCommand is integrity protected and not ciphered (TS 38.331
+# §5.3.4.2). Every later SRB1 PDU is integrity protected and ciphered in both
+# directions, and a PDU that fails integrity is discarded. A UE that does not
+# complete the activation is released (TS 38.331 §5.3.1.2).
+as_security_enabled: true
 
 # Simulated position and N2 handover neighbours (#324).
 #

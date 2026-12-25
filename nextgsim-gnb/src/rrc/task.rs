@@ -3393,8 +3393,7 @@ impl RrcTask {
     ///
     /// This runs BEFORE dispatch, which it has to: the uplink dispatcher routes on
     /// `bytes[0] & 0x0F` of the PDU, and a ciphered PDU has no meaningful leading
-    /// nibble. That ordering is also why `as_security_enabled` defaults to `false`
-    /// — see the config field's own note.
+    /// nibble.
     fn unprotect_ul_dcch(&mut self, ue_id: i32, data: &OctetString) -> Option<OctetString> {
         if !self.task_base.config.as_security_enabled {
             return Some(data.clone());
@@ -4718,8 +4717,11 @@ mod tests {
         );
     }
 
+    /// AS security off: most tests here hand the gNB its RRC PDUs, and read what
+    /// it sends, in the clear. The tests of AS security turn it on.
     fn test_config() -> GnbConfig {
         GnbConfig {
+            as_security_enabled: false,
             nci: 0x000000010,
             gnb_id_length: 32,
             plmn: Plmn::new(1, 1, false),

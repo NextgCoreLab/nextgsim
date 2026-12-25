@@ -273,12 +273,11 @@ async fn gnb_ue_rrc_setup_handshake_delivers_initial_nas_byte_equal() {
 /// ReconfigurationComplete -- and the gNB's UL-information-transfer arm discarded
 /// it as too short.
 ///
-/// The harness UE runs with `as_security_enabled` OFF, which is the default, so the
-/// conformant answer is a `SecurityModeFailure`: the UE cannot verify the command's
-/// integrity without an AS context, and TS 38.331 §5.3.4.4 answers "unable to
+/// The harness gives the UE no KgNB, so the conformant answer is a
+/// `SecurityModeFailure`: the UE cannot verify the command's integrity, and TS 38.331 §5.3.4.4 answers "unable to
 /// comply" with a failure rather than with silence. What matters here is that the
 /// hop is no longer silent in either direction; the ACTIVATION path is covered by
-/// the AS-security tests that set the flag.
+/// the AS security tests below.
 #[tokio::test]
 async fn the_smc_hop_reaches_the_ue_security_handler_and_answers_it() {
     let mut h = harness();

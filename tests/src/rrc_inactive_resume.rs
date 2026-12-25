@@ -9,9 +9,10 @@
 //! nextgcore's Docker E2E run 36045644289 as
 //! `Unhandled NAS message type 0xf7 in Initial UE Message`.
 //!
-//! Three gates, each independently fatal, made that the outcome in **every shipped
-//! configuration** (`config/ue.yaml` and `config/gnb.yaml` both set
-//! `as_security_enabled: false`):
+//! Three gates, each independently fatal, made that the outcome with
+//! `as_security_enabled: false`, which every shipped configuration had then. The
+//! setting is on by default since #923 (`as_security_default.rs` has a resume with
+//! it); this file keeps the case with it off, which stays possible for debugging:
 //!
 //! 1. the UE's NAS plane handed the RRC plane its `KgNB` only when the wire gate
 //!    was on (`send_security_mode_complete`, nextgsim-ue/src/nas/mm/orchestrator.rs),
@@ -202,39 +203,25 @@ fn service_request_nas() -> Vec<u8> {
 /// A gNB serving PLMN 001-01 — matching the captured NG Setup Response's served
 /// PLMN and the UE's default HPLMN, so AMF selection and cell selection succeed.
 ///
-/// **`as_security_enabled` is left at its shipped `false`.** Criterion 1 of #201 is
-/// about the shipped configuration, so flipping it here would make the test pass by
-/// avoiding the defect.
+/// **`as_security_enabled` is off**, the configuration of #201: turning it on here
+/// would make the tests pass by avoiding the defect.
 fn gnb_config() -> GnbConfig {
     GnbConfig {
         nci: 0x0000_0000_0010,
         gnb_id_length: 32,
         plmn: Plmn::new(1, 1, false),
         tac: 1,
+        as_security_enabled: false,
         ..Default::default()
     }
 }
 
-/// The UE, likewise at the shipped default.
+/// The UE, likewise with AS security off.
 fn ue_config() -> UeConfig {
-    UeConfig::default()
-}
-
-/// Asserts the premise the whole file rests on: both ends run with the AS-security
-/// wire gate OFF, as shipped. If this ever fails, every other assertion here is
-/// measuring a configuration nobody deploys.
-#[test]
-fn the_shipped_configuration_has_the_as_security_wire_gate_off() {
-    assert!(
-        !gnb_config().as_security_enabled,
-        "the gNB under test must run with the SHIPPED as_security_enabled: false \
-         (config/gnb.yaml), or this file proves nothing about a deployed gNB"
-    );
-    assert!(
-        !ue_config().as_security_enabled,
-        "the UE under test must run with the SHIPPED as_security_enabled: false \
-         (config/ue.yaml)"
-    );
+    UeConfig {
+        as_security_enabled: false,
+        ..UeConfig::default()
+    }
 }
 
 /// [`CORE_ICS_REQUEST`] with its `SecurityKey` IE replaced by `kgnb`, so the gNB can
@@ -660,7 +647,7 @@ async fn register_and_key_a_ue_with(ue_kgnb: [u8; 32], gnb_kgnb: [u8; 32]) -> Su
     assert_eq!(ch, RrcChannel::UlDcch);
     assert!(
         decode_security_mode_failure(failure.data()).is_ok(),
-        "under the shipped config the UE must STILL refuse an unprotected SMC \
+        "with AS security off the UE must STILL refuse an unprotected SMC \
          (TS 38.331 §5.3.4.2): recording the resume keys must not activate SRB1 \
          protection"
     );
@@ -756,8 +743,8 @@ async fn suspend_to_inactive(ue: &mut SuspendableUe) -> u64 {
 /// **Criteria 1 and 2 of issue #201, wire-decoded.**
 ///
 /// A UE suspended by `ue-suspend`'s own `RrcMessage::SuspendUe`, given uplink data,
-/// sends an `RRCResumeRequest1` whose `resumeMAC-I` the gNB VERIFIES — under the
-/// shipped configs — and the NAS riding the `RRCResumeComplete` reaches the AMF in
+/// sends an `RRCResumeRequest1` whose `resumeMAC-I` the gNB VERIFIES — with AS
+/// security off — and the NAS riding the `RRCResumeComplete` reaches the AMF in
 /// an `UplinkNASTransport` on the PRE-EXISTING NGAP context, with the
 /// `ran_ue_ngap_id` unchanged and no second `InitialUEMessage`.
 ///

@@ -19,8 +19,8 @@ this page is about how the UE itself is wired.
 > This proves internal consistency of the pair; it is **not** third-party
 > conformance certification, and the peer is a cooperative simulator, not an
 > arbitrary commercial network. The live authentication path supports **5G-AKA and
-> EAP-AKA′** (both Milenage-based); AS security is **off unless
-> `as_security_enabled` is set** (see *Simplifications & known gaps*). The Rel-18 5G-Advanced tasks and the 6G/AI
+> EAP-AKA′** (both Milenage-based); AS security on SRB1 is **on by default**
+> (`as_security_enabled`). The Rel-18 5G-Advanced tasks and the 6G/AI
 > client tasks are **non-normative research prototypes** — no frozen Rel-20
 > Stage-3 wire spec exists. 3GPP TS numbers below are quoted only where they
 > appear in this repo's source comments, phrased "per code comments".
@@ -149,8 +149,8 @@ The state machine (`nas/mm/state.rs`, `MmStateMachine`) tracks four orthogonal
 `SendNasPdu`, `RegistrationSucceeded`, `EquivalentPlmnsUpdated`,
 `RegistrationFailed(MmCause)`, `AuthenticationRejected`, `PlmnSearchNeeded`,
 `NotHandled` (a plain 5GMM PDU the orchestrator does not own — e.g. a 5GSM
-piggyback, dispatched onward), and `AsSecurityKgnb` (only when
-`as_security_enabled` is set).
+piggyback, dispatched onward), and `AsSecurityKgnb` (whenever
+NAS security is active).
 
 ### SUCI construction
 
@@ -288,8 +288,8 @@ path rather than reachable only from tests.
 
 **AS security is a runtime switch.** It used to be the compile-time constant
 `I5_UE_AS_SECURITY = false`; it is now `UeConfig::as_security_enabled`
-(`rrc/security.rs`, `as_security_enabled`), **off by default** and set on both
-gNB and UE together. When on, the RRC task decodes the AS `SecurityModeCommand`
+(`rrc/security.rs`, `as_security_enabled`), **on by default** since
+#923 and set the same way on the gNB and the UE. The RRC task decodes the AS `SecurityModeCommand`
 (`nextgsim_rrc::procedures::security_mode::decode_security_mode_command`), derives
 the AS keys (`AsSecurityContext::derive_from_kgnb`, using the `KgNB` handed down
 from the NAS plane), and replies with `SecurityModeComplete`; SRB1 then runs
@@ -393,9 +393,9 @@ Grounded in the code, these are the honest deviations from a textbook UE:
   (`rls/task.rs`); Layer 2 on the user plane is RLC (the mode, SN length and
   timers the gNB's `rlc-Config` states), plus PDCP and SDAP when built with `drb-pdcp` /
   `up-security` / `sdap-dataplane` — no HARQ, no scheduler.
-- **AS security is off by default.** With `as_security_enabled: false` (the
-  shipped configs) SRBs are **not** integrity-protected or ciphered at the AS
-  layer. NAS-layer security (Knas_int/Knas_enc) *is* real and active.
+- **AS security can be turned off.** With `as_security_enabled: false`, meant for
+  debugging, SRB1 is **not** integrity-protected or ciphered at the AS layer, and
+  both programs log a warning at start. NAS security stays active.
 - **5G-AKA and EAP-AKA′ on the live path; TUAK unwired.** The live orchestrator
   handles both **5G-AKA** and **EAP-AKA′**, which are both Milenage-based
   (`handle_eap_aka_prime_challenge` calls

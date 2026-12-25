@@ -25,3 +25,7 @@ ngap_ip: 10.0.0.60
 gtp_ip: 127.0.0.1
 
 ignore_stream_ids: false
+
+# AS security (SRB1 integrity protection and ciphering, TS 33.501 §6.5). The gNB
+# and the UE must be set the same way.
+as_security_enabled: true

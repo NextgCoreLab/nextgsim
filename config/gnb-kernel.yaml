@@ -58,3 +58,7 @@ nwdaf_enabled: false
 nkef_enabled: false
 isac_enabled: false
 agent_enabled: false
+
+# AS security (SRB1 integrity protection and ciphering, TS 33.501 §6.5). The gNB
+# and the UE must be set the same way.
+as_security_enabled: true
