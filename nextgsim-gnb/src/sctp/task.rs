@@ -1133,8 +1133,12 @@ mod tests {
         abort
     }
 
-    /// Carry packets between a gNB and `amf`, and send the gNB an ABORT when told to.
-    async fn relay_that_aborts_on_request(amf: SocketAddr) -> (SocketAddr, mpsc::Sender<()>) {
+    /// Carry packets between a gNB and `amf`, and send the gNB an ABORT once it is told to and
+    /// the gNB has acknowledged the first `messages` DATA chunks.
+    async fn relay_that_aborts_after(
+        amf: SocketAddr,
+        messages: u32,
+    ) -> (SocketAddr, mpsc::Sender<()>) {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("bind the relay");
@@ -1145,23 +1149,38 @@ mod tests {
             let mut gnb = None;
             let mut gnb_tag = [0u8; 4];
             let mut from_gnb = Vec::new();
+            let tsn = |field: &[u8]| u32::from_be_bytes(field.try_into().expect("4 octets"));
+            // The TSN of the AMF's first DATA (INIT ACK, RFC 9260 §3.3.3), and whether the gNB
+            // has acknowledged all of them (SACK, §3.3.4).
+            let mut first = 0;
+            let mut acknowledged = false;
+            let mut told = false;
             loop {
                 tokio::select! {
                     received = socket.recv_from(&mut buf) => {
                         let Ok((n, from)) = received else { continue };
                         if from == amf {
                             gnb_tag.copy_from_slice(&buf[4..8]);
+                            if buf[12] == 2 {
+                                first = tsn(&buf[28..32]);
+                            }
                             let _ = socket.send_to(&buf[..n], gnb.expect("a gNB")).await;
                         } else {
                             gnb = Some(from);
+                            if buf[12] == 3 {
+                                let count = tsn(&buf[16..20]).wrapping_sub(first).wrapping_add(1);
+                                acknowledged = count == messages;
+                            }
                             from_gnb = buf[..n].to_vec();
                             let _ = socket.send_to(&buf[..n], amf).await;
                         }
                     }
-                    Some(()) = abort_now.recv() => {
-                        let abort = abort_for(&from_gnb, gnb_tag);
-                        let _ = socket.send_to(&abort, gnb.expect("a gNB")).await;
-                    }
+                    Some(()) = abort_now.recv() => told = true,
+                }
+                if told && acknowledged {
+                    told = false;
+                    let abort = abort_for(&from_gnb, gnb_tag);
+                    let _ = socket.send_to(&abort, gnb.expect("a gNB")).await;
                 }
             }
         });
@@ -1714,6 +1733,33 @@ mod tests {
         runner.abort();
     }
 
+    /// The turns of `run` in `time`, without the branch that hands messages to NGAP.
+    async fn turns_for(task: &mut SctpTask, time: Duration) -> u32 {
+        let until = tokio::time::Instant::now() + time;
+        let mut turns = 0;
+        loop {
+            task.read_messages();
+            let ready = SctpTask::any_ready(&task.connections);
+            if tokio::time::timeout_at(until, ready).await.is_err()
+                || tokio::time::Instant::now() >= until
+            {
+                return turns;
+            }
+            task.service_connections().await;
+            turns += 1;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The same turns, until `done`, for at most 30 s.
+    async fn turns_until(task: &mut SctpTask, done: impl Fn(&SctpTask) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(30);
+        while !done(task) {
+            assert!(Instant::now() < limit, "{} waiting", task.to_ngap.len());
+            turns_for(task, Duration::from_millis(20)).await;
+        }
+    }
+
     /// While the NGAP task takes nothing, a bounded number of messages waits in the SCTP task,
     /// and the others are not lost.
     #[tokio::test]
@@ -1737,13 +1783,8 @@ mod tests {
         for n in 0..sent {
             to_gnb.send(n.to_be_bytes().to_vec()).unwrap();
         }
-        let until = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < until {
-            task.service_connections().await;
-            task.read_messages();
-            assert!(task.to_ngap.len() <= OUTBOX_LIMIT);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        turns_until(&mut task, |task| task.to_ngap.len() >= OUTBOX_LIMIT).await;
+        turns_for(&mut task, Duration::from_millis(200)).await;
         assert_eq!(task.to_ngap.len(), OUTBOX_LIMIT);
 
         // The report of the association has the one place in the queue.
@@ -1767,7 +1808,8 @@ mod tests {
     async fn an_association_that_ends_while_ngap_is_full_does_not_keep_the_task_busy() {
         for abort in [false, true] {
             let (amf, to_gnb, _, _amf_task) = amf_that_sends().await;
-            let (relay, abort_now) = relay_that_aborts_on_request(amf).await;
+            let sent = u16::try_from(OUTBOX_LIMIT).unwrap() + 10;
+            let (relay, abort_now) = relay_that_aborts_after(amf, u32::from(sent)).await;
             let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
                 GnbTaskBase::new(test_config(), 1);
             let mut task = SctpTask::new(base);
@@ -1782,28 +1824,10 @@ mod tests {
             .await;
             let outcome = task.connect_rx.recv().await.expect("connected");
             task.on_connect_outcome(outcome).await;
-            let sent = u16::try_from(OUTBOX_LIMIT).unwrap() + 10;
             for n in 0..sent {
                 to_gnb.send(n.to_be_bytes().to_vec()).unwrap();
             }
-            // The turns of `run`, without the branch that hands messages to NGAP.
-            async fn turns(task: &mut SctpTask, time: Duration) -> u32 {
-                let until = tokio::time::Instant::now() + time;
-                let mut turns = 0;
-                loop {
-                    task.read_messages();
-                    let ready = SctpTask::any_ready(&task.connections);
-                    if tokio::time::timeout_at(until, ready).await.is_err()
-                        || tokio::time::Instant::now() >= until
-                    {
-                        return turns;
-                    }
-                    task.service_connections().await;
-                    turns += 1;
-                    tokio::task::yield_now().await;
-                }
-            }
-            turns(&mut task, Duration::from_millis(500)).await;
+            turns_until(&mut task, |task| task.to_ngap.len() >= OUTBOX_LIMIT).await;
             assert_eq!(task.to_ngap.len(), OUTBOX_LIMIT, "the outbox is full");
             assert_eq!(task.connections.len(), 1);
 
@@ -1812,9 +1836,8 @@ mod tests {
             } else {
                 to_gnb.send(Vec::new()).unwrap();
             }
-            turns(&mut task, Duration::from_millis(500)).await;
-            assert!(task.connections.is_empty(), "the end is seen");
-            let busy = turns(&mut task, Duration::from_millis(200)).await;
+            turns_until(&mut task, |task| task.connections.is_empty()).await;
+            let busy = turns_for(&mut task, Duration::from_millis(200)).await;
             assert_eq!(busy, 0, "turns with nothing to do (abort: {abort})");
 
             assert!(matches!(

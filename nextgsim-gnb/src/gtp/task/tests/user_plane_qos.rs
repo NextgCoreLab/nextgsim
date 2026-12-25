@@ -154,7 +154,12 @@ async fn both_directions_are_held_to_the_ue_ambr_891() {
     );
 
     // 70 packets of 1000 octets on each flow; the limit lets a burst of 65535 through.
-    for _ in 0..70 {
+    let mut up = Vec::new();
+    for round in 0..70 {
+        if round % 20 == 0 {
+            // The socket's buffer does not hold all of them.
+            up.extend(received(&upf).await);
+        }
         for qfi in [1, 5] {
             task.handle_uplink_data(1, 1, Some(qfi), vec![0; 1000])
                 .await;
@@ -163,7 +168,7 @@ async fn both_directions_are_held_to_the_ue_ambr_891() {
             task.handle_downlink_gpdu(&gpdu, addr).await;
         }
     }
-    let up = received(&upf).await;
+    up.extend(received(&upf).await);
     let count = |qfi| up.iter().filter(|(q, _)| *q == qfi).count();
     assert_eq!((count(1), count(5)), (65, 70), "uplink");
     let mut down = 0;
