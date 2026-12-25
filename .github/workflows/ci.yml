@@ -994,10 +994,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # AS security (issue #31) is a CONFIG switch, not a cargo feature, so the
-      # default jobs above DO compile every line of it -- unlike the feature jobs
-      # here. What they do not do is EXERCISE the activated arm: the tests that set
-      # `as_security_enabled: true` run under `cargo test --workspace` already, so
-      # this job exists for the layer they all rest on.
+      # default jobs above compile and test it -- unlike the feature jobs here. It
+      # is on by default since #923. This job exists for the layer it rests on.
       #
       # `nextgsim-pdcp`'s `srb_security` is where the MAC-and-cipher layout lives,
       # and it is the one thing both the gNB and the UE must agree on byte for byte.

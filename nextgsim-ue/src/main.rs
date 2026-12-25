@@ -2378,6 +2378,9 @@ async fn run_ue(options: UeOptions) -> Result<()> {
     }
     info!("HPLMN: {}-{}", base_config.hplmn.mcc, base_config.hplmn.mnc);
     info!("gNB search list: {:?}", base_config.gnb_search_list);
+    if !base_config.as_security_enabled {
+        warn!("{}", nextgsim_common::config::AS_SECURITY_OFF_WARNING);
+    }
     info!("Number of UEs: {}", options.num_ue);
     if options.tempo > 0 {
         info!("UE start tempo: {}ms", options.tempo);

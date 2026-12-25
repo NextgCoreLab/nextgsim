@@ -587,8 +587,8 @@ pub struct RrcTask {
     /// re-establishment (§5.3.7.2 permits one only after activation), it is the
     /// `KgNB` a handover re-keys from (§6.9.2.3.1), and it keys the DRBs. This
     /// field means only "both ends agree on a `K_RRCint`", which is all
-    /// §5.3.13.3's `resumeMAC-I` needs — and which is true under the shipped
-    /// configs, because the gNB derives and distributes that key with no
+    /// §5.3.13.3's `resumeMAC-I` needs — and which is true with
+    /// `as_security_enabled` off, because the gNB derives and distributes that key with no
     /// `as_security_enabled` check.
     ///
     /// Merging the two would silently widen three unrelated procedures: a UE whose
@@ -1241,9 +1241,7 @@ impl RrcTask {
     /// `RrcMessage::AsSecurityForReestablishment` with **no**
     /// `as_security_enabled` check. So both ends already agreed on `K_RRCint`
     /// before this; the asymmetry was that the UE alone dropped its copy, which is
-    /// what made every `ue-suspend` unresumable under the shipped configs
-    /// (`config/ue.yaml` and `config/gnb.yaml` both set `as_security_enabled:
-    /// false`).
+    /// what made every `ue-suspend` unresumable with `as_security_enabled: false`.
     ///
     /// # Why this changes no byte on the wire
     ///
@@ -4376,9 +4374,9 @@ impl RrcTask {
         // TARGET gNB verifies against, so preferring the stored copy would resume
         // against a key the network has moved on from.
         //
-        // The fallback is what makes RRC_INACTIVE reachable at all: both shipped
-        // configs set `as_security_enabled: false`, so `as_security` is never
-        // populated in a live run and EVERY resume used to take the IDLE arm below.
+        // The fallback is what makes RRC_INACTIVE reachable with
+        // `as_security_enabled: false`: `as_security` is never populated then, and
+        // every resume used to take the IDLE arm below.
         // The gNB's key does not depend on that flag, so the two ends agree here.
         let Some(security) = self
             .as_security
@@ -7198,8 +7196,13 @@ mod tests {
     use super::super::reestablishment::{T301_DEFAULT_MS, T311_DEFAULT_MS};
     use super::super::resume::T319_DEFAULT_MS;
 
+    /// AS security off: most tests here hand the UE its RRC PDUs, and read its
+    /// answers, in the clear. The tests of AS security turn it on.
     fn test_config() -> UeConfig {
-        UeConfig::default()
+        UeConfig {
+            as_security_enabled: false,
+            ..UeConfig::default()
+        }
     }
 
     #[test]
@@ -12247,8 +12250,7 @@ mod tests {
         let off = test_config();
         assert!(
             !as_security_enabled(&off),
-            "the default must stay off: enabling it drops all UL-DCCH traffic while \
-             the gNB dispatches on raw bytes"
+            "an operator that turned it off, to read RRC in a capture, must get it"
         );
 
         let on = nextgsim_common::config::UeConfig {

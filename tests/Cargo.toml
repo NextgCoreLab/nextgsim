@@ -210,15 +210,19 @@ path = "src/gnb_cli_reachability.rs"
 name = "demo_cli"
 path = "src/demo_cli.rs"
 
-# RRC_INACTIVE resume end to end under the SHIPPED config (issue #201): a suspended UE
+# RRC_INACTIVE resume end to end with `as_security_enabled: false` (issue #201): a suspended UE
 # sends an RRCResumeRequest1 whose resumeMAC-I the gNB verifies, and the NAS returns on
 # an UplinkNASTransport with the pre-suspension ran_ue_ngap_id. NOT feature-gated: the
-# resume path is in every default build, and being unreachable under the shipped
-# `as_security_enabled: false` is the defect itself -- so it belongs in
-# `cargo test --workspace`.
+# resume path is in every default build, so it belongs in `cargo test --workspace`.
 [[test]]
 name = "rrc_inactive_resume"
 path = "src/rrc_inactive_resume.rs"
+
+# Registration, PDU session, Service Request from idle, suspend and resume with the
+# shipped `config/gnb.yaml` and `config/ue.yaml`, which have AS security on (#923).
+[[test]]
+name = "as_security_default"
+path = "src/as_security_default.rs"
 
 # D440C (nextgsim#464): the seeded commuter-lap route of
 # config/demo-nwdaf-paging/ue-lap.yaml is the committed seed's, and its geometry

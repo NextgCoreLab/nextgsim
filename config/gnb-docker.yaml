@@ -29,3 +29,7 @@ ignore_stream_ids: false
 # UPF Address for GTP-U data plane forwarding
 upf_addr: 172.23.0.7
 upf_port: 2152
+
+# AS security (SRB1 integrity protection and ciphering, TS 33.501 §6.5). The gNB
+# and the UE must be set the same way.
+as_security_enabled: true

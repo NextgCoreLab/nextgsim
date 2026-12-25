@@ -393,13 +393,13 @@ comments), so both ends arrive at identical RRC keys. The UE RRC handler
 `derive_from_kgnb`s and replies SecurityModeComplete.
 
 > **Caveat (honesty):** AS security is a runtime switch,
-> `as_security_enabled`, on both gNB and UE, **off** in the shipped configs.
+> `as_security_enabled`, on both gNB and UE, **on** by default (#923).
 > (It replaced the compile-time constant `I5_UE_AS_SECURITY`.) With it off the
 > gNB still derives the AS keys and sends the RRC SecurityModeCommand and the UE
-> still answers SecurityModeComplete, but nothing is integrity-protected or
-> ciphered on SRB1; the gNB logs that it is "confirmed at RRC framing level
-> only". With it on, SRB1 is protected in both directions through the shared
-> PDCP layer (`nextgsim-pdcp`), and the CI `as-security` job covers it.
+> answers SecurityModeFailure, because the command carries no MAC-I; the
+> connection goes on with nothing integrity-protected or ciphered on SRB1. With
+> it on, SRB1 is protected in both directions through the shared PDCP layer
+> (`nextgsim-pdcp`), and the CI `as-security` job covers it.
 
 ## Simplifications & known gaps
 

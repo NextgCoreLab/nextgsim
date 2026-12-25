@@ -184,3 +184,7 @@ ai_ml_enabled: false            # NWDAF Reporter - AI/ML data reporting (Rel-20)
 isac_enabled: false             # ISAC Sensor - sensing and communication (Rel-20)
 federated_learning_enabled: false  # FL Participant - federated learning (Rel-20)
 semantic_comm_enabled: false    # Semantic Codec - semantic communication (Rel-20)
+
+# AS security (SRB1 integrity protection and ciphering, TS 33.501 §6.5). The gNB
+# and the UE must be set the same way.
+as_security_enabled: true
