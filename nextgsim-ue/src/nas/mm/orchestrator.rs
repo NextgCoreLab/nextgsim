@@ -68,6 +68,7 @@ use super::deregistration::{DeregistrationCause, DeregistrationProcedure};
 use super::persistence::{SecurityContextSnapshot, UeStateSnapshot};
 use super::state::{CmState, MmStateMachine, MmSubState, UpdateStatus};
 use super::uuaa::{UuaaProcedure, UuaaReaction, UuaaState};
+use crate::nas::lcs::{LcsEndpoint, ServingCell, Situation};
 use crate::nas::lpp::{LppEndpoint, LppUplink, ServingCellMeasurements};
 use crate::nas::slpp::{SlRttMeasurement, SlppEndpoint, SlppUplink};
 use crate::nas::sm::PduSessionStatusMessage;
@@ -1071,6 +1072,12 @@ pub struct MmOrchestrator {
     /// The UE's SLPP endpoint, which answers the LMF's SL-RTT transactions
     /// (nextgcore #557).
     slpp: SlppEndpoint,
+    /// The location events that the network asked for (TS 23.273 §6.3.1).
+    lcs: LcsEndpoint,
+    /// The time of the last look for location events. A request counts from there.
+    lcs_clock: std::time::Duration,
+    /// The cell RRC is camped on or connected to, for the area events.
+    serving_cell: Option<ServingCell>,
     /// The SL-RTT measurements the SLPP endpoint reports to the LMF, pushed by
     /// the ranging task. Empty until it has measured something, which is what a
     /// UE with no sidelink peers honestly holds.
@@ -1194,6 +1201,9 @@ impl MmOrchestrator {
             state_file: None,
             lpp: LppEndpoint::new(),
             slpp: SlppEndpoint::new(None),
+            lcs: LcsEndpoint::default(),
+            lcs_clock: std::time::Duration::ZERO,
+            serving_cell: None,
             sl_rtt_measurements: Vec::new(),
             // Zero until RRC reports a camped cell. A location request answered
             // before then carries no RSRP at all rather than a made-up one -- see
@@ -1347,6 +1357,54 @@ impl MmOrchestrator {
     ) -> SlppUplink {
         self.slpp
             .handle_nas_container(container, additional_info, &self.sl_rtt_measurements)
+    }
+
+    /// Handle a location services message of a DL NAS TRANSPORT (payload container type
+    /// `0111`, TS 24.501 §5.4.5.3.3 j)) and return the plain UL NAS TRANSPORT that answers
+    /// it, if one does.
+    pub fn handle_lcs_container(
+        &mut self,
+        container: &[u8],
+        additional_info: Option<&[u8]>,
+    ) -> Option<Vec<u8>> {
+        self.lcs
+            .handle_nas_container(container, additional_info, self.lcs_clock)
+    }
+
+    /// The cell that RRC is camped on or connected to, or `None` without one.
+    pub fn set_serving_cell(&mut self, cell: Option<ServingCell>) {
+        self.serving_cell = cell;
+    }
+
+    /// Look for location events. A UE that is not registered or has no cell looks for
+    /// none; what happened meanwhile shows at the next look.
+    pub(in crate::nas) fn observe_location(
+        &mut self,
+        now: std::time::Duration,
+        position: [f64; 3],
+    ) {
+        self.lcs_clock = now;
+        if let (true, Some(cell)) = (self.state.is_registered(), self.serving_cell) {
+            self.lcs.observe(&Situation {
+                now,
+                position,
+                cell,
+            });
+        }
+    }
+
+    /// Whether a location event report waits for a signalling connection.
+    pub(in crate::nas) fn has_location_report(&self) -> bool {
+        self.lcs.has_report()
+    }
+
+    /// The waiting location event reports, protected, now that they can be sent.
+    pub(in crate::nas) fn take_location_reports(&mut self) -> Vec<MmOutput> {
+        let reports = self.lcs.take_reports(self.lcs_clock);
+        reports
+            .into_iter()
+            .map(|pdu| MmOutput::SendNasPdu(self.protect_if_active(pdu)))
+            .collect()
     }
 
     /// Set this UE's SLPP application layer ID (see `nas::slpp`).
@@ -15948,6 +16006,77 @@ mod tests {
         let (mm_outs, sm_outs) = drive_session_retries(&mut orch, &mut sm);
         assert!(mm_outs.is_empty(), "{mm_outs:?}");
         assert!(carries_establishment_request(&sm_outs), "{sm_outs:?}");
+    }
+
+    /// nextgsim#974: a motion event of an idle UE brings a SERVICE REQUEST for signalling
+    /// first (TS 23.273 §6.3.1 step 24), and the protected report once it is accepted.
+    #[test]
+    fn a_location_event_of_an_idle_ue_asks_for_a_connection() {
+        use crate::nas::drive_location_events;
+        use crate::nas::lcs::ServingCell;
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        use nextgsim_nas::messages::mm::UlNasTransport;
+
+        /// lcs-PeriodicTriggeredInvoke: once, a motion of 10 m.
+        const INVOKE: [u8; 48] = [
+            0x2b, 0x3b, 0x1c, 0x2d, 0xa1, 0x2b, 0x02, 0x01, 0x01, 0x02, 0x01, 0x6c, 0x30, 0x23,
+            0x80, 0x01, 0x00, 0x81, 0x05, 0x04, 0x0a, 0x00, 0x00, 0x07, 0xa6, 0x06, 0x80, 0x01,
+            0x0a, 0x81, 0x01, 0x00, 0x87, 0x02, 0x0a, 0x1b, 0x88, 0x03, b'u', b'r', b'i', 0x8a,
+            0x02, b'r', b'1', 0x8b, 0x02, 0x07,
+        ];
+        let invoke = [&INVOKE[..], &[0x80]].concat();
+        let at = std::time::Duration::from_secs;
+
+        let mut orch = registered_idle();
+        orch.set_serving_cell(Some(ServingCell {
+            tai: TAI_IN_LIST,
+            nci: 1,
+        }));
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        let answer = orch
+            .handle_lcs_container(&invoke, Some(b"corr"))
+            .expect("an answer");
+        let answer = UlNasTransport::decode(&mut &answer[3..]).expect("decodes");
+        assert_eq!(answer.payload_container[4], 0xa2, "a return result");
+        assert_eq!(answer.additional_info.as_deref(), Some(&b"corr"[..]));
+
+        orch.on_nas_signalling_connection_released();
+        assert!(drive_location_events(&mut orch, at(1), [0.0; 3]).is_empty());
+        let outs = drive_location_events(&mut orch, at(2), [10.0, 0.0, 0.0]);
+        assert!(outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))));
+        assert_eq!(orch.pending_service_type, Some(ServiceType::Signalling));
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        let outs = drive_location_events(&mut orch, at(3), [10.0, 0.0, 0.0]);
+        assert!(outs.is_empty(), "the request is not answered yet: {outs:?}");
+
+        let mut plain = Vec::new();
+        ServiceAccept::new().encode(&mut plain);
+        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        let outs = drive_location_events(&mut orch, at(4), [10.0, 0.0, 0.0]);
+        let [MmOutput::SendNasPdu(pdu)] = &outs[..] else {
+            panic!("one report: {outs:?}");
+        };
+        let ul = open_uplink(&orch, pdu);
+        let ul = UlNasTransport::decode(&mut &ul[3..]).expect("decodes");
+        assert_eq!(
+            ul.payload_container_type,
+            PayloadContainerType::LocationServices
+        );
+        assert_eq!(ul.additional_info.as_deref(), Some(&b"r1"[..]));
+        assert_eq!(ul.payload_container[..2], [0x0b, 0x3b], "a REGISTER");
+        assert!(drive_location_events(&mut orch, at(5), [30.0, 0.0, 0.0]).is_empty());
+    }
+
+    /// nextgsim#974: a UE that is not registered, or has no cell, reports nothing.
+    #[test]
+    fn no_location_event_without_a_registration_or_a_cell() {
+        use crate::nas::drive_location_events;
+        let at = std::time::Duration::from_secs;
+        let mut orch = new_orch();
+        assert!(drive_location_events(&mut orch, at(1), [0.0; 3]).is_empty());
+        let mut orch = registered_idle();
+        assert!(drive_location_events(&mut orch, at(1), [0.0; 3]).is_empty());
+        assert!(orch.state().is_idle());
     }
 
     /// #608, the nextgcore #2309 / #601 live path: a protected SERVICE ACCEPT

@@ -10,11 +10,13 @@
 //! - `mm`: Mobility Management procedures (registration, deregistration, authentication, etc.)
 //! - `sm`: Session Management procedures (PDU session establishment, modification, release)
 //! - `lpp`: LPP positioning procedures carried in the NAS payload container
+//! - `lcs`: periodic and triggered location events, reported to the LMF
 //!
 //! # Reference
 //!
 //! Based on 3GPP TS 24.501 and UERANSIM's `src/ue/nas/` implementation.
 
+pub mod lcs;
 pub mod lpp;
 pub mod mm;
 pub mod slpp;
@@ -67,6 +69,34 @@ pub fn drive_sm_timers(
 /// review); only the lack of a connection holds a retransmission back there.
 fn sm_transport_ready(mm: &mm::MmOrchestrator) -> bool {
     mm.state().is_connected() && mm.state().mm_state() == mm::MmState::Registered
+}
+
+/// Look for the location events that the network asked for, and report them; call once a
+/// second (nextgsim#974, TS 23.273 §6.3.1 steps 22 to 25). `position` is the simulated
+/// position in metres, `now` the time since any fixed moment.
+///
+/// A report needs a NAS signalling connection. From 5GMM-IDLE the UE asks for one with a
+/// SERVICE REQUEST for signalling (step 24), which the MM orchestrator holds back while
+/// T3346 or another bar is in force; the report goes on a later call.
+pub fn drive_location_events(
+    mm: &mut mm::MmOrchestrator,
+    now: std::time::Duration,
+    position: [f64; 3],
+) -> Vec<mm::MmOutput> {
+    use nextgsim_nas::ies::ie1::ServiceType;
+
+    mm.observe_location(now, position);
+    if !mm.has_location_report() {
+        Vec::new()
+    } else if sm_transport_ready(mm) {
+        mm.take_location_reports()
+    } else if !mm.state().is_connected()
+        && mm.state().mm_substate() == mm::MmSubState::RegisteredNormalService
+    {
+        mm.start_service_request(ServiceType::Signalling, None)
+    } else {
+        Vec::new()
+    }
 }
 
 /// The held 5GSM retransmissions, once the connection a SERVICE REQUEST asked

@@ -507,6 +507,13 @@ pub enum NasMessage {
         /// message carries the measurement and not an encoding of it.
         rsrp_dbm: i32,
     },
+    /// The cell the UE is camped on or connected to (from RRC), when it changes; `None`
+    /// without one. NAS watches the area events of a deferred location request
+    /// (TS 23.273 §6.3.1, nextgsim#974) and needs the cell identity from SIB1 for them.
+    ServingCell {
+        /// The cell, once its SIB1 is read.
+        cell: Option<crate::nas::lcs::ServingCell>,
+    },
     /// The SL-RTT measurements this UE currently holds, one per ranged peer
     /// (TS 38.305 §8.15.2), for the SLPP endpoint to report to the LMF
     /// (nextgcore #557).

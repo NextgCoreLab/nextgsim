@@ -615,6 +615,9 @@ impl UeApp {
         // ..., T3580/T3581/T3582, SM back-off and the higher-priority PLMN
         // periodic search)
         let mut timer_tick = tokio::time::interval(Duration::from_secs(1));
+        // The simulated position moves from here on, as it does in the RLS task,
+        // which starts at the same moment.
+        let started_at = std::time::Instant::now();
         timer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         // SL-PRS transmission occasions (TS 23.586 §5.3.3, issue #136): the
@@ -754,6 +757,24 @@ impl UeApp {
                 .await;
                 process_sm_outputs(sm_outs, &mut orch, &task_base, &tun_tx, &mut pdu_counter)
                     .await;
+
+                // The location events that the network asked for (nextgsim#974,
+                // TS 23.273 §6.3.1), over the position that the heartbeats carry.
+                let elapsed = started_at.elapsed();
+                let position = task_base.config.sim_position_m_at(elapsed);
+                let mm_outs =
+                    nextgsim_ue::nas::drive_location_events(&mut orch, elapsed, position);
+                process_mm_outputs(
+                    mm_outs,
+                    &mut orch,
+                    &mut sm_orch,
+                    &sm_session_params,
+                    &mut plmn_selector,
+                    &task_base,
+                    &tun_tx,
+                    &mut pdu_counter,
+                )
+                .await;
 
                 // UAV tracking report (Rel-18, TS 23.256): once the aerial UE
                 // is registered, periodically report its position so the AMF
@@ -1115,6 +1136,7 @@ impl UeApp {
                                 nr_arfcn: task_base.config.dl_arfcn,
                             });
                         }
+                        NasMessage::ServingCell { cell } => orch.set_serving_cell(cell),
                         NasMessage::SidelinkRttMeasurements { measurements } => {
                             // The ranging task's SL-RTT measurements reaching the SLPP
                             // endpoint (nextgcore #557). Held until an LMF asks for
@@ -2202,6 +2224,29 @@ async fn handle_unmanaged_mm_message(
                             LppUplink::Nothing => {
                                 debug!("LPP: container needed no reply or could not be answered");
                             }
+                        }
+                    } else if dl.payload_container_type == PayloadContainerType::LocationServices {
+                        // Location events for the LMF (nextgsim#974, TS 24.571
+                        // §5.2.1.3, §5.2.1.4, §5.2.2.4).
+                        if let Some(cause) = dl.mm_cause {
+                            // The UE's own message comes back (TS 24.501 §5.4.5.3.3
+                            // j)). The report is sent again when no answer comes.
+                            info!("LCS: the AMF did not forward a message (5GMM cause #{cause})");
+                        } else if let Some(nas_pdu) = orch.handle_lcs_container(
+                            &dl.payload_container,
+                            dl.additional_info.as_deref(),
+                        ) {
+                            let nas_pdu = orch.protect_if_active(nas_pdu);
+                            info!("LCS: sending UL NAS TRANSPORT, len={}", nas_pdu.len());
+                            *pdu_counter += 1;
+                            let _ = task_base
+                                .rrc_tx
+                                .send(RrcMessage::UplinkNasDelivery {
+                                    pdu_id: *pdu_counter,
+                                    pdu: nas_pdu.into(),
+                                    access_category: orch.access_category(),
+                                })
+                                .await;
                         }
                     } else if dl.payload_container_type == PayloadContainerType::SlppMessage {
                         // SLPP sidelink positioning (TS 38.355 over TS 24.501
