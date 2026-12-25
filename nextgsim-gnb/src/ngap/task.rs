@@ -24,7 +24,8 @@ use crate::queues::Outbox;
 use crate::tasks::{
     AppMessage, BitRates, GnbTaskBase, GtpMessage, GtpUeContextUpdate, HandoverInitiation,
     NgapMessage, PduSessionResource, QosFlow, RegisteredAmf, RrcMessage, SctpMessage, StatusType,
-    StatusUpdate, Task, TaskMessage, UeContextUpdate, UeReleaseRequestCause, NGAP_PPID,
+    StatusUpdate, Task, TaskMessage, UeContextUpdate, UeReleaseRequestCause, CAUSE_NOT_AVAILABLE,
+    NGAP_PPID,
 };
 use nextgsim_common::OctetString;
 
@@ -3794,6 +3795,7 @@ impl NgapTask {
             7 => RrcEstablishmentCauseValue::MoSms,
             8 => RrcEstablishmentCauseValue::MpsHighPriorityAccess,
             9 => RrcEstablishmentCauseValue::McsHighPriorityAccess,
+            CAUSE_NOT_AVAILABLE => RrcEstablishmentCauseValue::NotAvailable,
             _ => RrcEstablishmentCauseValue::MoSignalling, // Default
         };
 

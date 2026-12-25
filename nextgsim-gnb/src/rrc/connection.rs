@@ -817,7 +817,6 @@ impl RrcConnectionManager {
     pub fn process_rrc_resume_request(
         &mut self,
         ue_mgr: &mut RrcUeContextManager,
-        ue_id: i32,
         request: ResumeRequestPresented,
         meas_config: Option<A3MeasConfigParams>,
     ) -> Result<RrcResumeResult, ResumeRejection> {
@@ -848,32 +847,24 @@ impl RrcConnectionManager {
         .map_err(|_| ResumeRejection::MacIUncomputable("VarResumeMAC-Input encoding failed"))?;
 
         if expected != request.resume_mac_i {
-            // Not an error to be recovered from: TS 38.331 §5.3.13.3 has the network
-            // fall back to `RRCSetup`, which discards the stored context and starts
-            // over. The context is deliberately LEFT in the store here -- a failed
-            // verification may be a genuine UE on a stale key, and discarding on the
-            // first bad MAC would let anyone evict a suspended UE by guessing an
-            // I-RNTI.
-            warn!(
-                "Rejecting RRC Resume for I-RNTI {:#x}: resumeMAC-I {:#06x} does not match the {:#06x} computed from the stored context",
-                stored.full_i_rnti, request.resume_mac_i, expected
-            );
+            // The context stays in the store: anyone could otherwise evict a suspended
+            // UE by guessing an I-RNTI. The caller logs the rejection, which names
+            // neither MAC: the computed one would let a reader of the log resume as
+            // this UE (#939).
             return Err(ResumeRejection::MacIMismatch);
         }
 
-        // 3. Verified. Take the context out of the store -- an I-RNTI is single-use --
-        //    and restore it under the `ue_id` the request arrived on, which need not
-        //    be the one the UE had before.
-        let stored = ue_mgr
-            .take_suspended(request.identity)
-            .ok_or(ResumeRejection::UnknownIRnti)?;
-
+        // 3. Verified. The context leaves the store -- an I-RNTI is single-use -- and is
+        //    restored under the id the UE had before the suspend, because NGAP and GTP
+        //    know the UE by it. The caller has RLS bind the new id to it (#928).
+        let ue_id = stored.previous_ue_id;
         let transaction_id = self.next_tid();
         // The DRBs the UE had are restated (#671): the resume carries
         // `fullConfig`, which releases them at the UE otherwise.
         let rrc_resume_pdu = self
             .build_rrc_resume(transaction_id, meas_config, &stored.drb_mirror.sessions())
             .ok_or(ResumeRejection::ResumeNotBuildable)?;
+        ue_mgr.take_suspended(request.identity);
 
         let ctx = ue_mgr.find_or_create_ue(ue_id);
         ctx.on_setup_request();
@@ -893,8 +884,8 @@ impl RrcConnectionManager {
         ctx.on_setup_sent();
 
         info!(
-            "RRC Resume for UE[{ue_id}] (was UE[{}]), I-RNTI={:#x}, tid={transaction_id}, resumeMAC-I verified",
-            stored.previous_ue_id, stored.full_i_rnti
+            "RRC Resume for UE[{ue_id}], I-RNTI={:#x}, tid={transaction_id}, resumeMAC-I verified",
+            stored.full_i_rnti
         );
 
         Ok(RrcResumeResult {
@@ -1527,7 +1518,6 @@ mod tests {
             conn_mgr
                 .process_rrc_resume_request(
                     &mut ue_mgr,
-                    9,
                     ResumeRequestPresented {
                         identity: SuspendedIdentity::Full(i_rnti + 100),
                         resume_mac_i: good_mac,
@@ -1550,7 +1540,6 @@ mod tests {
             conn_mgr
                 .process_rrc_resume_request(
                     &mut ue_mgr,
-                    9,
                     ResumeRequestPresented {
                         identity: SuspendedIdentity::Full(i_rnti),
                         resume_mac_i: good_mac ^ 0xFFFF,
@@ -1576,7 +1565,6 @@ mod tests {
         let result = conn_mgr
             .process_rrc_resume_request(
                 &mut ue_mgr,
-                9,
                 ResumeRequestPresented {
                     identity: SuspendedIdentity::Full(i_rnti),
                     resume_mac_i: good_mac,
@@ -1586,11 +1574,12 @@ mod tests {
                 None,
             )
             .expect("a correctly authenticated resume must be accepted");
-        assert_eq!(result.ue_id, 9, "restored under the resuming ue_id");
+        assert_eq!(result.ue_id, 1, "the id NGAP and GTP know the UE by (#928)");
+        assert!(ue_mgr.try_find_ue(9).is_none());
         assert_eq!(result.channel, RrcChannel::DlDcch);
         assert_eq!(
             ue_mgr
-                .try_find_ue(9)
+                .try_find_ue(1)
                 .and_then(|c| c.reestablishment_security.as_ref())
                 .map(|s| s.k_rrc_int),
             Some(sec.k_rrc_int),
@@ -1607,7 +1596,6 @@ mod tests {
             conn_mgr
                 .process_rrc_resume_request(
                     &mut ue_mgr,
-                    9,
                     ResumeRequestPresented {
                         identity: SuspendedIdentity::Full(i_rnti),
                         resume_mac_i: good_mac,
@@ -1645,7 +1633,6 @@ mod tests {
             conn_mgr
                 .process_rrc_resume_request(
                     &mut ue_mgr,
-                    9,
                     ResumeRequestPresented {
                         identity: SuspendedIdentity::Full(i_rnti),
                         resume_mac_i: mac_for_other_cell,
@@ -1747,7 +1734,6 @@ mod tests {
         let result = conn_mgr
             .process_rrc_resume_request(
                 &mut ue_mgr,
-                2,
                 ResumeRequestPresented {
                     identity: SuspendedIdentity::Full(i_rnti),
                     resume_mac_i: mac,
@@ -1774,7 +1760,7 @@ mod tests {
         assert_eq!(lcid_for_drb(&cgc, 5), Some(8));
         assert_eq!(
             ue_mgr
-                .try_find_ue(2)
+                .try_find_ue(1)
                 .expect("resumed")
                 .drb_mirror
                 .sessions()
@@ -1814,7 +1800,6 @@ mod tests {
         let result = conn_mgr
             .process_rrc_resume_request(
                 &mut ue_mgr,
-                1,
                 ResumeRequestPresented {
                     identity: SuspendedIdentity::Full(i_rnti),
                     resume_mac_i: mac,

@@ -484,7 +484,8 @@ pub enum NgapMessage {
         pdu: OctetString,
         /// The UE set up its connection as a RedCap UE (TS 38.300 §16.13.3)
         redcap: bool,
-        /// RRC establishment cause
+        /// RRC establishment cause: the index in `EstablishmentCause` (TS 38.331 §6.2.2), or
+        /// [`CAUSE_NOT_AVAILABLE`]
         rrc_establishment_cause: i64,
         /// The AMF that the UE is registered with, if it named one
         registered_amf: Option<RegisteredAmf>,
@@ -590,6 +591,10 @@ pub enum NgapMessage {
         k_offset: u16,
     },
 }
+
+/// The establishment cause of a UE that fell back from a re-establishment, or from a resume
+/// whose cause has no establishment cause (TS 38.413 §9.3.1.111 "notAvailable").
+pub const CAUSE_NOT_AVAILABLE: i64 = 10;
 
 /// Cause for UE context release request.
 #[derive(Debug, Clone, Copy)]

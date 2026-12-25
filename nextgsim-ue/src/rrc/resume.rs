@@ -359,11 +359,7 @@ impl ResumeProcedure {
         // §5.3.13.3); never trust a caller-supplied value.
         let resume_mac_i = compute_resume_mac_i(sec_ctx, source_pci, target_cell_identity)?;
 
-        tracing::info!(
-            "RRC Resume initiated: cause={}, resumeMAC-I={:#06x}",
-            cause,
-            resume_mac_i
-        );
+        tracing::info!("RRC Resume initiated: cause={cause}");
 
         let params = ResumeRequestParams {
             resume_identity,
