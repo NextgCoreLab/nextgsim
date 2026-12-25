@@ -14229,13 +14229,15 @@ pub(crate) mod tests {
         use nextgsim_ngap::procedures::ue_context_release::{
             decode_ue_context_release_complete, UeContextReleaseCommandData, UeNgapIds,
         };
-        let ran_ue_ngap_id = task.find_ue_context(ue_id).expect("ue").ran_ue_ngap_id as u32;
+        let ctx = task.find_ue_context(ue_id).expect("ue");
+        let ran_ue_ngap_id = ctx.ran_ue_ngap_id as u32;
+        let amf_ue_ngap_id = ctx.amf_ue_ngap_id.expect("AMF UE NGAP ID") as u64;
         task.handle_ue_context_release_command(
             1,
             0,
             UeContextReleaseCommandData {
                 ue_ngap_ids: UeNgapIds::Pair {
-                    amf_ue_ngap_id: 4242,
+                    amf_ue_ngap_id,
                     ran_ue_ngap_id,
                 },
                 cause,
