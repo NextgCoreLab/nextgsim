@@ -434,6 +434,14 @@ pub enum NgapMessage {
         /// UE ID
         ue_id: i32,
     },
+    /// The UE went to RRC_INACTIVE or came back to RRC_CONNECTED (from RRC): the
+    /// AMF then gets its last known location with a time stamp (TS 23.502 §4.10).
+    UeInactivity {
+        /// UE ID
+        ue_id: i32,
+        /// Whether the UE is in RRC_INACTIVE now
+        inactive: bool,
+    },
     /// The UE answered a UE capability enquiry (from RRC). NGAP stores the
     /// capability and reports it to the AMF in a UE RADIO CAPABILITY INFO INDICATION
     /// (TS 38.413 §8.14.1).

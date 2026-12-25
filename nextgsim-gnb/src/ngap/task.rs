@@ -29,6 +29,7 @@ use nextgsim_common::OctetString;
 
 use super::amf_context::{AmfIdentity, AmfState, NgapAmfContext};
 use super::amf_selection::{AmfChoice, AmfSelector, NewUe};
+use super::location_reporting::LocationReportDue;
 use super::ue_context::{AsSecurityContext, NgapPduSession, NgapUeContext};
 use super::up_security::{self, DrbSecurityDecision, UpSecurityRefusal};
 use crate::mbs_ngap::{GnbMbsSession, MbsJoinRefusal, NgapMbsManager};
@@ -130,6 +131,11 @@ use nextgsim_ngap::procedures::initial_context_setup::{
     InitialContextSetupResponseParams, UeAggregateMaxBitRate,
 };
 use nextgsim_ngap::procedures::initial_ue_message::{FiveGSTmsi, NrCgi, Tai, UserLocationInfoNr};
+use nextgsim_ngap::procedures::location_reporting::{
+    decode_location_reporting_control, encode_location_report,
+    encode_location_reporting_failure_indication, AreaPresence, LocationReportParams,
+    LocationReportingRequest,
+};
 use nextgsim_ngap::procedures::nas_non_delivery_indication::{
     encode_nas_non_delivery_indication, NasNonDeliveryIndicationParams,
 };
@@ -1776,6 +1782,9 @@ impl NgapTask {
             Err(e) => {
                 error!("Failed to encode Initial Context Setup Response: {}", e);
             }
+        }
+        if let Some(request) = &ics_req.location_reporting {
+            self.request_location(ue_id, request).await;
         }
     }
 
@@ -5206,6 +5215,14 @@ impl NgapTask {
                 {
                     self.handle_ue_radio_capability_check_request(client_id, stream, check)
                         .await;
+                } else if let Ok(control) = decode_location_reporting_control(pdu_bytes) {
+                    // `check_ap_ids` has found the UE
+                    if let Some(ue_id) = self
+                        .find_ue_by_ran_id(control.ran_ue_ngap_id.into())
+                        .map(|ctx| ctx.ue_id)
+                    {
+                        self.request_location(ue_id, &control.request).await;
+                    }
                 } else if let Ok(err_ind) = decode_error_indication(pdu_bytes) {
                     // TS 38.413 §8.7.5: a received Error Indication is processed
                     // locally and MUST NOT be answered with another Error
@@ -6293,6 +6310,8 @@ impl NgapTask {
                 {
                     error!("Could not arm the handover-arrival detection for UE[{ue_id}]: {e}");
                 }
+                self.keep_location_request(ue_id, ho_req.location_reporting.as_ref())
+                    .await;
             }
             Err(e) => {
                 error!("Failed to encode Handover Request Acknowledge: {}", e);
@@ -7207,7 +7226,7 @@ impl NgapTask {
 
     /// The UE has arrived on this cell, which TS 38.413 §8.4.3 has the target
     /// tell the AMF: that is what makes the AMF switch the user plane.
-    async fn handle_handover_access_completed(&self, ue_id: i32) {
+    async fn handle_handover_access_completed(&mut self, ue_id: i32) {
         let target = self
             .ue_contexts
             .values()
@@ -7230,12 +7249,131 @@ impl NgapTask {
                 .await;
                 #[cfg(feature = "nextgsim-nkef")]
                 self.offer_to_nkef(ue_id, crate::nkef::live::Event::Arrived);
+                let due = self
+                    .ue_contexts
+                    .get_mut(&ue_id)
+                    .map(|ctx| ctx.location_reporting.on_arrival())
+                    .unwrap_or_default();
+                for report in due {
+                    self.send_location_report(ue_id, report).await;
+                }
             }
             Some((_, None, _)) => warn!(
                 "UE[{ue_id}] arrived on this cell but has no AMF UE NGAP ID, \
                  so no HANDOVER NOTIFY can be sent"
             ),
             None => warn!("Handover access completed for unknown UE[{ue_id}]"),
+        }
+    }
+
+    /// Carries out a location request of the AMF (TS 38.413 §8.12.1.2).
+    async fn request_location(&mut self, ue_id: i32, request: &LocationReportingRequest) {
+        let Some(ctx) = self.ue_contexts.get_mut(&ue_id) else {
+            return;
+        };
+        info!("UE[{ue_id}]: location request {:?}", request.event);
+        match ctx.location_reporting.apply(request) {
+            Ok(Some(report)) => self.send_location_report(ue_id, report).await,
+            Ok(None) => {}
+            Err(cause) => self.send_location_failure(ue_id, &cause).await,
+        }
+    }
+
+    /// Keeps the location request of a HANDOVER REQUEST until the UE arrives.
+    async fn keep_location_request(
+        &mut self,
+        ue_id: i32,
+        request: Option<&LocationReportingRequest>,
+    ) {
+        let (Some(request), Some(ctx)) = (request, self.ue_contexts.get_mut(&ue_id)) else {
+            return;
+        };
+        if let Err(cause) = ctx.location_reporting.apply_before_arrival(request) {
+            self.send_location_failure(ue_id, &cause).await;
+        }
+    }
+
+    /// Sends a LOCATION REPORT (TS 38.413 §8.12.3). In RRC_INACTIVE it has the last
+    /// known location with its time stamp (TS 23.502 §4.10): the UE was suspended in
+    /// this cell and its RAN notification area is this cell, so the presence in an
+    /// area is known as well (Annex D.2).
+    async fn send_location_report(&self, ue_id: i32, report: LocationReportDue) {
+        let Some((ctx, amf_ue_ngap_id)) = self.ue_with_amf_id(ue_id) else {
+            return;
+        };
+        let config = &self.task_base.config;
+        let WarningCell { cell, tai, .. } = WarningCell::from_config(config);
+        let gnb = GnbId {
+            plmn_identity: tai.plmn_identity,
+            gnb_id_value: config.gnb_id(),
+            gnb_id_length: config.gnb_id_length,
+        };
+        let location = UserLocationInfoNr {
+            nr_cgi: cell,
+            tai,
+            time_stamp: ctx.inactive_since,
+        };
+        let areas = report
+            .areas
+            .into_iter()
+            .map(|area| {
+                let presence = if area.contains(&gnb, &location) {
+                    AreaPresence::In
+                } else {
+                    AreaPresence::Out
+                };
+                (area, presence)
+            })
+            .collect();
+        let params = LocationReportParams {
+            amf_ue_ngap_id,
+            ran_ue_ngap_id: ctx.ran_ue_ngap_id as u32,
+            location,
+            event: report.event,
+            areas,
+        };
+        match encode_location_report(&params) {
+            Ok(data) => {
+                self.send_ngap_ue_associated(ctx.amf_ctx_id, ctx.stream_id, data)
+                    .await;
+                info!("UE[{ue_id}]: sent Location Report for {:?}", report.event);
+            }
+            Err(e) => error!("Failed to encode Location Report: {e}"),
+        }
+    }
+
+    /// Sends a LOCATION REPORTING FAILURE INDICATION (TS 38.413 §8.12.2).
+    async fn send_location_failure(&self, ue_id: i32, cause: &NgSetupFailureCause) {
+        let Some((ctx, amf_ue_ngap_id)) = self.ue_with_amf_id(ue_id) else {
+            return;
+        };
+        warn!("UE[{ue_id}]: location request refused: {cause:?}");
+        match encode_location_reporting_failure_indication(
+            amf_ue_ngap_id,
+            ctx.ran_ue_ngap_id as u32,
+            cause,
+        ) {
+            Ok(data) => {
+                self.send_ngap_ue_associated(ctx.amf_ctx_id, ctx.stream_id, data)
+                    .await;
+            }
+            Err(e) => error!("Failed to encode Location Reporting Failure Indication: {e}"),
+        }
+    }
+
+    /// The context and AMF UE NGAP ID of a UE the AMF knows.
+    fn ue_with_amf_id(&self, ue_id: i32) -> Option<(&NgapUeContext, u64)> {
+        let ctx = self.ue_contexts.get(&ue_id)?;
+        Some((ctx, ctx.amf_ue_ngap_id? as u64))
+    }
+
+    /// Notes that a UE went to RRC_INACTIVE or came back.
+    fn handle_ue_inactivity(&mut self, ue_id: i32, inactive: bool) {
+        if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
+            ctx.inactive_since = inactive.then(|| {
+                let now = nextgsim_gtp::ntp_timestamp(std::time::SystemTime::now());
+                ((now >> 32) as u32).to_be_bytes()
+            });
         }
     }
 
@@ -8716,6 +8854,9 @@ impl Task for NgapTask {
                     NgapMessage::UeReestablished { ue_id } => {
                         self.handle_ue_reestablished(ue_id);
                     }
+                    NgapMessage::UeInactivity { ue_id, inactive } => {
+                        self.handle_ue_inactivity(ue_id, inactive);
+                    }
                     NgapMessage::InitiateHandover(request) => {
                         self.handle_initiate_handover(*request).await;
                     }
@@ -8817,6 +8958,7 @@ mod ap_id_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod location_reporting;
     mod qos_flows;
 
     use super::*;
@@ -18578,6 +18720,7 @@ pub(crate) mod tests {
             pdu_session_setup_list: Vec::new(),
             ue_radio_capability: capability,
             ue_radio_capability_id: id,
+            location_reporting: None,
         }
     }
 

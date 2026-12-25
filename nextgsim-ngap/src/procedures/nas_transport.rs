@@ -487,7 +487,7 @@ pub fn build_uplink_nas_transport(
     Ok(NGAP_PDU::InitiatingMessage(initiating_message))
 }
 
-fn build_user_location_info(info: &UserLocationInfoNr) -> UserLocationInformation {
+pub(crate) fn build_user_location_info(info: &UserLocationInfoNr) -> UserLocationInformation {
     let nr_cgi = build_nr_cgi(&info.nr_cgi);
     let tai = build_tai(&info.tai);
     let time_stamp = info.time_stamp.map(|ts| TimeStamp(ts.to_vec()));

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use crate::ngap::location_reporting::LocationReporting;
 use crate::ngap::up_security::DrbSecurityDecision;
 use crate::rrc::transaction::RrcTransactionAllocator;
 use crate::tasks::QosFlow;
@@ -204,6 +205,11 @@ pub struct NgapUeContext {
     /// The radio link was lost while a handover preparation ran (#915): the UE is
     /// released if the preparation fails, as it is then not leaving for a target.
     pub release_if_handover_fails: bool,
+    /// The active location requests of the AMF (TS 38.413 §8.12).
+    pub location_reporting: LocationReporting,
+    /// Set while the UE is in RRC_INACTIVE: when it went there, as the Time Stamp
+    /// of its last known location (TS 38.413 §9.3.1.75).
+    pub inactive_since: Option<[u8; 4]>,
     /// Demo D440A (nextgsim#462): when this context was created (the UE's
     /// arrival in this cell, by connection or handover), for *Time Stayed in
     /// Cell* (TS 38.413 §9.3.1.71) in the paging recommendation.
@@ -230,6 +236,8 @@ impl NgapUeContext {
             ue_radio_capability: None,
             ue_radio_capability_id: None,
             release_if_handover_fails: false,
+            location_reporting: LocationReporting::default(),
+            inactive_since: None,
             #[cfg(feature = "demo-d440a-ai-paging")]
             d440a_since: std::time::Instant::now(),
         }
