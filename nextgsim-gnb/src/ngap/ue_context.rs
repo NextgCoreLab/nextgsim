@@ -163,6 +163,25 @@ impl std::fmt::Debug for AsSecurityContext {
     }
 }
 
+/// A UE CONTEXT MODIFICATION REQUEST without an answer (#994). A request with a new
+/// key is answered when the UE has taken the key, and the later ones after it: the
+/// answer does not say which request it is for.
+#[derive(Debug, Clone)]
+pub struct OpenModification {
+    /// The AMF association and stream of the request
+    pub amf_id: i32,
+    /// The stream of the request
+    pub stream: u16,
+    /// The change of key it waits for
+    pub waits_for: Option<u32>,
+    /// Whether [`Self::failure`] is the answer
+    pub refused: bool,
+    /// The encoded UE CONTEXT MODIFICATION RESPONSE
+    pub response: Vec<u8>,
+    /// The encoded UE CONTEXT MODIFICATION FAILURE
+    pub failure: Vec<u8>,
+}
+
 /// NGAP UE context
 #[derive(Debug, Clone)]
 pub struct NgapUeContext {
@@ -210,6 +229,8 @@ pub struct NgapUeContext {
     /// Set while the UE is in RRC_INACTIVE: when it went there, as the Time Stamp
     /// of its last known location (TS 38.413 §9.3.1.75).
     pub inactive_since: Option<[u8; 4]>,
+    /// The UE CONTEXT MODIFICATION REQUESTs without an answer, oldest first.
+    pub open_modifications: std::collections::VecDeque<OpenModification>,
     /// Demo D440A (nextgsim#462): when this context was created (the UE's
     /// arrival in this cell, by connection or handover), for *Time Stayed in
     /// Cell* (TS 38.413 §9.3.1.71) in the paging recommendation.
@@ -238,6 +259,7 @@ impl NgapUeContext {
             release_if_handover_fails: false,
             location_reporting: LocationReporting::default(),
             inactive_since: None,
+            open_modifications: Default::default(),
             #[cfg(feature = "demo-d440a-ai-paging")]
             d440a_since: std::time::Instant::now(),
         }

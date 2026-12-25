@@ -425,9 +425,18 @@ pub enum NgapMessage {
         ue_id: i32,
         /// The new `KgNB`.
         kgnb: [u8; 32],
-        /// After a reconfiguration with sync the UE's DRBs start anew at COUNT 0
+    },
+    /// The change of a UE's key in a reconfiguration with sync has ended (TS 38.331
+    /// §5.3.5.8.3, #994).
+    KeyChangeEnded {
+        /// UE ID
+        ue_id: i32,
+        /// The [`RrcMessage::ChangeKgnb`] it was for, `None` for a handover of this gNB
+        change: Option<u32>,
+        /// The `KgNB*` that the UE has taken into use, `None` when it has not and the
+        /// key of before stays. With a new one the UE's DRBs start anew at COUNT 0
         /// (TS 38.323 §5.1.2).
-        reestablish_drbs: bool,
+        kgnb: Option<[u8; 32]>,
     },
     /// The RRC plane committed an RRC re-establishment for this UE (TS 38.331
     /// §5.3.7): the UE is served by this gNB again. A source that holds
@@ -777,6 +786,8 @@ pub enum RrcMessage {
     ChangeKgnb {
         /// UE ID
         ue_id: i32,
+        /// Names this change in [`NgapMessage::KeyChangeEnded`]
+        change: u32,
         /// The K_gNB of the UE CONTEXT MODIFICATION REQUEST
         kgnb: [u8; 32],
     },
@@ -1280,7 +1291,16 @@ pub enum RlsMessage {
         /// packet between the two would use a COUNT that comes again with the same key.
         reestablish: bool,
     },
-    /// Re-establish every DRB of one UE after a reconfiguration with sync (from NGAP).
+    /// A UE's key changes (from RRC, before the command), or the change has ended (from
+    /// NGAP, after the keys of the DRBs). User data waits in between: the UE takes the
+    /// new key into use before this gNB does.
+    UeKeyChange {
+        /// UE ID
+        ue_id: i32,
+        /// Whether the change runs now
+        runs: bool,
+    },
+    /// Re-establish every DRB of one UE after a reconfiguration with sync.
     /// With `up-security` it is `InstallDrbSecurity` that does it.
     ReestablishUeDrbs {
         /// UE ID

@@ -180,6 +180,8 @@ pub struct RlsTask {
     returned_ues: HashMap<u64, i32>,
     /// The UEs in RRC_INACTIVE, each with the downlink packets that wait for it (#929).
     inactive_ues: HashMap<i32, VecDeque<WaitingPacket>>,
+    /// The UEs whose key changes (#994). Their downlink waits in `inactive_ues`.
+    key_changes: HashMap<i32, WaitingUplink>,
     /// Demo D441A (nextgsim#465): the capacity-C downlink queue and its
     /// measurement window. `None` unless that demo is active.
     #[cfg(feature = "demo-d441a-congestion-loop")]
@@ -194,6 +196,14 @@ struct WaitingPacket {
     psi: i32,
     drb_id: i32,
     data: OctetString,
+}
+
+/// The uplink user data of a UE whose key changes. After the UE's next UL-DCCH message,
+/// the RRCReconfigurationComplete, it is on the new key, which the DRBs here get later.
+#[derive(Default)]
+struct WaitingUplink {
+    completed: bool,
+    pdus: Vec<RlsPduTransmission>,
 }
 
 /// The RLC mode of PDU session `psi`'s DRBs: AM when the session is listed in
@@ -285,6 +295,7 @@ impl RlsTask {
             lost_ues: HashMap::new(),
             returned_ues: HashMap::new(),
             inactive_ues: HashMap::new(),
+            key_changes: HashMap::new(),
             #[cfg(feature = "demo-d441a-congestion-loop")]
             congestion: None,
         }
@@ -336,6 +347,7 @@ impl RlsTask {
             lost_ues: HashMap::new(),
             returned_ues: HashMap::new(),
             inactive_ues: HashMap::new(),
+            key_changes: HashMap::new(),
             #[cfg(feature = "demo-d441a-congestion-loop")]
             congestion: None,
         }
@@ -351,6 +363,7 @@ impl RlsTask {
         self.pdcp_entities.retain(|(u, _), _| *u != ue_id);
         self.drb_to_psi.retain(|(u, _), _| *u != ue_id);
         self.inactive_ues.remove(&ue_id);
+        self.key_changes.remove(&ue_id);
         self.forget_lost_ue(ue_id);
         let released = before - self.rlc_entities.len();
         if released > 0 {
@@ -1268,6 +1281,12 @@ impl RlsTask {
             pdu.pdu.len()
         );
 
+        if channel == RrcChannel::UlDcch {
+            if let Some(change) = self.key_changes.get_mut(&ue_id) {
+                change.completed = true;
+            }
+        }
+
         // Forward to RRC task
         let data = OctetString::from_slice(&pdu.pdu);
         let msg = RrcMessage::UplinkRrc {
@@ -1286,6 +1305,14 @@ impl RlsTask {
     /// fed into the per-bearer RLC entity for reassembly; only complete SDUs are
     /// forwarded to the GTP task.
     async fn handle_uplink_data(&mut self, ue_id: i32, pdu: &RlsPduTransmission) {
+        if let Some(change) = self.key_changes.get_mut(&ue_id).filter(|c| c.completed) {
+            if change.pdus.len() < INACTIVE_UE_PACKETS {
+                change.pdus.push(pdu.clone());
+            } else {
+                debug!("UE[{ue_id}]: too much uplink waits for its new key; PDU dropped");
+            }
+            return;
+        }
         // `payload` is the DRB identity the UE transmitted on (see `send_rlc_pdu` for
         // the downlink half), so it keys the entity maps. Without `sdap-dataplane`
         // that number IS the PSI, which is what this line meant before issue #44.
@@ -1639,6 +1666,22 @@ impl RlsTask {
             self.handle_downlink_data(ue_id, packet.psi, packet.drb_id, packet.data)
                 .await;
         }
+    }
+
+    /// Holds the user data of a UE while its key changes, and lets it go after that.
+    async fn handle_ue_key_change(&mut self, ue_id: i32, runs: bool) {
+        if runs {
+            self.key_changes.insert(ue_id, WaitingUplink::default());
+            self.handle_ue_inactivity(ue_id, true).await;
+            return;
+        }
+        let Some(change) = self.key_changes.remove(&ue_id) else {
+            return;
+        };
+        for pdu in change.pdus {
+            self.handle_uplink_data(ue_id, &pdu).await;
+        }
+        self.handle_ue_inactivity(ue_id, false).await;
     }
 
     /// Sends an RLS message to a destination
@@ -2011,6 +2054,9 @@ impl Task for RlsTask {
                                 }
                                 RlsMessage::UeInactivity { ue_id, inactive } => {
                                     self.handle_ue_inactivity(ue_id, inactive).await;
+                                }
+                                RlsMessage::UeKeyChange { ue_id, runs } => {
+                                    self.handle_ue_key_change(ue_id, runs).await;
                                 }
                                 RlsMessage::ForgetLostUe { ue_id } => self.forget_lost_ue(ue_id),
                                 RlsMessage::UeStartsAnew { ue_id, rrc_channel, pdu } => {
@@ -5067,6 +5113,80 @@ mod tests {
             task.check_lost_ues().await;
             assert_eq!(to_rrc(&mut rrc_rx), ["lost 1"]);
         }
+    }
+
+    /// #994: while the key of a UE changes its downlink waits, and its uplink from the
+    /// next UL-DCCH message on, the Complete. Both go on in order after the change.
+    #[tokio::test]
+    async fn user_data_waits_for_the_new_key_of_a_ue_994() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, mut gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut task = RlsTask::new(task_base);
+        task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let ue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        task.ue_addresses.insert(1, ue.local_addr().unwrap());
+        task.register_session_drbs(1, 5, &[5]);
+        let mut ue_rlc = RlcEntity::new(RlcMode::UnacknowledgedMode, DRB_RLC_SN_SIZE);
+        let mut count = 0;
+        let mut uplink = |pdu_type, payload| {
+            ue_rlc.submit_sdu(drb_sdu(vec![0x45; 20], count));
+            count += 1;
+            RlsPduTransmission {
+                sti: 0,
+                pdu_type,
+                pdu_id: 0,
+                payload,
+                pdu: Bytes::from(ue_rlc.build_pdu(MAC_GRANT_BYTES).expect("a PDU")),
+                c_rnti: None,
+                srb: None,
+            }
+        };
+        let mut delivered = || {
+            let mut packets = 0;
+            while gtp_rx.try_recv().is_ok() {
+                packets += 1;
+            }
+            packets
+        };
+
+        task.handle_ue_key_change(1, true).await;
+        task.handle_downlink_data(1, 5, 5, OctetString::from_slice(&[7; 20]))
+            .await;
+        task.handle_uplink_data(1, &uplink(PduType::Data, 5)).await;
+        assert_eq!(delivered(), 1, "still on the old key");
+        let complete = RlsPduTransmission {
+            sti: 0,
+            pdu_type: PduType::Rrc,
+            pdu_id: 0,
+            payload: RrcChannel::UlDcch as u32,
+            pdu: Bytes::from_static(&[0; 8]),
+            c_rnti: None,
+            srb: None,
+        };
+        task.handle_uplink_rrc(1, &complete);
+        for _ in 0..2 {
+            task.handle_uplink_data(1, &uplink(PduType::Data, 5)).await;
+        }
+        assert_eq!(delivered(), 0);
+        let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+        assert!(ue.try_recv(&mut buf).is_err(), "nothing is sent yet");
+
+        task.handle_ue_key_change(1, false).await;
+        assert_eq!(delivered(), 2);
+        let len = tokio::time::timeout(Duration::from_secs(2), ue.recv(&mut buf))
+            .await
+            .expect("the packet that waited")
+            .unwrap();
+        assert_eq!(buf[len - 20..len], [7; 20]);
+        assert!(task.key_changes.is_empty() && task.inactive_ues.is_empty());
+
+        // The end of a change that was released with the DRBs lets nothing go
+        task.handle_ue_key_change(1, true).await;
+        task.release_ue_drbs(1);
+        assert!(task.key_changes.is_empty());
+        task.handle_ue_inactivity(1, true).await;
+        task.handle_ue_key_change(1, false).await;
+        assert!(task.inactive_ues.contains_key(&1));
     }
 
     /// #929: the downlink packets of a UE in RRC_INACTIVE wait, up to a limit, and RRC hears

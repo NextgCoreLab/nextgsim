@@ -456,7 +456,27 @@ async fn a_new_kgnb_of_the_amf_is_taken_into_use_by_both_ends_994() {
         s.ue.set_security_mode_kgnb(Some(kgnb));
         s.to_ue_nas.clear();
         s.to_amf.clear();
-        s.amf_sends(ue_context_modification(1, &kgnb)).await;
+        // The AMF sends the REGISTRATION ACCEPT right behind it
+        let accept = [0x7e, 0x02, mark, 0x42, 0x01];
+        for pdu in [
+            ue_context_modification(1, &kgnb),
+            downlink_nas_transport(1, &accept),
+        ] {
+            let msg = NgapMessage::ReceiveNgapPdu {
+                client_id: AMF,
+                stream: 1,
+                pdu: OctetString::from_slice(&pdu),
+            };
+            s.ngap_tx.send(msg).await.expect("sent");
+        }
+        s.settle().await;
+        assert!(
+            s.to_ue_nas
+                .iter()
+                .any(|m| matches!(m, NasMessage::NasDelivery { pdu } if pdu.data() == accept)),
+            "{:?}",
+            s.to_ue_nas
+        );
 
         let response = s.to_amf.iter().any(|pdu| pdu[..2] == [0x20, 40]);
         assert!(response, "UE CONTEXT MODIFICATION RESPONSE");
@@ -482,6 +502,29 @@ async fn a_new_kgnb_of_the_amf_is_taken_into_use_by_both_ends_994() {
     s.ue.perform_cycle().await;
     s.settle().await;
     s.both_ways_protected(1, 0x33).await;
+}
+
+/// #994: a UE that cannot take the new key, here because it has none of a NAS security
+/// mode procedure, re-establishes on the key of before, which the gNB has kept. The AMF
+/// gets a FAILURE, and the connection goes on.
+#[tokio::test]
+async fn a_new_kgnb_that_the_ue_does_not_take_is_refused_to_the_amf_994() {
+    let (gnb, ue) = shipped();
+    let mut s = Box::pin(Stack::start(gnb, ue)).await;
+    s.connect(1, &REGISTRATION, 0).await;
+    s.ue.set_security_mode_kgnb(None);
+    s.to_amf.clear();
+    s.amf_sends(ue_context_modification(1, &[0x6B; 32])).await;
+    let answers = |s: &Stack, kind| {
+        let is = |pdu: &&Vec<u8>| pdu[..2] == [kind, 40];
+        s.to_amf.iter().filter(is).count()
+    };
+    assert_eq!((answers(&s, 0x20), answers(&s, 0x40)), (0, 0));
+    // T311: cell selection finds the same cell
+    s.ue.perform_cycle().await;
+    s.settle().await;
+    assert_eq!((answers(&s, 0x20), answers(&s, 0x40)), (0, 1));
+    s.both_ways_protected(1, 0x51).await;
 }
 
 /// #994: a UE in RRC_INACTIVE is paged for the new key, and gets it when it is back.
