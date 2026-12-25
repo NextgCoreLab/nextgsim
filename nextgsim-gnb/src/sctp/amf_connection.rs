@@ -17,9 +17,10 @@ use nextgsim_sctp::KernelSctpAssociation;
 // ---------------------------------------------------------------------------
 
 /// Thin enum that lets `AmfConnection` hold either a userspace SCTP association
-/// or (on Linux + `kernel-sctp`) a real kernel-SCTP one, without boxing.
+/// or (on Linux + `kernel-sctp`) a real kernel-SCTP one. The userspace one holds its
+/// protocol state itself and is many times larger, so it is boxed.
 enum AssociationKind {
-    Single(SctpAssociation),
+    Single(Box<SctpAssociation>),
     /// Real kernel SCTP (IP proto 132). Only on Linux builds with the
     /// `kernel-sctp` feature; selected when `SctpBackend::Kernel` is configured.
     #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
@@ -277,7 +278,7 @@ impl AmfConnection {
             )
             .await?;
             self.local_address = association.local_addr();
-            AssociationKind::Single(association)
+            AssociationKind::Single(Box::new(association))
         };
 
         // The inbound count stays the configured one. The outbound count is the
