@@ -517,7 +517,7 @@ impl UeApp {
         // A restored snapshot may already carry a 5G-GUTI, so the AS can have a
         // paging identity before the first NAS procedure runs (TS 38.331
         // §5.3.2.3). A no-op when there is no stored GUTI.
-        sync_paging_identity(&mut orch, &task_base).await;
+        sync_as_identities(&mut orch, &task_base).await;
 
         // SM procedure orchestrator: owns the per-PSI session state, PSI /
         // PTI allocation and the SM timers (TS 24.501 Section 6). The UE only
@@ -1472,6 +1472,8 @@ async fn process_mm_outputs(
         task_base.config.hplmn.long_mnc,
     );
 
+    // Before the messages, which may open an RRC connection
+    sync_as_identities(orch, task_base).await;
     for output in outputs {
         match output {
             MmOutput::SendNasPdu(nas_pdu) => {
@@ -1668,7 +1670,7 @@ async fn process_mm_outputs(
     // deregistration, a rejected registration), so the AS is re-synchronised
     // here rather than at each of those sites; the orchestrator reports only a
     // real change.
-    sync_paging_identity(orch, task_base).await;
+    sync_as_identities(orch, task_base).await;
 }
 
 /// Hands the KgNB to the RRC plane, for the keys of the next AS
@@ -1695,11 +1697,13 @@ async fn send_kgnb(
 /// [`MmOrchestrator::start_registration`]: nextgsim_ue::nas::mm::MmOrchestrator::start_registration
 async fn send_registration(
     outputs: Vec<nextgsim_ue::nas::mm::MmOutput>,
-    orch: &nextgsim_ue::nas::mm::MmOrchestrator,
+    orch: &mut nextgsim_ue::nas::mm::MmOrchestrator,
     task_base: &UeTaskBase,
     pdu_counter: &mut u32,
 ) {
     use nextgsim_ue::nas::mm::MmOutput;
+    // Before the request, which may open an RRC connection
+    sync_as_identities(orch, task_base).await;
     for output in outputs {
         match output {
             MmOutput::SendNasPdu(nas_pdu) => {
@@ -1719,20 +1723,27 @@ async fn send_registration(
     }
 }
 
-/// Hands the AS the 5G-S-TMSI to match PCCH paging records against, when it
-/// changed since the last time it was signalled (TS 38.331 §5.3.2.3).
-async fn sync_paging_identity(
+/// Hands the AS the 5G-S-TMSI to match PCCH paging records against (TS 38.331
+/// §5.3.2.3), and the identity that routes an initial NAS message to the AMF of the
+/// UE (TS 24.501 §5.3.1.1), each when it changed since it was last signalled.
+async fn sync_as_identities(
     orch: &mut nextgsim_ue::nas::mm::MmOrchestrator,
     task_base: &UeTaskBase,
 ) {
     if let Some(s_tmsi) = orch.take_paging_identity_update() {
         match s_tmsi {
-            Some(tmsi) => info!("Handing paging identity to RRC: 5G-S-TMSI {:02x?}", tmsi),
+            Some(_) => info!("Handing the paging identity to RRC"),
             None => info!("Clearing the paging identity held by RRC"),
         }
         let _ = task_base
             .rrc_tx
             .send(RrcMessage::PagingIdentity { s_tmsi })
+            .await;
+    }
+    if let Some(identity) = orch.take_registered_identity_update() {
+        let _ = task_base
+            .rrc_tx
+            .send(RrcMessage::RegisteredIdentity { identity })
             .await;
     }
 }
@@ -2222,7 +2233,7 @@ async fn handle_unmanaged_mm_message(
             // still carried the old identity.
             orch.apply_config_update(&result);
             // The paging identity follows the 5G-GUTI (TS 38.331 §5.3.2.3).
-            sync_paging_identity(orch, task_base).await;
+            sync_as_identities(orch, task_base).await;
 
             // Send ConfigurationUpdateComplete if the ACK bit was set
             if result.send_complete {

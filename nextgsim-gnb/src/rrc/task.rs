@@ -7,11 +7,12 @@ use tokio::time::interval;
 use tracing::{debug, error, info, warn};
 
 use crate::tasks::{
-    GnbTaskBase, GutiMobileIdentity, HandoverInitiation, HandoverTrigger, IsacMessage, NgapMessage,
-    NkefMessage, RlsMessage, RrcMessage, SheMessage, Task, TaskMessage, UeReleaseRequestCause,
+    GnbTaskBase, HandoverInitiation, HandoverTrigger, IsacMessage, NgapMessage, NkefMessage,
+    RegisteredAmf, RlsMessage, RrcMessage, SheMessage, Task, TaskMessage, UeReleaseRequestCause,
 };
 use nextgsim_common::frame_clock;
 use nextgsim_common::OctetString;
+use nextgsim_common::Plmn;
 use nextgsim_common::SNssai;
 use nextgsim_rls::RrcChannel;
 use nextgsim_rrc::procedures::conditional_handover::{
@@ -41,7 +42,7 @@ use nextgsim_rrc::procedures::rrc_resume::{
     decode_rrc_resume_request, decode_rrc_resume_request1, RrcResumeCompleteData,
 };
 use nextgsim_rrc::procedures::rrc_setup::{
-    decode_rrc_setup_complete, decode_rrc_setup_request,
+    decode_rrc_setup_complete, decode_rrc_setup_request, Ng5gSTmsiValue,
     RrcEstablishmentCause as AsnEstablishmentCause, RrcSetupCompleteData, UeIdentity,
 };
 use nextgsim_rrc::procedures::scell_config::{encode_scell_config, ScellConfig};
@@ -2072,15 +2073,58 @@ impl RrcTask {
             s_nssai_list.len()
         );
 
+        let registered_amf = self.registered_amf(ue_id, &complete);
         let nas_pdu = OctetString::from_slice(&complete.dedicated_nas_message);
         self.finish_rrc_setup_complete(
             ue_id,
             complete.rrc_transaction_id,
             nas_pdu,
+            registered_amf,
             s_nssai_list,
             "ASN.1",
         )
         .await;
+    }
+
+    /// The AMF that the UE is registered with, from its RRCSetupComplete
+    /// (TS 38.331 §5.3.3.4). `ng-5G-S-TMSI-Part2` is completed with the Part1 that
+    /// the RRCSetupRequest carried.
+    fn registered_amf(&self, ue_id: i32, complete: &RrcSetupCompleteData) -> Option<RegisteredAmf> {
+        match complete.ng_5g_s_tmsi_value {
+            Some(Ng5gSTmsiValue::Full(s_tmsi)) => return Some(RegisteredAmf::from_s_tmsi(s_tmsi)),
+            Some(Ng5gSTmsiValue::Part2(part2)) => {
+                let part1 = self
+                    .ue_manager
+                    .try_find_ue(ue_id)
+                    .filter(|ctx| ctx.is_initial_id_s_tmsi)
+                    .and_then(|ctx| ctx.initial_id);
+                if let Some(part1) = part1 {
+                    let s_tmsi = (u64::from(part2) << 39) | part1 as u64;
+                    return Some(RegisteredAmf::from_s_tmsi(s_tmsi));
+                }
+                warn!("UE[{ue_id}]: ng-5G-S-TMSI-Part2 ignored: the RRCSetupRequest had no Part1");
+            }
+            None => {}
+        }
+        let amf = complete.registered_amf.as_ref()?;
+        // What is left out of the PLMN is that of the selected PLMN
+        // (TS 38.331 §6.2.2, §6.3.2)
+        let serving = self.task_base.config.plmn;
+        let number = |digits: &[u8]| digits.iter().fold(0, |n, d| n * 10 + u16::from(*d));
+        let plmn = amf.plmn.as_ref().map_or(serving, |plmn| {
+            Plmn::new(
+                plmn.mcc.as_ref().map_or(serving.mcc, |mcc| number(mcc)),
+                number(&plmn.mnc),
+                plmn.mnc.len() == 3,
+            )
+        });
+        Some(RegisteredAmf {
+            plmn: Some(plmn.encode()),
+            amf_region_id: Some(amf.amf_region_id),
+            amf_set_id: amf.amf_set_id,
+            amf_pointer: amf.amf_pointer,
+            tmsi: None,
+        })
     }
 
     /// Handles a bespoke (non-ASN.1) RRCSetupComplete. Only reached when the
@@ -2116,8 +2160,9 @@ impl RrcTask {
             ue_id,
             transaction_id,
             nas_pdu,
-            // The bespoke framing carries no s-NSSAI-List; slice-aware selection
-            // is only available on the ASN.1 path.
+            // The bespoke framing carries no s-NSSAI-List and no identity;
+            // selection by them is only available on the ASN.1 path.
+            None,
             Vec::new(),
             "bespoke-fallback",
         )
@@ -2134,6 +2179,7 @@ impl RrcTask {
         ue_id: i32,
         transaction_id: u8,
         nas_pdu: OctetString,
+        registered_amf: Option<RegisteredAmf>,
         s_nssai_list: Vec<SNssai>,
         via: &str,
     ) {
@@ -2147,7 +2193,7 @@ impl RrcTask {
             ue_id,
             transaction_id,
             nas_pdu,
-            None,
+            registered_amf,
         ) {
             info!(
                 "Initial UE Message via {} RRCSetupComplete path (ue_id={}, nas_len={})",
@@ -2159,7 +2205,7 @@ impl RrcTask {
                 result.ue_id,
                 result.nas_pdu,
                 result.establishment_cause,
-                result.s_tmsi,
+                result.registered_amf,
                 s_nssai_list,
             )
             .await;
@@ -3057,7 +3103,7 @@ impl RrcTask {
             return;
         }
         warn!("UE[{ue_id}] could not be suspended; releasing instead");
-        self.handle_an_release(ue_id).await;
+        self.handle_an_release(ue_id, None).await;
     }
 
     /// Handles an `RRCResumeComplete` (TS 38.331 §5.3.13.4).
@@ -3108,7 +3154,9 @@ impl RrcTask {
         }
     }
 
-    async fn handle_an_release(&mut self, ue_id: i32) {
+    /// Releases the RRC connection of a UE. With `wait_time` the UE makes no new
+    /// attempt for that many seconds (TS 38.331 §5.3.8.3).
+    async fn handle_an_release(&mut self, ue_id: i32, wait_time: Option<u8>) {
         // D442S (#451): ids are reused; a released UE's consent override,
         // hold-off and pending hint outcome go with it.
         #[cfg(feature = "demo-d442s-sense-to-connect")]
@@ -3138,6 +3186,7 @@ impl RrcTask {
             &mut self.ue_manager,
             ue_id,
             release_cell_reselection_priorities(&self.task_base.config),
+            wait_time,
         ) {
             self.send_rrc_message(result.ue_id, result.channel, result.rrc_release_pdu)
                 .await;
@@ -3738,14 +3787,14 @@ impl RrcTask {
         ue_id: i32,
         pdu: OctetString,
         rrc_establishment_cause: i64,
-        s_tmsi: Option<GutiMobileIdentity>,
+        registered_amf: Option<RegisteredAmf>,
         s_nssai_list: Vec<SNssai>,
     ) {
         let msg = NgapMessage::InitialNasDelivery {
             ue_id,
             pdu,
             rrc_establishment_cause,
-            s_tmsi,
+            registered_amf,
             s_nssai_list,
         };
         if let Err(e) = self.task_base.ngap_tx.send(msg).await {
@@ -4378,8 +4427,8 @@ impl Task for RrcTask {
                             RrcMessage::SendHandoverCommand { ue_id, pdu } => {
                                 self.handle_send_handover_command(ue_id, pdu).await;
                             }
-                            RrcMessage::AnRelease { ue_id } => {
-                                self.handle_an_release(ue_id).await;
+                            RrcMessage::AnRelease { ue_id, wait_time } => {
+                                self.handle_an_release(ue_id, wait_time).await;
                             }
                             RrcMessage::SuspendUe { ue_id, t380_minutes } => {
                                 self.handle_suspend_ue(
@@ -5070,6 +5119,125 @@ mod tests {
             }
         }
         None
+    }
+
+    /// #871, TS 38.331 §5.3.3.4: the AMF that the UE names reaches NGAP, however it
+    /// names it.
+    #[test]
+    fn the_amf_that_the_ue_names_reaches_ngap_871() {
+        use nextgsim_rrc::procedures::rrc_setup::{
+            encode_rrc_setup_complete, encode_rrc_setup_request, RegisteredAmfParams,
+            RegisteredAmfPlmn, RrcSetupCompleteParams, RrcSetupRequestParams,
+        };
+        let part1 = UeIdentity::Ng5gSTmsiPart1(0x42_C0A8_0001);
+        let random = UeIdentity::RandomValue(0x42_C0A8_0001);
+        let part2 = Some(Ng5gSTmsiValue::Part2(0xFF42 >> 7));
+        let s_tmsi = Some(RegisteredAmf {
+            plmn: None,
+            amf_region_id: None,
+            amf_set_id: 0xFF42 >> 6,
+            amf_pointer: 2,
+            tmsi: Some([0xC0, 0xA8, 0x00, 0x01]),
+        });
+        let guami = |plmn| RegisteredAmfParams {
+            plmn,
+            amf_region_id: 2,
+            amf_set_id: 0x3FD,
+            amf_pointer: 5,
+        };
+        let from_guami = |plmn| {
+            Some(RegisteredAmf {
+                plmn: Some(plmn),
+                amf_region_id: Some(2),
+                amf_set_id: 0x3FD,
+                amf_pointer: 5,
+                tmsi: None,
+            })
+        };
+        let other_plmn = RegisteredAmfPlmn {
+            mcc: Some([3, 1, 0]),
+            mnc: vec![2, 6, 4],
+        };
+        let full = Some(Ng5gSTmsiValue::Full(0xFF42_C0A8_0001));
+        for (request, value, registered_amf, expected) in [
+            (part1, part2.clone(), None, s_tmsi),
+            (random.clone(), full, None, s_tmsi),
+            (random.clone(), part2, None, None),
+            (random.clone(), None, None, None),
+            (
+                random.clone(),
+                None,
+                Some(guami(None)),
+                from_guami(test_config().plmn.encode()),
+            ),
+            (
+                random,
+                None,
+                Some(guami(Some(other_plmn))),
+                from_guami([0x13, 0x40, 0x62]),
+            ),
+        ] {
+            let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(test_config(), 16);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                task.handle_radio_power_on();
+                let request = encode_rrc_setup_request(&RrcSetupRequestParams {
+                    ue_identity: request,
+                    establishment_cause: AsnEstablishmentCause::MoSignalling,
+                })
+                .expect("encode RRCSetupRequest");
+                task.handle_uplink_rrc(1, RrcChannel::UlCcch, OctetString::from_slice(&request))
+                    .await;
+                let complete = encode_rrc_setup_complete(&RrcSetupCompleteParams {
+                    registered_amf,
+                    rrc_transaction_id: 0,
+                    selected_plmn_identity: 1,
+                    guami_type: None,
+                    s_nssai_list: None,
+                    dedicated_nas_message: vec![0x7E, 0x00, 0x41],
+                    ng_5g_s_tmsi_value: value,
+                })
+                .expect("encode RRCSetupComplete");
+                task.handle_uplink_rrc(1, RrcChannel::UlDcch, OctetString::from_slice(&complete))
+                    .await;
+            });
+            let got = std::iter::from_fn(|| ngap_rx.try_recv().ok()).find_map(|msg| match msg {
+                TaskMessage::Message(NgapMessage::InitialNasDelivery {
+                    registered_amf, ..
+                }) => Some(registered_amf),
+                _ => None,
+            });
+            assert_eq!(got, Some(expected));
+        }
+        assert!(!format!("{s_tmsi:?}").contains("192"), "no 5G-TMSI in logs");
+    }
+
+    /// #874: the wait time of a refused UE is in its RRCRelease, and its context
+    /// goes.
+    #[test]
+    fn a_release_carries_the_wait_time_874() {
+        for wait_time in [None, Some(10)] {
+            let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+                GnbTaskBase::new(test_config(), 16);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                establish_pending_setup(&mut task, 1).await;
+                task.ue_manager
+                    .try_find_ue_mut(1)
+                    .expect("context")
+                    .on_setup_complete();
+                task.handle_an_release(1, wait_time).await;
+            });
+            let release = std::iter::from_fn(|| rls_rx.try_recv().ok()).find_map(|msg| match msg {
+                TaskMessage::Message(RlsMessage::DownlinkRrc { data, .. }) => {
+                    nextgsim_rrc::procedures::rrc_release::decode_rrc_release(data.data()).ok()
+                }
+                _ => None,
+            });
+            assert_eq!(release.expect("an RRCRelease").wait_time, wait_time);
+            assert!(task.ue_manager.try_find_ue(1).is_none());
+        }
     }
 
     #[test]
@@ -6258,7 +6426,7 @@ mod tests {
             )
             .await;
             dl_dcch_sent(&mut rls_rx);
-            task.handle_an_release(1).await;
+            task.handle_an_release(1, None).await;
             let sent = dl_dcch_sent(&mut rls_rx);
             assert_eq!(sent.len(), 1, "the RRCRelease");
             assert_eq!(sent[0].0, 1);
@@ -6560,7 +6728,7 @@ mod tests {
             )
             .await;
             assert!(!task.pending_reestablishment_binds.is_empty());
-            task.handle_an_release(1).await;
+            task.handle_an_release(1, None).await;
             assert!(task.pending_reestablishment_binds.is_empty());
         });
     }
@@ -8138,7 +8306,7 @@ mod tests {
             assert!(hints.is_linkable(8));
 
             hints.start_holdoff(7, "42", t0);
-            task.handle_an_release(7).await;
+            task.handle_an_release(7, None).await;
             assert!(
                 !hints.holds_anything_for(7),
                 "released: nothing kept for UE 7"
@@ -9145,7 +9313,7 @@ mod tests {
         run_async(async {
             establish_pending_setup(&mut task, 4).await;
             while rls_rx.try_recv().is_ok() {}
-            task.handle_an_release(4).await;
+            task.handle_an_release(4, None).await;
         });
         let seen = drb_release_and_downlinks(&mut rls_rx);
         assert_eq!(seen.last(), Some(&"release drbs 4".to_string()), "{seen:?}");
@@ -9557,7 +9725,7 @@ mod tests {
         let mut task = RrcTask::new(task_base);
         run_async(async {
             task.handle_expect_handover_arrival(1000, 0x03E8);
-            task.handle_an_release(1000).await;
+            task.handle_an_release(1000, None).await;
             task.handle_uplink_rrc_with_c_rnti(
                 9,
                 RrcChannel::UlDcch,
@@ -9934,7 +10102,7 @@ mod tests {
         let lost = std::time::Instant::now();
         run_async(async {
             task.handle_signal_lost(1, lost).await;
-            task.handle_an_release(1).await;
+            task.handle_an_release(1, None).await;
             task.seed_connected_ue(1);
             task.expire_radio_link_guards(lost + GUARD).await;
             assert!(asked_to_release(&mut ngap_rx).is_empty());

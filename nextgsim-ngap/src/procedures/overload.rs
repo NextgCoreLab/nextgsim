@@ -11,6 +11,7 @@
 
 use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
+use crate::procedures::ng_setup::SNssai;
 use thiserror::Error;
 
 /// Errors that can occur while handling Overload messages.
@@ -29,11 +30,73 @@ pub enum OverloadError {
     },
 }
 
-/// Parsed OVERLOAD START data.
-#[derive(Debug, Clone, Default)]
-pub struct OverloadData {
-    /// AMF Traffic Load Reduction Indication (percentage, 0..=100) if present.
+/// Overload Action IE (TS 38.413 §9.3.1.105).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverloadActionValue {
+    /// Reject RRC connection establishments for non-emergency mobile originated
+    /// data transfer
+    RejectNonEmergencyMoData,
+    /// Reject RRC connection establishments for signalling
+    RejectSignalling,
+    /// Permit emergency sessions and mobile terminated services only
+    PermitEmergencyAndMobileTerminated,
+    /// Permit high priority sessions and mobile terminated services only
+    PermitHighPriorityAndMobileTerminated,
+}
+
+impl OverloadActionValue {
+    /// `None` for a value of a later release.
+    fn from_response(response: &OverloadResponse) -> Option<Self> {
+        let OverloadResponse::OverloadAction(action) = response else {
+            return None;
+        };
+        match action.0 {
+            OverloadAction::REJECT_NON_EMERGENCY_MO_DT => Some(Self::RejectNonEmergencyMoData),
+            OverloadAction::REJECT_RRC_CR_SIGNALLING => Some(Self::RejectSignalling),
+            OverloadAction::PERMIT_EMERGENCY_SESSIONS_AND_MOBILE_TERMINATED_SERVICES_ONLY => {
+                Some(Self::PermitEmergencyAndMobileTerminated)
+            }
+            OverloadAction::PERMIT_HIGH_PRIORITY_SESSIONS_AND_MOBILE_TERMINATED_SERVICES_ONLY => {
+                Some(Self::PermitHighPriorityAndMobileTerminated)
+            }
+            _ => None,
+        }
+    }
+
+    fn to_response(self) -> OverloadResponse {
+        OverloadResponse::OverloadAction(OverloadAction(match self {
+            Self::RejectNonEmergencyMoData => OverloadAction::REJECT_NON_EMERGENCY_MO_DT,
+            Self::RejectSignalling => OverloadAction::REJECT_RRC_CR_SIGNALLING,
+            Self::PermitEmergencyAndMobileTerminated => {
+                OverloadAction::PERMIT_EMERGENCY_SESSIONS_AND_MOBILE_TERMINATED_SERVICES_ONLY
+            }
+            Self::PermitHighPriorityAndMobileTerminated => {
+                OverloadAction::PERMIT_HIGH_PRIORITY_SESSIONS_AND_MOBILE_TERMINATED_SERVICES_ONLY
+            }
+        }))
+    }
+}
+
+/// One item of the Overload Start NSSAI List IE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceOverload {
+    /// Slice Overload List
+    pub slices: Vec<SNssai>,
+    /// Slice Overload Response
+    pub action: Option<OverloadActionValue>,
+    /// Slice Traffic Load Reduction Indication (percentage, 1..=99)
     pub traffic_load_reduction: Option<u8>,
+}
+
+/// Parsed OVERLOAD START data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverloadData {
+    /// AMF Overload Response
+    pub action: Option<OverloadActionValue>,
+    /// AMF Traffic Load Reduction Indication (percentage, 1..=99) if present.
+    pub traffic_load_reduction: Option<u8>,
+    /// Overload Start NSSAI List
+    pub slices: Vec<SliceOverload>,
 }
 
 /// Parse an OVERLOAD START from an already-decoded NGAP PDU.
@@ -57,17 +120,47 @@ pub fn parse_overload_start(pdu: &NGAP_PDU) -> Result<OverloadData, OverloadErro
         }
     };
 
-    let mut traffic_load_reduction = None;
+    let mut data = OverloadData::default();
     for ie in &start.protocol_i_es.0 {
-        if let OverloadStartProtocolIEs_EntryValue::Id_AMFTrafficLoadReductionIndication(t) =
-            &ie.value
-        {
-            traffic_load_reduction = Some(t.0);
+        match &ie.value {
+            OverloadStartProtocolIEs_EntryValue::Id_AMFOverloadResponse(response) => {
+                data.action = OverloadActionValue::from_response(response);
+            }
+            OverloadStartProtocolIEs_EntryValue::Id_AMFTrafficLoadReductionIndication(t) => {
+                data.traffic_load_reduction = Some(t.0);
+            }
+            OverloadStartProtocolIEs_EntryValue::Id_OverloadStartNSSAIList(list) => {
+                data.slices = list.0.iter().map(parse_slice_overload).collect();
+            }
         }
     }
-    Ok(OverloadData {
-        traffic_load_reduction,
-    })
+    Ok(data)
+}
+
+fn parse_slice_overload(item: &OverloadStartNSSAIItem) -> SliceOverload {
+    SliceOverload {
+        slices: item
+            .slice_overload_list
+            .0
+            .iter()
+            .map(|slice| SNssai {
+                sst: slice.s_nssai.sst.0.first().copied().unwrap_or(0),
+                sd: slice
+                    .s_nssai
+                    .sd
+                    .as_ref()
+                    .and_then(|sd| sd.0.as_slice().try_into().ok()),
+            })
+            .collect(),
+        action: item
+            .slice_overload_response
+            .as_ref()
+            .and_then(OverloadActionValue::from_response),
+        traffic_load_reduction: item
+            .slice_traffic_load_reduction_indication
+            .as_ref()
+            .map(|t| t.0),
+    }
 }
 
 /// Decode + parse an OVERLOAD START from bytes.
@@ -114,14 +207,56 @@ pub fn is_overload_stop(pdu: &NGAP_PDU) -> bool {
 }
 
 /// Build an OVERLOAD START PDU (AMF/peer side; provided for tests and interop).
-pub fn build_overload_start(traffic_load_reduction: Option<u8>) -> Result<NGAP_PDU, OverloadError> {
+pub fn build_overload_start(data: &OverloadData) -> Result<NGAP_PDU, OverloadError> {
     let mut ies = Vec::new();
-    if let Some(t) = traffic_load_reduction {
+    if let Some(action) = data.action {
+        ies.push(OverloadStartProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_AMF_OVERLOAD_RESPONSE),
+            criticality: Criticality(Criticality::REJECT),
+            value: OverloadStartProtocolIEs_EntryValue::Id_AMFOverloadResponse(
+                action.to_response(),
+            ),
+        });
+    }
+    if let Some(t) = data.traffic_load_reduction {
         ies.push(OverloadStartProtocolIEs_Entry {
             id: ProtocolIE_ID(ID_AMF_TRAFFIC_LOAD_REDUCTION_INDICATION),
             criticality: Criticality(Criticality::IGNORE),
             value: OverloadStartProtocolIEs_EntryValue::Id_AMFTrafficLoadReductionIndication(
                 TrafficLoadReductionIndication(t),
+            ),
+        });
+    }
+    if !data.slices.is_empty() {
+        let items = data
+            .slices
+            .iter()
+            .map(|item| OverloadStartNSSAIItem {
+                slice_overload_list: SliceOverloadList(
+                    item.slices
+                        .iter()
+                        .map(|slice| SliceOverloadItem {
+                            s_nssai: S_NSSAI {
+                                sst: SST(vec![slice.sst]),
+                                sd: slice.sd.map(|sd| SD(sd.to_vec())),
+                                ie_extensions: None,
+                            },
+                            ie_extensions: None,
+                        })
+                        .collect(),
+                ),
+                slice_overload_response: item.action.map(OverloadActionValue::to_response),
+                slice_traffic_load_reduction_indication: item
+                    .traffic_load_reduction
+                    .map(TrafficLoadReductionIndication),
+                ie_extensions: None,
+            })
+            .collect();
+        ies.push(OverloadStartProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_OVERLOAD_START_NSSAI_LIST),
+            criticality: Criticality(Criticality::IGNORE),
+            value: OverloadStartProtocolIEs_EntryValue::Id_OverloadStartNSSAIList(
+                OverloadStartNSSAIList(items),
             ),
         });
     }
@@ -136,10 +271,8 @@ pub fn build_overload_start(traffic_load_reduction: Option<u8>) -> Result<NGAP_P
 }
 
 /// Build + encode an OVERLOAD START to bytes.
-pub fn encode_overload_start(traffic_load_reduction: Option<u8>) -> Result<Vec<u8>, OverloadError> {
-    Ok(encode_ngap_pdu(&build_overload_start(
-        traffic_load_reduction,
-    )?)?)
+pub fn encode_overload_start(data: &OverloadData) -> Result<Vec<u8>, OverloadError> {
+    Ok(encode_ngap_pdu(&build_overload_start(data)?)?)
 }
 
 /// Build an OVERLOAD STOP PDU (AMF/peer side; provided for tests and interop).
@@ -165,7 +298,11 @@ mod tests {
 
     #[test]
     fn overload_start_roundtrip_carries_reduction() {
-        let bytes = encode_overload_start(Some(80)).expect("encode");
+        let bytes = encode_overload_start(&OverloadData {
+            traffic_load_reduction: Some(80),
+            ..Default::default()
+        })
+        .expect("encode");
         let pdu = decode_ngap_pdu(&bytes).expect("decode");
         assert!(is_overload_start(&pdu));
         assert!(!is_overload_stop(&pdu));
@@ -178,8 +315,52 @@ mod tests {
 
     #[test]
     fn overload_start_without_reduction() {
-        let data = decode_overload_start(&encode_overload_start(None).unwrap()).unwrap();
-        assert_eq!(data.traffic_load_reduction, None);
+        let empty = OverloadData::default();
+        let data = decode_overload_start(&encode_overload_start(&empty).unwrap()).unwrap();
+        assert_eq!(data, empty);
+    }
+
+    /// #875: the action and the slice list arrive, each with its own values.
+    #[test]
+    fn the_action_and_the_slice_list_round_trip_875() {
+        for action in [
+            OverloadActionValue::RejectNonEmergencyMoData,
+            OverloadActionValue::RejectSignalling,
+            OverloadActionValue::PermitEmergencyAndMobileTerminated,
+            OverloadActionValue::PermitHighPriorityAndMobileTerminated,
+        ] {
+            let start = OverloadData {
+                action: Some(action),
+                traffic_load_reduction: Some(99),
+                slices: vec![
+                    SliceOverload {
+                        slices: vec![
+                            SNssai { sst: 1, sd: None },
+                            SNssai {
+                                sst: 2,
+                                sd: Some([0, 0, 7]),
+                            },
+                        ],
+                        action: Some(action),
+                        traffic_load_reduction: Some(1),
+                    },
+                    SliceOverload {
+                        slices: vec![SNssai { sst: 3, sd: None }],
+                        action: None,
+                        traffic_load_reduction: None,
+                    },
+                ],
+            };
+            let bytes = encode_overload_start(&start).expect("encode");
+            assert_eq!(decode_overload_start(&bytes).expect("decode"), start);
+        }
+    }
+
+    /// An action of a later release is no action this node knows.
+    #[test]
+    fn an_unknown_action_is_left_out_875() {
+        let response = OverloadResponse::OverloadAction(OverloadAction(4));
+        assert_eq!(OverloadActionValue::from_response(&response), None);
     }
 
     #[test]

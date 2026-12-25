@@ -140,7 +140,7 @@ pub struct Tai {
 }
 
 /// 5G-S-TMSI (5G S-Temporary Mobile Subscriber Identity)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiveGSTmsi {
     /// AMF Set ID (10 bits)
     pub amf_set_id: u16,

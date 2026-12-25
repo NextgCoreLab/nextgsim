@@ -71,7 +71,7 @@ use super::uuaa::{UuaaProcedure, UuaaReaction, UuaaState};
 use crate::nas::lpp::{LppEndpoint, LppUplink, ServingCellMeasurements};
 use crate::nas::slpp::{SlRttMeasurement, SlppEndpoint, SlppUplink};
 use crate::nas::sm::PduSessionStatusMessage;
-use crate::tasks::AccessCategory;
+use crate::tasks::{AccessCategory, RegisteredIdentity};
 use crate::uav::{UavAuthorizationState, UavContext, UavIdentity};
 
 /// Maximum registration attempts before falling back to T3502
@@ -937,6 +937,12 @@ pub struct MmOrchestrator {
     /// `stored_guti` so a change can be detected by difference rather than by
     /// every GUTI-mutating path remembering to signal one.
     signalled_paging_identity: Option<[u8; FIVE_G_S_TMSI_OCTETS]>,
+    /// The identity last handed to the AS for the routing of an initial NAS message
+    /// ([`MmOrchestrator::take_registered_identity_update`])
+    signalled_registered_identity: Option<RegisteredIdentity>,
+    /// The network asked for a registration with nothing but new slices to go with
+    /// it: that registration names no AMF (TS 24.501 §5.3.1.1 a))
+    registration_without_identity: bool,
     tai_list: Option<Vec<u8>>,
     allowed_nssai: Option<Vec<u8>>,
     /// S-NSSAIs the network has rejected (TS 24.501 §9.11.3.46), excluded from
@@ -1154,6 +1160,8 @@ impl MmOrchestrator {
             registration_attempt_counter: 0,
             stored_guti: None,
             signalled_paging_identity: None,
+            signalled_registered_identity: None,
+            registration_without_identity: false,
             tai_list: None,
             allowed_nssai: None,
             rejected_nssai: Vec::new(),
@@ -1683,6 +1691,13 @@ impl MmOrchestrator {
     /// (a no-op unless a `state_file` is configured).
     pub fn apply_config_update(&mut self, result: &ConfigUpdateResult) {
         let mut persist = false;
+        self.registration_without_identity = result.re_register
+            && result.new_guti.is_none()
+            && result.new_tai_list.is_none()
+            && result.new_t3512_secs.is_none()
+            && result.new_rejected_nssai.is_none()
+            && result.new_racs_id.is_none()
+            && result.racs_deletion.is_none();
 
         if let Some(ref guti) = result.new_guti {
             info!(
@@ -1785,6 +1800,41 @@ impl MmOrchestrator {
             return None;
         }
         self.signalled_paging_identity = current;
+        Some(current)
+    }
+
+    /// The identity that lets the gNB route an initial NAS message to the AMF of the
+    /// UE (TS 24.501 §5.3.1.1): the 5G-S-TMSI in the registration area, the GUAMI of
+    /// the 5G-GUTI outside of it.
+    pub fn registered_identity(&self) -> Option<RegisteredIdentity> {
+        let s_tmsi = self.paging_identity()?;
+        if self.registration_without_identity
+            && self.state.mm_substate() == MmSubState::RegisteredInitiated
+        {
+            return None;
+        }
+        if self.serving_tai_in_tai_list() {
+            return Some(RegisteredIdentity::STmsi(s_tmsi));
+        }
+        // GUTI layout: see `paging_identity`
+        let guti = &self.stored_guti.as_ref()?.data;
+        let set_and_pointer = u16::from_be_bytes([s_tmsi[0], s_tmsi[1]]);
+        Some(RegisteredIdentity::Guami {
+            plmn: guti.get(1..4)?.try_into().ok()?,
+            amf_region_id: *guti.get(4)?,
+            amf_set_id: set_and_pointer >> 6,
+            amf_pointer: (set_and_pointer & 0x3F) as u8,
+        })
+    }
+
+    /// [`Self::registered_identity`] when it has changed since the last call,
+    /// otherwise `None`, like [`Self::take_paging_identity_update`].
+    pub fn take_registered_identity_update(&mut self) -> Option<Option<RegisteredIdentity>> {
+        let current = self.registered_identity();
+        if current == self.signalled_registered_identity {
+            return None;
+        }
+        self.signalled_registered_identity = current;
         Some(current)
     }
 
@@ -3048,6 +3098,7 @@ impl MmOrchestrator {
                 return self.send_invalid_mandatory_information_status();
             }
         };
+        self.registration_without_identity = false;
 
         self.timers.stop(TIMER_T3510, true);
         self.timers.stop(TIMER_T3346, true);
@@ -3654,6 +3705,7 @@ impl MmOrchestrator {
         };
         let cause = rej.mm_cause.value;
         warn!("Registration Reject: cause {:?} (#{})", cause, cause as u8);
+        self.registration_without_identity = false;
 
         self.timers.stop(TIMER_T3510, true);
         self.timers.stop(TIMER_T3516, true);
@@ -10160,6 +10212,57 @@ mod tests {
             MmSubState::RegisteredNormalService
         );
         orch
+    }
+
+    /// #871, TS 24.501 §5.3.1.1: the 5G-S-TMSI in the registration area, the GUAMI
+    /// outside of it, and nothing without a 5G-GUTI.
+    #[test]
+    fn the_identity_for_rrc_follows_the_registration_area_871() {
+        let mut orch = registered_idle_updated();
+        let s_tmsi = orch.paging_identity().expect("a 5G-GUTI");
+        orch.set_serving_tai(TAI_IN_LIST);
+        let in_area = Some(RegisteredIdentity::STmsi(s_tmsi));
+        assert_eq!(orch.take_registered_identity_update(), Some(in_area));
+        assert_eq!(orch.take_registered_identity_update(), None, "no change");
+
+        orch.set_serving_tai(TAI_NOT_IN_LIST);
+        let guti = orch.stored_guti().unwrap().data.clone();
+        assert_eq!(
+            orch.registered_identity(),
+            Some(RegisteredIdentity::Guami {
+                plmn: [guti[1], guti[2], guti[3]],
+                amf_region_id: guti[4],
+                amf_set_id: (u16::from(guti[5]) << 2) | u16::from(guti[6] >> 6),
+                amf_pointer: guti[6] & 0x3F,
+            })
+        );
+
+        orch.stored_guti = None;
+        assert_eq!(orch.registered_identity(), None);
+    }
+
+    /// #871, TS 24.501 §5.3.1.1 a): the registration that a CONFIGURATION UPDATE
+    /// COMMAND asked for with new slices only names no AMF. With a new 5G-GUTI it
+    /// does, and so does the next procedure.
+    #[test]
+    fn a_registration_for_new_slices_names_no_amf_871() {
+        use crate::nas::mm::config_update::{ConfigUpdateProcedure, ConfigurationUpdateCommand};
+        for (with_guti, named) in [(false, false), (true, true)] {
+            let mut orch = registered_idle_updated();
+            orch.set_serving_tai(TAI_IN_LIST);
+            let mut result =
+                ConfigUpdateProcedure::process_command(&ConfigurationUpdateCommand::default());
+            result.re_register = true;
+            result.new_allowed_nssai = Some(vec![1, 1]);
+            result.new_guti = orch.stored_guti().cloned().filter(|_| with_guti);
+            orch.apply_config_update(&result);
+            assert!(orch.registered_identity().is_some(), "not registering yet");
+
+            orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+            assert_eq!(orch.registered_identity().is_some(), named);
+            orch.registration_without_identity = false;
+            assert!(orch.registered_identity().is_some());
+        }
     }
 
     /// #372, TS 24.501 §5.5.1.3.2 a): a cell change inside the TAI list starts

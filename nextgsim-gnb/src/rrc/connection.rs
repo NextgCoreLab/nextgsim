@@ -24,7 +24,7 @@ use nextgsim_rrc::procedures::{
 
 use super::transaction::{RrcProcedure, TidVerification};
 use super::ue_context::{RrcUeContextManager, SuspendedIdentity};
-use crate::tasks::GutiMobileIdentity;
+use crate::tasks::RegisteredAmf;
 
 /// Result of processing an RRC Setup Request
 #[derive(Debug)]
@@ -48,8 +48,8 @@ pub struct RrcSetupCompleteResult {
     pub nas_pdu: OctetString,
     /// RRC establishment cause
     pub establishment_cause: i64,
-    /// 5G-S-TMSI if available
-    pub s_tmsi: Option<GutiMobileIdentity>,
+    /// The AMF that the UE is registered with, if it named one
+    pub registered_amf: Option<RegisteredAmf>,
 }
 
 /// Result of an RRC Release
@@ -404,7 +404,7 @@ impl RrcConnectionManager {
         ue_id: i32,
         transaction_id: u8,
         nas_pdu: OctetString,
-        s_tmsi_value: Option<GutiMobileIdentity>,
+        registered_amf: Option<RegisteredAmf>,
     ) -> Option<RrcSetupCompleteResult> {
         let ctx = ue_mgr.try_find_ue_mut(ue_id)?;
 
@@ -425,29 +425,23 @@ impl RrcConnectionManager {
             TidVerification::Match | TidVerification::NoOutstanding => {}
         }
 
-        // Handle 5G-S-TMSI if provided
-        if let Some(stmsi) = s_tmsi_value.clone() {
-            ctx.set_s_tmsi(stmsi);
-        }
-
         // Transition to Connected state
         ctx.on_setup_complete();
 
         let establishment_cause = ctx.establishment_cause;
-        let s_tmsi = ctx.s_tmsi.clone();
 
         debug!(
-            "RRC Setup Complete for UE[{}], nas_pdu_len={}, s_tmsi={:?}",
+            "RRC Setup Complete for UE[{}], nas_pdu_len={}, registered_amf={:?}",
             ue_id,
             nas_pdu.len(),
-            s_tmsi
+            registered_amf
         );
 
         Some(RrcSetupCompleteResult {
             ue_id,
             nas_pdu,
             establishment_cause,
-            s_tmsi,
+            registered_amf,
         })
     }
 
@@ -460,11 +454,15 @@ impl RrcConnectionManager {
     /// cell's own `reselection` block. `None` omits the IE, which leaves the UE on
     /// the broadcast priorities -- the pre-#50 behaviour, and the correct one when
     /// the cell has nothing dedicated to say.
+    ///
+    /// `wait_time` is the time in seconds (1..=16) for which the UE makes no new
+    /// attempt (T302, TS 38.331 §5.3.8.3).
     pub fn initiate_rrc_release(
         &mut self,
         ue_mgr: &mut RrcUeContextManager,
         ue_id: i32,
         cell_reselection_priorities: Option<CellReselectionPrioritiesParams>,
+        wait_time: Option<u8>,
     ) -> Option<RrcReleaseResult> {
         let ctx = ue_mgr.try_find_ue_mut(ue_id)?;
 
@@ -476,7 +474,8 @@ impl RrcConnectionManager {
         let transaction_id = self.next_tid();
 
         // Build RRC Release message
-        let rrc_release_pdu = self.build_rrc_release(transaction_id, cell_reselection_priorities);
+        let rrc_release_pdu =
+            self.build_rrc_release(transaction_id, cell_reselection_priorities, wait_time);
 
         // Transition to Releasing state
         ctx.on_release();
@@ -1045,6 +1044,7 @@ impl RrcConnectionManager {
         &self,
         transaction_id: u8,
         cell_reselection_priorities: Option<CellReselectionPrioritiesParams>,
+        wait_time: Option<u8>,
     ) -> OctetString {
         let params = RrcReleaseParams {
             rrc_transaction_id: transaction_id,
@@ -1052,7 +1052,7 @@ impl RrcConnectionManager {
             redirected_carrier_info: None,
             suspend_config: None,
             deprioritisation_req: None,
-            wait_time: None,
+            wait_time,
         };
 
         match encode_rrc_release(&params) {
@@ -1327,7 +1327,7 @@ mod tests {
 
         // Release with no dedicated priorities: the IE is absent, which leaves the
         // UE on the broadcast ones (issue #50).
-        let result = conn_mgr.initiate_rrc_release(&mut ue_mgr, 1, None);
+        let result = conn_mgr.initiate_rrc_release(&mut ue_mgr, 1, None, None);
         assert!(result.is_some());
         let result = result.unwrap();
         assert_eq!(result.ue_id, 1);
@@ -1425,7 +1425,7 @@ mod tests {
         // assertion above is about the suspension and not about every release.
         connected_keyed_ue(&mut conn_mgr, &mut ue_mgr, 2);
         let plain = conn_mgr
-            .initiate_rrc_release(&mut ue_mgr, 2, None)
+            .initiate_rrc_release(&mut ue_mgr, 2, None, None)
             .expect("release");
         assert_eq!(
             decode_rrc_release(plain.rrc_release_pdu.data())
@@ -1903,7 +1903,7 @@ mod tests {
         };
 
         let result = conn_mgr
-            .initiate_rrc_release(&mut ue_mgr, 1, Some(priorities))
+            .initiate_rrc_release(&mut ue_mgr, 1, Some(priorities), None)
             .expect("release emitted");
 
         let decoded = decode_rrc_release(result.rrc_release_pdu.data())
