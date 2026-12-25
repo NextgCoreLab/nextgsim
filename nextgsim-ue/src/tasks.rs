@@ -343,7 +343,7 @@ pub enum UeCliCommandType {
 /// An access category (TS 24.501 §4.5.2, table 4.5.2.2), which the NAS
 /// determines for an access attempt and gives the lower layers for the access
 /// barring check (§4.5.4, TS 38.331 §5.3.14, nextgsim#743).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AccessCategory(pub u8);
 
 impl AccessCategory {
@@ -370,6 +370,109 @@ impl AccessCategory {
 impl std::fmt::Display for AccessCategory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "access category {}", self.0)
+    }
+}
+
+/// A set of access categories: those that the RRC layer reports as barred, or as alleviated
+/// (TS 38.331 §5.3.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccessCategories(u64);
+
+impl AccessCategories {
+    /// No access category.
+    pub const NONE: Self = Self(0);
+    /// Every access category.
+    pub const ALL: Self = Self(u64::MAX);
+    /// Every access category except '0' and '2', which T302 bars.
+    pub const BARRED_BY_T302: Self = Self(!0b101);
+    /// Every access category except '0': T302 runs, and T390 for category '2'.
+    pub const ALL_BUT_MT: Self = Self(!0b1);
+
+    /// The set of one access category (0 to 63).
+    pub fn only(category: AccessCategory) -> Self {
+        Self(1u64.checked_shl(u32::from(category.0)).unwrap_or(0))
+    }
+
+    /// Whether `category` is in the set.
+    pub fn contains(self, category: AccessCategory) -> bool {
+        self.intersects(Self::only(category))
+    }
+
+    /// Whether the set has no access category.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether an access category is in both sets.
+    pub fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// The access categories in both sets.
+    pub fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// The access categories in at least one of the sets.
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The access categories of this set that are not in `other`.
+    pub fn minus(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+impl std::fmt::Display for AccessCategories {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |f: &mut std::fmt::Formatter<'_>, bits: u64| {
+            for (i, n) in (0..64).filter(|n| bits & (1 << n) != 0).enumerate() {
+                write!(f, "{}{n}", if i == 0 { "" } else { ", " })?;
+            }
+            Ok(())
+        };
+        match self.0 {
+            0 => write!(f, "no access category"),
+            u64::MAX => write!(f, "all access categories"),
+            bits if bits.count_ones() > 32 => {
+                write!(f, "all access categories except ")?;
+                list(f, !bits)
+            }
+            bits => {
+                write!(f, "access category ")?;
+                list(f, bits)
+            }
+        }
+    }
+}
+
+/// The access identities of an access attempt (TS 24.501 §4.5.2, table 4.5.2.1), which the NAS
+/// determines. Empty is access identity 0: none of the others applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccessIdentities(u16);
+
+impl AccessIdentities {
+    /// Whether `identity` applies.
+    pub fn contains(self, identity: u8) -> bool {
+        self.0 & 1u16.checked_shl(u32::from(identity)).unwrap_or(0) != 0
+    }
+
+    /// Whether only access identity 0 applies.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl FromIterator<u8> for AccessIdentities {
+    /// The set of the given access identities (1 to 15).
+    fn from_iter<I: IntoIterator<Item = u8>>(identities: I) -> Self {
+        Self(
+            identities
+                .into_iter()
+                .filter(|identity| (1..=15).contains(identity))
+                .fold(0, |bits, identity| bits | 1 << identity),
+        )
     }
 }
 
@@ -407,24 +510,34 @@ pub enum NasMessage {
     RrcEstablishmentFailure,
     /// The resumption of the RRC connection the NAS asked for failed and the UE
     /// stays in RRC_INACTIVE (from RRC, TS 38.331 §5.3.15.2: an RRCReject, or a
-    /// resume refused while T302 runs). `access_barred`: the lower layers indicate
-    /// that access barring is applicable for all access categories except '0'
-    /// and '2', so the NAS stays in 5GMM-CONNECTED mode with RRC inactive
-    /// indication (TS 24.501 §5.3.1.4 a), nextgsim#738).
+    /// resume the access barring check refused, §5.3.14.2). While access is
+    /// barred the NAS stays in 5GMM-CONNECTED mode with RRC inactive indication
+    /// (TS 24.501 §5.3.1.4 a), nextgsim#738).
     RrcResumeFailure {
-        /// Access barring is applicable for all access categories except '0'
-        /// and '2'.
-        access_barred: bool,
+        /// The access categories for which access barring is applicable; none
+        /// when the resume failed for another reason.
+        barred: AccessCategories,
+        /// The access category of the resume that failed.
+        attempt: AccessCategory,
     },
-    /// The barring RRC indicated to the NAS is alleviated: T302 expired or was
-    /// stopped (from RRC, TS 38.331 §5.3.14.4, nextgsim#738).
-    AccessBarringAlleviated,
-    /// An access attempt from RRC_IDLE is barred, and access barring is
-    /// applicable for all access categories except '0' and '2' (from RRC,
-    /// nextgsim#743, #744): T302 is running (TS 38.331 §5.3.14.2), or an
-    /// RRCReject answered the RRCSetupRequest (§5.3.15.2). The NAS message that
-    /// asked for the connection was not sent.
-    AccessBarred,
+    /// The barring RRC indicated to the NAS is alleviated for these access
+    /// categories: T302 or T390 expired or was stopped (from RRC, TS 38.331
+    /// §5.3.14.4, nextgsim#738).
+    AccessBarringAlleviated {
+        /// The access categories that are no longer barred.
+        categories: AccessCategories,
+    },
+    /// An access attempt from RRC_IDLE is barred (from RRC, nextgsim#743, #744):
+    /// T302 or T390 is running or the check with the barring in SIB1 failed (TS
+    /// 38.331 §5.3.14.2), or an RRCReject answered the RRCSetupRequest
+    /// (§5.3.15.2). The NAS message that asked for the connection was not sent.
+    AccessBarred {
+        /// The access categories for which access barring is applicable.
+        barred: AccessCategories,
+        /// The access category of the attempt. An RRCReject also answers one
+        /// that is not barred.
+        attempt: AccessCategory,
+    },
     /// Radio link failure (from RRC)
     RadioLinkFailure,
     /// The user-plane resources of one PDU session were established or released
@@ -742,12 +855,11 @@ pub enum RrcMessage {
         /// The identity that RRC sends in a new connection establishment
         identity: Option<RegisteredIdentity>,
     },
-    /// Perform UAC (from NAS)
-    PerformUac {
-        /// UAC access category
-        access_category: i32,
-        /// UAC access identities
-        access_identities: u32,
+    /// The access identities that apply to the access attempts from now on (from
+    /// NAS, TS 24.501 §4.5.2), for the access barring check (TS 38.331 §5.3.14.5)
+    AccessIdentities {
+        /// Empty for access identity 0
+        identities: AccessIdentities,
     },
     /// Downlink RRC delivery (from RLS)
     DownlinkRrcDelivery {

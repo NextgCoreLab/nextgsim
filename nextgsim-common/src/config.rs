@@ -636,6 +636,10 @@ pub struct GnbConfig {
     /// them rather than assume them, not that they should change.
     #[serde(default, rename = "reselection", alias = "reselection_config")]
     pub reselection: CellReselectionBroadcastConfig,
+    /// Access barring that this cell broadcasts in SIB1 for the unified access control of
+    /// the UEs (TS 38.331 §5.3.14, `uac-BarringInfo`). Absent (the default): no access is barred.
+    #[serde(default)]
+    pub uac_barring: Option<UacBarringConfig>,
     /// MBS (Multicast/Broadcast) support enabled (Rel-17, TS 23.247)
     #[serde(default)]
     pub mbs_enabled: bool,
@@ -1094,6 +1098,7 @@ impl Default for GnbConfig {
             gtpu_echo_max_misses: default_gtpu_echo_max_misses(),
             inactivity_timer_secs: None,
             gtpu_restart_counter_path: None,
+            uac_barring: None,
             paging_default_cycle_frames: default_paging_cycle_frames(),
             rlc_am_psis: Vec::new(),
             si_broadcast_period_ms: default_si_broadcast_period_ms(),
@@ -2408,6 +2413,61 @@ pub struct CellReselectionBroadcastConfig {
     pub inter_freq_carriers: Vec<InterFreqCarrierConfig>,
 }
 
+/// The access barring of a cell (TS 38.331 §6.3.2 `uac-BarringInfo`), in the values of the
+/// specification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UacBarringConfig {
+    /// `uac-BarringInfoSetList`, 1 to 8 entries. The entries of the other lists name one by its
+    /// place, from 1.
+    pub info_sets: Vec<UacBarringInfoSetConfig>,
+    /// `uac-BarringForCommon`: the barred access categories, for each PLMN without an entry of
+    /// its own.
+    #[serde(default)]
+    pub common: Vec<UacCategoryBarringConfig>,
+    /// `uac-BarringPerPLMN-List`: an entry replaces `common` for its PLMN.
+    #[serde(default)]
+    pub per_plmn: Vec<UacPlmnBarringConfig>,
+}
+
+/// One `UAC-BarringInfoSet` (TS 38.331 §6.3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UacBarringInfoSetConfig {
+    /// `uac-BarringFactor`: how many percent of the access attempts are allowed. One of 0, 5,
+    /// 10, 15, 20, 25, 30, 40, 50, 60, 70, 75, 80, 85, 90 and 95.
+    pub factor_percent: u8,
+    /// `uac-BarringTime` in seconds: 4, 8, 16, 32, 64, 128, 256 or 512. T390 of a barred UE is
+    /// 0.7 to 1.3 times this.
+    pub time_s: u16,
+    /// The access identities (1, 2, 11 to 15) that this set bars like identity 0
+    /// (`uac-BarringForAccessIdentity`). Those not listed are always allowed.
+    #[serde(default)]
+    pub checked_identities: Vec<u8>,
+}
+
+/// One `UAC-BarringPerCat` (TS 38.331 §6.3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UacCategoryBarringConfig {
+    /// Access category (1 to 63, TS 24.501 table 4.5.2.2), such as 3 for signalling and 7 for
+    /// data
+    pub access_category: u8,
+    /// Which of the `info_sets` applies, from 1
+    pub info_set: u8,
+}
+
+/// One `UAC-BarringPerPLMN` (TS 38.331 §6.3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UacPlmnBarringConfig {
+    /// `plmn-IdentityIndex`: the place of the PLMN in SIB1, from 1. This gNB broadcasts one.
+    pub plmn_index: u8,
+    /// The barred access categories of the PLMN; empty bars nothing in it.
+    #[serde(default)]
+    pub categories: Vec<UacCategoryBarringConfig>,
+}
+
 impl Default for CellReselectionBroadcastConfig {
     fn default() -> Self {
         Self {
@@ -3451,6 +3511,13 @@ pub struct UeConfig {
     /// bar (§5.3.5). Default `false`.
     #[serde(default)]
     pub high_priority_access: bool,
+    /// The access identities that the USIM configures (TS 24.501 §4.5.2, table 4.5.2.1): 1
+    /// (multimedia priority service), 2 (mission critical service) and 11 to 15 (access
+    /// classes). They count in the PLMNs where the table makes them valid: 11 and 15 in the
+    /// home PLMN, the others in each PLMN of the home country. Empty (the default) is access
+    /// identity 0. A UE with a valid one is also configured for high priority access.
+    #[serde(default)]
+    pub access_identities: Vec<u8>,
     /// Require a decoded broadcast SIB1 before a cell is selectable.
     ///
     /// With `as_security_enabled` the UE always waits for it, whatever is set here:
@@ -4056,6 +4123,7 @@ impl Default for UeConfig {
             eutra_b1_threshold_dbm: default_eutra_b1_threshold_dbm(),
             conditional_handover: false,
             high_priority_access: false,
+            access_identities: Vec::new(),
             paging_default_cycle_frames: default_paging_cycle_frames(),
             lpp_arfcn_eutra: 0,
             rlc_am_psis: Vec::new(),
@@ -5119,6 +5187,7 @@ configured_nssai:
             eutra_b1_threshold_dbm: default_eutra_b1_threshold_dbm(),
             conditional_handover: false,
             high_priority_access: false,
+            access_identities: Vec::new(),
             rlc_am_psis: Vec::new(),
             state_file: None,
             pqc_config: PqcConfig::default(),
@@ -5416,6 +5485,7 @@ configured_nssai:
             eutra_b1_threshold_dbm: default_eutra_b1_threshold_dbm(),
             conditional_handover: false,
             high_priority_access: false,
+            access_identities: Vec::new(),
             rlc_am_psis: Vec::new(),
             state_file: None,
             pqc_config: PqcConfig::new(
