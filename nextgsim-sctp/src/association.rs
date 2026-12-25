@@ -199,6 +199,8 @@ pub struct SctpAssociation {
     /// Messages taken out of `association` before a packet that may end it: sctp-proto drops
     /// what was not read at the end.
     received: VecDeque<ReceivedMessage>,
+    /// The octets in `received`.
+    received_octets: usize,
 }
 
 impl SctpAssociation {
@@ -272,6 +274,7 @@ impl SctpAssociation {
             send_failing: false,
             lost: None,
             received: VecDeque::new(),
+            received_octets: 0,
         };
 
         // Perform handshake
@@ -361,9 +364,7 @@ impl SctpAssociation {
 
             let data = Bytes::copy_from_slice(&self.recv_buf[..len]);
             if may_end_association(&data) {
-                while let Some(message) = self.next_from_streams() {
-                    self.received.push_back(message);
-                }
+                self.save_messages();
             }
             let received = self.endpoint.handle(Instant::now(), from, None, None, data);
             match received {
@@ -375,6 +376,19 @@ impl SctpAssociation {
             }
         }
         Ok(())
+    }
+
+    /// Take the messages out of the streams, up to one receive buffer. Whether the packet that
+    /// asks for it is valid is not known yet, and each message taken opens the receive window:
+    /// without the limit, forged packets would let the peer send without end.
+    fn save_messages(&mut self) {
+        while self.received_octets < self.config.max_receive_buffer_size as usize {
+            let Some(message) = self.next_from_streams() else {
+                break;
+            };
+            self.received_octets += message.data.len();
+            self.received.push_back(message);
+        }
     }
 
     /// Run the timers that are due, take up the events of the association and collect the
@@ -550,7 +564,10 @@ impl SctpAssociation {
     /// has no more. What arrived before the end of the association can still be read after it.
     pub fn try_recv(&mut self) -> Result<Option<ReceivedMessage>> {
         let message = match self.received.pop_front() {
-            Some(message) => Some(message),
+            Some(message) => {
+                self.received_octets -= message.data.len();
+                Some(message)
+            }
             None => self.next_from_streams(),
         };
         if let (Some(message), Some(tx)) = (&message, &self.event_tx) {
@@ -1222,6 +1239,66 @@ mod tests {
         // What is left is the wait for the next HEARTBEAT.
         assert!(timeout(soon, assoc.ready()).await.is_err(), "none is left");
         assert!(assoc.is_established());
+    }
+
+    /// Packets with an ABORT under a wrong tag change nothing: the association stays, no message
+    /// is lost, and no more than about one receive buffer is kept beside the receive window.
+    #[tokio::test]
+    async fn forged_aborts_do_not_open_the_receive_window_for_good() {
+        const BUFFER: u32 = 16 * 1024;
+        const SIZE: usize = 1000;
+        const MESSAGES: usize = 100;
+        let mut server =
+            crate::SctpServer::bind("127.0.0.1:0".parse().unwrap(), Default::default())
+                .await
+                .expect("bind");
+        let peer = server.local_addr();
+        let from_peer = server.socket();
+        let _peer = tokio::spawn(async move {
+            while server.num_associations() == 0 {
+                let _ = server.recv(Duration::from_millis(5)).await;
+            }
+            for n in 0..MESSAGES {
+                let message = [n as u8; SIZE];
+                server.send(1, 0, &message).await.expect("send");
+            }
+            loop {
+                let _ = server.recv(Duration::from_millis(5)).await;
+            }
+        });
+        let config = SctpConfig {
+            max_receive_buffer_size: BUFFER,
+            ..SctpConfig::default()
+        };
+        let mut assoc = SctpAssociation::connect(peer, config)
+            .await
+            .expect("connect");
+        let to = SocketAddr::new("127.0.0.1".parse().unwrap(), assoc.local_addr().port());
+        // Ports, a wrong tag, no checksum, and an ABORT chunk.
+        let mut forged = [0u8; 16];
+        forged[12..].copy_from_slice(&[6, 0, 0, 4]);
+
+        let limit = BUFFER as usize + SIZE;
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            from_peer.send_to(&forged, to).await.expect("send");
+            assoc.poll().await.expect("poll");
+            assert!(assoc.received_octets <= limit, "{}", assoc.received_octets);
+        }
+        assert!(assoc.is_established());
+        assert!(assoc.received_octets >= BUFFER as usize, "the limit is met");
+
+        let mut read = 0;
+        timeout(Duration::from_secs(30), async {
+            while read < MESSAGES {
+                let message = assoc.recv().await.expect("recv").expect("open");
+                assert_eq!(message.data[..], [read as u8; SIZE]);
+                read += 1;
+            }
+        })
+        .await
+        .expect("every message");
+        assert_eq!(assoc.received_octets, 0);
     }
 
     /// A packet the socket does not take is a lost packet once the association is up. A

@@ -35,6 +35,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use libc::{c_int, c_void, size_t, sockaddr, socklen_t};
@@ -388,6 +389,9 @@ pub struct KernelSctpAssociation {
     /// Set once `connect` returns, which it does only after the 4-way handshake
     /// completed, so this is true after `connect`.
     established: bool,
+    /// The peer sends nothing more, seen by [`Self::ready`]: the socket is shut down for reading.
+    /// What arrived before is still in it.
+    read_closed: AtomicBool,
     /// Maximum receive buffer size from config (per-recv allocation cap).
     max_recv: usize,
     /// The pieces of a partially delivered message received so far, with
@@ -591,6 +595,7 @@ impl KernelSctpAssociation {
             local_addr,
             remote_addr: remote,
             established: true,
+            read_closed: AtomicBool::new(false),
             max_recv: config.max_receive_buffer_size as usize,
             partial: None,
             ppid_check: PpidCheck::new(expected_ppid),
@@ -696,14 +701,24 @@ impl KernelSctpAssociation {
 
     /// Wait until the socket may have something for [`Self::try_recv`], or the association has
     /// ended. Call `try_recv` until it returns `Ok(None)` before waiting again: the wait is for
-    /// what arrives after that.
+    /// what arrives after that. Once [`Self::is_closed`] says so, the wait returns at once.
     pub async fn ready(&self) {
-        if !self.established {
+        if self.is_closed() {
             return;
         }
         if let Ok(mut guard) = self.async_fd.readable().await {
+            // `clear_ready` keeps this state, so every later wait would return at once.
+            if guard.ready().is_read_closed() {
+                self.read_closed.store(true, Ordering::Relaxed);
+            }
             guard.clear_ready();
         }
+    }
+
+    /// Whether the association has ended or the peer has shut it down. [`Self::try_recv`] still
+    /// returns what arrived before, and then the end.
+    pub fn is_closed(&self) -> bool {
+        !self.established || self.read_closed.load(Ordering::Relaxed)
     }
 
     /// Non-blocking receive:
@@ -1308,6 +1323,48 @@ mod tests {
         assert_eq!(&next.data[..], b"after", "message boundaries are kept");
         assert_eq!(client.unexpected_ppid_count(), 0);
 
+        server.join().expect("server thread");
+    }
+
+    /// The peer sends messages and hangs up while nobody reads. `ready` sees the end, and
+    /// `try_recv` returns every message before it. Skips, saying so, on a host without kernel
+    /// SCTP.
+    #[tokio::test]
+    async fn a_peer_shutdown_is_seen_before_the_messages_are_read() {
+        let Some((addr, server)) = kernel_server(|conn| {
+            for n in 0..5u8 {
+                server_send(&conn, &[n; 4], NGAP_PPID);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(conn);
+        }) else {
+            return;
+        };
+        let any: std::net::SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        let mut client =
+            super::KernelSctpAssociation::connect(any, addr, &SctpConfig::default(), NGAP_PPID)
+                .await
+                .expect("connect");
+        assert!(!client.is_closed());
+        let mut waits = 0;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !client.is_closed() {
+                client.ready().await;
+                waits += 1;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the end is seen");
+        assert!(waits < 20, "{waits} waits for five messages and the end");
+        for n in 0..5u8 {
+            let message = client.try_recv().expect("open").expect("a message");
+            assert_eq!(message.data[..], [n; 4]);
+        }
+        assert!(matches!(
+            client.try_recv(),
+            Err(crate::SctpError::AssociationClosed)
+        ));
         server.join().expect("server thread");
     }
 

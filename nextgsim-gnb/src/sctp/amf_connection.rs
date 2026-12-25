@@ -91,14 +91,13 @@ impl AssociationKind {
         }
     }
 
-    /// Whether the userspace association has ended: lost after
-    /// Association.Max.Retrans, or ABORTed by the peer (#338). Kernel SCTP
-    /// reports it through `try_recv` instead.
+    /// Whether the association has ended: lost after Association.Max.Retrans, or shut down or
+    /// ABORTed by the peer (#338). Kernel SCTP can also report it first through `try_recv`.
     fn is_closed(&self) -> bool {
         match self {
             Self::Single(a) => a.is_closed(),
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
-            Self::Kernel(_) => false,
+            Self::Kernel(a) => a.is_closed(),
         }
     }
 
@@ -348,7 +347,7 @@ impl AmfConnection {
     }
 
     /// Whether the association has ended. [`Self::next_event`] still returns what arrived before
-    /// the end. The kernel reports the end through `next_event` alone.
+    /// the end.
     pub fn has_ended(&self) -> bool {
         self.association
             .as_ref()
@@ -584,5 +583,69 @@ mod tests {
         );
         assert_ne!(AmfConnectionState::Connected, AmfConnectionState::Closing);
         assert_ne!(AmfConnectionState::Closing, AmfConnectionState::Closed);
+    }
+
+    /// Kernel transport: the AMF sends messages and hangs up while nobody reads. The end is seen
+    /// first, and `next_event` returns every message before it. Skips, saying so, on a host
+    /// without kernel SCTP.
+    #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+    #[tokio::test]
+    async fn a_kernel_association_that_ended_still_has_its_messages() {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        const IPPROTO_SCTP: i32 = 132;
+        let listener = match Socket::new(
+            Domain::IPV4,
+            Type::STREAM,
+            Some(Protocol::from(IPPROTO_SCTP)),
+        ) {
+            Ok(socket) => socket,
+            Err(e) => {
+                eprintln!("skipping: no kernel SCTP on this host ({e})");
+                return;
+            }
+        };
+        let any: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        listener.bind(&SockAddr::from(any)).expect("bind");
+        listener.listen(1).expect("listen");
+        let amf = listener.local_addr().expect("address").as_socket();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().expect("accept");
+            for n in 0..5u8 {
+                conn.send(&[n; 4]).expect("send");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let config = AmfConnectionConfig {
+            local_address: any,
+            remote_address: amf.expect("inet"),
+            sctp_config: SctpConfig {
+                backend: SctpBackend::Kernel,
+                ..SctpConfig::default()
+            },
+            ..AmfConnectionConfig::default()
+        };
+        let mut conn = AmfConnection::new(1, config.clone());
+        conn.connect(&config).await.expect("connect");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !conn.has_ended() {
+                conn.ready().await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the end is seen");
+        for n in 0..5u8 {
+            match conn.next_event().expect("event") {
+                Some(AmfConnectionEvent::MessageReceived { data, .. }) => {
+                    assert_eq!(data.data(), [n; 4]);
+                }
+                other => panic!("message {n}, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            conn.next_event(),
+            Ok(Some(AmfConnectionEvent::AssociationDown { client_id: 1 }))
+        ));
+        server.join().expect("server thread");
     }
 }
