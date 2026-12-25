@@ -292,6 +292,68 @@ async fn collect_at_gnb_where(
     out
 }
 
+/// Sends a marker each way and returns when both have arrived.
+///
+/// Both ends are read at the same time: the RLS tasks drop user data for a queue
+/// that is full (#868), so an end that nobody reads loses the marker behind the
+/// SDUs still on their way. A marker that is lost all the same is sent again.
+async fn exchange_markers(h: &mut Harness, ue_id: i32) {
+    const MARKER: [u8; 5] = [0x55; 5];
+    const REPEAT: Duration = Duration::from_secs(2);
+    let (mut at_ue, mut at_gnb) = (false, false);
+    tokio::time::timeout(DELIVERY_TIMEOUT, async {
+        while !(at_ue && at_gnb) {
+            if !at_ue {
+                h.gnb_rls_tx
+                    .send(GnbRlsMessage::DownlinkData {
+                        ue_id,
+                        psi: PSI,
+                        drb_id: DRB_ID,
+                        pdu: dl_sdu(&MARKER),
+                    })
+                    .await
+                    .expect("gNB RLS task alive");
+            }
+            if !at_gnb {
+                h.ue_rls_tx
+                    .send(UeRlsMessage::DataPduDelivery {
+                        psi: PSI,
+                        pdu: OctetString::from_slice(&MARKER),
+                    })
+                    .await
+                    .expect("UE RLS task alive");
+            }
+            let repeat = tokio::time::sleep(REPEAT);
+            tokio::pin!(repeat);
+            while !(at_ue && at_gnb) {
+                tokio::select! {
+                    msg = h.ue_nas_rx.recv() => {
+                        let msg = msg.expect("UE NAS channel open");
+                        if let UeTaskMessage::Message(NasMessage::UplinkDataDelivery {
+                            data, ..
+                        }) = msg
+                        {
+                            at_ue |= data.data() == MARKER;
+                        }
+                    }
+                    msg = h.gnb_gtp_rx.recv() => {
+                        let msg = msg.expect("gNB GTP channel open");
+                        if let GnbTaskMessage::Message(GtpMessage::DataPduDelivery {
+                            pdu, ..
+                        }) = msg
+                        {
+                            at_gnb |= pdu.data() == MARKER;
+                        }
+                    }
+                    () = &mut repeat => break,
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("a marker is missing: at the UE {at_ue}, at the gNB {at_gnb}"));
+}
+
 /// Collects `count` uplink SDUs the gNB handed up to GTP.
 async fn collect_at_gnb(
     rx: &mut mpsc::Receiver<GnbTaskMessage<GtpMessage>>,
@@ -475,25 +537,7 @@ async fn drb_traffic_survives_a_new_rrc_connection_after_2048_pdus() {
     // RX entity delivers in COUNT order, so once both markers are up nothing
     // from the first phase is still held (a lost PDU before a marker holds it
     // only until t-Reordering expires).
-    const MARKER: [u8; 5] = [0x55; 5];
-    h.gnb_rls_tx
-        .send(GnbRlsMessage::DownlinkData {
-            ue_id,
-            psi: PSI,
-            drb_id: DRB_ID,
-            pdu: dl_sdu(&MARKER),
-        })
-        .await
-        .expect("gNB RLS task alive");
-    h.ue_rls_tx
-        .send(UeRlsMessage::DataPduDelivery {
-            psi: PSI,
-            pdu: OctetString::from_slice(&MARKER),
-        })
-        .await
-        .expect("UE RLS task alive");
-    collect_at_ue_where(&mut h.ue_nas_rx, 1, |sdu| sdu == MARKER).await;
-    collect_at_gnb_where(&mut h.gnb_gtp_rx, 1, |sdu| sdu == MARKER).await;
+    exchange_markers(&mut h, ue_id).await;
     drain_all(&mut h);
 
     // The new connection: the gNB's entities go (a restart, or AN release then
