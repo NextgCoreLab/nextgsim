@@ -74,6 +74,31 @@ pub const TEST_GTP_PORT_BASE: u16 = 2152;
 /// CLI port base for tests
 pub const TEST_CLI_PORT_BASE: u16 = 4997;
 
+/// Lets `ue` hear cell `cell` at `dbm`, with the MIB and SIB1 that a gNB with `gnb`
+/// broadcasts. With AS security on, which is the default, a UE uses no cell before
+/// its SIB1 (nextgsim #972).
+pub async fn hear_cell(
+    ue: &mut nextgsim_ue::RrcTask,
+    cell: i32,
+    dbm: i32,
+    gnb: nextgsim_common::config::GnbConfig,
+) {
+    use nextgsim_gnb::tasks::{GnbTaskBase, RlsMessage, TaskMessage};
+    let (base, _app, _ngap, _rrc, _gtp, mut rls, _sctp) = GnbTaskBase::new(gnb, 32);
+    let mut gnb = nextgsim_gnb::RrcTask::new(base);
+    gnb.handle_radio_power_on();
+    gnb.broadcast_system_information(true).await;
+    ue.handle_signal_changed(cell, dbm).await;
+    while let Ok(msg) = rls.try_recv() {
+        if let TaskMessage::Message(RlsMessage::BroadcastRrc {
+            rrc_channel, data, ..
+        }) = msg
+        {
+            ue.handle_downlink_rrc(cell, rrc_channel, data).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

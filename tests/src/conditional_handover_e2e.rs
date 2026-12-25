@@ -33,6 +33,7 @@
 //! `the_gnbs_configured_margin_governs_the_ues_a3_reporting` below asserts the
 //! AGREEMENT rather than documenting the gap.
 
+use integration_tests::test_utils::hear_cell;
 use nextgsim_common::config::{GnbConfig, IntraFreqNeighbourConfig, UeConfig};
 use nextgsim_common::{OctetString, Plmn};
 use nextgsim_gnb::tasks::{
@@ -126,13 +127,22 @@ fn next_gnb_downlink_rrc(
     None
 }
 
+/// The UE hears `cell`, which broadcasts its cell id as its NR cell identity.
+async fn hear(h: &mut Harness, cell: i32, dbm: i32) {
+    let config = GnbConfig {
+        nci: u64::try_from(cell).expect("positive"),
+        ..gnb_config()
+    };
+    hear_cell(&mut h.ue, cell, dbm, config).await;
+}
+
 /// Camp, establish, and arm the UE with the gNB's CHO candidates. Returns with the UE
 /// holding one candidate for [`CANDIDATE_CELL`].
 async fn arm_conditional_handover(h: &mut Harness) {
     h.gnb.handle_radio_power_on();
 
     // The UE camps on the serving cell through the real detection + selection path.
-    h.ue.handle_signal_changed(SERVING_CELL, -90).await;
+    hear(h, SERVING_CELL, -90).await;
     h.ue.perform_cycle().await;
 
     h.ue.handle_uplink_nas_delivery(1, OctetString::from_slice(&[0x7E, 0x00, 0x41]))
@@ -187,7 +197,7 @@ async fn a_candidate_that_becomes_better_is_executed_by_the_ue_alone() {
 
     // 20 dB better than the serving cell's -90: past the gNB's configured A3 offset
     // (3 dB) plus hysteresis (1 dB) by a margin no rounding could close.
-    h.ue.handle_signal_changed(CANDIDATE_CELL, -70).await;
+    hear(&mut h, CANDIDATE_CELL, -70).await;
     h.ue.perform_cycle().await;
 
     assert_eq!(
@@ -274,7 +284,7 @@ async fn the_gnbs_configured_margin_governs_the_ues_a3_reporting() {
 
     // And the CHO execution margin is the same one: the candidate still executes only
     // once it beats the serving cell by more than 9 dB + 3.5 dB hysteresis.
-    h.ue.handle_signal_changed(CANDIDATE_CELL, -80).await; // 10 dB better: inside 12.5
+    hear(&mut h, CANDIDATE_CELL, -80).await; // 10 dB better: inside 12.5
     h.ue.perform_cycle().await;
     assert_eq!(
         h.ue.serving_cell_id(),
@@ -284,7 +294,7 @@ async fn the_gnbs_configured_margin_governs_the_ues_a3_reporting() {
          configured one and not the 3 dB default"
     );
 
-    h.ue.handle_signal_changed(CANDIDATE_CELL, -70).await; // 20 dB better: past 12.5
+    hear(&mut h, CANDIDATE_CELL, -70).await; // 20 dB better: past 12.5
     h.ue.perform_cycle().await;
     assert_eq!(
         h.ue.serving_cell_id(),
@@ -302,7 +312,7 @@ async fn a_candidate_that_stays_worse_is_left_armed() {
     arm_conditional_handover(&mut h).await;
 
     // Worse than the serving cell's -90.
-    h.ue.handle_signal_changed(CANDIDATE_CELL, -100).await;
+    hear(&mut h, CANDIDATE_CELL, -100).await;
     h.ue.perform_cycle().await;
 
     assert_eq!(

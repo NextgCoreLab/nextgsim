@@ -411,7 +411,8 @@ pub struct GnbConfig {
     /// TS 38.331 §5.2.1 default cadence (MIB 80 ms, SIB1 160 ms).
     ///
     /// **0 disables the broadcast**, which is the pre-#21 behaviour: no BCCH
-    /// traffic at all and UEs discovering cells from RLS heartbeats only.
+    /// traffic at all and UEs discovering cells from RLS heartbeats only. A UE
+    /// with AS security on does not use such a cell (#972).
     #[serde(default = "default_si_broadcast_period_ms")]
     pub si_broadcast_period_ms: u64,
     /// Accept a raw NAS PDU on UL-DCCH from a UE that never sent an
@@ -2301,6 +2302,11 @@ pub const AS_SECURITY_OFF_WARNING: &str = "AS security is OFF (as_security_enabl
      RRC messages go without integrity protection and ciphering, against TS 33.501 §5.3.3. \
      Use this for debugging only, with the same setting on the gNB and the UE";
 
+/// What the gNB logs at start when it has AS security on and broadcasts no SIB1.
+pub const NO_SIB1_WITH_AS_SECURITY_WARNING: &str = "This gNB broadcasts no SIB1 \
+     (si_broadcast_period_ms: 0): a UE with as_security_enabled does not use the cell, because \
+     its keys and MACs are computed over the cell identity in SIB1";
+
 fn default_true() -> bool {
     true
 }
@@ -3435,6 +3441,9 @@ pub struct UeConfig {
     #[serde(default)]
     pub high_priority_access: bool,
     /// Require a decoded broadcast SIB1 before a cell is selectable.
+    ///
+    /// With `as_security_enabled` the UE always waits for it, whatever is set here:
+    /// keys and MACs are computed over the cell identity in SIB1 (#972).
     ///
     /// `false` (the default) keeps the pre-#21 behaviour: on detecting a cell the
     /// UE fabricates its system information from its own configuration (the

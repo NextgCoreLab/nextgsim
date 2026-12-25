@@ -212,7 +212,9 @@ redcap: false
 # UPDATE COMMAND by hand.
 racs_store_assigned_id: true
 
-# Require a decoded broadcast SIB1 before a cell is selectable.
+# Require a decoded broadcast SIB1 before a cell is selectable. With
+# as_security_enabled: true the UE always does, because its keys and MACs are
+# computed over the cell identity in SIB1.
 # false (default): on detecting a cell the UE fabricates its system information
 # from its own configuration (the PLMN it wants, TAC 1, the cell id as the NCI),
 # so heartbeat-only discovery still works -- convenient, but the UE cannot fail
