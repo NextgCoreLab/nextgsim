@@ -100,12 +100,13 @@ use nextgsim_nas::security::{
 use nextgsim_ngap::procedures::initial_ue_message::decode_initial_ue_message;
 use nextgsim_ngap::procedures::nas_transport::decode_uplink_nas_transport;
 use nextgsim_rls::RrcChannel;
+use nextgsim_rrc::procedures::information_transfer::decode_dl_information_transfer;
 use nextgsim_rrc::procedures::rrc_release::{
     decode_rrc_release, encode_rrc_release, RrcReleaseParams,
 };
 use nextgsim_rrc::procedures::rrc_resume::{
     decode_rrc_resume, decode_rrc_resume_complete, decode_rrc_resume_request1,
-    encode_rrc_resume_request1, RrcResumeRequest1Params,
+    encode_rrc_resume_request1, ResumeCauseValue, RrcResumeRequest1Params,
 };
 use nextgsim_rrc::procedures::rrc_setup::{
     decode_rrc_setup, decode_rrc_setup_complete, decode_rrc_setup_request,
@@ -1010,6 +1011,73 @@ async fn a_resume_after_the_release_becomes_a_new_connection() {
     .await
     .expect("an INITIAL UE MESSAGE");
     assert_eq!(initial.nas_pdu, nas);
+
+    for handle in ue.handles {
+        handle.abort();
+    }
+}
+
+/// #929: downlink NAS for a UE in RRC_INACTIVE. The gNB pages it by its I-RNTI, the UE hears
+/// the page in its own paging occasion and resumes for mobile-terminated access, and the NAS
+/// PDU reaches it. The AMF sees none of this.
+#[tokio::test]
+async fn downlink_nas_pages_a_suspended_ue_and_reaches_it() {
+    let mut ue = register_and_key_a_ue().await;
+    let i_rnti = suspend_to_inactive(&mut ue).await;
+    // The gNB does not know this identity, which gives the UE its paging frame.
+    ue.ue_rrc
+        .set_paging_identity(Some([0x00, 0x41, 0x12, 0x34, 0x56, 0x78]));
+    let nas = vec![0x7E, 0x00, 0x54, 0x99];
+    ue.gnb_rrc_tx
+        .send(GnbRrcMessage::NasDelivery {
+            ue_id: UE_ID,
+            pdu: OctetString::from_slice(&nas),
+        })
+        .await
+        .expect("the gNB RRC task accepts NAS");
+
+    let request = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let page = await_gnb_broadcast_rrc(
+                &mut ue.gnb_rls_rx,
+                Duration::from_secs(5),
+                RrcChannel::Pcch,
+            )
+            .await
+            .expect("a page");
+            ue.ue_rrc
+                .handle_downlink_rrc(CELL_ID, RrcChannel::Pcch, page)
+                .await;
+            while let Ok(nextgsim_ue::TaskMessage::Message(msg)) = ue.ue_rls_rx.try_recv() {
+                if let nextgsim_ue::RlsMessage::RrcPduDelivery { channel, pdu, .. } = msg {
+                    assert_eq!(channel, RrcChannel::UlCcch1);
+                    return pdu;
+                }
+            }
+        }
+    })
+    .await
+    .expect("a page in the UE's paging occasion");
+    let decoded = decode_rrc_resume_request1(request.data()).expect("an RRCResumeRequest1");
+    assert_eq!(decoded.resume_identity, i_rnti);
+    assert_eq!(decoded.resume_cause, ResumeCauseValue::MtAccess);
+
+    send_uplink_rrc(&ue.gnb_rrc_tx, RrcChannel::UlCcch1, request).await;
+    let (ch, resume) =
+        await_gnb_rrc_matching(&mut ue.gnb_rls_rx, Duration::from_secs(5), |_, b| {
+            decode_rrc_resume(b).is_ok()
+        })
+        .await
+        .expect("an RRCResume");
+    ue.ue_rrc.handle_downlink_rrc(CELL_ID, ch, resume).await;
+    let (ch, complete) = next_ue_uplink_rrc(&mut ue.ue_rls_rx);
+    send_uplink_rrc(&ue.gnb_rrc_tx, ch, complete).await;
+    let delivered = await_gnb_rrc_matching(&mut ue.gnb_rls_rx, Duration::from_secs(5), |_, b| {
+        decode_dl_information_transfer(b)
+            .is_ok_and(|transfer| transfer.dedicated_nas_message.as_deref() == Some(&nas[..]))
+    })
+    .await;
+    assert!(delivered.is_some(), "the NAS PDU follows the resume");
 
     for handle in ue.handles {
         handle.abort();

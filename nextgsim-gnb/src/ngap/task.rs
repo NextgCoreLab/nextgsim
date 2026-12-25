@@ -497,6 +497,37 @@ fn missing_security_context_diagnostics(
     }
 }
 
+/// The NGAP cause of a local trigger (TS 38.413 §9.3.1.2).
+fn release_request_cause(cause: UeReleaseRequestCause) -> NgSetupFailureCause {
+    match cause {
+        UeReleaseRequestCause::UserTriggered => NgSetupFailureCause::Nas(NasCause::NormalRelease),
+        UeReleaseRequestCause::RadioLinkFailure => {
+            NgSetupFailureCause::RadioNetwork(RadioNetworkCause::RadioConnectionWithUeLost)
+        }
+        UeReleaseRequestCause::RanOriginated => {
+            NgSetupFailureCause::RadioNetwork(RadioNetworkCause::ReleaseDueToNgranGeneratedReason)
+        }
+        // TS 23.502 §4.2.6 / TS 38.413 §9.3.1.2 (#352)
+        UeReleaseRequestCause::UserInactivity => {
+            NgSetupFailureCause::RadioNetwork(RadioNetworkCause::UserInactivity)
+        }
+        // TS 38.413 §8.3.3.4, §9.3.1.2 "TNGRELOCoverall expiry" (#538)
+        UeReleaseRequestCause::TngrelocOverallExpiry => {
+            NgSetupFailureCause::RadioNetwork(RadioNetworkCause::TngrelocOverallExpiry)
+        }
+        // TS 38.413 §9.3.1.2 "Failure in the radio interface procedure":
+        // "Radio interface procedure has failed", here the AS security
+        // mode command procedure (TS 38.331 §5.3.4, #704).
+        UeReleaseRequestCause::AsSecurityActivationFailure => {
+            NgSetupFailureCause::RadioNetwork(RadioNetworkCause::FailureInRadioInterfaceProcedure)
+        }
+        // "The action is requested due to RAN paging failure" (#929)
+        UeReleaseRequestCause::RanPagingFailure => {
+            NgSetupFailureCause::RadioNetwork(RadioNetworkCause::UeInRrcInactiveStateNotReachable)
+        }
+    }
+}
+
 impl NgapTask {
     /// Creates a new NGAP task
     pub fn new(task_base: GnbTaskBase) -> Self {
@@ -1557,7 +1588,9 @@ impl NgapTask {
             self.send_nas_non_delivery_indication(
                 amf_id,
                 stream,
-                &dl_nas,
+                dl_nas.amf_ue_ngap_id,
+                dl_nas.ran_ue_ngap_id,
+                &dl_nas.nas_pdu,
                 NgSetupFailureCause::RadioNetwork(RadioNetworkCause::RadioConnectionWithUeLost),
             )
             .await;
@@ -1576,13 +1609,15 @@ impl NgapTask {
         &self,
         amf_id: i32,
         stream: u16,
-        dl_nas: &DownlinkNasTransportData,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        nas_pdu: &[u8],
         cause: NgSetupFailureCause,
     ) {
         let params = NasNonDeliveryIndicationParams {
-            amf_ue_ngap_id: dl_nas.amf_ue_ngap_id,
-            ran_ue_ngap_id: dl_nas.ran_ue_ngap_id,
-            nas_pdu: dl_nas.nas_pdu.clone(),
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            nas_pdu: nas_pdu.to_vec(),
             cause,
         };
         match encode_nas_non_delivery_indication(&params) {
@@ -1591,6 +1626,32 @@ impl NgapTask {
             }
             Err(e) => error!("Failed to encode NAS Non Delivery Indication: {}", e),
         }
+    }
+
+    /// `NgapMessage::NasNotDelivered`: returns the NAS PDU to the AMF.
+    async fn handle_nas_not_delivered(
+        &self,
+        ue_id: i32,
+        nas_pdu: &OctetString,
+        cause: UeReleaseRequestCause,
+    ) {
+        let Some((ctx, amf_ue_ngap_id)) = self
+            .ue_contexts
+            .get(&ue_id)
+            .and_then(|ctx| Some((ctx, ctx.amf_ue_ngap_id?)))
+        else {
+            debug!("UE[{ue_id}] has no N2 connection for a NAS non-delivery report");
+            return;
+        };
+        self.send_nas_non_delivery_indication(
+            ctx.amf_ctx_id,
+            ctx.stream_id,
+            amf_ue_ngap_id as u64,
+            ctx.ran_ue_ngap_id as u32,
+            nas_pdu.data(),
+            release_request_cause(cause),
+        )
+        .await;
     }
 
     /// Handles Initial Context Setup Request from AMF
@@ -4241,35 +4302,6 @@ impl NgapTask {
 
         // Send UE Context Release Request to AMF if we have the AMF UE NGAP ID
         if let Some(amf_id) = amf_ue_ngap_id {
-            // Map the local trigger to the NGAP cause (TS 38.413 §9.3.1.2)
-            let ngap_cause = match cause {
-                UeReleaseRequestCause::UserTriggered => {
-                    NgSetupFailureCause::Nas(NasCause::NormalRelease)
-                }
-                UeReleaseRequestCause::RadioLinkFailure => {
-                    NgSetupFailureCause::RadioNetwork(RadioNetworkCause::RadioConnectionWithUeLost)
-                }
-                UeReleaseRequestCause::RanOriginated => NgSetupFailureCause::RadioNetwork(
-                    RadioNetworkCause::ReleaseDueToNgranGeneratedReason,
-                ),
-                // TS 23.502 §4.2.6 / TS 38.413 §9.3.1.2 (#352)
-                UeReleaseRequestCause::UserInactivity => {
-                    NgSetupFailureCause::RadioNetwork(RadioNetworkCause::UserInactivity)
-                }
-                // TS 38.413 §8.3.3.4, §9.3.1.2 "TNGRELOCoverall expiry" (#538)
-                UeReleaseRequestCause::TngrelocOverallExpiry => {
-                    NgSetupFailureCause::RadioNetwork(RadioNetworkCause::TngrelocOverallExpiry)
-                }
-                // TS 38.413 §9.3.1.2 "Failure in the radio interface procedure":
-                // "Radio interface procedure has failed", here the AS security
-                // mode command procedure (TS 38.331 §5.3.4, #704).
-                UeReleaseRequestCause::AsSecurityActivationFailure => {
-                    NgSetupFailureCause::RadioNetwork(
-                        RadioNetworkCause::FailureInRadioInterfaceProcedure,
-                    )
-                }
-            };
-
             // TS 23.502 §4.2.6 step 1 / TS 38.413 §9.2.2.4: list the UE's PDU
             // sessions so the AMF releases their user plane too. Sorted so the
             // wire form is deterministic.
@@ -4279,7 +4311,7 @@ impl NgapTask {
                 amf_ue_ngap_id: amf_id as u64,
                 ran_ue_ngap_id: ran_ue_ngap_id as u32,
                 pdu_session_ids,
-                cause: ngap_cause,
+                cause: release_request_cause(cause),
             };
 
             match encode_ue_context_release_request(&params) {
@@ -7417,12 +7449,19 @@ impl NgapTask {
     }
 
     /// Notes that a UE went to RRC_INACTIVE or came back.
-    fn handle_ue_inactivity(&mut self, ue_id: i32, inactive: bool) {
+    async fn handle_ue_inactivity(&mut self, ue_id: i32, inactive: bool) {
         if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
             ctx.inactive_since = inactive.then(|| {
                 let now = nextgsim_gtp::ntp_timestamp(std::time::SystemTime::now());
                 ((now >> 32) as u32).to_be_bytes()
             });
+        }
+        if !inactive {
+            // By way of NGAP, so that RLS has the new keys of the DRBs before.
+            let msg = crate::tasks::RlsMessage::UeInactivity { ue_id, inactive };
+            if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                error!("RLS not told that UE[{ue_id}] has resumed: {e}");
+            }
         }
     }
 
@@ -8872,7 +8911,10 @@ impl Task for NgapTask {
                         self.handle_ue_reestablished(ue_id);
                     }
                     NgapMessage::UeInactivity { ue_id, inactive } => {
-                        self.handle_ue_inactivity(ue_id, inactive);
+                        self.handle_ue_inactivity(ue_id, inactive).await;
+                    }
+                    NgapMessage::NasNotDelivered { ue_id, pdu, cause } => {
+                        self.handle_nas_not_delivered(ue_id, &pdu, cause).await;
                     }
                     NgapMessage::InitiateHandover(request) => {
                         self.handle_initiate_handover(*request).await;
@@ -19730,5 +19772,68 @@ pub(crate) mod tests {
             }
             assert_eq!(release_requests(&mut sctp_rx).len(), released, "{end}");
         }
+    }
+
+    /// #929, TS 38.413 §8.6.4 and §9.3.1.2: a UE in RRC_INACTIVE that is not reachable, in the
+    /// NAS NON DELIVERY INDICATION and in the UE CONTEXT RELEASE REQUEST.
+    #[tokio::test]
+    async fn a_ran_paging_failure_is_reported_with_its_cause() {
+        use nextgsim_ngap::codec::generated::{
+            CauseRadioNetwork, InitiatingMessageValue,
+            NASNonDeliveryIndicationProtocolIEs_EntryValue as Ie, *,
+        };
+        use nextgsim_ngap::procedures::ue_context_release::parse_ue_context_release_request;
+        let (mut task, mut sctp_rx, _) = seed_task_with_ue().await;
+        let nas = OctetString::from_slice(&[0x7e, 0x00, 0x55]);
+        let cause = UeReleaseRequestCause::RanPagingFailure;
+        task.handle_nas_not_delivered(10, &nas, cause).await;
+        assert!(drain_sctp(&mut sctp_rx).is_empty(), "no AMF UE NGAP ID yet");
+
+        task.ue_contexts.get_mut(&10).expect("ue").amf_ue_ngap_id = Some(7777);
+        task.handle_nas_not_delivered(10, &nas, cause).await;
+        task.handle_ue_context_release_request(10, cause).await;
+        let sent = drain_sctp(&mut sctp_rx);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(nas_non_delivery_pdu(&sent[0]), nas.data());
+        let Ok(NGAP_PDU::InitiatingMessage(InitiatingMessage {
+            value: InitiatingMessageValue::Id_NASNonDeliveryIndication(report),
+            ..
+        })) = decode_ngap_pdu(&sent[0])
+        else {
+            panic!("not a NAS NON DELIVERY INDICATION");
+        };
+        let not_reachable = CauseRadioNetwork::UE_IN_RRC_INACTIVE_STATE_NOT_REACHABLE;
+        assert!(report.protocol_i_es.0.iter().any(|ie| matches!(
+            &ie.value,
+            Ie::Id_Cause(Cause::RadioNetwork(value)) if value.0 == not_reachable
+        )));
+        let request = decode_ngap_pdu(&sent[1])
+            .ok()
+            .and_then(|pdu| parse_ue_context_release_request(&pdu).ok())
+            .expect("a UE CONTEXT RELEASE REQUEST");
+        assert_eq!(
+            request.cause,
+            NgSetupFailureCause::RadioNetwork(RadioNetworkCause::UeInRrcInactiveStateNotReachable)
+        );
+    }
+
+    /// #929: NGAP tells RLS that a UE has resumed, and not that it was suspended.
+    #[tokio::test]
+    async fn rls_hears_of_a_resume_from_ngap() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        task.handle_ue_inactivity(10, true).await;
+        assert!(rls_rx.try_recv().is_err());
+        task.handle_ue_inactivity(10, false).await;
+        assert!(matches!(
+            rls_rx.try_recv(),
+            Ok(TaskMessage::Message(
+                crate::tasks::RlsMessage::UeInactivity {
+                    ue_id: 10,
+                    inactive: false
+                }
+            ))
+        ));
     }
 }

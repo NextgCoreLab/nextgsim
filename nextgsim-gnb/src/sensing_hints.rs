@@ -436,6 +436,7 @@ pub fn ngap_cause_name(cause: &nextgsim_ngap::procedures::handover::HandoverCaus
             R::UpConfidentialityProtectionNotPossible => {
                 "up-confidentiality-protection-not-possible"
             }
+            R::UeInRrcInactiveStateNotReachable => "ue-in-rrc-inactive-state-not-reachable",
             R::UnknownMappedUeNgapId | R::Other(_) => return format!("{cause:?}"),
         },
         C::Transport(t) => match t {

@@ -3,7 +3,7 @@
 //! This module implements the RLS (Radio Link Simulation) task for the gNB,
 //! handling UE discovery, RRC message relay, and user plane data relay.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -178,10 +178,22 @@ pub struct RlsTask {
     /// STI -> tracker id of each UE that is back under its old id but has sent no
     /// uplink yet, so that it is not known whether it still has its connection.
     returned_ues: HashMap<u64, i32>,
+    /// The UEs in RRC_INACTIVE, each with the downlink packets that wait for it (#929).
+    inactive_ues: HashMap<i32, VecDeque<WaitingPacket>>,
     /// Demo D441A (nextgsim#465): the capacity-C downlink queue and its
     /// measurement window. `None` unless that demo is active.
     #[cfg(feature = "demo-d441a-congestion-loop")]
     congestion: Option<crate::congestion::CellState>,
+}
+
+/// Downlink packets that wait for one UE in RRC_INACTIVE at most. More are dropped.
+const INACTIVE_UE_PACKETS: usize = 64;
+
+/// A downlink packet that waits for a UE in RRC_INACTIVE.
+struct WaitingPacket {
+    psi: i32,
+    drb_id: i32,
+    data: OctetString,
 }
 
 /// The RLC mode of PDU session `psi`'s DRBs: AM when the session is listed in
@@ -272,6 +284,7 @@ impl RlsTask {
             retired_trackers: std::collections::HashSet::new(),
             lost_ues: HashMap::new(),
             returned_ues: HashMap::new(),
+            inactive_ues: HashMap::new(),
             #[cfg(feature = "demo-d441a-congestion-loop")]
             congestion: None,
         }
@@ -322,6 +335,7 @@ impl RlsTask {
             retired_trackers: std::collections::HashSet::new(),
             lost_ues: HashMap::new(),
             returned_ues: HashMap::new(),
+            inactive_ues: HashMap::new(),
             #[cfg(feature = "demo-d441a-congestion-loop")]
             congestion: None,
         }
@@ -336,6 +350,7 @@ impl RlsTask {
         #[cfg(feature = "drb-pdcp")]
         self.pdcp_entities.retain(|(u, _), _| *u != ue_id);
         self.drb_to_psi.retain(|(u, _), _| *u != ue_id);
+        self.inactive_ues.remove(&ue_id);
         self.forget_lost_ue(ue_id);
         let released = before - self.rlc_entities.len();
         if released > 0 {
@@ -1478,6 +1493,18 @@ impl RlsTask {
     /// (`rlc_am_psis`) and what an uplink SDU on this bearer will need to reach its
     /// GTP-U tunnel. Dropping `psi` would silently move every AM bearer to UM.
     async fn handle_downlink_data(&mut self, ue_id: i32, psi: i32, drb_id: i32, data: OctetString) {
+        if let Some(waiting) = self.inactive_ues.get_mut(&ue_id) {
+            if waiting.len() >= INACTIVE_UE_PACKETS {
+                debug!("UE[{ue_id}] is in RRC_INACTIVE: too much waits; packet dropped");
+                self.task_base.user_plane_drops.add_downlink(1);
+                return;
+            }
+            waiting.push_back(WaitingPacket { psi, drb_id, data });
+            if waiting.len() == 1 {
+                self.to_rrc.send(RrcMessage::DownlinkDataWaiting { ue_id });
+            }
+            return;
+        }
         let dest = match self.ue_addresses.get(&ue_id) {
             Some(&addr) => addr,
             None => {
@@ -1563,6 +1590,19 @@ impl RlsTask {
                 continue;
             }
             self.send_rls_message(dest, &msg).await;
+        }
+    }
+
+    /// `RlsMessage::UeInactivity`: the downlink of a UE in RRC_INACTIVE waits until the UE
+    /// is back (#929).
+    async fn handle_ue_inactivity(&mut self, ue_id: i32, inactive: bool) {
+        if inactive {
+            self.inactive_ues.entry(ue_id).or_default();
+            return;
+        }
+        for packet in self.inactive_ues.remove(&ue_id).unwrap_or_default() {
+            self.handle_downlink_data(ue_id, packet.psi, packet.drb_id, packet.data)
+                .await;
         }
     }
 
@@ -1930,6 +1970,9 @@ impl Task for RlsTask {
                                 }
                                 RlsMessage::ReleaseUeDrbs { ue_id } => {
                                     self.release_ue_drbs(ue_id);
+                                }
+                                RlsMessage::UeInactivity { ue_id, inactive } => {
+                                    self.handle_ue_inactivity(ue_id, inactive).await;
                                 }
                                 RlsMessage::ForgetLostUe { ue_id } => self.forget_lost_ue(ue_id),
                                 RlsMessage::UeStartsAnew { ue_id, rrc_channel, pdu } => {
@@ -4957,6 +5000,52 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(2)).await;
             task.check_lost_ues().await;
             assert_eq!(to_rrc(&mut rrc_rx), ["lost 1"]);
+        }
+    }
+
+    /// #929: the downlink packets of a UE in RRC_INACTIVE wait, up to a limit, and RRC hears
+    /// of them once. After the resume they go out in order. A release drops them.
+    #[tokio::test]
+    async fn the_downlink_of_an_inactive_ue_waits_for_its_resume() {
+        for released in [false, true] {
+            let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(test_config(), 32);
+            let drops = task_base.user_plane_drops.clone();
+            let mut task = RlsTask::new(task_base);
+            task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+            let ue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            task.ue_addresses.insert(1, ue.local_addr().unwrap());
+
+            task.handle_ue_inactivity(1, true).await;
+            let packets = u8::try_from(INACTIVE_UE_PACKETS).unwrap() + 2;
+            for octet in 0..packets {
+                task.handle_downlink_data(1, 5, 5, OctetString::from_slice(&[octet; 20]))
+                    .await;
+            }
+            assert_eq!(drops.downlink(), 2);
+            let mut told = 0;
+            while let Ok(TaskMessage::Message(msg)) = rrc_rx.try_recv() {
+                assert!(matches!(msg, RrcMessage::DownlinkDataWaiting { ue_id: 1 }));
+                told += 1;
+            }
+            assert_eq!(told, 1);
+            let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+            assert!(ue.try_recv(&mut buf).is_err(), "nothing is sent yet");
+
+            if released {
+                task.release_ue_drbs(1);
+                assert!(task.inactive_ues.is_empty());
+                continue;
+            }
+            task.handle_ue_inactivity(1, false).await;
+            assert!(task.inactive_ues.is_empty());
+            for octet in 0..packets - 2 {
+                let len = tokio::time::timeout(Duration::from_secs(2), ue.recv(&mut buf))
+                    .await
+                    .expect("a packet that waited")
+                    .unwrap();
+                assert_eq!(buf[len - 20..len], [octet; 20]);
+            }
         }
     }
 }

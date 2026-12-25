@@ -217,6 +217,9 @@ fn build_radio_network_cause(cause: &RadioNetworkCause) -> CauseRadioNetwork {
         RadioNetworkCause::UpConfidentialityProtectionNotPossible => {
             CauseRadioNetwork::UP_CONFIDENTIALITY_PROTECTION_NOT_POSSIBLE
         }
+        RadioNetworkCause::UeInRrcInactiveStateNotReachable => {
+            CauseRadioNetwork::UE_IN_RRC_INACTIVE_STATE_NOT_REACHABLE
+        }
         RadioNetworkCause::Other(v) => *v,
         _ => CauseRadioNetwork::UNSPECIFIED,
     };

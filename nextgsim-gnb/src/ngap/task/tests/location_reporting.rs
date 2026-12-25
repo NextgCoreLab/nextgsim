@@ -303,14 +303,14 @@ async fn an_inactive_ue_is_reported_with_the_time_of_its_location() {
     let now = || (nextgsim_gtp::ntp_timestamp(std::time::SystemTime::now()) >> 32) as u32;
     let (mut task, mut rx) = task_with_ue(UE).await;
     let before = now();
-    task.handle_ue_inactivity(UE, true);
+    task.handle_ue_inactivity(UE, true).await;
     let answer = ask(&mut task, &mut rx, request(LocationEvent::Direct, &[])).await;
     let [Sent::Report(EventType::DIRECT, 1, Some(time), _)] = &answer[..] else {
         panic!("a report with a time stamp: {answer:?}");
     };
     let time = u32::from_be_bytes(time[..].try_into().expect("4 octets"));
     assert!((before..=now()).contains(&time));
-    task.handle_ue_inactivity(UE, false);
+    task.handle_ue_inactivity(UE, false).await;
     let answer = ask(&mut task, &mut rx, request(LocationEvent::Direct, &[])).await;
     assert_eq!(answer, [report(EventType::DIRECT, &[])]);
 }
