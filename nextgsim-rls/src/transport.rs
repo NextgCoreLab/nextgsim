@@ -38,6 +38,9 @@ pub enum RrcChannel {
     UlCcch1 = 6,
     /// UL-DCCH (Uplink Dedicated Control Channel)
     UlDcch = 7,
+    /// Short Message (TS 38.331 §6.5): one octet on the PDCCH, addressed with
+    /// the P-RNTI, no RRC PDU
+    ShortMessage = 8,
 }
 
 impl RrcChannel {
@@ -52,6 +55,7 @@ impl RrcChannel {
             5 => Some(Self::UlCcch),
             6 => Some(Self::UlCcch1),
             7 => Some(Self::UlDcch),
+            8 => Some(Self::ShortMessage),
             _ => None,
         }
     }
@@ -60,7 +64,12 @@ impl RrcChannel {
     pub fn is_downlink(&self) -> bool {
         matches!(
             self,
-            Self::BcchBch | Self::BcchDlSch | Self::DlCcch | Self::DlDcch | Self::Pcch
+            Self::BcchBch
+                | Self::BcchDlSch
+                | Self::DlCcch
+                | Self::DlDcch
+                | Self::Pcch
+                | Self::ShortMessage
         )
     }
 
@@ -369,7 +378,9 @@ mod tests {
     fn test_rrc_channel_from_u32() {
         assert_eq!(RrcChannel::from_u32(0), Some(RrcChannel::BcchBch));
         assert_eq!(RrcChannel::from_u32(7), Some(RrcChannel::UlDcch));
-        assert_eq!(RrcChannel::from_u32(8), None);
+        assert_eq!(RrcChannel::from_u32(8), Some(RrcChannel::ShortMessage));
+        assert!(RrcChannel::ShortMessage.is_downlink());
+        assert_eq!(RrcChannel::from_u32(9), None);
     }
 
     #[test]

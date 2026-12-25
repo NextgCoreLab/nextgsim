@@ -13,6 +13,10 @@ use crate::codec::{decode_rrc, encode_rrc, RrcCodecError};
 // carries the ephemeris from the gNB's configuration, through UPER, to the
 // pre-compensation the UE applies, so the two ends cannot disagree about units.
 use super::ntn_timing::{EphemerisStateVector, NtnServingCellConfig};
+use super::warning::{
+    build_sib6, build_sib7, build_sib8, parse_sib6, parse_sib7, parse_sib8,
+    EtwsPrimaryNotification, WarningSegment,
+};
 use bitvec::prelude::*;
 use thiserror::Error;
 
@@ -1192,6 +1196,12 @@ pub struct SystemInformationParams {
     pub sib3: Option<Sib3Params>,
     /// SIB4, when broadcast
     pub sib4: Option<Sib4Params>,
+    /// SIB6, an ETWS primary notification
+    pub sib6: Option<EtwsPrimaryNotification>,
+    /// SIB7, a segment of an ETWS secondary notification
+    pub sib7: Option<WarningSegment>,
+    /// SIB8, a segment of a CMAS notification
+    pub sib8: Option<WarningSegment>,
     /// SIB19, when this is an NTN cell (issue #56).
     ///
     /// `None` on a terrestrial cell: TS 38.300 §16.4 makes SIB19 the carrier of
@@ -1214,6 +1224,12 @@ pub struct SystemInformationData {
     pub sib3: Option<Sib3Data>,
     /// SIB4, when this message carried one
     pub sib4: Option<Sib4Data>,
+    /// SIB6, when this message carried one
+    pub sib6: Option<EtwsPrimaryNotification>,
+    /// SIB7, when this message carried one
+    pub sib7: Option<WarningSegment>,
+    /// SIB8, when this message carried one
+    pub sib8: Option<WarningSegment>,
     /// SIB19, when this message carried one (issue #56).
     ///
     /// This is the field the UE's uplink pre-compensation is derived from: it
@@ -1224,11 +1240,11 @@ pub struct SystemInformationData {
 impl SystemInformationData {
     /// Whether this message carried anything this codec understands.
     ///
-    /// A `SystemInformation` carrying only SIB5..SIB9 decodes successfully and
+    /// A `SystemInformation` carrying only SIB5 or SIB9 decodes successfully and
     /// yields an empty value; a caller that treated that as a parse failure
     /// would log an error for a perfectly legal message.
     pub fn is_empty(&self) -> bool {
-        self.sib2.is_none() && self.sib3.is_none() && self.sib4.is_none() && self.sib19.is_none()
+        *self == Self::default()
     }
 }
 
@@ -1291,6 +1307,21 @@ pub fn build_system_information(
     if let Some(sib4) = params.sib4.as_ref() {
         entries.push(SystemInformation_IEsSib_TypeAndInfo_Entry::Sib4(
             build_sib4(sib4)?,
+        ));
+    }
+    if let Some(sib6) = params.sib6.as_ref() {
+        entries.push(SystemInformation_IEsSib_TypeAndInfo_Entry::Sib6(
+            build_sib6(sib6),
+        ));
+    }
+    if let Some(sib7) = params.sib7.as_ref() {
+        entries.push(SystemInformation_IEsSib_TypeAndInfo_Entry::Sib7(
+            build_sib7(sib7),
+        ));
+    }
+    if let Some(sib8) = params.sib8.as_ref() {
+        entries.push(SystemInformation_IEsSib_TypeAndInfo_Entry::Sib8(
+            build_sib8(sib8),
         ));
     }
     // SIB19 (issue #56). `sib19-v1700` is past the `sib-TypeAndInfo` CHOICE's
@@ -1640,7 +1671,7 @@ fn parse_sib19(sib19: &SIB19_r17) -> Sib19Data {
 
 /// Parse a `SystemInformation` message, extracting the SIBs this codec models.
 ///
-/// SIB5..SIB9 entries are skipped rather than refused: they are legal in the
+/// SIB5 and SIB9 entries are skipped rather than refused: they are legal in the
 /// same message, and a cell that schedules SIB5 alongside SIB2 should not make
 /// the SIB2 unreadable.
 pub fn parse_system_information(
@@ -1674,6 +1705,15 @@ pub fn parse_system_information(
             }
             SystemInformation_IEsSib_TypeAndInfo_Entry::Sib4(sib4) => {
                 data.sib4 = Some(parse_sib4(sib4)?);
+            }
+            SystemInformation_IEsSib_TypeAndInfo_Entry::Sib6(sib6) => {
+                data.sib6 = Some(parse_sib6(sib6)?);
+            }
+            SystemInformation_IEsSib_TypeAndInfo_Entry::Sib7(sib7) => {
+                data.sib7 = Some(parse_sib7(sib7));
+            }
+            SystemInformation_IEsSib_TypeAndInfo_Entry::Sib8(sib8) => {
+                data.sib8 = Some(parse_sib8(sib8));
             }
             SystemInformation_IEsSib_TypeAndInfo_Entry::Sib19_v1700(sib19) => {
                 data.sib19 = Some(parse_sib19(sib19));
@@ -2137,6 +2177,7 @@ mod tests {
             sib3: None,
             sib4: None,
             sib19: None,
+            ..Default::default()
         };
         let bytes = encode_system_information(&params).expect("SIB2 encodes");
         let decoded = decode_system_information(&bytes).expect("SIB2 decodes");
@@ -2178,6 +2219,7 @@ mod tests {
             }),
             sib4: None,
             sib19: None,
+            ..Default::default()
         };
         let bytes = encode_system_information(&params).expect("SIB3 encodes");
         let decoded = decode_system_information(&bytes).expect("SIB3 decodes");
@@ -2222,6 +2264,7 @@ mod tests {
                 }],
             }),
             sib19: None,
+            ..Default::default()
         };
         let bytes = encode_system_information(&params).expect("SIB4 encodes");
         let decoded = decode_system_information(&bytes).expect("SIB4 decodes");
@@ -2255,6 +2298,7 @@ mod tests {
                 }],
             }),
             sib19: None,
+            ..Default::default()
         };
         let bytes = encode_system_information(&params).expect("all three encode");
         let decoded = decode_system_information(&bytes).expect("all three decode");
@@ -2274,6 +2318,7 @@ mod tests {
             sib3: None,
             sib4: None,
             sib19: None,
+            ..Default::default()
         })
         .expect("SI builds");
         let sib1 = build_sib1(&create_test_sib1_params()).expect("SIB1 builds");
@@ -2340,6 +2385,7 @@ mod tests {
             sib3: Some(Sib3Params::default()),
             sib4: None,
             sib19: None,
+            ..Default::default()
         };
         let bytes = encode_system_information(&sib3_only_empty).expect("an empty SIB3 encodes");
         let decoded = decode_system_information(&bytes).expect("decodes");
@@ -2354,6 +2400,7 @@ mod tests {
             sib3: None,
             sib4: Some(Sib4Params::default()),
             sib19: None,
+            ..Default::default()
         };
         assert!(encode_system_information(&sib4_empty).is_err());
 
@@ -2372,6 +2419,7 @@ mod tests {
             sib3: None,
             sib4: None,
             sib19: None,
+            ..Default::default()
         })
         .is_err());
 
@@ -2382,6 +2430,7 @@ mod tests {
             sib3: None,
             sib4: None,
             sib19: None,
+            ..Default::default()
         })
         .is_err());
     }
@@ -2477,6 +2526,7 @@ mod tests {
             }),
             sib4: None,
             sib19: Some(test_sib19_params()),
+            ..Default::default()
         };
         let decoded = decode_system_information(&encode_system_information(&params).unwrap())
             .expect("a mixed SystemInformation decodes");

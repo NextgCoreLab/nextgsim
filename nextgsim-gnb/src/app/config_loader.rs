@@ -72,6 +72,9 @@ pub enum ConfigValidationError {
     /// Unusable `n3_dscp`
     #[error("Invalid N3 DSCP map: {0}")]
     InvalidN3Dscp(String),
+    /// Unusable `emergency_area_ids`
+    #[error("Invalid emergency area: {0}")]
+    InvalidEmergencyArea(String),
 
     /// A timer value that cannot be used
     #[error("Invalid timer: {0}")]
@@ -287,6 +290,9 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
     config
         .validate_n3_dscp()
         .map_err(ConfigValidationError::InvalidN3Dscp)?;
+    config
+        .validate_emergency_area_ids()
+        .map_err(ConfigValidationError::InvalidEmergencyArea)?;
 
     Ok(())
 }

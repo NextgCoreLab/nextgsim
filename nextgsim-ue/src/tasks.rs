@@ -254,6 +254,8 @@ pub enum UeStatusUpdate {
         /// New CM state
         cm_state: CmState,
     },
+    /// The serving cell broadcast a public warning message (TS 23.041)
+    WarningReceived(crate::rrc::warning::WarningMessage),
     /// The NAS task's 5GMM state changed (TS 24.501 §5.1.3). The App task
     /// gates CLI commands (`deregister`, `ps-establish`, ...) on it, so the
     /// NAS task publishes every change (issue #266: the App task's copy used
@@ -304,6 +306,8 @@ pub enum UeCliCommandType {
     Status,
     /// Show timers
     Timers,
+    /// Show the public warning messages received
+    Warnings,
     /// Deregister from network
     Deregister {
         /// The de-registration's cause: `normal`, `switch-off`,

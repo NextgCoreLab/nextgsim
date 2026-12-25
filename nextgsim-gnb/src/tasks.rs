@@ -36,7 +36,12 @@ use tokio::task::JoinHandle;
 use nextgsim_common::config::GnbConfig;
 use nextgsim_common::OctetString;
 use nextgsim_common::SNssai;
+use nextgsim_ngap::procedures::initial_ue_message::NrCgi;
 use nextgsim_ngap::procedures::pdu_session_resource_notify::{NotifiedQosFlow, NotifyCause};
+use nextgsim_ngap::procedures::warning::{
+    BroadcastArea, CancelledCell, PwsCancelRequestData, WarningMessageId,
+    WriteReplaceWarningRequestData,
+};
 use nextgsim_rls::RrcChannel;
 
 // ============================================================================
@@ -394,6 +399,24 @@ pub enum InboundHandoverVerdict {
 /// Messages for the NGAP task.
 #[derive(Debug)]
 pub enum NgapMessage {
+    /// The cell's answer to [`RrcMessage::WriteReplaceWarning`]
+    WarningBroadcast {
+        /// The AMF association that asked
+        amf_id: i32,
+        /// The warning message
+        id: WarningMessageId,
+        /// Where it is being broadcast, `None` when it is not
+        completed: Option<BroadcastArea<NrCgi>>,
+    },
+    /// The cell's answer to [`RrcMessage::CancelWarning`]
+    WarningCancelled {
+        /// The AMF association that asked
+        amf_id: i32,
+        /// The warning message named in the request
+        id: WarningMessageId,
+        /// Where a broadcast was stopped, `None` when there was none
+        cancelled: Option<BroadcastArea<CancelledCell>>,
+    },
     /// The RRC plane re-keyed a UE at RRC re-establishment (TS 38.331 §5.3.7.5,
     /// TS 33.501 §6.11, #285 review): the NGAP task's AS context now chains
     /// from this `KgNB*`, so a later handover derives from the key the UE holds.
@@ -635,6 +658,22 @@ pub enum RrcMessage {
     /// Radio power off (from NGAP when no AMF is ready any more): the cell is
     /// barred until the next `RadioPowerOn` (#336).
     RadioPowerOff,
+    /// A WRITE-REPLACE WARNING REQUEST (from NGAP, TS 38.413 §8.9.1), answered
+    /// with [`NgapMessage::WarningBroadcast`]
+    WriteReplaceWarning {
+        /// The AMF association that asked
+        amf_id: i32,
+        /// The request
+        request: Box<WriteReplaceWarningRequestData>,
+    },
+    /// A PWS CANCEL REQUEST (from NGAP, TS 38.413 §8.9.2), answered with
+    /// [`NgapMessage::WarningCancelled`]
+    CancelWarning {
+        /// The AMF association that asked
+        amf_id: i32,
+        /// The request
+        request: Box<PwsCancelRequestData>,
+    },
     /// Signal detected from UE (from RLS)
     SignalDetected {
         /// UE ID
