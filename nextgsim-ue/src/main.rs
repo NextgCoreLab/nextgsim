@@ -1708,6 +1708,7 @@ async fn send_kgnb(
         .send(RrcMessage::AsSecurityKey {
             kgnb,
             kamf: orch.security_context().keys().kamf().copied(),
+            security_mode_kgnb: orch.security_mode_kgnb(),
         })
         .await;
 }

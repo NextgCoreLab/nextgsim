@@ -118,11 +118,7 @@ pub struct RrcReconfigurationParams {
     /// (TS 38.331 §5.3.5.7, TS 33.501 §6.9.2.3.1; issue #39).
     ///
     /// `None` means the UE keeps its current keys, which is right for a reconfiguration
-    /// that is not a handover. Present on a handover command, and its
-    /// `keySetChangeIndicator` is what distinguishes a **vertical** re-key (from a fresh
-    /// NH the AMF supplied) from a **horizontal** one (from the current `KgNB`). Getting
-    /// that bit wrong makes the two ends derive different keys and every PDCP MAC on the
-    /// target fail, with nothing to say a key was the problem.
+    /// that is not a handover. Present on a handover command.
     pub master_key_update: Option<MasterKeyUpdateParams>,
     /// `measConfig`: the measurement configuration the UE is to apply
     /// (TS 38.331 §5.5.2, §6.3.2; issue #170).
@@ -209,13 +205,17 @@ pub struct RrcReconfigurationParams {
 
 /// `masterKeyUpdate` as the network sets it and the UE reads it
 /// (TS 38.331 §6.3.2 `MasterKeyUpdate`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MasterKeyUpdateParams {
-    /// `keySetChangeIndicator`: `true` for a **vertical** derivation from a fresh NH,
-    /// `false` for a **horizontal** one from the current `KgNB`.
+    /// `keySetChangeIndicator`: `true` for a `KgNB` from the K_AMF that the latest NAS
+    /// security mode procedure took into use, `false` for one from the current `KgNB`
+    /// or the NH, which the NCC decides.
     pub key_set_change_indicator: bool,
     /// `nextHopChainingCount` (0..=7) the derivation chains on.
     pub next_hop_chaining_count: u8,
+    /// `nas-Container`: the NAS security parameters of an N2 handover, for the NAS of
+    /// the UE (TS 33.501 §6.9.2.3.3).
+    pub nas_container: Option<Vec<u8>>,
 }
 
 /// Parsed RRC Reconfiguration data
@@ -467,15 +467,12 @@ fn build_v1530_extension(
                     .collect(),
             )
         }),
-        master_key_update: params.master_key_update.map(|u| MasterKeyUpdate {
+        master_key_update: params.master_key_update.as_ref().map(|u| MasterKeyUpdate {
             key_set_change_indicator: MasterKeyUpdateKeySetChangeIndicator(
                 u.key_set_change_indicator,
             ),
             next_hop_chaining_count: NextHopChainingCount(u.next_hop_chaining_count),
-            // The `nas-Container` carries an intra-5GC N2 handover's NAS security
-            // parameters. This gNB performs no NAS-level key change on handover, so
-            // sending one would describe a transform neither end applies.
-            nas_container: None,
+            nas_container: u.nas_container.clone().map(MasterKeyUpdateNas_Container),
         }),
         dedicated_sib1_delivery: None,
         // The connected-mode NTN update (issue #56). TS 38.331's field description
@@ -1550,6 +1547,7 @@ pub fn parse_rrc_reconfiguration(
                 .map(|u| MasterKeyUpdateParams {
                     key_set_change_indicator: u.key_set_change_indicator.0,
                     next_hop_chaining_count: u.next_hop_chaining_count.0,
+                    nas_container: u.nas_container.as_ref().map(|c| c.0.clone()),
                 });
             // The connected-mode NTN update (issue #56). `None` for a delivery that
             // carried some other SIB, which is legal -- see `read_ntn_dedicated_si`.
@@ -4069,6 +4067,7 @@ mod tests {
             master_key_update: Some(MasterKeyUpdateParams {
                 key_set_change_indicator: false,
                 next_hop_chaining_count: 2,
+                nas_container: None,
             }),
         }
     }
@@ -4249,7 +4248,7 @@ pub fn t304_ms(index: u8) -> Result<u16, RrcReconfigurationError> {
 const SS_PBCH_BLOCK_POWER_DBM: i8 = -20;
 
 /// Parameters for a handover command (issue #107, criterion 3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoverCommandParams {
     /// RRC-TransactionIdentifier (0..3)
     pub rrc_transaction_id: u8,
@@ -4271,7 +4270,7 @@ pub struct HandoverCommandParams {
 }
 
 /// What a handover command carried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoverCommandData {
     /// RRC-TransactionIdentifier
     pub rrc_transaction_id: u8,
@@ -4379,7 +4378,7 @@ pub fn build_handover_command_params(
         secondary_cell_group: None,
         master_cell_group: Some(encode_rrc(&cgc)?),
         full_config: params.full_config,
-        master_key_update: params.master_key_update,
+        master_key_update: params.master_key_update.clone(),
         // A handover command carries no `measConfig` here (issue #170). The target
         // cell's measurement configuration is what a conformant one would carry,
         // and this gNB has one carrier: the frequency the UE already measures is

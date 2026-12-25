@@ -837,6 +837,11 @@ pub enum RrcMessage {
         /// (TS 33.501 §6.9.2.1.1, Annex A.10), for the vertical `KgNB*` of a
         /// handover or re-establishment that signals a new NCC.
         kamf: Option<[u8; 32]>,
+        /// The KgNB from this K_AMF and the uplink NAS COUNT of the latest SECURITY
+        /// MODE COMPLETE, for a handover with keySetChangeIndicator true (TS 33.501
+        /// §6.9.4.4, #941). Differs from `kgnb` when another NAS message opened the
+        /// connection.
+        security_mode_kgnb: Option<[u8; 32]>,
     },
     /// The paging identity the AS shall match PCCH `PagingRecord`s against
     /// (from NAS).

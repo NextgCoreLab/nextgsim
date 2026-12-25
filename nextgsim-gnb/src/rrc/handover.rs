@@ -791,6 +791,7 @@ impl DapsRrcReconfiguration {
                 master_key_update: Some(MasterKeyUpdateParams {
                     key_set_change_indicator: false,
                     next_hop_chaining_count: HORIZONTAL_NCC,
+                    nas_container: None,
                 }),
             },
             &self.bearers,
@@ -912,6 +913,7 @@ impl HandoverCommand {
                 master_key_update: Some(MasterKeyUpdateParams {
                     key_set_change_indicator: false,
                     next_hop_chaining_count: self.next_hop_chaining_count,
+                    nas_container: None,
                 }),
             },
             &self.bearers,

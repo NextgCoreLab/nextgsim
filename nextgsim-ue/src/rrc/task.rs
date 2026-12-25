@@ -446,8 +446,32 @@ struct SrbIntegrityFailure;
 /// "virtual NH"), which is the SYNC-input of NH(1).
 #[derive(Clone, Copy)]
 struct NhChain {
+    /// The K_AMF that the KgNB at NCC 0 came from. A NAS security mode procedure does
+    /// not change it: the AS stays on its keys until the network updates them.
+    kamf: Option<[u8; 32]>,
     nh: [u8; 32],
     ncc: u8,
+}
+
+/// A `KgNB*`, and the NH chain to keep with it when it changes.
+type NewKgnb = ([u8; 32], Option<NhChain>);
+
+impl NhChain {
+    /// The chain at `ncc` (0..=7), which counts modulo 8 (TS 33.501 Annex A.10).
+    fn advanced_to(mut self, ncc: u8) -> Result<Self, String> {
+        while self.ncc != ncc {
+            let Some(kamf) = self.kamf.as_ref() else {
+                return Err(format!(
+                    "NCC {ncc} differs from this UE's NCC {}, and with no K_AMF the NH \
+                     chain cannot be synchronised",
+                    self.ncc
+                ));
+            };
+            self.nh = nextgsim_crypto::kdf::derive_nh(kamf, &self.nh);
+            self.ncc = (self.ncc + 1) % 8;
+        }
+        Ok(self)
+    }
 }
 
 impl std::fmt::Debug for NhChain {
@@ -606,9 +630,12 @@ pub struct RrcTask {
     /// last received in a reconfigurationWithSync or an RRCReestablishment
     /// (TS 38.331 §5.3.5.7, §5.3.7.5 "store the nextHopChainingCount value").
     as_ncc: u8,
-    /// K_AMF from the NAS plane (#325): the root of the NH chain (TS 33.501
-    /// §6.9.2.1.1, Annex A.10).
+    /// K_AMF in use by the NAS (#325). The keys of the connection can still be on the
+    /// one before, see [`NhChain::kamf`].
     kamf: Option<[u8; 32]>,
+    /// The KgNB from `kamf` and the latest SECURITY MODE COMPLETE, for a key change
+    /// with keySetChangeIndicator true (TS 33.501 §6.9.4.4, #941).
+    security_mode_kgnb: Option<[u8; 32]>,
     /// The NH chain (#325): the KgNB of the AS SecurityModeCommand, which is
     /// the SYNC-input of NH(1), and the NH at `as_ncc` once one was derived.
     nh_chain: Option<NhChain>,
@@ -953,6 +980,7 @@ impl RrcTask {
             drb_sessions: Default::default(),
             handover_source: None,
             pending_kgnb: None,
+            security_mode_kgnb: None,
             srb1_config: None,
             rrc_setup_transaction_id: None,
             t300_deadline: None,
@@ -1011,10 +1039,17 @@ impl RrcTask {
         self.pending_kgnb = Some(kgnb);
     }
 
-    /// Installs K_AMF, the root of the NH chain (#325, TS 33.501 Annex A.10).
+    /// Installs the K_AMF in use by the NAS: the root of the NH chain (#325, TS 33.501
+    /// Annex A.10) of the next AS SecurityModeCommand or key change.
     /// Called via `RrcMessage::AsSecurityKey` alongside the KgNB.
     pub fn set_kamf(&mut self, kamf: [u8; 32]) {
         self.kamf = Some(kamf);
+    }
+
+    /// Installs the KgNB for a key change with keySetChangeIndicator true (TS 33.501
+    /// §6.9.4.4, #941). Called via `RrcMessage::AsSecurityKey` alongside the KgNB.
+    pub fn set_security_mode_kgnb(&mut self, kgnb: Option<[u8; 32]>) {
+        self.security_mode_kgnb = kgnb;
     }
 
     /// `KgNB*` for a target that signals `ncc` (TS 33.501 §6.9.2.3.3, §6.11,
@@ -1030,33 +1065,58 @@ impl RrcTask {
     ///
     /// Returns `KgNB*` and the chain to commit once the caller accepts it.
     /// Refused when a vertical derivation has no K_AMF or chain to start from.
-    fn kgnb_star_for(
-        &self,
-        ncc: u8,
-        pci: u16,
-        current_kgnb: &[u8; 32],
-    ) -> Result<([u8; 32], Option<NhChain>), String> {
-        use nextgsim_crypto::kdf::{derive_kgnb_star, derive_nh};
+    fn kgnb_star_for(&self, ncc: u8, pci: u16, current_kgnb: &[u8; 32]) -> Result<NewKgnb, String> {
+        use nextgsim_crypto::kdf::derive_kgnb_star;
         let arfcn = self.task_base.config.dl_arfcn;
         let ncc = ncc % 8;
         if ncc == self.as_ncc {
             return Ok((derive_kgnb_star(current_kgnb, pci, arfcn), None));
         }
-        let Some(kamf) = self.kamf else {
-            return Err(format!(
-                "NCC {ncc} differs from this UE's NCC {}, and with no K_AMF the NH \
-                 chain cannot be synchronised",
-                self.as_ncc
-            ));
-        };
-        let Some(mut chain) = self.nh_chain else {
+        let Some(chain) = self.nh_chain else {
             return Err("no NH chain: AS security was never activated".to_string());
         };
-        while chain.ncc != ncc {
-            chain.nh = derive_nh(&kamf, &chain.nh);
-            chain.ncc = (chain.ncc + 1) % 8;
-        }
+        let chain = chain.advanced_to(ncc)?;
         Ok((derive_kgnb_star(&chain.nh, pci, arfcn), Some(chain)))
+    }
+
+    /// `KgNB*` and the NH chain for a handover command's `masterKeyUpdate`
+    /// (TS 38.331 §5.3.5.7).
+    ///
+    /// - keySetChangeIndicator false: [`Self::kgnb_star_for`].
+    /// - keySetChangeIndicator true (#941): from the KgNB of the K_AMF that the latest
+    ///   NAS security mode procedure took into use, associated with NCC 0 (TS 33.501
+    ///   §6.9.4.4). A new NH chain starts there.
+    ///
+    /// `Ok(None)` without AS security: there is no key to update. `Err` when the UE
+    /// cannot comply with the update.
+    fn handover_key(&self, update: KeyUpdate, target_pci: u32) -> Result<Option<NewKgnb>, String> {
+        use nextgsim_crypto::kdf::derive_kgnb_star;
+        if update.nas_container {
+            return Err("a nas-Container, which this UE cannot process".to_string());
+        }
+        let Some(current) = self.as_security.as_ref() else {
+            warn!(
+                "Handover carries a masterKeyUpdate but this UE has no AS security \
+                 context, so there is no KgNB to chain from"
+            );
+            return Ok(None);
+        };
+        let pci = (target_pci % 1008) as u16;
+        let ncc = update.next_hop_chaining_count;
+        if !update.key_set_change {
+            return self.kgnb_star_for(ncc, pci, &current.kgnb).map(Some);
+        }
+        let Some(kgnb) = self.security_mode_kgnb else {
+            return Err("no KgNB of a NAS security mode procedure".to_string());
+        };
+        let chain = NhChain {
+            kamf: self.kamf,
+            nh: kgnb,
+            ncc: 0,
+        }
+        .advanced_to(ncc % 8)?;
+        let arfcn = self.task_base.config.dl_arfcn;
+        Ok(Some((derive_kgnb_star(&chain.nh, pci, arfcn), Some(chain))))
     }
 
     /// Re-installs the user-plane keys of every DRB keyed so far, from the
@@ -1172,8 +1232,11 @@ impl RrcTask {
         // TS 33.501 §6.9.2.1.1: the KgNB of an initial AS security context "is then
         // considered to be associated with a virtual NH parameter with NCC value
         // equal to zero". It is the SYNC-input of NH(1) (Annex A.10, #325).
-        self.as_ncc = 0;
-        self.nh_chain = Some(NhChain { nh: kgnb, ncc: 0 });
+        let chain = NhChain {
+            kamf: self.kamf,
+            nh: kgnb,
+            ncc: 0,
+        };
 
         // TS 38.331 §5.3.4.2: verify the SecurityModeCommand's integrity with the
         // FRESHLY DERIVED K_RRCint before replying. On failure the UE continues
@@ -1207,6 +1270,8 @@ impl RrcTask {
             tid
         );
         self.set_as_security_context(ctx);
+        self.as_ncc = 0;
+        self.nh_chain = Some(chain);
         self.send_security_mode_complete(tid).await;
         // From here SRB1 is protected both ways (§5.3.4.3). The command took DL
         // COUNT 0 and the Complete UL COUNT 0.
@@ -5456,79 +5521,51 @@ impl RrcTask {
         ))
     }
 
-    /// Handle handover command from RRC Reconfiguration
-    /// Re-derive `KgNB*` and the four AS keys for a handover target
-    /// (TS 33.501 §6.9.2.3.1, Annex A.11; TS 38.331 §5.3.5.7; issue #39).
+    /// Take the `KgNB*` of [`Self::handover_key`] and its four AS keys into use for a
+    /// handover target (TS 33.501 §6.9.2.3.1, Annex A.11; TS 38.331 §5.3.5.7; #39).
     ///
-    /// The gNB derives the same key from the same two inputs — the target's `physCellId`,
-    /// which the command carried, and the target's downlink ARFCN, which is config on
-    /// both ends because the RLS is single-carrier (see `UeConfig::dl_arfcn`). If either
-    /// end binds a different value, every PDCP MAC on the target fails and the UE
-    /// declares handover failure with no indication that a key was the problem — which is
-    /// why this logs both inputs.
-    ///
-    /// **Horizontal or vertical, by the NCC** (TS 33.501 §6.9.2.3.3; #325): the
-    /// signalled `nextHopChainingCount` equal to the UE's means horizontal, from the
-    /// current KgNB; a different one means vertical, from the NH the UE's chain
-    /// reaches at that NCC (see [`Self::kgnb_star_for`]). An N2 handover target keys
-    /// vertically from the AMF's {NH, NCC}, so a UE that derived horizontally there
-    /// failed every PDCP MAC on the target. `keySetChangeIndicator` (a KgNB from a
-    /// new K_AMF after a NAS key change) is not supported and is reported.
-    fn apply_master_key_update(&mut self, update: KeyUpdate, target_pci: u32) {
-        // The KgNB this handover chains from: the one the current AS security context was
-        // derived with. Refused rather than substituted when there is none — a `KgNB*`
-        // built on zeros would make every DRB and SRB on the target fail its MAC, with
-        // nothing to say a key was the problem.
-        let Some(current) = self.as_security.clone() else {
-            warn!(
-                "Handover carries a masterKeyUpdate but this UE has no AS security \
-                 context, so there is no KgNB to chain from; keeping the current keys"
-            );
+    /// The gNB derives the same key from the target's `physCellId` in the command and
+    /// the downlink ARFCN, which is config on both ends because the RLS is
+    /// single-carrier (see `UeConfig::dl_arfcn`). With another value on one end every
+    /// PDCP MAC on the target fails, so both are logged.
+    fn apply_master_key_update(
+        &mut self,
+        update: KeyUpdate,
+        target_pci: u32,
+        (kgnb_star, chain): NewKgnb,
+    ) {
+        let Some(current) = self.as_security.as_ref() else {
             return;
         };
-        if update.vertical {
-            warn!(
-                "Handover sets keySetChangeIndicator (a KgNB from a new K_AMF), which \
-                 this UE does not support; keying by the NCC instead (TS 38.331 §5.3.5.7)"
-            );
-        }
-        let pci = (target_pci % 1008) as u16;
-        let arfcn = self.task_base.config.dl_arfcn;
         let ncc = update.next_hop_chaining_count;
-        let chained = ncc % 8 != self.as_ncc;
-        let (kgnb_star, chain) = match self.kgnb_star_for(ncc, pci, &current.kgnb) {
-            Ok(derived) => derived,
-            Err(e) => {
-                warn!(
-                    "Handover: no KgNB* for NCC {ncc} ({e}); keeping the current keys, \
-                     so the target will not verify this UE (TS 33.501 §6.9.2.3.3)"
-                );
-                return;
-            }
-        };
-        // TS 38.331 §5.3.5.7: "store the nextHopChainingCount value".
-        self.as_ncc = ncc % 8;
-        if let Some(chain) = chain {
-            self.nh_chain = Some(chain);
-        }
         info!(
-            "Handover: re-derived KgNB* {} for PCI {pci}, ARFCN-DL {arfcn} (NCC {ncc})",
-            if chained {
+            "Handover: re-derived KgNB* {} for PCI {}, ARFCN-DL {} (NCC {ncc})",
+            if update.key_set_change {
+                "from the K_AMF of the latest NAS security mode procedure"
+            } else if chain.is_some() {
                 "VERTICALLY from NH"
             } else {
                 "horizontally"
-            }
+            },
+            target_pci % 1008,
+            self.task_base.config.dl_arfcn
         );
-        // The next handover chains from `KgNB*`, which is now this context's own `kgnb` —
-        // so the chain advances rather than repeatedly re-deriving from the original.
-        self.as_security = Some(AsSecurityContext::derive_from_kgnb(
+        // The next handover chains from `KgNB*`, which is now this context's own `kgnb`.
+        let rekeyed = AsSecurityContext::derive_from_kgnb(
             &kgnb_star,
             current.ciphering_algorithm,
             current.integrity_algorithm,
             current.c_rnti,
-        ));
+        );
+        self.as_security = Some(rekeyed);
+        // TS 38.331 §5.3.5.7: "store the nextHopChainingCount value".
+        self.as_ncc = ncc % 8;
+        if chain.is_some() {
+            self.nh_chain = chain;
+        }
     }
 
+    /// Handle handover command from RRC Reconfiguration
     async fn handle_handover_command(&mut self, source_cell_id: i32, mut command: HandoverCommand) {
         // Resolve the target's `physCellId` to a cell this UE can actually hear
         // (issue #107). The command names the target by PCI, which is the 3GPP
@@ -5544,6 +5581,19 @@ impl RrcTask {
         let target_pci = command.target_cell.pci;
         command.target_cell.cell_id = self.resolve_target_cell(target_pci);
         let key_update = command.key_update;
+        let new_key = match key_update.map(|update| self.handover_key(update, target_pci)) {
+            None => None,
+            Some(Ok(key)) => key,
+            Some(Err(e)) => {
+                // TS 38.331 §5.3.5.8.2: "continue using the configuration used prior to
+                // the reception of RRCReconfiguration message", and re-establish
+                warn!("Cannot comply with the handover command: {e} (TS 38.331 §5.3.5.8.2)");
+                self.handover_manager.reset();
+                self.initiate_reestablishment(ReestablishmentTrigger::ReconfigurationFailure)
+                    .await;
+                return;
+            }
+        };
 
         // T304 comes from the command, not from `HandoverManager`'s default. The value is
         // signalled in the `reconfigurationWithSync` and was being decoded and thrown
@@ -5582,7 +5632,9 @@ impl RrcTask {
         // source's radio link is not monitored (§5.3.10.3, #415 review).
         self.rlf_detector.reset();
         if let Some(update) = key_update {
-            self.apply_master_key_update(update, target_pci);
+            if let Some(key) = new_key {
+                self.apply_master_key_update(update, target_pci, key);
+            }
             // The DRBs this UE keeps run on the target's K_UP keys (#325)
             self.rekey_drbs().await;
         }
@@ -7213,9 +7265,14 @@ impl Task for RrcTask {
                                 // that just became forbidden (nextgsim #322).
                                 self.last_cell_selection = None;
                             }
-                            RrcMessage::AsSecurityKey { kgnb, kamf } => {
+                            RrcMessage::AsSecurityKey {
+                                kgnb,
+                                kamf,
+                                security_mode_kgnb,
+                            } => {
                                 debug!("Received KgNB for AS security from NAS plane");
                                 self.set_pending_kgnb(kgnb);
+                                self.set_security_mode_kgnb(security_mode_kgnb);
                                 if let Some(kamf) = kamf {
                                     self.set_kamf(kamf);
                                 }
@@ -7829,6 +7886,7 @@ mod tests {
                 master_key_update: Some(MasterKeyUpdateParams {
                     key_set_change_indicator: false,
                     next_hop_chaining_count: 0,
+                    nas_container: None,
                 }),
             })
             .expect("the gNB's own encoder");
@@ -7922,6 +7980,14 @@ mod tests {
 
     /// A handover command to PCI 407 with `masterKeyUpdate` NCC `ncc`.
     fn keyed_handover_command(ncc: u8) -> HandoverCommand {
+        handover_command_with_key(false, ncc, None)
+    }
+
+    fn handover_command_with_key(
+        key_set_change_indicator: bool,
+        ncc: u8,
+        nas_container: Option<Vec<u8>>,
+    ) -> HandoverCommand {
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
             encode_handover_command, HandoverCommandParams, MasterKeyUpdateParams,
         };
@@ -7932,8 +7998,9 @@ mod tests {
             t304_ms: 1000,
             full_config: true,
             master_key_update: Some(MasterKeyUpdateParams {
-                key_set_change_indicator: false,
+                key_set_change_indicator,
                 next_hop_chaining_count: ncc,
+                nas_container,
             }),
         })
         .expect("encode");
@@ -7957,6 +8024,7 @@ mod tests {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
             task.set_kamf(TEST_KAMF);
             task.nh_chain = Some(NhChain {
+                kamf: Some(TEST_KAMF),
                 nh: [0x5A; 32],
                 ncc: 0,
             });
@@ -8008,9 +8076,12 @@ mod tests {
         let mut task = RrcTask::new(task_base);
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
-            task.set_kamf(TEST_KAMF);
             let nh6 = [0x66; 32];
-            task.nh_chain = Some(NhChain { nh: nh6, ncc: 6 });
+            task.nh_chain = Some(NhChain {
+                kamf: Some(TEST_KAMF),
+                nh: nh6,
+                ncc: 6,
+            });
             task.as_ncc = 6;
             task.handle_handover_command(1, keyed_handover_command(1))
                 .await;
@@ -8036,6 +8107,7 @@ mod tests {
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
             task.nh_chain = Some(NhChain {
+                kamf: None,
                 nh: [0x5A; 32],
                 ncc: 0,
             });
@@ -8044,7 +8116,98 @@ mod tests {
                 .await;
             assert_eq!(task.as_security.as_ref().expect("keyed").kgnb, before);
             assert_eq!(task.as_ncc, 0);
+            assert_eq!(
+                task.reestablishment_proc.trigger(),
+                Some(ReestablishmentTrigger::ReconfigurationFailure)
+            );
         });
+    }
+
+    /// #941, TS 33.501 §6.9.4.4: with keySetChangeIndicator true the UE keys from the
+    /// KgNB of the latest NAS security mode procedure, and a new NH chain with the new
+    /// K_AMF starts there. Before that command the chain stays on the old K_AMF.
+    #[test]
+    fn a_key_set_change_keys_from_the_new_k_amf_941() {
+        use nextgsim_crypto::kdf::{derive_kgnb_star, derive_nh};
+        const NEW_KAMF: [u8; 32] = [0x77; 32];
+        const NEW_KGNB: [u8; 32] = [0x78; 32];
+        let config = test_config();
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(config.clone(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            let nh1 = [0x66; 32];
+            task.nh_chain = Some(NhChain {
+                kamf: Some(TEST_KAMF),
+                nh: nh1,
+                ncc: 1,
+            });
+            task.as_ncc = 1;
+            task.set_kamf(NEW_KAMF);
+            task.set_security_mode_kgnb(Some(NEW_KGNB));
+            for (key_set_change, ncc, base) in [
+                (false, 2, derive_nh(&TEST_KAMF, &nh1)),
+                (true, 0, NEW_KGNB),
+                (false, 1, derive_nh(&NEW_KAMF, &NEW_KGNB)),
+                // Again, with the NCC of an NH that follows the KgNB
+                (true, 1, derive_nh(&NEW_KAMF, &NEW_KGNB)),
+            ] {
+                task.handle_handover_command(
+                    1,
+                    handover_command_with_key(key_set_change, ncc, None),
+                )
+                .await;
+                let keys = task.as_security.as_ref().expect("keyed");
+                assert_eq!(
+                    keys.kgnb,
+                    derive_kgnb_star(&base, 407, config.dl_arfcn),
+                    "{key_set_change} {ncc}"
+                );
+                assert_eq!(task.as_ncc, ncc);
+            }
+        });
+    }
+
+    /// #941, TS 38.331 §5.3.5.8.2: a key update that the UE cannot apply leaves its
+    /// configuration as it was, and the UE re-establishes the connection.
+    #[test]
+    fn a_key_update_that_the_ue_cannot_apply_is_a_reconfiguration_failure_941() {
+        for (command, kgnb) in [
+            (handover_command_with_key(true, 0, None), None),
+            (
+                handover_command_with_key(true, 0, Some(vec![0x7E; 9])),
+                Some([0x78; 32]),
+            ),
+            (
+                handover_command_with_key(false, 0, Some(vec![0x7E; 9])),
+                Some([0x78; 32]),
+            ),
+        ] {
+            let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                while rls_rx.try_recv().is_ok() {}
+                task.set_security_mode_kgnb(kgnb);
+                let before = task.as_security.as_ref().expect("keyed").kgnb;
+                task.handle_handover_command(1, command).await;
+                assert_eq!(task.as_security.as_ref().expect("keyed").kgnb, before);
+                assert!(!task.handover_manager.is_in_progress());
+                assert_eq!(
+                    task.reestablishment_proc.trigger(),
+                    Some(ReestablishmentTrigger::ReconfigurationFailure)
+                );
+                // No RRCReconfigurationComplete
+                while let Ok(msg) = rls_rx.try_recv() {
+                    assert!(!matches!(
+                        msg,
+                        TaskMessage::Message(RlsMessage::RrcPduDelivery { .. })
+                    ));
+                }
+            });
+        }
     }
 
     /// #325: a handover that re-keys re-installs the user-plane keys of the DRBs
@@ -8142,15 +8305,17 @@ mod tests {
     #[test]
     fn a_handover_on_an_unkeyed_ue_does_not_invent_a_key() {
         let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 32);
-        let mut task = RrcTask::new(task_base);
+        let task = RrcTask::new(task_base);
         assert!(task.as_security.is_none(), "precondition: unkeyed");
-        task.apply_master_key_update(
+        let key = task.handover_key(
             crate::rrc::handover::KeyUpdate {
-                vertical: false,
+                key_set_change: false,
                 next_hop_chaining_count: 0,
+                nas_container: false,
             },
             407,
         );
+        assert!(matches!(key, Ok(None)));
         assert!(
             task.as_security.is_none(),
             "an unkeyed UE must stay unkeyed rather than gain a context derived from zeros"
@@ -13091,6 +13256,7 @@ mod tests {
                     camped_connected_and_keyed(&mut task, &mut rls_rx).await;
                 }
                 task.nh_chain = Some(NhChain {
+                    kamf: Some(TEST_KAMF),
                     nh: [1; 32],
                     ncc: 0,
                 });
@@ -16256,6 +16422,7 @@ mod tests {
                 task.set_kamf(TEST_KAMF);
                 // The NH chain the AS SecurityModeCommand starts (NCC 0)
                 task.nh_chain = Some(NhChain {
+                    kamf: Some(TEST_KAMF),
                     nh: [0x5A; 32],
                     ncc: 0,
                 });

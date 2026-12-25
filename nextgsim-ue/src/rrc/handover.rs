@@ -121,15 +121,14 @@ pub struct HandoverCommand {
 /// TS 33.501 §6.9.2.3.1; issue #39).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyUpdate {
-    /// `keySetChangeIndicator`: `true` for a **vertical** derivation from a fresh NH,
-    /// `false` for a **horizontal** one from the UE's current `KgNB`.
-    ///
-    /// A named field rather than a bare bool at the call site, because only the vertical
-    /// case gives forward security against a compromised source gNB — and the two derive
-    /// *different* keys, so guessing makes every PDCP MAC on the target fail.
-    pub vertical: bool,
+    /// `keySetChangeIndicator`: `true` for a `KgNB` from the K_AMF that the latest NAS
+    /// security mode procedure took into use (TS 33.501 §6.9.4.4), `false` for one from
+    /// the current `KgNB` or the NH, which the NCC decides.
+    pub key_set_change: bool,
     /// `nextHopChainingCount` the derivation chains on.
     pub next_hop_chaining_count: u8,
+    /// Whether the update has a `nas-Container`, which this UE cannot process.
+    pub nas_container: bool,
 }
 
 /// Handover manager for UE
@@ -398,11 +397,11 @@ pub fn parse_handover_command(pdu: &[u8]) -> Option<HandoverCommand> {
             ssb_offset: None,
         },
         // `masterKeyUpdate` is the IE that says the UE re-keys, and it IS in the command
-        // now (issue #39). Its `keySetChangeIndicator` decides vertical vs horizontal,
-        // which is a security property and not a flag -- see `KeyUpdate`.
+        // now (issue #39), see `KeyUpdate`.
         key_update: decoded.master_key_update.map(|u| KeyUpdate {
-            vertical: u.key_set_change_indicator,
+            key_set_change: u.key_set_change_indicator,
             next_hop_chaining_count: u.next_hop_chaining_count,
+            nas_container: u.nas_container.is_some(),
         }),
         full_config: decoded.full_config,
         transaction_id: decoded.rrc_transaction_id,
@@ -566,8 +565,8 @@ mod tests {
         );
     }
 
-    /// #39: a `masterKeyUpdate` on the wire reaches the parsed command, with the
-    /// `keySetChangeIndicator` that decides vertical vs horizontal.
+    /// #39: a `masterKeyUpdate` on the wire reaches the parsed command, with its
+    /// `keySetChangeIndicator` and whether it has a `nas-Container` (#941).
     ///
     /// The IE used to be absent from every command this gNB built, so
     /// `new_security_config` was hardcoded `false` and read by nothing.
@@ -576,7 +575,7 @@ mod tests {
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
             encode_handover_command, HandoverCommandParams, MasterKeyUpdateParams,
         };
-        for (vertical, ncc) in [(false, 0u8), (true, 5u8)] {
+        for (key_set_change, ncc) in [(false, 0u8), (true, 5u8)] {
             let pdu = encode_handover_command(&HandoverCommandParams {
                 rrc_transaction_id: 1,
                 target_phys_cell_id: 407,
@@ -584,8 +583,9 @@ mod tests {
                 t304_ms: 1000,
                 full_config: true,
                 master_key_update: Some(MasterKeyUpdateParams {
-                    key_set_change_indicator: vertical,
+                    key_set_change_indicator: key_set_change,
                     next_hop_chaining_count: ncc,
+                    nas_container: key_set_change.then(|| vec![0x7E; 9]),
                 }),
             })
             .expect("encode");
@@ -593,11 +593,10 @@ mod tests {
             assert_eq!(
                 cmd.key_update,
                 Some(KeyUpdate {
-                    vertical,
-                    next_hop_chaining_count: ncc
+                    key_set_change,
+                    next_hop_chaining_count: ncc,
+                    nas_container: key_set_change,
                 }),
-                "vertical={vertical} NCC={ncc}: both fields must survive, because the \
-                 two chainings derive DIFFERENT keys"
             );
         }
     }

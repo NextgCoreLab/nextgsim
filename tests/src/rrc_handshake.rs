@@ -811,6 +811,18 @@ async fn a_re_establishment_with_a_new_ncc_completes_on_the_vertical_key() {
 /// Complete was unreadable and SRB1 dead after every handover.
 #[tokio::test]
 async fn an_n2_handover_under_as_security_agrees_end_to_end() {
+    Box::pin(n2_handover_agrees(false)).await;
+}
+
+/// #941: the same handover after a NAS security mode procedure with a new K_AMF. The
+/// target has the KgNB that the AMF derived from it with NCC 0, and the command has
+/// keySetChangeIndicator true (TS 33.501 §6.9.2.3.3, §6.9.4.4).
+#[tokio::test]
+async fn an_n2_handover_with_a_new_k_amf_agrees_end_to_end_941() {
+    Box::pin(n2_handover_agrees(true)).await;
+}
+
+async fn n2_handover_agrees(new_k_amf: bool) {
     use nextgsim_crypto::kdf::{
         derive_kgnb_star, derive_nh, derive_rrc_up_key, AlgorithmTypeDistinguisher,
     };
@@ -857,8 +869,17 @@ async fn an_n2_handover_under_as_security_agrees_end_to_end() {
     }
 
     // The target's admission: KgNB* vertical from the AMF's NH(1)
-    let nh1 = derive_nh(&KAMF, &KGNB);
-    let kgnb_star = derive_kgnb_star(&nh1, target_pci, target_config.dl_arfcn);
+    // The {NH, NCC} of the AMF
+    let (nh, ncc) = if new_k_amf {
+        let (kamf, kgnb) = ([0x77; 32], [0x78; 32]);
+        ue.set_pending_kgnb(kgnb);
+        ue.set_kamf(kamf);
+        ue.set_security_mode_kgnb(Some(kgnb));
+        (kgnb, 0)
+    } else {
+        (derive_nh(&KAMF, &KGNB), 1)
+    };
+    let kgnb_star = derive_kgnb_star(&nh, target_pci, target_config.dl_arfcn);
     target.handle_expect_secured_handover_arrival(
         ADMITTED,
         C_RNTI,
@@ -869,7 +890,7 @@ async fn an_n2_handover_under_as_security_agrees_end_to_end() {
             ciphering_alg_id: 2,
             c_rnti: C_RNTI,
             phys_cell_id: target_pci,
-            next_hop_chaining_count: 1,
+            next_hop_chaining_count: ncc,
             kgnb: kgnb_star,
         }),
     );
@@ -882,8 +903,9 @@ async fn an_n2_handover_under_as_security_agrees_end_to_end() {
         t304_ms: 1000,
         full_config: true,
         master_key_update: Some(MasterKeyUpdateParams {
-            key_set_change_indicator: false,
-            next_hop_chaining_count: 1,
+            key_set_change_indicator: new_k_amf,
+            next_hop_chaining_count: ncc,
+            nas_container: None,
         }),
     })
     .expect("encode the handover command");
@@ -894,7 +916,7 @@ async fn an_n2_handover_under_as_security_agrees_end_to_end() {
     assert_eq!(
         ue.as_security().expect("re-keyed").k_rrc_int,
         derive_rrc_up_key(&kgnb_star, AlgorithmTypeDistinguisher::RrcInt, 2),
-        "the UE derives the target's KgNB* vertically from NH(1)"
+        "the UE derives the target's KgNB*"
     );
 
     // The UE's RRCReconfigurationComplete reaches the target, protected
@@ -1011,6 +1033,7 @@ async fn a_re_establishment_commits_the_nh_chain_for_the_next_handover() {
         master_key_update: Some(MasterKeyUpdateParams {
             key_set_change_indicator: false,
             next_hop_chaining_count: 0,
+            nas_container: None,
         }),
     })
     .expect("encode the handover command");
