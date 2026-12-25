@@ -10,6 +10,9 @@
 
 use crate::codec::generated::*;
 use crate::codec::{decode_aper, decode_ngap_pdu, encode_aper, encode_ngap_pdu, NgapCodecError};
+use crate::procedures::initial_ue_message::{
+    build_user_location_info, parse_nr_location, UserLocationInfoNr,
+};
 use crate::procedures::location_reporting::{
     parse_location_reporting_request, LocationReportingRequest,
 };
@@ -1521,15 +1524,6 @@ pub fn parse_handover_failure(pdu: &NGAP_PDU) -> Result<HandoverFailureData, Han
 // Handover Notify (Target gNB -> AMF)
 // ============================================================================
 
-/// User Location Information for Handover Notify
-#[derive(Debug, Clone)]
-pub struct UserLocationInfoNr {
-    /// NR CGI
-    pub nr_cgi: NrCgiValue,
-    /// TAI
-    pub tai: TaiValue,
-}
-
 /// NR CGI (NR Cell Global Identity)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NrCgiValue {
@@ -1557,6 +1551,8 @@ pub struct HandoverNotifyData {
     pub amf_ue_ngap_id: u64,
     /// RAN UE NGAP ID
     pub ran_ue_ngap_id: u32,
+    /// User Location Information
+    pub user_location_info: UserLocationInfoNr,
 }
 
 /// Build a Handover Notify PDU
@@ -1582,7 +1578,7 @@ pub fn build_handover_notify(params: &HandoverNotifyParams) -> Result<NGAP_PDU, 
     });
 
     // IE: UserLocationInformation (mandatory)
-    let user_location_info = build_user_location_info_nr(&params.user_location_info);
+    let user_location_info = build_user_location_info(&params.user_location_info);
     protocol_ies.push(HandoverNotifyProtocolIEs_Entry {
         id: ProtocolIE_ID(ID_USER_LOCATION_INFORMATION),
         criticality: Criticality(Criticality::IGNORE),
@@ -1600,37 +1596,6 @@ pub fn build_handover_notify(params: &HandoverNotifyParams) -> Result<NGAP_PDU, 
     };
 
     Ok(NGAP_PDU::InitiatingMessage(initiating_message))
-}
-
-fn build_user_location_info_nr(info: &UserLocationInfoNr) -> UserLocationInformation {
-    use bitvec::prelude::*;
-
-    // NR Cell Identity is 36 bits
-    let mut nr_cell_identity_bv: BitVec<u8, Msb0> = BitVec::with_capacity(36);
-    for i in (0..36).rev() {
-        nr_cell_identity_bv.push((info.nr_cgi.nr_cell_identity >> i) & 1 == 1);
-    }
-
-    let nr_cgi = NR_CGI {
-        plmn_identity: PLMNIdentity(info.nr_cgi.plmn_identity.to_vec()),
-        nr_cell_identity: NRCellIdentity(nr_cell_identity_bv),
-        ie_extensions: None,
-    };
-
-    let tai = TAI {
-        plmn_identity: PLMNIdentity(info.tai.plmn_identity.to_vec()),
-        tac: TAC(info.tai.tac.to_vec()),
-        ie_extensions: None,
-    };
-
-    let user_location_info_nr = UserLocationInformationNR {
-        nr_cgi,
-        tai,
-        time_stamp: None,
-        ie_extensions: None,
-    };
-
-    UserLocationInformation::UserLocationInformationNR(user_location_info_nr)
 }
 
 /// Parse a Handover Notify from an NGAP PDU
@@ -1657,6 +1622,7 @@ pub fn parse_handover_notify(pdu: &NGAP_PDU) -> Result<HandoverNotifyData, Hando
 
     let mut amf_ue_ngap_id: Option<u64> = None;
     let mut ran_ue_ngap_id: Option<u32> = None;
+    let mut user_location_info: Option<UserLocationInfoNr> = None;
 
     for ie in &notify.protocol_i_es.0 {
         match &ie.value {
@@ -1665,6 +1631,9 @@ pub fn parse_handover_notify(pdu: &NGAP_PDU) -> Result<HandoverNotifyData, Hando
             }
             HandoverNotifyProtocolIEs_EntryValue::Id_RAN_UE_NGAP_ID(id) => {
                 ran_ue_ngap_id = Some(id.0);
+            }
+            HandoverNotifyProtocolIEs_EntryValue::Id_UserLocationInformation(info) => {
+                user_location_info = parse_nr_location(info);
             }
             _ => {}
         }
@@ -1675,6 +1644,9 @@ pub fn parse_handover_notify(pdu: &NGAP_PDU) -> Result<HandoverNotifyData, Hando
             .ok_or_else(|| HandoverError::MissingMandatoryIe("AMF-UE-NGAP-ID".to_string()))?,
         ran_ue_ngap_id: ran_ue_ngap_id
             .ok_or_else(|| HandoverError::MissingMandatoryIe("RAN-UE-NGAP-ID".to_string()))?,
+        user_location_info: user_location_info.ok_or_else(|| {
+            HandoverError::MissingMandatoryIe("UserLocationInformation".to_string())
+        })?,
     })
 }
 
@@ -2230,6 +2202,7 @@ pub fn decode_handover_cancel_acknowledge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procedures::initial_ue_message::{NrCgi, Tai};
 
     fn create_test_handover_cancel_params() -> HandoverCancelParams {
         HandoverCancelParams {
@@ -2244,14 +2217,16 @@ mod tests {
             amf_ue_ngap_id: 12345,
             ran_ue_ngap_id: 67890,
             user_location_info: UserLocationInfoNr {
-                nr_cgi: NrCgiValue {
+                nr_cgi: NrCgi {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     nr_cell_identity: 0x000000001, // 36-bit value
                 },
-                tai: TaiValue {
+                tai: Tai {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     tac: [0x00, 0x00, 0x01],
                 },
+                time_stamp: None,
+                nid: None,
             },
         }
     }

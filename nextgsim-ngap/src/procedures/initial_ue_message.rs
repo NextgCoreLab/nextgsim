@@ -111,7 +111,7 @@ impl From<UeContextRequestValue> for UEContextRequest {
 }
 
 /// User Location Information for NR (5G)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserLocationInfoNr {
     /// NR Cell Global Identity
     pub nr_cgi: NrCgi,
@@ -119,6 +119,8 @@ pub struct UserLocationInfoNr {
     pub tai: Tai,
     /// Time stamp (optional)
     pub time_stamp: Option<[u8; 4]>,
+    /// Network Identifier of an SNPN cell (44 bits, TS 38.413 §9.3.3.42)
+    pub nid: Option<u64>,
 }
 
 /// NR Cell Global Identity
@@ -169,6 +171,9 @@ pub struct InitialUeMessageParams {
     pub ue_context_request: Option<UeContextRequestValue>,
     /// Allowed NSSAI (optional)
     pub allowed_nssai: Option<Vec<AllowedSnssai>>,
+    /// The UE identified itself as a RedCap UE in random access
+    /// (TS 38.413 §9.3.1.228)
+    pub redcap: bool,
 }
 
 /// Allowed S-NSSAI item
@@ -197,6 +202,8 @@ pub struct InitialUeMessageData {
     pub amf_set_id: Option<u16>,
     /// UE Context Request (optional)
     pub ue_context_request: Option<UeContextRequestValue>,
+    /// RedCap Indication
+    pub redcap: bool,
 }
 
 // ============================================================================
@@ -292,6 +299,17 @@ pub fn build_initial_ue_message(
         });
     }
 
+    // IE: RedCapIndication (optional)
+    if params.redcap {
+        protocol_ies.push(InitialUEMessageProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_RED_CAP_INDICATION),
+            criticality: Criticality(Criticality::IGNORE),
+            value: InitialUEMessageProtocolIEs_EntryValue::Id_RedCapIndication(RedCapIndication(
+                RedCapIndication::REDCAP,
+            )),
+        });
+    }
+
     let initial_ue_message = InitialUEMessage {
         protocol_i_es: InitialUEMessageProtocolIEs(protocol_ies),
     };
@@ -305,7 +323,7 @@ pub fn build_initial_ue_message(
     Ok(NGAP_PDU::InitiatingMessage(initiating_message))
 }
 
-fn build_user_location_info(info: &UserLocationInfoNr) -> UserLocationInformation {
+pub(crate) fn build_user_location_info(info: &UserLocationInfoNr) -> UserLocationInformation {
     // Build NR-CGI
     let nr_cgi = build_nr_cgi(&info.nr_cgi);
 
@@ -319,10 +337,33 @@ fn build_user_location_info(info: &UserLocationInfoNr) -> UserLocationInformatio
         nr_cgi,
         tai,
         time_stamp,
-        ie_extensions: None,
+        ie_extensions: info.nid.map(|nid| {
+            UserLocationInformationNRIE_Extensions(vec![
+                UserLocationInformationNRIE_Extensions_Entry {
+                    id: ProtocolExtensionID(ID_NID),
+                    criticality: Criticality(Criticality::REJECT),
+                    extension_value:
+                        UserLocationInformationNRIE_Extensions_EntryExtensionValue::Id_NID(
+                            build_nid(nid),
+                        ),
+                },
+            ])
+        }),
     };
 
     UserLocationInformation::UserLocationInformationNR(user_location_info_nr)
+}
+
+/// The NID IE (TS 38.413 §9.3.3.42) of the 44 low bits of `nid`.
+pub(crate) fn build_nid(nid: u64) -> NID {
+    NID((0..44).rev().map(|i| (nid >> i) & 1 == 1).collect())
+}
+
+/// The value of a NID IE.
+pub(crate) fn parse_nid(nid: &NID) -> u64 {
+    nid.0
+        .iter()
+        .fold(0, |value, bit| value << 1 | u64::from(*bit))
 }
 
 /// Build an NR-CGI from the `NrCgi` struct
@@ -440,6 +481,7 @@ pub fn parse_initial_ue_message(
     let mut five_g_s_tmsi: Option<FiveGSTmsi> = None;
     let mut amf_set_id: Option<u16> = None;
     let mut ue_context_request: Option<UeContextRequestValue> = None;
+    let mut redcap = false;
 
     for ie in &initial_ue_message.protocol_i_es.0 {
         match &ie.value {
@@ -466,6 +508,9 @@ pub fn parse_initial_ue_message(
             {
                 ue_context_request = Some(UeContextRequestValue::Requested);
             }
+            InitialUEMessageProtocolIEs_EntryValue::Id_RedCapIndication(indication) => {
+                redcap = indication.0 == RedCapIndication::REDCAP;
+            }
             _ => {
                 // Ignore other IEs
             }
@@ -487,12 +532,20 @@ pub fn parse_initial_ue_message(
         five_g_s_tmsi,
         amf_set_id,
         ue_context_request,
+        redcap,
     })
 }
 
 fn parse_user_location_info(
     info: &UserLocationInformation,
 ) -> Result<UserLocationInfoNr, InitialUeMessageError> {
+    parse_nr_location(info).ok_or_else(|| {
+        InitialUeMessageError::InvalidIeValue("Expected UserLocationInformationNR".to_string())
+    })
+}
+
+/// The NR User Location Information of `info`; `None` for another access.
+pub(crate) fn parse_nr_location(info: &UserLocationInformation) -> Option<UserLocationInfoNr> {
     match info {
         UserLocationInformation::UserLocationInformationNR(nr_info) => {
             let nr_cgi = parse_nr_cgi(&nr_info.nr_cgi);
@@ -502,15 +555,23 @@ fn parse_user_location_info(
                 .as_ref()
                 .and_then(|ts| ts.0.as_slice().try_into().ok());
 
-            Ok(UserLocationInfoNr {
+            let nid = nr_info.ie_extensions.as_ref().and_then(|extensions| {
+                extensions.0.iter().find_map(|e| match &e.extension_value {
+                    UserLocationInformationNRIE_Extensions_EntryExtensionValue::Id_NID(nid) => {
+                        Some(parse_nid(nid))
+                    }
+                    _ => None,
+                })
+            });
+
+            Some(UserLocationInfoNr {
                 nr_cgi,
                 tai,
                 time_stamp,
+                nid,
             })
         }
-        _ => Err(InitialUeMessageError::InvalidIeValue(
-            "Expected UserLocationInformationNR".to_string(),
-        )),
+        _ => None,
     }
 }
 
@@ -672,12 +733,14 @@ mod tests {
                     tac: [0x00, 0x00, 0x01], // TAC = 1
                 },
                 time_stamp: None,
+                nid: None,
             },
             rrc_establishment_cause: RrcEstablishmentCauseValue::MoSignalling,
             five_g_s_tmsi: None,
             amf_set_id: None,
             ue_context_request: Some(UeContextRequestValue::Requested),
             allowed_nssai: None,
+            redcap: false,
         }
     }
 
@@ -825,5 +888,36 @@ mod tests {
         let params = create_test_params();
         let pdu = build_initial_ue_message(&params).expect("Failed to build message");
         assert!(is_initial_ue_message(&pdu));
+    }
+
+    /// #942: the NID of an SNPN cell is in the location, and nothing is without one.
+    #[test]
+    fn the_nid_is_in_the_user_location() {
+        let mut location = create_test_params().user_location_info;
+        let plain = build_user_location_info(&location);
+        assert_eq!(parse_nr_location(&plain), Some(location.clone()));
+        location.nid = Some(0x7AB_0123_4567);
+        let ie = build_user_location_info(&location);
+        assert_eq!(parse_nr_location(&ie), Some(location));
+        let bytes = crate::codec::encode_aper(&ie).expect("encode");
+        // One extension: id-NID (263), reject, 6 octets, 44 bits and 4 of padding.
+        assert_eq!(
+            bytes[bytes.len() - 12..],
+            [0, 0, 0x01, 0x07, 0x00, 6, 0x7A, 0xB0, 0x12, 0x34, 0x56, 0x70]
+        );
+    }
+
+    /// #943: the RedCap Indication IE is there for a RedCap UE only.
+    #[test]
+    fn the_redcap_indication_is_sent_for_a_redcap_ue_only() {
+        // id-RedCapIndication (333), ignore, one octet: redcap.
+        let ie = [0x01, 0x4D, 0x40, 0x01, 0x00];
+        for redcap in [false, true] {
+            let mut params = create_test_params();
+            params.redcap = redcap;
+            let bytes = encode_initial_ue_message(&params).expect("encode");
+            assert_eq!(bytes.ends_with(&ie), redcap);
+            assert_eq!(decode_initial_ue_message(&bytes).unwrap().redcap, redcap);
+        }
     }
 }

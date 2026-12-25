@@ -1677,7 +1677,7 @@ impl RlsTask {
                     }
                     // A new connection starts, or this one is established again:
                     // the old SRB1 has nothing more to deliver.
-                    RrcChannel::UlCcch | RrcChannel::UlCcch1 => sender.discard(),
+                    _ if channel.is_ul_ccch() => sender.discard(),
                     _ => {}
                 }
                 self.send_rls_message(dest, &RlsProtocolMessage::PduTransmission(transmission))

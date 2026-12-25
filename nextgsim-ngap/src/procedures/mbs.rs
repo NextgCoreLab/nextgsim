@@ -44,6 +44,7 @@
 
 use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
+use crate::procedures::initial_ue_message::{build_nid, parse_nid};
 use thiserror::Error;
 
 /// Errors that can occur during MBS procedures
@@ -147,13 +148,7 @@ fn parse_mbs_session_id(id: &MBS_SessionID) -> Result<MbsSessionId, MbsError> {
         ))
     })?;
 
-    // NID is BIT STRING (SIZE(44)); pack the bits MSB-first into a u64.
-    let nid = id.nid.as_ref().map(|nid| {
-        nid.0
-            .iter()
-            .take(44)
-            .fold(0u64, |acc, bit| (acc << 1) | u64::from(*bit))
-    });
+    let nid = id.nid.as_ref().map(parse_nid);
 
     Ok(MbsSessionId { tmgi, nid })
 }
@@ -162,14 +157,7 @@ fn parse_mbs_session_id(id: &MBS_SessionID) -> Result<MbsSessionId, MbsError> {
 fn build_mbs_session_id(id: &MbsSessionId) -> MBS_SessionID {
     MBS_SessionID {
         tmgi: TMGI(id.tmgi.to_vec()),
-        nid: id.nid.map(|nid| {
-            // Emit the 44 significant bits MSB-first, matching the parse above.
-            let mut bits = bitvec::vec::BitVec::<u8, bitvec::order::Msb0>::with_capacity(44);
-            for i in (0..44).rev() {
-                bits.push((nid >> i) & 1 == 1);
-            }
-            NID(bits)
-        }),
+        nid: id.nid.map(build_nid),
         ie_extensions: None,
     }
 }

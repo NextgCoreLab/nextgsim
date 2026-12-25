@@ -54,6 +54,10 @@ pub enum ConfigValidationError {
     #[error("Invalid PLMN: {0}")]
     InvalidPlmn(String),
 
+    /// The NID of `snpn_config` is not one
+    #[error("Invalid snpn_config.nid: {0:?} is not 11 hexadecimal digits (TS 23.003 §12.7.1)")]
+    InvalidNid(String),
+
     /// No AMF configured
     #[error("No AMF configured: at least one AMF must be specified")]
     NoAmfConfigured,
@@ -213,6 +217,11 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
 
     // Validate PLMN
     validate_plmn(&config.plmn)?;
+    if let Some(snpn) = &config.snpn_config {
+        if snpn.nid_value().is_none() {
+            return Err(ConfigValidationError::InvalidNid(snpn.nid.clone()));
+        }
+    }
 
     // A shadowing field that cannot exist fails startup (nextgsim#467)
     config
@@ -869,5 +878,34 @@ upf_port: 2152
         // Minimum valid TAC
         config.tac = 1;
         assert!(validate_gnb_config(&config).is_ok());
+    }
+
+    /// #942: a NID is 11 hexadecimal digits; another one is refused at start.
+    #[test]
+    fn a_wrong_nid_is_refused() {
+        for (nid, value) in [
+            ("7AB01234567", Some(0x7AB_0123_4567)),
+            ("7ab01234567", Some(0x7AB_0123_4567)),
+            ("fffffffffff", Some((1 << 44) - 1)),
+            ("", None),
+            ("7AB0123456", None),
+            ("7AB012345678", None),
+            ("7AB0123456G", None),
+            ("+7AB0123456", None),
+        ] {
+            let mut config = valid_config();
+            let snpn = nextgsim_common::config::SnpnConfig {
+                nid: nid.to_string(),
+                cag_ids: Vec::new(),
+                onboarding_enabled: false,
+            };
+            assert_eq!(snpn.nid_value(), value, "{nid}");
+            config.snpn_config = Some(snpn);
+            let expected = match value {
+                Some(_) => Ok(()),
+                None => Err(ConfigValidationError::InvalidNid(nid.to_string())),
+            };
+            assert_eq!(validate_gnb_config(&config), expected, "{nid}");
+        }
     }
 }

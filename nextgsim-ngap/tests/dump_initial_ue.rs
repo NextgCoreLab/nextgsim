@@ -23,6 +23,7 @@ fn dump_bytes() {
                 tac: [0x00, 0x00, 0x01],
             },
             time_stamp: None,
+            nid: None,
         },
         rrc_establishment_cause: RrcEstablishmentCauseValue::MoSignalling,
         five_g_s_tmsi: None,
@@ -30,6 +31,7 @@ fn dump_bytes() {
         ue_context_request: Some(UeContextRequestValue::Requested),
         // The deployed gNB sets this when the UE requests a slice.
         allowed_nssai: Some(vec![AllowedSnssai { sst: 1, sd: None }]),
+        redcap: false,
     };
     let pdu = build_initial_ue_message(&params).expect("build");
     let bytes = encode_ngap_pdu(&pdu).expect("encode");

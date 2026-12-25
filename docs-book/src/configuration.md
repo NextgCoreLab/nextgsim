@@ -153,7 +153,7 @@ si_broadcast_period_ms: 80
 | `ntn_config.ephemeris` | object | 600 km LEO over 0°N 0°E | The satellite's ECEF `position_m` and `velocity_m_s`, broadcast as SIB19's `ephemerisInfo`. A value outside `EphemerisInfo-r17`'s range is refused and no SIB19 is broadcast |
 | `ntn_config.ul_sync_validity_s` | u16 | 30 | `ntn-UlSyncValidityDuration` in seconds: one of 5..60 in steps of 5, 120, 180, 240, 900 |
 | `ntn_config` (other keys) | | | `satellite_type`, `satellite_id`, `propagation_delay_us`, `common_ta_us`, `k_offset`, `cell_center_lat`, `cell_center_lon` and `cell_radius_km` are required inside the block; `earth_fixed`, `autonomous_ta` and `max_doppler_hz` are optional |
-| `snpn_config` | object | none | SNPN cell: `nid` (required inside the block), `cag_ids`, `onboarding_enabled` |
+| `snpn_config` | object | none | SNPN cell: `nid` (required inside the block, 11 hexadecimal digits), `cag_ids`, `onboarding_enabled`. The gNB sends the NID to the AMF in NG SETUP REQUEST, RAN CONFIGURATION UPDATE and every user location (TS 38.413) |
 | `mbs_enabled`, `prose_enabled`, `lcs_enabled`, `xr_qos_enabled`, `ai_ml_nr_enabled`, `ambient_iot_enabled`, `uav_enabled`, `ranging_enabled`, `energy_saving_enabled` | bool | false | Rel-17/18 feature flags. `energy_saving_enabled` spawns the energy-saving task |
 
 ### 6G research flags (gNB)
@@ -285,7 +285,7 @@ nextgcore. Each is inert unless set.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `redcap` | bool | false | **RedCap** (Rel-17). The UE signals reduced capability in the Registration Request; the AMF caps UE-AMBR and the SMF reduces session-AMBR (nextgcore knobs `REDCAP_SESS_AMBR_DL_BPS` / `REDCAP_SESS_AMBR_UL_BPS`) |
+| `redcap` | bool | false | **RedCap** (Rel-17). The UE sets up its connection as a RedCap UE, which the gNB passes to the AMF in INITIAL UE MESSAGE, and signals reduced capability in the Registration Request; the AMF caps UE-AMBR and the SMF reduces session-AMBR (nextgcore knobs `REDCAP_SESS_AMBR_DL_BPS` / `REDCAP_SESS_AMBR_UL_BPS`) |
 | `redcap_r18` | object | none | Rel-18 RedCap extensions |
 | `snpn_config` | object | none | **SNPN** (TS 23.501 §5.30). The UE includes the NID in the Registration Request and only selects a cell broadcasting a matching NID |
 | `snpn_config.nid` | string | - | Network Identifier (required inside the block), for example `"7AB01234567"`. The AMF accepts it only if it is in `AMF_SNPN_ALLOWED_NIDS` (or that variable is unset), otherwise rejects with 5GMM cause #75 |

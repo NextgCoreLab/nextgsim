@@ -86,6 +86,7 @@ impl Gnb {
         self.ngap(NgapMessage::InitialNasDelivery {
             ue_id,
             pdu: OctetString::from_slice(&[0x7e, 0x00, 0x41]),
+            redcap: false,
             rrc_establishment_cause: 3,
             registered_amf: None,
             s_nssai_list: vec![],

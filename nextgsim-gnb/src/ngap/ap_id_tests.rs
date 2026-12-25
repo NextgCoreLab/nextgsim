@@ -681,3 +681,64 @@ async fn a_repeated_session_setup_fails() {
         assert_eq!(ctx.get_pdu_session(6).is_some(), !set_up.is_empty());
     }
 }
+
+/// #942: every message with a location, and the two with the supported TAs, name the SNPN
+/// of the cell. Without `snpn_config` none does.
+#[tokio::test]
+async fn an_snpn_cell_gives_the_amf_its_nid() {
+    let nid = [0x7A, 0xB0, 0x12, 0x34, 0x56, 0x70];
+    let location = [&[0x01, 0x07, 0x00, 6][..], &nid].concat();
+    let npn_support = [&[0x01, 0x02, 0x00, 7, 0][..], &nid].concat();
+    for snpn in [false, true] {
+        let mut gnb = Gnb::new(&[(1, 0)]);
+        gnb.ue(1, 1, Some(7)).await;
+        gnb.add_session(1, 5);
+        let nas = || OctetString::from_slice(&[0x7e, 0, 0x41]);
+        let task = &mut gnb.task;
+        std::sync::Arc::make_mut(&mut task.task_base.config).snpn_config =
+            snpn.then(|| nextgsim_common::config::SnpnConfig {
+                nid: "7ab01234567".to_string(),
+                cag_ids: Vec::new(),
+                onboarding_enabled: false,
+            });
+        task.handle_initial_nas_delivery(2, nas(), false, 3, None, Vec::new())
+            .await;
+        task.handle_uplink_nas_delivery(1, nas()).await;
+        task.send_handover_notify(1, 1, 7, 1).await;
+        task.send_path_switch_request(1, 7).await;
+        let report = LocationReportDue {
+            event: nextgsim_ngap::procedures::location_reporting::LocationEvent::Direct,
+            areas: Vec::new(),
+        };
+        task.send_location_report(1, report).await;
+        task.send_ran_configuration_update(1, false).await;
+        task.send_ng_setup_request(1).await;
+        let sent = gnb.sent();
+        let procedures: Vec<u8> = sent.iter().map(|(_, _, pdu)| pdu[1]).collect();
+        assert_eq!(procedures, [15, 46, 11, 25, 18, 35, 21]);
+        for (_, _, pdu) in sent {
+            let ie = if matches!(pdu[1], 35 | 21) {
+                &npn_support
+            } else {
+                &location
+            };
+            let found = pdu.windows(ie.len()).any(|w| w == ie);
+            assert_eq!(found, snpn, "procedure {}", pdu[1]);
+        }
+    }
+}
+
+/// #943: the AMF gets the RedCap Indication for a UE that set up as one.
+#[tokio::test]
+async fn the_amf_gets_the_redcap_indication() {
+    use nextgsim_ngap::procedures::initial_ue_message::decode_initial_ue_message;
+    for redcap in [false, true] {
+        let mut gnb = Gnb::new(&[(1, 0)]);
+        let nas = OctetString::from_slice(&[0x7e, 0, 0x41]);
+        gnb.task
+            .handle_initial_nas_delivery(1, nas, redcap, 3, None, Vec::new())
+            .await;
+        let message = decode_initial_ue_message(&gnb.sent()[0].2).expect("INITIAL UE MESSAGE");
+        assert_eq!(message.redcap, redcap);
+    }
+}

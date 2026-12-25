@@ -7,8 +7,7 @@
 
 use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
-use crate::procedures::initial_ue_message::UserLocationInfoNr;
-use crate::procedures::nas_transport::build_user_location_info;
+use crate::procedures::initial_ue_message::{build_user_location_info, UserLocationInfoNr};
 use crate::procedures::ng_setup::{parse_global_gnb_id, GnbId};
 use crate::procedures::ue_context_release::{build_cause, UeContextReleaseCause};
 use bitvec::prelude::*;
