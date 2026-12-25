@@ -1138,6 +1138,17 @@ pub enum RlsMessage {
         /// UE ID
         ue_id: i32,
     },
+    /// UE `ue_id` starts a new RRC connection although its last one has not ended here
+    /// (from RRC, #916). The old one keeps the id until the AMF has released it. The UE
+    /// gets a new id, under which `pdu` is delivered to RRC again.
+    UeStartsAnew {
+        /// The id of the old connection
+        ue_id: i32,
+        /// The channel of `pdu`: UL-CCCH or UL-CCCH1
+        rrc_channel: RrcChannel,
+        /// The message that starts the new connection
+        pdu: OctetString,
+    },
     /// The DRBs NGAP set up for one PDU session (#683): the RLS task records the
     /// session each bearer belongs to, so an uplink SDU finds the session's GTP-U
     /// tunnel and its RLC entity runs the mode the DRB setup stated, whichever

@@ -670,8 +670,18 @@ async fn send_uplink_rrc(
     channel: RrcChannel,
     data: OctetString,
 ) {
+    send_uplink_rrc_as(UE_ID, tx, channel, data).await;
+}
+
+/// [`send_uplink_rrc`] from the UE that the gNB hears as `ue_id`.
+async fn send_uplink_rrc_as(
+    ue_id: i32,
+    tx: &nextgsim_gnb::TaskHandle<GnbRrcMessage>,
+    channel: RrcChannel,
+    data: OctetString,
+) {
     tx.send(GnbRrcMessage::UplinkRrc {
-        ue_id: UE_ID,
+        ue_id,
         rrc_channel: channel,
         data,
         c_rnti: None,
@@ -997,10 +1007,9 @@ async fn a_resume_with_a_wrong_resume_mac_i_is_rejected() {
 /// breaks — a retained context would still answer — and it needs no test-only
 /// accessor.
 ///
-/// Revert-verified: remove the `discard_suspended_for_ue` call from
-/// `process_rrc_setup_request` (nextgsim-gnb/src/rrc/connection.rs) and the final
-/// assertion fails, because the gNB answers the replayed resume with an `RRCResume`
-/// off the context it should have dropped.
+/// Without the `discard_suspended_for_ue` call in `end_lost_connection`
+/// (nextgsim-gnb/src/rrc/task.rs) the final assertion fails: the gNB answers the
+/// replayed resume with an `RRCResume` off the context it should have dropped.
 #[tokio::test]
 async fn a_fallback_to_idle_leaves_no_stale_i_rnti_context() {
     let mut ue = register_and_key_a_ue().await;
@@ -1074,7 +1083,23 @@ async fn a_fallback_to_idle_leaves_no_stale_i_rnti_context() {
         RrcChannel::UlCcch,
         "a re-establishing UE sends an RRCSetupRequest on UL-CCCH"
     );
-    send_uplink_rrc(&ue.gnb_rrc_tx, RrcChannel::UlCcch, fresh_setup_req).await;
+    send_uplink_rrc(&ue.gnb_rrc_tx, RrcChannel::UlCcch, fresh_setup_req.clone()).await;
+    // The old N2 connection keeps the id until the AMF has released it, so the gNB asks
+    // for a new id for the UE (#916). This test stands in for the RLS task.
+    let again = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ue.gnb_rls_rx.recv().await.expect("the gNB RRC task runs") {
+                TaskMessage::Message(GnbRlsMessage::UeStartsAnew { ue_id, pdu, .. }) => {
+                    break (ue_id, pdu)
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("the gNB must start the fresh establishment under a new id");
+    assert_eq!(again, (UE_ID, fresh_setup_req));
+    send_uplink_rrc_as(UE_ID + 1, &ue.gnb_rrc_tx, RrcChannel::UlCcch, again.1).await;
     let (ch, _rrc_setup) =
         await_gnb_rrc_matching(&mut ue.gnb_rls_rx, Duration::from_secs(5), |_, b| {
             decode_rrc_setup(b).is_ok()

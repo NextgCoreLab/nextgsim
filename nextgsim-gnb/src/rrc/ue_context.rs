@@ -218,6 +218,8 @@ pub struct RrcUeContext {
     /// `SECURITY_MODE_ANSWER_GUARD` is a failed AS security activation, as a
     /// SecurityModeFailure or an unverified Complete is.
     pub(crate) smc_sent_at: Option<std::time::Instant>,
+    /// When the RRCSetup or RRCResume went out that the UE has not answered yet (#916).
+    pub(crate) setup_sent_at: Option<std::time::Instant>,
     /// Since when the cell no longer hears the UE (#915). `None` while it does, and
     /// once the release was requested.
     pub(crate) radio_lost_since: Option<std::time::Instant>,
@@ -258,6 +260,7 @@ impl RrcUeContext {
             dl_next_integrity_only: false,
             reconfigurations_before_smc_answer: Vec::new(),
             smc_sent_at: None,
+            setup_sent_at: None,
             radio_lost_since: None,
             pending_reestablishment: None,
             held_downlink: Vec::new(),
@@ -271,6 +274,12 @@ impl RrcUeContext {
     pub fn reestablish_srb1_pdcp(&mut self) {
         self.dl_pdcp_count = 0;
         self.ul_pdcp_count = 0;
+    }
+
+    /// Whether the UE has got past its RRCSetup, so that NGAP may have an N2 connection
+    /// for it (#916). A resumed UE has the AS security context it was suspended with.
+    pub fn was_connected(&self) -> bool {
+        self.is_connected() || self.reestablishment_security.is_some()
     }
 
     /// Records the AS security material a re-establishment is verified against,
@@ -423,16 +432,19 @@ impl RrcUeContext {
     /// Transitions to `SetupSent` state (`RRCSetup` sent)
     pub fn on_setup_sent(&mut self) {
         self.state = RrcState::SetupSent;
+        self.setup_sent_at = Some(std::time::Instant::now());
     }
 
     /// Transitions to Connected state (`RRCSetupComplete` received)
     pub fn on_setup_complete(&mut self) {
         self.state = RrcState::Connected;
+        self.setup_sent_at = None;
     }
 
     /// Transitions to Releasing state (`RRCRelease` being sent)
     pub fn on_release(&mut self) {
         self.state = RrcState::Releasing;
+        self.setup_sent_at = None;
     }
 
     /// Returns true if the UE has an established RRC connection
@@ -674,6 +686,13 @@ impl RrcUeContextManager {
     pub fn take_suspended(&mut self, identity: SuspendedIdentity) -> Option<SuspendedUeContext> {
         let full = self.find_suspended(identity)?.full_i_rnti;
         self.suspended.remove(&full)
+    }
+
+    /// Whether `ue_id` was suspended and has not resumed.
+    pub fn is_suspended(&self, ue_id: i32) -> bool {
+        self.suspended
+            .values()
+            .any(|ctx| ctx.previous_ue_id == ue_id)
     }
 
     /// How many UEs are suspended in RRC_INACTIVE.

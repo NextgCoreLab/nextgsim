@@ -318,3 +318,121 @@ async fn returned_ue_is_released(
     };
     timeout(limit, released).await
 }
+
+/// A UE that has gone to RRC_IDLE by itself asks for a new connection while the cell
+/// still has the old one (#916). It is set up at once under a new id, its first NAS
+/// message reaches the AMF, and the AMF is asked to release the old connection.
+#[tokio::test]
+async fn a_new_connection_replaces_the_one_the_ue_has_left() {
+    use nextgsim_ngap::procedures::initial_ue_message::decode_initial_ue_message;
+    use nextgsim_rls::RrcChannel;
+    use nextgsim_rrc::procedures::rrc_setup::{
+        decode_rrc_setup, encode_rrc_setup_complete, encode_rrc_setup_request,
+        RrcEstablishmentCause, RrcSetupCompleteParams, RrcSetupRequestParams, UeIdentity,
+    };
+
+    let config = GnbConfig {
+        link_ip: "127.0.0.1".parse().unwrap(),
+        ngap_ip: "127.0.0.1".parse().unwrap(),
+        gtp_ip: "127.0.0.1".parse().unwrap(),
+        ..Default::default()
+    };
+    let (base, _app_rx, ngap_rx, rrc_rx, _gtp_rx, rls_rx, mut sctp_rx) =
+        GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
+    let gnb = {
+        let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
+        probe.local_addr().unwrap()
+    };
+    let mut rls = RlsTask::with_bind_address(base.clone(), gnb);
+    let mut rrc = RrcTask::new(base.clone());
+    let mut ngap = NgapTask::new(base.clone());
+    ngap.seed_ready_amf();
+    ngap.seed_ue(0, Some(1000)).await;
+    rrc.handle_radio_power_on();
+    rrc.seed_connected_ue(0);
+    tokio::spawn(async move { rls.run(rls_rx).await });
+    tokio::spawn(async move { rrc.run(rrc_rx).await });
+    tokio::spawn(async move { ngap.run(ngap_rx).await });
+
+    let ue = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
+    let heartbeat = codec::encode(&Wire::Heartbeat(RlsHeartbeat::new(sti(0))));
+    let mut buf = [0u8; 2048];
+    loop {
+        let _ = ue.send_to(&heartbeat, gnb).await;
+        if let Ok(Ok(_)) = timeout(Duration::from_millis(200), ue.recv(&mut buf)).await {
+            break;
+        }
+    }
+    let rrc_pdu = |channel: RrcChannel, pdu: Vec<u8>| {
+        codec::encode(&Wire::PduTransmission(RlsPduTransmission {
+            sti: sti(0),
+            pdu_type: PduType::Rrc,
+            pdu_id: 0,
+            payload: channel as u32,
+            pdu: Bytes::from(pdu),
+            c_rnti: None,
+            srb: None,
+        }))
+    };
+    let request = encode_rrc_setup_request(&RrcSetupRequestParams {
+        ue_identity: UeIdentity::RandomValue(0x916),
+        establishment_cause: RrcEstablishmentCause::MoSignalling,
+    })
+    .expect("a request");
+    ue.send_to(&rrc_pdu(RrcChannel::UlCcch, request), gnb)
+        .await
+        .expect("sent");
+
+    let nas = vec![0x7E, 0x00, 0x4C];
+    let (mut asked, mut initial) = (None, None);
+    let both = async {
+        while asked.is_none() || initial.is_none() {
+            tokio::select! {
+                Ok(len) = ue.recv(&mut buf) => {
+                    let Ok(Wire::PduTransmission(pdu)) =
+                        codec::decode(&Bytes::copy_from_slice(&buf[..len]))
+                    else {
+                        continue;
+                    };
+                    let Ok(setup) = decode_rrc_setup(&pdu.pdu) else {
+                        continue;
+                    };
+                    let complete = encode_rrc_setup_complete(&RrcSetupCompleteParams {
+                        rrc_transaction_id: setup.rrc_transaction_id,
+                        selected_plmn_identity: 1,
+                        registered_amf: None,
+                        guami_type: None,
+                        s_nssai_list: None,
+                        dedicated_nas_message: nas.clone(),
+                        ng_5g_s_tmsi_value: None,
+                    })
+                    .expect("a Complete");
+                    ue.send_to(&rrc_pdu(RrcChannel::UlDcch, complete), gnb)
+                        .await
+                        .expect("sent");
+                }
+                Some(TaskMessage::Message(SctpMessage::SendMessage { buffer, .. })) =
+                    sctp_rx.recv() =>
+                {
+                    if let Ok(request) = decode_ue_context_release_request(buffer.data()) {
+                        asked = Some(request);
+                    } else if let Ok(message) = decode_initial_ue_message(buffer.data()) {
+                        initial = Some(message);
+                    }
+                }
+            }
+        }
+    };
+    timeout(STOPPED, both).await.expect("both messages");
+    let (asked, initial) = (asked.unwrap(), initial.unwrap());
+    assert_eq!(asked.amf_ue_ngap_id, 1000);
+    assert_eq!(
+        asked.cause,
+        NgSetupFailureCause::RadioNetwork(RadioNetworkCause::RadioConnectionWithUeLost)
+    );
+    assert_eq!(initial.nas_pdu, nas);
+    assert_ne!(
+        initial.ran_ue_ngap_id, asked.ran_ue_ngap_id,
+        "the old connection keeps its id until it is released"
+    );
+}
