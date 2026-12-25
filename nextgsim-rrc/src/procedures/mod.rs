@@ -32,6 +32,7 @@ pub mod sub_thz_config;
 pub mod suspend_config;
 pub mod system_information;
 pub mod ue_capability;
+pub mod warning;
 pub mod xr_cdrx;
 
 pub use ai_ml_config::*;
@@ -69,4 +70,5 @@ pub use sidelink_ue_information::*;
 pub use sub_thz_config::*;
 pub use system_information::*;
 pub use ue_capability::*;
+pub use warning::*;
 pub use xr_cdrx::*;

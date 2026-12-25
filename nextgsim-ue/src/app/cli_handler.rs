@@ -9,6 +9,7 @@
 //! - `info` - Display UE information (SUPI, state, etc.)
 //! - `status` - Display UE status
 //! - `timers` - Display active timers
+//! - `warnings` - Display the public warning messages received
 //! - `deregister` - Initiate UE deregistration
 //! - `ps-establish` - Establish a PDU session
 //! - `ps-release` - Release a PDU session
@@ -182,6 +183,9 @@ pub enum NasAction {
     Enable5gs,
 }
 
+/// Public warning messages kept for the `warnings` command.
+const MAX_WARNINGS: usize = 50;
+
 /// CLI command handler for the UE.
 ///
 /// This struct processes CLI commands and determines the appropriate NAS actions.
@@ -199,6 +203,8 @@ pub struct CliHandler {
     session_ambrs: std::collections::HashMap<u8, nextgsim_nas::messages::sm::IeSessionAmbr>,
     /// The QoS flows of each session. Dropped with the session.
     qos_flows: std::collections::BTreeMap<u8, Vec<super::QosFlowInfo>>,
+    /// The last public warning messages, oldest first
+    warnings: std::collections::VecDeque<crate::rrc::warning::WarningMessage>,
     /// CM state as last published by the NAS task (issue #270)
     cm_state: CmState,
 }
@@ -218,6 +224,7 @@ impl CliHandler {
             active_sessions: Vec::new(),
             session_ambrs: std::collections::HashMap::new(),
             qos_flows: std::collections::BTreeMap::new(),
+            warnings: std::collections::VecDeque::new(),
             cm_state: CmState::Idle,
         }
     }
@@ -249,6 +256,7 @@ impl CliHandler {
             UeCliCommandType::Info => self.handle_info(),
             UeCliCommandType::Status => self.handle_status(rm_state, mm_state, mm_sub_state),
             UeCliCommandType::Timers => self.handle_timers(),
+            UeCliCommandType::Warnings => self.handle_warnings(),
             UeCliCommandType::Deregister { cause } => {
                 self.handle_deregister(*cause, rm_state, mm_state)
             }
@@ -699,6 +707,24 @@ impl CliHandler {
         self.qos_flows.remove(&psi);
     }
 
+    /// Keeps a public warning message for `warnings`; the oldest of 50 makes
+    /// room.
+    pub fn on_warning_received(&mut self, message: crate::rrc::warning::WarningMessage) {
+        if self.warnings.len() == MAX_WARNINGS {
+            self.warnings.pop_front();
+        }
+        self.warnings.push_back(message);
+    }
+
+    /// Handles the `warnings` command.
+    fn handle_warnings(&self) -> (CliCommandResult, NasAction) {
+        let result = match serde_yaml::to_string(&self.warnings) {
+            Ok(yaml) => CliCommandResult::ok(yaml),
+            Err(e) => CliCommandResult::error(format!("Failed to serialize warnings: {e}")),
+        };
+        (result, NasAction::None)
+    }
+
     /// Records the QoS flows of a session. For a new session this comes before
     /// [`Self::on_session_established`].
     pub fn on_session_qos_changed(
@@ -762,6 +788,46 @@ impl CliHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #900: `warnings` shows the last 50 messages, text included.
+    #[test]
+    fn the_warnings_command_shows_the_last_messages_900() {
+        use crate::rrc::warning::{WarningKind, WarningMessage};
+        let mut handler = CliHandler::new();
+        let show = |handler: &mut CliHandler| {
+            let cmd = UeCliCommand {
+                command: crate::app::parse_ue_cli_command("warnings").expect("a command"),
+                response_addr: None,
+            };
+            let (result, action) = handler.handle_command(
+                &cmd,
+                RmState::Deregistered,
+                MmState::Deregistered,
+                MmSubState::DeregisteredNoCellAvailable,
+            );
+            assert!(matches!(action, NasAction::None));
+            let yaml = result.message;
+            let listed: Vec<WarningMessage> = serde_yaml::from_str(&yaml).expect("YAML");
+            (yaml, listed)
+        };
+        assert_eq!(show(&mut handler).1, []);
+        let message = |serial_number| WarningMessage {
+            kind: WarningKind::Cmas,
+            message_identifier: 0x1112,
+            serial_number,
+            warning_type: None,
+            text: Some("Tsunami: 津波".to_string()),
+            area_coordinates_octets: 0,
+        };
+        for serial_number in 0..=MAX_WARNINGS as u16 {
+            handler.on_warning_received(message(serial_number));
+        }
+        let (yaml, listed) = show(&mut handler);
+        assert!(yaml.contains("津波") && yaml.contains("message-identifier: 4370"));
+        assert_eq!(listed.len(), MAX_WARNINGS);
+        assert_eq!(listed[0], message(1), "the oldest one went");
+        assert_eq!(listed[MAX_WARNINGS - 1], message(MAX_WARNINGS as u16));
+    }
 
     #[test]
     fn test_cli_command_result_display() {

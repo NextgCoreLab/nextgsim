@@ -156,6 +156,8 @@ impl UeStatusInfo {
                 self.qos_flows
                     .extend(flows.iter().map(|(qfi, p)| QosFlowInfo::new(psi, *qfi, p)));
             }
+            // Kept by the App task's CLI handler for `warnings`.
+            UeStatusUpdate::WarningReceived(_) => {}
             UeStatusUpdate::CmStateChanged { cm_state } => {
                 self.cm_state = cm_state.to_string();
             }

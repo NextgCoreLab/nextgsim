@@ -444,6 +444,12 @@ pub struct GnbConfig {
     /// can carry voice must not tell the AMF that voice over PS is possible.
     #[serde(default)]
     pub ims_voice_over_nr: bool,
+    /// Emergency areas this cell is in (Emergency Area ID, 24 bits, TS 38.413
+    /// §9.3.1.48). A public warning whose Warning Area List names one of them is
+    /// broadcast here. Empty by default: the cell is then reached by its cell
+    /// identity, its tracking area, or a warning without an area.
+    #[serde(default)]
+    pub emergency_area_ids: Vec<u32>,
     /// `a3-Offset` in dB for the CHO execution condition (TS 38.331 §5.5.4.4).
     ///
     /// The neighbour must beat the serving cell by this much. Defaults to 3 dB, the
@@ -989,6 +995,7 @@ impl Default for GnbConfig {
             accept_raw_nas_on_dcch: false,
             scell_phys_cell_id: None,
             ims_voice_over_nr: false,
+            emergency_area_ids: Vec::new(),
             conditional_handover: false,
             cho_a3_offset_db: default_cho_a3_offset_db(),
             cho_hysteresis_db: default_cho_hysteresis_db(),
@@ -1101,6 +1108,22 @@ impl GnbConfig {
             Some((five_qi, dscp)) => Err(format!(
                 "n3_dscp: {five_qi}: {dscp} is not a 5QI (1 to 255) with a DSCP (0 to 63)"
             )),
+            None => Ok(()),
+        }
+    }
+
+    /// Why [`Self::emergency_area_ids`] is unusable, if it is: an identity wider
+    /// than its 24 bits, or more of them than a PWS RESTART INDICATION can list
+    /// (TS 38.413 §9.2.8.5).
+    pub fn validate_emergency_area_ids(&self) -> Result<(), String> {
+        if self.emergency_area_ids.len() > 256 {
+            return Err(format!(
+                "emergency_area_ids has {} entries; at most 256",
+                self.emergency_area_ids.len()
+            ));
+        }
+        match self.emergency_area_ids.iter().find(|id| **id > 0xFF_FFFF) {
+            Some(id) => Err(format!("emergency_area_ids: {id:#x} is wider than 24 bits")),
             None => Ok(()),
         }
     }
@@ -4612,6 +4635,23 @@ mod tests {
         assert_eq!(m.start_after_secs, 0.0);
         let n: HandoverNeighbourConfig = serde_yaml::from_str("{nci: 0x20, tac: 1}").unwrap();
         assert_eq!(n.gnb_id_length, None);
+    }
+
+    /// #900: no emergency areas by default, at most 256 of 24 bits each.
+    #[test]
+    fn emergency_area_ids_are_checked_900() {
+        let mut config = GnbConfig::default();
+        assert!(config.emergency_area_ids.is_empty());
+        for (ids, ok) in [
+            (vec![], true),
+            (vec![0, 0xFF_FFFF], true),
+            (vec![1, 0x100_0000], false),
+            (vec![7; 256], true),
+            (vec![7; 257], false),
+        ] {
+            config.emergency_area_ids = ids;
+            assert_eq!(config.validate_emergency_area_ids().is_ok(), ok);
+        }
     }
 
     /// #890: the DSCP map is empty by default, read by 5QI, and refused when a 5QI

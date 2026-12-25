@@ -122,7 +122,7 @@ pub struct UserLocationInfoNr {
 }
 
 /// NR Cell Global Identity
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NrCgi {
     /// PLMN Identity (3 bytes)
     pub plmn_identity: [u8; 3],
@@ -131,7 +131,7 @@ pub struct NrCgi {
 }
 
 /// Tracking Area Identity
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tai {
     /// PLMN Identity (3 bytes)
     pub plmn_identity: [u8; 3],

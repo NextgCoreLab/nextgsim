@@ -224,6 +224,11 @@ path = "src/rrc_inactive_resume.rs"
 name = "as_security_default"
 path = "src/as_security_default.rs"
 
+# Public warnings from the AMF through the gNB to the UE's user (#900).
+[[test]]
+name = "public_warning_e2e"
+path = "src/public_warning_e2e.rs"
+
 # D440C (nextgsim#464): the seeded commuter-lap route of
 # config/demo-nwdaf-paging/ue-lap.yaml is the committed seed's, and its geometry
 # (three A->B->C->A laps, a dwell in A, idle reselection to B) holds on every

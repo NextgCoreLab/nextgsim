@@ -139,6 +139,7 @@ si_broadcast_period_ms: 80
 | `cho_a3_offset_db` | f64 | 3.0 | CHO execution `a3-Offset` in dB |
 | `cho_hysteresis_db` | f64 | 1.0 | CHO execution hysteresis in dB |
 | `rlc_am_psis` | list of u8 | `[]` | PDU sessions whose DRB uses RLC Acknowledged Mode instead of Unacknowledged Mode. Stated to the UE in each DRB's `rlc-Config` |
+| `emergency_area_ids` | list of u32 | `[]` | Emergency Area IDs (24 bits each, at most 256) of this cell. A public warning for one of these areas is broadcast here |
 | `ims_voice_over_nr` | bool | false | Answer the AMF's UE Radio Capability Check with "IMS voice supported" when the UE also supports it |
 | `nrppa_serving_rsrp_dbm` | i32 | -85 | SS-RSRP reported in an NRPPa E-CID measurement result (configured, not measured) |
 | `nrppa_trp_ids` | list of u16 | `[1]` | TRP identities reported for NRPPa TRP Information Exchange |

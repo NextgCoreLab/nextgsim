@@ -68,13 +68,14 @@ use crate::rrc::security::{
     SMC_COMPLETE_PDCP_COUNT, SMC_PDCP_COUNT, SRB1_BEARER,
 };
 use crate::rrc::state::{RrcState, RrcStateMachine};
+use crate::rrc::warning::WarningReceiver;
 #[cfg(feature = "nextgsim-nwdaf")]
 use crate::tasks::NwdafReporterMessage;
 #[cfg(feature = "nextgsim-she")]
 use crate::tasks::SheClientMessage;
 use crate::tasks::{
-    AccessCategory, NasMessage, RegisteredIdentity, RlfCause, RlsMessage, RrcMessage, Task,
-    TaskMessage, UeTaskBase,
+    AccessCategory, AppMessage, NasMessage, RegisteredIdentity, RlfCause, RlsMessage, RrcMessage,
+    Task, TaskMessage, UeStatusUpdate, UeTaskBase,
 };
 #[cfg(feature = "nextgsim-isac")]
 use crate::tasks::{IsacMeasurementType, IsacSensorMessage};
@@ -145,7 +146,7 @@ use nextgsim_rrc::procedures::sidelink_ue_information::{
 use nextgsim_rrc::procedures::suspend_config::{decode_suspend_config, RanNotificationArea};
 use nextgsim_rrc::procedures::system_information::{
     decode_mib, is_system_information, parse_sib1, parse_system_information, CellBarredStatus,
-    IntraFreqReselection, PlmnIdentity as SibPlmnIdentity,
+    IntraFreqReselection, PlmnIdentity as SibPlmnIdentity, SystemInformationData,
 };
 use nextgsim_rrc::procedures::ue_capability::{
     build_nr_capability_container, encode_ue_capability_information, RatType,
@@ -697,6 +698,8 @@ pub struct RrcTask {
     /// What each cell last broadcast, so its system information is logged when
     /// first seen or changed rather than every 80-160 ms (#602).
     broadcast_log: BroadcastLog,
+    /// Public warning messages from the serving cell (SIB6 to SIB8)
+    warnings: WarningReceiver,
     /// Test builds only: every system-information line logged because it was
     /// first seen or changed, in order (`log_broadcast!` and the MIB's INFO
     /// line), so tests check those decisions without capturing tracing
@@ -967,6 +970,7 @@ impl RrcTask {
             cells_with_broadcast_si: std::collections::HashSet::new(),
             cells_with_broadcast_sib1: std::collections::HashSet::new(),
             broadcast_log: BroadcastLog::default(),
+            warnings: WarningReceiver::default(),
             #[cfg(test)]
             si_change_lines: Vec::new(),
             cond_reconfig: CondReconfigStore::new(),
@@ -2549,6 +2553,11 @@ impl RrcTask {
             // Async since issue #56: a SIB19 on this channel makes the UE push the
             // derived pre-compensation to the RLS task, which is a channel send.
             RrcChannel::BcchDlSch => self.handle_broadcast_bcch_dl_sch(cell_id, &pdu).await,
+            // The SIBs it announces come on BCCH-DL-SCH, which this UE always
+            // reads: there is nothing to start.
+            RrcChannel::ShortMessage => {
+                debug!("Short Message from cell {cell_id}: {:02x?}", pdu.data());
+            }
             _ => {
                 warn!("Unexpected downlink channel: {:?}", channel);
             }
@@ -2715,11 +2724,13 @@ impl RrcTask {
             }
         };
         if si.is_empty() {
-            // Legal: a cell may schedule only SIB5..SIB9 in a message. Not a
+            // Legal: a cell may schedule only SIB5 or SIB9 in a message. Not a
             // warning, or a cell that broadcast SIB5 would log an error per period.
             debug!("SystemInformation from cell {cell_id} carried no SIB this UE models");
             return;
         }
+
+        self.receive_warnings(cell_id, &si);
 
         if let Some(sib2) = si.sib2.as_ref() {
             let changed = self.broadcast_log.sib2(
@@ -2800,6 +2811,49 @@ impl RrcTask {
                          ntn-Config; no uplink pre-compensation derived"
                     );
                 }
+            }
+        }
+    }
+
+    /// Shows the public warning messages that `si` completes (TS 38.331
+    /// §5.2.2.4.7 to §5.2.2.4.9): in the log, and through the App task in the
+    /// CLI. A UE that is not registered or not even camped shows them too.
+    fn receive_warnings(&mut self, cell_id: i32, si: &SystemInformationData) {
+        if si.sib6.is_none() && si.sib7.is_none() && si.sib8.is_none() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let plmn = self
+            .cell_selector
+            .get_cell(cell_id)
+            .map(|cell| cell.sib1.plmn)
+            .unwrap_or_default();
+        let messages = [
+            si.sib6
+                .as_ref()
+                .and_then(|sib6| self.warnings.on_sib6(plmn, sib6, now)),
+            si.sib7
+                .as_ref()
+                .and_then(|segment| self.warnings.on_sib7(cell_id, plmn, segment, now)),
+            si.sib8
+                .as_ref()
+                .and_then(|segment| self.warnings.on_sib8(cell_id, plmn, segment, now)),
+        ];
+        for message in messages.into_iter().flatten() {
+            info!(
+                "Public warning from cell {cell_id}: {:?} {:#06x}/{:#06x}, warning type {:04x?}, \
+                 text {:?}",
+                message.kind,
+                message.message_identifier,
+                message.serial_number,
+                message.warning_type,
+                message.text
+            );
+            // Not awaited: the App task waits for NAS, and NAS for this task.
+            if let Err(e) = self.task_base.app_tx.try_send(AppMessage::StatusUpdate(
+                UeStatusUpdate::WarningReceived(message),
+            )) {
+                warn!("Public warning not handed to the App task: {e}");
             }
         }
     }
@@ -14263,6 +14317,7 @@ mod tests {
             },
             sib4: None,
             sib19: None,
+            ..Default::default()
         })
         .expect("the reselection SI must encode")
     }

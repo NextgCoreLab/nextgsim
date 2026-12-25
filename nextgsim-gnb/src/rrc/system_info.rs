@@ -370,6 +370,7 @@ pub fn system_information_params(
                     .collect(),
             })
         },
+        ..Default::default()
     })
 }
 

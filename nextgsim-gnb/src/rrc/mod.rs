@@ -85,6 +85,7 @@ pub mod system_info;
 pub mod task;
 pub mod transaction;
 pub mod ue_context;
+pub mod warning;
 
 // Re-export main types
 pub use connection::{

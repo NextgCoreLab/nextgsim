@@ -35,6 +35,7 @@ use crate::mbs_ngap::{GnbMbsSession, MbsJoinRefusal, NgapMbsManager};
 use crate::rrc::meas::a3_meas_config_params;
 use crate::rrc::system_info::sib19_params;
 use crate::rrc::transaction::RrcProcedure;
+use crate::rrc::warning::WarningCell;
 // The RLS task's RLC mode decision, which `establish_drb` states (issue #616).
 use crate::rls::task::drb_rlc_mode;
 use nextgsim_ngap::procedures::mbs::{
@@ -109,8 +110,8 @@ struct PendingCapabilityCheck {
 use crate::ngap::timers::{GuardTimer, GuardTimers};
 use nextgsim_ngap::procedures::error_indication::{
     decode_error_indication, encode_error_indication, error_indication_abstract_syntax_error,
-    error_indication_transfer_syntax_error, CriticalityDiagnosticsInfo, ErrorIndicationData,
-    ErrorIndicationParams, TriggeringMessageValue,
+    error_indication_missing_ie, error_indication_transfer_syntax_error,
+    CriticalityDiagnosticsInfo, ErrorIndicationData, ErrorIndicationParams, TriggeringMessageValue,
 };
 use nextgsim_ngap::procedures::handover::{
     decode_handover_cancel_acknowledge, decode_handover_command,
@@ -202,6 +203,11 @@ use nextgsim_ngap::procedures::ue_context_release::{
     decode_ue_context_release_command, encode_ue_context_release_complete,
     encode_ue_context_release_request, UeContextReleaseCompleteParams,
     UeContextReleaseRequestParams,
+};
+use nextgsim_ngap::procedures::warning::{
+    encode_pws_cancel_response, encode_pws_restart_indication,
+    encode_write_replace_warning_response, parse_pws_cancel_request,
+    parse_write_replace_warning_request, PwsRestartIndicationParams, WarningError,
 };
 use nextgsim_ngap::procedures::{
     build_ng_setup_request,
@@ -336,6 +342,8 @@ pub struct NgapTask {
     /// cleared by `handle_ngap_pdu` around one dispatch; a Mutex only because the
     /// send path takes `&self`.
     pending_notify: std::sync::Mutex<Option<PendingNotify>>,
+    /// AMF associations that got a PWS RESTART INDICATION
+    pws_restart_indicated: std::collections::HashSet<i32>,
     /// PDU sessions whose next resource setup fails once, armed by the
     /// `up-setup-fail` test fault (nextgsim#609; `test_faults: true` only).
     armed_up_setup_faults: std::collections::BTreeSet<u8>,
@@ -497,6 +505,7 @@ impl NgapTask {
             tnla_client_ids: HashMap::new(),
             next_dynamic_tnla_id: DYNAMIC_TNLA_CLIENT_ID_BASE,
             pending_notify: std::sync::Mutex::new(None),
+            pws_restart_indicated: std::collections::HashSet::new(),
             armed_up_setup_faults: std::collections::BTreeSet::new(),
         }
     }
@@ -5093,6 +5102,7 @@ impl NgapTask {
                 // Expecting NG Setup Response or Failure
                 if self.handle_ng_setup_response(client_id, pdu_bytes) {
                     self.update_initialization_status().await;
+                    self.indicate_pws_restart(client_id).await;
                 } else if self.handle_ng_setup_failure(client_id, pdu_bytes) {
                     // Already handled
                 } else {
@@ -5171,6 +5181,8 @@ impl NgapTask {
                     self.handle_overload_start(client_id, overload).await;
                 } else if decode_overload_stop(pdu_bytes).is_ok() {
                     self.handle_overload_stop(client_id).await;
+                } else if self.handle_warning_pdu(client_id, pdu_bytes).await {
+                    // WRITE-REPLACE WARNING or PWS CANCEL (§8.9), now with RRC.
                 } else if let Ok(status) = decode_amf_status_indication(pdu_bytes) {
                     self.handle_amf_status_indication(client_id, status).await;
                 } else if decode_ran_configuration_update_acknowledge(pdu_bytes).is_ok() {
@@ -5326,6 +5338,81 @@ impl NgapTask {
             if let Some(ctx) = self.amf_contexts.get_mut(&id) {
                 ctx.on_overload_start(overload.clone());
             }
+        }
+    }
+
+    /// The two requests of TS 38.413 §8.9 go to the RRC task, which knows what
+    /// the cell broadcasts and answers with [`NgapMessage::WarningBroadcast`] or
+    /// [`NgapMessage::WarningCancelled`]. Returns whether `pdu_bytes` was one.
+    async fn handle_warning_pdu(&mut self, amf_id: i32, pdu_bytes: &[u8]) -> bool {
+        let Ok(pdu) = decode_ngap_pdu(pdu_bytes) else {
+            return false;
+        };
+        let read = match parse_write_replace_warning_request(&pdu) {
+            Err(WarningError::InvalidMessageType { .. }) => {
+                parse_pws_cancel_request(&pdu).map(|request| RrcMessage::CancelWarning {
+                    amf_id,
+                    request: Box::new(request),
+                })
+            }
+            read => read.map(|request| RrcMessage::WriteReplaceWarning {
+                amf_id,
+                request: Box::new(request),
+            }),
+        };
+        match read {
+            Ok(request) => {
+                if let Err(e) = self.task_base.rrc_tx.send(request).await {
+                    error!("Failed to hand a warning request to RRC: {e}");
+                }
+            }
+            Err(WarningError::MissingMandatoryIe {
+                procedure_code,
+                ie_id,
+            }) => {
+                warn!("Warning request from AMF[{amf_id}] without its mandatory IE {ie_id}");
+                self.send_error_indication(
+                    amf_id,
+                    error_indication_missing_ie(None, None, procedure_code, ie_id),
+                )
+                .await;
+            }
+            Err(_) => return false,
+        }
+        true
+    }
+
+    /// Sends the response to a warning request (TS 38.413 §9.2.8.2, §9.2.8.4).
+    async fn send_warning_response(&self, amf_id: i32, response: Result<Vec<u8>, WarningError>) {
+        match response {
+            Ok(data) => self.send_ngap_non_ue(amf_id, 0, data).await,
+            Err(e) => error!("Failed to encode a warning response: {e}"),
+        }
+    }
+
+    /// PWS RESTART INDICATION (TS 38.413 §8.9.3): this gNB started without the
+    /// warnings it may have broadcast before, so the CBC may load them again.
+    /// Sent once to each AMF in the life of the process: an association set up
+    /// again leaves the broadcasts as they are.
+    async fn indicate_pws_restart(&mut self, amf_id: i32) {
+        if !self.pws_restart_indicated.insert(amf_id) {
+            return;
+        }
+        let config = &self.task_base.config;
+        let cell = WarningCell::from_config(config);
+        let params = PwsRestartIndicationParams {
+            gnb_id: GnbId {
+                plmn_identity: cell.tai.plmn_identity,
+                gnb_id_value: (config.nci >> (36 - config.gnb_id_length)) as u32,
+                gnb_id_length: config.gnb_id_length,
+            },
+            cells: vec![cell.cell],
+            tracking_areas: vec![cell.tai],
+            emergency_areas: cell.emergency_areas,
+        };
+        match encode_pws_restart_indication(&params) {
+            Ok(data) => self.send_ngap_non_ue(amf_id, 0, data).await,
+            Err(e) => error!("Failed to encode PWS Restart Indication: {e}"),
         }
     }
 
@@ -8608,6 +8695,23 @@ impl Task for NgapTask {
                     }
                     NgapMessage::AsKeyRefreshed { ue_id, kgnb } => {
                         self.handle_as_key_refreshed(ue_id, kgnb).await;
+                    }
+                    NgapMessage::WarningBroadcast {
+                        amf_id,
+                        id,
+                        completed,
+                    } => {
+                        let response =
+                            encode_write_replace_warning_response(id, completed.as_ref());
+                        self.send_warning_response(amf_id, response).await;
+                    }
+                    NgapMessage::WarningCancelled {
+                        amf_id,
+                        id,
+                        cancelled,
+                    } => {
+                        let response = encode_pws_cancel_response(id, cancelled.as_ref());
+                        self.send_warning_response(amf_id, response).await;
                     }
                     NgapMessage::UeReestablished { ue_id } => {
                         self.handle_ue_reestablished(ue_id);

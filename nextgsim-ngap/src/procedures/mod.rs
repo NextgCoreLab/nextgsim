@@ -28,6 +28,7 @@ pub mod transfer;
 pub mod ue_context_modification;
 pub mod ue_context_release;
 pub mod ue_radio_capability;
+pub mod warning;
 
 pub use error_indication::*;
 // Note: handover exports UserLocationInfoNr which conflicts with initial_ue_message
@@ -54,3 +55,4 @@ pub use ran_configuration_update::*;
 pub use ue_context_modification::*;
 pub use ue_context_release::*;
 pub use ue_radio_capability::*;
+pub use warning::*;

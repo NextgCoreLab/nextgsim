@@ -111,6 +111,10 @@ use super::transaction::{RrcProcedure, TidVerification, C5_TYPED_DCCH_DISPATCH};
 use super::ue_context::{
     PendingReestablishment, ReestablishmentSecurity, RrcUeContextManager, SuspendedIdentity,
 };
+use super::warning::{WarningBroadcasts, WarningCell};
+use nextgsim_ngap::procedures::warning::{
+    CancelledCell, PwsCancelRequestData, WriteReplaceWarningRequestData,
+};
 use nextgsim_pdcp::srb_security::{SrbSecurity, SrbSecurityError};
 use nextgsim_rrc::procedures::system_information::Sib19Params;
 
@@ -131,6 +135,10 @@ use nextgsim_rrc::procedures::system_information::Sib19Params;
 /// reads it, and [`RrcTask::ntn_reconfiguration_params`] hands the same value to a
 /// connected UE — so the broadcast and the dedicated update cannot disagree.
 pub type NtnRrcConfig = Sib19Params;
+
+/// Short Message with etwsAndCmasIndication, bit 2 of 8 counted from the most
+/// significant one (TS 38.331 table 6.5-1).
+const ETWS_AND_CMAS_INDICATION: u8 = 0x40;
 
 /// How long a re-establishment heard under a new RLS id waits for its
 /// RRCReestablishmentComplete before the pending binding is dropped (#406).
@@ -231,6 +239,8 @@ pub struct RrcTask {
     connection_manager: RrcConnectionManager,
     pdu_id_counter: u32,
     ntn_config: Option<NtnRrcConfig>,
+    /// Public warnings being broadcast (TS 38.413 §8.9)
+    warnings: WarningBroadcasts,
     /// UEs that have already been sent the configured secondary cell
     /// (`GnbConfig::scell_phys_cell_id`). `sCellToAddModList` is an add/modify
     /// list, so resending is harmless, but a UE acknowledges each one and the
@@ -372,6 +382,7 @@ impl RrcTask {
             // values cannot be expressed in `NTN-Config-r17`; `sib19_params` logs
             // which.
             ntn_config: sib19_params(&task_base_config),
+            warnings: WarningBroadcasts::default(),
             scell_configured_ues: std::collections::HashSet::new(),
             cho_configured_ues: std::collections::HashSet::new(),
             pending_handover_arrivals: std::collections::HashMap::new(),
@@ -623,6 +634,96 @@ impl RrcTask {
             return;
         }
         self.broadcast_system_information(with_sib1).await;
+    }
+
+    /// WRITE-REPLACE WARNING REQUEST (TS 38.413 §8.9.1.2). The answer lists this
+    /// cell when the message is being broadcast in it.
+    async fn handle_write_replace_warning(
+        &mut self,
+        amf_id: i32,
+        request: &WriteReplaceWarningRequestData,
+    ) {
+        let cell = WarningCell::from_config(&self.task_base.config);
+        let completed = if self.connection_manager.is_barred() {
+            None
+        } else {
+            cell.served(request.area.as_ref(), cell.cell.clone())
+                .filter(|_| self.warnings.start(request, tokio::time::Instant::now()))
+        };
+        let id = request.id;
+        info!(
+            "Warning message {:#06x}/{:#06x}: {}",
+            id.message_identifier,
+            id.serial_number,
+            if completed.is_some() {
+                "being broadcast"
+            } else {
+                "not broadcast in this cell"
+            }
+        );
+        self.send_warning_answer(NgapMessage::WarningBroadcast {
+            amf_id,
+            id,
+            completed,
+        })
+        .await;
+    }
+
+    /// PWS CANCEL REQUEST (TS 38.413 §8.9.2.2).
+    async fn handle_cancel_warning(&mut self, amf_id: i32, request: &PwsCancelRequestData) {
+        let here = WarningCell::from_config(&self.task_base.config);
+        // A cell outside the area has nothing to stop.
+        let cancelled = here.served(request.area.as_ref(), ()).and_then(|_| {
+            let broadcasts = self.warnings.cancel(request)?;
+            let cell = here.cell.clone();
+            here.served(request.area.as_ref(), CancelledCell { cell, broadcasts })
+        });
+        let id = request.id;
+        info!(
+            "Cancel of {} {:#06x}/{:#06x}: {}",
+            if request.cancel_all {
+                "all warning messages, named"
+            } else {
+                "warning message"
+            },
+            id.message_identifier,
+            id.serial_number,
+            if cancelled.is_some() {
+                "stopped"
+            } else {
+                "nothing to stop in this cell"
+            }
+        );
+        self.send_warning_answer(NgapMessage::WarningCancelled {
+            amf_id,
+            id,
+            cancelled,
+        })
+        .await;
+    }
+
+    async fn send_warning_answer(&self, answer: NgapMessage) {
+        if let Err(e) = self.task_base.ngap_tx.send(answer).await {
+            error!("Failed to send a warning answer to NGAP: {e}");
+        }
+    }
+
+    /// Sends the warning SIBs due now, after the Short Message that tells UEs to
+    /// read them (TS 38.331 §5.2.2.2.2, §6.5).
+    async fn broadcast_due_warnings(&mut self) {
+        let pdus = self.warnings.take_due(tokio::time::Instant::now());
+        if pdus.is_empty() {
+            return;
+        }
+        self.broadcast_rrc_message(
+            RrcChannel::ShortMessage,
+            OctetString::from_slice(&[ETWS_AND_CMAS_INDICATION]),
+        )
+        .await;
+        for pdu in pdus {
+            self.broadcast_rrc_message(RrcChannel::BcchDlSch, OctetString::from_slice(&pdu))
+                .await;
+        }
     }
 
     fn handle_signal_detected(&mut self, ue_id: i32) {
@@ -4328,7 +4429,18 @@ impl Task for RrcTask {
         let mut reestablishment_timer = interval(REESTABLISHMENT_SWEEP_PERIOD);
 
         loop {
+            // Nothing is sent while the cell is off the air (#336).
+            let warning_due = self
+                .warnings
+                .next_due()
+                .filter(|_| !self.connection_manager.is_barred());
             tokio::select! {
+                () = async {
+                    match warning_due {
+                        Some(due) => tokio::time::sleep_until(due).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.broadcast_due_warnings().await,
                 _ = reestablishment_timer.tick() => {
                     // Its own clock: the SI timer is parked for an hour when
                     // the broadcast is off (#422 review)
@@ -4355,6 +4467,12 @@ impl Task for RrcTask {
                         TaskMessage::Message(rrc_msg) => match rrc_msg {
                             RrcMessage::RadioPowerOn => self.handle_radio_power_on(),
                             RrcMessage::RadioPowerOff => self.handle_radio_power_off(),
+                            RrcMessage::WriteReplaceWarning { amf_id, request } => {
+                                self.handle_write_replace_warning(amf_id, &request).await;
+                            }
+                            RrcMessage::CancelWarning { amf_id, request } => {
+                                self.handle_cancel_warning(amf_id, &request).await;
+                            }
                             RrcMessage::SignalDetected { ue_id } => self.handle_signal_detected(ue_id),
                             RrcMessage::SignalLost { ue_id } => {
                                 self.handle_signal_lost(ue_id, std::time::Instant::now()).await;

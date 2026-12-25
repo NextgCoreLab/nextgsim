@@ -178,6 +178,9 @@ impl AppTask {
             UeStatusUpdate::SessionQosChanged { psi, flows } => {
                 self.cli_handler.on_session_qos_changed(psi as u8, flows);
             }
+            UeStatusUpdate::WarningReceived(message) => {
+                self.cli_handler.on_warning_received(message);
+            }
             UeStatusUpdate::CmStateChanged { cm_state } => {
                 info!("CM state changed to: {}", cm_state);
                 self.cli_handler.set_cm_state(cm_state);
@@ -483,6 +486,7 @@ impl AppTask {
 /// - `info` - Show UE information
 /// - `status` - Show UE status
 /// - `timers` - Show active timers
+/// - `warnings` - Show the public warning messages received
 /// - `deregister [normal|switch-off|disable-5g|remove-sim]` - Deregister from network (`--switch-off`/`-s` also accepted)
 /// - `ps-establish [--type <type>] [--apn <apn>] [--sst <sst>]` - Establish PDU session
 /// - `ps-release <psi>` - Release PDU session
@@ -505,6 +509,7 @@ pub fn parse_ue_cli_command(input: &str) -> Result<UeCliCommandType, String> {
         "info" => Ok(UeCliCommandType::Info),
         "status" => Ok(UeCliCommandType::Status),
         "timers" => Ok(UeCliCommandType::Timers),
+        "warnings" => Ok(UeCliCommandType::Warnings),
         "deregister" => {
             // UERANSIM's nr-cli form `deregister <type>`, plus the older flag
             // spelling for switch-off. "normal" sends a de-registration the AMF

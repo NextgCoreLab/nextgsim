@@ -74,6 +74,7 @@ pub mod security;
 pub mod state;
 pub mod task;
 pub mod uav;
+pub mod warning;
 
 // Re-export main types
 pub use cell_selection::{

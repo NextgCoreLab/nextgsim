@@ -370,7 +370,7 @@ pub fn build_ng_setup_request(params: &NgSetupRequestParams) -> Result<NGAP_PDU,
     Ok(NGAP_PDU::InitiatingMessage(initiating_message))
 }
 
-fn build_global_ran_node_id(gnb_id: &GnbId) -> GlobalRANNodeID {
+pub(super) fn build_global_ran_node_id(gnb_id: &GnbId) -> GlobalRANNodeID {
     // Build the gNB-ID bit string
     // The gNB ID is 22-32 bits, we need to create a BitVec
     let mut bv: BitVec<u8, Msb0> = BitVec::new();
