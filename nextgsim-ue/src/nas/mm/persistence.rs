@@ -8,6 +8,8 @@
 //! security-context re-use (§4.4.2.1.3) and NAS COUNT continuity are all
 //! unobservable — exactly the behaviours a reconnect or load test cares about.
 //!
+//! The file also has SQN_MS, which a real USIM keeps (TS 33.102 §6.3.3).
+//!
 //! # This is off by default, and deliberately
 //!
 //! The snapshot contains K_AMF and the NAS keys derived from it. Writing those
@@ -231,6 +233,11 @@ pub struct UeStateSnapshot {
     /// 0 in a file written before it was kept.
     #[serde(default)]
     pub usim_invalid_events: u8,
+    /// SQN_MS, the highest SQN that the USIM has accepted (TS 33.102 §6.3.3). The
+    /// USIM keeps it over a power-off, so that a challenge is good only once (#861).
+    /// 0 in a file written before it was kept.
+    #[serde(default)]
+    pub sqn_ms: [u8; 6],
 }
 
 /// 5GS update status as stored. A separate enum from [`UpdateStatus`] so the
@@ -295,7 +302,8 @@ impl UeStateSnapshot {
     ///
     /// A snapshot with no GUTI and no security context would produce a file
     /// whose only effect on the next start is a SUCI registration — which is
-    /// what happens with no file at all — so it is not written.
+    /// what happens with no file at all — so it is not written. `sqn_ms` alone does
+    /// not count: it has its own writes ([`Self::store_sqn_ms`]).
     pub fn is_empty(&self) -> bool {
         self.guti.is_none() && self.security.is_none() && self.usim_invalid_events == 0
     }
@@ -311,13 +319,25 @@ impl UeStateSnapshot {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(StateFileError::Io(e)),
         };
-        let snapshot: Self =
-            serde_json::from_slice(&bytes).map_err(|e| StateFileError::Malformed(e.to_string()))?;
+        // Without the text of the error, which can quote a value of the file, and the
+        // callers log it
+        let snapshot: Self = serde_json::from_slice(&bytes).map_err(|e| {
+            StateFileError::Malformed(format!(
+                "{:?} error in line {}, column {}",
+                e.classify(),
+                e.line(),
+                e.column()
+            ))
+        })?;
         Ok(Some(snapshot))
     }
 
     /// Write this snapshot to `path`, creating parent directories, and set
     /// `0600` on Unix.
+    ///
+    /// The snapshot goes to a new file beside it, which is synced and then takes the
+    /// name `path`. A UE killed at any point leaves the old file or the new one,
+    /// each complete.
     ///
     /// The permissions are applied to the file as CREATED, not afterwards:
     /// setting them after the write leaves a window in which K_AMF is
@@ -332,17 +352,89 @@ impl UeStateSnapshot {
             .map_err(|e| StateFileError::Malformed(e.to_string()))?;
 
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(path).map_err(StateFileError::Io)?;
-        use std::io::Write;
-        file.write_all(&json).map_err(StateFileError::Io)?;
-        file.flush().map_err(StateFileError::Io)?;
-        Ok(())
+        // A symbolic link stays one: the file that it names is replaced.
+        let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let new = new_file_beside(path);
+        let write = || {
+            use std::io::Write;
+            let mut file = options.open(&new)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            std::fs::rename(&new, path)?;
+            sync_directory_of(path)
+        };
+        write().map_err(|e| {
+            // Not there any more if the rename was done
+            let _ = std::fs::remove_file(&new);
+            StateFileError::Io(e)
+        })
+    }
+
+    /// Write `sqn_ms` of the USIM with `supi` into the file at `path` and leave the
+    /// rest of the file as it is. A file that is missing, does not parse or is of
+    /// another SUPI is replaced by one with these two alone.
+    pub fn store_sqn_ms(path: &Path, supi: &str, sqn_ms: [u8; 6]) -> Result<(), StateFileError> {
+        let snapshot = Self::load(path)
+            .unwrap_or_else(|e| {
+                warn!(
+                    "stored 5GMM state at {} not usable ({e}): replaced by the SQN alone",
+                    path.display()
+                );
+                None
+            })
+            .filter(|snapshot| snapshot.supi.as_deref() == Some(supi))
+            .unwrap_or_else(|| Self {
+                supi: Some(supi.to_string()),
+                ..Self::default()
+            });
+        Self { sqn_ms, ..snapshot }.store(path)
+    }
+
+    /// Delete the 5GMM parameters stored at `path`. SQN_MS stays, with the SUPI: it
+    /// is the USIM's and no part of the registration.
+    pub fn keep_sqn_ms(path: &Path, supi: &str, sqn_ms: [u8; 6]) -> Result<(), StateFileError> {
+        if sqn_ms == [0; 6] {
+            return Self::remove(path);
+        }
+        Self {
+            supi: Some(supi.to_string()),
+            sqn_ms,
+            ..Self::default()
+        }
+        .store(path)
+    }
+
+    /// Remove what a UE killed in the middle of [`Self::store`] left beside `path`.
+    pub fn remove_left_over(path: &Path) {
+        let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+            return;
+        };
+        let start = format!("{name}.");
+        let Ok(entries) = std::fs::read_dir(directory_of(path)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let entry_name = entry.file_name();
+            let entry_name = entry_name.to_string_lossy();
+            let ours = entry_name
+                .strip_prefix(start.as_str())
+                .and_then(|rest| rest.strip_suffix(NEW_FILE_SUFFIX))
+                .is_some_and(|id| id.chars().all(|c| c.is_ascii_digit() || c == '-'));
+            let old = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= LEFT_OVER_AFTER));
+            if ours && old {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Remove the stored state at `path`. A missing file is success.
@@ -360,6 +452,47 @@ impl UeStateSnapshot {
             Err(e) => Err(StateFileError::Io(e)),
         }
     }
+}
+
+/// The end of the name of a file that a snapshot is written to first.
+const NEW_FILE_SUFFIX: &str = ".new";
+
+/// How old a file that a killed UE left behind is before another one removes it. A
+/// write takes much less.
+const LEFT_OVER_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The file that a snapshot for `path` is written to first: in the same directory,
+/// with a name that no other write uses, in this process or in another one.
+fn new_file_beside(path: &Path) -> std::path::PathBuf {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(
+        ".{}-{nanos}-{write}{NEW_FILE_SUFFIX}",
+        std::process::id()
+    ));
+    name.into()
+}
+
+/// The directory of `path`.
+fn directory_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Sync the directory of `path`, so that a rename in it survives a power failure.
+#[cfg(unix)]
+fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(directory_of(path))?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory_of(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -411,6 +544,7 @@ mod tests {
             security: Some(sample_security()),
             supi: Some("999700000000001".to_string()),
             usim_invalid_events: 2,
+            sqn_ms: [0, 0, 0, 0, 1, 0x20],
         }
     }
 
@@ -425,6 +559,7 @@ mod tests {
             "update_status":"U1","security":null,"supi":"999700000000001"}"#;
         let snapshot: UeStateSnapshot = serde_json::from_str(json).unwrap();
         assert_eq!(snapshot.usim_invalid_events, 0);
+        assert_eq!(snapshot.sqn_ms, [0; 6]);
         assert_eq!(snapshot.guti_nid, None);
         assert!(snapshot.is_empty());
         let counted = UeStateSnapshot {
@@ -559,6 +694,165 @@ mod tests {
             "K_AMF must not be group/world readable"
         );
         UeStateSnapshot::remove(&path).expect("remove");
+    }
+
+    /// #861: a write of SQN_MS leaves the rest of the file; what is not a file of
+    /// this USIM is replaced.
+    #[test]
+    fn sqn_ms_is_written_beside_the_rest_861() {
+        let path = temp_path("sqn-861");
+        let sqn_ms = [0, 0, 0, 0, 2, 0x40];
+        let supi = sample_snapshot().supi.unwrap();
+        let alone = UeStateSnapshot {
+            supi: Some(supi.clone()),
+            sqn_ms,
+            ..Default::default()
+        };
+        let load = || UeStateSnapshot::load(&path).unwrap();
+
+        UeStateSnapshot::store_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        assert_eq!(load(), Some(alone.clone()), "no file before");
+
+        sample_snapshot().store(&path).unwrap();
+        UeStateSnapshot::store_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        let expected = UeStateSnapshot {
+            sqn_ms,
+            ..sample_snapshot()
+        };
+        assert_eq!(load(), Some(expected));
+
+        let other = UeStateSnapshot {
+            supi: Some("999700000000002".to_string()),
+            ..sample_snapshot()
+        };
+        other.store(&path).unwrap();
+        UeStateSnapshot::store_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        assert_eq!(load(), Some(alone.clone()), "another USIM's file");
+
+        std::fs::write(&path, b"{").unwrap();
+        UeStateSnapshot::store_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        assert_eq!(load(), Some(alone.clone()), "a damaged file");
+
+        sample_snapshot().store(&path).unwrap();
+        UeStateSnapshot::keep_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        assert_eq!(load(), Some(alone), "only SQN_MS is kept");
+        UeStateSnapshot::keep_sqn_ms(&path, &supi, [0; 6]).unwrap();
+        assert_eq!(load(), None, "nothing to keep");
+    }
+
+    fn files_beside(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// #861: a write that fails leaves the old file as it was, and nothing beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_leaves_the_old_file_861() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("failed-861");
+        let directory = path.parent().unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        sample_snapshot().store(&path).unwrap();
+        assert_eq!(files_beside(&path), ["state.json"]);
+
+        allow(0o500);
+        // Permissions do not hold for root
+        let enforced = std::fs::File::create(directory.join("probe")).is_err();
+        if enforced {
+            assert!(UeStateSnapshot::store_sqn_ms(&path, "999700000000001", [1; 6]).is_err());
+            assert_eq!(
+                UeStateSnapshot::load(&path).unwrap(),
+                Some(sample_snapshot())
+            );
+            assert_eq!(files_beside(&path), ["state.json"]);
+        }
+        allow(0o700);
+        let _ = std::fs::remove_file(directory.join("probe"));
+
+        // The write works and the rename fails
+        let taken = directory.join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        assert!(sample_snapshot().store(&taken).is_err());
+        assert_eq!(files_beside(&path), ["state.json", "taken"]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// #861: the start of a UE removes what a killed one left beside its file, and
+    /// not the file of a write that goes on, nor anything else.
+    #[test]
+    fn a_left_over_file_is_removed_at_the_start_861() {
+        let path = temp_path("left-over-861");
+        sample_snapshot().store(&path).unwrap();
+        let (old, now) = (new_file_beside(&path), new_file_beside(&path));
+        assert_ne!(old, now);
+        let other = path.with_file_name("state.json.backup.new");
+        for file in [&old, &now, &other] {
+            std::fs::write(file, b"{\"guti\": [1, ").unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - 2 * LEFT_OVER_AFTER;
+        for file in [&old, &other, &path] {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(long_ago).unwrap();
+        }
+        UeStateSnapshot::remove_left_over(&path);
+        assert!(!old.exists());
+        assert!(now.exists() && other.exists());
+        assert_eq!(
+            UeStateSnapshot::load(&path).unwrap(),
+            Some(sample_snapshot())
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// #861: a symbolic link as the state file stays one.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_state_file_is_replaced_at_its_place_861() {
+        let path = temp_path("link-861");
+        sample_snapshot().store(&path).unwrap();
+        let link = path.with_file_name("link.json");
+        std::os::unix::fs::symlink("state.json", &link).unwrap();
+        UeStateSnapshot::store_sqn_ms(&link, "999700000000001", [1; 6]).unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(
+            UeStateSnapshot::load(&path).unwrap().unwrap().sqn_ms,
+            [1; 6]
+        );
+        assert_eq!(files_beside(&path), ["link.json", "state.json"]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// #861: the error of a damaged file, which is logged, quotes nothing of it.
+    #[test]
+    fn the_error_of_a_damaged_file_has_none_of_its_values_861() {
+        let path = temp_path("damaged-861");
+        sample_snapshot().store(&path).unwrap();
+        std::fs::write(&path, br#"{"security": "a5a5a5a5"}"#).unwrap();
+        let error = UeStateSnapshot::load(&path).unwrap_err().to_string();
+        assert!(error.contains("line 1"), "{error}");
+        assert!(!error.contains("a5a5"), "{error}");
+        UeStateSnapshot::remove(&path).unwrap();
+    }
+
+    /// #861: the file is 0600 also when one with other permissions was there.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_state_file_is_owner_only_861() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("mode-861");
+        sample_snapshot().store(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        UeStateSnapshot::store_sqn_ms(&path, "999700000000001", [1; 6]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        UeStateSnapshot::remove(&path).unwrap();
     }
 
     /// A GUTI too short to yield a 5G-S-TMSI is ignored rather than handed to
