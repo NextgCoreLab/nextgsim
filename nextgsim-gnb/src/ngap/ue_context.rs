@@ -86,6 +86,17 @@ pub struct NgapPduSession {
     pub drb_specs: Vec<DrbSpec>,
 }
 
+impl NgapPduSession {
+    /// The identities of the session's DRBs. Its default DRB, whose identity is the
+    /// PSI, when none is recorded yet.
+    pub fn drb_ids(&self) -> Vec<u8> {
+        if self.drbs.is_empty() {
+            return vec![self.psi];
+        }
+        self.drbs.iter().map(|(drb_id, _)| *drb_id).collect()
+    }
+}
+
 /// Access-Stratum security context established at Initial Context Setup
 /// (TS 33.501 §6.7 / Annex A.8). Derived from the `KgNB` (SecurityKey IE) and
 /// the algorithms selected from the UE Security Capabilities. The AS keys feed

@@ -195,6 +195,55 @@ async fn a_flow_moves_with_its_5qi_952() {
     );
 }
 
+/// #952, TS 33.501 §6.6: a GBR DRB is protected like the default one, with its own
+/// BEARER, whether the setup or a modify brings it, and gets the keys of a re-key.
+#[cfg(all(feature = "sdap-dataplane", feature = "up-security"))]
+#[tokio::test]
+async fn every_drb_of_a_session_gets_its_keys_952() {
+    /// The DRB, BEARER and integrity protection of each binding.
+    fn keyed(rls: &mut Queue<crate::tasks::RlsMessage>) -> Vec<(i32, u8, bool)> {
+        messages(rls)
+            .into_iter()
+            .filter_map(|msg| match msg {
+                crate::tasks::RlsMessage::InstallDrbSecurity {
+                    drb_id, security, ..
+                } => {
+                    let s = security.expect("keys");
+                    Some((drb_id, s.bearer, s.security.integrity_protected()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    use nextgsim_ngap::procedures::transfer::UpProtectionPolicy::Required;
+    for by_modify in [false, true] {
+        let (mut task, _rrc, _gtp, mut rls) = task_with_live_receivers(UE).await;
+        key_ue(&mut task, UE, 2, 2);
+        let flows: &[(u8, u16)] = if by_modify {
+            &[(1, 9)]
+        } else {
+            &[(1, 9), (2, 1)]
+        };
+        let mut item = setup(3, flows);
+        let mut data = decode_setup_request_transfer(&item.transfer).expect("transfer");
+        data.security_indication = Some(policy(Required, Required));
+        item.transfer = encode_setup_request_transfer(&data).expect("transfer");
+        let gnb_ip = "10.0.0.1".parse().expect("address");
+        task.setup_one_pdu_session(UE, &item, gnb_ip)
+            .await
+            .expect("set up");
+        if by_modify {
+            assert_eq!(keyed(&mut rls), vec![(3, 2, true)]);
+            modify(&mut task, &[(2, Some(1))], &[]).await;
+            assert_eq!(keyed(&mut rls), vec![(19, 18, true)], "the new DRB alone");
+        } else {
+            assert_eq!(keyed(&mut rls), vec![(3, 2, true), (19, 18, true)]);
+        }
+        task.handle_as_key_refreshed(UE, [0x5a; 32]).await;
+        assert_eq!(keyed(&mut rls), vec![(3, 2, true), (19, 18, true)]);
+    }
+}
+
 /// #869: a modify leaves the default flow, whatever flows it names, until it releases
 /// that flow. Then the session's first flow is the default one.
 #[tokio::test]

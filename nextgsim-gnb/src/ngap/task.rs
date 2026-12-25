@@ -1604,7 +1604,8 @@ impl NgapTask {
                 if ctx.amf_ue_ngap_id.is_none() {
                     ctx.amf_ue_ngap_id = Some(ics_req.amf_ue_ngap_id as i64);
                 }
-                // Store the AMF-provided UE Security Capabilities as the baseline; UE Context Modification may later replace them.
+                // Store the AMF-provided UE Security Capabilities as the baseline; UE
+                // Context Modification may later replace them.
                 ctx.ue_security_capabilities = Some(ics_req.ue_security_capabilities.clone());
                 // Transition UE state
                 ctx.on_initial_context_setup();
@@ -2106,8 +2107,9 @@ impl NgapTask {
 
     /// Send the UE an RRCReconfiguration changing the QoS flow to DRB mapping of
     /// PDU session `psi`'s DRBs (TS 38.331 §5.3.5.6.5, SDAP-Config; nextgsim
-    /// #701), and setting up the session's new DRBs `new_drbs` (#952), with `nas_pdu`, if any, in its `dedicatedNAS-MessageList` (TS 23.502
-    /// §4.3.3.2 step 5).
+    /// #701), and setting up the session's new DRBs `new_drbs` (#952), with
+    /// `nas_pdu`, if any, in its `dedicatedNAS-MessageList` (TS 23.502 §4.3.3.2
+    /// step 5).
     ///
     /// Returns whether the message, and with it `nas_pdu`, was handed to the RRC
     /// task. `false` when it could not be built or the hand-off failed: the caller
@@ -2390,14 +2392,22 @@ impl NgapTask {
         }
     }
 
-    /// Hand a DRB's user-plane keys to the RLS task, which owns the PDCP entities.
+    /// Hand the user-plane keys of a session's DRBs `drb_ids` to the RLS task, which
+    /// owns the PDCP entities. Each DRB gets its own binding, with its own BEARER, as
+    /// at the UE.
     ///
     /// A no-op without the `up-security` feature, where there is no `PdcpSecurity`
     /// to install and no `InstallDrbSecurity` variant to send.
     #[allow(unused_variables)]
-    async fn install_drb_security(&self, ue_id: i32, psi: u8, decision: DrbSecurityDecision) {
+    async fn install_drb_security(
+        &self,
+        ue_id: i32,
+        psi: u8,
+        drb_ids: &[u8],
+        decision: DrbSecurityDecision,
+    ) {
         #[cfg(feature = "up-security")]
-        {
+        for &drb_id in drb_ids {
             use nextgsim_pdcp::{PdcpSecurity, UpSecurity, DIRECTION_DOWNLINK};
 
             let security = if !decision.any() {
@@ -2435,7 +2445,7 @@ impl NgapTask {
                         // (TS 33.501 Annex D.3.1.2), and the identity is the one
                         // `establish_drb` puts on the wire -- not the PSI, which the
                         // UE never sees in `drb-Identity`.
-                        bearer: Self::drb_identity_for(psi).saturating_sub(1),
+                        bearer: drb_id.saturating_sub(1),
                         tx_direction: DIRECTION_DOWNLINK,
                     })),
                     Err(e) => {
@@ -2447,14 +2457,8 @@ impl NgapTask {
             let msg = crate::tasks::RlsMessage::InstallDrbSecurity {
                 ue_id,
                 psi: psi as i32,
-                // The DEFAULT DRB, which is the bearer `bearer` above was derived from
-                // and the only one this function keys (issue #44). A session's GBR DRB
-                // is left unprotected by design for now: `PdcpSecurity::bearer` is
-                // per-bearer, so the second DRB needs its own binding with its own
-                // BEARER, and installing THIS one on it would cipher it with a BEARER
-                // the UE does not use -- silently failing every MAC-I on that DRB
-                // instead of leaving it visibly unprotected.
-                drb_id: Self::drb_identity_for(psi) as i32,
+                // The DRB that `bearer` above was derived from (issue #44)
+                drb_id: i32::from(drb_id),
                 security,
             };
             if let Err(e) = self.task_base.rls_tx.send(msg).await {
@@ -2473,7 +2477,7 @@ impl NgapTask {
     /// Keys before the reconfiguration, deliberately: the RRCReconfiguration tells the
     /// UE to start protecting, so the gNB's own entity has to be able to verify by the
     /// time the UE's first protected uplink PDU arrives.
-    /// `accepted_flows` is `(qfi, five_qi)` per admitted QoS flow. The 5QI rides
+    /// `accepted_flows` has each admitted QoS flow with its 5QI. The 5QI rides
     /// along because it is what the QFI→DRB policy decides on (issue #44): a flow's
     /// resource type comes from its 5QI, and the QFI alone says nothing about
     /// whether the flow is GBR. `None` for a dynamic 5QI.
@@ -2485,19 +2489,20 @@ impl NgapTask {
         decision: DrbSecurityDecision,
         nas_pdu: Option<&[u8]>,
     ) -> bool {
-        self.install_drb_security(ue_id, psi, decision).await;
-        self.establish_drb(
-            ue_id,
-            psi,
-            accepted_flows,
-            if decision.integrity {
-                DrbIntegrityProtection::Enabled
-            } else {
-                DrbIntegrityProtection::Disabled
-            },
-            nas_pdu,
-        )
-        .await
+        let integrity = if decision.integrity {
+            DrbIntegrityProtection::Enabled
+        } else {
+            DrbIntegrityProtection::Disabled
+        };
+        let drb_ids: Vec<u8> = self
+            .session_drb_layout(psi, accepted_flows, integrity)
+            .iter()
+            .map(|s| s.drb_id)
+            .collect();
+        self.install_drb_security(ue_id, psi, &drb_ids, decision)
+            .await;
+        self.establish_drb(ue_id, psi, accepted_flows, integrity, nas_pdu)
+            .await
     }
 
     async fn setup_one_pdu_session(
@@ -3193,6 +3198,13 @@ impl NgapTask {
                 new_drbs,
                 after: specs_after,
             } = drb_mapping_updates(&existing.drb_specs, primary, &placed, &released);
+            // A new DRB is protected like the others of the session, and before the UE
+            // learns of it.
+            if !new_drbs.is_empty() {
+                let drb_ids: Vec<u8> = new_drbs.iter().map(|s| s.drb_id).collect();
+                self.install_drb_security(ue_id, psi, &drb_ids, existing.up_security)
+                    .await;
+            }
             let nas_rode = if updates.is_empty() && new_drbs.is_empty() {
                 false
             } else if self
@@ -6313,7 +6325,6 @@ impl NgapTask {
         // An RRCReconfiguration establishing them went to the RRC task here
         // before, for a UE that had not arrived: refused under AS security, sent
         // nowhere otherwise.
-        self.install_drb_security(ue_id, psi, decision).await;
         let specs = self.session_drb_layout(
             psi,
             &accepted_flows,
@@ -6323,6 +6334,9 @@ impl NgapTask {
                 DrbIntegrityProtection::Disabled
             },
         );
+        let drb_ids: Vec<u8> = specs.iter().map(|s| s.drb_id).collect();
+        self.install_drb_security(ue_id, psi, &drb_ids, decision)
+            .await;
         // The RLS task learns the bearers' session now, before the command that
         // states them can reach the UE (#683).
         self.register_session_drbs(ue_id, psi, &specs).await;
@@ -6809,19 +6823,20 @@ impl NgapTask {
                 info!("UE[{ue_id}]: AS context re-keyed after RRC re-establishment");
             }
         }
-        let sessions: Vec<(u8, DrbSecurityDecision)> = self
+        let sessions: Vec<(u8, Vec<u8>, DrbSecurityDecision)> = self
             .ue_contexts
             .values()
             .find(|c| c.ue_id == ue_id)
             .map(|c| {
                 c.pdu_sessions
                     .iter()
-                    .map(|(psi, s)| (*psi, s.up_security))
+                    .map(|(psi, s)| (*psi, s.drb_ids(), s.up_security))
                     .collect()
             })
             .unwrap_or_default();
-        for (psi, decision) in sessions {
-            self.install_drb_security(ue_id, psi, decision).await;
+        for (psi, drb_ids, decision) in sessions {
+            self.install_drb_security(ue_id, psi, &drb_ids, decision)
+                .await;
         }
     }
 
@@ -7358,6 +7373,7 @@ impl NgapTask {
             if let Some(policy) = session.security_indication {
                 match self.resolve_up_security(ue_id, session.pdu_session_id, Some(policy)) {
                     Ok((policy, decision)) => {
+                        let mut drb_ids = Vec::new();
                         if let Some(s) = self
                             .ue_contexts
                             .get_mut(&ue_id)
@@ -7365,9 +7381,15 @@ impl NgapTask {
                         {
                             s.up_security_policy = policy;
                             s.up_security = decision;
+                            drb_ids = s.drb_ids();
                         }
-                        self.install_drb_security(ue_id, session.pdu_session_id, decision)
-                            .await;
+                        self.install_drb_security(
+                            ue_id,
+                            session.pdu_session_id,
+                            &drb_ids,
+                            decision,
+                        )
+                        .await;
                     }
                     Err(refusal) => {
                         // The path switch has already been acknowledged, so there is
@@ -8306,10 +8328,9 @@ impl NgapTask {
 /// - a flow already on its DRB, or a released flow on no DRB, changes nothing.
 ///
 /// Returns one [`DrbMappingUpdate`] per DRB whose mapping changed, in the
-/// order of `specs`, the new DRBs, and the new mapping. No update when nothing changed (the
-/// modify then has no AN resource change to signal), or when the session has
-/// no DRB to map onto (none was set up, or none of its DRBs is `primary`): a
-/// flow cannot be mapped to a DRB the UE does not have.
+/// order of `specs`, the new DRBs, and the new mapping. No update when nothing
+/// changed (the modify then has no AN resource change to signal), or when the
+/// session has no DRB (none was set up, or none of its DRBs is `primary`).
 fn drb_mapping_updates(
     specs: &[DrbSpec],
     primary: u8,
