@@ -8,6 +8,8 @@
 //! security-context re-use (§4.4.2.1.3) and NAS COUNT continuity are all
 //! unobservable — exactly the behaviours a reconnect or load test cares about.
 //!
+//! The file also has SQN_MS, which a real USIM keeps (TS 33.102 §6.3.3).
+//!
 //! # This is off by default, and deliberately
 //!
 //! The snapshot contains K_AMF and the NAS keys derived from it. Writing those
@@ -231,6 +233,11 @@ pub struct UeStateSnapshot {
     /// 0 in a file written before it was kept.
     #[serde(default)]
     pub usim_invalid_events: u8,
+    /// SQN_MS, the highest SQN that the USIM has accepted (TS 33.102 §6.3.3). The
+    /// USIM keeps it over a power-off, so that a challenge is good only once (#861).
+    /// 0 in a file written before it was kept.
+    #[serde(default)]
+    pub sqn_ms: [u8; 6],
 }
 
 /// 5GS update status as stored. A separate enum from [`UpdateStatus`] so the
@@ -295,7 +302,8 @@ impl UeStateSnapshot {
     ///
     /// A snapshot with no GUTI and no security context would produce a file
     /// whose only effect on the next start is a SUCI registration — which is
-    /// what happens with no file at all — so it is not written.
+    /// what happens with no file at all — so it is not written. `sqn_ms` alone does
+    /// not count: it has its own writes ([`Self::store_sqn_ms`]).
     pub fn is_empty(&self) -> bool {
         self.guti.is_none() && self.security.is_none() && self.usim_invalid_events == 0
     }
@@ -343,6 +351,34 @@ impl UeStateSnapshot {
         file.write_all(&json).map_err(StateFileError::Io)?;
         file.flush().map_err(StateFileError::Io)?;
         Ok(())
+    }
+
+    /// Write `sqn_ms` of the USIM with `supi` into the file at `path` and leave the
+    /// rest of the file as it is. A file that is missing, does not parse or is of
+    /// another SUPI is replaced by one with these two alone.
+    pub fn store_sqn_ms(path: &Path, supi: &str, sqn_ms: [u8; 6]) -> Result<(), StateFileError> {
+        let snapshot = Self::load(path)
+            .unwrap_or_default()
+            .filter(|snapshot| snapshot.supi.as_deref() == Some(supi))
+            .unwrap_or_else(|| Self {
+                supi: Some(supi.to_string()),
+                ..Self::default()
+            });
+        Self { sqn_ms, ..snapshot }.store(path)
+    }
+
+    /// Delete the 5GMM parameters stored at `path`. SQN_MS stays, with the SUPI: it
+    /// is the USIM's and no part of the registration.
+    pub fn keep_sqn_ms(path: &Path, supi: &str, sqn_ms: [u8; 6]) -> Result<(), StateFileError> {
+        if sqn_ms == [0; 6] {
+            return Self::remove(path);
+        }
+        Self {
+            supi: Some(supi.to_string()),
+            sqn_ms,
+            ..Self::default()
+        }
+        .store(path)
     }
 
     /// Remove the stored state at `path`. A missing file is success.
@@ -411,6 +447,7 @@ mod tests {
             security: Some(sample_security()),
             supi: Some("999700000000001".to_string()),
             usim_invalid_events: 2,
+            sqn_ms: [0, 0, 0, 0, 1, 0x20],
         }
     }
 
@@ -425,6 +462,7 @@ mod tests {
             "update_status":"U1","security":null,"supi":"999700000000001"}"#;
         let snapshot: UeStateSnapshot = serde_json::from_str(json).unwrap();
         assert_eq!(snapshot.usim_invalid_events, 0);
+        assert_eq!(snapshot.sqn_ms, [0; 6]);
         assert_eq!(snapshot.guti_nid, None);
         assert!(snapshot.is_empty());
         let counted = UeStateSnapshot {
@@ -559,6 +597,50 @@ mod tests {
             "K_AMF must not be group/world readable"
         );
         UeStateSnapshot::remove(&path).expect("remove");
+    }
+
+    /// #861: a write of SQN_MS leaves the rest of the file; what is not a file of
+    /// this USIM is replaced.
+    #[test]
+    fn sqn_ms_is_written_beside_the_rest_861() {
+        let path = temp_path("sqn-861");
+        let sqn_ms = [0, 0, 0, 0, 2, 0x40];
+        let supi = sample_snapshot().supi.unwrap();
+        let alone = UeStateSnapshot {
+            supi: Some(supi.clone()),
+            sqn_ms,
+            ..Default::default()
+        };
+        let load = || UeStateSnapshot::load(&path).unwrap();
+
+        UeStateSnapshot::store_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        assert_eq!(load(), Some(alone.clone()), "no file before");
+
+        sample_snapshot().store(&path).unwrap();
+        UeStateSnapshot::store_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        let expected = UeStateSnapshot {
+            sqn_ms,
+            ..sample_snapshot()
+        };
+        assert_eq!(load(), Some(expected));
+
+        let other = UeStateSnapshot {
+            supi: Some("999700000000002".to_string()),
+            ..sample_snapshot()
+        };
+        other.store(&path).unwrap();
+        UeStateSnapshot::store_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        assert_eq!(load(), Some(alone.clone()), "another USIM's file");
+
+        std::fs::write(&path, b"{").unwrap();
+        UeStateSnapshot::store_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        assert_eq!(load(), Some(alone.clone()), "a damaged file");
+
+        sample_snapshot().store(&path).unwrap();
+        UeStateSnapshot::keep_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        assert_eq!(load(), Some(alone), "only SQN_MS is kept");
+        UeStateSnapshot::keep_sqn_ms(&path, &supi, [0; 6]).unwrap();
+        assert_eq!(load(), None, "nothing to keep");
     }
 
     /// A GUTI too short to yield a 5G-S-TMSI is ignored rather than handed to

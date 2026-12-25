@@ -1480,6 +1480,7 @@ impl MmOrchestrator {
     /// pre-existing behaviour, not a regression.
     pub fn restore_stored_state(&mut self, snapshot: UeStateSnapshot) {
         self.usim_invalid_events = snapshot.usim_invalid_events.min(USIM_INVALID_EVENTS_MAX);
+        self.sqn_ms = snapshot.sqn_ms;
         // §5.5.1.2.2 b) to d): a 5G-GUTI of a PLMN is for a PLMN, one of an SNPN for
         // an SNPN. With another one the UE registers with its SUCI.
         let usable = self.guti_is_usable(snapshot.guti.as_deref(), snapshot.guti_nid.as_deref());
@@ -1590,6 +1591,7 @@ impl MmOrchestrator {
             security: SecurityContextSnapshot::capture(&self.sec),
             supi: Some(self.identity.supi.clone()),
             usim_invalid_events: self.usim_invalid_events,
+            sqn_ms: self.sqn_ms,
         }
     }
 
@@ -4472,7 +4474,8 @@ impl MmOrchestrator {
         // is worse than not persisting at all, because the UE would look
         // registered to itself and be rejected on every attempt.
         if let Some(ref path) = self.state_file {
-            if let Err(e) = UeStateSnapshot::remove(path) {
+            let kept = UeStateSnapshot::keep_sqn_ms(path, &self.identity.supi, self.sqn_ms);
+            if let Err(e) = kept {
                 warn!(
                     "registration context deleted but stored state at {} survives ({e}): a \
                      restart may present a stale 5G-GUTI",
@@ -4589,7 +4592,7 @@ impl MmOrchestrator {
         }
 
         // Authentication accepted
-        self.sqn_ms = sqn;
+        self.accept_sqn(sqn);
         self.auth_failure_count = 0;
         self.restart_timers_stopped_by_auth_failure();
 
@@ -4773,7 +4776,7 @@ impl MmOrchestrator {
             warn!("EAP-AKA' AT_MAC of the challenge is wrong");
             return self.eap_challenge_failed(client_error());
         }
-        self.sqn_ms = sqn;
+        self.accept_sqn(sqn);
 
         // Build EAP-Response/AKA'-Challenge with AT_RES and AT_MAC (RFC 9048 §9.4)
         let mut resp_eap = EapAkaPrime::new(EapCode::Response, ch.id, EapAkaSubType::AkaChallenge);
@@ -4861,6 +4864,23 @@ impl MmOrchestrator {
             );
         } else {
             self.abba = abba.to_vec();
+        }
+    }
+
+    /// The USIM has accepted the challenge with `sqn`: keep it as SQN_MS, in the state
+    /// file too, before the response goes out. Else the same challenge would be good
+    /// again after a restart (#861).
+    fn accept_sqn(&mut self, sqn: [u8; 6]) {
+        self.sqn_ms = sqn;
+        let Some(ref path) = self.state_file else {
+            return;
+        };
+        if let Err(e) = UeStateSnapshot::store_sqn_ms(path, &self.identity.supi, sqn) {
+            warn!(
+                "could not store the accepted SQN in {} ({e}): after a restart the UE accepts \
+                 this challenge again",
+                path.display()
+            );
         }
     }
 
@@ -8864,6 +8884,74 @@ mod tests {
         UeStateSnapshot::remove(&path).unwrap();
     }
 
+    /// #861: a challenge that the UE has accepted is not good again after a restart,
+    /// for 5G AKA and EAP-AKA', however the first life ended: killed after the
+    /// response, or with its registration context deleted. A new one is.
+    #[test]
+    fn a_challenge_from_before_the_restart_is_a_synch_failure_861() {
+        for eap in [false, true] {
+            for deleted in [false, true] {
+                let case = format!("eap {eap}, context deleted {deleted}");
+                let (config, path) = state_file_config("sqn-861");
+                let request = |orch: &MmOrchestrator, sqn: u8| {
+                    let sqn = [0, 0, 0, 0, 1, sqn];
+                    if eap {
+                        eap_auth_request_665(orch, 0, &[0, 0], sqn)
+                    } else {
+                        build_auth_request_pdu(sqn, [0x80, 0x00])
+                    }
+                };
+                let answer = |orch: &mut MmOrchestrator, sqn: u8| {
+                    let outs = orch.handle_downlink(&request(orch, sqn));
+                    first_sent_pdu(&outs).to_vec()
+                };
+                let accepted = |pdu: &[u8]| {
+                    if pdu[2] != u8::from(MmMessageType::AuthenticationResponse) {
+                        return false;
+                    }
+                    let response = AuthenticationResponse::decode(&mut &pdu[3..]).unwrap();
+                    // EAP-Response/AKA'-Challenge is subtype 1, a synchronization
+                    // failure 4 (RFC 4187 §11).
+                    response.eap_message.is_none_or(|eap| eap.data[5] == 1)
+                };
+
+                let mut first = MmOrchestrator::from_config(test_identity(), &config);
+                first.start_registration(RegistrationType::InitialRegistration);
+                assert!(accepted(&answer(&mut first, 5)), "{case}");
+                if deleted {
+                    first.delete_registration_context();
+                }
+                drop(first);
+
+                let mut second = MmOrchestrator::from_config(test_identity(), &config);
+                second.start_registration(RegistrationType::InitialRegistration);
+                assert!(!accepted(&answer(&mut second, 5)), "{case}: replayed");
+                assert!(!accepted(&answer(&mut second, 4)), "{case}: older");
+                assert!(accepted(&answer(&mut second, 6)), "{case}: a new one");
+                UeStateSnapshot::remove(&path).unwrap();
+            }
+        }
+    }
+
+    /// #861: SQN_MS is the USIM's. Another USIM starts with its own, and a refused
+    /// challenge changes nothing.
+    #[test]
+    fn the_stored_sqn_is_of_one_usim_861() {
+        let (config, path) = state_file_config("sqn-usim-861");
+        let mut orch = MmOrchestrator::from_config(test_identity(), &config);
+        orch.start_registration(RegistrationType::InitialRegistration);
+        orch.handle_downlink(&failing_auth_request(MmCause::MacFailure));
+        assert!(!path.exists(), "a refused challenge is not stored");
+        orch.handle_downlink(&build_auth_request_pdu([0, 0, 0, 0, 0, 9], [0x80, 0]));
+        let stored = UeStateSnapshot::load(&path).unwrap().unwrap();
+        assert_eq!(stored.sqn_ms, [0, 0, 0, 0, 0, 9]);
+        assert_eq!(stored.supi, Some(test_identity().supi));
+
+        let other = MmOrchestrator::from_config(other_usim_identity(), &config);
+        assert_eq!(other.sqn_ms, [0; 6]);
+        UeStateSnapshot::remove(&path).unwrap();
+    }
+
     /// The same subscriber with another USIM's SUPI (#686).
     fn other_usim_identity() -> MmUeIdentity {
         MmUeIdentity {
@@ -10475,7 +10563,14 @@ mod tests {
             last.contains(&MmOutput::EquivalentPlmnsUpdated(Vec::new())),
             "{last:?}"
         );
-        assert!(!path.exists(), "the stored copy goes too");
+        let stored = UeStateSnapshot::load(&path).unwrap().expect("SQN_MS stays");
+        let expected = UeStateSnapshot {
+            supi: Some(test_identity().supi),
+            sqn_ms: orch.sqn_ms,
+            ..Default::default()
+        };
+        assert_eq!(stored, expected, "the stored copy goes too");
+        UeStateSnapshot::remove(&path).unwrap();
 
         // The T3502 retry registers with the SUCI and no last visited TAI
         let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3502, true, 1));
