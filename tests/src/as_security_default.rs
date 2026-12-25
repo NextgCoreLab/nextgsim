@@ -27,6 +27,7 @@ use nextgsim_ngap::procedures::ue_context_release::{
     UeContextReleaseCommandParams, UeNgapIds,
 };
 use nextgsim_rls::RrcChannel;
+use nextgsim_rrc::procedures::system_information::decode_sib1;
 use nextgsim_ue::app::load_and_validate_ue_config;
 use nextgsim_ue::tasks::{NasMessage, RlfCause, RlsMessage as UeRlsMessage};
 use nextgsim_ue::{RrcTask as UeRrcTask, TaskMessage as UeTaskMessage, UeTaskBase};
@@ -181,7 +182,8 @@ impl Stack {
             .await
             .expect("sent");
         stack.ue.handle_signal_changed(CELL, -60).await;
-        // SIB1, so that both ends use this cell's identity in the key derivations
+        // SIB1, so that both ends use this cell's identity in the key derivations.
+        // `settle` drops broadcasts, so the first one here can be another SIB.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let msg = tokio::time::timeout_at(deadline, stack.gnb_rls_rx.recv())
@@ -193,8 +195,9 @@ impl Stack {
                 ..
             })) = msg
             {
+                let sib1 = rrc_channel == RrcChannel::BcchDlSch && decode_sib1(data.data()).is_ok();
                 stack.ue.handle_downlink_rrc(CELL, rrc_channel, data).await;
-                if rrc_channel == RrcChannel::BcchDlSch {
+                if sib1 {
                     break;
                 }
             }
@@ -234,6 +237,7 @@ impl Stack {
                 }
             }
             tokio::select! {
+                biased;
                 msg = self.gnb_rls_rx.recv() => {
                     let Some(TaskMessage::Message(GnbRlsMessage::DownlinkRrc {
                         rrc_channel, data, ..
