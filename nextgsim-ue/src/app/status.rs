@@ -40,6 +40,53 @@ pub struct UeStatusInfo {
     /// Active PDU sessions (list of PSIs)
     #[serde(rename = "pdu-sessions")]
     pub pdu_sessions: Vec<u8>,
+    /// The QoS flows of the active PDU sessions
+    #[serde(rename = "qos-flows", default, skip_serializing_if = "Vec::is_empty")]
+    pub qos_flows: Vec<QosFlowInfo>,
+}
+
+/// A QoS flow of a PDU session as the network described it (TS 24.501 §9.11.4.12).
+/// Rates are in bit/s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct QosFlowInfo {
+    /// PDU session identity
+    pub psi: u8,
+    /// QoS flow identifier
+    pub qfi: u8,
+    /// 5QI; the QFI when the network gave none
+    pub five_qi: u8,
+    /// Guaranteed bit rate, uplink
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gfbr_uplink: Option<u64>,
+    /// Guaranteed bit rate, downlink
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gfbr_downlink: Option<u64>,
+    /// Maximum bit rate, uplink
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfbr_uplink: Option<u64>,
+    /// Maximum bit rate, downlink
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfbr_downlink: Option<u64>,
+}
+
+impl QosFlowInfo {
+    /// The flow `qfi` of session `psi` with the parameters of its description.
+    pub fn new(
+        psi: u8,
+        qfi: u8,
+        parameters: &nextgsim_nas::messages::sm::qos::QosFlowParameters,
+    ) -> Self {
+        Self {
+            psi,
+            qfi,
+            five_qi: parameters.five_qi.unwrap_or(qfi),
+            gfbr_uplink: parameters.gfbr_uplink,
+            gfbr_downlink: parameters.gfbr_downlink,
+            mfbr_uplink: parameters.mfbr_uplink,
+            mfbr_downlink: parameters.mfbr_downlink,
+        }
+    }
 }
 
 impl Default for UeStatusInfo {
@@ -50,6 +97,7 @@ impl Default for UeStatusInfo {
             mm_sub_state: MmSubState::default().to_string(),
             cm_state: CmState::Idle.to_string(),
             pdu_sessions: Vec::new(),
+            qos_flows: Vec::new(),
         }
     }
 }
@@ -97,10 +145,17 @@ impl UeStatusInfo {
             UeStatusUpdate::SessionRelease { psi } => {
                 let psi_u8 = *psi as u8;
                 self.pdu_sessions.retain(|&p| p != psi_u8);
+                self.qos_flows.retain(|f| f.psi != psi_u8);
             }
             // The status view lists sessions, not their QoS; the App task's
             // CLI handler keeps the Session-AMBR (#454).
             UeStatusUpdate::SessionParametersChanged { .. } => {}
+            UeStatusUpdate::SessionQosChanged { psi, flows } => {
+                let psi = *psi as u8;
+                self.qos_flows.retain(|f| f.psi != psi);
+                self.qos_flows
+                    .extend(flows.iter().map(|(qfi, p)| QosFlowInfo::new(psi, *qfi, p)));
+            }
             UeStatusUpdate::CmStateChanged { cm_state } => {
                 self.cm_state = cm_state.to_string();
             }

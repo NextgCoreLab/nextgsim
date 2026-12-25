@@ -197,6 +197,8 @@ pub struct CliHandler {
     /// The Session-AMBR the network last set on a live session with a PDU
     /// SESSION MODIFICATION COMMAND (#454), by PSI. Dropped with the session.
     session_ambrs: std::collections::HashMap<u8, nextgsim_nas::messages::sm::IeSessionAmbr>,
+    /// The QoS flows of each session. Dropped with the session.
+    qos_flows: std::collections::BTreeMap<u8, Vec<super::QosFlowInfo>>,
     /// CM state as last published by the NAS task (issue #270)
     cm_state: CmState,
 }
@@ -215,6 +217,7 @@ impl CliHandler {
             next_psi: 1, // PSI starts at 1
             active_sessions: Vec::new(),
             session_ambrs: std::collections::HashMap::new(),
+            qos_flows: std::collections::BTreeMap::new(),
             cm_state: CmState::Idle,
         }
     }
@@ -303,6 +306,7 @@ impl CliHandler {
         for &psi in &self.active_sessions {
             status.pdu_sessions.push(psi);
         }
+        status.qos_flows = self.qos_flows.values().flatten().cloned().collect();
 
         match status.to_yaml() {
             Ok(yaml) => (CliCommandResult::ok(yaml), NasAction::None),
@@ -692,6 +696,21 @@ impl CliHandler {
     pub fn on_session_released(&mut self, psi: u8) {
         self.active_sessions.retain(|&p| p != psi);
         self.session_ambrs.remove(&psi);
+        self.qos_flows.remove(&psi);
+    }
+
+    /// Records the QoS flows of a session. For a new session this comes before
+    /// [`Self::on_session_established`].
+    pub fn on_session_qos_changed(
+        &mut self,
+        psi: u8,
+        flows: Vec<(u8, nextgsim_nas::messages::sm::qos::QosFlowParameters)>,
+    ) {
+        let flows = flows
+            .iter()
+            .map(|(qfi, p)| super::QosFlowInfo::new(psi, *qfi, p))
+            .collect();
+        self.qos_flows.insert(psi, flows);
     }
 
     /// Records the Session-AMBR the network set on a session (#454).
@@ -1149,5 +1168,41 @@ mod tests {
         sm.switch_mm_state(MmSubState::DeregisteredNormalService);
         let (ok, _) = deregister(DeregistrationCause::ExplicitDeregistration, &sm);
         assert!(!ok, "de-registered: refused");
+    }
+
+    /// `status` (and `ps-list`) names the QoS flows of each session with their 5QI and
+    /// bit rates, until the session is released.
+    #[test]
+    fn status_lists_the_qos_flows_of_each_session() {
+        use nextgsim_nas::messages::sm::qos::QosFlowParameters;
+        let mut handler = CliHandler::new();
+        let voice = QosFlowParameters {
+            five_qi: Some(1),
+            gfbr_uplink: Some(128_000),
+            ..QosFlowParameters::default()
+        };
+        // In the order in which NAS sends them
+        handler.on_session_qos_changed(1, vec![(3, voice), (9, QosFlowParameters::default())]);
+        handler.on_session_established(1);
+        let status = |handler: &CliHandler| {
+            let (result, _) = handler.handle_status(
+                RmState::Registered,
+                MmState::Registered,
+                MmSubState::RegisteredNormalService,
+            );
+            result.message
+        };
+        let text = status(&handler);
+        let parsed: crate::app::UeStatusInfo = serde_yaml::from_str(&text).unwrap();
+        let seen: Vec<_> = parsed
+            .qos_flows
+            .iter()
+            .map(|f| (f.psi, f.qfi, f.five_qi, f.gfbr_uplink))
+            .collect();
+        assert_eq!(seen, [(1, 3, 1, Some(128_000)), (1, 9, 9, None)]);
+        assert!(text.contains("gfbr-uplink: 128000"), "{text}");
+
+        handler.on_session_released(1);
+        assert!(!status(&handler).contains("qos-flows"));
     }
 }

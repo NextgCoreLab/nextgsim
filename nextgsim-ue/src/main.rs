@@ -1759,6 +1759,7 @@ async fn process_sm_outputs(
     pdu_counter: &mut u32,
 ) {
     use nextgsim_ue::nas::sm::SmOutput;
+    use nextgsim_ue::rls::uplink_qos::UplinkClassifier;
 
     for output in outputs {
         match output {
@@ -1814,6 +1815,13 @@ async fn process_sm_outputs(
                 info!("PDU session {psi} released");
                 // Its held uplink bit goes too (#313 re-review).
                 orch.on_pdu_session_released(psi);
+                let _ = task_base
+                    .rls_tx
+                    .send(RlsMessage::SetUplinkQos {
+                        psi: i32::from(psi),
+                        classifier: None,
+                    })
+                    .await;
                 let _ = tun_tx
                     .send(TunMessage::DestroyInterface {
                         psi: i32::from(psi),
@@ -1849,6 +1857,29 @@ async fn process_sm_outputs(
                     "PDU session {psi} modification failed: {:?} (#{})",
                     cause, cause as u8
                 );
+            }
+            SmOutput::SessionQosChanged {
+                psi,
+                session_type,
+                qos,
+            } => {
+                let _ = task_base
+                    .app_tx
+                    .send(AppMessage::StatusUpdate(
+                        UeStatusUpdate::SessionQosChanged {
+                            psi: i32::from(psi),
+                            flows: qos.flows(),
+                        },
+                    ))
+                    .await;
+                let classifier = UplinkClassifier::new(session_type, qos.rules().to_vec());
+                let _ = task_base
+                    .rls_tx
+                    .send(RlsMessage::SetUplinkQos {
+                        psi: i32::from(psi),
+                        classifier: Some(classifier),
+                    })
+                    .await;
             }
         }
     }
@@ -2612,6 +2643,56 @@ mod tests {
             }
             other => panic!("expected the change on the App task's inbox, got {other:?}"),
         }
+    }
+
+    /// The QoS rules of a session go to the RLS task, which classifies the uplink, and
+    /// its flows to the App task; the release takes the rules away again.
+    #[tokio::test]
+    async fn the_qos_rules_of_a_session_reach_the_rls_task() {
+        use nextgsim_nas::messages::sm::PduSessionTypeValue;
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
+        use nextgsim_ue::nas::sm::qos::SessionQos;
+        use nextgsim_ue::nas::sm::SmOutput;
+        use nextgsim_ue::TaskManager;
+
+        let config = UeConfig::default();
+        let (task_manager, mut app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+            TaskManager::new(config.clone(), 16);
+        let suci = build_suci_from_config(&config).unwrap_or_default();
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config, suci));
+        let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+        let session_type = PduSessionTypeValue::Ipv4;
+        let rules = [1, 0, 6, 0x31, 0x31, 1, 1, 255, 9];
+        let (qos, _) = SessionQos::from_accept(session_type, &rules, None).unwrap();
+        process_sm_outputs(
+            vec![
+                SmOutput::SessionQosChanged {
+                    psi: 1,
+                    session_type,
+                    qos,
+                },
+                SmOutput::SessionReleased { psi: 1 },
+            ],
+            &mut orch,
+            &task_manager.task_base(),
+            &tun_tx,
+            &mut 0,
+        )
+        .await;
+
+        match app_rx.try_recv() {
+            Ok(TaskMessage::Message(AppMessage::StatusUpdate(
+                UeStatusUpdate::SessionQosChanged { psi: 1, flows },
+            ))) => assert_eq!(flows.len(), 1),
+            other => panic!("expected the QoS flows, got {other:?}"),
+        }
+        let mut classifiers = Vec::new();
+        while let Ok(TaskMessage::Message(RlsMessage::SetUplinkQos { psi: 1, classifier })) =
+            rls_rx.try_recv()
+        {
+            classifiers.push(classifier.map(|c| c.qfi_of(&[0x45])));
+        }
+        assert_eq!(classifiers, [Some(Some(9)), None]);
     }
 
     /// #419: a MINT UE runs one instance per subscription. Each has its own

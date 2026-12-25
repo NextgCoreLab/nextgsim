@@ -94,6 +94,7 @@ use nextgsim_rrc::procedures::{
     ReceivedLogicalChannelConfig, ReceivedPdcpConfig, ReceivedRlcConfig,
 };
 
+use super::uplink_qos::UplinkClassifier;
 use nextgsim_common::peer_addr::PeerAddr;
 
 /// Default RLS port for gNB
@@ -244,6 +245,10 @@ pub struct RlsTask {
     /// than leaving it on a QFI the network no longer maps.
     #[cfg(feature = "sdap-dataplane")]
     sdap_rules: HashMap<i32, SdapDrbRules>,
+    /// The QoS rules of each PDU session, by PSI (TS 24.501 §6.2.5.1.3).
+    uplink_qos: HashMap<i32, UplinkClassifier>,
+    /// Uplink packets that matched no QoS rule and were discarded
+    uplink_unmatched: u64,
     /// When this task started: the origin for the PDCP timers and for the
     /// UE's `sim_movement` (#324) and `sim_route` (#462).
     started_at: std::time::Instant,
@@ -289,22 +294,9 @@ pub struct NtnUplinkPrecompensation {
     pub k_offset: u16,
 }
 
-/// Where one PDU session's uplink goes, and under which QoS flow (issue #44).
-///
-/// # Why a single DRB and QFI per session, and not a classifier
-///
-/// An uplink SDU reaches the RLS task carrying only a PSI
-/// ([`RlsMessage::UplinkData`] / [`RlsMessage::DataPduDelivery`]): the TUN read and
-/// the NAS path above it never inspect the packet. Choosing a QoS flow per packet is
-/// what a URSP / TFT matcher does (TS 23.503 §6.6.2) — it matches the 5-tuple, the
-/// application id and the DNN against traffic descriptors the network provisioned —
-/// and this UE has none of that, so there is nothing to classify *with*.
-///
-/// So the uplink uses the session's **default QoS flow** on its **default DRB**,
-/// which is TS 37.324 §5.3.1's own rule for a flow with no explicit mapping. That is
-/// a deliberate limit and not a stand-in for a missing lookup: inventing a
-/// classifier here would mean inventing the traffic descriptors too, and the QFI it
-/// produced would not be one the network admitted.
+/// Where the uplink of a PDU session goes while NAS has given no QoS rules for it
+/// (issue #44): the session's default DRB, as a flow mapped to it. With QoS rules each
+/// packet has its own flow, see [`UplinkClassifier`].
 #[cfg(feature = "sdap-dataplane")]
 #[derive(Debug, Clone, Copy)]
 struct SdapUplinkBinding {
@@ -389,6 +381,8 @@ impl RlsTask {
             sdap_uplink: HashMap::new(),
             #[cfg(feature = "sdap-dataplane")]
             sdap_rules: HashMap::new(),
+            uplink_qos: HashMap::new(),
+            uplink_unmatched: 0,
             started_at: std::time::Instant::now(),
             truth_log: None,
             motion_started: false,
@@ -649,14 +643,23 @@ impl RlsTask {
         for qfi in released_qfis {
             rules.qfis.remove(qfi);
         }
-        if !default_drb {
-            debug!(
-                "SDAP: DRB {drb_id} (PSI {psi}) carries QFIs {:?} downlink only -- uplink \
-                 uses the session's default DRB",
-                rules.qfis
-            );
-        }
         self.rebind_sdap_uplink(psi);
+    }
+
+    /// The DRB for the uplink of flow `qfi` of session `psi`: the one it is mapped to,
+    /// else the session's default DRB, which has the PSI as its identity as long as the
+    /// network has mapped nothing.
+    #[cfg(feature = "sdap-dataplane")]
+    fn drb_of_flow(&self, psi: i32, qfi: u8) -> i32 {
+        let drb = |test: &dyn Fn(&SdapDrbRules) -> bool| {
+            self.sdap_rules
+                .iter()
+                .find(|(_, rules)| rules.psi == psi && test(rules))
+                .map(|(drb_id, _)| *drb_id)
+        };
+        drb(&|rules| rules.qfis.contains(&qfi))
+            .or_else(|| drb(&|rules| rules.default_drb))
+            .unwrap_or(psi)
     }
 
     /// Forget the mapping rules of released DRBs, `None` for every DRB
@@ -682,11 +685,8 @@ impl RlsTask {
     /// Derive where session `psi`'s uplink goes from the stored rules (#44,
     /// #704): its default DRB, stamped with the lowest QFI mapped to it.
     ///
-    /// Only the **default** DRB is an uplink binding, because that is the only
-    /// one this UE can send on: it has no per-packet classifier to select another
-    /// with (see [`SdapUplinkBinding`]), and only a default DRB is sure to carry
-    /// the UL header (TS 37.324 §5.2.1 NOTE 2). The lowest QFI is the session's
-    /// default flow. No binding when the default DRB maps no flow -- the gNB
+    /// This is used only without QoS rules from NAS (see [`SdapUplinkBinding`]), when
+    /// nothing tells which flow a packet belongs to. No binding when the default DRB maps no flow -- the gNB
     /// sends that when the core admitted nothing on the session, and a modify
     /// that releases every flow of the DRB leaves it so (#704): a QFI would have
     /// to be invented, and an invented one, or the released one, names a flow
@@ -1706,16 +1706,10 @@ impl RlsTask {
     /// segments it if necessary.  Each resulting RLC PDU is then wrapped in an
     /// RLS frame and sent to the serving gNB.
     ///
-    /// # With `sdap-dataplane`: the SDU gains an SDAP header and picks a DRB
-    ///
-    /// The SDU arrives here carrying only a PSI — nothing above has inspected the
-    /// packet — so the QoS flow it belongs to is the session's **default** flow on its
-    /// **default DRB**, which is the mapping the network signalled and this task
-    /// recorded in [`Self::sdap_uplink`]. Per-packet uplink classification would need a
-    /// URSP / TFT matcher (TS 23.503 §6.6.2) to test the 5-tuple against traffic
-    /// descriptors the network provisioned, and this UE has neither the descriptors nor
-    /// the matcher — so inventing a classifier here would produce QFIs the network
-    /// never admitted. See [`SdapUplinkBinding`].
+    /// The session's QoS rules give the packet its QoS flow, and a packet that matches
+    /// none is discarded. With `sdap-dataplane` the flow is in the SDAP header, and the
+    /// packet leaves on the DRB the flow is mapped to; without it there is one DRB per
+    /// session.
     async fn handle_data_pdu_delivery(&mut self, psi: i32, pdu: OctetString) {
         let dest = match self
             .serving_cell
@@ -1727,6 +1721,27 @@ impl RlsTask {
                 return;
             }
         };
+
+        // The QoS flow of this packet (TS 24.501 §6.2.5.1.3). `None` when NAS gave no
+        // rules for the session.
+        let qfi = match self.uplink_qos.get(&psi).map(|c| c.qfi_of(pdu.data())) {
+            Some(None) => {
+                self.uplink_unmatched += 1;
+                // The 1st, 2nd, 4th, 8th ... so that a flood does not fill the log
+                if self.uplink_unmatched.is_power_of_two() {
+                    warn!(
+                        "Discarded an uplink packet of PDU session {psi} that matches no QoS \
+                         rule ({} so far)",
+                        self.uplink_unmatched
+                    );
+                }
+                return;
+            }
+            Some(qfi) => qfi,
+            None => None,
+        };
+        #[cfg(not(feature = "sdap-dataplane"))]
+        let _ = qfi;
 
         // Which bearer this session's uplink rides, and what goes on the wire.
         //
@@ -1743,9 +1758,11 @@ impl RlsTask {
         // discard the headerless SDU rather than mis-deliver it. Dropping it here
         // instead would lose the first packet of every session to a race.
         #[cfg(feature = "sdap-dataplane")]
-        let (drb_id, sdap_qfi) = match self.sdap_uplink.get(&psi) {
-            Some(binding) => (binding.drb_id, Some(binding.qfi)),
-            None => {
+        let (drb_id, sdap_qfi) = match (qfi, self.sdap_uplink.get(&psi)) {
+            // TS 37.324 §5.2.1: the DRB that the flow is mapped to, else the default DRB
+            (Some(qfi), _) => (self.drb_of_flow(psi, qfi), Some(qfi)),
+            (None, Some(binding)) => (binding.drb_id, Some(binding.qfi)),
+            (None, None) => {
                 debug!(
                     "No SDAP uplink mapping for PSI {psi} yet; sending on the PSI-numbered \
                      default DRB without a header"
@@ -1893,6 +1910,12 @@ impl RlsTask {
             } => self.configure_drb_l2(drb_id, pdcp, rlc, logical_channel),
             RlsMessage::ReleaseDrbs => self.release_drbs(),
             RlsMessage::ReestablishDrbs => self.reestablish_drbs().await,
+            RlsMessage::SetUplinkQos { psi, classifier } => {
+                match classifier {
+                    Some(classifier) => self.uplink_qos.insert(psi, classifier),
+                    None => self.uplink_qos.remove(&psi),
+                };
+            }
             RlsMessage::DataPduDelivery { psi, pdu } => {
                 self.handle_data_pdu_delivery(psi, pdu).await
             }
@@ -2212,6 +2235,88 @@ mod tests {
             "a full configuration forgets all"
         );
         assert!(task.sdap_rules.is_empty());
+    }
+
+    /// The classifier with one rule: UDP goes to flow 5
+    fn udp_only() -> UplinkClassifier {
+        use crate::nas::sm::qos::AuthorizedQosRule;
+        use nextgsim_nas::messages::sm::qos::{
+            PacketFilter, PacketFilterComponent, PacketFilterDirection,
+        };
+        let rule = AuthorizedQosRule {
+            id: 2,
+            is_default: false,
+            filters: vec![PacketFilter {
+                id: 1,
+                direction: PacketFilterDirection::Uplink,
+                components: vec![PacketFilterComponent::Protocol(17)],
+            }],
+            precedence: 10,
+            qfi: 5,
+        };
+        UplinkClassifier::new(
+            nextgsim_nas::messages::sm::PduSessionTypeValue::Ipv4,
+            vec![rule],
+        )
+    }
+
+    /// TS 24.501 §6.2.5.1.3: a packet that matches no QoS rule does not leave the UE;
+    /// a session without rules sends all.
+    #[tokio::test]
+    async fn an_uplink_packet_that_matches_no_qos_rule_is_discarded() {
+        let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        task.serving_cell = Some(1);
+        task.cell_addresses.insert(1, gnb.local_addr().unwrap());
+        let set = |classifier| RlsMessage::SetUplinkQos { psi: 1, classifier };
+        let packet = |protocol: u8| {
+            let mut packet = vec![0u8; 28];
+            (packet[0], packet[9]) = (0x45, protocol);
+            OctetString::from_slice(&packet)
+        };
+        let sent = || {
+            let mut buf = [0u8; 256];
+            let mut count = 0;
+            while gnb.try_recv_from(&mut buf).is_ok() {
+                count += 1;
+            }
+            count
+        };
+        let settle = || tokio::time::sleep(Duration::from_millis(50));
+
+        task.handle_rls_message(set(Some(udp_only()))).await;
+        task.handle_data_pdu_delivery(1, packet(6)).await;
+        settle().await;
+        assert_eq!(
+            (sent(), task.uplink_unmatched),
+            (0, 1),
+            "TCP matches no rule"
+        );
+        task.handle_data_pdu_delivery(1, packet(17)).await;
+        settle().await;
+        assert_eq!((sent(), task.uplink_unmatched), (1, 1), "UDP does");
+        task.handle_rls_message(set(None)).await;
+        task.handle_data_pdu_delivery(1, packet(6)).await;
+        settle().await;
+        assert_eq!((sent(), task.uplink_unmatched), (1, 1), "no rules");
+    }
+
+    /// TS 37.324 §5.2.1: a flow leaves on the DRB it is mapped to, else on the default
+    /// DRB.
+    #[cfg(feature = "sdap-dataplane")]
+    #[test]
+    fn a_flow_leaves_on_the_drb_it_is_mapped_to() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        assert_eq!(task.drb_of_flow(1, 5), 1, "nothing mapped yet");
+        task.install_sdap_mapping(1, 3, &[9], &[], true);
+        task.install_sdap_mapping(1, 4, &[5], &[], false);
+        task.install_sdap_mapping(2, 7, &[6], &[], true);
+        assert_eq!(task.drb_of_flow(1, 5), 4);
+        assert_eq!(task.drb_of_flow(1, 9), 3);
+        assert_eq!(task.drb_of_flow(1, 6), 3, "not mapped in this session");
     }
 
     /// #462: the heartbeat position follows `sim_route`, and the motion start is
