@@ -1200,6 +1200,14 @@ pub enum RlsMessage {
     /// with new entities at COUNT 0 (TS 38.331 §5.3.5.6.5, TS 38.323 §5.1.1). Comes
     /// before the configuration, the keys and the QoS flows of the DRBs.
     ChangeDrbs(crate::rrc::drb_sessions::DrbChanges),
+    /// Hold the user data of all DRBs, in both directions (from RRC, #988): the keys or
+    /// the entities of DRBs change, and a packet handled halfway would leave without
+    /// protection, or with a COUNT that the new key uses again. Until
+    /// [`RlsMessage::ResumeDrbs`] or [`RlsMessage::ReleaseDrbs`].
+    HoldDrbs,
+    /// The change is complete, or it failed and the DRBs are as before: send and receive
+    /// what was held (from RRC, #988).
+    ResumeDrbs,
     /// Re-establish every DRB's PDCP and RLC entity (from RRC, #315): a
     /// reconfiguration with sync (handover) moved the UE to a target whose
     /// entities start fresh (TS 38.323 §5.1.2, TS 38.322 §5.1.2).
