@@ -113,13 +113,13 @@ use nextgsim_ngap::procedures::error_indication::{
     ErrorIndicationParams, TriggeringMessageValue,
 };
 use nextgsim_ngap::procedures::handover::{
-    decode_handover_command, decode_handover_preparation_failure, decode_handover_request,
-    encode_handover_cancel, encode_handover_notify, encode_handover_request_acknowledge,
-    encode_handover_required, encode_source_to_target_container, HandoverCancelParams,
-    HandoverCause, HandoverCommandData, HandoverNotifyParams, HandoverPreparationFailureData,
-    HandoverRequestAcknowledgeParams, HandoverRequestData, HandoverRequestSetupItem,
-    HandoverRequiredParams, HandoverSecurityContext, HandoverTypeValue,
-    NrCgiValue as HandoverNrCgiValue, PduSessionResourceAdmittedItem,
+    decode_handover_cancel_acknowledge, decode_handover_command,
+    decode_handover_preparation_failure, decode_handover_request, encode_handover_cancel,
+    encode_handover_notify, encode_handover_request_acknowledge, encode_handover_required,
+    encode_source_to_target_container, HandoverCancelParams, HandoverCause, HandoverCommandData,
+    HandoverNotifyParams, HandoverPreparationFailureData, HandoverRequestAcknowledgeParams,
+    HandoverRequestData, HandoverRequestSetupItem, HandoverRequiredParams, HandoverSecurityContext,
+    HandoverTypeValue, NrCgiValue as HandoverNrCgiValue, PduSessionResourceAdmittedItem,
     PduSessionResourceFailedToSetupHoAckItem, PduSessionResourceHoRequiredItem,
     SourceToTargetContainerParams, TaiValue, TargetIdValue,
     UserLocationInfoNr as HandoverUserLocationInfoNr,
@@ -301,6 +301,8 @@ pub struct NgapTask {
     /// NGAP guard timers: TNGRELOCoverall, TNGRELOCprep and the NG Setup retry gated by
     /// an NG Setup Failure's Time to Wait (TS 38.413 §8.3.3.4, §8.4.1.2, §8.7.1.3).
     guard_timers: GuardTimers,
+    /// The PDU session requests per UE that wait for the end of a Handover Cancel.
+    held_session_requests: HashMap<i32, Vec<HeldSessionRequest>>,
     /// RACS: UE radio capability sets learned by UE Radio Capability ID
     /// (TS 23.501 §5.4.4.1a). Bounded LRU; see `super::racs`.
     racs_cache: super::racs::RacsCache,
@@ -344,6 +346,36 @@ pub struct NgapTask {
 struct PendingNotify {
     procedure_code: u8,
     diagnostics: CriticalityDiagnosticsInfo,
+}
+
+/// How long the gNB waits for a HANDOVER CANCEL ACKNOWLEDGE. A missing one counts as
+/// received (TS 38.413 §8.4.5.4, which names no timer).
+const HANDOVER_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A PDU session procedure of the AMF.
+#[derive(Debug)]
+enum SessionRequest {
+    Setup(PduSessionResourceSetupRequestData),
+    Modify(PduSessionResourceModifyRequestData),
+    Release(PduSessionResourceReleaseCommandData),
+}
+
+impl SessionRequest {
+    fn ran_ue_ngap_id(&self) -> u32 {
+        match self {
+            Self::Setup(req) => req.ran_ue_ngap_id,
+            Self::Modify(req) => req.ran_ue_ngap_id,
+            Self::Release(cmd) => cmd.ran_ue_ngap_id,
+        }
+    }
+}
+
+/// A [`SessionRequest`] that waits until the handover of its UE is cancelled.
+#[derive(Debug)]
+struct HeldSessionRequest {
+    amf_id: i32,
+    stream: u16,
+    request: SessionRequest,
 }
 
 /// The first SCTP client ID used for a dynamically added TNL association.
@@ -395,6 +427,20 @@ fn handover_c_rnti(ue_id: i32) -> u16 {
 /// a UE the cell detected itself (#355 review, round 3).
 const FIRST_HANDOVER_UE_ID: i32 = nextgsim_rls::DETECTED_UE_ID_LIMIT as i32;
 
+/// The failed setup of a PDU session ID that is active, or several times in the list
+/// (TS 38.413 §8.2.1.4), cause "Multiple PDU Session ID Instances".
+fn repeated_session_setup(pdu_session_id: u8) -> PduSessionResourceFailedToSetupItem {
+    PduSessionResourceFailedToSetupItem {
+        pdu_session_id,
+        transfer: encode_setup_unsuccessful_transfer(&NgSetupFailureCause::RadioNetwork(
+            RadioNetworkCause::Other(
+                nextgsim_ngap::codec::generated::CauseRadioNetwork::MULTIPLE_PDU_SESSION_ID_INSTANCES,
+            ),
+        ))
+        .unwrap_or_default(),
+    }
+}
+
 /// Criticality Diagnostics for a HANDOVER REQUEST missing its Security Context
 /// (TS 38.413 §9.2.3.4: mandatory, criticality reject; §10.3.5).
 fn missing_security_context_diagnostics(
@@ -443,6 +489,7 @@ impl NgapTask {
             next_nrppa_ran_measurement_id: 1,
             positioning_srs: super::positioning::PositioningSrsTable::default(),
             guard_timers: GuardTimers::new(),
+            held_session_requests: HashMap::new(),
             racs_cache: super::racs::RacsCache::default(),
             racs_pending: HashMap::new(),
             capability_checks: HashMap::new(),
@@ -666,6 +713,157 @@ impl NgapTask {
             .find(|ctx| ctx.amf_ue_ngap_id == Some(amf_ue_ngap_id))
     }
 
+    /// The UE that `ran_ue_ngap_id` and `amf_ue_ngap_id` in a message on
+    /// `association` name. Only the UEs of the sending AMF count, on any of its
+    /// associations: another AMF can use the same AMF UE NGAP ID. An AMF UE NGAP ID
+    /// that is not known yet fits.
+    ///
+    /// `Err` is the cause for the ERROR INDICATION (TS 38.413 §10.6, #878, #879).
+    fn ue_of_ap_ids(
+        &self,
+        association: i32,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+    ) -> Result<i32, RadioNetworkCause> {
+        let associations = self.associations_of_same_amf(association);
+        let ctx = self
+            .find_ue_by_ran_id(ran_ue_ngap_id.into())
+            .filter(|ctx| associations.contains(&ctx.amf_ctx_id))
+            .ok_or(RadioNetworkCause::UnknownLocalUeNgapId)?;
+        match ctx.amf_ue_ngap_id {
+            Some(known) if known != amf_ue_ngap_id as i64 => {
+                Err(RadioNetworkCause::InconsistentRemoteUeNgapId)
+            }
+            _ => Ok(ctx.ue_id),
+        }
+    }
+
+    /// The UEs of the AMF on `association` that have this AMF UE NGAP ID.
+    fn ues_with_amf_id(&self, association: i32, amf_ue_ngap_id: u64) -> Vec<i32> {
+        let associations = self.associations_of_same_amf(association);
+        self.ue_contexts
+            .values()
+            .filter(|ctx| {
+                ctx.amf_ue_ngap_id == Some(amf_ue_ngap_id as i64)
+                    && associations.contains(&ctx.amf_ctx_id)
+            })
+            .map(|ctx| ctx.ue_id)
+            .collect()
+    }
+
+    /// TS 38.413 §10.6 for a received message with an erroneous AP ID: ERROR
+    /// INDICATION with the received IDs, and local release of the connections of this
+    /// AMF that have the erroneous ID. No connection has an unknown RAN UE NGAP ID;
+    /// an inconsistent AMF UE NGAP ID can be the one of another UE.
+    async fn report_erroneous_ap_ids(
+        &mut self,
+        association: i32,
+        stream: u16,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: Option<u32>,
+        cause: RadioNetworkCause,
+    ) {
+        warn!(
+            "NGAP message from AMF[{association}] with amf_ue_ngap_id={amf_ue_ngap_id}, \
+             ran_ue_ngap_id={ran_ue_ngap_id:?} not carried out: {cause:?}; sending Error \
+             Indication (TS 38.413 §10.6)"
+        );
+        self.send_error_indication_on(
+            association,
+            stream,
+            ErrorIndicationParams {
+                amf_ue_ngap_id: Some(amf_ue_ngap_id),
+                ran_ue_ngap_id,
+                cause: Some(NgSetupFailureCause::RadioNetwork(cause)),
+                criticality_diagnostics: None,
+            },
+        )
+        .await;
+        if cause == RadioNetworkCause::InconsistentRemoteUeNgapId {
+            for ue_id in self.ues_with_amf_id(association, amf_ue_ngap_id) {
+                self.local_release_ue(ue_id).await;
+            }
+        }
+    }
+
+    /// The common check of the AP IDs in a received message (TS 38.413 §10.6, #878).
+    /// Returns whether the message is to be handled.
+    ///
+    /// A message that does not have both IDs is left to its handler: HANDOVER REQUEST,
+    /// NG RESET, UE CONTEXT RELEASE COMMAND and the non-UE-associated ones.
+    async fn check_ap_ids(&mut self, association: i32, stream: u16, pdu_bytes: &[u8]) -> bool {
+        use nextgsim_ngap::codec::generated::{ID_ERROR_INDICATION, ID_PATH_SWITCH_REQUEST};
+
+        let (Some(amf_ue_ngap_id), Some(ran_ue_ngap_id)) =
+            super::unknown_ies::ue_ngap_ids(pdu_bytes)
+        else {
+            return true;
+        };
+        let procedure = pdu_bytes.get(1).copied();
+        // Never answered with another one (§8.7.5)
+        if procedure == Some(ID_ERROR_INDICATION) {
+            return true;
+        }
+        if super::unknown_ies::has_old_amf(pdu_bytes) {
+            self.redirect_ue(association, amf_ue_ngap_id, ran_ue_ngap_id);
+        }
+        match self.ue_of_ap_ids(association, amf_ue_ngap_id, ran_ue_ngap_id) {
+            Ok(_) => true,
+            // The AMF may give the UE a new ID in its answer to the path switch
+            Err(RadioNetworkCause::InconsistentRemoteUeNgapId)
+                if procedure == Some(ID_PATH_SWITCH_REQUEST) =>
+            {
+                true
+            }
+            Err(cause) => {
+                self.report_erroneous_ap_ids(
+                    association,
+                    stream,
+                    amf_ue_ngap_id,
+                    Some(ran_ue_ngap_id),
+                    cause,
+                )
+                .await;
+                false
+            }
+        }
+    }
+
+    /// The Old AMF IE says that the connection of this UE "was redirected to this AMF
+    /// from another AMF" (TS 38.413 §8.3.1.2, §8.6.2.2): the UE belongs to the sending
+    /// AMF from now on.
+    fn redirect_ue(&mut self, association: i32, amf_ue_ngap_id: u64, ran_ue_ngap_id: u32) {
+        let Some((ue_id, old_association, old_stream)) = self
+            .find_ue_by_ran_id(ran_ue_ngap_id.into())
+            .map(|ctx| (ctx.ue_id, ctx.amf_ctx_id, ctx.stream_id))
+        else {
+            return;
+        };
+        if self
+            .associations_of_same_amf(association)
+            .contains(&old_association)
+        {
+            return;
+        }
+        let Some(stream_id) = self
+            .amf_contexts
+            .get_mut(&association)
+            .and_then(NgapAmfContext::allocate_stream)
+        else {
+            warn!("UE[{ue_id}]: no stream for its redirection to AMF[{association}]");
+            return;
+        };
+        if let Some(old) = self.amf_contexts.get_mut(&old_association) {
+            old.release_stream(old_stream);
+        }
+        if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
+            info!("UE[{ue_id}]: redirected from AMF[{old_association}] to AMF[{association}]");
+            ctx.amf_ctx_id = association;
+            ctx.stream_id = stream_id;
+            ctx.amf_ue_ngap_id = Some(amf_ue_ngap_id as i64);
+        }
+    }
+
     /// Deletes a UE context
     ///
     /// `async` for the same reason `create_ue_context` is: this is the single point
@@ -707,10 +905,15 @@ impl NgapTask {
                 .cancel(GuardTimer::RadioCapabilityCheck { ue_id });
             // Nor a handover's overall guard: ids are reused, and an expiry for a
             // freed id would ask the AMF to release a UE that is not this one.
-            self.guard_timers
-                .cancel(GuardTimer::HandoverOverall { ue_id });
-            self.guard_timers
-                .cancel(GuardTimer::UeContextRelease { ue_id });
+            for timer in [
+                GuardTimer::HandoverPreparation { ue_id },
+                GuardTimer::HandoverCancelAck { ue_id },
+                GuardTimer::HandoverOverall { ue_id },
+                GuardTimer::UeContextRelease { ue_id },
+            ] {
+                self.guard_timers.cancel(timer);
+            }
+            self.held_session_requests.remove(&ue_id);
             // Release the stream back to the AMF
             if let Some(amf_ctx) = self.amf_contexts.get_mut(&ctx.amf_ctx_id) {
                 amf_ctx.release_stream(ctx.stream_id);
@@ -1129,20 +1332,11 @@ impl NgapTask {
                 ctx.ue_id
             }
             None => {
+                // `check_ap_ids` has answered it
                 warn!(
-                    "No UE context found for RAN-UE-NGAP-ID {}; reporting NAS non-delivery",
+                    "No UE context found for RAN-UE-NGAP-ID {}",
                     dl_nas.ran_ue_ngap_id
                 );
-                // TS 38.413 §8.6.4: the DL NAS message cannot be delivered (no UE
-                // context), so report non-delivery to the AMF with the original
-                // NAS-PDU rather than dropping it silently.
-                self.send_nas_non_delivery_indication(
-                    amf_id,
-                    stream,
-                    &dl_nas,
-                    NgSetupFailureCause::RadioNetwork(RadioNetworkCause::UnknownLocalUeNgapId),
-                )
-                .await;
                 return;
             }
         };
@@ -1615,20 +1809,11 @@ impl NgapTask {
         {
             Some(ctx) => (ctx.ue_id, ctx.ue_security_capabilities.clone()),
             None => {
+                // `check_ap_ids` has answered it
                 warn!(
-                    "UE Context Modification for unknown RAN-UE-NGAP-ID {}; replying with UE CONTEXT MODIFICATION FAILURE",
+                    "UE Context Modification for unknown RAN-UE-NGAP-ID {}",
                     ucm_req.ran_ue_ngap_id
                 );
-                self.send_ue_context_modification_failure(
-                    amf_id,
-                    stream,
-                    ucm_req.amf_ue_ngap_id,
-                    ucm_req.ran_ue_ngap_id,
-                    UeContextModificationFailureCause::RadioNetwork(
-                        RadioNetworkCause::UnknownLocalUeNgapId,
-                    ),
-                )
-                .await;
                 return;
             }
         };
@@ -2306,6 +2491,16 @@ impl NgapTask {
     ) -> Result<PduSessionResourceSetupResponseItem, PduSessionResourceFailedToSetupItem> {
         let psi = item.pdu_session_id;
 
+        // TS 38.413 §8.2.1.4: the active session stays as it is (#887)
+        if self
+            .ue_contexts
+            .get(&ue_id)
+            .is_some_and(|ctx| ctx.get_pdu_session(psi).is_some())
+        {
+            warn!("PDU Session {psi} on UE {ue_id} is active already; its setup failed");
+            return Err(repeated_session_setup(psi));
+        }
+
         // nextgsim#609: the `up-setup-fail` test fault, before anything is set
         // up, so the failed session leaves no tunnel, context entry or DRB.
         if self.take_up_setup_fault(ue_id, psi) {
@@ -2583,7 +2778,25 @@ impl NgapTask {
         let mut failed_items = Vec::new();
         let gnb_ip = self.task_base.config.n3_address();
 
+        // TS 38.413 §8.2.1.4: an ID that is in the list several times fails, once (#887)
+        let mut listed: HashMap<u8, usize> = HashMap::new();
         for item in &setup_req.pdu_session_resource_setup_list {
+            *listed.entry(item.pdu_session_id).or_default() += 1;
+        }
+        for item in &setup_req.pdu_session_resource_setup_list {
+            match listed.get(&item.pdu_session_id) {
+                Some(1) => {}
+                Some(_) => {
+                    warn!(
+                        "PDU Session {} is in the setup list several times; its setup failed",
+                        item.pdu_session_id
+                    );
+                    failed_items.push(repeated_session_setup(item.pdu_session_id));
+                    listed.remove(&item.pdu_session_id);
+                    continue;
+                }
+                None => continue,
+            }
             match self.setup_one_pdu_session(ue_id, item, gnb_ip).await {
                 Ok(resp) => setup_response_items.push(resp),
                 Err(failed) => failed_items.push(failed),
@@ -3153,30 +3366,29 @@ impl NgapTask {
             release_cmd.ue_ngap_ids, release_cmd.cause
         );
 
-        // Find UE by AMF or RAN NGAP ID
-        let ue_id = match &release_cmd.ue_ngap_ids {
+        let (amf_id_value, ran_id_value, found) = match release_cmd.ue_ngap_ids {
             UeNgapIds::Pair {
                 amf_ue_ngap_id,
                 ran_ue_ngap_id,
-            } => self
-                .ue_contexts
-                .values()
-                .find(|ctx| {
-                    ctx.ran_ue_ngap_id == *ran_ue_ngap_id as i64
-                        || ctx.amf_ue_ngap_id == Some(*amf_ue_ngap_id as i64)
-                })
-                .map(|ctx| ctx.ue_id),
-            UeNgapIds::AmfOnly(amf_id_val) => self
-                .ue_contexts
-                .values()
-                .find(|ctx| ctx.amf_ue_ngap_id == Some(*amf_id_val as i64))
-                .map(|ctx| ctx.ue_id),
+            } => (
+                amf_ue_ngap_id,
+                Some(ran_ue_ngap_id),
+                self.ue_of_ap_ids(amf_id, amf_ue_ngap_id, ran_ue_ngap_id),
+            ),
+            UeNgapIds::AmfOnly(amf_ue_ngap_id) => (
+                amf_ue_ngap_id,
+                None,
+                self.ues_with_amf_id(amf_id, amf_ue_ngap_id)
+                    .first()
+                    .copied()
+                    .ok_or(RadioNetworkCause::InconsistentRemoteUeNgapId),
+            ),
         };
-
-        let ue_id = match ue_id {
-            Some(id) => id,
-            None => {
-                warn!("No UE context found for UE Context Release Command");
+        let ue_id = match found {
+            Ok(ue_id) => ue_id,
+            Err(cause) => {
+                self.report_erroneous_ap_ids(amf_id, stream, amf_id_value, ran_id_value, cause)
+                    .await;
                 return;
             }
         };
@@ -3952,40 +4164,80 @@ impl NgapTask {
 
     /// Handle an inbound ERROR INDICATION (TS 38.413 §8.7.5).
     ///
-    /// A received Error Indication is processed locally and MUST NOT be answered
-    /// with a further Error Indication — doing so risks an on-wire ping-pong. When
-    /// it reports AP IDs that identify a UE-associated logical NG-connection, that
-    /// connection's resources are released locally (TS 38.413 §10.6, Handling of
-    /// AP ID). A non-UE-associated Error Indication (or one whose AP IDs match no
-    /// known UE) is logged and dropped.
+    /// It is processed locally and never answered with another one, which could go on
+    /// for ever.
+    ///
+    /// The UE connection is released only when the cause says that the AMF does not
+    /// know an AP ID or found it inconsistent (§10.6, #880). The erroneous ID is then
+    /// the one that the AMF names: its own ID when it is unknown there, this gNB's ID
+    /// when it is inconsistent. With any other cause the connection stays, and a
+    /// procedure of this gNB that waits for an answer ends as failed.
     async fn handle_error_indication(&mut self, amf_id: i32, err_ind: ErrorIndicationData) {
-        info!(
-            "Received ERROR INDICATION from AMF[{}]: amf_ue_ngap_id={:?}, ran_ue_ngap_id={:?}, cause={:?}",
-            amf_id, err_ind.amf_ue_ngap_id, err_ind.ran_ue_ngap_id, err_ind.cause
+        use nextgsim_ngap::codec::generated::{
+            ID_HANDOVER_CANCEL, ID_HANDOVER_PREPARATION, ID_PATH_SWITCH_REQUEST,
+        };
+
+        let (amf_ue, ran_ue) = (err_ind.amf_ue_ngap_id, err_ind.ran_ue_ngap_id);
+        warn!(
+            "Received ERROR INDICATION from AMF[{amf_id}]: amf_ue_ngap_id={amf_ue:?}, \
+             ran_ue_ngap_id={ran_ue:?}, cause={:?}, diagnostics={:?}",
+            err_ind.cause, err_ind.criticality_diagnostics
         );
 
-        let ue_id = self
-            .ue_contexts
-            .values()
-            .find(|ctx| {
-                matches!(err_ind.ran_ue_ngap_id, Some(r) if ctx.ran_ue_ngap_id == r as i64)
-                    || matches!(err_ind.amf_ue_ngap_id, Some(a) if ctx.amf_ue_ngap_id == Some(a as i64))
-            })
-            .map(|ctx| ctx.ue_id);
+        let associations = self.associations_of_same_amf(amf_id);
+        let by_ran_id: Vec<i32> = ran_ue
+            .and_then(|id| self.find_ue_by_ran_id(id.into()))
+            .filter(|ctx| associations.contains(&ctx.amf_ctx_id))
+            .map(|ctx| ctx.ue_id)
+            .into_iter()
+            .collect();
+        let by_amf_id = amf_ue.map_or_else(Vec::new, |id| self.ues_with_amf_id(amf_id, id));
+        let erroneous = match err_ind.cause {
+            Some(NgSetupFailureCause::RadioNetwork(RadioNetworkCause::UnknownLocalUeNgapId)) => {
+                Some(if amf_ue.is_some() {
+                    by_amf_id
+                } else {
+                    by_ran_id.clone()
+                })
+            }
+            Some(NgSetupFailureCause::RadioNetwork(
+                RadioNetworkCause::InconsistentRemoteUeNgapId,
+            )) => Some(if ran_ue.is_some() {
+                by_ran_id.clone()
+            } else {
+                by_amf_id
+            }),
+            _ => None,
+        };
+        if let Some(ue_ids) = erroneous {
+            for ue_id in ue_ids {
+                warn!("UE[{ue_id}]: the AMF does not know its connection; released locally");
+                self.local_release_ue(ue_id).await;
+            }
+            return;
+        }
 
-        match ue_id {
-            Some(id) => {
-                warn!(
-                    "ERROR INDICATION references UE {}; locally releasing its NG connection (TS 38.413 §10.6)",
-                    id
-                );
-                self.local_release_ue(id).await;
+        let Some(&ue_id) = by_ran_id.first() else {
+            return;
+        };
+        match err_ind
+            .criticality_diagnostics
+            .and_then(|d| d.procedure_code)
+        {
+            Some(ID_HANDOVER_PREPARATION)
+                if self
+                    .guard_timers
+                    .cancel(GuardTimer::HandoverPreparation { ue_id }) =>
+            {
+                self.end_failed_preparation(ue_id, "ERROR INDICATION for HANDOVER REQUIRED")
+                    .await;
             }
-            None => {
-                debug!(
-                    "ERROR INDICATION is not associated with a known UE context; processed with no local release and no reply"
-                );
+            Some(ID_HANDOVER_CANCEL) => self.finish_handover_cancel(ue_id).await,
+            Some(ID_PATH_SWITCH_REQUEST) => {
+                self.handle_ue_context_release_request(ue_id, UeReleaseRequestCause::RanOriginated)
+                    .await;
             }
+            _ => {}
         }
     }
 
@@ -4221,14 +4473,11 @@ impl NgapTask {
             .find_ue_by_ran_id(i64::from(req.ran_ue_ngap_id))
             .map(|c| c.ue_id)
         else {
-            // No context: nothing is known of this UE's capability, so it cannot
-            // be shown compatible. Still answered: the procedure has no failure.
+            // `check_ap_ids` has answered it
             warn!(
-                "UE Radio Capability Check for unknown RAN-UE-NGAP-ID {}; answering \
-                 not supported",
+                "UE Radio Capability Check for unknown RAN-UE-NGAP-ID {}",
                 req.ran_ue_ngap_id
             );
-            self.send_capability_check_response(&check, None).await;
             return;
         };
         if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
@@ -4375,16 +4624,16 @@ impl NgapTask {
                         ue_id,
                         crate::sensing_hints::Outcome::Failed("tngrelocprep-expiry".into()),
                     );
-                    if let Some(intent) = self.agent_handover_intents.remove(&ue_id) {
-                        self.report_agent_actuation(
-                            intent,
-                            ue_id,
-                            false,
-                            true,
-                            "TNGRELOCprep expired; HANDOVER CANCEL sent".to_string(),
-                        );
-                    }
-                    self.release_if_lost_during_preparation(ue_id).await;
+                    self.end_failed_preparation(
+                        ue_id,
+                        "TNGRELOCprep expired; HANDOVER CANCEL sent",
+                    )
+                    .await;
+                }
+                GuardTimer::HandoverCancelAck { ue_id } => {
+                    // §8.4.5.4: a missing acknowledge counts as received
+                    debug!("UE[{ue_id}]: no HANDOVER CANCEL ACKNOWLEDGE");
+                    self.finish_handover_cancel(ue_id).await;
                 }
                 GuardTimer::HandoverOverall { ue_id } => {
                     self.on_handover_overall_expiry(ue_id).await;
@@ -4531,12 +4780,107 @@ impl NgapTask {
             Ok(bytes) => {
                 self.send_ngap_ue_associated(amf_ctx_id, stream, bytes)
                     .await;
+                self.guard_timers.start(
+                    Instant::now(),
+                    HANDOVER_CANCEL_ACK_TIMEOUT,
+                    GuardTimer::HandoverCancelAck { ue_id },
+                );
                 info!(
                     "Sent Handover Cancel: ue_id={ue_id}, ran_ue_ngap_id={ran_ue_ngap_id}, \
                      cause={cause:?}"
                 );
             }
             Err(e) => error!("Failed to encode Handover Cancel for UE[{ue_id}]: {e}"),
+        }
+    }
+
+    /// The handover preparation of `ue_id` ended without a handover, and the UE stays
+    /// here: say so to the agent that asked for it, and release the UE if its radio
+    /// link was lost meanwhile. The caller has stopped TNGRELOCprep.
+    async fn end_failed_preparation(&mut self, ue_id: i32, why: &str) {
+        if let Some(intent) = self.agent_handover_intents.remove(&ue_id) {
+            self.report_agent_actuation(intent, ue_id, false, true, why.to_string());
+        }
+        self.release_if_lost_during_preparation(ue_id).await;
+    }
+
+    /// The Handover Cancel procedure of `ue_id` is over: carry out the session
+    /// requests that waited for it, in their order (TS 38.413 §8.4.1.2).
+    async fn finish_handover_cancel(&mut self, ue_id: i32) {
+        self.guard_timers
+            .cancel(GuardTimer::HandoverCancelAck { ue_id });
+        for held in self
+            .held_session_requests
+            .remove(&ue_id)
+            .unwrap_or_default()
+        {
+            self.carry_out_session_request(held).await;
+        }
+    }
+
+    /// A PDU session procedure of the AMF. During a handover preparation the target
+    /// would not learn of the change, so the preparation is cancelled first, and the
+    /// procedure goes on after that (TS 38.413 §8.4.1.2, #883). The other option of
+    /// that clause, to refuse the procedure, loses the change with an SMF that does
+    /// not repeat it, and a release cannot be refused.
+    async fn handle_session_request(&mut self, held: HeldSessionRequest) {
+        let ue_id = self
+            .find_ue_by_ran_id(held.request.ran_ue_ngap_id().into())
+            .map(|ctx| ctx.ue_id);
+        if let Some(ue_id) = ue_id {
+            if self
+                .guard_timers
+                .cancel(GuardTimer::HandoverPreparation { ue_id })
+            {
+                warn!(
+                    "UE[{ue_id}]: PDU session procedure during a handover preparation; the \
+                     handover is cancelled"
+                );
+                self.send_handover_cancel(ue_id, RadioNetworkCause::InteractionWithOtherProcedure)
+                    .await;
+                #[cfg(feature = "demo-d442s-sense-to-connect")]
+                self.d442s_outcome(
+                    ue_id,
+                    crate::sensing_hints::Outcome::Failed(
+                        "interaction-with-other-procedure".into(),
+                    ),
+                );
+                self.end_failed_preparation(ue_id, "PDU session procedure; HANDOVER CANCEL sent")
+                    .await;
+            }
+            if self
+                .guard_timers
+                .is_pending(GuardTimer::HandoverCancelAck { ue_id })
+            {
+                self.held_session_requests
+                    .entry(ue_id)
+                    .or_default()
+                    .push(held);
+                return;
+            }
+        }
+        self.carry_out_session_request(held).await;
+    }
+
+    async fn carry_out_session_request(&mut self, held: HeldSessionRequest) {
+        let HeldSessionRequest {
+            amf_id,
+            stream,
+            request,
+        } = held;
+        match request {
+            SessionRequest::Setup(req) => {
+                self.handle_pdu_session_resource_setup(amf_id, stream, req)
+                    .await;
+            }
+            SessionRequest::Modify(req) => {
+                self.handle_pdu_session_resource_modify(amf_id, stream, req)
+                    .await;
+            }
+            SessionRequest::Release(cmd) => {
+                self.handle_pdu_session_resource_release(amf_id, stream, cmd)
+                    .await;
+            }
         }
     }
 
@@ -4661,29 +5005,48 @@ impl NgapTask {
                 }
             }
             AmfState::Ready | AmfState::Overloaded => {
+                if !self.check_ap_ids(client_id, stream, pdu_bytes).await {
+                    return;
+                }
+                let session_request = |request| HeldSessionRequest {
+                    amf_id: client_id,
+                    stream,
+                    request,
+                };
                 // Handle operational messages
                 // Try to decode as Downlink NAS Transport
                 if let Ok(dl_nas) = decode_downlink_nas_transport(pdu_bytes) {
                     self.handle_downlink_nas_transport(client_id, stream, dl_nas)
                         .await;
                 } else if let Ok(setup_req) = decode_pdu_session_resource_setup_request(pdu_bytes) {
-                    self.handle_pdu_session_resource_setup(client_id, stream, setup_req)
+                    self.handle_session_request(session_request(SessionRequest::Setup(setup_req)))
                         .await;
                 } else if let Ok(modify_req) = decode_pdu_session_resource_modify_request(pdu_bytes)
                 {
-                    self.handle_pdu_session_resource_modify(client_id, stream, modify_req)
+                    self.handle_session_request(session_request(SessionRequest::Modify(modify_req)))
                         .await;
                 } else if let Ok(release_cmd) =
                     decode_pdu_session_resource_release_command(pdu_bytes)
                 {
-                    self.handle_pdu_session_resource_release(client_id, stream, release_cmd)
-                        .await;
+                    self.handle_session_request(session_request(SessionRequest::Release(
+                        release_cmd,
+                    )))
+                    .await;
                 } else if let Ok(ue_release_cmd) = decode_ue_context_release_command(pdu_bytes) {
                     self.handle_ue_context_release_command(client_id, stream, ue_release_cmd)
                         .await;
                 } else if let Ok(ho_cmd) = decode_handover_command(pdu_bytes) {
                     self.handle_handover_command(client_id, stream, ho_cmd)
                         .await;
+                } else if let Ok(ack) = decode_handover_cancel_acknowledge(pdu_bytes) {
+                    // The answer to this gNB's HANDOVER CANCEL; nothing is sent back (#881)
+                    let ue_id = self
+                        .find_ue_by_ran_id(ack.ran_ue_ngap_id.into())
+                        .map(|ctx| ctx.ue_id);
+                    if let Some(ue_id) = ue_id {
+                        info!("UE[{ue_id}]: HANDOVER CANCEL ACKNOWLEDGE received");
+                        self.finish_handover_cancel(ue_id).await;
+                    }
                 } else if let Ok(ho_req) = decode_handover_request(pdu_bytes) {
                     self.handle_handover_request(client_id, stream, ho_req)
                         .await;
@@ -4783,13 +5146,14 @@ impl NgapTask {
         );
 
         // Collect the UE ids to release, recording the released associations.
+        let associations = self.associations_of_same_amf(client_id);
         let mut ue_ids: Vec<i32> = Vec::new();
         let mut released: Vec<UeAssociation> = Vec::new();
 
         match &reset.scope {
             NgResetScope::All => {
                 for ctx in self.ue_contexts.values() {
-                    if ctx.amf_ctx_id == client_id {
+                    if associations.contains(&ctx.amf_ctx_id) {
                         ue_ids.push(ctx.ue_id);
                         released.push(UeAssociation {
                             amf_ue_ngap_id: ctx.amf_ue_ngap_id.map(|v| v as u64),
@@ -4802,7 +5166,7 @@ impl NgapTask {
                 for assoc in list {
                     // Match by RAN UE NGAP ID first, then AMF UE NGAP ID.
                     let found = self.ue_contexts.values().find(|ctx| {
-                        ctx.amf_ctx_id == client_id
+                        associations.contains(&ctx.amf_ctx_id)
                             && ((assoc.ran_ue_ngap_id.is_some()
                                 && Some(ctx.ran_ue_ngap_id as u32) == assoc.ran_ue_ngap_id)
                                 || (assoc.amf_ue_ngap_id.is_some()
@@ -5342,18 +5706,20 @@ impl NgapTask {
             .map(|ctx| ctx.ue_id);
 
         if let Some(ue_id) = ue_id {
-            #[cfg(feature = "nextgsim-nkef")]
-            self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCommand);
             // Preparation completed, so TNGRELOCprep is done (TS 38.413 §8.4.1.2).
+            // One that comes after the HANDOVER CANCEL is ignored (§8.4.1.3, #882).
             if !self
                 .guard_timers
                 .cancel(GuardTimer::HandoverPreparation { ue_id })
             {
                 warn!(
-                    "Handover Command for UE[{ue_id}] with no handover preparation \
-                     pending: either it already timed out or this gNB never started one"
+                    "Handover Command for UE[{ue_id}] ignored: no handover preparation is \
+                     running; it was cancelled, or this gNB never started one"
                 );
+                return;
             }
+            #[cfg(feature = "nextgsim-nkef")]
+            self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCommand);
             // TS 38.300 §9.2.3.2.1 step 8: the source sends the UE the
             // RRCReconfiguration inside the target's HandoverCommand, the
             // Target-to-Source container's rRCContainer (TS 38.413 §9.3.1.21). It was
@@ -6420,9 +6786,15 @@ impl NgapTask {
             .find_ue_by_ran_id(ho_fail.ran_ue_ngap_id as i64)
             .map(|ctx| ctx.ue_id)
         {
+            if !self
+                .guard_timers
+                .cancel(GuardTimer::HandoverPreparation { ue_id })
+            {
+                // §8.4.1.3, as for the HANDOVER COMMAND (#882)
+                warn!("UE[{ue_id}]: ignored, no handover preparation is running");
+                return;
+            }
             info!("Handover preparation failed for UE[{ue_id}], staying on source cell");
-            self.guard_timers
-                .cancel(GuardTimer::HandoverPreparation { ue_id });
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             self.d442s_outcome(
                 ue_id,
@@ -6430,16 +6802,11 @@ impl NgapTask {
                     &ho_fail.cause,
                 )),
             );
-            if let Some(intent) = self.agent_handover_intents.remove(&ue_id) {
-                self.report_agent_actuation(
-                    intent,
-                    ue_id,
-                    false,
-                    true,
-                    format!("HANDOVER PREPARATION FAILURE {:?}", ho_fail.cause),
-                );
-            }
-            self.release_if_lost_during_preparation(ue_id).await;
+            self.end_failed_preparation(
+                ue_id,
+                &format!("HANDOVER PREPARATION FAILURE {:?}", ho_fail.cause),
+            )
+            .await;
         }
     }
 
@@ -6454,6 +6821,15 @@ impl NgapTask {
     /// not start rather than logging one that did.
     async fn initiate_handover(&mut self, request: HandoverInitiation) -> bool {
         let ue_id = request.ue_id;
+        // A HANDOVER COMMAND that is still on its way for the cancelled handover would
+        // be taken for the answer to a new one.
+        if self
+            .guard_timers
+            .is_pending(GuardTimer::HandoverCancelAck { ue_id })
+        {
+            warn!("UE[{ue_id}]: its last handover is still being cancelled; no new one");
+            return false;
+        }
         let Some(ctx) = self.ue_contexts.values().find(|c| c.ue_id == ue_id) else {
             warn!("Cannot initiate handover for unknown UE[{ue_id}]");
             return false;
@@ -6463,6 +6839,7 @@ impl NgapTask {
             return false;
         };
         let (amf_ctx_id, ran_ue_ngap_id) = (ctx.amf_ctx_id, ctx.ran_ue_ngap_id as u32);
+        let stream = ctx.stream_id;
 
         let config = &self.task_base.config;
         let plmn_bytes = config.plmn.encode();
@@ -6555,6 +6932,7 @@ impl NgapTask {
             .send_handover_required(
                 request.trigger.cause.clone(),
                 amf_ctx_id,
+                stream,
                 amf_ue_ngap_id,
                 ran_ue_ngap_id,
                 &plmn_bytes,
@@ -6582,6 +6960,7 @@ impl NgapTask {
         &mut self,
         cause: HandoverCause,
         amf_client_id: i32,
+        stream: u16,
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
         plmn_bytes: &[u8; 3],
@@ -6611,7 +6990,8 @@ impl NgapTask {
 
         let sent = match encode_handover_required(&params) {
             Ok(data) => {
-                self.send_ngap_ue_associated(amf_client_id, 1, data).await;
+                self.send_ngap_ue_associated(amf_client_id, stream, data)
+                    .await;
                 info!(
                     "Sent Handover Required: amf_ue_ngap_id={}, ran_ue_ngap_id={}",
                     amf_ue_ngap_id, ran_ue_ngap_id
@@ -6646,11 +7026,22 @@ impl NgapTask {
             .ue_contexts
             .values()
             .find(|c| c.ue_id == ue_id)
-            .map(|c| (c.amf_ctx_id, c.amf_ue_ngap_id, c.ran_ue_ngap_id as u32));
+            .map(|c| {
+                (
+                    (c.amf_ctx_id, c.stream_id),
+                    c.amf_ue_ngap_id,
+                    c.ran_ue_ngap_id as u32,
+                )
+            });
         match target {
-            Some((amf_ctx_id, Some(amf_ue_ngap_id), ran_ue_ngap_id)) => {
-                self.send_handover_notify(amf_ctx_id, amf_ue_ngap_id as u64, ran_ue_ngap_id)
-                    .await;
+            Some(((amf_ctx_id, stream), Some(amf_ue_ngap_id), ran_ue_ngap_id)) => {
+                self.send_handover_notify(
+                    amf_ctx_id,
+                    stream,
+                    amf_ue_ngap_id as u64,
+                    ran_ue_ngap_id,
+                )
+                .await;
                 #[cfg(feature = "nextgsim-nkef")]
                 self.offer_to_nkef(ue_id, crate::nkef::live::Event::Arrived);
             }
@@ -6667,6 +7058,7 @@ impl NgapTask {
     async fn send_handover_notify(
         &self,
         amf_client_id: i32,
+        stream: u16,
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
     ) {
@@ -6695,7 +7087,8 @@ impl NgapTask {
 
         match encode_handover_notify(&params) {
             Ok(data) => {
-                self.send_ngap_ue_associated(amf_client_id, 1, data).await;
+                self.send_ngap_ue_associated(amf_client_id, stream, data)
+                    .await;
                 info!(
                     "Sent Handover Notify: amf_ue_ngap_id={}, ran_ue_ngap_id={}",
                     amf_ue_ngap_id, ran_ue_ngap_id
@@ -7387,10 +7780,7 @@ impl NgapTask {
         match &response.association {
             NrppaAssociation::UeAssociated { ran_ue_ngap_id, .. } => {
                 // UE-associated signalling rides the UE's own SCTP stream
-                // (TS 38.412 §7). A target this node does not hold still gets an
-                // answer on stream 0: the LMF addressed a UE by its NGAP ids and
-                // the measurement is of the cell, so refusing would withhold a
-                // result the node does have.
+                // (TS 38.412 §7). `check_ap_ids` has refused an unknown UE.
                 let stream = self
                     .ue_contexts
                     .values()
@@ -8140,6 +8530,10 @@ impl Task for NgapTask {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+#[path = "ap_id_tests.rs"]
+mod ap_id_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -9766,46 +10160,6 @@ pub(crate) mod tests {
         assert_eq!(new.k_rrc_enc, old.k_rrc_enc);
     }
 
-    /// A UE CONTEXT MODIFICATION REQUEST for an unknown UE is answered with a
-    /// UE CONTEXT MODIFICATION FAILURE — never an Error Indication.
-    #[tokio::test]
-    async fn test_ue_context_modification_unknown_ue_replies_failure() {
-        let (mut task, mut sctp_rx, _ran) = seed_task_with_ue().await;
-
-        let data = UeContextModificationRequestData {
-            amf_ue_ngap_id: 555,
-            ran_ue_ngap_id: 9999, // no UE has this RAN-UE-NGAP-ID
-            ue_aggregate_max_bit_rate: None,
-            ue_security_capabilities: None,
-            security_key: Some([0x22u8; 32]),
-
-            ue_radio_capability_id: None,
-        };
-        let inbound = encode_ucm_request(&data);
-
-        task.handle_ngap_pdu(1, 2, OctetString::from_slice(&inbound))
-            .await;
-
-        match sctp_rx.try_recv() {
-            Ok(TaskMessage::Message(SctpMessage::SendMessage { buffer, .. })) => {
-                let bytes = buffer.data();
-                match decode_ngap_pdu(bytes).expect("decode reply") {
-                    NGAP_PDU::UnsuccessfulOutcome(o) => {
-                        assert_eq!(o.procedure_code.0, ID_UE_CONTEXT_MODIFICATION);
-                    }
-                    // An Error Indication would decode as an InitiatingMessage
-                    // (procedure code 9) — explicitly rejected here.
-                    other => panic!("expected UE Ctx Mod Failure, got {other:?}"),
-                }
-                assert_eq!(
-                    failure_cause(bytes),
-                    NgSetupFailureCause::RadioNetwork(RadioNetworkCause::UnknownLocalUeNgapId)
-                );
-            }
-            other => panic!("expected a Failure, got {other:?}"),
-        }
-    }
-
     /// A Security Key with no resolvable UE Security Capabilities is answered
     /// with a FAILURE (Protocol/SemanticError), and — crucially — the procedure
     /// is atomic: a co-carried UE-AMBR is NOT applied and AS keys are untouched.
@@ -9988,48 +10342,6 @@ pub(crate) mod tests {
                 assert_eq!(nas_non_delivery_pdu(buffer.data()), nas_pdu);
             }
             other => panic!("expected NAS Non Delivery on RRC failure, got {other:?}"),
-        }
-    }
-
-    /// A DOWNLINK NAS TRANSPORT for an unknown UE is reported to the AMF as a NAS
-    /// NON DELIVERY INDICATION carrying the original NAS-PDU (TS 38.413 §8.6.4).
-    #[tokio::test]
-    async fn test_downlink_nas_unknown_ue_emits_non_delivery() {
-        use nextgsim_ngap::procedures::nas_non_delivery_indication::is_nas_non_delivery_indication;
-
-        let (mut task, mut sctp_rx, _ran) = seed_task_with_ue().await;
-        let nas_pdu = vec![0x7e, 0x00, 0x42, 0x11, 0x22];
-        let dl_nas = DownlinkNasTransportData {
-            amf_ue_ngap_id: 555,
-            ran_ue_ngap_id: 4242, // no UE has this RAN-UE-NGAP-ID
-            nas_pdu: nas_pdu.clone(),
-            old_amf: None,
-            ran_paging_priority: None,
-            index_to_rfsp: None,
-            allowed_nssai: None,
-            ue_radio_capability: None,
-            ue_radio_capability_id: None,
-            ue_capability_info_requested: false,
-        };
-
-        task.handle_downlink_nas_transport(1, 3, dl_nas).await;
-
-        match sctp_rx.try_recv() {
-            Ok(TaskMessage::Message(SctpMessage::SendMessage { buffer, stream, .. })) => {
-                assert_ne!(
-                    stream, 0,
-                    "UE-associated non-delivery must not use stream 0"
-                );
-                let pdu = decode_ngap_pdu(buffer.data()).expect("decode reply");
-                assert!(
-                    is_nas_non_delivery_indication(&pdu),
-                    "expected NAS Non Delivery Indication, got {pdu:?}"
-                );
-                // The original NAS-PDU is echoed back to the AMF.
-                let echoed = nas_non_delivery_pdu(buffer.data());
-                assert_eq!(echoed, nas_pdu);
-            }
-            other => panic!("expected NAS Non Delivery Indication, got {other:?}"),
         }
     }
 
@@ -11449,6 +11761,11 @@ pub(crate) mod tests {
                 .find_ue_context(14)
                 .map(|c| c.ran_ue_ngap_id)
                 .expect("ue context") as u32;
+            task.guard_timers.start(
+                Instant::now(),
+                Duration::from_secs(10),
+                GuardTimer::HandoverPreparation { ue_id: 14 },
+            );
             task.handle_handover_command(
                 1,
                 0,
@@ -13912,13 +14229,15 @@ pub(crate) mod tests {
         use nextgsim_ngap::procedures::ue_context_release::{
             decode_ue_context_release_complete, UeContextReleaseCommandData, UeNgapIds,
         };
-        let ran_ue_ngap_id = task.find_ue_context(ue_id).expect("ue").ran_ue_ngap_id as u32;
+        let ctx = task.find_ue_context(ue_id).expect("ue");
+        let ran_ue_ngap_id = ctx.ran_ue_ngap_id as u32;
+        let amf_ue_ngap_id = ctx.amf_ue_ngap_id.expect("AMF UE NGAP ID") as u64;
         task.handle_ue_context_release_command(
             1,
             0,
             UeContextReleaseCommandData {
                 ue_ngap_ids: UeNgapIds::Pair {
-                    amf_ue_ngap_id: 4242,
+                    amf_ue_ngap_id,
                     ran_ue_ngap_id,
                 },
                 cause,
@@ -14166,6 +14485,7 @@ pub(crate) mod tests {
         let before = Instant::now();
         task.send_handover_required(
             crate::tasks::HandoverTrigger::default().cause,
+            1,
             1,
             4242,
             ran_ue_ngap_id,
@@ -14524,13 +14844,17 @@ pub(crate) mod tests {
         task.send_handover_required(
             crate::tasks::HandoverTrigger::default().cause,
             1,
+            1,
             4242,
             ran_ue_ngap_id,
             &[0x00, 0xf1, 0x10],
             0x1234,
             &[0x00, 0x00, 0x01],
             &[0x00],
-            &[],
+            &[PduSessionResourceHoRequiredItem {
+                pdu_session_id: 5,
+                handover_required_transfer: vec![0x00],
+            }],
         )
         .await;
         while sctp_rx.try_recv().is_ok() {}
@@ -14777,6 +15101,11 @@ pub(crate) mod tests {
             .find_ue_context(19)
             .map(|c| c.ran_ue_ngap_id)
             .expect("ue context") as u32;
+        task.guard_timers.start(
+            Instant::now(),
+            Duration::from_secs(10),
+            GuardTimer::HandoverPreparation { ue_id: 19 },
+        );
         task.handle_handover_command(
             1,
             0,
@@ -14841,6 +15170,11 @@ pub(crate) mod tests {
             .expect("ue context") as u32;
         task.agent_handover_intents
             .insert(ue_id, "ho-570".to_string());
+        task.guard_timers.start(
+            Instant::now(),
+            Duration::from_secs(10),
+            GuardTimer::HandoverPreparation { ue_id },
+        );
         task.handle_handover_command(
             1,
             0,
@@ -16933,23 +17267,11 @@ pub(crate) mod tests {
         ));
     }
 
-    /// #347: a UE the RLS does not hear cannot be measured, and an SRS request
-    /// for a UE this node does not serve gets a Positioning Information Failure.
+    /// #347: a UE the RLS does not hear cannot be measured.
     #[tokio::test]
     async fn the_gnb_answers_failure_when_it_cannot_measure() {
         use nextgsim_ngap::codec::nrppa_generated as nrppa;
-        let (mut task, mut sctp_rx, ran) = seed_task_with_ue().await;
-
-        let dl = encode_dl_nrppa(
-            &hex_nrppa("00 09 00 00 01 09 00 00 01 00 0c 40 02 01 08"),
-            Some((777, ran as u32 + 1)),
-        );
-        task.handle_ngap_pdu(1, 2, OctetString::from_slice(&dl))
-            .await;
-        assert!(matches!(
-            sent_nrppa(&mut sctp_rx),
-            Some(nrppa::NRPPA_PDU::UnsuccessfulOutcome(_))
-        ));
+        let (mut task, mut sctp_rx, _ran) = seed_task_with_ue().await;
 
         // Configured and periodic (transmitting), but no distance: no measurement.
         let srs = task
@@ -18599,11 +18921,6 @@ pub(crate) mod tests {
                 + Duration::from_secs(super::super::racs::RADIO_CAPABILITY_CHECK_TIMEOUT_SECS + 1),
         )
         .await;
-        assert_eq!(check_responses(&drain_sctp(&mut sctp_rx)), vec![false]);
-
-        let pdu = capability_check(9999, None, None);
-        task.handle_ngap_pdu(1, 1, OctetString::from_slice(&pdu))
-            .await;
         assert_eq!(check_responses(&drain_sctp(&mut sctp_rx)), vec![false]);
     }
 

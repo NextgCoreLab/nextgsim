@@ -1,13 +1,12 @@
 diff --git a/nextgsim-gnb/src/ngap/task.rs b/nextgsim-gnb/src/ngap/task.rs
-index 1c51cf6..3ebec70 100644
 --- a/nextgsim-gnb/src/ngap/task.rs
 +++ b/nextgsim-gnb/src/ngap/task.rs
-@@ -5367,7 +5367,7 @@ impl NgapTask {
- 
-         if let Some(ue_id) = ue_id {
+@@ -5719,7 +5719,7 @@
+                 return;
+             }
              #[cfg(feature = "nextgsim-nkef")]
 -            self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCommand);
 +            let _ = ue_id; // REVERT ARM 447f-n2-tee: NKEF is not told.
-             // Preparation completed, so TNGRELOCprep is done (TS 38.413 §8.4.1.2).
-             if !self
-                 .guard_timers
+             // TS 38.300 §9.2.3.2.1 step 8: the source sends the UE the
+             // RRCReconfiguration inside the target's HandoverCommand, the
+             // Target-to-Source container's rRCContainer (TS 38.413 §9.3.1.21). It was

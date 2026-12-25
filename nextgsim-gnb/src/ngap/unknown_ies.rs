@@ -516,6 +516,28 @@ pub(super) fn with_criticality_diagnostics(
 /// length and value (X.691 §10.9, §11.6.1). A fragmented (≥16K) length is not
 /// followed.
 pub(super) fn ue_ngap_ids(bytes: &[u8]) -> (Option<u64>, Option<u32>) {
+    let mut amf = None;
+    let mut ran = None;
+    for_each_ie(bytes, |id, value| match id {
+        ID_AMF_UE_NGAP_ID => amf = decode_aper::<AMF_UE_NGAP_ID>(value).ok().map(|v| v.0),
+        ID_RAN_UE_NGAP_ID => ran = decode_aper::<RAN_UE_NGAP_ID>(value).ok().map(|v| v.0),
+        _ => {}
+    });
+    (amf, ran)
+}
+
+/// Whether the message has the Old AMF IE.
+pub(super) fn has_old_amf(bytes: &[u8]) -> bool {
+    let mut found = false;
+    for_each_ie(bytes, |id, _| {
+        found |= id == nextgsim_ngap::codec::generated::ID_OLD_AMF;
+    });
+    found
+}
+
+/// Calls `f` with the ID and the value of each IE of the message, as
+/// [`ue_ngap_ids`] describes.
+fn for_each_ie(bytes: &[u8], mut f: impl FnMut(u16, &[u8])) {
     fn open_type(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
         let first = *bytes.get(at)?;
         let (len, start) = match first {
@@ -529,13 +551,11 @@ pub(super) fn ue_ngap_ids(bytes: &[u8]) -> (Option<u64>, Option<u32>) {
         let value = bytes.get(start..start + len)?;
         Some((value, start + len))
     }
-    let mut amf = None;
-    let mut ran = None;
     let Some((message, _)) = open_type(bytes, 3) else {
-        return (None, None);
+        return;
     };
     let Some(count) = message.get(1..3).map(|c| u16::from_be_bytes([c[0], c[1]])) else {
-        return (None, None);
+        return;
     };
     let mut at = 3;
     for _ in 0..count {
@@ -548,14 +568,9 @@ pub(super) fn ue_ngap_ids(bytes: &[u8]) -> (Option<u64>, Option<u32>) {
         let Some((value, next)) = open_type(message, at + 3) else {
             break;
         };
-        match id {
-            ID_AMF_UE_NGAP_ID => amf = decode_aper::<AMF_UE_NGAP_ID>(value).ok().map(|v| v.0),
-            ID_RAN_UE_NGAP_ID => ran = decode_aper::<RAN_UE_NGAP_ID>(value).ok().map(|v| v.0),
-            _ => {}
-        }
+        f(id, value);
         at = next;
     }
-    (amf, ran)
 }
 
 #[cfg(test)]
