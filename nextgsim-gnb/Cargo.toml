@@ -176,6 +176,8 @@ name = "nextgsim_gnb"
 path = "src/lib.rs"
 
 [dependencies]
+# The DSCP of the N3 socket (#890); "all" for the IPv6 Traffic Class
+socket2 = { workspace = true, features = ["all"] }
 nextgsim-common.workspace = true
 nextgsim-sbi-client = { workspace = true, optional = true }
 nextgsim-demo.workspace = true

@@ -89,6 +89,7 @@ fn session_setup(amf_id: u8, ran_id: u8, psis: &[u8]) -> Vec<u8> {
         qos_flows: vec![QosFlowSetupInfo {
             qfi: 1,
             five_qi: Some(9),
+            gbr: false,
             arp_priority_level: 8,
             qos_monitoring_request: None,
         }],
@@ -239,6 +240,7 @@ impl Gnb {
     fn add_session(&mut self, ue_id: i32, psi: u8) {
         let ctx = self.task.find_ue_context_mut(ue_id).expect("UE");
         ctx.add_pdu_session(NgapPduSession {
+            qos_flows: Vec::new(),
             psi,
             qfi: Some(1),
             uplink_teid: 0x77,

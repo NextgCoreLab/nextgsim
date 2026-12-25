@@ -348,6 +348,13 @@ pub struct GnbConfig {
     /// cover it.
     #[serde(default)]
     pub gtpu_echo_period_secs: u64,
+    /// The DSCP of uplink G-PDUs on N3 by the 5QI of their QoS flow (TS 38.414
+    /// §5.4). A 5QI that is not listed has the default DSCP: 46 for voice and
+    /// signalling (1, 5, 65, 69), 34, 26 or 18 for the other GBR 5QIs up to 75, 40
+    /// for 7 and the delay-critical ones, 10 for 6 and 8, and 0 otherwise. `{}`,
+    /// the default, uses the default for every 5QI.
+    #[serde(default)]
+    pub n3_dscp: std::collections::BTreeMap<u16, u8>,
     /// Per QoS flow QoS monitoring on N3 (nextgsim#509). Off by default; see
     /// [`QosMonitoringConfig`].
     #[serde(default)]
@@ -970,6 +977,7 @@ impl Default for GnbConfig {
             upf_addr: None,
             upf_port: 2152,
             gtpu_echo_period_secs: 0,
+            n3_dscp: std::collections::BTreeMap::new(),
             qos_monitoring: QosMonitoringConfig::default(),
             n3_relay: None,
             gtpu_echo_max_misses: default_gtpu_echo_max_misses(),
@@ -1080,6 +1088,21 @@ impl GnbConfig {
             }
         }
         Ok(())
+    }
+
+    /// Why [`Self::n3_dscp`] is unusable, if it is: a 5QI outside 1..=255 or a DSCP
+    /// wider than its six bits.
+    pub fn validate_n3_dscp(&self) -> Result<(), String> {
+        match self
+            .n3_dscp
+            .iter()
+            .find(|(five_qi, dscp)| !(1..=255).contains(*five_qi) || **dscp > 63)
+        {
+            Some((five_qi, dscp)) => Err(format!(
+                "n3_dscp: {five_qi}: {dscp} is not a 5QI (1 to 255) with a DSCP (0 to 63)"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Returns the Cell ID extracted from the NCI.
@@ -4589,6 +4612,24 @@ mod tests {
         assert_eq!(m.start_after_secs, 0.0);
         let n: HandoverNeighbourConfig = serde_yaml::from_str("{nci: 0x20, tac: 1}").unwrap();
         assert_eq!(n.gnb_id_length, None);
+    }
+
+    /// #890: the DSCP map is empty by default, read by 5QI, and refused when a 5QI
+    /// or a DSCP is out of range.
+    #[test]
+    fn the_n3_dscp_map_is_checked_890() {
+        let mut config = GnbConfig::default();
+        assert!(config.n3_dscp.is_empty());
+        for (map, ok) in [
+            ("{}", true),
+            ("{1: 46, 255: 63, 9: 0}", true),
+            ("{0: 1}", false),
+            ("{256: 1}", false),
+            ("{9: 64}", false),
+        ] {
+            config.n3_dscp = serde_yaml::from_str(map).expect(map);
+            assert_eq!(config.validate_n3_dscp().is_ok(), ok, "{map}");
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use crate::ngap::up_security::DrbSecurityDecision;
 use crate::rrc::transaction::RrcTransactionAllocator;
+use crate::tasks::QosFlow;
 use nextgsim_ngap::procedures::initial_context_setup::{
     UeAggregateMaxBitRate, UeSecurityCapabilitiesValue,
 };
@@ -60,8 +61,12 @@ pub struct NgapPduSession {
     /// and this build's capability. Not derivable from `up_security_policy` alone —
     /// a `preferred` policy with NEA0 selected protects nothing.
     pub up_security: DrbSecurityDecision,
-    /// `QoS` Flow Identifier
+    /// The QFI of the session's default QoS flow, which an uplink packet without an
+    /// SDAP header is sent on: the first flow of the setup, for as long as the
+    /// session has it (#869)
     pub qfi: Option<u8>,
+    /// Every QoS flow admitted on the session, the default one included (#952, #953)
+    pub qos_flows: Vec<QosFlow>,
     /// Uplink TEID (gNB -> UPF)
     pub uplink_teid: u32,
     /// Downlink TEID (UPF -> gNB)
@@ -79,6 +84,17 @@ pub struct NgapPduSession {
     /// Session Resource Modify that adds or releases QoS flows changes. Empty
     /// until the DRB reconfiguration is handed to RRC.
     pub drb_specs: Vec<DrbSpec>,
+}
+
+impl NgapPduSession {
+    /// The identities of the session's DRBs. Its default DRB, whose identity is the
+    /// PSI, when none is recorded yet.
+    pub fn drb_ids(&self) -> Vec<u8> {
+        if self.drbs.is_empty() {
+            return vec![self.psi];
+        }
+        self.drbs.iter().map(|(drb_id, _)| *drb_id).collect()
+    }
 }
 
 /// Access-Stratum security context established at Initial Context Setup
@@ -329,6 +345,7 @@ mod tests {
         let mut ctx = NgapUeContext::new(1, 100, 1, 1);
 
         let session = NgapPduSession {
+            qos_flows: Vec::new(),
             psi: 1,
             qfi: Some(1),
             uplink_teid: 0x12345678,

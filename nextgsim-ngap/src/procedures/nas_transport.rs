@@ -101,6 +101,10 @@ pub struct DownlinkNasTransportData {
     pub ran_paging_priority: Option<u16>,
     /// Index to RFSP (optional)
     pub index_to_rfsp: Option<u16>,
+    /// UE Aggregate Maximum Bit Rate (optional): per §8.6.2.2 the NG-RAN node
+    /// stores it and uses it for the UE's non-GBR QoS flows.
+    pub ue_aggregate_max_bit_rate:
+        Option<crate::procedures::initial_context_setup::UeAggregateMaxBitRate>,
     /// Allowed NSSAI (optional)
     pub allowed_nssai: Option<Vec<AllowedSnssaiItem>>,
     /// UE Radio Capability (optional, IE 117, criticality ignore) -- the
@@ -311,6 +315,7 @@ pub fn parse_downlink_nas_transport(
     let mut ue_radio_capability: Option<Vec<u8>> = None;
     let mut ue_radio_capability_id: Option<Vec<u8>> = None;
     let mut ue_capability_info_requested = false;
+    let mut ue_aggregate_max_bit_rate = None;
 
     for ie in &downlink_nas_transport.protocol_i_es.0 {
         match &ie.value {
@@ -334,6 +339,11 @@ pub fn parse_downlink_nas_transport(
             }
             DownlinkNASTransportProtocolIEs_EntryValue::Id_AllowedNSSAI(nssai) => {
                 allowed_nssai = Some(parse_allowed_nssai(nssai));
+            }
+            DownlinkNASTransportProtocolIEs_EntryValue::Id_UEAggregateMaximumBitRate(rate) => {
+                ue_aggregate_max_bit_rate = Some(
+                    crate::procedures::initial_context_setup::parse_ue_aggregate_max_bit_rate(rate),
+                );
             }
             DownlinkNASTransportProtocolIEs_EntryValue::Id_UERadioCapability(cap) => {
                 ue_radio_capability = Some(cap.0.clone());
@@ -360,6 +370,7 @@ pub fn parse_downlink_nas_transport(
         old_amf,
         ran_paging_priority,
         index_to_rfsp,
+        ue_aggregate_max_bit_rate,
         allowed_nssai,
         ue_radio_capability,
         ue_radio_capability_id,
@@ -938,7 +949,15 @@ mod tests {
         });
 
         let encoded = encode_downlink_nas_transport(&params).expect("Failed to encode");
-        // Just verify it encodes successfully - AMBR is not parsed back in our implementation
-        assert!(!encoded.is_empty());
+        let rate = |bytes: &[u8]| {
+            decode_downlink_nas_transport(bytes)
+                .expect("decode")
+                .ue_aggregate_max_bit_rate
+                .map(|r| (r.dl, r.ul))
+        };
+        assert_eq!(rate(&encoded), Some((1_000_000_000, 500_000_000)), "#891");
+        params.ue_ambr = None;
+        let encoded = encode_downlink_nas_transport(&params).expect("Failed to encode");
+        assert_eq!(rate(&encoded), None);
     }
 }

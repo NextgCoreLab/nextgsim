@@ -40,157 +40,59 @@ pub enum QosResourceType {
     DelayCriticalGbr,
 }
 
-/// Standard 5QI table (TS 23.501 Table 5.7.4-1, selected entries).
+/// Standard 5QI table (TS 23.501 Table 5.7.4-1, V20).
 pub fn standard_5qi_table() -> Vec<FiveQiCharacteristics> {
-    vec![
-        // GBR
-        FiveQiCharacteristics {
-            five_qi: 1,
-            resource_type: QosResourceType::Gbr,
-            priority: 20,
-            packet_delay_budget_ms: 100,
-            packet_error_rate_exp: 2,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 2000,
-        },
-        FiveQiCharacteristics {
-            five_qi: 2,
-            resource_type: QosResourceType::Gbr,
-            priority: 40,
-            packet_delay_budget_ms: 150,
-            packet_error_rate_exp: 3,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 2000,
-        },
-        FiveQiCharacteristics {
-            five_qi: 3,
-            resource_type: QosResourceType::Gbr,
-            priority: 30,
-            packet_delay_budget_ms: 50,
-            packet_error_rate_exp: 3,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 2000,
-        },
-        FiveQiCharacteristics {
-            five_qi: 4,
-            resource_type: QosResourceType::Gbr,
-            priority: 50,
-            packet_delay_budget_ms: 300,
-            packet_error_rate_exp: 6,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 2000,
-        },
-        FiveQiCharacteristics {
-            five_qi: 65,
-            resource_type: QosResourceType::Gbr,
-            priority: 7,
-            packet_delay_budget_ms: 75,
-            packet_error_rate_exp: 2,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 2000,
-        },
-        FiveQiCharacteristics {
-            five_qi: 66,
-            resource_type: QosResourceType::Gbr,
-            priority: 20,
-            packet_delay_budget_ms: 100,
-            packet_error_rate_exp: 2,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 2000,
-        },
-        FiveQiCharacteristics {
-            five_qi: 67,
-            resource_type: QosResourceType::Gbr,
-            priority: 15,
-            packet_delay_budget_ms: 100,
-            packet_error_rate_exp: 3,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 2000,
-        },
-        // Non-GBR
-        FiveQiCharacteristics {
-            five_qi: 5,
-            resource_type: QosResourceType::NonGbr,
-            priority: 10,
-            packet_delay_budget_ms: 100,
-            packet_error_rate_exp: 6,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 0,
-        },
-        FiveQiCharacteristics {
-            five_qi: 6,
-            resource_type: QosResourceType::NonGbr,
-            priority: 60,
-            packet_delay_budget_ms: 300,
-            packet_error_rate_exp: 6,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 0,
-        },
-        FiveQiCharacteristics {
-            five_qi: 7,
-            resource_type: QosResourceType::NonGbr,
-            priority: 70,
-            packet_delay_budget_ms: 100,
-            packet_error_rate_exp: 3,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 0,
-        },
-        FiveQiCharacteristics {
-            five_qi: 8,
-            resource_type: QosResourceType::NonGbr,
-            priority: 80,
-            packet_delay_budget_ms: 300,
-            packet_error_rate_exp: 6,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 0,
-        },
-        FiveQiCharacteristics {
-            five_qi: 9,
-            resource_type: QosResourceType::NonGbr,
-            priority: 90,
-            packet_delay_budget_ms: 300,
-            packet_error_rate_exp: 6,
-            max_data_burst_bytes: 0,
-            averaging_window_ms: 0,
-        },
-        // Delay-critical GBR (Rel-16+)
-        FiveQiCharacteristics {
-            five_qi: 82,
-            resource_type: QosResourceType::DelayCriticalGbr,
-            priority: 19,
-            packet_delay_budget_ms: 10,
-            packet_error_rate_exp: 4,
-            max_data_burst_bytes: 255,
-            averaging_window_ms: 2000,
-        },
-        FiveQiCharacteristics {
-            five_qi: 83,
-            resource_type: QosResourceType::DelayCriticalGbr,
-            priority: 22,
-            packet_delay_budget_ms: 10,
-            packet_error_rate_exp: 4,
-            max_data_burst_bytes: 1354,
-            averaging_window_ms: 2000,
-        },
-        FiveQiCharacteristics {
-            five_qi: 84,
-            resource_type: QosResourceType::DelayCriticalGbr,
-            priority: 24,
-            packet_delay_budget_ms: 30,
-            packet_error_rate_exp: 5,
-            max_data_burst_bytes: 1354,
-            averaging_window_ms: 2000,
-        },
-        FiveQiCharacteristics {
-            five_qi: 85,
-            resource_type: QosResourceType::DelayCriticalGbr,
-            priority: 21,
-            packet_delay_budget_ms: 5,
-            packet_error_rate_exp: 5,
-            max_data_burst_bytes: 255,
-            averaging_window_ms: 2000,
-        },
+    use QosResourceType::{DelayCriticalGbr, Gbr, NonGbr};
+    // 5QI, resource type, priority level, packet delay budget (ms), packet error
+    // rate (as -log10), default maximum data burst volume (bytes).
+    [
+        (1, Gbr, 20, 100, 2, 0),
+        (2, Gbr, 40, 150, 3, 0),
+        (3, Gbr, 30, 50, 3, 0),
+        (4, Gbr, 50, 300, 6, 0),
+        (65, Gbr, 7, 75, 2, 0),
+        (66, Gbr, 20, 100, 2, 0),
+        (67, Gbr, 15, 100, 3, 0),
+        (75, Gbr, 25, 50, 2, 0),
+        (71, Gbr, 56, 150, 6, 0),
+        (72, Gbr, 56, 300, 4, 0),
+        (73, Gbr, 56, 300, 8, 0),
+        (74, Gbr, 56, 500, 8, 0),
+        (76, Gbr, 56, 500, 4, 0),
+        (5, NonGbr, 10, 100, 6, 0),
+        (6, NonGbr, 60, 300, 6, 0),
+        (7, NonGbr, 70, 100, 3, 0),
+        (8, NonGbr, 80, 300, 6, 0),
+        (9, NonGbr, 90, 300, 6, 0),
+        (10, NonGbr, 90, 1100, 6, 0),
+        (69, NonGbr, 5, 60, 6, 0),
+        (70, NonGbr, 55, 200, 6, 0),
+        (79, NonGbr, 65, 50, 2, 0),
+        (80, NonGbr, 68, 10, 6, 0),
+        (82, DelayCriticalGbr, 19, 10, 4, 255),
+        (83, DelayCriticalGbr, 22, 10, 4, 1354),
+        (84, DelayCriticalGbr, 24, 30, 5, 1354),
+        (85, DelayCriticalGbr, 21, 5, 5, 255),
+        (86, DelayCriticalGbr, 18, 5, 4, 1354),
+        (87, DelayCriticalGbr, 25, 5, 3, 500),
+        (88, DelayCriticalGbr, 25, 10, 3, 1125),
+        (89, DelayCriticalGbr, 25, 15, 4, 17000),
+        (90, DelayCriticalGbr, 25, 20, 4, 63000),
     ]
+    .into_iter()
+    .map(
+        |(five_qi, resource_type, priority, delay_ms, error_exp, burst)| FiveQiCharacteristics {
+            five_qi,
+            resource_type,
+            priority,
+            packet_delay_budget_ms: delay_ms,
+            packet_error_rate_exp: error_exp,
+            max_data_burst_bytes: burst,
+            // Every GBR row has the default averaging window of 2000 ms.
+            averaging_window_ms: if resource_type == NonGbr { 0 } else { 2000 },
+        },
+    )
+    .collect()
 }
 
 /// Lookup 5QI characteristics by value.
@@ -226,7 +128,7 @@ pub fn default_qfi_to_dscp(_qfi: u8, five_qi: u16) -> Dscp {
         // High priority data -> AF11
         6 | 8 => 10,
         // XR / Delay-critical GBR -> CS5 (high priority)
-        82..=85 => 40,
+        82..=90 => 40,
         // Default best effort
         _ => 0,
     }
@@ -327,6 +229,15 @@ impl TokenBucket {
         let rate_bps = rate_kbps * 125; // kbps to bytes/sec: kbps * 1000 / 8
         let burst = (rate_bps as f64 * burst_multiplier) as u64;
         Self::new(rate_bps, burst.max(1500)) // At least 1 MTU burst
+    }
+
+    /// Change the rate (bytes/sec) and the burst size (bytes). The tokens left stay,
+    /// up to the new burst size: a changed limit does not grant a new burst.
+    pub fn set_rate(&mut self, rate_bps: u64, burst_bytes: u64) {
+        self.refill();
+        self.rate_bps = rate_bps;
+        self.capacity = burst_bytes;
+        self.tokens = self.tokens.min(burst_bytes as f64);
     }
 
     /// Refill tokens based on elapsed time.
@@ -540,6 +451,46 @@ mod tests {
         assert!(!bucket.allow(1000));
         assert_eq!(bucket.packets_dropped, 1);
         assert_eq!(bucket.bytes_dropped, 1000);
+    }
+
+    /// #891: a new rate applies at once, and changing it grants no new burst.
+    #[test]
+    fn a_changed_rate_grants_no_new_burst_891() {
+        let mut bucket = TokenBucket::new(1, 2000);
+        assert!(bucket.allow(2000));
+        bucket.set_rate(2, 5000);
+        assert!(!bucket.allow(1000), "the burst that was used stays used");
+        let mut bucket = TokenBucket::new(1, 5000);
+        bucket.set_rate(1, 2000);
+        assert!(!bucket.allow(2001), "a smaller burst size applies at once");
+        assert!(bucket.allow(2000));
+    }
+
+    /// The resource type of every row of TS 23.501 Table 5.7.4-1, which decides
+    /// the DRB of a flow and whether the UE-AMBR applies to it.
+    #[test]
+    fn the_5qi_table_has_every_standard_value() {
+        let of = |t| -> Vec<u16> {
+            let mut v: Vec<u16> = standard_5qi_table()
+                .iter()
+                .filter(|c| c.resource_type == t)
+                .map(|c| c.five_qi)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(
+            of(QosResourceType::Gbr),
+            vec![1, 2, 3, 4, 65, 66, 67, 71, 72, 73, 74, 75, 76]
+        );
+        assert_eq!(
+            of(QosResourceType::NonGbr),
+            vec![5, 6, 7, 8, 9, 10, 69, 70, 79, 80]
+        );
+        assert_eq!(
+            of(QosResourceType::DelayCriticalGbr),
+            (82..=90).collect::<Vec<u16>>()
+        );
     }
 
     #[test]

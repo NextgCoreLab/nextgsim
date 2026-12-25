@@ -517,12 +517,50 @@ pub struct QosFlowSetupInfo {
     pub qfi: u8,
     /// 5QI when the flow uses standardized (non-dynamic) characteristics
     pub five_qi: Option<u16>,
+    /// Whether the flow carries a GBR QoS Flow Information (TS 38.413 §9.3.1.12,
+    /// "present for GBR QoS flows only"). What tells a GBR flow with a dynamic
+    /// 5QI from a non-GBR one.
+    pub gbr: bool,
     /// ARP priority level (1..15)
     pub arp_priority_level: u8,
     /// The SMF's QoS Monitoring Request for this flow, from the
     /// `QosFlowLevelQosParameters` extension (id 181, TS 38.413 §9.3.1.12).
     /// `None` when the SMF asked for none.
     pub qos_monitoring_request: Option<QosMonitoringRequest>,
+}
+
+/// What a modify states about one QoS flow of its QoS Flow Add or Modify
+/// Request List (TS 38.413 §9.3.4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QosFlowAddOrModify {
+    /// QoS Flow Identifier (0..63)
+    pub qfi: u8,
+    /// The flow's QoS parameters. `None` when the item has no QoS Flow Level QoS
+    /// Parameters IE: the flow keeps the ones that it has.
+    pub parameters: Option<QosFlowParameters>,
+}
+
+/// The part of the QoS Flow Level QoS Parameters (TS 38.413 §9.3.1.12) that
+/// decides how the NG-RAN node treats the flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QosFlowParameters {
+    /// 5QI. `None` for a dynamic 5QI without a value.
+    pub five_qi: Option<u16>,
+    /// Whether the flow carries a GBR QoS Flow Information.
+    pub gbr: bool,
+}
+
+impl QosFlowParameters {
+    fn from_asn(params: &QosFlowLevelQosParameters) -> Self {
+        Self {
+            five_qi: match &params.qos_characteristics {
+                QosCharacteristics::NonDynamic5QI(d) => Some(u16::from(d.five_qi.0)),
+                QosCharacteristics::Dynamic5QI(d) => d.five_qi.as_ref().map(|q| u16::from(q.0)),
+                QosCharacteristics::Choice_Extensions(_) => None,
+            },
+            gbr: params.gbr_qos_information.is_some(),
+        }
+    }
 }
 
 /// The QoS Monitoring Request IE (TS 38.413 §9.3.1.12, id 181): which RAN-part
@@ -649,23 +687,20 @@ pub fn decode_setup_request_transfer(
                 qos_flows = Some(
                     list.0
                         .iter()
-                        .map(|item| QosFlowSetupInfo {
-                            qfi: item.qos_flow_identifier.0,
-                            five_qi: match &item.qos_flow_level_qos_parameters.qos_characteristics {
-                                QosCharacteristics::NonDynamic5QI(d) => Some(d.five_qi.0 as u16),
-                                QosCharacteristics::Dynamic5QI(d) => {
-                                    d.five_qi.as_ref().map(|q| q.0 as u16)
-                                }
-                                QosCharacteristics::Choice_Extensions(_) => None,
-                            },
-                            arp_priority_level: item
-                                .qos_flow_level_qos_parameters
-                                .allocation_and_retention_priority
-                                .priority_level_arp
-                                .0,
-                            qos_monitoring_request: qos_monitoring_request_of(
-                                &item.qos_flow_level_qos_parameters,
-                            ),
+                        .map(|item| {
+                            let params = &item.qos_flow_level_qos_parameters;
+                            let QosFlowParameters { five_qi, gbr } =
+                                QosFlowParameters::from_asn(params);
+                            QosFlowSetupInfo {
+                                qfi: item.qos_flow_identifier.0,
+                                five_qi,
+                                gbr,
+                                arp_priority_level: params
+                                    .allocation_and_retention_priority
+                                    .priority_level_arp
+                                    .0,
+                                qos_monitoring_request: qos_monitoring_request_of(params),
+                            }
                         })
                         .collect(),
                 );
@@ -1256,8 +1291,9 @@ pub struct ModifyRequestTransferData {
     pub ambr_ul: Option<u64>,
     /// New UL NG-U tunnel from the UPF (optional, from UL-NGU-UP-TNLModifyList)
     pub new_ul_tunnel: Option<GtpTunnelInfo>,
-    /// QFIs to add or modify (optional)
-    pub qos_flows_add_or_modify: Vec<u8>,
+    /// QoS flows to add or modify, each with the QoS parameters that the item
+    /// states (optional)
+    pub qos_flows_add_or_modify: Vec<QosFlowAddOrModify>,
     /// The QoS Monitoring Request of each added or modified flow that carries
     /// one in its `QosFlowLevelQosParameters` (TS 38.413 §8.2.3.2, §9.3.1.12).
     pub qos_monitoring_requests: Vec<(u8, QosMonitoringRequest)>,
@@ -1297,8 +1333,17 @@ pub fn decode_modify_request_transfer(
                 }
             }
             PDUSessionResourceModifyRequestTransferProtocolIEs_EntryValue::Id_QosFlowAddOrModifyRequestList(list) => {
-                data.qos_flows_add_or_modify =
-                    list.0.iter().map(|item| item.qos_flow_identifier.0).collect();
+                data.qos_flows_add_or_modify = list
+                    .0
+                    .iter()
+                    .map(|item| QosFlowAddOrModify {
+                        qfi: item.qos_flow_identifier.0,
+                        parameters: item
+                            .qos_flow_level_qos_parameters
+                            .as_ref()
+                            .map(QosFlowParameters::from_asn),
+                    })
+                    .collect();
                 data.qos_monitoring_requests = list
                     .0
                     .iter()
@@ -1668,6 +1713,7 @@ mod tests {
             qos_flows: vec![QosFlowSetupInfo {
                 qfi: 1,
                 five_qi: Some(9),
+                gbr: false,
                 arp_priority_level: 8,
                 qos_monitoring_request: None,
             }],
@@ -1894,7 +1940,23 @@ mod tests {
         })
         .unwrap();
         let decoded = decode_modify_request_transfer(&bytes).unwrap();
-        assert_eq!(decoded.qos_flows_add_or_modify, vec![2, 3]);
+        assert_eq!(
+            decoded.qos_flows_add_or_modify,
+            vec![
+                QosFlowAddOrModify {
+                    qfi: 2,
+                    parameters: Some(QosFlowParameters {
+                        five_qi: Some(9),
+                        gbr: false,
+                    }),
+                },
+                QosFlowAddOrModify {
+                    qfi: 3,
+                    parameters: None,
+                },
+            ],
+            "#952: the 5QI of each entry, or none"
+        );
         assert_eq!(
             decoded.qos_monitoring_requests,
             vec![(2, QosMonitoringRequest::Both)]
@@ -1994,7 +2056,13 @@ mod tests {
         .unwrap();
         let decoded = decode_modify_request_transfer(&bytes).unwrap();
         assert_eq!(decoded.new_ul_tunnel, Some(sample_tunnel()));
-        assert_eq!(decoded.qos_flows_add_or_modify, vec![2]);
+        assert_eq!(
+            decoded.qos_flows_add_or_modify,
+            vec![QosFlowAddOrModify {
+                qfi: 2,
+                parameters: None,
+            }]
+        );
     }
 
     #[test]

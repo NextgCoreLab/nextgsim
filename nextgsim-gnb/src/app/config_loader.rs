@@ -69,6 +69,9 @@ pub enum ConfigValidationError {
     /// Invalid D440A paging grid (nextgsim#462)
     #[error("Invalid paging_grid: {0}")]
     InvalidPagingGrid(String),
+    /// Unusable `n3_dscp`
+    #[error("Invalid N3 DSCP map: {0}")]
+    InvalidN3Dscp(String),
 
     /// A timer value that cannot be used
     #[error("Invalid timer: {0}")]
@@ -281,6 +284,9 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
     config
         .validate_paging_grid()
         .map_err(ConfigValidationError::InvalidPagingGrid)?;
+    config
+        .validate_n3_dscp()
+        .map_err(ConfigValidationError::InvalidN3Dscp)?;
 
     Ok(())
 }

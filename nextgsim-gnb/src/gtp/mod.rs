@@ -19,6 +19,7 @@
 //!
 //! Based on UERANSIM's `GtpTask` from `src/gnb/gtp/task.cpp`
 
+mod qos;
 mod task;
 
 pub use nextgsim_gtp::tunnel::GTP_U_PORT;
