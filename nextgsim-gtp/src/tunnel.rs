@@ -133,7 +133,8 @@ impl TunnelManager {
         Self::default()
     }
 
-    /// Create a new PDU session
+    /// Create a PDU session. One with the same UE and PSI is replaced, its downlink
+    /// TEID included.
     pub fn create_session(&mut self, session: PduSession) -> Result<(), TunnelError> {
         let session_key = session.session_key();
         let downlink_teid = session.downlink_tunnel.teid;
@@ -144,7 +145,9 @@ impl TunnelManager {
         }
 
         // Insert session
-        self.sessions.insert(session_key, session);
+        if let Some(old) = self.sessions.insert(session_key, session) {
+            self.downlink_teid_map.remove(&old.downlink_tunnel.teid);
+        }
         self.downlink_teid_map.insert(downlink_teid, session_key);
 
         Ok(())
@@ -407,6 +410,26 @@ mod tests {
         assert_eq!(retrieved.psi, 5);
         assert_eq!(retrieved.uplink_tunnel.teid, 0x1000);
         assert_eq!(retrieved.downlink_tunnel.teid, 0x2000);
+    }
+
+    /// nextgsim#887: a session that is created again leaves no TEID behind.
+    #[test]
+    fn a_replaced_session_leaves_no_teid() {
+        let mut manager = TunnelManager::new();
+        for teid in [0x2000, 0x2001] {
+            manager
+                .create_session(PduSession::new(
+                    1,
+                    5,
+                    GtpTunnel::new(0x1000, make_test_addr(GTP_U_PORT)),
+                    GtpTunnel::new(teid, make_test_addr(GTP_U_PORT)),
+                ))
+                .unwrap();
+        }
+        assert!(manager.find_by_downlink_teid(0x2000).is_none());
+        assert!(manager.find_by_downlink_teid(0x2001).is_some());
+        manager.delete_session(1, 5).unwrap();
+        assert!(manager.downlink_teid_map.is_empty());
     }
 
     #[test]

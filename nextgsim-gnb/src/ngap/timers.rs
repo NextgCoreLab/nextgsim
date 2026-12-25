@@ -37,6 +37,12 @@ pub enum GuardTimer {
         /// The UE being handed over.
         ue_id: i32,
     },
+    /// A HANDOVER CANCEL was sent and its acknowledge has not arrived. A missing one
+    /// counts as received (TS 38.413 §8.4.5.4).
+    HandoverCancelAck {
+        /// The UE whose handover is cancelled.
+        ue_id: i32,
+    },
     /// TNGRELOCoverall at the source of an N2 handover: started when the HANDOVER
     /// COMMAND arrives (TS 38.413 §8.4.1.2), it protects the overall handover. The
     /// AMF's UE CONTEXT RELEASE COMMAND (sent once the UE reaches the target) or the
