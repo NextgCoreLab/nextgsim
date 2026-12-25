@@ -28,7 +28,9 @@ use nextgsim_rrc::procedures::information_transfer::{
 };
 use nextgsim_rrc::procedures::measurement_report::MeasurementReportData;
 // The sidelink resource-request answer (issue #141).
-use nextgsim_rrc::procedures::paging::{encode_paging, PagingRecordParams, FIVE_G_S_TMSI_LEN};
+use nextgsim_rrc::procedures::paging::{
+    encode_paging, PagedUeIdentity, PagingRecordParams, FIVE_G_S_TMSI_LEN,
+};
 use nextgsim_rrc::procedures::paging_occasion::{
     self, paging_occasion, ue_id_from_s_tmsi, PagingCycleConfig,
 };
@@ -340,6 +342,8 @@ pub struct RrcTask {
     /// §16.12.2.1 makes collision avoidance the gNB's responsibility, which is why the
     /// allocator lives on the network side and not on the relay.
     relay_local_ue_ids: std::collections::HashMap<i32, LocalRemoteUeIdAllocator>,
+    /// The UEs in RRC_INACTIVE that downlink signalling or user data waits for (#929).
+    ran_paging: super::ran_paging::RanPaging,
 }
 
 /// The `condReconfigId` this gNB uses. One configuration per UE, so a fixed value is
@@ -437,6 +441,7 @@ impl RrcTask {
             pending_handover_drbs: std::collections::HashMap::new(),
             pending_reestablishment_binds: std::collections::HashMap::new(),
             relay_local_ue_ids: std::collections::HashMap::new(),
+            ran_paging: super::ran_paging::RanPaging::default(),
             handover_manager: {
                 // The decision margin is the one the UE's A3 measurement
                 // configuration carries (#324); it was a fixed 3/1 dB.
@@ -921,6 +926,9 @@ impl RrcTask {
     /// Ends the connection of `ue_id`, which the UE has left without a release: RRC and RLS
     /// forget it, and NGAP asks the AMF for the release (TS 23.502 §4.2.6 step 1).
     async fn end_lost_connection(&mut self, ue_id: i32) {
+        let held = self.ran_paging.take(ue_id);
+        self.report_undelivered(ue_id, held, UeReleaseRequestCause::RadioLinkFailure)
+            .await;
         self.forget_connection(ue_id);
         self.ue_manager.delete_ue(ue_id);
         self.ue_manager.discard_suspended_for_ue(ue_id);
@@ -3324,6 +3332,7 @@ impl RrcTask {
                         error!("Failed to rebind UE[{ue_id}]: {e}");
                     }
                 }
+                self.ran_paging.answered(result.ue_id);
                 if let Some(ctx) = self.ue_manager.try_find_ue_mut(result.ue_id) {
                     ctx.redcap_indicated = Some(redcap);
                 }
@@ -3387,6 +3396,14 @@ impl RrcTask {
                 .await;
             // The RRCResume carries fullConfig, which releases both (#933).
             self.forget_mobility_configuration(ue_id);
+            // After the RRCRelease, so that no packet follows it.
+            let msg = RlsMessage::UeInactivity {
+                ue_id,
+                inactive: true,
+            };
+            if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                error!("RLS not told that UE[{ue_id}] is in RRC_INACTIVE: {e}");
+            }
             self.tell_ngap_inactivity(ue_id, true).await;
             return;
         }
@@ -3440,6 +3457,128 @@ impl RrcTask {
             // If there's a NAS PDU, forward it to NGAP as uplink NAS
             if let Some(nas_pdu) = result.nas_pdu {
                 self.send_uplink_nas_delivery(result.ue_id, nas_pdu).await;
+            }
+            for msg in self.ran_paging.take(result.ue_id) {
+                self.deliver_signalling(msg).await;
+            }
+        }
+    }
+
+    /// Signalling of the AMF for a UE: a UE in RRC_INACTIVE is paged, and gets it once it
+    /// has resumed (TS 38.300 §9.2.2.1).
+    pub async fn handle_ue_signalling(&mut self, msg: RrcMessage) {
+        let (RrcMessage::NasDelivery { ue_id, .. }
+        | RrcMessage::RrcReconfiguration { ue_id, .. }
+        | RrcMessage::UeCapabilityEnquiry { ue_id }
+        | RrcMessage::UeRadioCapability { ue_id, .. }) = &msg
+        else {
+            error!("Not signalling for a UE; dropped");
+            return;
+        };
+        let ue_id = *ue_id;
+        let resuming = self
+            .ue_manager
+            .try_find_ue(ue_id)
+            .is_some_and(RrcUeContext::is_resuming);
+        if !resuming && !self.ue_manager.is_suspended(ue_id) {
+            self.deliver_signalling(msg).await;
+            return;
+        }
+        if let Err(msg) = self.ran_paging.hold(ue_id, msg) {
+            warn!("UE[{ue_id}] in RRC_INACTIVE: a downlink message is dropped, not held");
+            self.report_undelivered(ue_id, vec![msg], UeReleaseRequestCause::RanPagingFailure)
+                .await;
+            return;
+        }
+        self.page_in_ran(ue_id);
+    }
+
+    /// Sends the UE what [`Self::handle_ue_signalling`] takes.
+    async fn deliver_signalling(&mut self, msg: RrcMessage) {
+        match msg {
+            RrcMessage::NasDelivery { ue_id, pdu } => self.handle_nas_delivery(ue_id, pdu).await,
+            RrcMessage::RrcReconfiguration { ue_id, pdu } => {
+                self.handle_rrc_reconfiguration(ue_id, pdu).await;
+            }
+            RrcMessage::UeCapabilityEnquiry { ue_id } => {
+                self.send_ue_capability_enquiry(ue_id).await;
+            }
+            RrcMessage::UeRadioCapability {
+                ue_id,
+                ue_radio_capability,
+            } => {
+                self.apply_core_network_ue_radio_capability(ue_id, &ue_radio_capability)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Pages `ue_id` by its I-RNTI, if it is in RRC_INACTIVE and not paged already.
+    fn page_in_ran(&mut self, ue_id: i32) {
+        let Some(i_rnti) = self.ue_manager.i_rnti_of(ue_id) else {
+            return;
+        };
+        if !self.ran_paging.is_page_due(ue_id) {
+            return;
+        }
+        let [_, _, _, i_rnti @ ..] = i_rnti.to_be_bytes();
+        let record = PagingRecordParams {
+            ue_identity: PagedUeIdentity::FullIRnti(i_rnti),
+            ..PagingRecordParams::five_g_s_tmsi([0; FIVE_G_S_TMSI_LEN])
+        };
+        let pdu = match encode_paging(&[record]) {
+            Ok(pdu) => pdu,
+            Err(e) => {
+                error!("UE[{ue_id}]: could not encode the RAN Paging: {e}");
+                return;
+            }
+        };
+        info!("UE[{ue_id}] is in RRC_INACTIVE and has downlink waiting; paging it");
+        let cycle = self.paging_cycle(None).t();
+        self.ran_paging
+            .page(ue_id, pdu, cycle, self.task_base.rls_tx.clone());
+    }
+
+    /// Gives up every UE that has not answered its RAN paging at `now`. What waited is
+    /// reported to the AMF, and NGAP asks for the release (TS 23.501 §5.3.3.2.5; with only
+    /// user data waiting, that is this gNB's choice). Run from the RRC task's sweep.
+    async fn expire_ran_paging(&mut self, now: std::time::Instant) {
+        for (ue_id, held) in self.ran_paging.take_unanswered(now) {
+            info!("UE[{ue_id}] in RRC_INACTIVE does not answer the RAN paging");
+            let cause = UeReleaseRequestCause::RanPagingFailure;
+            self.report_undelivered(ue_id, held, cause).await;
+            let msg = NgapMessage::UeContextReleaseRequest { ue_id, cause };
+            if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+                error!("UE[{ue_id}]: could not ask NGAP for the release: {e}");
+            }
+        }
+    }
+
+    /// Reports the NAS PDUs in `held`, which the UE did not get, to NGAP.
+    async fn report_undelivered(
+        &self,
+        ue_id: i32,
+        held: Vec<RrcMessage>,
+        cause: UeReleaseRequestCause,
+    ) {
+        for msg in held {
+            let nas_pdus = match msg {
+                RrcMessage::NasDelivery { pdu, .. } => vec![pdu],
+                RrcMessage::RrcReconfiguration { pdu, .. } => {
+                    read_dedicated_nas_message_list(pdu.data())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(OctetString::from)
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            for pdu in nas_pdus {
+                let msg = NgapMessage::NasNotDelivered { ue_id, pdu, cause };
+                if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+                    error!("UE[{ue_id}]: a NAS non-delivery is not reported: {e}");
+                }
             }
         }
     }
@@ -3522,6 +3661,7 @@ impl RrcTask {
         self.forget_mobility_configuration(ue_id);
         self.relay_local_ue_ids.remove(&ue_id);
         self.cancel_radio_link_guard(ue_id, "the connection has ended");
+        self.ran_paging.take(ue_id);
         self.handback_holds.remove(&ue_id);
         self.pending_reestablishment_binds
             .retain(|rls, (context, _)| *context != ue_id && *rls != ue_id);
@@ -3647,19 +3787,7 @@ impl RrcTask {
         drx_cycle_frames: Option<u16>,
         current_sfn: u16,
     ) -> PagingSchedule {
-        let t = drx_cycle_frames.unwrap_or(self.task_base.config.paging_default_cycle_frames);
-        // An unusable T falls back to the cell default rather than dropping the
-        // paging: a UE that is not paged at all is worse off than one paged on a
-        // cycle the AMF did not ask for, and the mismatch is logged.
-        let config = PagingCycleConfig::with_default_spreading(t).unwrap_or_else(|e| {
-            warn!(
-                "Paging DRX cycle {t} unusable ({e}); falling back to {} frames",
-                DEFAULT_PAGING_CYCLE_FRAMES
-            );
-            PagingCycleConfig::with_default_spreading(DEFAULT_PAGING_CYCLE_FRAMES)
-                .expect("the built-in default paging cycle must be valid")
-        });
-
+        let config = self.paging_cycle(drx_cycle_frames);
         let ue_id = ue_id_from_s_tmsi(s_tmsi);
         let occasion = paging_occasion(ue_id, &config);
         let paging_frame = occasion.next_paging_frame_at_or_after(current_sfn);
@@ -3678,6 +3806,22 @@ impl RrcTask {
             paging_frame,
             delay: std::time::Duration::from_millis(frames_ahead * frame_clock::RADIO_FRAME_MS),
         }
+    }
+
+    /// The paging cycle in force: the one the AMF asked for, or the cell's default.
+    fn paging_cycle(&self, drx_cycle_frames: Option<u16>) -> PagingCycleConfig {
+        let t = drx_cycle_frames.unwrap_or(self.task_base.config.paging_default_cycle_frames);
+        // An unusable T falls back to the cell default rather than dropping the
+        // paging: a UE that is not paged at all is worse off than one paged on a
+        // cycle the AMF did not ask for, and the mismatch is logged.
+        PagingCycleConfig::with_default_spreading(t).unwrap_or_else(|e| {
+            warn!(
+                "Paging DRX cycle {t} unusable ({e}); falling back to {} frames",
+                DEFAULT_PAGING_CYCLE_FRAMES
+            );
+            PagingCycleConfig::with_default_spreading(DEFAULT_PAGING_CYCLE_FRAMES)
+                .expect("the built-in default paging cycle must be valid")
+        })
     }
 
     // ====================================================================
@@ -4682,6 +4826,7 @@ impl Task for RrcTask {
                     self.expire_radio_link_guards(std::time::Instant::now()).await;
                     self.expire_setups(std::time::Instant::now()).await;
                     self.expire_suspended(std::time::Instant::now()).await;
+                    self.expire_ran_paging(std::time::Instant::now()).await;
                     self.handover_manager.check_timeouts(std::time::Instant::now());
                     self.report_connected_ues_to_agent();
                     #[cfg(feature = "demo-d442s-sense-to-connect")]
@@ -4720,22 +4865,13 @@ impl Task for RrcTask {
                                 self.handle_uplink_rrc_with_c_rnti(ue_id, rrc_channel, data, c_rnti)
                                     .await;
                             }
-                            RrcMessage::NasDelivery { ue_id, pdu } => {
-                                self.handle_nas_delivery(ue_id, pdu).await;
+                            msg @ (RrcMessage::NasDelivery { .. }
+                            | RrcMessage::RrcReconfiguration { .. }
+                            | RrcMessage::UeCapabilityEnquiry { .. }
+                            | RrcMessage::UeRadioCapability { .. }) => {
+                                self.handle_ue_signalling(msg).await;
                             }
-                            RrcMessage::UeCapabilityEnquiry { ue_id } => {
-                                self.send_ue_capability_enquiry(ue_id).await;
-                            }
-                            RrcMessage::UeRadioCapability {
-                                ue_id,
-                                ue_radio_capability,
-                            } => {
-                                self.apply_core_network_ue_radio_capability(
-                                    ue_id,
-                                    &ue_radio_capability,
-                                )
-                                .await;
-                            }
+                            RrcMessage::DownlinkDataWaiting { ue_id } => self.page_in_ran(ue_id),
                             RrcMessage::SecurityModeCommand { ue_id, pdu } => {
                                 self.handle_security_mode_command(ue_id, pdu).await;
                             }
@@ -4757,9 +4893,6 @@ impl Task for RrcTask {
                                         kgnb,
                                     },
                                 );
-                            }
-                            RrcMessage::RrcReconfiguration { ue_id, pdu } => {
-                                self.handle_rrc_reconfiguration(ue_id, pdu).await;
                             }
                             RrcMessage::ExpectHandoverArrival {
                                 ue_id,
@@ -10374,6 +10507,7 @@ mod tests {
                 ("bindings", self.pending_reestablishment_binds.len()),
                 ("handback holds", self.handback_holds.len()),
                 ("relays", self.relay_local_ue_ids.len()),
+                ("RAN paging", self.ran_paging.len()),
             ]
         }
     }
@@ -11043,5 +11177,235 @@ mod tests {
         let causes: Vec<i64> = (0..=11).map(establishment_cause_of_resume).collect();
         let none = CAUSE_NOT_AVAILABLE;
         assert_eq!(causes, [0, 1, 2, 3, 4, 5, 6, 7, none, 8, 9, none]);
+    }
+
+    /// Each page on PCCH by its I-RNTI, and each other RRC message by channel and UE.
+    fn paged_and_sent(rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>) -> Vec<String> {
+        use nextgsim_rrc::procedures::paging::decode_paging;
+        std::iter::from_fn(|| rls_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                TaskMessage::Message(RlsMessage::BroadcastRrc {
+                    rrc_channel: RrcChannel::Pcch,
+                    data,
+                    ..
+                }) => match decode_paging(data.data()).expect("a Paging message")[..] {
+                    [ref record] => match record.ue_identity {
+                        PagedUeIdentity::FullIRnti([a, b, c, d, e]) => {
+                            let i_rnti = u64::from_be_bytes([0, 0, 0, a, b, c, d, e]);
+                            Some(format!("page {i_rnti}"))
+                        }
+                        ref other => panic!("{other:?}"),
+                    },
+                    ref other => panic!("{other:?}"),
+                },
+                TaskMessage::Message(RlsMessage::DownlinkRrc {
+                    ue_id, rrc_channel, ..
+                }) => Some(format!("{rrc_channel:?} to {ue_id}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What NGAP was told of undelivered NAS PDUs and releases, in order.
+    fn reported(ngap_rx: &mut mpsc::Receiver<TaskMessage<NgapMessage>>) -> Vec<String> {
+        std::iter::from_fn(|| ngap_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                TaskMessage::Message(NgapMessage::NasNotDelivered { ue_id, pdu, cause }) => {
+                    Some(format!("NAS {:?} of {ue_id}: {cause:?}", pdu.data()))
+                }
+                TaskMessage::Message(NgapMessage::UeContextReleaseRequest { ue_id, cause }) => {
+                    Some(format!("release {ue_id}: {cause:?}"))
+                }
+                TaskMessage::Message(NgapMessage::RadioLinkFailure { ue_id }) => {
+                    Some(format!("{ue_id} is lost"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn downlink_nas(ue_id: i32, octet: u8) -> RrcMessage {
+        RrcMessage::NasDelivery {
+            ue_id,
+            pdu: OctetString::from_slice(&[octet]),
+        }
+    }
+
+    fn after_the_paging() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(60)
+    }
+
+    /// #929, TS 38.300 §9.2.2.1: signalling for a UE in RRC_INACTIVE pages it by its I-RNTI,
+    /// and reaches it after the resume, in order.
+    #[tokio::test]
+    async fn signalling_for_a_suspended_ue_pages_it_and_waits() {
+        use nextgsim_rrc::procedures::rrc_resume::{
+            encode_rrc_resume_complete, RrcResumeCompleteParams,
+        };
+        let (mut task, i_rnti, mut ngap_rx, mut rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        task.handle_ue_signalling(downlink_nas(1, 1)).await;
+        task.handle_ue_signalling(RrcMessage::UeCapabilityEnquiry { ue_id: 1 })
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let pages = paged_and_sent(&mut rls_rx);
+        assert!(!pages.is_empty());
+        assert!(
+            pages.iter().all(|page| *page == format!("page {i_rnti}")),
+            "{pages:?}"
+        );
+
+        let request = resume_request(&task, i_rnti, true);
+        task.handle_uplink_rrc(1, RrcChannel::UlCcch1, request)
+            .await;
+        task.handle_ue_signalling(downlink_nas(1, 2)).await;
+        // Longer than the time between two pages
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            paged_and_sent(&mut rls_rx).last().map(String::as_str),
+            Some("DlDcch to 1"),
+            "only the RRCResume, and no page after it"
+        );
+        task.expire_ran_paging(after_the_paging()).await;
+
+        let complete = encode_rrc_resume_complete(&RrcResumeCompleteParams {
+            rrc_transaction_id: 0,
+            dedicated_nas_message: None,
+            selected_plmn_identity: None,
+        })
+        .expect("encode RRCResumeComplete");
+        let ctx = task.ue_manager.try_find_ue(1).unwrap();
+        let complete = if task.task_base.config.as_security_enabled {
+            ctx.srb_security().unwrap().protect(
+                0,
+                SRB1_PDCP_BEARER,
+                PDCP_DIRECTION_UPLINK,
+                &complete,
+            )
+        } else {
+            complete
+        };
+        task.handle_uplink_rrc(1, RrcChannel::UlDcch, OctetString::from_slice(&complete))
+            .await;
+        assert_eq!(paged_and_sent(&mut rls_rx), ["DlDcch to 1"; 3]);
+        assert!(reported(&mut ngap_rx).is_empty());
+        assert_eq!(task.ran_paging.len(), 0);
+
+        task.handle_ue_signalling(downlink_nas(1, 3)).await;
+        assert_eq!(paged_and_sent(&mut rls_rx), ["DlDcch to 1"]);
+    }
+
+    /// #929, TS 23.501 §5.3.3.2.5: a UE that does not answer the RAN paging is released, and
+    /// the AMF gets each NAS PDU back, also one that comes later. The UE is not paged again.
+    #[tokio::test]
+    async fn an_unanswered_ran_paging_is_reported() {
+        let reconfiguration = encode_rrc_reconfiguration(&RrcReconfigurationParams {
+            rrc_transaction_id: 0,
+            radio_bearer_config: None,
+            secondary_cell_group: None,
+            master_cell_group: None,
+            full_config: false,
+            master_key_update: None,
+            meas_config: None,
+            ntn_config: None,
+            sl_config: None,
+            sl_l2_relay_ue_config: None,
+            sl_l2_remote_ue_config: None,
+            dedicated_nas_message_list: vec![vec![2], vec![3]],
+        })
+        .expect("encode RRCReconfiguration");
+        let (mut task, _, mut ngap_rx, mut rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        task.handle_ue_signalling(downlink_nas(1, 1)).await;
+        task.handle_ue_signalling(RrcMessage::RrcReconfiguration {
+            ue_id: 1,
+            pdu: OctetString::from_slice(&reconfiguration),
+        })
+        .await;
+        task.expire_ran_paging(std::time::Instant::now()).await;
+        assert!(reported(&mut ngap_rx).is_empty(), "the UE still has time");
+
+        task.expire_ran_paging(after_the_paging()).await;
+        assert_eq!(
+            reported(&mut ngap_rx),
+            [
+                "NAS [1] of 1: RanPagingFailure",
+                "NAS [2] of 1: RanPagingFailure",
+                "NAS [3] of 1: RanPagingFailure",
+                "release 1: RanPagingFailure",
+            ]
+        );
+        paged_and_sent(&mut rls_rx);
+        task.handle_ue_signalling(downlink_nas(1, 4)).await;
+        task.page_in_ran(1);
+        task.expire_ran_paging(after_the_paging()).await;
+        assert_eq!(reported(&mut ngap_rx), ["NAS [4] of 1: RanPagingFailure"]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(paged_and_sent(&mut rls_rx).is_empty());
+
+        task.handle_an_release(1, None).await;
+        assert_eq!(task.ran_paging.len(), 0);
+    }
+
+    /// #929: user data that waits in RLS pages the UE too; without an answer the UE is
+    /// released. A UE that is not suspended is not paged.
+    #[tokio::test]
+    async fn waiting_user_data_pages_a_suspended_ue() {
+        let (mut task, i_rnti, mut ngap_rx, mut rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        task.page_in_ran(2);
+        assert_eq!(task.ran_paging.len(), 0);
+        task.page_in_ran(1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(paged_and_sent(&mut rls_rx)[0], format!("page {i_rnti}"));
+        task.expire_ran_paging(after_the_paging()).await;
+        assert_eq!(reported(&mut ngap_rx), ["release 1: RanPagingFailure"]);
+    }
+
+    /// #929: no more than a limit waits, a release by the AMF drops what waits, and a UE
+    /// that is lost gives it back to the AMF.
+    #[tokio::test]
+    async fn the_end_of_the_connection_ends_the_wait() {
+        let (mut task, _, mut ngap_rx, _rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        for _ in 0..=super::super::ran_paging::HELD_LIMIT {
+            task.handle_ue_signalling(downlink_nas(1, 1)).await;
+        }
+        assert_eq!(reported(&mut ngap_rx), ["NAS [1] of 1: RanPagingFailure"]);
+        task.handle_an_release(1, None).await;
+        assert!(reported(&mut ngap_rx).is_empty());
+        assert_eq!(task.ran_paging.len(), 0);
+
+        let (mut task, _, mut ngap_rx, _rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        task.handle_ue_signalling(downlink_nas(1, 1)).await;
+        task.end_lost_connection(1).await;
+        assert_eq!(
+            reported(&mut ngap_rx),
+            ["NAS [1] of 1: RadioLinkFailure", "1 is lost"]
+        );
+        assert_eq!(task.ran_paging.len(), 0);
+    }
+
+    /// #929: RLS holds user data back from the RRCRelease on.
+    #[tokio::test]
+    async fn rls_hears_of_the_suspend_after_the_rrc_release() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        secured_context(&mut task);
+        task.handle_suspend_ue(1, SuspendParams::default()).await;
+        let told: Vec<_> = std::iter::from_fn(|| rls_rx.try_recv().ok()).collect();
+        assert!(matches!(
+            told[..],
+            [
+                ..,
+                TaskMessage::Message(RlsMessage::DownlinkRrc { ue_id: 1, .. }),
+                TaskMessage::Message(RlsMessage::UeInactivity {
+                    ue_id: 1,
+                    inactive: true
+                }),
+            ]
+        ));
     }
 }

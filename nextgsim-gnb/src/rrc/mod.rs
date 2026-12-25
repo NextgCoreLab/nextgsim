@@ -79,6 +79,7 @@ pub mod energy_saving;
 pub mod handover;
 pub mod meas;
 pub mod ntn_gnb;
+mod ran_paging;
 pub mod redcap;
 pub mod sidelink;
 pub mod system_info;

@@ -40,7 +40,8 @@ const DROP_BURST_GAP: Duration = Duration::from_secs(10);
 /// Signalling messages an [`Outbox`] holds before [`Outbox::is_full`] says so.
 pub(crate) const OUTBOX_LIMIT: usize = crate::tasks::DEFAULT_CHANNEL_CAPACITY;
 
-/// User data packets dropped between the GTP and RLS tasks since the gNB started.
+/// User data packets dropped between the GTP and RLS tasks, or while they waited for a UE in
+/// RRC_INACTIVE, since the gNB started.
 ///
 /// Written by those two tasks and read by the CLI's `status`. Shared rather than
 /// messaged: a task that is overloaded has no message to spare for saying so.
@@ -57,10 +58,16 @@ impl UserPlaneDrops {
         self.uplink.load(Ordering::Relaxed)
     }
 
-    /// Downlink packets the GTP task could not hand to the RLS task.
+    /// Downlink packets the GTP task could not hand to the RLS task, or the RLS task to a
+    /// UE in RRC_INACTIVE.
     #[must_use]
     pub fn downlink(&self) -> u64 {
         self.downlink.load(Ordering::Relaxed)
+    }
+
+    /// Counts `packets` downlink packets as dropped.
+    pub(crate) fn add_downlink(&self, packets: usize) {
+        self.downlink.fetch_add(packets as u64, Ordering::Relaxed);
     }
 
     /// The RLS task's sender of uplink user data.

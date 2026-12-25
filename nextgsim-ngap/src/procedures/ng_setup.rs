@@ -226,6 +226,9 @@ pub enum RadioNetworkCause {
     /// and not the other, so collapsing them would deny it the information it needs
     /// to retry.
     UpConfidentialityProtectionNotPossible,
+    /// `ue-in-rrc-inactive-state-not-reachable`: "The action is requested due to RAN
+    /// paging failure" (TS 38.413 §9.3.1.2).
+    UeInRrcInactiveStateNotReachable,
     Other(u8),
 }
 
@@ -848,6 +851,9 @@ fn parse_radio_network_cause(cause: &CauseRadioNetwork) -> RadioNetworkCause {
         }
         CauseRadioNetwork::UP_CONFIDENTIALITY_PROTECTION_NOT_POSSIBLE => {
             RadioNetworkCause::UpConfidentialityProtectionNotPossible
+        }
+        CauseRadioNetwork::UE_IN_RRC_INACTIVE_STATE_NOT_REACHABLE => {
+            RadioNetworkCause::UeInRrcInactiveStateNotReachable
         }
         other => RadioNetworkCause::Other(other),
     }

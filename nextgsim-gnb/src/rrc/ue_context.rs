@@ -287,6 +287,11 @@ impl RrcUeContext {
         self.is_connected() || self.reestablishment_security.is_some()
     }
 
+    /// Whether an RRCResume went out that the UE has not answered yet.
+    pub(crate) fn is_resuming(&self) -> bool {
+        self.setup_sent_at.is_some() && self.was_connected()
+    }
+
     /// Records the AS security material a re-establishment is verified against,
     /// and which SRB PDCP protection uses (issue #31).
     pub fn set_reestablishment_security(&mut self, security: ReestablishmentSecurity) {
@@ -714,6 +719,14 @@ impl RrcUeContextManager {
         self.suspended
             .values()
             .any(|ctx| ctx.previous_ue_id == ue_id)
+    }
+
+    /// The full I-RNTI of `ue_id`, if it is suspended.
+    pub fn i_rnti_of(&self, ue_id: i32) -> Option<u64> {
+        self.suspended
+            .iter()
+            .find(|(_, ctx)| ctx.previous_ue_id == ue_id)
+            .map(|(i_rnti, _)| *i_rnti)
     }
 
     /// Drops the suspended contexts that have expired at `now`, and returns the ids their

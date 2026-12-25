@@ -782,6 +782,9 @@ fn build_radio_network_cause(cause: &RadioNetworkCause) -> CauseRadioNetwork {
         RadioNetworkCause::UpConfidentialityProtectionNotPossible => {
             CauseRadioNetwork::UP_CONFIDENTIALITY_PROTECTION_NOT_POSSIBLE
         }
+        RadioNetworkCause::UeInRrcInactiveStateNotReachable => {
+            CauseRadioNetwork::UE_IN_RRC_INACTIVE_STATE_NOT_REACHABLE
+        }
         RadioNetworkCause::Other(v) => *v,
     };
     CauseRadioNetwork(value)
@@ -918,6 +921,9 @@ fn parse_radio_network_cause(cause: &CauseRadioNetwork) -> RadioNetworkCause {
         }
         CauseRadioNetwork::UP_CONFIDENTIALITY_PROTECTION_NOT_POSSIBLE => {
             RadioNetworkCause::UpConfidentialityProtectionNotPossible
+        }
+        CauseRadioNetwork::UE_IN_RRC_INACTIVE_STATE_NOT_REACHABLE => {
+            RadioNetworkCause::UeInRrcInactiveStateNotReachable
         }
         other => RadioNetworkCause::Other(other),
     }

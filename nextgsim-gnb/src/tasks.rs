@@ -442,6 +442,16 @@ pub enum NgapMessage {
         /// Whether the UE is in RRC_INACTIVE now
         inactive: bool,
     },
+    /// A NAS PDU did not reach the UE (from RRC): NGAP returns it to the AMF in a NAS NON
+    /// DELIVERY INDICATION (TS 38.413 §8.6.4).
+    NasNotDelivered {
+        /// UE ID
+        ue_id: i32,
+        /// NAS PDU
+        pdu: OctetString,
+        /// Why
+        cause: UeReleaseRequestCause,
+    },
     /// The UE answered a UE capability enquiry (from RRC). NGAP stores the
     /// capability and reports it to the AMF in a UE RADIO CAPABILITY INFO INDICATION
     /// (TS 38.413 §8.14.1).
@@ -616,6 +626,8 @@ pub enum UeReleaseRequestCause {
     /// initial AS security activation and/ or the radio bearer establishment
     /// fails".
     AsSecurityActivationFailure,
+    /// A UE in RRC_INACTIVE did not answer the RAN paging (TS 23.501 §5.3.3.2.5)
+    RanPagingFailure,
 }
 
 /// The AMF that a UE is registered with, as the UE names it in RRCSetupComplete:
@@ -704,6 +716,11 @@ pub enum RrcMessage {
     /// A UE reported lost is back and uses its connection (from RLS, #915): it sent
     /// on a dedicated channel under the id it had.
     SignalRestored {
+        /// UE ID
+        ue_id: i32,
+    },
+    /// User data waits for a UE in RRC_INACTIVE (from RLS), once for all that waits.
+    DownlinkDataWaiting {
         /// UE ID
         ue_id: i32,
     },
@@ -1137,6 +1154,14 @@ pub enum RlsMessage {
     ReleaseUeDrbs {
         /// UE ID
         ue_id: i32,
+    },
+    /// The UE went to RRC_INACTIVE (from RRC) or is back in RRC_CONNECTED (from NGAP, after
+    /// the new keys of its DRBs). Its downlink user data waits in between.
+    UeInactivity {
+        /// UE ID
+        ue_id: i32,
+        /// Whether the UE is in RRC_INACTIVE now
+        inactive: bool,
     },
     /// A lost UE is not awaited under its id any more (from RRC, #915): it has no
     /// connection here, or its time to come back is over. If it is heard again it is
