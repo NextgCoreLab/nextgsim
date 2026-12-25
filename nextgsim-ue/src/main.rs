@@ -2767,6 +2767,7 @@ mod tests {
                     subscription_index: 1,
                 }],
                 disaster_roaming: false,
+                disaster_plmn: None,
             }),
             ..UeConfig::default()
         };

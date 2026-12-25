@@ -102,7 +102,11 @@ fn registration_request() -> impl Strategy<Value = RegistrationRequest> {
         proptest::option::of(any::<u8>()),
         proptest::option::of(any::<u16>()),
         proptest::option::of(any::<u16>()),
-        any::<bool>(),
+        (
+            any::<bool>(),
+            proptest::option::of("[0-9A-F]{11}"),
+            proptest::option::of(any::<[u8; 3]>()),
+        ),
     )
         .prop_map(
             |(
@@ -116,7 +120,7 @@ fn registration_request() -> impl Strategy<Value = RegistrationRequest> {
                 ue_status,
                 uplink_data_status,
                 pdu_session_status,
-                disaster_roaming,
+                (n5gc_indication, nid, disaster_plmn),
             )| {
                 let mut msg = RegistrationRequest::new(registration_type, ng_ksi, mobile_identity);
                 msg.non_current_ng_ksi = non_current_ng_ksi;
@@ -126,7 +130,9 @@ fn registration_request() -> impl Strategy<Value = RegistrationRequest> {
                 msg.ue_status = ue_status;
                 msg.uplink_data_status = uplink_data_status;
                 msg.pdu_session_status = pdu_session_status;
-                msg.disaster_roaming = disaster_roaming;
+                msg.n5gc_indication = n5gc_indication;
+                msg.nid = nid;
+                msg.disaster_plmn = disaster_plmn;
                 msg
             },
         )
@@ -241,7 +247,9 @@ proptest! {
         prop_assert_eq!(decoded.ue_status, msg.ue_status);
         prop_assert_eq!(decoded.uplink_data_status, msg.uplink_data_status);
         prop_assert_eq!(decoded.pdu_session_status, msg.pdu_session_status);
-        prop_assert_eq!(decoded.disaster_roaming, msg.disaster_roaming);
+        prop_assert_eq!(decoded.n5gc_indication, msg.n5gc_indication);
+        prop_assert_eq!(&decoded.nid, &msg.nid);
+        prop_assert_eq!(decoded.disaster_plmn, msg.disaster_plmn);
     }
 
     /// The encoding is a fixpoint: re-encoding what was decoded reproduces the

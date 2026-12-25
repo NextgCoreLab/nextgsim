@@ -206,6 +206,10 @@ pub struct UeStateSnapshot {
     /// build cannot fully parse still round-trips: the identity is opaque to
     /// the UE and is echoed back to the network verbatim.
     pub guti: Option<Vec<u8>>,
+    /// The NID of the SNPN that assigned the 5G-GUTI (#860). `None` for a PLMN, and
+    /// in a file written before it was kept.
+    #[serde(default)]
+    pub guti_nid: Option<String>,
     /// The TAI list assigned in the last Registration Accept (IE value).
     pub tai_list: Option<Vec<u8>>,
     /// The last visited registered TAI (PLMN + TAC, 6 octets).
@@ -400,6 +404,7 @@ mod tests {
         guti.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
         UeStateSnapshot {
             guti: Some(guti),
+            guti_nid: Some("7AB01234567".to_string()),
             tai_list: Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]),
             last_visited_tai: Some([0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]),
             update_status: StoredUpdateStatus::Updated,
@@ -420,6 +425,7 @@ mod tests {
             "update_status":"U1","security":null,"supi":"999700000000001"}"#;
         let snapshot: UeStateSnapshot = serde_json::from_str(json).unwrap();
         assert_eq!(snapshot.usim_invalid_events, 0);
+        assert_eq!(snapshot.guti_nid, None);
         assert!(snapshot.is_empty());
         let counted = UeStateSnapshot {
             usim_invalid_events: 1,

@@ -3199,11 +3199,17 @@ pub struct MintConfig {
     /// selects which subscription serves a given service/DNN.)
     #[serde(default)]
     pub dnn_subscription_map: Vec<DnnSubscription>,
-    /// Disaster-roaming indication (TS 23.761 §4.2 / TS 24.501): when true the
-    /// UE sets the disaster-roaming registration indication in its secondary
-    /// SUPI Registration Request so the AMF can apply MINT handling.
+    /// The secondary subscriptions register for disaster roaming services: their
+    /// initial registration has the 5GS registration type "disaster roaming initial
+    /// registration" (TS 24.501 §5.5.1.2.1).
     #[serde(default)]
     pub disaster_roaming: bool,
+    /// The PLMN with disaster condition that the UE has determined (TS 23.122).
+    /// `None`: not determined, and the UE does not name one. With one, the UE puts
+    /// it in the REGISTRATION REQUEST where TS 24.501 §5.5.1.2.2 asks for it: not
+    /// when it is the home PLMN and the UE sends its SUCI.
+    #[serde(default)]
+    pub disaster_plmn: Option<Plmn>,
 }
 
 /// Maps a DNN to the MINT subscription index that should serve it.
@@ -5522,6 +5528,7 @@ configured_nssai:
                     subscription_index: 1,
                 }],
                 disaster_roaming: true,
+                disaster_plmn: Some(Plmn::new(1, 1, false)),
             }),
             uav_config: Some(UavConfig {
                 is_aerial_ue: true,
@@ -5581,6 +5588,7 @@ configured_nssai:
                 subscription_index: 1,
             }],
             disaster_roaming: true,
+            disaster_plmn: None,
         };
 
         assert_eq!(mint.subscription_for_dnn(Some("enterprise")), 1);
