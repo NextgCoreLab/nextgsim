@@ -4593,8 +4593,8 @@ impl RrcTask {
         self.pending_rna_update = false;
 
         info!(
-            "Sending RRCResumeRequest1: cause={cause}, I-RNTI={:#x}, resumeMAC-I={:#06x}",
-            full_i_rnti, params.resume_mac_i
+            "Sending RRCResumeRequest1: cause={cause}, I-RNTI={:#x}",
+            full_i_rnti
         );
         // §5.3.13.3: "re-establish PDCP entities for SRB1" -- the RRCResume is the
         // first DL PDU of the re-established SRB1, ciphered and integrity protected

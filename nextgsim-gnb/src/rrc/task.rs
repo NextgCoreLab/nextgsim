@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 use crate::tasks::{
     GnbTaskBase, HandoverInitiation, HandoverTrigger, IsacMessage, NgapMessage, NkefMessage,
     RegisteredAmf, RlsMessage, RrcMessage, SheMessage, Task, TaskMessage, UeReleaseRequestCause,
+    CAUSE_NOT_AVAILABLE,
 };
 use nextgsim_common::frame_clock;
 use nextgsim_common::OctetString;
@@ -95,7 +96,8 @@ pub struct PagingSchedule {
 const TAI_OCTETS: usize = 6;
 
 use super::connection::{
-    ReestablishmentRequest, ResumeRequestPresented, RrcConnectionManager, SuspendParams,
+    ReestablishmentRequest, ResumeRejection, ResumeRequestPresented, RrcConnectionManager,
+    SuspendParams,
 };
 use super::handover::{measurement_report_from, GnbHandoverManager, HandoverDecision};
 use super::meas::a3_meas_config_params;
@@ -149,6 +151,31 @@ const ETWS_AND_CMAS_INDICATION: u8 = 0x40;
 /// longest T301 (§7.1.1, ms2000), is ample for that round trip.
 pub const REESTABLISHMENT_BIND_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(2000);
+
+/// The log text for a refused resume. It has no resumeMAC-I: the stored context stays, so the
+/// right value would let a reader of the log resume as that UE (#939).
+fn refused_resume(
+    ue_id: i32,
+    presented: &ResumeRequestPresented,
+    rejection: ResumeRejection,
+) -> String {
+    let identity = match presented.identity {
+        SuspendedIdentity::Short(short) => format!("short I-RNTI {short:#x}"),
+        SuspendedIdentity::Full(full) => format!("I-RNTI {full:#x}"),
+    };
+    format!("RRC Resume of UE[{ue_id}] with {identity} refused: {rejection}")
+}
+
+/// The establishment cause of a UE whose resume with this `ResumeCause` index falls back to
+/// a new connection. The two lists agree but for rna-Update (8), which has no value in NGAP
+/// (TS 38.331 §6.2.2, TS 38.413 §9.3.1.111).
+fn establishment_cause_of_resume(resume_cause: u8) -> i64 {
+    match resume_cause {
+        0..=7 => i64::from(resume_cause),
+        9 | 10 => i64::from(resume_cause) - 1,
+        _ => CAUSE_NOT_AVAILABLE,
+    }
+}
 
 /// The warning for a UE whose capabilities do not agree with the channel it set up its
 /// connection on (TS 38.300 §16.13.3); `None` when they agree.
@@ -851,18 +878,7 @@ impl RrcTask {
             if self.has_connection(ue_id) {
                 info!("UE[{ue_id}] starts a new RRC connection; the old one is released");
                 self.end_lost_connection(ue_id).await;
-                let msg = RlsMessage::UeStartsAnew {
-                    ue_id,
-                    rrc_channel: if redcap {
-                        RrcChannel::UlCcchRedCap
-                    } else {
-                        RrcChannel::UlCcch
-                    },
-                    pdu: data.clone(),
-                };
-                if let Err(e) = self.task_base.rls_tx.send(msg).await {
-                    error!("UE[{ue_id}]: could not ask RLS for a new id: {e}");
-                }
+                self.ask_for_a_new_id(ue_id, redcap, data).await;
                 return;
             }
             if self.ue_manager.delete_ue(ue_id).is_some() {
@@ -886,6 +902,22 @@ impl RrcTask {
         }
     }
 
+    /// Has RLS deliver the UL-CCCH message `data` of `ue_id` again under a new id.
+    async fn ask_for_a_new_id(&self, ue_id: i32, redcap: bool, data: &OctetString) {
+        let msg = RlsMessage::UeStartsAnew {
+            ue_id,
+            rrc_channel: if redcap {
+                RrcChannel::UlCcchRedCap
+            } else {
+                RrcChannel::UlCcch
+            },
+            pdu: data.clone(),
+        };
+        if let Err(e) = self.task_base.rls_tx.send(msg).await {
+            error!("UE[{ue_id}]: could not ask RLS for a new id: {e}");
+        }
+    }
+
     /// Ends the connection of `ue_id`, which the UE has left without a release: RRC and RLS
     /// forget it, and NGAP asks the AMF for the release (TS 23.502 §4.2.6 step 1).
     async fn end_lost_connection(&mut self, ue_id: i32) {
@@ -896,6 +928,16 @@ impl RrcTask {
         let msg = NgapMessage::RadioLinkFailure { ue_id };
         if let Err(e) = self.task_base.ngap_tx.send(msg).await {
             error!("UE[{ue_id}]: could not ask NGAP for the release: {e}");
+        }
+    }
+
+    /// Gives up every UE in RRC_INACTIVE whose periodic RNA update is overdue at `now`:
+    /// NGAP asks the AMF for the release (TS 23.501 §5.3.3.2.5). Run from the RRC task's
+    /// sweep.
+    async fn expire_suspended(&mut self, now: std::time::Instant) {
+        for ue_id in self.ue_manager.take_expired_suspended(now) {
+            info!("UE[{ue_id}] in RRC_INACTIVE has missed its RNA update");
+            self.end_lost_connection(ue_id).await;
         }
     }
 
@@ -1025,7 +1067,7 @@ impl RrcTask {
         // message-level decode of both forms, and the choice between them, stays in
         // `handle_rrc_resume_request`, which already tries the full identity first.
         if decode_rrc_resume_request1(bytes).is_ok() || decode_rrc_resume_request(bytes).is_ok() {
-            self.handle_rrc_resume_request(ue_id, data).await;
+            self.handle_rrc_resume_request(ue_id, data, redcap).await;
             return;
         }
 
@@ -3069,9 +3111,8 @@ impl RrcTask {
                 // An old context on that ue_id goes: §5.3.7.5 has the UE start a new
                 // connection.
                 info!("RRCSetup fallback for UE[{ue_id}] after {rejection:?} (TS 38.331 §5.3.3.1)");
-                // TS 38.413 §9.3.1.111 rrcCause: the UE is re-establishing an existing
-                // connection, so mo-Signalling (3) is the honest cause.
-                self.start_rrc_setup(ue_id, 0, false, 3, redcap, data).await;
+                self.start_rrc_setup(ue_id, 0, false, CAUSE_NOT_AVAILABLE, redcap, data)
+                    .await;
             }
             Err(rejection) => {
                 warn!(
@@ -3222,7 +3263,9 @@ impl RrcTask {
     /// SIB1's `useFullResumeID`, not on the network: `RRCResumeRequest1` carries the
     /// full 40-bit identity and is tried first, because a UL-CCCH1 message decoded as
     /// UL-CCCH would yield a plausible-looking but wrong short identity.
-    async fn handle_rrc_resume_request(&mut self, ue_id: i32, data: &OctetString) {
+    ///
+    /// A UE whose context is not found or not verified gets an RRCSetup (§5.3.3.1).
+    async fn handle_rrc_resume_request(&mut self, ue_id: i32, data: &OctetString, redcap: bool) {
         let bytes = data.data();
         let presented = if let Ok(full) = decode_rrc_resume_request1(bytes) {
             Some(ResumeRequestPresented {
@@ -3266,11 +3309,24 @@ impl RrcTask {
         let meas_config = a3_meas_config_params(&self.task_base.config);
         match self.connection_manager.process_rrc_resume_request(
             &mut self.ue_manager,
-            ue_id,
             presented,
             meas_config,
         ) {
             Ok(result) => {
+                // Before the RRCResume, so that it reaches the UE where it is now (#928)
+                if result.ue_id != ue_id {
+                    info!("UE[{ue_id}] resumes the connection of UE[{}]", result.ue_id);
+                    let msg = RlsMessage::RebindUe {
+                        from: ue_id,
+                        to: result.ue_id,
+                    };
+                    if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                        error!("Failed to rebind UE[{ue_id}]: {e}");
+                    }
+                }
+                if let Some(ctx) = self.ue_manager.try_find_ue_mut(result.ue_id) {
+                    ctx.redcap_indicated = Some(redcap);
+                }
                 // The resumeMAC-I verified with the old key. The RRCResume and all
                 // after it run on the keys of a new KgNB (TS 33.501 §6.8.2.1.3,
                 // #922).
@@ -3279,13 +3335,32 @@ impl RrcTask {
                 self.send_rrc_message(result.ue_id, result.channel, result.rrc_resume_pdu)
                     .await;
             }
+            Err(rejection @ ResumeRejection::CellBarred) => {
+                // The cell is off the air, so it sends nothing, RRCReject included (#336).
+                warn!(
+                    "{}; not answered",
+                    refused_resume(ue_id, &presented, rejection)
+                );
+            }
+            Err(
+                rejection @ (ResumeRejection::MacIMismatch | ResumeRejection::MacIUncomputable(_)),
+            ) if self.ue_manager.is_suspended(ue_id) => {
+                // The context under this id stays for the UE that can prove itself, so
+                // the sender of this request gets another id and its RRCSetup there.
+                warn!(
+                    "{}; that id is of a suspended UE",
+                    refused_resume(ue_id, &presented, rejection)
+                );
+                self.ask_for_a_new_id(ue_id, redcap, data).await;
+            }
             Err(rejection) => {
-                // Nothing is sent. §5.3.13.3 leaves the UE to fall back to `RRCSetup`
-                // on T319 expiry, which is the honest outcome: answering an
-                // unauthenticated resume with anything at all is what this issue is
-                // about, and no `RRCReject` can be sent on a connection that was never
-                // resumed.
-                warn!("RRC Resume for UE[{ue_id}] refused: {rejection}");
+                warn!(
+                    "{}; sending RRCSetup",
+                    refused_resume(ue_id, &presented, rejection)
+                );
+                let cause = establishment_cause_of_resume(presented.cause);
+                self.start_rrc_setup(ue_id, 0, false, cause, redcap, data)
+                    .await;
             }
         }
     }
@@ -3393,8 +3468,14 @@ impl RrcTask {
 
     /// Releases the RRC connection of a UE. With `wait_time` the UE makes no new
     /// attempt for that many seconds (TS 38.331 §5.3.8.3).
+    ///
+    /// The context of a UE in RRC_INACTIVE is dropped too, so a later resume is answered as
+    /// an unknown one. The UE is not paged for an RRCRelease (TS 38.300 §9.2.2.1: "may").
     async fn handle_an_release(&mut self, ue_id: i32, wait_time: Option<u8>) {
         self.forget_connection(ue_id);
+        if !self.ue_manager.discard_suspended_for_ue(ue_id).is_empty() {
+            info!("UE[{ue_id}] is released in RRC_INACTIVE");
+        }
         // A pending re-establishment goes with the connection; the release is
         // sent, not held (#414 review)
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
@@ -4600,6 +4681,7 @@ impl Task for RrcTask {
                     self.expire_security_mode_answers(std::time::Instant::now()).await;
                     self.expire_radio_link_guards(std::time::Instant::now()).await;
                     self.expire_setups(std::time::Instant::now()).await;
+                    self.expire_suspended(std::time::Instant::now()).await;
                     self.handover_manager.check_timeouts(std::time::Instant::now());
                     self.report_connected_ues_to_agent();
                     #[cfg(feature = "demo-d442s-sense-to-connect")]
@@ -10711,5 +10793,255 @@ mod tests {
             .filter(|(_, n)| *n > 0)
             .collect();
         assert_eq!(left, [("suspended contexts", 1)]);
+    }
+    // ========================================================================
+    // RRC_INACTIVE: a refused resume, another RLS id, the end (#927 to #930, #948)
+    // ========================================================================
+
+    /// An RRCResumeRequest1 of the UE of [`secured_context`]. `right`: with its resumeMAC-I.
+    fn resume_request(task: &RrcTask, i_rnti: u64, right: bool) -> OctetString {
+        use nextgsim_rrc::procedures::rrc_reestablishment::SIMULATED_C_RNTI;
+        use nextgsim_rrc::procedures::rrc_resume::{
+            compute_resume_mac_i, encode_rrc_resume_request1, ResumeCauseValue,
+            RrcResumeRequest1Params,
+        };
+        let cell = task.cell_identity();
+        let pci = phys_cell_id_from_nci(cell);
+        let mac = compute_resume_mac_i(&[0xA1; 16], 2, SIMULATED_C_RNTI, pci, cell).unwrap();
+        let request = encode_rrc_resume_request1(&RrcResumeRequest1Params {
+            resume_identity: i_rnti,
+            resume_mac_i: if right { mac } else { !mac },
+            resume_cause: ResumeCauseValue::MoData,
+        });
+        OctetString::from_slice(&request.expect("encode RRCResumeRequest1"))
+    }
+
+    /// A task with UE 1 in RRC_INACTIVE, its I-RNTI, and what goes to NGAP and RLS.
+    async fn task_with_suspended_ue(
+        params: SuspendParams,
+    ) -> (
+        RrcTask,
+        u64,
+        mpsc::Receiver<TaskMessage<NgapMessage>>,
+        mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) {
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        secured_context(&mut task);
+        task.handle_suspend_ue(1, params).await;
+        let i_rnti = task.ue_manager.suspended_i_rntis()[0];
+        while ngap_rx.try_recv().is_ok() {}
+        while rls_rx.try_recv().is_ok() {}
+        (task, i_rnti, ngap_rx, rls_rx)
+    }
+
+    /// #927, TS 38.331 §5.3.3.1: a UE whose context is not found or not verified gets an
+    /// RRCSetup, and the stored context stays. On the id of the suspended UE, the sender
+    /// first gets another id.
+    #[tokio::test]
+    async fn a_refused_resume_gets_an_rrc_setup() {
+        for (known, from) in [(false, 2), (true, 2), (true, 1)] {
+            let (mut task, i_rnti, mut ngap_rx, mut rls_rx) =
+                task_with_suspended_ue(SuspendParams::default()).await;
+            let request = resume_request(&task, i_rnti + u64::from(!known), false);
+            task.handle_uplink_rrc(from, RrcChannel::UlCcch1RedCap, request.clone())
+                .await;
+            if from == 1 {
+                assert_eq!(to_rls(&mut rls_rx), ["1 anew"]);
+                task.handle_uplink_rrc(2, RrcChannel::UlCcchRedCap, request)
+                    .await;
+            }
+            assert_eq!(to_rls(&mut rls_rx), ["DlCcch to 2"]);
+            let ctx = task.ue_manager.try_find_ue(2).expect("a new context");
+            assert_eq!(ctx.redcap_indicated, Some(true));
+            assert_eq!(ctx.establishment_cause, 4, "mo-Data");
+            assert!(asked_to_release(&mut ngap_rx).is_empty());
+
+            let request = resume_request(&task, i_rnti, true);
+            task.handle_uplink_rrc(1, RrcChannel::UlCcch1, request)
+                .await;
+            assert_eq!(to_rls(&mut rls_rx), ["DlDcch to 1"], "UE 1 still resumes");
+        }
+    }
+
+    /// #939: neither the resumeMAC-I that came nor the right one is in the log.
+    #[tokio::test]
+    async fn the_log_of_a_refused_resume_has_no_resume_mac_i() {
+        let (mut task, i_rnti, _ngap_rx, _rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        let request = resume_request(&task, i_rnti, false);
+        let sent = decode_rrc_resume_request1(request.data())
+            .unwrap()
+            .resume_mac_i;
+        let presented = ResumeRequestPresented {
+            identity: SuspendedIdentity::Full(i_rnti),
+            resume_mac_i: sent,
+            cause: 4,
+            resuming_cell_identity: task.cell_identity(),
+        };
+        let rejection = task
+            .connection_manager
+            .process_rrc_resume_request(&mut task.ue_manager, presented, None)
+            .unwrap_err();
+        let text = refused_resume(2, &presented, rejection);
+        assert_eq!(
+            text,
+            format!(
+                "RRC Resume of UE[2] with I-RNTI {i_rnti:#x} refused: \
+                 resumeMAC-I verification failed"
+            )
+        );
+        for mac in [sent, !sent] {
+            assert!(!text.contains(&format!("{mac:04x}")) && !text.contains(&mac.to_string()));
+        }
+    }
+
+    /// A UE that says on its own link that it has another I-RNTI has lost the old context.
+    #[tokio::test]
+    async fn an_unknown_i_rnti_on_the_id_of_a_suspended_ue_ends_its_old_connection() {
+        let (mut task, i_rnti, mut ngap_rx, mut rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        let request = resume_request(&task, i_rnti + 1, true);
+        task.handle_uplink_rrc(1, RrcChannel::UlCcch1, request)
+            .await;
+        assert_eq!(to_rls(&mut rls_rx), ["1 anew"]);
+        assert_eq!(asked_to_release(&mut ngap_rx), [1]);
+        assert_eq!(task.ue_manager.suspended_count(), 0);
+    }
+
+    /// A cell that is off the air answers nothing (#336).
+    #[tokio::test]
+    async fn a_barred_cell_does_not_answer_a_resume() {
+        let (mut task, i_rnti, mut ngap_rx, mut rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        task.handle_radio_power_off();
+        let request = resume_request(&task, i_rnti, true);
+        task.handle_uplink_rrc(1, RrcChannel::UlCcch1, request)
+            .await;
+        assert!(rls_rx.try_recv().is_err());
+        assert!(ngap_rx.try_recv().is_err());
+        assert_eq!(task.ue_manager.suspended_count(), 1);
+    }
+
+    /// #928: RLS hears the UE under a new id. It is bound to the old one before the RRCResume
+    /// goes out, and NGAP gets everything for the UE that it knows.
+    #[tokio::test]
+    async fn a_resume_under_a_new_rls_id_goes_on_with_the_old_one() {
+        use nextgsim_rrc::procedures::rrc_resume::{
+            encode_rrc_resume_complete, RrcResumeCompleteParams,
+        };
+        let (mut task, i_rnti, mut ngap_rx, mut rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        let request = resume_request(&task, i_rnti, true);
+        task.handle_uplink_rrc(5, RrcChannel::UlCcch1, request)
+            .await;
+        let order: Vec<String> = std::iter::from_fn(|| rls_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                TaskMessage::Message(RlsMessage::RebindUe { from, to }) => {
+                    Some(format!("{from} is {to}"))
+                }
+                TaskMessage::Message(RlsMessage::DownlinkRrc { ue_id, .. }) => {
+                    Some(format!("RRC to {ue_id}"))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["5 is 1", "RRC to 1"]);
+        assert!(task.ue_manager.try_find_ue(5).is_none());
+
+        let complete = encode_rrc_resume_complete(&RrcResumeCompleteParams {
+            rrc_transaction_id: 0,
+            dedicated_nas_message: Some(vec![0x7E, 0x00, 0x4C]),
+            selected_plmn_identity: None,
+        })
+        .expect("encode RRCResumeComplete");
+        let keys = task.ue_manager.try_find_ue(1).unwrap().srb_security();
+        let complete = if task.task_base.config.as_security_enabled {
+            keys.unwrap()
+                .protect(0, SRB1_PDCP_BEARER, PDCP_DIRECTION_UPLINK, &complete)
+        } else {
+            complete
+        };
+        task.handle_uplink_rrc(1, RrcChannel::UlDcch, OctetString::from_slice(&complete))
+            .await;
+        let mut told = Vec::new();
+        while let Ok(TaskMessage::Message(msg)) = ngap_rx.try_recv() {
+            match msg {
+                NgapMessage::AsKeyRefreshed { ue_id, .. } => told.push(("keys", ue_id)),
+                NgapMessage::UeInactivity { ue_id, inactive } => {
+                    assert!(!inactive);
+                    told.push(("active", ue_id));
+                }
+                NgapMessage::UplinkNasDelivery { ue_id, .. } => told.push(("NAS", ue_id)),
+                _ => {}
+            }
+        }
+        assert_eq!(told, [("keys", 1), ("active", 1), ("NAS", 1)]);
+    }
+
+    /// #930: a release ends the suspended context, and a resume with it gets an RRCSetup.
+    #[tokio::test]
+    async fn a_release_ends_the_suspended_context() {
+        let (mut task, i_rnti, _ngap_rx, mut rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        task.handle_an_release(2, None).await;
+        assert_eq!(task.ue_manager.suspended_count(), 1, "another UE");
+        task.handle_an_release(1, None).await;
+        assert_eq!(task.ue_manager.suspended_count(), 0);
+        assert!(
+            to_rls(&mut rls_rx).is_empty(),
+            "no RRCRelease without paging"
+        );
+        let request = resume_request(&task, i_rnti, true);
+        task.handle_uplink_rrc(1, RrcChannel::UlCcch1, request)
+            .await;
+        assert_eq!(to_rls(&mut rls_rx), ["DlCcch to 1"]);
+    }
+
+    /// #930, #948, TS 23.501 §5.3.3.2.5: a UE that misses its periodic RNA update is released,
+    /// once. Without t380 the longest t380 counts.
+    #[tokio::test]
+    async fn a_ue_that_misses_its_rna_update_is_released() {
+        for (t380_minutes, guard) in [(Some(5), 5 * 60 + 60), (None, 720 * 60 + 60)] {
+            let (mut task, _, mut ngap_rx, _rls_rx) = task_with_suspended_ue(SuspendParams {
+                t380_minutes,
+                ..SuspendParams::default()
+            })
+            .await;
+            let now = std::time::Instant::now();
+            let guard = Duration::from_secs(guard);
+            task.expire_suspended(now + guard - Duration::from_secs(30))
+                .await;
+            assert_eq!(task.ue_manager.suspended_count(), 1, "too early");
+            assert!(asked_to_release(&mut ngap_rx).is_empty());
+            task.expire_suspended(now + guard).await;
+            assert_eq!(task.ue_manager.suspended_count(), 0);
+            assert_eq!(asked_to_release(&mut ngap_rx), [1]);
+            task.expire_suspended(now + guard * 2).await;
+            assert!(asked_to_release(&mut ngap_rx).is_empty(), "asked again");
+        }
+    }
+
+    /// A UE that has resumed has no such guard.
+    #[tokio::test]
+    async fn a_resume_ends_the_guard_of_the_rna_update() {
+        let (mut task, i_rnti, mut ngap_rx, _rls_rx) =
+            task_with_suspended_ue(SuspendParams::default()).await;
+        let request = resume_request(&task, i_rnti, true);
+        task.handle_uplink_rrc(1, RrcChannel::UlCcch1, request)
+            .await;
+        task.expire_suspended(std::time::Instant::now() + Duration::from_secs(86_400))
+            .await;
+        assert!(asked_to_release(&mut ngap_rx).is_empty());
+        assert_eq!(task.ue_manager.count(), 1);
+    }
+
+    /// TS 38.331 §6.2.2: `ResumeCause` is `EstablishmentCause` with rna-Update in between.
+    #[test]
+    fn the_cause_of_a_resume_becomes_an_establishment_cause() {
+        let causes: Vec<i64> = (0..=11).map(establishment_cause_of_resume).collect();
+        let none = CAUSE_NOT_AVAILABLE;
+        assert_eq!(causes, [0, 1, 2, 3, 4, 5, 6, 7, none, 8, 9, none]);
     }
 }

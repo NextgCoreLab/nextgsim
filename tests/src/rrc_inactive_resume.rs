@@ -375,20 +375,6 @@ async fn await_gnb_broadcast_rrc(
     None
 }
 
-/// Asserts that NO UE-dedicated downlink RRC PDU arrives within `budget`, and
-/// returns the offending PDU if one does.
-///
-/// A positively-bounded absence: the budget is spent in full, and broadcast PDUs are
-/// excluded by construction (they arrive as `BroadcastRrc`, which
-/// `await_gnb_downlink_rrc` skips), so this cannot pass merely because the channel
-/// was busy with system information.
-async fn expect_no_gnb_dedicated_rrc(
-    rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<GnbRlsMessage>>,
-    budget: Duration,
-) -> Option<(RrcChannel, OctetString)> {
-    await_gnb_rrc_matching(rx, budget, |_, _| true).await
-}
-
 /// Waits up to `budget` for an NGAP PDU the gNB sent the AMF that `pick` accepts.
 ///
 /// Needed because the NGAP task runs in its own tokio task: `try_recv` would race
@@ -808,9 +794,8 @@ async fn a_suspended_ue_resumes_on_the_pre_existing_ngap_context() {
     );
 
     // 2. The gNB VERIFIES it and answers `RRCResume` on DL-DCCH. A refused resume
-    //    sends nothing at all (§5.3.13.3 leaves the UE to T319), and a resume read as
-    //    a setup request answers `RRCSetup` on DL-CCCH -- so an `RRCResume` on
-    //    DL-DCCH is positive evidence that the MAC was recomputed and matched.
+    //    and a resume read as a setup request get an `RRCSetup` on DL-CCCH, so an
+    //    `RRCResume` on DL-DCCH is positive evidence that the MAC was recomputed and matched.
     send_uplink_rrc(&ue.gnb_rrc_tx, RrcChannel::UlCcch1, resume_req).await;
     // Matched as a real `RRCResume` DECODE, so an `RRCSetup` -- what the gNB sent when
     // it read the resume as a setup request -- cannot satisfy this.
@@ -820,10 +805,9 @@ async fn a_suspended_ue_resumes_on_the_pre_existing_ngap_context() {
         })
         .await
         .expect(
-            "the gNB must answer a verified resume with a real RRCResume. Silence means \
-             the resumeMAC-I did not verify against the stored context; an RRCSetup \
-             instead means the gNB could not READ the RRCResumeRequest1 and fell through \
-             to its RRCSetupRequest arm",
+            "the gNB must answer a verified resume with a real RRCResume. An RRCSetup \
+             means that the resumeMAC-I did not verify against the stored context, or \
+             that the gNB could not READ the RRCResumeRequest1",
         );
     assert_eq!(
         ch,
@@ -908,14 +892,9 @@ async fn a_suspended_ue_resumes_on_the_pre_existing_ngap_context() {
     }
 }
 
-/// **The negative half of criterion 3.** A resume presenting a WRONG `resumeMAC-I`
-/// is refused: the gNB answers nothing and keeps its stored context.
-///
-/// The positive control is the test above, and the pair is what makes either one
-/// mean something: without this, "the gNB answered an RRCResume" could mean it
-/// answers anything; without that, "the gNB was silent" could mean it is always
-/// silent. This test carries its own positive control too — the genuine request,
-/// replayed after the forgery, still resumes.
+/// **The negative half of criterion 3.** A resume presenting a WRONG `resumeMAC-I` is not
+/// resumed: its sender gets an RRCSetup (TS 38.331 §5.3.3.1, #927), and the gNB keeps the
+/// stored context. The genuine request, sent after the forgery, still resumes.
 ///
 /// The forgery is byte-identical to the real request except for the MAC, and is
 /// built with the UE's own encoder, so the refusal cannot be an artefact of a
@@ -950,27 +929,20 @@ async fn a_resume_with_a_wrong_resume_mac_i_is_rejected() {
     })
     .expect("the forged request encodes");
 
-    send_uplink_rrc(
+    // Another UE, so another RLS id.
+    send_uplink_rrc_as(
+        UE_ID + 1,
         &ue.gnb_rrc_tx,
         RrcChannel::UlCcch1,
         OctetString::from_slice(&forged),
     )
     .await;
-
-    // Nothing is sent: §5.3.13.3 leaves the UE to fall back on T319, and no
-    // RRCReject can ride a connection that was never resumed. The budget is spent in
-    // full, and broadcast PDUs are skipped, so this is a bounded absence rather than
-    // a race won.
-    if let Some((rrc_channel, data)) =
-        expect_no_gnb_dedicated_rrc(&mut ue.gnb_rls_rx, Duration::from_secs(1)).await
-    {
-        panic!(
-            "a forged resumeMAC-I must be refused, but the gNB answered on \
-             {rrc_channel:?} with {} bytes (leading {:#04x})",
-            data.len(),
-            data.data().first().copied().unwrap_or(0)
-        );
-    }
+    let (ch, answer) =
+        await_gnb_rrc_matching(&mut ue.gnb_rls_rx, Duration::from_secs(5), |_, _| true)
+            .await
+            .expect("the gNB answers a resume that it cannot verify");
+    assert_eq!(ch, RrcChannel::DlCcch);
+    assert!(decode_rrc_setup(answer.data()).is_ok(), "an RRCSetup");
 
     // And the context is deliberately KEPT: a failed verification may be a genuine
     // UE on a stale key, so discarding on the first bad MAC would let anyone evict a
@@ -987,6 +959,57 @@ async fn a_resume_with_a_wrong_resume_mac_i_is_rejected() {
              context must not have been evicted by the failed attempt",
         );
     assert_eq!(ch, RrcChannel::DlDcch);
+
+    for handle in ue.handles {
+        handle.abort();
+    }
+}
+
+/// #927, #930: the AMF released the UE while it was in RRC_INACTIVE, so the gNB does not know
+/// its I-RNTI any more. It answers the resume with an RRCSetup, and the NAS message reaches the
+/// AMF in an INITIAL UE MESSAGE, without a T319 expiry. The same holds after a restart of the
+/// gNB.
+#[tokio::test]
+async fn a_resume_after_the_release_becomes_a_new_connection() {
+    let mut ue = register_and_key_a_ue().await;
+    suspend_to_inactive(&mut ue).await;
+    ue.gnb_rrc_tx
+        .send(GnbRrcMessage::AnRelease {
+            ue_id: UE_ID,
+            wait_time: None,
+        })
+        .await
+        .expect("the gNB RRC task accepts AnRelease");
+
+    let nas = service_request_nas();
+    ue.ue_rrc
+        .handle_uplink_nas_delivery(2, OctetString::from_slice(&nas))
+        .await;
+    let (ch, request) = next_ue_uplink_rrc(&mut ue.ue_rls_rx);
+    assert_eq!(ch, RrcChannel::UlCcch1);
+    let new_id = UE_ID + 1;
+    send_uplink_rrc_as(new_id, &ue.gnb_rrc_tx, ch, request).await;
+    let (ch, setup) =
+        await_gnb_rrc_matching(&mut ue.gnb_rls_rx, Duration::from_secs(5), |_, _| true)
+            .await
+            .expect("the gNB answers at once");
+    assert_eq!(ch, RrcChannel::DlCcch);
+
+    ue.ue_rrc.handle_downlink_rrc(CELL_ID, ch, setup).await;
+    // Told of the fallback, the NAS sends its message again (TS 24.501 §5.3.1.2). This test
+    // stands in for it.
+    ue.ue_rrc
+        .handle_uplink_nas_delivery(3, OctetString::from_slice(&nas))
+        .await;
+    let (ch, complete) = next_ue_uplink_rrc(&mut ue.ue_rls_rx);
+    assert_eq!(ch, RrcChannel::UlDcch);
+    send_uplink_rrc_as(new_id, &ue.gnb_rrc_tx, ch, complete).await;
+    let initial = await_sctp_pdu(&mut ue.sctp_rx, Duration::from_secs(5), |bytes| {
+        decode_initial_ue_message(bytes).ok()
+    })
+    .await
+    .expect("an INITIAL UE MESSAGE");
+    assert_eq!(initial.nas_pdu, nas);
 
     for handle in ue.handles {
         handle.abort();
@@ -1109,21 +1132,19 @@ async fn a_fallback_to_idle_leaves_no_stale_i_rnti_context() {
     assert_eq!(ch, RrcChannel::DlCcch, "and that answer is an RRCSetup");
 
     // **The criterion.** The abandoned I-RNTI must no longer resume: the gNB has
-    // discarded the context, so the same request now finds nothing and is answered
-    // with silence (`ResumeRejection::UnknownIRnti`).
+    // discarded the context, so the same request finds nothing
+    // (`ResumeRejection::UnknownIRnti`) and gets an RRCSetup.
     send_uplink_rrc(&ue.gnb_rrc_tx, RrcChannel::UlCcch1, second_resume).await;
-    if let Some((rrc_channel, data)) =
-        expect_no_gnb_dedicated_rrc(&mut ue.gnb_rls_rx, Duration::from_secs(1)).await
-    {
-        panic!(
-            "the gNB must discard the RRC_INACTIVE context (I-RNTI={second_i_rnti:#x}) of \
-             a UE that established a NEW RRC connection (TS 38.300 §9.2.2.2), but it \
-             answered the abandoned I-RNTI on {rrc_channel:?} with {} bytes -- the stale \
-             context is still there, holding K_RRCint for a UE that has moved on \
-             (issue #201, criterion 4)",
-            data.len()
-        );
-    }
+    let (ch, answer) =
+        await_gnb_rrc_matching(&mut ue.gnb_rls_rx, Duration::from_secs(5), |_, _| true)
+            .await
+            .expect("the gNB answers a resume that it does not know");
+    assert_eq!(ch, RrcChannel::DlCcch);
+    assert!(
+        decode_rrc_setup(answer.data()).is_ok(),
+        "the gNB must discard the RRC_INACTIVE context (I-RNTI={second_i_rnti:#x}) of a UE \
+         that established a NEW RRC connection (TS 38.300 §9.2.2.2)"
+    );
 
     for handle in ue.handles {
         handle.abort();

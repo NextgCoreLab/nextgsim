@@ -12,6 +12,7 @@
 //! UE management functions from `src/gnb/rrc/ues.cpp`.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use super::redcap::RedCapProcessor;
 use super::task::{PDCP_DIRECTION_DOWNLINK, SRB1_PDCP_BEARER};
@@ -474,6 +475,20 @@ pub enum SuspendedIdentity {
     Full(u64),
 }
 
+/// How much longer than `t380` the gNB waits for the UE: TS 23.501 §5.3.3.2.5 wants "a
+/// guard timer with a value longer than the RAN Notification Area Update timer value".
+const RNA_UPDATE_GUARD_MARGIN: Duration = Duration::from_secs(60);
+
+/// The longest `t380` (TS 38.331 §6.3.2, `PeriodicRNAU-TimerValue`). It bounds the life of a
+/// suspended context when the UE has no `t380` and so makes no periodic update.
+const LONGEST_T380_MINUTES: u16 = 720;
+
+/// How long after its suspend a UE with this `t380` is given up.
+pub(crate) fn rna_update_guard(t380_minutes: Option<u16>) -> Duration {
+    let minutes = t380_minutes.unwrap_or(LONGEST_T380_MINUTES);
+    Duration::from_secs(u64::from(minutes) * 60) + RNA_UPDATE_GUARD_MARGIN
+}
+
 /// A UE context retained across suspension to RRC_INACTIVE (TS 38.331 §5.3.8.3).
 ///
 /// This is what makes RRC_INACTIVE a *state* rather than a message: before issue #38
@@ -481,9 +496,7 @@ pub enum SuspendedIdentity {
 /// to be resolved against and the resume handler fabricated a fresh context —
 /// accepting, unauthenticated, any UE that asked.
 ///
-/// It deliberately carries no `Instant`: nothing here expires on the gNB's clock.
-/// The UE's `t380` governs when it comes back, and a gNB-side timeout would discard a
-/// context the UE still believes in, turning a resume into a silent setup fallback.
+/// It ends with a resume, with the release of the UE, or at [`Self::expires_at`].
 #[derive(Debug, Clone)]
 pub struct SuspendedUeContext {
     /// The `ue_id` the UE had while connected. Retained for logging and for
@@ -501,8 +514,11 @@ pub struct SuspendedUeContext {
     /// The RAN Notification Area the UE was given, so the gNB can tell whether an
     /// arriving RNAU was one it configured (TS 38.304 §5.5).
     pub ran_notification_area: Option<RanNotificationArea>,
-    /// `t380` in minutes, as signalled. Recorded, not enforced — see the type docs.
+    /// `t380` in minutes, as signalled.
     pub t380_minutes: Option<u16>,
+    /// When the periodic RAN Notification Area Update of the UE is overdue, so that it is
+    /// released (TS 23.501 §5.3.3.2.5).
+    pub expires_at: Instant,
     /// Whether SRB1 was protected (AS security active) when the UE was
     /// suspended: a resume brings that back, on a re-established SRB1 (#285).
     pub srb1_protected: bool,
@@ -658,6 +674,7 @@ impl RrcUeContextManager {
                 security,
                 ran_notification_area,
                 t380_minutes,
+                expires_at: Instant::now() + rna_update_guard(t380_minutes),
                 srb1_protected,
                 drb_mirror,
             },
@@ -697,6 +714,21 @@ impl RrcUeContextManager {
         self.suspended
             .values()
             .any(|ctx| ctx.previous_ue_id == ue_id)
+    }
+
+    /// Drops the suspended contexts that have expired at `now`, and returns the ids their
+    /// UEs had.
+    pub fn take_expired_suspended(&mut self, now: Instant) -> Vec<i32> {
+        let mut expired = Vec::new();
+        self.suspended.retain(|_, ctx| {
+            let keep = now < ctx.expires_at;
+            if !keep {
+                expired.push(ctx.previous_ue_id);
+            }
+            keep
+        });
+        expired.sort_unstable();
+        expired
     }
 
     /// How many UEs are suspended in RRC_INACTIVE.

@@ -43,6 +43,9 @@ pub enum RrcEstablishmentCauseValue {
     MoSms,
     MpsHighPriorityAccess,
     McsHighPriorityAccess,
+    /// The UE fell back to a new connection, or the cause of its resume has no value here
+    /// (TS 38.413 §9.3.1.111)
+    NotAvailable,
 }
 
 impl From<RrcEstablishmentCauseValue> for RRCEstablishmentCause {
@@ -64,6 +67,7 @@ impl From<RrcEstablishmentCauseValue> for RRCEstablishmentCause {
             RrcEstablishmentCauseValue::McsHighPriorityAccess => {
                 RRCEstablishmentCause::MCS_PRIORITY_ACCESS
             }
+            RrcEstablishmentCauseValue::NotAvailable => RRCEstablishmentCause::NOT_AVAILABLE,
         };
         RRCEstablishmentCause(value)
     }
@@ -90,6 +94,7 @@ impl TryFrom<RRCEstablishmentCause> for RrcEstablishmentCauseValue {
             RRCEstablishmentCause::MCS_PRIORITY_ACCESS => {
                 Ok(RrcEstablishmentCauseValue::McsHighPriorityAccess)
             }
+            RRCEstablishmentCause::NOT_AVAILABLE => Ok(RrcEstablishmentCauseValue::NotAvailable),
             _ => Err(InitialUeMessageError::InvalidIeValue(format!(
                 "Unknown RRCEstablishmentCause value: {}",
                 cause.0
@@ -904,6 +909,22 @@ mod tests {
         assert_eq!(
             bytes[bytes.len() - 12..],
             [0, 0, 0x01, 0x07, 0x00, 6, 0x7A, 0xB0, 0x12, 0x34, 0x56, 0x70]
+        );
+    }
+
+    /// TS 38.413 §9.3.1.111: notAvailable is the first value after the extension marker.
+    #[test]
+    fn the_cause_not_available_is_an_extension_value() {
+        let mut params = create_test_params();
+        params.rrc_establishment_cause = RrcEstablishmentCauseValue::NotAvailable;
+        let bytes = encode_initial_ue_message(&params).expect("encode");
+        // IE 90, ignore, one octet: extension bit, then index 0 as a small number
+        let ie = [0x00, 0x5A, 0x40, 0x01, 0x80];
+        assert!(bytes.windows(ie.len()).any(|w| w == ie), "{bytes:02x?}");
+        let decoded = decode_initial_ue_message(&bytes).expect("decode");
+        assert_eq!(
+            decoded.rrc_establishment_cause,
+            RrcEstablishmentCauseValue::NotAvailable
         );
     }
 
