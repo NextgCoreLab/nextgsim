@@ -1,4 +1,4 @@
-//! How the GTP and RLS tasks hand messages on without waiting for the receiver.
+//! How the GTP, RLS and SCTP tasks hand messages on without waiting for the receiver.
 //!
 //! The gNB's tasks talk over bounded queues, and a task that waits in
 //! [`TaskHandle::send`] does not read its own queue. Two tasks that wait for each
@@ -10,7 +10,10 @@
 //! - signalling goes through an `Outbox`: what the receiver has no room for is
 //!   kept, in order, and delivered from the task's own `select!` loop.
 //!
-//! A wait cycle needs every task in it to wait, so none can pass through GTP or RLS.
+//! The SCTP task uses an `Outbox` too, because the NGAP task waits for room in its queue
+//! (nextgsim#902).
+//!
+//! A wait cycle needs every task in it to wait, so none can pass through GTP, RLS or SCTP.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -183,6 +186,12 @@ impl<T: Send + 'static> Outbox<T> {
     /// Nothing waits.
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting.is_empty()
+    }
+
+    /// How many messages wait.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.waiting.len()
     }
 
     /// So much waits that the owner should take in no more work that adds to it.

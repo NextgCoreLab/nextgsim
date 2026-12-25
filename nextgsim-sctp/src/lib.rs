@@ -74,14 +74,9 @@ pub use association::{
     // PR-SCTP support (A6.2)
     ForwardTsnChunk,
     ForwardTsnStreamInfo,
-    // Multi-homing support (A6.1)
-    MultihomeSctpAssociation,
-    MultihomingConfig,
     // Stream management (A5.3)
     NgapStreamCategory,
     PartialReliabilityPolicy,
-    PathManager,
-    PathState,
     PrSctpMessage,
     PrSctpTracker,
     ReceivedMessage,
@@ -90,9 +85,10 @@ pub use association::{
     SctpConfig,
     SctpError,
     SctpEvent,
-    SctpPath,
     StreamAllocationPolicy,
     StreamManager,
+    DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_MAX_ASSOCIATION_RETRANS,
     DEFAULT_MAX_MESSAGE_SIZE,
     DEFAULT_NUM_STREAMS,
     DEFAULT_RECEIVE_BUFFER_SIZE,

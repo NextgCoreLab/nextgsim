@@ -16,12 +16,15 @@
 //! to the NGAP task via `NgapMessage`.
 
 use nextgsim_common::outcome_guard::OutcomeGuard;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::net::SocketAddr;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
+use crate::queues::Outbox;
 use crate::tasks::{GnbTaskBase, NgapMessage, SctpMessage, Task, TaskMessage};
 use nextgsim_common::config::SctpBackendKind;
 use nextgsim_common::peer_addr::PeerAddr;
@@ -139,18 +142,38 @@ pub struct SctpTask {
     reresolving: bool,
     reresolve_tx: mpsc::UnboundedSender<ReresolveOutcome>,
     reresolve_rx: mpsc::UnboundedReceiver<ReresolveOutcome>,
-    /// The SCTP transport parameters each association starts from (RTO
-    /// bounds, Association.Max.Retrans); the backend comes from the gNB
-    /// config. Tests shorten the RTO so a lost peer is noticed in seconds.
-    sctp_template: SctpConfig,
+    /// The SCTP transport parameters of each association.
+    sctp_config: SctpConfig,
+    /// What the NGAP task gets, in this order. This task never waits for it, because the NGAP
+    /// task may be waiting for room in the queue of this one (#902). With a full outbox the
+    /// messages of the AMFs stay in the associations, and SCTP's receiver window slows the AMFs.
+    to_ngap: Outbox<NgapMessage>,
+    /// The connections that may hold messages which were not read yet.
+    unread: BTreeSet<i32>,
 }
 
 impl SctpTask {
     /// Creates a new SCTP task
     pub fn new(task_base: GnbTaskBase) -> Self {
+        // The gNB's settings on top of the transport's defaults. The backend stays userspace so
+        // that all existing deployments are unchanged unless they ask for the kernel.
+        let detection = task_base.config.sctp_failure_detection;
+        let sctp_config = SctpConfig {
+            backend: match task_base.config.sctp_backend {
+                SctpBackendKind::Userspace => SctpBackend::Userspace,
+                SctpBackendKind::Kernel => SctpBackend::Kernel,
+            },
+            heartbeat_interval: Duration::from_millis(detection.heartbeat_interval_ms),
+            rto_initial_ms: detection.rto_initial_ms,
+            rto_min_ms: detection.rto_min_ms,
+            rto_max_ms: detection.rto_max_ms,
+            max_association_retrans: detection.max_retransmissions,
+            ..SctpConfig::default()
+        };
         let (connect_tx, connect_rx) = mpsc::unbounded_channel();
         let (reresolve_tx, reresolve_rx) = mpsc::unbounded_channel();
         Self {
+            to_ngap: Outbox::new("NGAP", &task_base.ngap_tx),
             task_base,
             connections: HashMap::new(),
             targets: HashMap::new(),
@@ -167,7 +190,8 @@ impl SctpTask {
             reresolving: false,
             reresolve_tx,
             reresolve_rx,
-            sctp_template: SctpConfig::default(),
+            sctp_config,
+            unread: BTreeSet::new(),
         }
     }
 
@@ -177,9 +201,10 @@ impl SctpTask {
     ///
     /// Before issue #286 there was no reconnect at all: a gNB whose AMF
     /// restarted stayed disconnected until it was itself restarted.
-    async fn on_link_lost(&mut self, client_id: i32) {
+    fn on_link_lost(&mut self, client_id: i32) {
         self.connections.remove(&client_id);
-        self.route_association_down(client_id).await;
+        self.unread.remove(&client_id);
+        self.route_association_down(client_id);
         if self.targets.contains_key(&client_id) {
             self.reconnect_due
                 .insert(client_id, Instant::now() + self.reconnect_delay);
@@ -237,6 +262,16 @@ impl SctpTask {
         });
     }
 
+    /// When [`Self::maintain_targets`] next has something to do.
+    fn next_maintenance(&self) -> Option<Instant> {
+        let named = |(id, t): (&i32, &AmfTarget)| {
+            t.remote.is_hostname() && self.connections.contains_key(id)
+        };
+        let reresolve = (!self.reresolving && self.targets.iter().any(named))
+            .then(|| self.last_reresolve + self.reresolve_interval);
+        self.reconnect_due.values().copied().chain(reresolve).min()
+    }
+
     /// Act on one round of re-resolution: an association whose AMF now
     /// resolves elsewhere is treated as lost and reconnected (issue #286).
     async fn apply_reresolution(&mut self, results: ReresolveOutcome) {
@@ -266,7 +301,7 @@ impl SctpTask {
                 );
                 // Dropped, not shut down: the old address no longer answers,
                 // and a graceful SHUTDOWN would wait for it to time out.
-                self.on_link_lost(client_id).await;
+                self.on_link_lost(client_id);
                 // Reconnect now: the new address is already known.
                 self.reconnect_due.insert(client_id, Instant::now());
             }
@@ -325,7 +360,7 @@ impl SctpTask {
         // the loop.
         if let Some(mut old) = self.connections.remove(&client_id) {
             info!("AMF {client_id}: closing the association the new request replaces");
-            self.route_association_down(client_id).await;
+            self.route_association_down(client_id);
             tokio::spawn(async move {
                 let _ = old.close().await;
             });
@@ -348,7 +383,6 @@ impl SctpTask {
         };
         let local_address = target.local_address;
         let local_port = target.local_port;
-        let remote_port = target.remote.port();
 
         let local_addr: SocketAddr = match format!("{local_address}:{local_port}").parse() {
             Ok(addr) => addr,
@@ -361,54 +395,21 @@ impl SctpTask {
             }
         };
 
-        // Resolve secondary addresses from the gNB config using client_id as
-        // an index into amf_configs.  An out-of-range client_id means no
-        // secondary addresses are registered (safe default).
-        let secondary_addresses: Vec<SocketAddr> = self
+        // The client ids of the configured AMFs are their places in `amf_configs`; an AMF the
+        // NGAP task adds later has a higher one. The configuration check has refused what does
+        // not parse.
+        let secondary_addresses = self
             .task_base
             .config
             .amf_configs
             .get(client_id as usize)
-            .map(|amf_cfg| {
-                amf_cfg
-                    .secondary_addresses
-                    .iter()
-                    .filter_map(|s| {
-                        // Secondary address strings may or may not include a
-                        // port; if there is no colon we append the same port
-                        // as the primary address.
-                        let with_port = if s.contains(':') {
-                            s.clone()
-                        } else {
-                            format!("{s}:{remote_port}")
-                        };
-                        match with_port.parse::<SocketAddr>() {
-                            Ok(a) => Some(a),
-                            Err(e) => {
-                                warn!("Ignoring unparseable secondary AMF address {:?}: {}", s, e);
-                                None
-                            }
-                        }
-                    })
-                    .collect()
+            .map(|amf| amf.secondary_socket_addrs(local_addr.ip()))
+            .transpose()
+            .unwrap_or_else(|e| {
+                warn!("AMF {client_id}: {e}; only its first address is used");
+                None
             })
             .unwrap_or_default();
-
-        if !secondary_addresses.is_empty() {
-            info!(
-                "SCTP multi-homing enabled for AMF {} with {} secondary address(es)",
-                client_id,
-                secondary_addresses.len()
-            );
-        }
-
-        // Map the gNB-level SCTP backend knob (`sctp_backend` in the YAML) onto
-        // the transport-level selector. Defaults to userspace so all existing
-        // deployments are unchanged.
-        let backend = match self.task_base.config.sctp_backend {
-            SctpBackendKind::Userspace => SctpBackend::Userspace,
-            SctpBackendKind::Kernel => SctpBackend::Kernel,
-        };
 
         self.next_attempt += 1;
         let attempt = self.next_attempt;
@@ -425,7 +426,7 @@ impl SctpTask {
             },
         );
         let connect_timeout = self.connect_timeout;
-        let sctp_template = self.sctp_template.clone();
+        let sctp_config = self.sctp_config.clone();
         let remote = target.remote;
         tokio::spawn(async move {
             let work = async {
@@ -440,10 +441,7 @@ impl SctpTask {
                     local_address: local_addr,
                     remote_address: remote_addr,
                     secondary_addresses,
-                    sctp_config: SctpConfig {
-                        backend,
-                        ..sctp_template
-                    },
+                    sctp_config,
                 };
                 let mut connection = AmfConnection::new(client_id, conn_config.clone());
                 match connection.connect(&conn_config).await {
@@ -490,6 +488,8 @@ impl SctpTask {
         match result {
             Ok((connection, event)) => {
                 self.connections.insert(client_id, connection);
+                // The AMF's first message may have come with the end of the handshake.
+                self.unread.insert(client_id);
                 if let AmfConnectionEvent::AssociationUp {
                     client_id,
                     association_id,
@@ -497,8 +497,7 @@ impl SctpTask {
                     out_streams,
                 } = event
                 {
-                    self.route_association_up(client_id, association_id, in_streams, out_streams)
-                        .await;
+                    self.route_association_up(client_id, association_id, in_streams, out_streams);
                 }
             }
             Err(e) => {
@@ -507,7 +506,7 @@ impl SctpTask {
                     client_id, e, self.reconnect_delay
                 );
                 // Notify NGAP task of connection failure, and retry.
-                self.on_link_lost(client_id).await;
+                self.on_link_lost(client_id);
             }
         }
     }
@@ -515,15 +514,21 @@ impl SctpTask {
     /// Handles a connection close request
     async fn handle_connection_close(&mut self, client_id: i32) {
         info!("SCTP connection close request (client_id: {})", client_id);
-        // An attempt still in flight is now stale.
+        // An attempt still in flight is now stale, and the target is not wanted any more.
         self.connecting.remove(&client_id);
+        self.targets.remove(&client_id);
+        self.reconnect_due.remove(&client_id);
+        self.unread.remove(&client_id);
 
         if let Some(mut connection) = self.connections.remove(&client_id) {
-            if let Err(e) = connection.close().await {
-                warn!("Error closing connection {}: {}", client_id, e);
-            }
+            // Off the loop: the SHUTDOWN waits for the peer (#311).
+            tokio::spawn(async move {
+                if let Err(e) = connection.close().await {
+                    warn!("Error closing connection {}: {}", client_id, e);
+                }
+            });
             // Notify NGAP task
-            self.route_association_down(client_id).await;
+            self.route_association_down(client_id);
         } else {
             warn!("Connection not found for client_id: {}", client_id);
         }
@@ -543,8 +548,7 @@ impl SctpTask {
         );
 
         // Route to NGAP task
-        self.route_association_up(client_id, association_id, in_streams, out_streams)
-            .await;
+        self.route_association_up(client_id, association_id, in_streams, out_streams);
     }
 
     /// Handles an association shutdown event (internal)
@@ -555,7 +559,7 @@ impl SctpTask {
         self.connections.remove(&client_id);
 
         // Route to NGAP task
-        self.route_association_down(client_id).await;
+        self.route_association_down(client_id);
     }
 
     /// Handles a received message from AMF
@@ -568,7 +572,7 @@ impl SctpTask {
         );
 
         // Route the NGAP PDU to the NGAP task
-        self.route_ngap_pdu(client_id, stream, buffer).await;
+        self.route_ngap_pdu(client_id, stream, buffer);
     }
 
     /// Handles a send message request
@@ -587,7 +591,7 @@ impl SctpTask {
                     client_id, e
                 );
                 // Connection may be broken, notify NGAP task and reconnect
-                self.on_link_lost(client_id).await;
+                self.on_link_lost(client_id);
             }
         } else {
             warn!("Connection not found for client_id: {}", client_id);
@@ -600,80 +604,99 @@ impl SctpTask {
     }
 
     /// Routes an association up event to the NGAP task
-    async fn route_association_up(
-        &self,
+    fn route_association_up(
+        &mut self,
         client_id: i32,
         association_id: i32,
         in_streams: u16,
         out_streams: u16,
     ) {
-        let msg = NgapMessage::SctpAssociationUp {
+        self.to_ngap.send(NgapMessage::SctpAssociationUp {
             client_id,
             association_id,
             in_streams,
             out_streams,
-        };
-
-        if let Err(e) = self.task_base.ngap_tx.send(msg).await {
-            error!("Failed to send association up to NGAP task: {}", e);
-        }
+        });
     }
 
     /// Routes an association down event to the NGAP task
-    async fn route_association_down(&self, client_id: i32) {
-        let msg = NgapMessage::SctpAssociationDown { client_id };
-
-        if let Err(e) = self.task_base.ngap_tx.send(msg).await {
-            error!("Failed to send association down to NGAP task: {}", e);
-        }
+    fn route_association_down(&mut self, client_id: i32) {
+        self.to_ngap
+            .send(NgapMessage::SctpAssociationDown { client_id });
     }
 
     /// Routes a received NGAP PDU to the NGAP task
-    async fn route_ngap_pdu(&self, client_id: i32, stream: u16, pdu: OctetString) {
-        let msg = NgapMessage::ReceiveNgapPdu {
+    fn route_ngap_pdu(&mut self, client_id: i32, stream: u16, pdu: OctetString) {
+        self.to_ngap.send(NgapMessage::ReceiveNgapPdu {
             client_id,
             stream,
             pdu,
-        };
+        });
+    }
 
-        if let Err(e) = self.task_base.ngap_tx.send(msg).await {
-            error!("Failed to route NGAP PDU to NGAP task: {}", e);
+    /// Wait until one of the connections has something to do.
+    async fn any_ready(connections: &HashMap<i32, AmfConnection>) {
+        let mut waits: Vec<_> = connections.values().map(|c| Box::pin(c.ready())).collect();
+        std::future::poll_fn(|cx| {
+            if waits
+                .iter_mut()
+                .any(|wait| wait.as_mut().poll(cx).is_ready())
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    /// Take in what has arrived on every connection and run the SCTP timers.
+    async fn service_connections(&mut self) {
+        let mut failed = Vec::new();
+        for (client_id, connection) in &mut self.connections {
+            if let Err(e) = connection.service().await {
+                error!("Error polling connection {client_id}: {e}");
+                failed.push(*client_id);
+            }
+            self.unread.insert(*client_id);
+        }
+        for client_id in failed {
+            self.on_link_lost(client_id);
         }
     }
 
-    /// Polls all connections for incoming messages
-    async fn poll_connections(&mut self) {
-        let client_ids: Vec<i32> = self.connections.keys().copied().collect();
-
-        for client_id in client_ids {
-            if let Some(connection) = self.connections.get_mut(&client_id) {
-                match connection.try_recv().await {
-                    Ok(Some(event)) => {
-                        match event {
-                            AmfConnectionEvent::MessageReceived {
-                                client_id,
-                                stream,
-                                data,
-                            } => {
-                                self.route_ngap_pdu(client_id, stream, data).await;
-                            }
-                            AmfConnectionEvent::AssociationDown { client_id } => {
-                                self.on_link_lost(client_id).await;
-                            }
-                            AmfConnectionEvent::AssociationUp { .. } => {
-                                // Already handled during connect
-                            }
-                            AmfConnectionEvent::UnhandledNotification { client_id } => {
-                                self.handle_unhandled_notification(client_id);
-                            }
-                        }
+    /// Read the messages that have arrived, one of each connection in turn, while there is room
+    /// in [`Self::to_ngap`].
+    fn read_messages(&mut self) {
+        while !self.unread.is_empty() {
+            for client_id in self.unread.clone() {
+                if self.to_ngap.is_full() {
+                    return;
+                }
+                let event = match self.connections.get_mut(&client_id) {
+                    Some(connection) => connection.next_event(),
+                    None => Ok(None),
+                };
+                match event {
+                    Ok(Some(AmfConnectionEvent::MessageReceived {
+                        client_id,
+                        stream,
+                        data,
+                    })) => self.route_ngap_pdu(client_id, stream, data),
+                    Ok(Some(AmfConnectionEvent::AssociationDown { client_id })) => {
+                        self.on_link_lost(client_id);
                     }
+                    Ok(Some(AmfConnectionEvent::UnhandledNotification { client_id })) => {
+                        self.handle_unhandled_notification(client_id);
+                    }
+                    // Already handled during connect
+                    Ok(Some(AmfConnectionEvent::AssociationUp { .. })) => {}
                     Ok(None) => {
-                        // No message available
+                        self.unread.remove(&client_id);
                     }
                     Err(e) => {
-                        error!("Error polling connection {}: {}", client_id, e);
-                        self.on_link_lost(client_id).await;
+                        error!("Error reading connection {}: {}", client_id, e);
+                        self.on_link_lost(client_id);
                     }
                 }
             }
@@ -689,7 +712,8 @@ impl Task for SctpTask {
         info!("SCTP task started");
 
         loop {
-            // Use select to handle both incoming messages and connection polling
+            self.read_messages();
+            let maintenance = self.next_maintenance();
             tokio::select! {
                 // Handle incoming task messages
                 msg = rx.recv() => {
@@ -774,9 +798,20 @@ impl Task for SctpTask {
                     self.apply_reresolution(results).await;
                 }
 
-                // Poll connections periodically
-                _ = tokio::time::sleep(tokio::time::Duration::from_millis(10)) => {
-                    self.poll_connections().await;
+                // A connection has something to read, or an SCTP timer ran out (#894).
+                () = Self::any_ready(&self.connections) => {
+                    self.service_connections().await;
+                }
+
+                // The NGAP task has room.
+                () = self.to_ngap.deliver_next() => {}
+
+                () = async {
+                    match maintenance {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     self.maintain_targets().await;
                 }
             }
@@ -803,6 +838,7 @@ impl Task for SctpTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queues::OUTBOX_LIMIT;
     use crate::tasks::{GnbTaskBase, DEFAULT_CHANNEL_CAPACITY};
     use nextgsim_common::config::GnbConfig;
     use nextgsim_common::Plmn;
@@ -848,11 +884,11 @@ mod tests {
         let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
             GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
 
-        let task = SctpTask::new(task_base.clone());
+        let mut task = SctpTask::new(task_base.clone());
 
         // Simulate routing an NGAP PDU
         let pdu = OctetString::from_slice(&[0x00, 0x15, 0x00, 0x2f]);
-        task.route_ngap_pdu(1, 0, pdu.clone()).await;
+        task.route_ngap_pdu(1, 0, pdu.clone());
 
         // Verify NGAP task received the message
         match ngap_rx.recv().await {
@@ -875,10 +911,10 @@ mod tests {
         let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
             GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
 
-        let task = SctpTask::new(task_base.clone());
+        let mut task = SctpTask::new(task_base.clone());
 
         // Simulate association up
-        task.route_association_up(1, 100, 2, 2).await;
+        task.route_association_up(1, 100, 2, 2);
 
         // Verify NGAP task received the message
         match ngap_rx.recv().await {
@@ -1007,7 +1043,7 @@ mod tests {
             GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
         let mut task = SctpTask::new(task_base);
         task.reconnect_delay = Duration::from_millis(100);
-        task.sctp_template = SctpConfig {
+        task.sctp_config = SctpConfig {
             rto_initial_ms: 300,
             rto_min_ms: 300,
             rto_max_ms: 400,
@@ -1420,8 +1456,8 @@ mod tests {
         .await;
         assert!(task.connecting.contains_key(&4), "the attempt is in flight");
         // Closed before the attempt reports.
-        task.targets.remove(&4);
         task.handle_connection_close(4).await;
+        assert!(task.targets.is_empty(), "and not wanted any more");
         let outcome = tokio::time::timeout(Duration::from_secs(10), task.connect_rx.recv())
             .await
             .expect("the attempt reports")
@@ -1431,7 +1467,313 @@ mod tests {
             task.connections.is_empty(),
             "no association for a closed target"
         );
-        assert!(ngap_rx.try_recv().is_err(), "nothing reported to NGAP");
+        assert!(task.to_ngap.is_empty(), "nothing reported to NGAP");
+        assert!(ngap_rx.try_recv().is_err());
+    }
+
+    /// An AMF stand-in that sends each payload it is given on stream 0 of its association, and
+    /// counts the messages it receives.
+    async fn amf_that_sends() -> (
+        SocketAddr,
+        mpsc::UnboundedSender<Vec<u8>>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let mut server =
+            nextgsim_sctp::SctpServer::bind("127.0.0.1:0".parse().unwrap(), Default::default())
+                .await
+                .expect("bind AMF stand-in");
+        let addr = server.local_addr();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        server.set_event_sender(ev_tx);
+        let (tx, mut payloads) = mpsc::unbounded_channel::<Vec<u8>>();
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = received.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let _ = server.recv(Duration::from_millis(1)).await;
+                while let Ok(event) = ev_rx.try_recv() {
+                    if matches!(event, nextgsim_sctp::ServerEvent::DataReceived { .. }) {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                if server.num_associations() > 0 {
+                    while let Ok(payload) = payloads.try_recv() {
+                        server.send(1, 0, &payload).await.expect("send");
+                    }
+                }
+            }
+        });
+        (addr, tx, received, task)
+    }
+
+    fn connect_to(client_id: i32, amf: SocketAddr) -> SctpMessage {
+        SctpMessage::ConnectionRequest {
+            client_id,
+            local_address: "127.0.0.1".into(),
+            local_port: 0,
+            remote_address: amf.ip().to_string(),
+            remote_port: amf.port(),
+            ppid: nextgsim_sctp::NGAP_PPID,
+        }
+    }
+
+    fn uplink(client_id: i32) -> SctpMessage {
+        SctpMessage::SendMessage {
+            client_id,
+            stream: 0,
+            buffer: OctetString::from_slice(&[0x00, 0x0f]),
+        }
+    }
+
+    /// The next NGAP PDU on `ngap_rx`.
+    async fn next_pdu(ngap_rx: &mut mpsc::Receiver<TaskMessage<NgapMessage>>) -> Vec<u8> {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), ngap_rx.recv())
+                .await
+                .expect("a message within 10 s")
+                .expect("the SCTP task runs");
+            match message {
+                TaskMessage::Message(NgapMessage::ReceiveNgapPdu { pdu, .. }) => {
+                    return pdu.data().to_vec()
+                }
+                other => assert!(
+                    !matches!(
+                        other,
+                        TaskMessage::Message(NgapMessage::SctpAssociationDown { .. })
+                    ),
+                    "the association is lost"
+                ),
+            }
+        }
+    }
+
+    /// #894: a message of the AMF is delivered at once while the gNB has a message to send every
+    /// 2 ms. Reading waited for 10 ms without a message to send, so it never came.
+    #[tokio::test]
+    async fn the_amf_is_heard_while_the_gnb_keeps_sending() {
+        let (amf, to_gnb, _, _amf_task) = amf_that_sends().await;
+        let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = SctpTask::new(base.clone());
+        let runner = tokio::spawn(async move { task.run(sctp_rx).await });
+        base.sctp_tx.send(connect_to(0, amf)).await.unwrap();
+        next_association_event(&mut ngap_rx).await;
+        let to_sctp = base.sctp_tx.clone();
+        let sender = tokio::spawn(async move {
+            loop {
+                to_sctp.send(uplink(0)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let mut waits = Vec::new();
+        for n in 0..20u8 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let sent = Instant::now();
+            to_gnb.send(vec![n]).unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(2), next_pdu(&mut ngap_rx))
+                .await
+                .expect("the AMF's message arrives while the gNB sends");
+            assert_eq!(got, [n]);
+            waits.push(sent.elapsed());
+        }
+        waits.sort();
+        // Half of them, so that a busy test machine does not count.
+        assert!(waits[10] < Duration::from_millis(20), "{waits:?}");
+        sender.abort();
+        runner.abort();
+    }
+
+    /// #894: 1000 messages of the AMF took 10 s, one for each turn of a 10 ms timer.
+    #[tokio::test]
+    async fn a_thousand_messages_of_the_amf_do_not_take_seconds() {
+        let (amf, to_gnb, _, _amf_task) = amf_that_sends().await;
+        let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = SctpTask::new(base.clone());
+        let runner = tokio::spawn(async move { task.run(sctp_rx).await });
+        base.sctp_tx.send(connect_to(0, amf)).await.unwrap();
+        next_association_event(&mut ngap_rx).await;
+
+        let started = Instant::now();
+        for n in 0..1000u32 {
+            to_gnb.send(n.to_be_bytes().to_vec()).unwrap();
+        }
+        for n in 0..1000u32 {
+            let got = tokio::time::timeout(Duration::from_secs(5), next_pdu(&mut ngap_rx))
+                .await
+                .expect("the next message");
+            assert_eq!(got, n.to_be_bytes(), "in order, none lost");
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        runner.abort();
+    }
+
+    /// #902: the NGAP task sends without reading its own queue, both queues have one place, and
+    /// the AMF sends too. Neither task may wait for the other: the SCTP task used to wait for
+    /// room at the NGAP task, which waited for room at the SCTP task, for good.
+    #[tokio::test]
+    async fn full_queues_between_ngap_and_sctp_do_not_block_each_other() {
+        let (amf, to_gnb, received, _amf_task) = amf_that_sends().await;
+        let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, sctp_rx) =
+            GnbTaskBase::new(test_config(), 1);
+        let mut task = SctpTask::new(base.clone());
+        let runner = tokio::spawn(async move { task.run(sctp_rx).await });
+        base.sctp_tx.send(connect_to(0, amf)).await.unwrap();
+        next_association_event(&mut ngap_rx).await;
+
+        // More than the queue, the messages that wait in the task and the receiver window hold.
+        for n in 0..300u32 {
+            to_gnb
+                .send([&n.to_be_bytes()[..], &[0; 1000]].concat())
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..100 {
+                base.sctp_tx.send(uplink(0)).await.unwrap();
+            }
+            while received.load(std::sync::atomic::Ordering::SeqCst) < 100 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the AMF gets what NGAP sends while NGAP reads nothing");
+        for n in 0..300u32 {
+            let got = tokio::time::timeout(Duration::from_secs(10), next_pdu(&mut ngap_rx))
+                .await
+                .expect("the next message");
+            assert_eq!(got[..4], n.to_be_bytes(), "in order, none lost");
+        }
+        runner.abort();
+    }
+
+    /// While the NGAP task takes nothing, a bounded number of messages waits in the SCTP task,
+    /// and the others are not lost.
+    #[tokio::test]
+    async fn a_bounded_number_of_messages_waits_for_ngap() {
+        let (amf, to_gnb, _, _amf_task) = amf_that_sends().await;
+        let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 1);
+        let mut task = SctpTask::new(base);
+        task.handle_connection_request(
+            0,
+            "127.0.0.1".into(),
+            0,
+            amf.ip().to_string(),
+            amf.port(),
+            nextgsim_sctp::NGAP_PPID,
+        )
+        .await;
+        let outcome = task.connect_rx.recv().await.expect("connected");
+        task.on_connect_outcome(outcome).await;
+        let sent = u16::try_from(OUTBOX_LIMIT).unwrap() + 10;
+        for n in 0..sent {
+            to_gnb.send(n.to_be_bytes().to_vec()).unwrap();
+        }
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until {
+            task.service_connections().await;
+            task.read_messages();
+            assert!(task.to_ngap.len() <= OUTBOX_LIMIT);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(task.to_ngap.len(), OUTBOX_LIMIT);
+
+        // The report of the association has the one place in the queue.
+        assert!(matches!(
+            next_association_event(&mut ngap_rx).await,
+            NgapMessage::SctpAssociationUp { .. }
+        ));
+        for n in 0..sent {
+            tokio::time::timeout(Duration::from_secs(10), task.to_ngap.deliver_next())
+                .await
+                .expect("the next message");
+            task.read_messages();
+            assert_eq!(next_pdu(&mut ngap_rx).await, n.to_be_bytes());
+        }
+    }
+
+    /// #914: an AMF that falls silent while the gNB has nothing to send is lost, after the time
+    /// of `sctp_failure_detection`. No message was ever sent, so nothing was repeated, and the
+    /// association stayed up for good.
+    #[tokio::test]
+    async fn an_idle_gnb_notices_a_silent_amf() {
+        let (amf, amf_task) = amf_stand_in("127.0.0.1:0".parse().unwrap()).await;
+        let config = GnbConfig {
+            sctp_failure_detection: nextgsim_common::config::SctpFailureDetection {
+                heartbeat_interval_ms: 50,
+                rto_initial_ms: 100,
+                rto_min_ms: 50,
+                rto_max_ms: 100,
+                max_retransmissions: 2,
+            },
+            ..test_config()
+        };
+        let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, sctp_rx) =
+            GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
+        let mut task = SctpTask::new(base.clone());
+        let runner = tokio::spawn(async move { task.run(sctp_rx).await });
+        base.sctp_tx.send(connect_to(0, amf)).await.unwrap();
+        assert!(matches!(
+            next_association_event(&mut ngap_rx).await,
+            NgapMessage::SctpAssociationUp { .. }
+        ));
+        // The AMF answers for ten times as long as the loss takes, and NGAP sees none of it.
+        let quiet = tokio::time::timeout(Duration::from_secs(5), ngap_rx.recv()).await;
+        assert!(quiet.is_err(), "{quiet:?}");
+
+        amf_task.abort();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), next_association_event(&mut ngap_rx))
+                .await
+                .expect("lost within 3 s"),
+            NgapMessage::SctpAssociationDown { client_id: 0 }
+        ));
+        runner.abort();
+    }
+
+    /// #311: closing the association with an AMF that is gone waits 5 s for its answer. That
+    /// does not delay the messages of another association.
+    #[tokio::test]
+    async fn closing_a_silent_association_does_not_delay_another() {
+        let (silent, silent_task) = amf_stand_in("127.0.0.1:0".parse().unwrap()).await;
+        let (amf, _to_gnb, received, _amf_task) = amf_that_sends().await;
+        let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = SctpTask::new(base.clone());
+        let runner = tokio::spawn(async move { task.run(sctp_rx).await });
+        for (client_id, addr) in [(1, silent), (2, amf)] {
+            base.sctp_tx
+                .send(connect_to(client_id, addr))
+                .await
+                .unwrap();
+            next_association_event(&mut ngap_rx).await;
+        }
+        silent_task.abort();
+        let _ = silent_task.await;
+
+        let started = Instant::now();
+        base.sctp_tx
+            .send(SctpMessage::ConnectionClose { client_id: 1 })
+            .await
+            .unwrap();
+        base.sctp_tx.send(uplink(2)).await.unwrap();
+        assert!(matches!(
+            next_association_event(&mut ngap_rx).await,
+            NgapMessage::SctpAssociationDown { client_id: 1 }
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while received.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the other AMF gets its message");
+        assert!(started.elapsed() < Duration::from_secs(2), "at once");
+        runner.abort();
     }
 
     #[tokio::test]
@@ -1440,10 +1782,10 @@ mod tests {
         let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
             GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
 
-        let task = SctpTask::new(task_base.clone());
+        let mut task = SctpTask::new(task_base.clone());
 
         // Simulate association down
-        task.route_association_down(1).await;
+        task.route_association_down(1);
 
         // Verify NGAP task received the message
         match ngap_rx.recv().await {

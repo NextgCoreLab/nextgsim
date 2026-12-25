@@ -99,13 +99,14 @@ si_broadcast_period_ms: 80
 | `amf_configs` | list | Yes | - | At least one AMF (validated) |
 | `amf_configs[].address` | string | Yes | - | IP address **or hostname** (for example a Kubernetes Service name). A hostname is resolved on connect and on every reconnect, so an AMF that restarts at a new address is found again |
 | `amf_configs[].port` | u16 | Yes | - | SCTP port, normally 38412 |
-| `amf_configs[].secondary_addresses` | list of string | No | `[]` | Extra AMF addresses for SCTP multi-homing |
+| `amf_configs[].secondary_addresses` | list of string | No | `[]` | Further IP addresses of an AMF that has several (SCTP multi-homing, TS 38.412 §7): of the IP version of `ngap_ip`, with the port of the AMF. They need `sctp_backend: kernel`; the gNB does not start with them and `userspace`. The kernel names them all when it connects and moves the association to another one when a path fails, so the UEs stay |
 | `link_ip` | IP | Yes | - | Local address of the RLS (radio) UDP socket, port 4997 |
 | `ngap_ip` | IP | Yes | - | Local address for N2 |
 | `gtp_ip` | IP | Yes | - | Local address for N3 GTP-U (port 2152) |
 | `gtp_advertise_ip` | IP | No | none | GTP-U address advertised to the core instead of `gtp_ip` (NAT). It may be of the other IP version than `gtp_ip` (a translator in front of the gNB); `0.0.0.0` and `::` are refused |
 | `ignore_stream_ids` | bool | Yes | - | Ignore SCTP stream-id mismatches |
 | `sctp_backend` | `userspace` \| `kernel` | No | `userspace` | `userspace` is the in-process `sctp-proto` over UDP, which only nextgcore's matching backend speaks. `kernel` is real SCTP (IP protocol 132) via libsctp; it needs a Linux build with `--features kernel-sctp` and fails loudly at run time otherwise. Use it for a real AMF |
+| `sctp_failure_detection` | object | No | see right | When the `userspace` transport gives up an AMF that does not answer (RFC 9260 §8.1, §8.3). It repeats its data, and with nothing to send it sends a HEARTBEAT; with more than `max_retransmissions` (5) of them in a row without an answer the association is lost, the UEs are released and the gNB connects again. `heartbeat_interval_ms` (5000) is added to the retransmission time-out, which starts at `rto_initial_ms` (3000) and stays between `rto_min_ms` (1000) and `rto_max_ms` (5000). With these values a silent AMF is found in about 60 s when idle (at most 82 s) and in 22 s to 28 s with data outstanding. The `kernel` transport uses the host's `net.sctp` settings |
 | `test_faults` | bool | No | `false` | Allow the test-fault `nr-cli` commands (`up-setup-fail`). Leave off outside tests: with it on, the CLI can make the gNB fail sessions it could set up |
 | `upf_addr` | string | No | none | UPF GTP-U address (IP or hostname). Unset puts the GTP task in loopback mode (it echoes user data back to the UE) |
 | `upf_port` | u16 | No | 2152 | UPF GTP-U port |

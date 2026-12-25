@@ -24,17 +24,45 @@ pub struct AmfConfig {
     pub address: String,
     /// SCTP port of the AMF (typically 38412)
     pub port: u16,
-    /// Secondary AMF addresses for SCTP multi-homing (e.g. `["192.168.1.2"]`).
-    ///
-    /// When non-empty the gNB uses a `MultihomeSctpAssociation` so that the
-    /// transport can fail over to an alternate path without dropping the NGAP
-    /// session.  Addresses are plain IP strings; the same port as the primary
-    /// address is used.
+    /// The further IP addresses of an AMF that has several (SCTP multi-homing, TS 38.412 §7),
+    /// such as `["192.168.1.2"]`. The kernel transport names them all when it connects, and the
+    /// kernel moves the association to another one when a path fails: NGAP and the UEs do not
+    /// notice. The userspace transport has one path, so a gNB that uses it does not start with
+    /// this set. See [`AmfConfig::secondary_socket_addrs`].
     #[serde(default)]
     pub secondary_addresses: Vec<String>,
 }
 
 impl AmfConfig {
+    /// [`Self::secondary_addresses`] with their port, or why one cannot be used. SCTP has one
+    /// port for all addresses of an endpoint (RFC 9260 §1.3), so another one than [`Self::port`]
+    /// is refused, as is the other IP version than that of `local`, the gNB's N2 address.
+    pub fn secondary_socket_addrs(&self, local: IpAddr) -> Result<Vec<SocketAddr>, String> {
+        self.secondary_addresses
+            .iter()
+            .map(|text| {
+                let address = match text.parse::<IpAddr>() {
+                    Ok(ip) => SocketAddr::new(ip, self.port),
+                    Err(_) => text
+                        .parse::<SocketAddr>()
+                        .map_err(|_| format!("secondary address {text:?} is not an IP address"))?,
+                };
+                if address.port() != self.port {
+                    return Err(format!(
+                        "secondary address {text:?} has another port than the AMF ({})",
+                        self.port
+                    ));
+                }
+                if address.is_ipv4() != local.is_ipv4() {
+                    return Err(format!(
+                        "secondary address {text:?} is not of the IP version of ngap_ip {local}"
+                    ));
+                }
+                Ok(address)
+            })
+            .collect()
+    }
+
     /// Creates a new AMF configuration.
     ///
     /// # Arguments
@@ -766,6 +794,9 @@ pub struct GnbConfig {
     ///   feature; otherwise the connection fails loud at runtime.
     #[serde(default)]
     pub sctp_backend: SctpBackendKind,
+    /// When the userspace transport gives up an AMF that does not answer.
+    #[serde(default)]
+    pub sctp_failure_detection: SctpFailureDetection,
     /// Allow the test-fault CLI commands (nextgsim#609), such as
     /// `up-setup-fail <psi>`. Default `false`: a gNB refuses them unless its
     /// configuration opts in, so a production gNB cannot be told to fail
@@ -787,6 +818,79 @@ pub enum SctpBackendKind {
     Userspace,
     /// Kernel SCTP (IP proto 132) via lksctp/libsctp (Linux + `kernel-sctp`).
     Kernel,
+}
+
+/// When the userspace SCTP transport gives up an AMF that does not answer (RFC 9260 §8.1, §8.3):
+/// it repeats its data, and with nothing to send it sends a HEARTBEAT; after more than
+/// [`Self::max_retransmissions`] of them in a row without an answer the association is lost, the
+/// UEs are released and the gNB connects again.
+///
+/// The defaults are those of the core. They find a silent AMF in about 60 s when idle (at most
+/// 82 s) and in 22 s to 28 s with data outstanding. The kernel transport uses the host's
+/// `net.sctp` settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SctpFailureDetection {
+    /// HB.interval: the wait before a HEARTBEAT, added to the retransmission time-out.
+    pub heartbeat_interval_ms: u64,
+    /// RTO.Initial: the retransmission time-out before the first round trip is measured.
+    pub rto_initial_ms: u64,
+    /// RTO.Min.
+    pub rto_min_ms: u64,
+    /// RTO.Max: the bound of the doubling.
+    pub rto_max_ms: u64,
+    /// Association.Max.Retrans.
+    pub max_retransmissions: u32,
+}
+
+impl Default for SctpFailureDetection {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval_ms: 5_000,
+            rto_initial_ms: 3_000,
+            rto_min_ms: 1_000,
+            rto_max_ms: 5_000,
+            max_retransmissions: 5,
+        }
+    }
+}
+
+impl SctpFailureDetection {
+    /// An hour: more than any useful value, and far from an overflow of the timers.
+    const LONGEST_MS: u64 = 3_600_000;
+
+    /// Why these values cannot work, if they cannot.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("heartbeat_interval_ms", self.heartbeat_interval_ms),
+            ("rto_initial_ms", self.rto_initial_ms),
+            ("rto_min_ms", self.rto_min_ms),
+            ("rto_max_ms", self.rto_max_ms),
+        ] {
+            if !(1..=Self::LONGEST_MS).contains(&value) {
+                return Err(format!(
+                    "{name} is {value}, not between 1 and {}",
+                    Self::LONGEST_MS
+                ));
+            }
+        }
+        if self.max_retransmissions == 0 {
+            return Err("max_retransmissions must be at least 1".to_string());
+        }
+        if self.rto_max_ms < self.rto_min_ms {
+            return Err(format!(
+                "rto_max_ms ({}) is below rto_min_ms ({})",
+                self.rto_max_ms, self.rto_min_ms
+            ));
+        }
+        if !(self.rto_min_ms..=self.rto_max_ms).contains(&self.rto_initial_ms) {
+            return Err(format!(
+                "rto_initial_ms ({}) is not between rto_min_ms ({}) and rto_max_ms ({})",
+                self.rto_initial_ms, self.rto_min_ms, self.rto_max_ms
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `b1-ThresholdEUTRA` default for the UE's default B1 measId, in dBm.
@@ -1031,6 +1135,7 @@ impl Default for GnbConfig {
             federated_learning_enabled: false,
             quic_enabled: false,
             sctp_backend: SctpBackendKind::Userspace,
+            sctp_failure_detection: SctpFailureDetection::default(),
             test_faults: false,
         }
     }

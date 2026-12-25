@@ -187,6 +187,49 @@ extern "C" {
         sinfo: *mut libc::sctp_sndrcvinfo,
         msg_flags: *mut c_int,
     ) -> c_int;
+
+    /// `sctp_connectx` — connect to a peer that has the `addrcnt` addresses in `addrs`, packed
+    /// one after the other (RFC 6458 §9.9). `id` may be NULL.
+    fn sctp_connectx(sd: c_int, addrs: *mut sockaddr, addrcnt: c_int, id: *mut i32) -> c_int;
+}
+
+/// Start the association with a peer that has all of `remotes`. The kernel sends the INIT to the
+/// first, goes on to the others when it is not answered, and moves an established association to
+/// another one when a path fails (RFC 9260 §6.4).
+fn start_connect(socket: &Socket, remotes: &[SocketAddr]) -> io::Result<()> {
+    if let [remote] = remotes {
+        return socket.connect(&SockAddr::from(*remote));
+    }
+    // Words, because the C side reads them as `struct sockaddr`.
+    let mut packed: Vec<u32> = Vec::new();
+    for remote in remotes {
+        let address = SockAddr::from(*remote);
+        // SAFETY: `address` holds `len()` initialised bytes at `as_ptr()` and outlives the slice.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(address.as_ptr().cast::<u8>(), address.len() as usize)
+        };
+        // sockaddr_in has 16 bytes and sockaddr_in6 has 28.
+        packed.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|word| u32::from_ne_bytes([word[0], word[1], word[2], word[3]])),
+        );
+    }
+    let count = c_int::try_from(remotes.len()).map_err(io::Error::other)?;
+    // SAFETY: `socket` is an open SCTP socket; `packed` holds `count` socket addresses back to
+    // back and lives through the call, which only reads it; a NULL id is allowed.
+    let rc = unsafe {
+        sctp_connectx(
+            socket.as_raw_fd(),
+            packed.as_mut_ptr().cast::<sockaddr>(),
+            count,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// What one `sctp_recvmsg` produced (see `recv_step`).
@@ -375,9 +418,21 @@ impl KernelSctpAssociation {
         config: &SctpConfig,
         expected_ppid: u32,
     ) -> Result<Self> {
+        Self::connect_multihomed(local, remote, &[], config, expected_ppid).await
+    }
+
+    /// [`Self::connect`] to a peer that has more addresses than `remote` (TS 38.412 §7). All are
+    /// of the IP version and have the port of `remote`; the kernel refuses others.
+    pub async fn connect_multihomed(
+        local: SocketAddr,
+        remote: SocketAddr,
+        secondary: &[SocketAddr],
+        config: &SctpConfig,
+        expected_ppid: u32,
+    ) -> Result<Self> {
         info!(
-            "Connecting to kernel SCTP endpoint at {} (proto 132)",
-            remote
+            "Connecting to kernel SCTP endpoint at {} (proto 132), further addresses: {:?}",
+            remote, secondary
         );
 
         // 1. Create the SCTP socket. Protocol::from(132) == IPPROTO_SCTP.
@@ -471,8 +526,13 @@ impl KernelSctpAssociation {
         let async_fd = AsyncFd::new(fd)
             .map_err(|e| SctpError::ConnectionFailed(format!("AsyncFd::new: {e}")))?;
 
-        let remote_sa = SockAddr::from(remote);
-        match socket.connect(&remote_sa) {
+        let mut remotes = vec![remote];
+        for address in secondary {
+            if !remotes.contains(address) {
+                remotes.push(*address);
+            }
+        }
+        match start_connect(&socket, &remotes) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {
                 let handshake = async {
@@ -634,23 +694,27 @@ impl KernelSctpAssociation {
         }
     }
 
-    /// Non-blocking receive: attempt a single `sctp_recvmsg` and return at once.
-    ///
-    /// The gNB's SCTP task drives every backend through one 10 ms poll loop
-    /// (`poll_connections` → `try_recv`) rather than awaiting [`recv`](Self::recv)
-    /// directly. The kernel socket is non-blocking, so this performs exactly one
-    /// `sctp_recvmsg`:
+    /// Wait until the socket may have something for [`Self::try_recv`], or the association has
+    /// ended. Call `try_recv` until it returns `Ok(None)` before waiting again: the wait is for
+    /// what arrives after that.
+    pub async fn ready(&self) {
+        if !self.established {
+            return;
+        }
+        if let Ok(mut guard) = self.async_fd.readable().await {
+            guard.clear_ready();
+        }
+    }
+
+    /// Non-blocking receive:
     /// * a data PDU → `Ok(Some(..))`;
     /// * nothing pending (`EWOULDBLOCK`) → `Ok(None)`;
-    /// * an SCTP notification → drained, `Ok(None)` (a terminal SHUTDOWN /
-    ///   COMM_LOST flips `established`, so the next poll reports closure);
-    /// * orderly peer shutdown (`recvmsg` returns 0) or an already-closed
-    ///   association → `Err(AssociationClosed)`, which the poll loop turns into
-    ///   an association-down teardown.
+    /// * an SCTP notification or a part of a message → taken in, and the next one is read;
+    /// * the association has ended (SHUTDOWN, COMM_LOST, or `recvmsg` returns 0) →
+    ///   `Err(AssociationClosed)`.
     ///
-    /// Unlike [`recv`](Self::recv) this never awaits readiness — the periodic
-    /// poll supplies the cadence. PPID handling is identical (network byte order
-    /// on the wire, converted with `u32::from_be`).
+    /// PPID handling is that of [`recv`](Self::recv) (network byte order on the wire, converted
+    /// with `u32::from_be`).
     pub fn try_recv(&mut self) -> Result<Option<ReceivedMessage>> {
         if !self.established {
             return Err(SctpError::AssociationClosed);
@@ -950,6 +1014,82 @@ mod tests {
             n >= 40,
             "the runtime kept running during the connect: {n} ticks"
         );
+    }
+
+    /// #895, TS 38.412 §7: an association attempt names every address of the peer, so the kernel
+    /// can use the second when the first does not answer. The addresses are from TEST-NET-1 and
+    /// TEST-NET-2 (RFC 5737): nothing answers there. Skips, saying so, on a host without kernel
+    /// SCTP, its proc files or a route.
+    #[tokio::test]
+    async fn a_connection_attempt_names_every_address_of_the_peer() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let Ok(socket) = Socket::new(
+            Domain::IPV4,
+            Type::STREAM,
+            Some(Protocol::from(libc::IPPROTO_SCTP)),
+        ) else {
+            eprintln!("skipping: no kernel SCTP on this host");
+            return;
+        };
+        socket.set_nonblocking(true).expect("non-blocking");
+        let remotes = [
+            "192.0.2.71:38412".parse().expect("addr"),
+            "198.51.100.71:38412".parse().expect("addr"),
+        ];
+        match super::start_connect(&socket, &remotes) {
+            Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ENETUNREACH) => {
+                eprintln!("skipping: no route ({e})");
+                return;
+            }
+            other => panic!("expected an attempt in progress, got {other:?}"),
+        }
+        let Ok(associations) = std::fs::read_to_string("/proc/net/sctp/assocs") else {
+            eprintln!("skipping: no /proc/net/sctp/assocs");
+            return;
+        };
+        let attempt = associations
+            .lines()
+            .find(|line| line.contains("192.0.2.71"))
+            .expect("the attempt is listed");
+        assert!(attempt.contains("198.51.100.71"), "{attempt}");
+    }
+
+    /// What `ready` announces is read by `try_recv`, and with nothing left `ready` waits. Skips,
+    /// saying so, on a host without kernel SCTP.
+    #[tokio::test]
+    async fn ready_announces_each_burst_once() {
+        let Some((addr, server)) = kernel_server(|conn| {
+            for _ in 0..2 {
+                for _ in 0..3 {
+                    server_send(&conn, b"ngap", NGAP_PPID);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }) else {
+            return;
+        };
+        let mut client = super::KernelSctpAssociation::connect(
+            "127.0.0.1:0".parse().expect("addr"),
+            addr,
+            &SctpConfig::default(),
+            NGAP_PPID,
+        )
+        .await
+        .expect("connect");
+        let mut received = 0;
+        while received < 6 {
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.ready())
+                .await
+                .expect("the next message is announced");
+            while client.try_recv().expect("open").is_some() {
+                received += 1;
+            }
+        }
+        let quiet =
+            tokio::time::timeout(std::time::Duration::from_millis(100), client.ready()).await;
+        assert!(quiet.is_err(), "nothing is left to announce");
+        server.join().expect("server thread");
     }
 
     /// Real kernel SCTP over loopback: a listener sends one S1AP (18) and one
