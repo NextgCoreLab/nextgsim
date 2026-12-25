@@ -32,7 +32,7 @@ use nextgsim_common::OctetString;
 use super::amf_context::{AmfIdentity, AmfState, NgapAmfContext};
 use super::amf_selection::{AmfChoice, AmfSelector, NewUe};
 use super::location_reporting::LocationReportDue;
-use super::ue_context::{AsSecurityContext, NgapPduSession, NgapUeContext};
+use super::ue_context::{AsSecurityContext, NgapPduSession, NgapUeContext, OpenModification};
 use super::up_security::{self, DrbSecurityDecision, UpSecurityRefusal};
 use crate::mbs_ngap::{GnbMbsSession, MbsJoinRefusal, NgapMbsManager};
 use crate::rrc::meas::a3_meas_config_params;
@@ -321,6 +321,8 @@ pub struct NgapTask {
     guard_timers: GuardTimers,
     /// The PDU session requests per UE that wait for the end of a Handover Cancel.
     held_session_requests: HashMap<i32, Vec<HeldSessionRequest>>,
+    /// The number of the last change of key that RRC was asked for
+    last_key_change: u32,
     /// RACS: UE radio capability sets learned by UE Radio Capability ID
     /// (TS 23.501 §5.4.4.1a). Bounded LRU; see `super::racs`.
     racs_cache: super::racs::RacsCache,
@@ -559,6 +561,7 @@ impl NgapTask {
             positioning_srs: super::positioning::PositioningSrsTable::default(),
             guard_timers: GuardTimers::new(),
             held_session_requests: HashMap::new(),
+            last_key_change: 0,
             racs_cache: super::racs::RacsCache::default(),
             racs_pending: HashMap::new(),
             capability_checks: HashMap::new(),
@@ -1969,19 +1972,16 @@ impl NgapTask {
     ///
     /// Applies any updated UE Security Capabilities and replaced UE-AMBR to the
     /// stored UE context, and — when a new Security Key IE is present — re-derives
-    /// the AS keys (TS 33.501 §6.9.2) by reusing [`Self::activate_as_security`].
+    /// the AS keys.
     /// Replies with a UE CONTEXT MODIFICATION RESPONSE on success, or a UE CONTEXT
     /// MODIFICATION FAILURE — never an Error Indication — on error. Context state
     /// is mutated only after every failure precondition has passed, so a failed
     /// procedure leaves the UE context unchanged (TS 38.413 §8.3.4).
     ///
-    /// Simulator simplification: the AS re-key is signalled to the UE by reusing
-    /// [`Self::activate_as_security`]'s RRC Security Mode Command (TS 38.331
-    /// §5.3.4), rather than the spec-conformant key-change-on-the-fly carrier — an
-    /// RRCReconfiguration with `masterKeyUpdate` (TS 38.331 §5.3.5.3). This mirrors
-    /// how Initial Context Setup treats the Security Key IE as the KgNB and is
-    /// deliberate: `masterKeyUpdate` is modelled on neither the gNB RRC builder nor
-    /// the UE. The four AS keys are still correctly re-derived from the new KgNB.
+    /// A new Security Key for a UE with AS security goes to RRC, which changes the key
+    /// with the UE in an intra-cell handover (TS 33.501 §6.9.4.4, #994). Without
+    /// `as_security_enabled` nothing on the air is protected, and the key is taken as
+    /// at the Initial Context Setup.
     async fn handle_ue_context_modification_request(
         &mut self,
         amf_id: i32,
@@ -2025,12 +2025,34 @@ impl NgapTask {
             warn!(
                 "UE Context Modification for UE {ue_id} carried a Security Key but no UE Security Capabilities are available; replying with UE CONTEXT MODIFICATION FAILURE"
             );
-            self.send_ue_context_modification_failure(
-                amf_id,
-                stream,
-                ucm_req.amf_ue_ngap_id,
-                ucm_req.ran_ue_ngap_id,
-                UeContextModificationFailureCause::Protocol(ProtocolCause::SemanticError),
+            self.answer_ue_context_modification(
+                ue_id,
+                (amf_id, stream),
+                &ucm_req,
+                Err(UeContextModificationFailureCause::Protocol(
+                    ProtocolCause::SemanticError,
+                )),
+            )
+            .await;
+            return;
+        }
+
+        let keyed = self.task_base.config.as_security_enabled
+            && self
+                .ue_contexts
+                .get(&ue_id)
+                .is_some_and(|c| c.as_security.is_some());
+        // The keys of a handover come from the KgNB of before, at the target too
+        // (TS 33.501 §6.9.2.3.3). The AMF gives the next gNB a key of its own.
+        if keyed && ucm_req.security_key.is_some() && self.n2_handover_runs(ue_id) {
+            warn!("UE[{ue_id}]: a new K_gNB during its N2 handover is refused");
+            self.answer_ue_context_modification(
+                ue_id,
+                (amf_id, stream),
+                &ucm_req,
+                Err(UeContextModificationFailureCause::RadioNetwork(
+                    RadioNetworkCause::InteractionWithOtherProcedure,
+                )),
             )
             .await;
             return;
@@ -2071,42 +2093,126 @@ impl NgapTask {
 
         // AS re-keying (TS 33.501 §6.9.2): re-derive the AS key set from the new
         // KgNB. `rekey_caps` is guaranteed present here by the precondition above.
-        if let (Some(new_kgnb), Some(caps)) = (ucm_req.security_key, rekey_caps.as_ref()) {
+        let mut change = None;
+        if let (true, Some(kgnb)) = (keyed, ucm_req.security_key) {
+            self.last_key_change = self.last_key_change.wrapping_add(1);
+            change = Some(self.last_key_change);
+            self.to_rrc.send(RrcMessage::ChangeKgnb {
+                ue_id,
+                change: self.last_key_change,
+                kgnb,
+            });
+        } else if let (Some(new_kgnb), Some(caps)) = (ucm_req.security_key, rekey_caps.as_ref()) {
             self.activate_as_security(ue_id, new_kgnb, caps).await;
             info!("AS re-keying completed for UE {ue_id} via UE Context Modification");
         }
+        self.answer_ue_context_modification(ue_id, (amf_id, stream), &ucm_req, Ok(change))
+            .await;
+    }
 
-        // Success: UE CONTEXT MODIFICATION RESPONSE.
-        match encode_ue_context_modification_response(
-            ucm_req.amf_ue_ngap_id,
-            ucm_req.ran_ue_ngap_id,
-        ) {
-            Ok(bytes) => {
-                self.send_ngap_ue_associated(amf_id, stream, bytes).await;
-                info!(
-                    "UE Context Modification Response sent for RAN-UE-NGAP-ID {}",
-                    ucm_req.ran_ue_ngap_id
-                );
+    /// Whether an N2 handover of `ue_id` from this gNB is prepared or executed.
+    fn n2_handover_runs(&self, ue_id: i32) -> bool {
+        [
+            GuardTimer::HandoverPreparation { ue_id },
+            GuardTimer::HandoverOverall { ue_id },
+        ]
+        .into_iter()
+        .any(|timer| self.guard_timers.is_pending(timer))
+    }
+
+    /// Answers a UE CONTEXT MODIFICATION REQUEST after the ones before it: with a
+    /// RESPONSE, when the change of key in `outcome` has ended if there is one, or with
+    /// a FAILURE.
+    async fn answer_ue_context_modification(
+        &mut self,
+        ue_id: i32,
+        (amf_id, stream): (i32, u16),
+        request: &UeContextModificationRequestData,
+        outcome: Result<Option<u32>, UeContextModificationFailureCause>,
+    ) {
+        let ids = (request.amf_ue_ngap_id, request.ran_ue_ngap_id);
+        let refused = outcome.is_err();
+        let (waits_for, cause) = match outcome {
+            Ok(change) => (
+                change,
+                UeContextModificationFailureCause::RadioNetwork(
+                    RadioNetworkCause::FailureInRadioInterfaceProcedure,
+                ),
+            ),
+            Err(cause) => (None, cause),
+        };
+        let response = encode_ue_context_modification_response(ids.0, ids.1);
+        let failure = encode_ue_context_modification_failure(ids.0, ids.1, &cause);
+        let (response, failure) = match (response, failure) {
+            (Ok(response), Ok(failure)) => (response, failure),
+            (Err(e), _) | (_, Err(e)) => {
+                error!("Failed to encode the answer to a UE Context Modification: {e}");
+                return;
             }
-            Err(e) => error!("Failed to encode UE Context Modification Response: {e}"),
+        };
+        // Now, as it can be sent when another message is handled
+        let [response, failure] = self.with_pending_diagnostics_in([response, failure]);
+        if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
+            ctx.open_modifications.push_back(OpenModification {
+                amf_id,
+                stream,
+                waits_for,
+                refused,
+                response,
+                failure,
+            });
+        }
+        self.send_due_modification_answers(ue_id).await;
+    }
+
+    /// Sends the answers to UE CONTEXT MODIFICATION REQUESTs that wait for nothing.
+    async fn send_due_modification_answers(&mut self, ue_id: i32) {
+        while let Some(due) = self.ue_contexts.get_mut(&ue_id).and_then(|ctx| {
+            let open = &mut ctx.open_modifications;
+            if open.front()?.waits_for.is_some() {
+                return None;
+            }
+            open.pop_front()
+        }) {
+            let (what, pdu) = if due.refused {
+                ("Failure", due.failure)
+            } else {
+                ("Response", due.response)
+            };
+            if self
+                .send_ngap_ue_associated(due.amf_id, due.stream, pdu)
+                .await
+            {
+                info!("UE Context Modification {what} sent for UE[{ue_id}]");
+            }
         }
     }
 
-    /// Encode + send a UE-associated UE CONTEXT MODIFICATION FAILURE.
-    async fn send_ue_context_modification_failure(
-        &self,
-        amf_id: i32,
-        stream: u16,
-        amf_ue_ngap_id: u64,
-        ran_ue_ngap_id: u32,
-        cause: UeContextModificationFailureCause,
+    /// The change of key of a UE has ended: the UE and this gNB are on `kgnb`, or on the
+    /// key of before.
+    pub(crate) async fn handle_key_change_ended(
+        &mut self,
+        ue_id: i32,
+        change: Option<u32>,
+        kgnb: Option<[u8; 32]>,
     ) {
-        match encode_ue_context_modification_failure(amf_ue_ngap_id, ran_ue_ngap_id, &cause) {
-            Ok(bytes) => {
-                let _ = self.send_ngap_ue_associated(amf_id, stream, bytes).await;
-            }
-            Err(e) => error!("Failed to encode UE Context Modification Failure: {e}"),
+        if let Some(kgnb) = kgnb {
+            self.rekey_as_context(ue_id, kgnb, true).await;
         }
+        // By way of NGAP, so that RLS has the new keys of the DRBs before
+        let msg = crate::tasks::RlsMessage::UeKeyChange { ue_id, runs: false };
+        if let Err(e) = self.task_base.rls_tx.send(msg).await {
+            error!("RLS not told that the key change of UE[{ue_id}] has ended: {e}");
+        }
+        if let (Some(change), Some(ctx)) = (change, self.ue_contexts.get_mut(&ue_id)) {
+            for open in &mut ctx.open_modifications {
+                if open.waits_for == Some(change) {
+                    open.waits_for = None;
+                    open.refused = kgnb.is_none();
+                }
+            }
+        }
+        self.send_due_modification_answers(ue_id).await;
     }
 
     /// amfg-01: set up a single PDU session and return its per-session result.
@@ -2597,6 +2703,7 @@ impl NgapTask {
         psi: u8,
         drb_ids: &[u8],
         decision: DrbSecurityDecision,
+        reestablish: bool,
     ) {
         #[cfg(feature = "up-security")]
         for &drb_id in drb_ids {
@@ -2652,6 +2759,7 @@ impl NgapTask {
                 // The DRB that `bearer` above was derived from (issue #44)
                 drb_id: i32::from(drb_id),
                 security,
+                reestablish,
             };
             if let Err(e) = self.task_base.rls_tx.send(msg).await {
                 error!("Failed to install DRB security on the RLS task: {e}");
@@ -2691,7 +2799,7 @@ impl NgapTask {
             .iter()
             .map(|s| s.drb_id)
             .collect();
-        self.install_drb_security(ue_id, psi, &drb_ids, decision)
+        self.install_drb_security(ue_id, psi, &drb_ids, decision, false)
             .await;
         self.establish_drb(ue_id, psi, accepted_flows, integrity, nas_pdu)
             .await
@@ -3389,7 +3497,7 @@ impl NgapTask {
             // learns of it.
             if !new_drbs.is_empty() {
                 let drb_ids: Vec<u8> = new_drbs.iter().map(|s| s.drb_id).collect();
-                self.install_drb_security(ue_id, psi, &drb_ids, existing.up_security)
+                self.install_drb_security(ue_id, psi, &drb_ids, existing.up_security, false)
                     .await;
             }
             let nas_rode = if updates.is_empty() && new_drbs.is_empty() {
@@ -6524,7 +6632,7 @@ impl NgapTask {
             },
         );
         let drb_ids: Vec<u8> = specs.iter().map(|s| s.drb_id).collect();
-        self.install_drb_security(ue_id, psi, &drb_ids, decision)
+        self.install_drb_security(ue_id, psi, &drb_ids, decision, false)
             .await;
         // The RLS task learns the bearers' session now, before the command that
         // states them can reach the UE (#683).
@@ -7002,7 +7110,10 @@ impl NgapTask {
     /// review): the AS context takes the new KgNB*, the algorithms stay, and the
     /// DRBs that survive run on the new K_UPenc / K_UPint (TS 33.501 §6.11, #325),
     /// or every PDU on them fails at the UE, which re-keys its side.
-    pub(crate) async fn handle_as_key_refreshed(&mut self, ue_id: i32, kgnb: [u8; 32]) {
+    ///
+    /// `reestablish_drbs`: it was a reconfiguration with sync, in which the UE
+    /// re-establishes its DRBs.
+    async fn rekey_as_context(&mut self, ue_id: i32, kgnb: [u8; 32], reestablish_drbs: bool) {
         if let Some(ctx) = self.ue_contexts.values_mut().find(|c| c.ue_id == ue_id) {
             if let Some(old) = ctx.as_security.as_ref() {
                 ctx.as_security = Some(AsSecurityContext::from_kgnb(
@@ -7010,7 +7121,7 @@ impl NgapTask {
                     old.ciphering_alg_id,
                     old.integrity_alg_id,
                 ));
-                info!("UE[{ue_id}]: AS context re-keyed after RRC re-establishment");
+                info!("UE[{ue_id}]: AS context re-keyed by RRC");
             }
         }
         let sessions: Vec<(u8, Vec<u8>, DrbSecurityDecision)> = self
@@ -7025,8 +7136,14 @@ impl NgapTask {
             })
             .unwrap_or_default();
         for (psi, drb_ids, decision) in sessions {
-            self.install_drb_security(ue_id, psi, &drb_ids, decision)
+            self.install_drb_security(ue_id, psi, &drb_ids, decision, reestablish_drbs)
                 .await;
+        }
+        if reestablish_drbs && !cfg!(feature = "up-security") {
+            let msg = crate::tasks::RlsMessage::ReestablishUeDrbs { ue_id };
+            if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                error!("UE[{ue_id}]: could not re-establish its DRBs: {e}");
+            }
         }
     }
 
@@ -7123,6 +7240,11 @@ impl NgapTask {
             warn!("Cannot initiate handover for unknown UE[{ue_id}]");
             return false;
         };
+        // The AMF keys the handover from the KgNB of before until it has the answer
+        if ctx.open_modifications.iter().any(|m| m.waits_for.is_some()) {
+            warn!("UE[{ue_id}]: its key is being changed; no handover before that has ended");
+            return false;
+        }
         let Some(amf_ue_ngap_id) = ctx.amf_ue_ngap_id.map(|id| id as u64) else {
             warn!("UE[{ue_id}] has no AMF UE NGAP ID, cannot hand over");
             return false;
@@ -7670,6 +7792,7 @@ impl NgapTask {
                             session.pdu_session_id,
                             &drb_ids,
                             decision,
+                            false,
                         )
                         .await;
                     }
@@ -7882,6 +8005,18 @@ impl NgapTask {
             }
             None => data,
         }
+    }
+
+    /// [`Self::with_pending_diagnostics`] for PDUs of which one will be sent.
+    fn with_pending_diagnostics_in<const N: usize>(&self, pdus: [Vec<u8>; N]) -> [Vec<u8>; N] {
+        let pending = self.pending_notify_lock().take();
+        let Some(p) = pending else {
+            return pdus;
+        };
+        pdus.map(|pdu| {
+            super::unknown_ies::with_criticality_diagnostics(&pdu, p.procedure_code, &p.diagnostics)
+                .unwrap_or(pdu)
+        })
     }
 
     /// Sends an NGAP PDU for non-UE-associated signaling (stream 0)
@@ -8889,7 +9024,14 @@ impl Task for NgapTask {
                         self.handle_radio_link_failure(ue_id).await;
                     }
                     NgapMessage::AsKeyRefreshed { ue_id, kgnb } => {
-                        self.handle_as_key_refreshed(ue_id, kgnb).await;
+                        self.rekey_as_context(ue_id, kgnb, false).await;
+                    }
+                    NgapMessage::KeyChangeEnded {
+                        ue_id,
+                        change,
+                        kgnb,
+                    } => {
+                        self.handle_key_change_ended(ue_id, change, kgnb).await;
                     }
                     NgapMessage::WarningBroadcast {
                         amf_id,
@@ -10585,6 +10727,14 @@ pub(crate) mod tests {
         task.handle_ngap_pdu(1, 2, OctetString::from_slice(&inbound))
             .await;
 
+        // The answer waits for the UE (#994), and so do the keys.
+        assert!(sctp_rx.try_recv().is_err(), "no answer yet");
+        let now = task.find_ue_context(10).unwrap().as_security.clone();
+        assert_eq!(now.unwrap().kgnb, old.kgnb);
+        let change = Some(task.last_key_change);
+        task.handle_key_change_ended(10, change, Some([0x33; 32]))
+            .await;
+
         // (1) The reply is a UE CONTEXT MODIFICATION RESPONSE, not an Error
         // Indication, and it echoes the request's AMF/RAN IDs.
         match sctp_rx.try_recv() {
@@ -10602,15 +10752,141 @@ pub(crate) mod tests {
             other => panic!("expected an outbound SCTP SendMessage, got {other:?}"),
         }
 
-        // (2) The AS keys were refreshed from the new KgNB.
-        let new = task
-            .find_ue_context(10)
-            .unwrap()
-            .as_security
-            .clone()
-            .unwrap();
-        assert_eq!(new.kgnb, [0x22u8; 32]);
-        assert_ne!(new.k_rrc_enc, old.k_rrc_enc, "AS keys must be re-derived");
+        // (2) The keys are of the KgNB* that the UE has.
+        let now = task.find_ue_context(10).unwrap().as_security.clone();
+        assert_eq!(now.unwrap().kgnb, [0x33; 32]);
+    }
+
+    /// #994, TS 33.501 §6.9.4.4: a new K_gNB for a UE with AS security goes to RRC, and
+    /// no second SecurityModeCommand is sent.
+    #[tokio::test]
+    async fn a_new_security_key_goes_to_rrc_994() {
+        let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(10).await;
+        let ran = task.find_ue_context(10).unwrap().ran_ue_ngap_id;
+        task.activate_as_security(10, [0x11; 32], &caps(0xC000, 0xC000))
+            .await;
+        while rrc_rx.try_recv().is_ok() {}
+        let request = encode_ucm_request(&UeContextModificationRequestData {
+            amf_ue_ngap_id: 4242,
+            ran_ue_ngap_id: ran as u32,
+            ue_aggregate_max_bit_rate: None,
+            ue_security_capabilities: Some(caps(0xC000, 0xC000)),
+            security_key: Some([0x22; 32]),
+            ue_radio_capability_id: None,
+        });
+        task.handle_ngap_pdu(1, 2, OctetString::from_slice(&request))
+            .await;
+        let mut changes = 0;
+        while let Ok(TaskMessage::Message(msg)) = rrc_rx.try_recv() {
+            match msg {
+                RrcMessage::ChangeKgnb {
+                    ue_id: 10, kgnb, ..
+                } => {
+                    assert_eq!(kgnb, [0x22; 32]);
+                    changes += 1;
+                }
+                RrcMessage::SecurityModeCommand { .. } => panic!("a second activation"),
+                _ => {}
+            }
+        }
+        assert_eq!(changes, 1);
+    }
+
+    /// The UE CONTEXT MODIFICATION answers sent since the last call: `true` for a
+    /// RESPONSE.
+    fn modification_answers(
+        sctp_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<SctpMessage>>,
+    ) -> Vec<bool> {
+        let mut answers = Vec::new();
+        while let Ok(TaskMessage::Message(SctpMessage::SendMessage { buffer, .. })) =
+            sctp_rx.try_recv()
+        {
+            match decode_ngap_pdu(buffer.data()).expect("decode") {
+                NGAP_PDU::SuccessfulOutcome(o) if o.procedure_code.0 == 40 => answers.push(true),
+                NGAP_PDU::UnsuccessfulOutcome(o) if o.procedure_code.0 == 40 => {
+                    answers.push(false);
+                }
+                other => panic!("not a UE CONTEXT MODIFICATION answer: {other:?}"),
+            }
+        }
+        answers
+    }
+
+    /// #994, TS 38.413 §8.3.4.2, §8.3.4.3: a request with a new key is answered when the
+    /// change with the UE has ended, with a FAILURE when the UE did not take the key.
+    /// The answers have the order of the requests, as the AMF cannot tell them apart.
+    #[tokio::test]
+    async fn the_answer_to_a_new_key_says_whether_the_ue_took_it_994() {
+        let (mut task, mut sctp_rx, ran) = seed_task_with_ue().await;
+        task.activate_as_security(10, [0x11; 32], &caps(0xC000, 0xC000))
+            .await;
+        let request = |security_key| {
+            OctetString::from_slice(&encode_ucm_request(&UeContextModificationRequestData {
+                amf_ue_ngap_id: 555,
+                ran_ue_ngap_id: ran as u32,
+                ue_aggregate_max_bit_rate: None,
+                ue_security_capabilities: Some(caps(0xC000, 0xC000)),
+                security_key,
+                ue_radio_capability_id: None,
+            }))
+        };
+        let kgnb = |task: &NgapTask| {
+            let ctx = task.ue_contexts.get(&10).unwrap();
+            ctx.as_security.as_ref().unwrap().kgnb
+        };
+        for pdu in [
+            request(Some([0x22; 32])),
+            request(None),
+            request(Some([0x23; 32])),
+        ] {
+            task.handle_ngap_pdu(1, 2, pdu).await;
+        }
+        assert!(modification_answers(&mut sctp_rx).is_empty());
+        let last = task.last_key_change;
+
+        // The second ends first
+        task.handle_key_change_ended(10, Some(last), None).await;
+        assert!(modification_answers(&mut sctp_rx).is_empty());
+        // A handover of this gNB is not a change of the AMF
+        task.handle_key_change_ended(10, None, Some([0x44; 32]))
+            .await;
+        assert!(modification_answers(&mut sctp_rx).is_empty());
+        assert_eq!(kgnb(&task), [0x44; 32]);
+        task.handle_key_change_ended(10, Some(last - 1), Some([0x33; 32]))
+            .await;
+        assert_eq!(modification_answers(&mut sctp_rx), [true, true, false]);
+        assert_eq!(kgnb(&task), [0x33; 32]);
+
+        // No handover while a key is being changed
+        let handover = || crate::tasks::HandoverInitiation {
+            ue_id: 10,
+            target_gnb_id: 2,
+            target_tac: 1,
+            target_cell_identity: 0x20,
+            ue_nr_capability: None,
+            time_in_source_cell_s: 1,
+            trigger: Default::default(),
+        };
+        task.handle_ngap_pdu(1, 2, request(Some([0x24; 32]))).await;
+        assert!(!task.initiate_handover(handover()).await);
+        let last = task.last_key_change;
+        task.handle_key_change_ended(10, Some(last), None).await;
+        assert_eq!(modification_answers(&mut sctp_rx), [false]);
+        assert_eq!(kgnb(&task), [0x33; 32], "the key of before");
+
+        // And no new key while a handover runs
+        for timer in [
+            GuardTimer::HandoverPreparation { ue_id: 10 },
+            GuardTimer::HandoverOverall { ue_id: 10 },
+        ] {
+            let wait = std::time::Duration::from_secs(5);
+            task.guard_timers.start(Instant::now(), wait, timer);
+            task.handle_ngap_pdu(1, 2, request(Some([0x25; 32]))).await;
+            assert_eq!(modification_answers(&mut sctp_rx), [false]);
+            task.guard_timers.cancel(timer);
+        }
+        assert_eq!(task.last_key_change, last, "RRC was not asked");
+        assert!(task.ue_contexts[&10].open_modifications.is_empty());
     }
 
     /// A UE CONTEXT MODIFICATION REQUEST without a Security Key applies the
@@ -14478,8 +14754,10 @@ pub(crate) mod tests {
                 psi,
                 drb_id,
                 security,
+                reestablish,
             }) = msg
             {
+                assert!(!reestablish);
                 installed = Some((ue_id, psi, drb_id, security));
             }
         }
@@ -14558,7 +14836,7 @@ pub(crate) mod tests {
         while rls_rx.try_recv().is_ok() {}
 
         let new_kgnb = [0x5A; 32];
-        task.handle_as_key_refreshed(28, new_kgnb).await;
+        task.rekey_as_context(28, new_kgnb, true).await;
 
         let mut installed = None;
         while let Ok(msg) = rls_rx.try_recv() {
@@ -14566,9 +14844,11 @@ pub(crate) mod tests {
                 ue_id: 28,
                 psi: 9,
                 security,
+                reestablish,
                 ..
             }) = msg
             {
+                assert!(reestablish);
                 installed = security;
             }
         }
@@ -18531,8 +18811,6 @@ pub(crate) mod tests {
     async fn a_notify_ie_in_a_class_1_request_is_reported_in_its_response() {
         use nextgsim_ngap::procedures::error_indication::CriticalityValue;
         let (mut task, mut sctp_rx, ran) = seed_task_with_ue().await;
-        task.activate_as_security(10, [0x11u8; 32], &caps(0xC000, 0xC000))
-            .await;
         let request = crate::ngap::unknown_ies::tests::with_unknown_ie(
             &crate::ngap::unknown_ies::tests::ucm_request(555, ran as u32),
             9999,

@@ -134,6 +134,40 @@ pub struct PendingReestablishment {
     pub since: std::time::Instant,
 }
 
+/// A new K_gNB of the AMF (TS 33.501 §6.9.4.4) that the UE was not told of yet.
+#[derive(Clone, Copy)]
+pub(crate) struct NewKgnb {
+    /// The `RrcMessage::ChangeKgnb` it came in
+    pub(crate) change: u32,
+    pub(crate) kgnb: [u8; 32],
+}
+
+/// A key sent to the UE in a reconfiguration with sync (#994). It is taken into use
+/// when the RRCReconfigurationComplete verifies under it, the first message of the UE
+/// on it (TS 38.331 §5.3.5.8.3). A UE that fails goes back to the key of before and
+/// re-establishes with that, so until then the context keeps it.
+#[derive(Clone)]
+pub(crate) struct PendingKeyChange {
+    pub(crate) security: ReestablishmentSecurity,
+    /// The `rrc-TransactionIdentifier` of the command
+    pub(crate) transaction_id: u8,
+    /// The [`NewKgnb`] it is for, `None` for a handover of this gNB
+    pub(crate) change: Option<u32>,
+}
+
+macro_rules! debug_without_key {
+    ($($name:ident),*) => {$(
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field("change", &self.change)
+                    .finish_non_exhaustive()
+            }
+        }
+    )*};
+}
+debug_without_key!(NewKgnb, PendingKeyChange);
+
 /// RRC UE context
 ///
 /// Tracks RRC-specific information for a UE, including identity and connection state.
@@ -168,6 +202,8 @@ pub struct RrcUeContext {
     /// re-establishment then falls back to `RRCSetup` — a context the network
     /// cannot verify is a context it must not restore.
     pub reestablishment_security: Option<ReestablishmentSecurity>,
+    pub(crate) new_kgnb: Option<NewKgnb>,
+    pub(crate) pending_key_change: Option<PendingKeyChange>,
     /// Whether AS security is ACTIVE for this UE, i.e. the UE has answered the
     /// SecurityModeCommand with a SecurityModeComplete (TS 38.331 §5.3.4.3,
     /// issue #31).
@@ -229,8 +265,8 @@ pub struct RrcUeContext {
     pub(crate) radio_lost_since: Option<std::time::Instant>,
     /// A re-establishment waiting for its RRCReestablishmentComplete (#414).
     pub pending_reestablishment: Option<PendingReestablishment>,
-    /// DL-DCCH messages (plain) held while a secured re-establishment waits
-    /// for its Complete: the re-establishing UE runs SRB1 on the re-derived
+    /// DL-DCCH messages (plain) held while a change of key waits for its
+    /// Complete, or a secured re-establishment for its own: the re-establishing UE runs SRB1 on the re-derived
     /// keys from the RRCReestablishment on, and the context's current keys
     /// are kept until the Complete proves it (#414), so nothing sent in
     /// between could verify at that UE. Sent once the Complete commits the
@@ -255,6 +291,8 @@ impl RrcUeContext {
             nr_capability: None,
             transactions: RrcTransactionAllocator::new(),
             reestablishment_security: None,
+            new_kgnb: None,
+            pending_key_change: None,
             as_security_active: false,
             dl_pdcp_count: 1,
             ul_pdcp_count: 0,

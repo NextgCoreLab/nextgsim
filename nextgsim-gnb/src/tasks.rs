@@ -426,6 +426,18 @@ pub enum NgapMessage {
         /// The new `KgNB`.
         kgnb: [u8; 32],
     },
+    /// The change of a UE's key in a reconfiguration with sync has ended (TS 38.331
+    /// §5.3.5.8.3, #994).
+    KeyChangeEnded {
+        /// UE ID
+        ue_id: i32,
+        /// The [`RrcMessage::ChangeKgnb`] it was for, `None` for a handover of this gNB
+        change: Option<u32>,
+        /// The `KgNB*` that the UE has taken into use, `None` when it has not and the
+        /// key of before stays. With a new one the UE's DRBs start anew at COUNT 0
+        /// (TS 38.323 §5.1.2).
+        kgnb: Option<[u8; 32]>,
+    },
     /// The RRC plane committed an RRC re-establishment for this UE (TS 38.331
     /// §5.3.7): the UE is served by this gNB again. A source that holds
     /// TNGRELOCoverall for it stops the timer and keeps serving the UE
@@ -768,6 +780,16 @@ pub enum RrcMessage {
         ue_id: i32,
         /// Encoded DL-DCCH SecurityModeCommand PDU
         pdu: OctetString,
+    },
+    /// A new K_gNB from the AMF for a UE with AS security (from NGAP, TS 33.501
+    /// §6.9.4.4, #994). RRC changes the key with the UE.
+    ChangeKgnb {
+        /// UE ID
+        ue_id: i32,
+        /// Names this change in [`NgapMessage::KeyChangeEnded`]
+        change: u32,
+        /// The K_gNB of the UE CONTEXT MODIFICATION REQUEST
+        kgnb: [u8; 32],
     },
     /// The AS security material the RRC task needs to verify an
     /// `RRCReestablishmentRequest` (TS 38.331 §5.3.7.2), sent by NGAP alongside
@@ -1265,6 +1287,24 @@ pub enum RlsMessage {
         drb_id: i32,
         /// The keys, algorithms and bearer binding, or `None` to remove it
         security: Option<Box<nextgsim_pdcp::PdcpSecurity>>,
+        /// Re-establish the bearer with these keys (TS 38.323 §5.1.2). In one step: a
+        /// packet between the two would use a COUNT that comes again with the same key.
+        reestablish: bool,
+    },
+    /// A UE's key changes (from RRC, before the command), or the change has ended (from
+    /// NGAP, after the keys of the DRBs). User data waits in between: the UE takes the
+    /// new key into use before this gNB does.
+    UeKeyChange {
+        /// UE ID
+        ue_id: i32,
+        /// Whether the change runs now
+        runs: bool,
+    },
+    /// Re-establish every DRB of one UE after a reconfiguration with sync.
+    /// With `up-security` it is `InstallDrbSecurity` that does it.
+    ReestablishUeDrbs {
+        /// UE ID
+        ue_id: i32,
     },
     /// Install (or lift) a per-UE MAC grant ceiling, from RRC (issue #57).
     ///

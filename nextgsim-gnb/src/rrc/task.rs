@@ -113,8 +113,8 @@ use super::system_info::{
 };
 use super::transaction::{RrcProcedure, TidVerification, C5_TYPED_DCCH_DISPATCH};
 use super::ue_context::{
-    PendingReestablishment, ReestablishmentSecurity, RrcUeContext, RrcUeContextManager,
-    SuspendedIdentity,
+    NewKgnb, PendingKeyChange, PendingReestablishment, ReestablishmentSecurity, RrcUeContext,
+    RrcUeContextManager, SuspendedIdentity,
 };
 use super::warning::{WarningBroadcasts, WarningCell};
 use nextgsim_ngap::procedures::warning::{
@@ -929,6 +929,7 @@ impl RrcTask {
         let held = self.ran_paging.take(ue_id);
         self.report_undelivered(ue_id, held, UeReleaseRequestCause::RadioLinkFailure)
             .await;
+        self.drop_key_changes(ue_id).await;
         self.forget_connection(ue_id);
         self.ue_manager.delete_ue(ue_id);
         self.ue_manager.discard_suspended_for_ue(ue_id);
@@ -1006,6 +1007,12 @@ impl RrcTask {
                     .await;
             }
             RrcChannel::UlDcch => {
+                // So does a change of key (#994)
+                if let Some(plain) = self.complete_key_change(ue_id, data.data()).await {
+                    self.release_held_downlink(ue_id).await;
+                    self.handle_ul_dcch_plain(ue_id, &plain).await;
+                    return;
+                }
                 // A re-establishment of this very context waits for its Complete
                 // (#414): a PDU that verifies as one under the re-derived keys
                 // completes it; anything else is the context's own traffic under
@@ -2086,6 +2093,8 @@ impl RrcTask {
             return None;
         }
         let pending = ctx.pending_reestablishment.take()?;
+        // The UE came back on the key of before
+        let refused = ctx.pending_key_change.take();
         let lost = ctx.radio_lost_since.take();
         let rekeyed = pending.security.map(|sec| {
             let kgnb = sec.kgnb;
@@ -2127,7 +2136,102 @@ impl RrcTask {
                 })
                 .await;
         }
+        if let Some(refused) = refused {
+            warn!("UE[{context}] has re-established instead of taking the new key");
+            self.report_key_change(context, refused.change, None).await;
+        }
         Some(OctetString::from_slice(&plain))
+    }
+
+    /// The RRCReconfigurationComplete that ends the change of key of `ue_id`, if `data`
+    /// is it: the plaintext, with the new key in use (TS 38.331 §5.3.5.8.3, #994).
+    /// `None` when no change runs or `data` is something else, which changes nothing.
+    async fn complete_key_change(&mut self, ue_id: i32, data: &[u8]) -> Option<OctetString> {
+        let ctx = self.ue_manager.try_find_ue_mut(ue_id)?;
+        let pending = ctx.pending_key_change.as_ref()?;
+        let sec = &pending.security;
+        let plain = nextgsim_pdcp::SrbSecurity::new(
+            sec.k_rrc_enc,
+            sec.k_rrc_int,
+            sec.ciphering_alg_id,
+            sec.integrity_alg_id,
+        )
+        .ok()?
+        .unprotect(0, SRB1_PDCP_BEARER, PDCP_DIRECTION_UPLINK, data)
+        .ok()?;
+        match dispatch_ul_dcch(&plain) {
+            Ok(UlDcchMessage::RrcReconfigurationComplete(complete))
+                if complete.rrc_transaction_id == pending.transaction_id => {}
+            _ => return None,
+        }
+        let done = ctx.pending_key_change.take()?;
+        let kgnb = done.security.kgnb;
+        ctx.set_reestablishment_security(done.security);
+        // SRB1's PDCP is re-established, and the Complete spent UL COUNT 0
+        ctx.reestablish_srb1_pdcp();
+        ctx.ul_pdcp_received(0);
+        // One that was asked for with the key of before is not of this UE
+        ctx.pending_reestablishment = None;
+        self.pending_reestablishment_binds
+            .retain(|_, (context, _)| *context != ue_id);
+        info!("UE[{ue_id}]: the UE has the new key, which is in use now");
+        self.report_key_change(ue_id, done.change, Some(kgnb)).await;
+        Some(OctetString::from_slice(&plain))
+    }
+
+    /// Tells NGAP how a change of key has ended.
+    async fn report_key_change(&self, ue_id: i32, change: Option<u32>, kgnb: Option<[u8; 32]>) {
+        let msg = NgapMessage::KeyChangeEnded {
+            ue_id,
+            change,
+            kgnb,
+        };
+        if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+            error!("NGAP not told how the key change of UE[{ue_id}] ended: {e}");
+        }
+    }
+
+    /// Ends the changes of key of `ue_id`, the one that runs and the one that waits:
+    /// nothing will take them into use any more. NGAP has to know, as its later answers
+    /// to the AMF and its N2 handovers of the UE wait for them.
+    async fn drop_key_changes(&mut self, ue_id: i32) {
+        let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
+            return;
+        };
+        let (pending, new) = (ctx.pending_key_change.take(), ctx.new_kgnb.take());
+        if let Some(pending) = pending {
+            self.report_key_change(ue_id, pending.change, None).await;
+        }
+        if let Some(new) = new {
+            self.report_key_change(ue_id, Some(new.change), None).await;
+        }
+    }
+
+    /// The AS security of an Initial Context Setup: a key that came before it is not used
+    /// any more.
+    async fn take_new_as_security(&mut self, ue_id: i32, security: ReestablishmentSecurity) {
+        self.drop_key_changes(ue_id).await;
+        self.handle_as_security_for_reestablishment(ue_id, security);
+    }
+
+    /// Ends the changes of key that the UE has not completed: the key of before stays
+    /// (TS 38.331 §5.3.5.8.3).
+    async fn expire_key_changes(&mut self) {
+        for ue_id in self.ue_manager.ue_ids() {
+            if self.handover_manager.is_in_progress(ue_id) {
+                continue;
+            }
+            let Some(failed) = self
+                .ue_manager
+                .try_find_ue_mut(ue_id)
+                .and_then(|ctx| ctx.pending_key_change.take())
+            else {
+                continue;
+            };
+            warn!("UE[{ue_id}] has not taken the new key; the key of before stays");
+            self.report_key_change(ue_id, failed.change, None).await;
+            self.release_held_downlink(ue_id).await;
+        }
     }
 
     /// Binds an N2 handover arrival to its admission (#324, #355 review).
@@ -3380,6 +3484,14 @@ impl RrcTask {
     /// §4.2.6) — see [`RrcConnectionManager::initiate_rrc_suspend`] for what "safely"
     /// excludes.
     async fn handle_suspend_ue(&mut self, ue_id: i32, params: SuspendParams) {
+        if self
+            .ue_manager
+            .try_find_ue(ue_id)
+            .is_some_and(|ctx| ctx.new_kgnb.is_some() || ctx.pending_key_change.is_some())
+        {
+            warn!("UE[{ue_id}]: its key is being changed, so it is not suspended now");
+            return;
+        }
         // In RRC_INACTIVE the UE may be out of range; it returns with a resume.
         if self.cancel_radio_link_guard(ue_id, "the UE is suspended") {
             self.forget_lost_ue(ue_id).await;
@@ -3461,6 +3573,8 @@ impl RrcTask {
             for msg in self.ran_paging.take(result.ue_id) {
                 self.deliver_signalling(msg).await;
             }
+            // After all of them: of two new keys the UE has the second
+            Box::pin(self.change_waiting_keys()).await;
         }
     }
 
@@ -3470,7 +3584,8 @@ impl RrcTask {
         let (RrcMessage::NasDelivery { ue_id, .. }
         | RrcMessage::RrcReconfiguration { ue_id, .. }
         | RrcMessage::UeCapabilityEnquiry { ue_id }
-        | RrcMessage::UeRadioCapability { ue_id, .. }) = &msg
+        | RrcMessage::UeRadioCapability { ue_id, .. }
+        | RrcMessage::ChangeKgnb { ue_id, .. }) = &msg
         else {
             error!("Not signalling for a UE; dropped");
             return;
@@ -3482,6 +3597,7 @@ impl RrcTask {
             .is_some_and(RrcUeContext::is_resuming);
         if !resuming && !self.ue_manager.is_suspended(ue_id) {
             self.deliver_signalling(msg).await;
+            Box::pin(self.change_waiting_keys()).await;
             return;
         }
         if let Err(msg) = self.ran_paging.hold(ue_id, msg) {
@@ -3509,6 +3625,19 @@ impl RrcTask {
             } => {
                 self.apply_core_network_ue_radio_capability(ue_id, &ue_radio_capability)
                     .await;
+            }
+            RrcMessage::ChangeKgnb {
+                ue_id,
+                change,
+                kgnb,
+            } => {
+                let not_used = match self.ue_manager.try_find_ue_mut(ue_id) {
+                    Some(ctx) => ctx.new_kgnb.replace(NewKgnb { change, kgnb }),
+                    None => Some(NewKgnb { change, kgnb }),
+                };
+                if let Some(old) = not_used {
+                    self.report_key_change(ue_id, Some(old.change), None).await;
+                }
             }
             _ => {}
         }
@@ -3555,7 +3684,7 @@ impl RrcTask {
         }
     }
 
-    /// Reports the NAS PDUs in `held`, which the UE did not get, to NGAP.
+    /// Reports the NAS PDUs and new keys in `held`, which the UE did not get, to NGAP.
     async fn report_undelivered(
         &self,
         ue_id: i32,
@@ -3571,6 +3700,10 @@ impl RrcTask {
                         .into_iter()
                         .map(OctetString::from)
                         .collect()
+                }
+                RrcMessage::ChangeKgnb { change, .. } => {
+                    self.report_key_change(ue_id, Some(change), None).await;
+                    Vec::new()
                 }
                 _ => Vec::new(),
             };
@@ -3618,6 +3751,13 @@ impl RrcTask {
         // A pending re-establishment goes with the connection; the release is
         // sent, not held (#414 review)
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
+            // The command with the new key went out before, so the UE reads the
+            // release with that key, unless it is re-establishing.
+            let new = ctx.pending_key_change.take();
+            if let (Some(new), None) = (new, &ctx.pending_reestablishment) {
+                ctx.set_reestablishment_security(new.security);
+                ctx.reestablish_srb1_pdcp();
+            }
             ctx.pending_reestablishment = None;
             ctx.held_downlink.clear();
         }
@@ -4013,7 +4153,7 @@ impl RrcTask {
         // context keeps its current ones until the Complete proves the UE, so
         // the DL-DCCH message is held until then (#414 review, below).
         if channel == RrcChannel::DlDcch {
-            if self.hold_for_reestablishment(context, &data) {
+            if self.hold_downlink(context, &data) {
                 return;
             }
             // Held messages of a re-establishment that has expired or
@@ -4048,8 +4188,9 @@ impl RrcTask {
         self.send_rrc_pdu(rls_id, channel, data).await;
     }
 
-    /// Holds a DL-DCCH message for `context` while a secured re-establishment
-    /// of it is pending and unexpired (#414 review); returns whether it did.
+    /// Holds a DL-DCCH message for `context` while its key changes (#994), or while a
+    /// secured re-establishment of it is pending and unexpired (#414 review); returns
+    /// whether it did. What follows is on the second and holds for the first too.
     ///
     /// TS 38.331 §5.3.7.4: the re-establishing UE re-establishes SRB1's PDCP
     /// and expects the RRCReestablishment, integrity protected under the
@@ -4064,7 +4205,7 @@ impl RrcTask {
     /// the Complete, and a UE still on the old keys (a replayed request) gets
     /// it under those once the re-establishment expires, at most
     /// `REESTABLISHMENT_BIND_TIMEOUT` late.
-    fn hold_for_reestablishment(&mut self, context: i32, data: &OctetString) -> bool {
+    fn hold_downlink(&mut self, context: i32, data: &OctetString) -> bool {
         /// More would mean a stuck re-establishment; the expiry flushes them.
         const MAX_HELD: usize = 64;
         if !self.task_base.config.as_security_enabled {
@@ -4077,14 +4218,14 @@ impl RrcTask {
             .pending_reestablishment
             .as_ref()
             .filter(|p| p.security.is_some() && p.since.elapsed() <= REESTABLISHMENT_BIND_TIMEOUT);
-        if pending.is_none() {
+        if pending.is_none() && ctx.pending_key_change.is_none() {
             return false;
         }
         if ctx.held_downlink.len() >= MAX_HELD {
-            warn!("UE[{context}]: {MAX_HELD} DL-DCCH messages held for the re-establishment; the oldest is dropped");
+            warn!("UE[{context}]: {MAX_HELD} DL-DCCH messages held for the new key; the oldest is dropped");
             ctx.held_downlink.remove(0);
         }
-        debug!("UE[{context}]: DL-DCCH message held until the re-establishment completes");
+        debug!("UE[{context}]: DL-DCCH message held until the UE has the new key");
         ctx.held_downlink.push((RrcChannel::DlDcch, data.clone()));
         true
     }
@@ -4094,8 +4235,8 @@ impl RrcTask {
     /// ones after a Complete, the current ones after an expiry.
     async fn release_held_downlink(&mut self, context: i32) {
         let held = match self.ue_manager.try_find_ue_mut(context) {
-            Some(ctx) => std::mem::take(&mut ctx.held_downlink),
-            None => return,
+            Some(ctx) if ctx.pending_key_change.is_none() => std::mem::take(&mut ctx.held_downlink),
+            _ => return,
         };
         if !held.is_empty() {
             info!("UE[{context}]: {} held DL-DCCH message(s) sent", held.len());
@@ -4112,7 +4253,7 @@ impl RrcTask {
         let Some(ctx) = self.ue_manager.try_find_ue_mut(context) else {
             return Vec::new();
         };
-        if ctx.held_downlink.is_empty() {
+        if ctx.held_downlink.is_empty() || ctx.pending_key_change.is_some() {
             return Vec::new();
         }
         if ctx
@@ -4144,8 +4285,10 @@ impl RrcTask {
                 if gone {
                     ctx.pending_reestablishment = None;
                 }
-                (gone || (ctx.pending_reestablishment.is_none() && !ctx.held_downlink.is_empty()))
-                    .then_some(*id)
+                let held = ctx.pending_reestablishment.is_none()
+                    && ctx.pending_key_change.is_none()
+                    && !ctx.held_downlink.is_empty();
+                (gone || held).then_some(*id)
             })
             .collect();
         for context in expired {
@@ -4659,51 +4802,24 @@ impl RrcTask {
             || target_cell == own_cell;
 
         if is_own_cell {
-            let Some(mut command) =
+            if self.ue_manager.try_find_ue(ue_id).is_some_and(|c| {
+                c.pending_key_change.is_some() || c.pending_reestablishment.is_some()
+            }) {
+                warn!("RRC: UE {ue_id} is getting a new key; no handover now");
+                return;
+            }
+            let Some(command) =
                 self.handover_manager
                     .initiate_handover(ue_id, own_cell, target_cell)
             else {
                 warn!("RRC: the handover manager declined to prepare UE {ue_id}");
                 return;
             };
-            // A horizontal re-key signals the UE's current NCC (#325)
-            let secured = self
-                .ue_manager
-                .try_find_ue(ue_id)
-                .filter(|c| c.as_security_active())
-                .and_then(|c| c.reestablishment_security.as_ref())
-                .map(|s| s.next_hop_chaining_count);
-            command.next_hop_chaining_count = secured.unwrap_or(0);
-            // The UE's DRBs, restated with the command's fullConfig so a UE applying
-            // TS 38.331 §5.3.5.11 keeps them (#725): what this gNB told it, as a
-            // resume restates them (#671). The target is a cell of this gNB, so the
-            // layout is the same one.
-            command.bearers = self
-                .ue_manager
-                .try_find_ue(ue_id)
-                .map(|c| c.drb_mirror.sessions())
-                .unwrap_or_default();
-            let Some(pdu) = command.build_rrc_pdu() else {
-                warn!("RRC: could not encode the handover command for UE {ue_id}");
-                return;
-            };
-            // The RRCReconfiguration with reconfigurationWithSync -- what actually moves
-            // the UE (TS 38.331 §5.3.5.5.2). The old code emitted nothing at all.
-            self.send_rrc_message(ue_id, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
-                .await;
-            // The command went out on the old keys. The UE re-keys to KgNB* for the
-            // target PCI and re-establishes SRB1 PDCP (TS 38.331 §5.3.5.7,
-            // §5.3.5.8.3), so this gNB does too, or it cannot read the
-            // RRCReconfigurationComplete (#325).
-            if secured.is_some() {
-                let pci = (command.target_pci % 1008) as u16;
-                self.rekey_srb1(ue_id, pci, "intra-gNB handover").await;
-                if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
-                    ctx.reestablish_srb1_pdcp();
-                }
+            if self.send_intra_gnb_handover(ue_id, command, None).await {
+                info!(
+                    "RRC: sent an intra-gNB handover command to UE {ue_id} for cell {target_cell}"
+                );
             }
-            self.handover_manager.mark_executing(ue_id);
-            info!("RRC: sent an intra-gNB handover command to UE {ue_id} for cell {target_cell}");
             return;
         }
 
@@ -4726,6 +4842,119 @@ impl RrcTask {
         let tac = self.task_base.config.tac;
         self.start_n2_handover_with(ue_id, target_cell as u32, target_cell as u64, tac, trigger)
             .await;
+    }
+
+    /// Sends `command` to a UE that stays with this gNB. With AS security the UE gets a
+    /// new key with it: of `new_kgnb`, a K_gNB from the AMF (TS 33.501 §6.9.4.4), or of
+    /// the current one. This gNB takes it into use when the UE has
+    /// ([`PendingKeyChange`]). `false` when nothing was sent.
+    async fn send_intra_gnb_handover(
+        &mut self,
+        ue_id: i32,
+        mut command: super::handover::HandoverCommand,
+        new_kgnb: Option<NewKgnb>,
+    ) -> bool {
+        let arfcn = self.task_base.config.dl_arfcn;
+        let pci = (command.target_pci % 1008) as u16;
+        let mut pending = None;
+        if let Some(ctx) = self.ue_manager.try_find_ue(ue_id) {
+            // It keeps its C-RNTI
+            let current = ctx.reestablishment_security.as_ref();
+            command.new_ue_id = current.map(|s| i32::from(s.c_rnti));
+            // The UE's DRBs, restated with the command's fullConfig so a UE applying
+            // TS 38.331 §5.3.5.11 keeps them (#725): what this gNB told it, as a
+            // resume restates them (#671). The target is a cell of this gNB, so the
+            // layout is the same one.
+            command.bearers = ctx.drb_mirror.sessions();
+            if let Some(current) = current.filter(|_| ctx.as_security_active()) {
+                let mut from = current.clone();
+                if let Some(new) = new_kgnb {
+                    from.kgnb = new.kgnb;
+                    from.next_hop_chaining_count = 0;
+                }
+                pending = Some(PendingKeyChange {
+                    security: rekeyed_security(&from, pci, arfcn),
+                    transaction_id: command.transaction_id,
+                    change: new_kgnb.map(|new| new.change),
+                });
+            }
+        }
+        command.key_set_change = new_kgnb.is_some();
+        // A horizontal re-key signals the UE's current NCC (#325)
+        command.next_hop_chaining_count = pending
+            .as_ref()
+            .map_or(0, |p| p.security.next_hop_chaining_count);
+        let Some(pdu) = command.build_rrc_pdu() else {
+            warn!("RRC: could not encode the handover command for UE {ue_id}");
+            self.handover_manager.fail_handover(ue_id);
+            if let Some(new) = new_kgnb {
+                self.report_key_change(ue_id, Some(new.change), None).await;
+            }
+            return false;
+        };
+        // User data waits for the new key. Without one, the DRBs only start anew.
+        if pending.is_some() {
+            let msg = RlsMessage::UeKeyChange { ue_id, runs: true };
+            if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                error!("RLS not told of the key change of UE[{ue_id}]: {e}");
+            }
+        }
+        // The RRCReconfiguration with reconfigurationWithSync -- what actually moves
+        // the UE (TS 38.331 §5.3.5.5.2). The old code emitted nothing at all.
+        self.send_rrc_message(ue_id, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
+            .await;
+        if pending.is_none() {
+            let msg = RlsMessage::ReestablishUeDrbs { ue_id };
+            if let Err(e) = self.task_base.rls_tx.send(msg).await {
+                error!("UE[{ue_id}]: could not re-establish its DRBs: {e}");
+            }
+        }
+        if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
+            ctx.pending_key_change = pending;
+        }
+        self.handover_manager.mark_executing(ue_id);
+        true
+    }
+
+    /// Changes the key of each UE for which the AMF sent a new K_gNB: an intra-cell
+    /// handover with keySetChangeIndicator true (TS 33.501 §6.9.4.4, #994).
+    ///
+    /// A UE waits while it cannot take one: its AS security is not active yet, or a
+    /// handover, a re-establishment or a resume runs. Tried again in the periodic sweep.
+    async fn change_waiting_keys(&mut self) {
+        let pci = phys_cell_id_from_nci(self.task_base.config.nci);
+        let own_cell = (self.task_base.config.nci & 0xF_FFFF_FFFF) as i32;
+        for ue_id in self.ue_manager.ue_ids() {
+            if self.handover_manager.is_in_progress(ue_id) {
+                continue;
+            }
+            let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
+                continue;
+            };
+            if !ctx.as_security_active()
+                || ctx.pending_key_change.is_some()
+                || ctx.pending_reestablishment.is_some()
+                || ctx.is_resuming()
+            {
+                continue;
+            }
+            let Some(new) = ctx.new_kgnb.take() else {
+                continue;
+            };
+            let Some(mut command) = self
+                .handover_manager
+                .initiate_handover(ue_id, own_cell, own_cell)
+            else {
+                continue;
+            };
+            command.target_pci = u32::from(pci);
+            if self
+                .send_intra_gnb_handover(ue_id, command, Some(new))
+                .await
+            {
+                info!("UE[{ue_id}]: sent an intra-cell handover with the key change of the AMF");
+            }
+        }
     }
 
     /// Ask NGAP to send HANDOVER REQUIRED for `ue_id` toward `target_gnb_id`
@@ -4828,6 +5057,8 @@ impl Task for RrcTask {
                     self.expire_suspended(std::time::Instant::now()).await;
                     self.expire_ran_paging(std::time::Instant::now()).await;
                     self.handover_manager.check_timeouts(std::time::Instant::now());
+                    Box::pin(self.expire_key_changes()).await;
+                    Box::pin(self.change_waiting_keys()).await;
                     self.report_connected_ues_to_agent();
                     #[cfg(feature = "demo-d442s-sense-to-connect")]
                     self.d442s_refresh_linkable(tokio::time::Instant::now());
@@ -4868,7 +5099,8 @@ impl Task for RrcTask {
                             msg @ (RrcMessage::NasDelivery { .. }
                             | RrcMessage::RrcReconfiguration { .. }
                             | RrcMessage::UeCapabilityEnquiry { .. }
-                            | RrcMessage::UeRadioCapability { .. }) => {
+                            | RrcMessage::UeRadioCapability { .. }
+                            | RrcMessage::ChangeKgnb { .. }) => {
                                 self.handle_ue_signalling(msg).await;
                             }
                             RrcMessage::DownlinkDataWaiting { ue_id } => self.page_in_ran(ue_id),
@@ -4880,7 +5112,7 @@ impl Task for RrcTask {
                                 ciphering_alg_id, c_rnti, phys_cell_id,
                                 next_hop_chaining_count, kgnb,
                             } => {
-                                self.handle_as_security_for_reestablishment(
+                                self.take_new_as_security(
                                     ue_id,
                                     ReestablishmentSecurity {
                                         k_rrc_int,
@@ -4892,7 +5124,8 @@ impl Task for RrcTask {
                                         next_hop_chaining_count,
                                         kgnb,
                                     },
-                                );
+                                )
+                                .await;
                             }
                             RrcMessage::ExpectHandoverArrival {
                                 ue_id,
@@ -10045,6 +10278,12 @@ mod tests {
             "the UE's current NCC, so it keys horizontally"
         );
         let kgnb_star = derive_kgnb_star(&sec.kgnb, SCELL_PCI, config.dl_arfcn);
+        let kept = task.ue_manager.try_find_ue(5).expect("ctx");
+        let kept = kept.reestablishment_security.as_ref().expect("keys");
+        assert_eq!(kept.kgnb, sec.kgnb, "until the UE has completed (#994)");
+        let complete = complete_994(command.rrc_transaction_id);
+        let new = rekeyed_security(&sec, SCELL_PCI, config.dl_arfcn);
+        run_async(uplink_994(&mut task, &new, 0, &complete));
         let ctx = task.ue_manager.try_find_ue(5).expect("ctx");
         let now = ctx.reestablishment_security.as_ref().expect("keys");
         assert_eq!(now.kgnb, kgnb_star);
@@ -10052,7 +10291,298 @@ mod tests {
             now.k_rrc_int,
             derive_rrc_up_key(&kgnb_star, AlgorithmTypeDistinguisher::RrcInt, 2)
         );
-        assert_eq!(ctx.pdcp_counts(), (0, 0), "SRB1 PDCP re-established");
+        assert_eq!(ctx.pdcp_counts(), (0, 1), "SRB1 PDCP re-established");
+    }
+
+    fn complete_994(rrc_transaction_id: u8) -> Vec<u8> {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            encode_rrc_reconfiguration_complete, RrcReconfigurationCompleteParams,
+        };
+        encode_rrc_reconfiguration_complete(&RrcReconfigurationCompleteParams {
+            rrc_transaction_id,
+        })
+        .expect("encode")
+    }
+
+    /// UE 5 sends `pdu` on SRB1 with the keys `sec` at `count`.
+    async fn uplink_994(task: &mut RrcTask, sec: &ReestablishmentSecurity, count: u32, pdu: &[u8]) {
+        let pdu = arrival_srb(sec).protect(count, SRB1_PDCP_BEARER, PDCP_DIRECTION_UPLINK, pdu);
+        task.handle_uplink_rrc(5, RrcChannel::UlDcch, OctetString::from_slice(&pdu))
+            .await;
+    }
+
+    /// The next DL-DCCH PDU for the UE, if one was sent.
+    fn downlink_994(
+        rls_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) -> Option<OctetString> {
+        while let Ok(msg) = rls_rx.try_recv() {
+            if let TaskMessage::Message(RlsMessage::DownlinkRrc { data, .. }) = msg {
+                return Some(data);
+            }
+        }
+        None
+    }
+
+    /// The ends of key changes that NGAP was told of.
+    fn key_changes_994(
+        ngap_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<NgapMessage>>,
+    ) -> Vec<(Option<u32>, Option<[u8; 32]>)> {
+        let mut ends = Vec::new();
+        while let Ok(msg) = ngap_rx.try_recv() {
+            if let TaskMessage::Message(NgapMessage::KeyChangeEnded { change, kgnb, .. }) = msg {
+                ends.push((change, kgnb));
+            }
+        }
+        ends
+    }
+
+    /// #994, TS 33.501 §6.9.4.4: a new K_gNB of the AMF goes to the UE in an intra-cell
+    /// handover on the old keys. It waits while AS security is not active or a handover
+    /// runs, and is not sent twice.
+    #[test]
+    fn a_new_kgnb_of_the_amf_is_an_intra_cell_handover_994() {
+        use nextgsim_crypto::kdf::derive_kgnb_star;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_handover_command;
+        let config = GnbConfig {
+            as_security_enabled: true,
+            ..test_config()
+        };
+        let pci = phys_cell_id_from_nci(config.nci);
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config.clone(), 16);
+        let mut task = RrcTask::new(task_base);
+        let sec = arrival_security();
+        let kgnb = [0x78; 32];
+        {
+            let ctx = task.ue_manager.find_or_create_ue(5);
+            ctx.on_setup_complete();
+            ctx.set_reestablishment_security(sec.clone());
+        }
+        let ask = |change, kgnb| RrcMessage::ChangeKgnb {
+            ue_id: 5,
+            change,
+            kgnb,
+        };
+        run_async(task.handle_ue_signalling(ask(1, [0x77; 32])));
+        assert!(rls_rx.try_recv().is_err(), "AS security is not active yet");
+        run_async(task.handle_ue_signalling(ask(2, kgnb)));
+        assert_eq!(key_changes_994(&mut ngap_rx), [(Some(1), None)], "replaced");
+
+        let ctx = task.ue_manager.try_find_ue_mut(5).unwrap();
+        ctx.on_as_security_activated();
+        assert!(task.handover_manager.initiate_handover(5, 1, 2).is_some());
+        run_async(task.change_waiting_keys());
+        assert!(rls_rx.try_recv().is_err(), "a handover runs");
+
+        task.handover_manager.remove_ue(5);
+        run_async(task.change_waiting_keys());
+        assert!(
+            matches!(
+                rls_rx.try_recv(),
+                Ok(TaskMessage::Message(RlsMessage::UeKeyChange {
+                    ue_id: 5,
+                    runs: true
+                }))
+            ),
+            "user data waits from before the command"
+        );
+        let data = downlink_994(&mut rls_rx).expect("a command");
+        let plain = arrival_srb(&sec)
+            .unprotect(1, SRB1_PDCP_BEARER, PDCP_DIRECTION_DOWNLINK, data.data())
+            .expect("protected with the old keys");
+        let command = decode_handover_command(&plain).expect("a handover command");
+        assert_eq!(command.target_phys_cell_id, pci);
+        assert_eq!(command.new_ue_identity, sec.c_rnti);
+        let update = command.master_key_update.expect("a masterKeyUpdate");
+        assert!(update.key_set_change_indicator);
+        assert_eq!(update.next_hop_chaining_count, 0);
+
+        // The old keys stay until the UE has completed on the new ones. The UE cannot
+        // read a message on either in between, so it waits.
+        let from = ReestablishmentSecurity {
+            kgnb,
+            next_hop_chaining_count: 0,
+            ..sec.clone()
+        };
+        let new = rekeyed_security(&from, pci, config.dl_arfcn);
+        assert_eq!(new.kgnb, derive_kgnb_star(&kgnb, pci, config.dl_arfcn));
+        let nas = OctetString::from_slice(&[0x7e, 0, 0x42]);
+        run_async(task.handle_nas_delivery(5, nas));
+        assert!(downlink_994(&mut rls_rx).is_none(), "held");
+        run_async(task.handle_suspend_ue(5, SuspendParams::default()));
+        assert!(downlink_994(&mut rls_rx).is_none(), "not suspended");
+        let tid = command.rrc_transaction_id;
+        // On the old keys, with another transaction, at another COUNT
+        run_async(uplink_994(&mut task, &new, 0, &complete_994((tid + 1) % 4)));
+        run_async(uplink_994(&mut task, &new, 1, &complete_994(tid)));
+        run_async(uplink_994(&mut task, &sec, 0, &complete_994((tid + 1) % 4)));
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        assert_eq!(ctx.pdcp_counts(), (2, 1), "read with the old keys");
+        let now = ctx.reestablishment_security.as_ref().unwrap();
+        assert_eq!((now.kgnb, now.next_hop_chaining_count), (sec.kgnb, 1));
+        assert!(key_changes_994(&mut ngap_rx).is_empty());
+
+        run_async(uplink_994(&mut task, &new, 0, &complete_994(tid)));
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        let now = ctx.reestablishment_security.as_ref().unwrap();
+        assert_eq!((now.kgnb, now.next_hop_chaining_count), (new.kgnb, 0));
+        assert_eq!(ctx.pdcp_counts(), (1, 1));
+        assert_eq!(key_changes_994(&mut ngap_rx), [(Some(2), Some(new.kgnb))]);
+        let data = downlink_994(&mut rls_rx).expect("the NAS message that waited");
+        arrival_srb(&new)
+            .unprotect(0, SRB1_PDCP_BEARER, PDCP_DIRECTION_DOWNLINK, data.data())
+            .expect("protected with the new keys");
+        assert!(!task.handover_manager.is_in_progress(5));
+        run_async(task.change_waiting_keys());
+        run_async(task.expire_key_changes());
+        assert!(rls_rx.try_recv().is_err(), "once");
+        assert!(key_changes_994(&mut ngap_rx).is_empty());
+    }
+
+    /// A gNB whose UE 5 was sent a new key in change 1 and has not answered.
+    fn changing_key_994() -> (
+        RrcTask,
+        tokio::sync::mpsc::Receiver<TaskMessage<NgapMessage>>,
+        tokio::sync::mpsc::Receiver<TaskMessage<RlsMessage>>,
+        ReestablishmentSecurity,
+    ) {
+        let config = GnbConfig {
+            as_security_enabled: true,
+            ..test_config()
+        };
+        let sec = ReestablishmentSecurity {
+            phys_cell_id: phys_cell_id_from_nci(config.nci),
+            ..arrival_security()
+        };
+        let (task_base, _app_rx, ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        let ctx = task.ue_manager.find_or_create_ue(5);
+        ctx.on_setup_complete();
+        ctx.set_reestablishment_security(sec.clone());
+        ctx.on_as_security_activated();
+        run_async(task.handle_ue_signalling(RrcMessage::ChangeKgnb {
+            ue_id: 5,
+            change: 1,
+            kgnb: [0x78; 32],
+        }));
+        assert!(downlink_994(&mut rls_rx).is_some(), "the command");
+        (task, ngap_rx, rls_rx, sec)
+    }
+
+    /// #994, TS 38.331 §5.3.5.8.3: a UE that does not complete goes back to the key of
+    /// before, and so does this gNB, when T304 has passed.
+    #[test]
+    fn a_key_that_the_ue_does_not_take_is_given_up_994() {
+        let (mut task, mut ngap_rx, mut rls_rx, sec) = changing_key_994();
+        let nas = OctetString::from_slice(&[0x7e, 0, 0x42]);
+        run_async(task.handle_nas_delivery(5, nas));
+        run_async(task.expire_pending_reestablishments());
+        run_async(task.expire_key_changes());
+        assert!(downlink_994(&mut rls_rx).is_none(), "not before T304");
+
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(task.handover_manager.check_timeouts(later), [5]);
+        run_async(task.expire_key_changes());
+        assert_eq!(key_changes_994(&mut ngap_rx), [(Some(1), None)]);
+        let data = downlink_994(&mut rls_rx).expect("the NAS message that waited");
+        arrival_srb(&sec)
+            .unprotect(2, SRB1_PDCP_BEARER, PDCP_DIRECTION_DOWNLINK, data.data())
+            .expect("protected with the old keys, at their next COUNT");
+    }
+
+    /// #994: a UE that cannot take the new key re-establishes with the key of before
+    /// (TS 38.331 §5.3.5.8.2), which ends the change. A request alone, which can be a
+    /// replay, does not.
+    #[test]
+    fn a_re_establishment_ends_a_change_of_key_994() {
+        for completes in [true, false] {
+            let (mut task, mut ngap_rx, mut rls_rx, sec) = changing_key_994();
+            let arfcn = task.task_base.config.dl_arfcn;
+            let from_old = rekeyed_security(&sec, sec.phys_cell_id, arfcn);
+            let ctx = task.ue_manager.try_find_ue_mut(5).unwrap();
+            ctx.pending_reestablishment = Some(PendingReestablishment {
+                security: Some(from_old.clone()),
+                transaction_id: 0,
+                since: std::time::Instant::now(),
+            });
+            let new = ctx.pending_key_change.clone().unwrap();
+            if completes {
+                let complete = reestablishment_complete_pdu(0);
+                run_async(uplink_994(&mut task, &from_old, 0, &complete));
+                assert_eq!(key_changes_994(&mut ngap_rx), [(Some(1), None)]);
+            } else {
+                let complete = complete_994(new.transaction_id);
+                run_async(uplink_994(&mut task, &new.security, 0, &complete));
+                assert_eq!(
+                    key_changes_994(&mut ngap_rx),
+                    [(Some(1), Some(new.security.kgnb))]
+                );
+            }
+            let ctx = task.ue_manager.try_find_ue(5).unwrap();
+            assert!(ctx.pending_key_change.is_none() && ctx.pending_reestablishment.is_none());
+            let now = ctx.reestablishment_security.as_ref().unwrap().kgnb;
+            let expected = if completes { from_old } else { new.security };
+            assert_eq!(now, expected.kgnb);
+            assert!(!format!("{ctx:?}").contains("120, 120, 120"), "no key");
+            while rls_rx.try_recv().is_ok() {}
+        }
+    }
+
+    /// #994: NGAP hears of the end of the change that runs and of the one that waits, when
+    /// the UE's connection is lost or an Initial Context Setup brings another key.
+    /// Otherwise its later answers to the AMF would wait for good.
+    #[test]
+    fn changes_of_key_that_nothing_ends_any_more_are_reported_994() {
+        for lost in [true, false] {
+            let (mut task, mut ngap_rx, _rls_rx, sec) = changing_key_994();
+            run_async(task.handle_ue_signalling(RrcMessage::ChangeKgnb {
+                ue_id: 5,
+                change: 2,
+                kgnb: [0x79; 32],
+            }));
+            assert!(key_changes_994(&mut ngap_rx).is_empty());
+            if lost {
+                run_async(task.end_lost_connection(5));
+            } else {
+                run_async(task.take_new_as_security(5, sec.clone()));
+                let ctx = task.ue_manager.try_find_ue(5).unwrap();
+                let now = ctx.reestablishment_security.as_ref().unwrap();
+                assert_eq!(now.kgnb, sec.kgnb);
+                assert!(ctx.pending_key_change.is_none() && ctx.new_kgnb.is_none());
+            }
+            assert_eq!(
+                key_changes_994(&mut ngap_rx),
+                [(Some(1), None), (Some(2), None)]
+            );
+        }
+    }
+
+    /// #994: NGAP hears of a new key that a UE in RRC_INACTIVE was not reached for.
+    #[test]
+    fn a_new_key_for_a_ue_that_is_not_reached_is_reported_994() {
+        let (task, mut ngap_rx, _rls_rx, _sec) = changing_key_994();
+        let held = vec![RrcMessage::ChangeKgnb {
+            ue_id: 5,
+            change: 7,
+            kgnb: [0x79; 32],
+        }];
+        run_async(task.report_undelivered(5, held, UeReleaseRequestCause::RanPagingFailure));
+        assert_eq!(key_changes_994(&mut ngap_rx), [(Some(7), None)]);
+    }
+
+    /// #994: a release in the middle of a change goes out on the new key, which the UE
+    /// has from the command before it.
+    #[test]
+    fn a_release_during_a_change_of_key_is_on_the_new_key_994() {
+        let (mut task, _ngap_rx, mut rls_rx, _sec) = changing_key_994();
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        let new = ctx.pending_key_change.clone().unwrap().security;
+        run_async(task.handle_an_release(5, None));
+        let data = downlink_994(&mut rls_rx).expect("a release");
+        arrival_srb(&new)
+            .unprotect(0, SRB1_PDCP_BEARER, PDCP_DIRECTION_DOWNLINK, data.data())
+            .expect("protected with the new keys");
     }
 
     /// #725: the intra-gNB handover command restates the DRBs the UE was told

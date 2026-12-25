@@ -267,6 +267,7 @@ impl GnbHandoverManager {
             transaction_id,
             // The caller sets the UE's current NCC (#325)
             next_hop_chaining_count: HORIZONTAL_NCC,
+            key_set_change: false,
             // And the UE's DRBs, from what it was told (#725)
             bearers: Vec::new(),
         })
@@ -852,6 +853,9 @@ pub struct HandoverCommand {
     /// had moved on to NCC 1 made it key vertically from an NH the network never
     /// used.
     pub next_hop_chaining_count: u8,
+    /// `keySetChangeIndicator`: the new key comes from a K_gNB that the AMF derived from
+    /// the K_AMF in use (TS 33.501 §6.9.4.4, #994), with NCC 0.
+    pub key_set_change: bool,
     /// The UE's DRBs, restated in the command's `radioBearerConfig` (#725). The
     /// caller sets them from the RRC task's DRB mirror (#671): with `fullConfig`
     /// the UE releases every DRB the command does not name (TS 38.331
@@ -911,7 +915,7 @@ impl HandoverCommand {
                 // UE on the source cell's keys, so a handover would silently keep a key the
                 // source gNB holds — the forward-security loss this issue reports.
                 master_key_update: Some(MasterKeyUpdateParams {
-                    key_set_change_indicator: false,
+                    key_set_change_indicator: self.key_set_change,
                     next_hop_chaining_count: self.next_hop_chaining_count,
                     nas_container: None,
                 }),
@@ -1173,6 +1177,7 @@ mod tests {
             new_ue_id: None,
             transaction_id: 5,
             next_hop_chaining_count: 0,
+            key_set_change: false,
             bearers: Vec::new(),
         };
 
@@ -1256,6 +1261,7 @@ mod tests {
             new_ue_id: None,
             transaction_id: 1,
             next_hop_chaining_count: 0,
+            key_set_change: false,
             bearers: sessions_725(),
         };
         let pdu = cmd.build_rrc_pdu().expect("the command must encode");
