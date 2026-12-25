@@ -3550,6 +3550,8 @@ impl RrcTask {
             for msg in self.ran_paging.take(result.ue_id) {
                 self.deliver_signalling(msg).await;
             }
+            // After all of them: of two new keys the UE has the second
+            Box::pin(self.change_waiting_keys()).await;
         }
     }
 
@@ -3572,6 +3574,7 @@ impl RrcTask {
             .is_some_and(RrcUeContext::is_resuming);
         if !resuming && !self.ue_manager.is_suspended(ue_id) {
             self.deliver_signalling(msg).await;
+            Box::pin(self.change_waiting_keys()).await;
             return;
         }
         if let Err(msg) = self.ran_paging.hold(ue_id, msg) {
@@ -3612,7 +3615,6 @@ impl RrcTask {
                 if let Some(old) = not_used {
                     self.report_key_change(ue_id, Some(old.change), None).await;
                 }
-                Box::pin(self.change_waiting_keys()).await;
             }
             _ => {}
         }

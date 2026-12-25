@@ -528,6 +528,8 @@ async fn a_new_kgnb_that_the_ue_does_not_take_is_refused_to_the_amf_994() {
 }
 
 /// #994: a UE in RRC_INACTIVE is paged for the new key, and gets it when it is back.
+/// The AMF has no answer until then. Of two keys that waited the UE ends on the second,
+/// and each request has its answer.
 #[tokio::test]
 async fn a_new_kgnb_waits_for_a_suspended_ue_994() {
     let (gnb, ue) = shipped();
@@ -545,8 +547,16 @@ async fn a_new_kgnb_waits_for_a_suspended_ue_994() {
     s.ue.set_kamf(kamf);
     s.ue.set_security_mode_kgnb(Some(kgnb));
     s.on_air.clear();
-    s.amf_sends(ue_context_modification(1, &kgnb)).await;
+    s.to_amf.clear();
+    for key in [[0x5A; 32], kgnb] {
+        s.amf_sends(ue_context_modification(1, &key)).await;
+    }
     assert!(s.on_air.is_empty(), "nothing on SRB1 of a suspended UE");
+    let answers = |s: &Stack| -> Vec<u8> {
+        let answers = s.to_amf.iter().filter(|pdu| pdu[1] == 40);
+        answers.map(|pdu| pdu[0]).collect()
+    };
+    assert!(answers(&s).is_empty(), "no answer while the keys wait");
 
     s.uplink_nas(&SERVICE_REQUEST).await;
     // The sweep of the gNB's RRC task
@@ -556,6 +566,7 @@ async fn a_new_kgnb_waits_for_a_suspended_ue_994() {
         key = s.ue.as_security().map(|keys| keys.kgnb);
         let star = derive_kgnb_star(&kgnb, phys_cell_id_from_nci(s.nci), s.dl_arfcn);
         if key == Some(star) {
+            assert_eq!(answers(&s), [0x40, 0x20], "FAILURE, RESPONSE");
             s.both_ways_protected(1, 0x41).await;
             return;
         }
