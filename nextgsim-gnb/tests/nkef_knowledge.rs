@@ -87,7 +87,7 @@ impl Gnb {
             ue_id,
             pdu: OctetString::from_slice(&[0x7e, 0x00, 0x41]),
             rrc_establishment_cause: 3,
-            s_tmsi: None,
+            registered_amf: None,
             s_nssai_list: vec![],
         })
         .await;
