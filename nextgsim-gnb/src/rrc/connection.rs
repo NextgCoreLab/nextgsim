@@ -762,6 +762,12 @@ impl RrcConnectionManager {
             }
         };
 
+        // The release goes out under the current keys (TS 38.331 §5.3.8.3), which
+        // leave with the context below.
+        let rrc_release_pdu = ue_mgr
+            .try_find_ue_mut(ue_id)?
+            .protect_dl_dcch(rrc_release_pdu)?;
+
         let suspended = ue_mgr.suspend_ue(
             ue_id,
             full_i_rnti,

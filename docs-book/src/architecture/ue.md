@@ -293,7 +293,11 @@ gNB and UE together. When on, the RRC task decodes the AS `SecurityModeCommand`
 (`nextgsim_rrc::procedures::security_mode::decode_security_mode_command`), derives
 the AS keys (`AsSecurityContext::derive_from_kgnb`, using the `KgNB` handed down
 from the NAS plane), and replies with `SecurityModeComplete`; SRB1 then runs
-through the shared PDCP layer in `nextgsim-pdcp`. The derivation is
+through the shared PDCP layer in `nextgsim-pdcp`. From the SecurityModeCommand on
+each SRB1 message has a PDCP header with a 12-bit SN, which gives its COUNT (TS
+38.323 §5.2.2.1); messages before it have no header. A message that fails its
+integrity check starts a re-establishment, a resume runs on new keys, and
+RRC_IDLE keeps none. The derivation is
 **fail-closed** (no KgNB/algorithm → not activated), and NEA1/NEA2/NEA3 all
 work (NEA3 used to be refused). `security.rs`
 also implements the ShortMAC-I (TS 38.331 §5.3.7.4) and resumeMAC-I (§5.3.13.3)

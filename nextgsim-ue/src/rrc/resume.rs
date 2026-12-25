@@ -430,13 +430,13 @@ impl ResumeProcedure {
 
     /// Handles an `RRCRelease` received in response to `RRCResumeRequest`.
     ///
-    /// The network is releasing the connection entirely; UE goes to IDLE.
-    /// Stops T319 and marks procedure as failed.
-    pub fn on_release_received(&mut self, rrc_sm: &mut RrcStateMachine) {
-        tracing::info!("RRC Release received during resume — moving to RRC_IDLE");
+    /// Stops T319 and ends the procedure. The caller applies the release: with a
+    /// suspendConfig the UE stays in RRC_INACTIVE, without one it goes to
+    /// RRC_IDLE (TS 38.331 §5.3.8.3, #935).
+    pub fn on_release_received(&mut self) {
+        tracing::info!("RRC Release received during resume");
         self.t319_deadline = None;
         self.state = ResumeProcedureState::Failed;
-        let _ = rrc_sm.on_rrc_release();
     }
 
     /// Handles an `RRCReject` received in response to `RRCResumeRequest1`
@@ -752,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn test_on_release_received_moves_to_idle() {
+    fn a_release_ends_the_procedure_and_stops_t319() {
         let sm_ref = setup_inactive_sm();
         let mut proc = ResumeProcedure::new();
         let _ = proc.initiate(
@@ -764,11 +764,10 @@ mod tests {
             &sm_ref,
         );
 
-        let mut sm = setup_inactive_sm();
-        proc.on_release_received(&mut sm);
+        proc.on_release_received();
 
         assert_eq!(proc.state(), ResumeProcedureState::Failed);
-        assert_eq!(sm.state(), RrcState::Idle);
+        assert!(!proc.is_in_progress() && !proc.t319_expired());
     }
 
     #[test]

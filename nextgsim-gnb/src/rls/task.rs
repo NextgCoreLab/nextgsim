@@ -26,7 +26,7 @@ use nextgsim_rlc::{RlcEntity, RlcMode};
 use nextgsim_rls::{
     codec, DistanceModel, GnbCellTracker, GnbTrackerEvent, PduType, RlsHeartbeatAck,
     RlsMessage as RlsProtocolMessage, RlsPduTransmission, RlsPduTransmissionAck, RrcChannel,
-    ShadowedModel, Shadowing, SimCoord,
+    ShadowedModel, Shadowing, SimCoord, SrbPoll, SrbReceived, SrbReceiver, SrbSender, SrbSequence,
 };
 use nextgsim_rrc::procedures::drb_l2_config::{DrbRlcMode, DRB_RLC_SN_SIZE};
 
@@ -35,6 +35,8 @@ pub const DEFAULT_RLS_PORT: u16 = 4997;
 
 /// Heartbeat check interval in milliseconds
 const HEARTBEAT_CHECK_INTERVAL_MS: u64 = 500;
+/// How often unacknowledged DCCH messages are looked at (#925).
+const SRB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Maximum UDP receive buffer size
 const UDP_BUFFER_SIZE: usize = 65535;
@@ -76,6 +78,10 @@ pub struct RlsTask {
     sti_to_ue_id: HashMap<u64, i32>,
     /// Pending acknowledgments per UE (UE ID -> list of PDU IDs)
     pending_acks: HashMap<i32, Vec<u32>>,
+    /// The DL-DCCH messages each UE has not acknowledged (#925)
+    srb_senders: HashMap<i32, SrbSender>,
+    /// The UL-DCCH sequence of each UE (#925)
+    srb_receivers: HashMap<i32, SrbReceiver<RlsPduTransmission>>,
     /// gNB STI (Simulated Transmission Identifier)
     sti: u64,
     /// UDP socket for RLS communication
@@ -238,6 +244,8 @@ impl RlsTask {
             ue_addresses: HashMap::new(),
             sti_to_ue_id: HashMap::new(),
             pending_acks: HashMap::new(),
+            srb_senders: HashMap::new(),
+            srb_receivers: HashMap::new(),
             sti,
             socket: None,
             bind_address,
@@ -286,6 +294,8 @@ impl RlsTask {
             ue_addresses: HashMap::new(),
             sti_to_ue_id: HashMap::new(),
             pending_acks: HashMap::new(),
+            srb_senders: HashMap::new(),
+            srb_receivers: HashMap::new(),
             sti,
             socket: None,
             bind_address,
@@ -645,6 +655,7 @@ impl RlsTask {
             payload: drb_id as u32,
             pdu: Bytes::from(pdu),
             c_rnti: None,
+            srb: None,
         };
         self.send_rls_message(dest, &RlsProtocolMessage::PduTransmission(transmission))
             .await;
@@ -1021,6 +1032,22 @@ impl RlsTask {
         // Update UE address if changed
         self.ue_addresses.insert(ue_id, source);
 
+        let on_ccch = matches!(
+            RrcChannel::from_u32(pdu.payload),
+            Some(RrcChannel::UlCcch | RrcChannel::UlCcch1)
+        );
+        if pdu.pdu_type == PduType::Rrc && on_ccch {
+            // The UE starts a connection or establishes it again: what its old
+            // SRB1 had not delivered is not awaited any more (#925).
+            if let Some(sender) = self.srb_senders.get_mut(&ue_id) {
+                sender.discard();
+            }
+        }
+        if let (PduType::Rrc, Some(at)) = (pdu.pdu_type, pdu.srb) {
+            self.receive_srb_message(ue_id, source, at, pdu).await;
+            return;
+        }
+
         // Queue acknowledgment if PDU ID is non-zero
         if pdu.pdu_id != 0 {
             self.pending_acks.entry(ue_id).or_default().push(pdu.pdu_id);
@@ -1037,6 +1064,58 @@ impl RlsTask {
                 warn!("Received reserved PDU type from UE[{}]", ue_id);
             }
         }
+    }
+
+    /// A numbered UL-DCCH message (#925): acknowledged at once, and handed to RRC
+    /// with those that waited for it.
+    async fn receive_srb_message(
+        &mut self,
+        ue_id: i32,
+        source: SocketAddr,
+        at: SrbSequence,
+        pdu: &RlsPduTransmission,
+    ) {
+        let receiver = self.srb_receivers.entry(ue_id).or_default();
+        let SrbReceived::Accepted(messages) = receiver.receive(at, pdu.clone()) else {
+            warn!("UE[{ue_id}]: too many DCCH messages wait for an earlier one; not kept");
+            return;
+        };
+        let ack = RlsPduTransmissionAck::with_pdu_ids(self.sti, vec![pdu.pdu_id]);
+        self.send_rls_message(source, &RlsProtocolMessage::PduTransmissionAck(ack))
+            .await;
+        for message in messages {
+            self.handle_uplink_rrc(ue_id, &message);
+        }
+    }
+
+    /// Repeats the DL-DCCH messages that are not acknowledged in time (#925). A
+    /// UE that does not answer at all is found by its missing heartbeats.
+    async fn poll_srb_senders(&mut self) {
+        let now = Instant::now();
+        let mut repeat = Vec::new();
+        for (ue_id, sender) in &mut self.srb_senders {
+            match sender.poll(now) {
+                SrbPoll::Repeat(messages) => {
+                    if let Some(&dest) = self.ue_addresses.get(ue_id) {
+                        repeat.extend(messages.into_iter().map(|m| (dest, m)));
+                    }
+                }
+                SrbPoll::Failed(lost) => {
+                    warn!("UE[{ue_id}] acknowledges no DL-DCCH message; {lost} given up");
+                }
+            }
+        }
+        for (dest, message) in repeat {
+            debug!("DL-DCCH message {} sent again", message.pdu_id);
+            self.send_rls_message(dest, &RlsProtocolMessage::PduTransmission(message))
+                .await;
+        }
+    }
+
+    /// Forgets the DCCH sequences of UE `ue_id`.
+    fn forget_srb_link(&mut self, ue_id: i32) {
+        self.srb_senders.remove(&ue_id);
+        self.srb_receivers.remove(&ue_id);
     }
 
     /// The first uplink of a UE that is back under its old id says whether it still
@@ -1071,6 +1150,7 @@ impl RlsTask {
         self.sti_to_ue_id.insert(sti, tracker_id);
         self.ue_addresses.remove(&old_id);
         self.pending_acks.remove(&old_id);
+        self.forget_srb_link(old_id);
         self.ue_grant_ceiling.remove(&old_id);
         self.task_base.ue_distances.remove(old_id);
         self.to_rrc
@@ -1231,7 +1311,14 @@ impl RlsTask {
     /// Handles PDU transmission acknowledgment
     fn handle_pdu_ack(&mut self, ack: &RlsPduTransmissionAck) {
         debug!("PDU ack received: {} PDUs acknowledged", ack.pdu_ids.len());
-        // PDU acknowledgment tracking can be extended here if needed
+        // An ack carries the UE's STI, and PDU identifiers are unique in this gNB
+        if let Some(sender) = self
+            .sti_to_ue_id
+            .get(&ack.sti)
+            .and_then(|ue_id| self.srb_senders.get_mut(ue_id))
+        {
+            sender.acknowledge(&ack.pdu_ids);
+        }
     }
 
     /// Handles downlink RRC message from RRC task
@@ -1258,14 +1345,24 @@ impl RlsTask {
             data.len()
         );
 
-        let pdu = RlsPduTransmission {
+        let mut pdu = RlsPduTransmission {
             sti: self.sti,
             pdu_type: PduType::Rrc,
             pdu_id,
             payload: rrc_channel as u32,
             pdu: Bytes::copy_from_slice(data.data()),
             c_rnti: None,
+            srb: None,
         };
+        let sender = self.srb_senders.entry(ue_id).or_default();
+        match rrc_channel {
+            RrcChannel::DlDcch if pdu_id != 0 => {
+                sender.send(&mut pdu, Instant::now());
+            }
+            // The RRCSetup or RRCReject of a new connection
+            RrcChannel::DlCcch => sender.discard(),
+            _ => {}
+        }
 
         let msg = RlsProtocolMessage::PduTransmission(pdu);
         self.send_rls_message(dest, &msg).await;
@@ -1322,6 +1419,7 @@ impl RlsTask {
             payload: rrc_channel as u32,
             pdu: Bytes::copy_from_slice(data.data()),
             c_rnti: None,
+            srb: None,
         };
         let msg = RlsProtocolMessage::PduTransmission(pdu);
 
@@ -1410,6 +1508,7 @@ impl RlsTask {
                 payload: drb_id as u32,
                 pdu: Bytes::from(rlc_pdu),
                 c_rnti: None,
+                srb: None,
             };
             let msg = RlsProtocolMessage::PduTransmission(transmission);
             // D441A (#465): through the cell's capacity-C FIFO instead of
@@ -1598,6 +1697,13 @@ impl RlsTask {
                 *id = to;
             }
         }
+        self.forget_srb_link(to);
+        if let Some(sender) = self.srb_senders.remove(&from) {
+            self.srb_senders.insert(to, sender);
+        }
+        if let Some(receiver) = self.srb_receivers.remove(&from) {
+            self.srb_receivers.insert(to, receiver);
+        }
         if let Some(acks) = self.pending_acks.remove(&from) {
             self.pending_acks.insert(to, acks);
         }
@@ -1658,6 +1764,7 @@ impl RlsTask {
 
         self.ue_addresses.remove(&ue_id_i32);
         self.pending_acks.remove(&ue_id_i32);
+        self.forget_srb_link(ue_id_i32);
         self.task_base.ue_distances.remove(ue_id_i32);
         // Find and remove STI mapping
         let sti_to_remove: Vec<u64> = self
@@ -1741,6 +1848,8 @@ impl Task for RlsTask {
         // races the first received packet, so whether periodic work runs before
         // or after it is chance.
         heartbeat_timer.tick().await;
+        let mut srb_timer = interval(SRB_POLL_INTERVAL);
+        srb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         // Demo D441A (#465): the capacity-C queue is drained on a 1 ms tick, and
         // only exists while the demo is active. Otherwise this branch never fires.
@@ -1846,6 +1955,8 @@ impl Task for RlsTask {
                         self.handle_receive_rls_message(data, source).await;
                     }
                 }
+
+                _ = srb_timer.tick() => self.poll_srb_senders().await,
 
                 // Periodic heartbeat check and ack sending
                 _ = heartbeat_timer.tick() => {
@@ -2652,6 +2763,7 @@ mod tests {
                 payload,
                 pdu: Bytes::from(pdu),
                 c_rnti: None,
+                srb: None,
             }))
         }
 
@@ -2681,6 +2793,85 @@ mod tests {
         match tokio::time::timeout(STOPPED, rx.recv()).await {
             Ok(Some(TaskMessage::Message(RrcMessage::UplinkRrc { data, .. }))) => data.into_vec(),
             other => panic!("expected uplink RRC, got {other:?}"),
+        }
+    }
+
+    /// #925: uplink DCCH messages that are lost, repeated or swapped reach RRC once
+    /// and in order, each acknowledged at once. A downlink one is sent again until
+    /// the UE acknowledges it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dcch_messages_survive_loss_repetition_and_reordering_925() {
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let (ue, ue_id) = TestUe::on_a_running_cell(&task_base, rls_rx, &mut rrc_rx).await;
+        // The next message that is no heartbeat acknowledgement
+        async fn received(ue: &TestUe) -> RlsProtocolMessage {
+            let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+            loop {
+                let len = tokio::time::timeout(STOPPED, ue.socket.recv(&mut buf))
+                    .await
+                    .expect("a datagram")
+                    .unwrap();
+                match codec::decode(&buf[..len]).unwrap() {
+                    RlsProtocolMessage::HeartbeatAck(_) => {}
+                    message => return message,
+                }
+            }
+        }
+
+        let mut sender = SrbSender::default();
+        let messages: Vec<RlsPduTransmission> = (1..=3u8)
+            .map(|id| {
+                let dcch = RrcChannel::UlDcch as u32;
+                let pdu = Bytes::from(vec![id]);
+                let mut m = RlsPduTransmission::rrc(TestUe::STI, u32::from(id), dcch, pdu);
+                sender.send(&mut m, Instant::now());
+                m
+            })
+            .collect();
+        for index in [0, 2, 2, 1, 0] {
+            let message = codec::encode(&RlsProtocolMessage::PduTransmission(
+                messages[index].clone(),
+            ));
+            ue.socket.send_to(&message, ue.gnb).await.unwrap();
+            let RlsProtocolMessage::PduTransmissionAck(ack) = received(&ue).await else {
+                panic!("an acknowledgement");
+            };
+            assert_eq!(ack.pdu_ids, [messages[index].pdu_id]);
+        }
+        for id in 1..=3u8 {
+            assert_eq!(next_uplink_rrc(&mut rrc_rx).await, [id]);
+        }
+
+        let downlink = RlsMessage::DownlinkRrc {
+            ue_id,
+            rrc_channel: RrcChannel::DlDcch,
+            pdu_id: 77,
+            data: OctetString::from_slice(&[9]),
+        };
+        task_base.rls_tx.send(downlink).await.unwrap();
+        for _ in 0..2 {
+            let RlsProtocolMessage::PduTransmission(m) = received(&ue).await else {
+                panic!("the downlink message");
+            };
+            assert_eq!((m.pdu_id, &m.pdu[..]), (77, &[9u8][..]));
+        }
+        let ack = RlsPduTransmissionAck::with_pdu_ids(TestUe::STI, vec![77]);
+        let ack = codec::encode(&RlsProtocolMessage::PduTransmissionAck(ack));
+        ue.socket.send_to(&ack, ue.gnb).await.unwrap();
+        // Past any repetition that was on its way
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+        while ue.socket.try_recv(&mut buf).is_ok() {}
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        while let Ok(len) = ue.socket.try_recv(&mut buf) {
+            assert!(
+                matches!(
+                    codec::decode(&buf[..len]),
+                    Ok(RlsProtocolMessage::HeartbeatAck(_))
+                ),
+                "acknowledged, so not sent again"
+            );
         }
     }
 
@@ -3238,6 +3429,7 @@ mod tests {
                 payload: 1, // PSI 1
                 pdu: Bytes::from(pdu),
                 c_rnti: None,
+                srb: None,
             }))
         };
         let um = |si: nextgsim_rlc::SegmentationInfo, sn: u16, so: Option<u16>, data: Vec<u8>| {
@@ -3407,6 +3599,7 @@ mod tests {
             payload: gbr as u32,
             pdu: Bytes::from(ue_rlc.build_pdu(MAC_GRANT_BYTES).expect("an AM PDU")),
             c_rnti: None,
+            srb: None,
         };
         task.handle_uplink_data(1, &pdu).await;
 
@@ -3500,6 +3693,7 @@ mod tests {
             payload: 5,
             pdu: Bytes::from(polled),
             c_rnti: None,
+            srb: None,
         }));
         ue.send_to(&framed, gnb_addr).await.unwrap();
 
@@ -3550,6 +3744,7 @@ mod tests {
             payload: 5,
             pdu: Bytes::from(nack.encode_sn12()),
             c_rnti: None,
+            srb: None,
         };
         task.handle_uplink_data(1, &pdu).await;
 
@@ -3620,6 +3815,7 @@ mod tests {
                 payload: 5, // PSI 5 — the AM bearer
                 pdu: Bytes::from(pdu),
                 c_rnti: None,
+                srb: None,
             }))
         };
 
@@ -3785,6 +3981,7 @@ mod tests {
             payload: 1, // PSI 1
             pdu: Bytes::from(rlc),
             c_rnti: None,
+            srb: None,
         }));
         ue.send_to(&framed, gnb_addr).await.expect("the lone PDU");
 
@@ -3866,6 +4063,7 @@ mod tests {
                 payload: 1, // PSI 1
                 pdu: Bytes::from(rlc),
                 c_rnti: None,
+                srb: None,
             }));
             ue.send_to(&framed, gnb_addr).await.expect("an uplink PDU");
         }
@@ -3904,6 +4102,7 @@ mod tests {
                 payload: psi,
                 pdu: Bytes::from(first_segment.clone()),
                 c_rnti: None,
+                srb: None,
             };
             task.handle_uplink_data(1, &pdu).await;
         }
@@ -4116,6 +4315,7 @@ mod tests {
             payload: psi as u32,
             pdu: Bytes::from(pdu_bytes),
             c_rnti: None,
+            srb: None,
         };
         task.handle_uplink_data(1, &pdu).await;
         assert_eq!(task.load_window_octets, uplink_len);
@@ -4543,6 +4743,7 @@ mod tests {
             payload,
             pdu: Bytes::from_static(&[0, 0, 0]),
             c_rnti: None,
+            srb: None,
         };
         task.handle_pdu_transmission(STI, ue_addr(), &pdu).await;
     }

@@ -225,9 +225,12 @@ pub enum AsSecurityError {
     /// The received PDCP MAC-I did not match the recomputed MAC-I.
     #[error("PDCP integrity check failed (MAC-I mismatch)")]
     IntegrityCheckFailed,
-    /// The received PDCP payload is shorter than the 32-bit MAC-I trailer.
-    #[error("PDCP payload shorter than the 32-bit MAC-I")]
+    /// The received PDCP PDU is shorter than its header and MAC-I.
+    #[error("PDCP PDU shorter than its header and MAC-I")]
     PduTooShort,
+    /// The PDU has a COUNT that was received before: a repetition or a replay.
+    #[error("PDCP PDU with a COUNT that was received before")]
+    AlreadyReceived,
     /// NEA3 ciphering has no keystream implementation in `nextgsim-crypto`
     /// (only NIA3 integrity exists), so an SRB ciphered with NEA3 cannot be
     /// processed — the caller must fail closed rather than pass it in clear.
@@ -347,9 +350,10 @@ impl AsSecurityContext {
             .protect(count, bearer, direction, plaintext))
     }
 
-    /// PDCP-unprotect a received SRB PDCP payload (TS 38.323 §5.8/§5.9).
+    /// PDCP-unprotect a received SRB PDU that must have the COUNT `count`
+    /// (TS 38.323 §5.8/§5.9).
     ///
-    /// Fail-closed: a MAC mismatch or a too-short payload returns `Err` and the
+    /// Fail-closed: a MAC mismatch or a too-short PDU returns `Err` and the
     /// plaintext is never surfaced (TS 33.501 §6.5).
     pub fn unprotect_srb(
         &self,
@@ -358,15 +362,34 @@ impl AsSecurityContext {
         direction: u8,
         protected: &[u8],
     ) -> Result<Vec<u8>, AsSecurityError> {
-        self.srb_security()?
-            .unprotect(count, bearer, direction, protected)
-            .map_err(|e| match e {
-                SrbSecurityError::PduTooShort => AsSecurityError::PduTooShort,
-                SrbSecurityError::IntegrityCheckFailed => AsSecurityError::IntegrityCheckFailed,
-                SrbSecurityError::UnknownAlgorithm(_) => {
-                    AsSecurityError::UnsupportedCipheringAlgorithm
-                }
-            })
+        Ok(self
+            .srb_security()?
+            .unprotect(count, bearer, direction, protected)?)
+    }
+
+    /// [`Self::unprotect_srb`] for a PDU with the COUNT `next` or a later one;
+    /// the COUNT is returned with the plaintext (TS 38.323 §5.2.2.1).
+    pub fn receive_srb(
+        &self,
+        next: u32,
+        bearer: u8,
+        direction: u8,
+        protected: &[u8],
+    ) -> Result<(u32, Vec<u8>), AsSecurityError> {
+        Ok(self
+            .srb_security()?
+            .receive(next, bearer, direction, protected)?)
+    }
+}
+
+impl From<SrbSecurityError> for AsSecurityError {
+    fn from(e: SrbSecurityError) -> Self {
+        match e {
+            SrbSecurityError::PduTooShort => Self::PduTooShort,
+            SrbSecurityError::IntegrityCheckFailed => Self::IntegrityCheckFailed,
+            SrbSecurityError::AlreadyReceived => Self::AlreadyReceived,
+            SrbSecurityError::UnknownAlgorithm(_) => Self::UnsupportedCipheringAlgorithm,
+        }
     }
 }
 
@@ -598,10 +621,9 @@ mod tests {
     /// (downlink).
     const GOLDEN_SMC_MAC_I_NIA2: [u8; 4] = [0xDD, 0x1B, 0x43, 0xA0];
 
-    /// Golden NEA2-protected SRB payload: AES-CTR (128-NEA2) of `msg || MAC-I`
-    /// with K_RRCenc = F0F1..FF, COUNT=1, BEARER=0, DIRECTION=0 (uplink),
-    /// msg = [0x20,0x08,0x10].
-    const GOLDEN_SRB_NEA2_UL_COUNT1: [u8; 7] = [0x0B, 0x91, 0x1F, 0x9B, 0x04, 0x58, 0x54];
+    /// Golden NEA2 ciphertext: AES-CTR (128-NEA2) of msg = [0x20,0x08,0x10] with
+    /// K_RRCenc = F0F1..FF, COUNT=1, BEARER=0, DIRECTION=0 (uplink).
+    const GOLDEN_SRB_NEA2_UL_COUNT1: [u8; 3] = [0x0B, 0x91, 0x1F];
 
     #[test]
     fn test_pdcp_mac_i_golden_nia2() {
@@ -630,12 +652,27 @@ mod tests {
         let prot = ctx
             .protect_srb(1, SRB1_BEARER, DIRECTION_UPLINK, &msg)
             .unwrap();
-        assert_eq!(prot.as_slice(), GOLDEN_SRB_NEA2_UL_COUNT1);
-        assert_eq!(
-            prot.len(),
-            msg.len() + 4,
-            "SRB PDCP appends a 4-octet MAC-I"
+        let header = [0x00, 0x01];
+        assert_eq!(prot[..2], header, "the SN of COUNT 1, not ciphered");
+        assert_eq!(prot[2..5], GOLDEN_SRB_NEA2_UL_COUNT1);
+        // The whole PDU, from the KAT-anchored primitives (TS 38.323 §5.8, §5.9)
+        let signed = [&header[..], &msg[..]].concat();
+        let mac = nextgsim_crypto::nia::nia2_compute_mac(
+            1,
+            SRB1_BEARER,
+            DIRECTION_UPLINK,
+            &ctx.k_rrc_int,
+            &signed,
         );
+        let mut ciphered = [&msg[..], &mac[..]].concat();
+        nextgsim_crypto::nea::nea2_encrypt(
+            1,
+            SRB1_BEARER,
+            DIRECTION_UPLINK,
+            &ctx.k_rrc_enc,
+            &mut ciphered,
+        );
+        assert_eq!(prot[2..], ciphered);
     }
 
     #[test]
@@ -654,15 +691,18 @@ mod tests {
     #[test]
     fn test_pdcp_srb_roundtrip_nea0_leaves_plaintext() {
         // NEA0 (the matched-sim ciphering choice): the RRC PDU stays in clear,
-        // only the MAC-I is appended.
+        // between the PDCP header and the MAC-I.
         let mut ctx = test_ctx(IntegrityAlgorithm::Nia2);
         ctx.ciphering_algorithm = CipheringAlgorithm::Nea0;
         let msg = [0x20u8, 0x08, 0x10];
         let prot = ctx
             .protect_srb(0, SRB1_BEARER, DIRECTION_DOWNLINK, &msg)
             .unwrap();
-        assert_eq!(&prot[..msg.len()], &msg, "NEA0 leaves the RRC PDU in clear");
-        assert_eq!(&prot[msg.len()..], &GOLDEN_SMC_MAC_I_NIA2);
+        assert_eq!(prot[2..5], msg, "NEA0 leaves the RRC PDU in clear");
+        assert_eq!(
+            prot[5..],
+            ctx.compute_rrc_mac_i(0, SRB1_BEARER, DIRECTION_DOWNLINK, &prot[..5])
+        );
         assert_eq!(
             ctx.unprotect_srb(0, SRB1_BEARER, DIRECTION_DOWNLINK, &prot)
                 .unwrap(),
@@ -677,7 +717,7 @@ mod tests {
         let mut prot = ctx
             .protect_srb(0, SRB1_BEARER, DIRECTION_DOWNLINK, &msg)
             .unwrap();
-        prot[0] ^= 0x01; // flip one ciphertext bit
+        prot[2] ^= 0x01; // flip one ciphertext bit
         assert_eq!(
             ctx.unprotect_srb(0, SRB1_BEARER, DIRECTION_DOWNLINK, &prot),
             Err(AsSecurityError::IntegrityCheckFailed)
@@ -723,9 +763,9 @@ mod tests {
         let protected = ctx
             .protect_srb(0, SRB1_BEARER, DIRECTION_UPLINK, &msg)
             .expect("NEA3 must protect, not fail closed");
-        assert_eq!(protected.len(), msg.len() + 4, "the MAC-I must be appended");
+        assert_eq!(protected.len(), 2 + msg.len() + 4, "header and MAC-I");
         assert_ne!(
-            &protected[..msg.len()],
+            &protected[2..2 + msg.len()],
             &msg[..],
             "NEA3 must actually cipher: an apply_ciphering that silently did \
              nothing would still round trip"

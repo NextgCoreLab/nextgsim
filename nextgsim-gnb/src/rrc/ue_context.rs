@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use super::redcap::RedCapProcessor;
+use super::task::{PDCP_DIRECTION_DOWNLINK, SRB1_PDCP_BEARER};
 use super::transaction::RrcTransactionAllocator;
 use crate::tasks::GutiMobileIdentity;
 use nextgsim_common::OctetString;
@@ -187,6 +188,8 @@ pub struct RrcUeContext {
     /// Starts at 0: the UE's first protected uplink PDU is the
     /// SecurityModeComplete.
     ul_pdcp_count: u32,
+    /// Uplink SRB1 PDUs that failed their integrity check (#924).
+    pub(crate) ul_integrity_failures: u64,
     /// An integrity-protected SecurityModeCommand went out and no answer has
     /// arrived: the next UL-DCCH PDU is a SecurityModeComplete integrity
     /// protected at UL COUNT 0, or an unprotected SecurityModeFailure (#285).
@@ -252,6 +255,7 @@ impl RrcUeContext {
             as_security_active: false,
             dl_pdcp_count: 1,
             ul_pdcp_count: 0,
+            ul_integrity_failures: 0,
             smc_awaiting_answer: false,
             dl_protection_active: false,
             smc_complete_verified: false,
@@ -355,16 +359,44 @@ impl RrcUeContext {
         c
     }
 
+    /// Protects a DL-DCCH message at the next downlink COUNT (TS 38.323 §5.8, §5.9).
+    /// It stays as it is while downlink protection is off: the SecurityModeCommand
+    /// has its own path, and what precedes it goes in the clear. `None` when
+    /// protection is on but the security state is unusable.
+    pub(crate) fn protect_dl_dcch(&mut self, data: OctetString) -> Option<OctetString> {
+        if !self.dl_protection_active {
+            return Some(data);
+        }
+        let security = self.srb_security()?;
+        let count = self.next_dl_pdcp_count();
+        // TS 38.331 §5.3.7.5: the RRCReestablishment is integrity protected and NOT
+        // ciphered; ciphering resumes after it (#285).
+        let pdu = if std::mem::take(&mut self.dl_next_integrity_only) {
+            security.protect_integrity_only(
+                count,
+                SRB1_PDCP_BEARER,
+                PDCP_DIRECTION_DOWNLINK,
+                data.data(),
+            )
+        } else {
+            security.protect(
+                count,
+                SRB1_PDCP_BEARER,
+                PDCP_DIRECTION_DOWNLINK,
+                data.data(),
+            )
+        };
+        Some(OctetString::from_slice(&pdu))
+    }
+
     /// The next expected uplink PDCP COUNT, without taking it (#406).
     pub fn peek_ul_pdcp_count(&self) -> u32 {
         self.ul_pdcp_count
     }
 
-    /// Takes the next expected uplink PDCP COUNT.
-    pub fn next_ul_pdcp_count(&mut self) -> u32 {
-        let c = self.ul_pdcp_count;
-        self.ul_pdcp_count = self.ul_pdcp_count.wrapping_add(1);
-        c
+    /// An uplink PDU with this COUNT has verified; the one after it is expected.
+    pub fn ul_pdcp_received(&mut self, count: u32) {
+        self.ul_pdcp_count = count.wrapping_add(1);
     }
 
     /// Stores the UE-NR-Capability container received in UECapabilityInformation

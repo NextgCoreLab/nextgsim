@@ -87,8 +87,8 @@ use nextgsim_common::OctetString;
 use nextgsim_pdcp::Pdcp;
 use nextgsim_rlc::{RlcAmConfig, RlcEntity, RlcMode, SnSize};
 use nextgsim_rls::{
-    codec, CellSearchEvent, RlsMessage as RlsProtocolMessage, RlsTransport, RrcChannel,
-    TransportEvent, UeCellSearch,
+    codec, CellSearchEvent, RlsMessage as RlsProtocolMessage, RlsTransport, RrcChannel, SrbPoll,
+    SrbReceived, SrbReceiver, SrbSender, SrbSequence, TransportEvent, UeCellSearch,
 };
 use nextgsim_rrc::procedures::{
     ReceivedLogicalChannelConfig, ReceivedPdcpConfig, ReceivedRlcConfig,
@@ -118,6 +118,8 @@ pub const GNB_SEARCH_RERESOLVE_INTERVAL: Duration = Duration::from_secs(5);
 
 const HEARTBEAT_INTERVAL_MS: u64 = 1000;
 const LOST_CELL_CHECK_INTERVAL_MS: u64 = 500;
+/// How often unacknowledged DCCH messages are looked at (#925).
+const SRB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const UDP_BUFFER_SIZE: usize = 65535;
 
 /// MAC grant size handed to RLC when building PDUs.
@@ -162,6 +164,10 @@ pub struct RlsTask {
     cell_search: UeCellSearch,
     transport: RlsTransport,
     cell_addresses: HashMap<i32, SocketAddr>,
+    /// The UL-DCCH messages each cell has not acknowledged (#925)
+    srb_senders: HashMap<i32, SrbSender>,
+    /// The DL-DCCH sequence of each cell (#925)
+    srb_receivers: HashMap<i32, SrbReceiver<(RrcChannel, OctetString)>>,
     serving_cell: Option<i32>,
     /// The C-RNTI a handover assigned in the serving cell, stamped on uplink RRC
     /// PDUs (`RlsMessage::SetCRnti`, #355 review).
@@ -351,6 +357,8 @@ impl RlsTask {
             cell_search,
             transport: RlsTransport::new(sti),
             cell_addresses: HashMap::new(),
+            srb_senders: HashMap::new(),
+            srb_receivers: HashMap::new(),
             serving_cell: None,
             serving_c_rnti: None,
             socket: None,
@@ -1129,6 +1137,8 @@ impl RlsTask {
         info!("Cell lost: cell_id={}", cell_id);
         let cell_id = cell_id as i32;
         self.cell_addresses.remove(&cell_id);
+        self.srb_senders.remove(&cell_id);
+        self.srb_receivers.remove(&cell_id);
         if self.serving_cell == Some(cell_id) {
             self.serving_cell = None;
             self.transport.clear_serving_endpoint();
@@ -1267,8 +1277,81 @@ impl RlsTask {
             RlsProtocolMessage::PduTransmission(pdu) => {
                 self.handle_pdu_transmission(source, &pdu).await
             }
-            RlsProtocolMessage::PduTransmissionAck(ack) => self.transport.process_pdu_ack(&ack),
+            RlsProtocolMessage::PduTransmissionAck(ack) => {
+                self.transport.process_pdu_ack(&ack);
+                for sender in self.srb_senders.values_mut() {
+                    sender.acknowledge(&ack.pdu_ids);
+                }
+            }
             RlsProtocolMessage::Heartbeat(_) => debug!("Ignoring heartbeat from {}", source),
+        }
+    }
+
+    /// A numbered DL-DCCH message (#925): acknowledged at once, and handed to RRC
+    /// with those that waited for it.
+    async fn receive_srb_message(
+        &mut self,
+        cell_id: i32,
+        source: SocketAddr,
+        at: SrbSequence,
+        channel: RrcChannel,
+        pdu: &nextgsim_rls::RlsPduTransmission,
+    ) {
+        let message = (channel, OctetString::from_slice(&pdu.pdu));
+        let receiver = self.srb_receivers.entry(cell_id).or_default();
+        let SrbReceived::Accepted(messages) = receiver.receive(at, message) else {
+            warn!("Too many DCCH messages wait for an earlier one; the last one is not kept");
+            return;
+        };
+        let ack = nextgsim_rls::RlsPduTransmissionAck::with_pdu_ids(self.sti, vec![pdu.pdu_id]);
+        self.send_rls_message(source, &RlsProtocolMessage::PduTransmissionAck(ack))
+            .await;
+        for (channel, pdu) in messages {
+            let _ = self
+                .task_base
+                .rrc_tx
+                .send(RrcMessage::DownlinkRrcDelivery {
+                    cell_id,
+                    channel,
+                    pdu,
+                })
+                .await;
+        }
+    }
+
+    /// Repeats the UL-DCCH messages that are not acknowledged in time (#925).
+    /// When the serving cell does not acknowledge any more, that is a radio link
+    /// failure (TS 38.331 §5.3.10.3).
+    async fn poll_srb_senders(&mut self) {
+        let now = Instant::now();
+        let mut repeat = Vec::new();
+        let mut failed = false;
+        for (cell_id, sender) in &mut self.srb_senders {
+            match sender.poll(now) {
+                SrbPoll::Repeat(messages) => {
+                    if let Some(&dest) = self.cell_addresses.get(cell_id) {
+                        repeat.extend(messages.into_iter().map(|m| (dest, m)));
+                    }
+                }
+                SrbPoll::Failed(lost) => {
+                    warn!("Cell {cell_id} acknowledges no UL-DCCH message; {lost} given up");
+                    failed |= self.serving_cell == Some(*cell_id);
+                }
+            }
+        }
+        for (dest, message) in repeat {
+            debug!("UL-DCCH message {} sent again", message.pdu_id);
+            self.send_rls_message(dest, &RlsProtocolMessage::PduTransmission(message))
+                .await;
+        }
+        if failed {
+            let _ = self
+                .task_base
+                .rrc_tx
+                .send(RrcMessage::RadioLinkFailure {
+                    cause: RlfCause::MaxRetransmissions,
+                })
+                .await;
         }
     }
 
@@ -1344,6 +1427,12 @@ impl RlsTask {
                 return;
             }
         };
+
+        if let (Some(at), Some(channel)) = (pdu.srb, RrcChannel::from_u32(pdu.payload)) {
+            self.receive_srb_message(cell_id, source, at, channel, pdu)
+                .await;
+            return;
+        }
 
         // Set when an AM bearer received data and may owe a STATUS report; the
         // send happens after the loop so the entity borrow is released first. Names the
@@ -1511,6 +1600,12 @@ impl RlsTask {
     fn handle_assign_current_cell(&mut self, cell_id: i32) {
         if self.cell_search.get_cell(cell_id as u32).is_some() {
             info!("Assigning serving cell: cell_id={}", cell_id);
+            // SRB1 of the cell that is left is gone, with what it had not delivered
+            for (cell, sender) in &mut self.srb_senders {
+                if *cell != cell_id {
+                    sender.discard();
+                }
+            }
             self.serving_cell = Some(cell_id);
             self.serving_c_rnti = None;
             self.transport.set_serving_endpoint(cell_id as u32);
@@ -1524,6 +1619,8 @@ impl RlsTask {
         self.sti = rand::random::<u64>();
         self.serving_cell = None;
         self.cell_addresses.clear();
+        self.srb_senders.clear();
+        self.srb_receivers.clear();
         self.transport = RlsTransport::new(self.sti);
         let search_space: Vec<SocketAddr> = self.effective_search_space();
         self.cell_search = UeCellSearch::new(self.sti, search_space);
@@ -1573,6 +1670,16 @@ impl RlsTask {
         ) {
             Ok(mut transmission) => {
                 transmission.c_rnti = self.serving_c_rnti;
+                let sender = self.srb_senders.entry(cell_id).or_default();
+                match channel {
+                    RrcChannel::UlDcch if require_ack => {
+                        sender.send(&mut transmission, Instant::now());
+                    }
+                    // A new connection starts, or this one is established again:
+                    // the old SRB1 has nothing more to deliver.
+                    RrcChannel::UlCcch | RrcChannel::UlCcch1 => sender.discard(),
+                    _ => {}
+                }
                 self.send_rls_message(dest, &RlsProtocolMessage::PduTransmission(transmission))
                     .await
             }
@@ -1865,6 +1972,8 @@ impl Task for RlsTask {
         // heartbeat timer above deliberately keeps its immediate tick: that one
         // starts cell discovery.
         lost_cell_timer.tick().await;
+        let mut srb_timer = interval(SRB_POLL_INTERVAL);
+        srb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The next motion update (nextgsim#825), after start-up. A change before
         // now is in the first heartbeat.
         let mut motion_due = self
@@ -1905,6 +2014,7 @@ impl Task for RlsTask {
                 }
                 _ = resolve_timer.tick(), if has_hosts => self.start_reresolve(),
                 Some(results) = self.resolve_rx.recv() => self.apply_resolutions(results),
+                _ = srb_timer.tick() => self.poll_srb_senders().await,
                 _ = lost_cell_timer.tick() => {
                     self.check_lost_cells().await;
                     self.send_pending_acks().await;
@@ -2924,6 +3034,89 @@ mod tests {
             panic!("not a PDU transmission");
         };
         assert_eq!(t.c_rnti, None, "a new serving cell clears it");
+    }
+
+    /// #925: DCCH messages that are lost, repeated or swapped on the way. In the
+    /// downlink RRC gets each one once and in order, and each is acknowledged at
+    /// once. In the uplink an unacknowledged one is sent again.
+    #[tokio::test]
+    async fn dcch_messages_survive_loss_repetition_and_reordering_925() {
+        use nextgsim_rls::RlsPduTransmission;
+        let gnb = UdpSocket::bind("127.0.0.1:0").await.expect("gNB socket");
+        let gnb_addr = gnb.local_addr().unwrap();
+        let (task_base, _app_rx, _nas_rx, mut rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let config = RlsTaskConfig {
+            gnb_search_list: vec![gnb_addr],
+            ..Default::default()
+        };
+        let mut task = RlsTask::new(task_base, config);
+        task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let ack = nextgsim_rls::RlsHeartbeatAck::with_dbm(0x10, -60);
+        task.handle_heartbeat_ack(gnb_addr, &ack).await;
+        task.handle_rls_message(RlsMessage::AssignCurrentCell { cell_id: 0 })
+            .await;
+        while rrc_rx.try_recv().is_ok() {}
+        async fn received(gnb: &UdpSocket) -> RlsProtocolMessage {
+            let mut buf = [0u8; 2048];
+            let n = tokio::time::timeout(Duration::from_secs(2), gnb.recv(&mut buf))
+                .await
+                .expect("a datagram")
+                .unwrap();
+            nextgsim_rls::codec::decode(&buf[..n]).unwrap()
+        }
+
+        let mut sender = SrbSender::default();
+        let messages: Vec<RlsPduTransmission> = (1..=3u8)
+            .map(|id| {
+                let dcch = RrcChannel::DlDcch as u32;
+                let mut m =
+                    RlsPduTransmission::rrc(0x10, u32::from(id), dcch, Bytes::from(vec![id]));
+                sender.send(&mut m, Instant::now());
+                m
+            })
+            .collect();
+        for index in [0, 2, 2, 1, 0] {
+            let message = RlsProtocolMessage::PduTransmission(messages[index].clone());
+            task.process_rls_message(message, gnb_addr).await;
+            let RlsProtocolMessage::PduTransmissionAck(ack) = received(&gnb).await else {
+                panic!("an acknowledgement");
+            };
+            assert_eq!(ack.pdu_ids, [messages[index].pdu_id]);
+        }
+        let mut delivered = Vec::new();
+        while let Ok(TaskMessage::Message(m)) = rrc_rx.try_recv() {
+            if let RrcMessage::DownlinkRrcDelivery { pdu, .. } = m {
+                delivered.extend_from_slice(pdu.data());
+            }
+        }
+        assert_eq!(delivered, [1, 2, 3]);
+
+        for octet in [7u8, 8] {
+            task.handle_rrc_pdu_delivery(RrcChannel::UlDcch, 1, OctetString::from_slice(&[octet]))
+                .await;
+        }
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            match received(&gnb).await {
+                RlsProtocolMessage::PduTransmission(m) => sent.push(m),
+                other => panic!("an uplink message, got {other:?}"),
+            }
+        }
+        // The first one is lost, the second is acknowledged.
+        let ack = nextgsim_rls::RlsPduTransmissionAck::with_pdu_ids(0x10, vec![sent[1].pdu_id]);
+        task.process_rls_message(RlsProtocolMessage::PduTransmissionAck(ack), gnb_addr)
+            .await;
+        tokio::time::sleep(nextgsim_rls::srb_link::INITIAL_RETRANSMIT).await;
+        task.poll_srb_senders().await;
+        let RlsProtocolMessage::PduTransmission(again) = received(&gnb).await else {
+            panic!("the first message again");
+        };
+        assert_eq!((again.pdu_id, &again.pdu[..]), (sent[0].pdu_id, &[7u8][..]));
+
+        // A new connection request ends the wait for the old connection.
+        task.handle_rrc_pdu_delivery(RrcChannel::UlCcch, 1, OctetString::from_slice(&[0]))
+            .await;
+        assert!(!task.srb_senders[&0].is_waiting());
     }
 
     /// #919: a STATUS report that NACKs an SDU is acted on at once, not at the

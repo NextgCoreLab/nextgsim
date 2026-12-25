@@ -161,6 +161,10 @@ with four message types: `Heartbeat`, `HeartbeatAck`, `PduTransmission`,
   `UeDetected` → `RrcMessage::SignalDetected`). A `PduTransmission` of type
   `Rrc` becomes `RrcMessage::UplinkRrc`; type `Data` is fed through a per-UE
   **RLC** entity for reassembly before it is forwarded to GTP (below).
+- **DCCH messages arrive once and in order.** Both ends number them, acknowledge
+  each at once, and repeat an unacknowledged one up to eight times
+  (`nextgsim-rls/src/srb_link.rs`), in place of the RLC AM entity of SRB1. gNB and
+  UE must be of the same version.
 
 ### GTP-U (N3 user plane) — `nextgsim-gtp`
 
@@ -208,7 +212,7 @@ with four message types: `Heartbeat`, `HeartbeatAck`, `PduTransmission`,
   in `rlc_am_psis` gets an **AM** entity instead, with STATUS reporting and
   NACK-driven retransmission.
 - **`nextgsim-pdcp`**: the shared SRB1 PDCP layer for AS security (when
-  `as_security_enabled`), and the per-DRB entity behind `drb-pdcp` /
+  `as_security_enabled`; a 12-bit SN in front of each message gives its COUNT), and the per-DRB entity behind `drb-pdcp` /
   `up-security`.
 - **`nextgsim-common`** (`src/config.rs`, `types.rs`): `GnbConfig`, the
   `TaskMessage<T>` envelope, `OctetString`, `Plmn`, and the SCTP backend enum.
