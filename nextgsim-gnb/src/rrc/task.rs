@@ -929,6 +929,7 @@ impl RrcTask {
         let held = self.ran_paging.take(ue_id);
         self.report_undelivered(ue_id, held, UeReleaseRequestCause::RadioLinkFailure)
             .await;
+        self.drop_key_changes(ue_id).await;
         self.forget_connection(ue_id);
         self.ue_manager.delete_ue(ue_id);
         self.ue_manager.discard_suspended_for_ue(ue_id);
@@ -2190,6 +2191,29 @@ impl RrcTask {
         }
     }
 
+    /// Ends the changes of key of `ue_id`, the one that runs and the one that waits:
+    /// nothing will take them into use any more. NGAP has to know, as its later answers
+    /// to the AMF and its N2 handovers of the UE wait for them.
+    async fn drop_key_changes(&mut self, ue_id: i32) {
+        let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
+            return;
+        };
+        let (pending, new) = (ctx.pending_key_change.take(), ctx.new_kgnb.take());
+        if let Some(pending) = pending {
+            self.report_key_change(ue_id, pending.change, None).await;
+        }
+        if let Some(new) = new {
+            self.report_key_change(ue_id, Some(new.change), None).await;
+        }
+    }
+
+    /// The AS security of an Initial Context Setup: a key that came before it is not used
+    /// any more.
+    async fn take_new_as_security(&mut self, ue_id: i32, security: ReestablishmentSecurity) {
+        self.drop_key_changes(ue_id).await;
+        self.handle_as_security_for_reestablishment(ue_id, security);
+    }
+
     /// Ends the changes of key that the UE has not completed: the key of before stays
     /// (TS 38.331 §5.3.5.8.3).
     async fn expire_key_changes(&mut self) {
@@ -3301,7 +3325,6 @@ impl RrcTask {
                     ue_id, security.c_rnti, security.phys_cell_id, security.next_hop_chaining_count
                 );
                 ctx.set_reestablishment_security(security);
-                ctx.new_kgnb = None;
             }
             None => warn!(
                 "Dropping re-establishment security for UE[{}]: no RRC context",
@@ -5089,7 +5112,7 @@ impl Task for RrcTask {
                                 ciphering_alg_id, c_rnti, phys_cell_id,
                                 next_hop_chaining_count, kgnb,
                             } => {
-                                self.handle_as_security_for_reestablishment(
+                                self.take_new_as_security(
                                     ue_id,
                                     ReestablishmentSecurity {
                                         k_rrc_int,
@@ -5101,7 +5124,8 @@ impl Task for RrcTask {
                                         next_hop_chaining_count,
                                         kgnb,
                                     },
-                                );
+                                )
+                                .await;
                             }
                             RrcMessage::ExpectHandoverArrival {
                                 ue_id,
@@ -10502,6 +10526,35 @@ mod tests {
             assert_eq!(now, expected.kgnb);
             assert!(!format!("{ctx:?}").contains("120, 120, 120"), "no key");
             while rls_rx.try_recv().is_ok() {}
+        }
+    }
+
+    /// #994: NGAP hears of the end of the change that runs and of the one that waits, when
+    /// the UE's connection is lost or an Initial Context Setup brings another key.
+    /// Otherwise its later answers to the AMF would wait for good.
+    #[test]
+    fn changes_of_key_that_nothing_ends_any_more_are_reported_994() {
+        for lost in [true, false] {
+            let (mut task, mut ngap_rx, _rls_rx, sec) = changing_key_994();
+            run_async(task.handle_ue_signalling(RrcMessage::ChangeKgnb {
+                ue_id: 5,
+                change: 2,
+                kgnb: [0x79; 32],
+            }));
+            assert!(key_changes_994(&mut ngap_rx).is_empty());
+            if lost {
+                run_async(task.end_lost_connection(5));
+            } else {
+                run_async(task.take_new_as_security(5, sec.clone()));
+                let ctx = task.ue_manager.try_find_ue(5).unwrap();
+                let now = ctx.reestablishment_security.as_ref().unwrap();
+                assert_eq!(now.kgnb, sec.kgnb);
+                assert!(ctx.pending_key_change.is_none() && ctx.new_kgnb.is_none());
+            }
+            assert_eq!(
+                key_changes_994(&mut ngap_rx),
+                [(Some(1), None), (Some(2), None)]
+            );
         }
     }
 

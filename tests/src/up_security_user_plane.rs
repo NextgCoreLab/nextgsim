@@ -234,6 +234,7 @@ async fn install_security(h: &Harness, ue_id: i32, integrity_alg_id: Option<u8>)
             psi: PSI,
             drb_id: DRB_ID,
             security: Some(binding(integrity_alg_id, DIRECTION_DOWNLINK)),
+            reestablish: false,
         })
         .await
         .expect("gNB RLS task alive");
@@ -398,6 +399,7 @@ async fn an_unprotected_peer_cannot_read_a_protected_drb() {
             psi: PSI,
             drb_id: DRB_ID,
             security: Some(binding(Some(2), DIRECTION_DOWNLINK)),
+            reestablish: false,
         })
         .await
         .expect("gNB RLS task alive");
@@ -549,6 +551,7 @@ async fn removing_the_binding_returns_the_drb_to_the_clear() {
                 psi: PSI,
                 drb_id: DRB_ID,
                 security: None,
+                reestablish: false,
             })
             .await
             .expect("gNB RLS task alive");
