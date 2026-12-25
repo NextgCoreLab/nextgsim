@@ -131,6 +131,7 @@ si_broadcast_period_ms: 80
 |-----------|------|---------|-------------|
 | `si_broadcast_period_ms` | u64 | 80 | BCCH period: MIB every period, SIB1 every second period |
 | `reselection` | object | see struct | Idle-mode reselection parameters broadcast in SIB2/SIB3/SIB4: `broadcast` (true), `q_hyst_db`, `t_reselection_s`, `cell_reselection_priority`, `s_intra_search_p`, `thresh_serving_low_p`, `intra_freq_neighbours`, `inter_freq_carriers` (`CellReselectionBroadcastConfig`) |
+| `uac_barring` | object | none | Access barring broadcast in SIB1 for the unified access control of the UEs (TS 38.331 §5.3.14). `info_sets` (1 to 8): `factor_percent` (how many percent of the attempts are allowed: 0, 5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 75, 80, 85, 90 or 95), `time_s` (4, 8, 16, ... 512; T390 is 0.7 to 1.3 times this) and `checked_identities` (the access identities of 1, 2 and 11 to 15 that are barred like identity 0; the others always pass). `common`: a list of `access_category` (1 to 63) and `info_set` (place in `info_sets`, from 1). `per_plmn`: `plmn_index` (1) and `categories`, which replace `common` for that PLMN |
 | `paging_default_cycle_frames` | u16 | 128 | Default paging cycle in radio frames (32, 64, 128 or 256), used when the AMF supplies no Paging DRX. Must match the UE's value |
 | `accept_raw_nas_on_dcch` | bool | false | Accept a raw NAS PDU on UL-DCCH from a UE that never sent RRCSetupComplete. `false` is strict TS 38.331 behaviour |
 | `as_security_enabled` | bool | true | AS security: SRB1 integrity protection and ciphering (TS 33.501 §6.5). Must match the UE's value: with only one end on, the activation fails. `false` is for debugging and logs a warning at start |
@@ -261,6 +262,7 @@ tun_name: null
 |-----------|------|---------|-------------|
 | `state_file` | path | none | File keeping the TS 24.501 Annex C.1 parameters (5G-GUTI, last visited TAI, update status, native security context) across restarts, with the SUPI they belong to; another SUPI's file is deleted on start. With several UE instances (`--num-ue`, MINT secondaries) each uses `<stem>-<supi>.<ext>` beside it. Unset disables persistence |
 | `racs_store_assigned_id` | bool | true | Keep the network-assigned UE radio capability ID (RACS) from a CONFIGURATION UPDATE COMMAND and present it in later Registration Requests |
+| `access_identities` | list | `[]` | Access identities that the USIM configures (TS 24.501 table 4.5.2.1): 1 (multimedia priority service), 2 (mission critical service), 11 to 15 (access classes). 11 and 15 count in the home PLMN, the others in the home country. Used for the access barring check, and such a UE has high priority access |
 | `paging_default_cycle_frames` | u16 | 128 | Paging cycle for the UE's own paging occasion (TS 38.304 §7.1). Must match the gNB |
 | `as_security_enabled` | bool | true | AS security on SRB1. Must match the gNB. `false` is for debugging and logs a warning at start |
 | `dl_arfcn` | u32 | 632448 | Must match the gNB's (handover key derivation) |

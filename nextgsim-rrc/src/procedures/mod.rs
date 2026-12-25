@@ -3,6 +3,7 @@
 //! This module contains implementations for RRC procedures as defined in 3GPP TS 38.331,
 //! along with 6G extensions for ISAC, AI/ML, NTN, and sub-THz support.
 
+pub mod access_barring;
 pub mod ai_ml_config;
 pub mod conditional_handover;
 pub mod dcch_dispatch;
@@ -35,6 +36,7 @@ pub mod ue_capability;
 pub mod warning;
 pub mod xr_cdrx;
 
+pub use access_barring::*;
 pub use ai_ml_config::*;
 pub use conditional_handover::*;
 pub use dcch_dispatch::*;

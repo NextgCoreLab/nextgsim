@@ -12,6 +12,7 @@ use crate::codec::{decode_rrc, encode_rrc, RrcCodecError};
 // because the UE's timing-advance and Doppler maths runs on them: one type
 // carries the ephemeris from the gNB's configuration, through UPER, to the
 // pre-compensation the UE applies, so the two ends cannot disagree about units.
+use super::access_barring::{build_uac_barring_info, parse_uac_barring_info, UacBarringInfo};
 use super::ntn_timing::{EphemerisStateVector, NtnServingCellConfig};
 use super::warning::{
     build_sib6, build_sib7, build_sib8, parse_sib6, parse_sib7, parse_sib8,
@@ -378,6 +379,8 @@ pub struct Sib1Params {
     /// broadcasting the whole v1610/v1630/v1700 chain solely to say "default"
     /// would add bits to every SIB1 for no information.
     pub intra_freq_reselection_redcap: bool,
+    /// `uac-BarringInfo` (TS 38.331 §5.3.14); `None` bars no access
+    pub uac_barring: Option<UacBarringInfo>,
 }
 
 /// Parsed SIB1 data
@@ -396,6 +399,8 @@ pub struct Sib1Data {
     /// `intraFreqReselectionRedCap-r17`, read back from the real
     /// `SIB1-v1700-IEs` field (see [`Sib1Params`]).
     pub intra_freq_reselection_redcap: bool,
+    /// `uac-BarringInfo` (TS 38.331 §5.3.14)
+    pub uac_barring: Option<UacBarringInfo>,
 }
 
 /// Build a SIB1 message
@@ -463,7 +468,11 @@ pub fn build_sib1(params: &Sib1Params) -> Result<BCCH_DL_SCH_Message, SystemInfo
             .as_ref()
             .map(build_ue_timers_and_constants)
             .transpose()?,
-        uac_barring_info: None,
+        uac_barring_info: params
+            .uac_barring
+            .as_ref()
+            .map(build_uac_barring_info)
+            .transpose()?,
         use_full_resume_id: None,
         late_non_critical_extension: None,
         // `intraFreqReselectionRedCap-r17` is a real `SIB1-v1700-IEs` field since
@@ -644,6 +653,11 @@ pub fn parse_sib1(msg: &BCCH_DL_SCH_Message) -> Result<Sib1Data, SystemInformati
         ecall_over_ims_support,
         ue_timers_and_constants,
         intra_freq_reselection_redcap,
+        uac_barring: sib1
+            .uac_barring_info
+            .as_ref()
+            .map(parse_uac_barring_info)
+            .transpose()?,
     })
 }
 
@@ -1951,6 +1965,7 @@ mod tests {
             ims_emergency_support: false,
             ecall_over_ims_support: false,
             intra_freq_reselection_redcap: false,
+            uac_barring: None,
         }
     }
 

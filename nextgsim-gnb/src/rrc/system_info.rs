@@ -13,8 +13,11 @@
 //! they are fixed at the values a 30 kHz FR1 cell would use and are documented as
 //! such below rather than being made configurable knobs nothing reads.
 
-use nextgsim_common::config::GnbConfig;
+use nextgsim_common::config::{GnbConfig, UacBarringConfig, UacCategoryBarringConfig};
 use nextgsim_common::frame_clock;
+use nextgsim_rrc::procedures::access_barring::{
+    UacBarringInfo, UacBarringInfoSet, UacCategoryBarring, UacPlmnBarring,
+};
 use nextgsim_rrc::procedures::ntn_timing::{
     EphemerisStateVector, NtnServingCellConfig, CELL_SPECIFIC_K_OFFSET_MAX,
     CELL_SPECIFIC_K_OFFSET_MIN, TA_COMMON_MAX, TA_COMMON_STEP_US, UL_SYNC_VALIDITY_DURATION_S,
@@ -132,7 +135,86 @@ pub fn sib1_params(config: &GnbConfig) -> Sib1Params {
         // v1610/v1630/v1700 chain to say "default" would add bits to every SIB1 for
         // no information.
         intra_freq_reselection_redcap: false,
+        uac_barring: config.uac_barring.as_ref().map(uac_barring_info),
     }
+}
+
+/// The `uac-BarringInfo` of SIB1 for the configured access barring (TS 38.331 §5.3.14).
+fn uac_barring_info(config: &UacBarringConfig) -> UacBarringInfo {
+    let categories = |entries: &[UacCategoryBarringConfig]| {
+        entries
+            .iter()
+            .map(|entry| UacCategoryBarring {
+                access_category: entry.access_category,
+                info_set_index: entry.info_set,
+            })
+            .collect()
+    };
+    UacBarringInfo {
+        info_sets: config
+            .info_sets
+            .iter()
+            .map(|set| UacBarringInfoSet {
+                factor_percent: set.factor_percent,
+                time_s: set.time_s,
+                checked_identities: set.checked_identities.clone(),
+            })
+            .collect(),
+        common: categories(&config.common),
+        per_plmn: config
+            .per_plmn
+            .iter()
+            .map(|entry| UacPlmnBarring {
+                plmn_identity_index: entry.plmn_index,
+                categories: categories(&entry.categories),
+            })
+            .collect(),
+    }
+}
+
+/// Why the configured access barring cannot be broadcast, if it cannot: a value that SIB1 has
+/// no code for, an entry that names a missing set, a category or PLMN listed twice, or a PLMN
+/// that this cell does not broadcast.
+pub fn check_uac_barring(config: &GnbConfig) -> Result<(), String> {
+    let Some(barring) = config.uac_barring.as_ref() else {
+        return Ok(());
+    };
+    let mut plmns = std::collections::BTreeSet::new();
+    for entry in &barring.per_plmn {
+        if entry.plmn_index != 1 {
+            return Err(format!(
+                "plmn_index {}: this cell broadcasts one PLMN, whose index is 1",
+                entry.plmn_index
+            ));
+        }
+        if !plmns.insert(entry.plmn_index) {
+            return Err(format!("plmn_index {} is listed twice", entry.plmn_index));
+        }
+    }
+    let lists = std::iter::once(&barring.common)
+        .chain(barring.per_plmn.iter().map(|entry| &entry.categories));
+    for list in lists {
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in list {
+            if !(1..=barring.info_sets.len()).contains(&usize::from(entry.info_set)) {
+                return Err(format!(
+                    "access category {} names info_set {}, but there are {}",
+                    entry.access_category,
+                    entry.info_set,
+                    barring.info_sets.len()
+                ));
+            }
+            if !seen.insert(entry.access_category) {
+                return Err(format!(
+                    "access category {} is listed twice",
+                    entry.access_category
+                ));
+            }
+        }
+    }
+    encode_cell_sib1(config)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// The encoded MIB (`BCCH-BCH-Message`) broadcast by this cell.
@@ -920,6 +1002,68 @@ ntn_config:
             max_doppler_hz: 50_000.0,
             ephemeris,
             ul_sync_validity_s: 30,
+        }
+    }
+
+    /// A gNB whose cell bars access category 3 and 7 for everyone but identity 1.
+    fn barring_config() -> GnbConfig {
+        let mut config = config();
+        config.uac_barring = Some(
+            serde_yaml::from_str(
+                "info_sets:\n\
+                 - { factor_percent: 0, time_s: 16, checked_identities: [2, 11] }\n\
+                 - { factor_percent: 50, time_s: 4 }\n\
+                 common:\n\
+                 - { access_category: 3, info_set: 1 }\n\
+                 - { access_category: 7, info_set: 2 }\n\
+                 per_plmn:\n\
+                 - { plmn_index: 1, categories: [{ access_category: 7, info_set: 1 }] }\n",
+            )
+            .expect("valid"),
+        );
+        config
+    }
+
+    #[test]
+    fn the_configured_access_barring_is_broadcast_in_sib1_936() {
+        let config = barring_config();
+        assert_eq!(check_uac_barring(&config), Ok(()));
+        let sib1 = decode_sib1(&encode_cell_sib1(&config).expect("encodes")).expect("decodes");
+        let barring = sib1.uac_barring.expect("uac-BarringInfo");
+        let set = barring.barring_for(Some(1), 7).expect("the PLMN's entry");
+        assert_eq!((set.factor_percent, set.time_s), (0, 16));
+        assert_eq!(set.checked_identities, [2, 11]);
+        assert!(barring.barring_for(Some(1), 3).is_none(), "replaced");
+        assert_eq!(
+            barring.barring_for(None, 7).map(|s| s.factor_percent),
+            Some(50),
+            "the common entry"
+        );
+
+        let silent = decode_sib1(&encode_cell_sib1(&super::tests::config()).expect("encodes"));
+        assert!(silent.expect("decodes").uac_barring.is_none(), "default");
+    }
+
+    #[test]
+    fn an_unusable_access_barring_is_refused_936() {
+        type Change = fn(&mut UacBarringConfig);
+        let cases: [(&str, Change); 8] = [
+            ("factor", |b| b.info_sets[0].factor_percent = 33),
+            ("time", |b| b.info_sets[0].time_s = 3),
+            ("identity", |b| b.info_sets[0].checked_identities = vec![3]),
+            ("category 0", |b| b.common[0].access_category = 0),
+            ("missing set", |b| b.common[0].info_set = 3),
+            ("listed twice", |b| b.common[0].access_category = 7),
+            ("another PLMN", |b| b.per_plmn[0].plmn_index = 2),
+            ("the PLMN twice", |b| {
+                let entry = b.per_plmn[0].clone();
+                b.per_plmn.push(entry);
+            }),
+        ];
+        for (what, change) in cases {
+            let mut config = barring_config();
+            change(config.uac_barring.as_mut().expect("set"));
+            assert!(check_uac_barring(&config).is_err(), "{what}");
         }
     }
 }
