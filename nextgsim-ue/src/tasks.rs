@@ -609,6 +609,34 @@ impl NasMessage {
 // RRC Task Messages
 // ============================================================================
 
+/// How the UE names its AMF in RRC (TS 24.501 §5.3.1.1 e)).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RegisteredIdentity {
+    /// 5G-S-TMSI, inside the registration area
+    STmsi([u8; FIVE_G_S_TMSI_LEN]),
+    /// GUAMI of the 5G-GUTI, outside the registration area
+    Guami {
+        /// PLMN of the GUAMI
+        plmn: [u8; 3],
+        /// AMF Region ID
+        amf_region_id: u8,
+        /// AMF Set ID (10 bits)
+        amf_set_id: u16,
+        /// AMF Pointer (6 bits)
+        amf_pointer: u8,
+    },
+}
+
+/// Without the 5G-S-TMSI, which identifies the subscriber.
+impl std::fmt::Debug for RegisteredIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::STmsi(_) => "5G-S-TMSI",
+            Self::Guami { .. } => "GUAMI",
+        })
+    }
+}
+
 /// Messages for the RRC task.
 ///
 /// Based on `NmUeNasToRrc`, `NmUeRlsToRrc`, `NmUeRrcToRrc` from `src/ue/nts.hpp`.
@@ -689,6 +717,12 @@ pub enum RrcMessage {
     PagingIdentity {
         /// 48-bit 5G-S-TMSI in TS 23.003 §2.10.1 order, or `None` to clear
         s_tmsi: Option<[u8; FIVE_G_S_TMSI_LEN]>,
+    },
+    /// The identity for the routing of the next initial NAS message to the right AMF
+    /// (from NAS, TS 24.501 §5.3.1.1); `None` when the UE has none to give.
+    RegisteredIdentity {
+        /// The identity that RRC sends in a new connection establishment
+        identity: Option<RegisteredIdentity>,
     },
     /// Perform UAC (from NAS)
     PerformUac {

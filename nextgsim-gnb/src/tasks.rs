@@ -453,12 +453,11 @@ pub enum NgapMessage {
         pdu: OctetString,
         /// RRC establishment cause
         rrc_establishment_cause: i64,
-        /// S-TMSI if available
-        s_tmsi: Option<GutiMobileIdentity>,
+        /// The AMF that the UE is registered with, if it named one
+        registered_amf: Option<RegisteredAmf>,
         /// Requested S-NSSAI(s) the UE signalled in RRCSetupComplete
         /// (TS 38.331 §6.2.2). The NGAP task uses these for slice-aware AMF
-        /// selection and echoes them as the Allowed NSSAI in the Initial UE
-        /// Message (TS 38.413 §8.6.1.2). Empty when the UE signalled none.
+        /// selection. Empty when the UE signalled none.
         s_nssai_list: Vec<SNssai>,
     },
     /// Uplink NAS delivery from RRC
@@ -581,19 +580,47 @@ pub enum UeReleaseRequestCause {
     AsSecurityActivationFailure,
 }
 
-/// GUTI mobile identity for S-TMSI.
-#[derive(Debug, Clone)]
-pub struct GutiMobileIdentity {
-    /// PLMN
-    pub plmn: nextgsim_common::Plmn,
-    /// AMF region ID
-    pub amf_region_id: u8,
-    /// AMF set ID (10 bits)
+/// The AMF that a UE is registered with, as the UE names it in RRCSetupComplete:
+/// by its 5G-S-TMSI, or by the `registeredAMF` when it is outside its registration
+/// area (TS 38.331 §5.3.3.4, TS 24.501 §5.3.1.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RegisteredAmf {
+    /// PLMN of the GUAMI; a 5G-S-TMSI has none
+    pub plmn: Option<[u8; 3]>,
+    /// AMF Region ID; a 5G-S-TMSI has none
+    pub amf_region_id: Option<u8>,
+    /// AMF Set ID (10 bits)
     pub amf_set_id: u16,
-    /// AMF pointer (6 bits)
+    /// AMF Pointer (6 bits)
     pub amf_pointer: u8,
-    /// 5G-TMSI
-    pub tmsi: u32,
+    /// 5G-TMSI, when the UE sent its 5G-S-TMSI
+    pub tmsi: Option<[u8; 4]>,
+}
+
+impl RegisteredAmf {
+    /// From a 5G-S-TMSI: AMF Set ID, AMF Pointer and 5G-TMSI (TS 23.003 §2.10.1).
+    pub fn from_s_tmsi(s_tmsi: u64) -> Self {
+        Self {
+            plmn: None,
+            amf_region_id: None,
+            amf_set_id: ((s_tmsi >> 38) & 0x3FF) as u16,
+            amf_pointer: ((s_tmsi >> 32) & 0x3F) as u8,
+            tmsi: Some((s_tmsi as u32).to_be_bytes()),
+        }
+    }
+}
+
+/// Without the 5G-TMSI, which identifies the subscriber.
+impl std::fmt::Debug for RegisteredAmf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredAmf")
+            .field("plmn", &self.plmn)
+            .field("amf_region_id", &self.amf_region_id)
+            .field("amf_set_id", &self.amf_set_id)
+            .field("amf_pointer", &self.amf_pointer)
+            .field("has_tmsi", &self.tmsi.is_some())
+            .finish()
+    }
 }
 
 // ============================================================================
@@ -747,6 +774,9 @@ pub enum RrcMessage {
     AnRelease {
         /// UE ID
         ue_id: i32,
+        /// Seconds (1..=16) that the UE has to wait before it tries again, when
+        /// it is released because of overload (`waitTime`, TS 38.331 §6.2.2)
+        wait_time: Option<u8>,
     },
     /// Suspend a UE to RRC_INACTIVE (from the App task's CLI, issue #38).
     ///

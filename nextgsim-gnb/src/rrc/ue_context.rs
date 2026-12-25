@@ -15,7 +15,6 @@ use std::collections::HashMap;
 
 use super::redcap::RedCapProcessor;
 use super::transaction::RrcTransactionAllocator;
-use crate::tasks::GutiMobileIdentity;
 use nextgsim_common::OctetString;
 use nextgsim_pdcp::srb_security::SrbSecurity;
 use nextgsim_rls::RrcChannel;
@@ -148,8 +147,6 @@ pub struct RrcUeContext {
     pub is_initial_id_s_tmsi: bool,
     /// RRC establishment cause (from `RRCSetupRequest`)
     pub establishment_cause: i64,
-    /// S-TMSI if available (from `RRCSetupComplete`)
-    pub s_tmsi: Option<GutiMobileIdentity>,
     /// Current RRC connection state
     pub state: RrcState,
     /// RedCap processor for this UE (Rel-17)
@@ -243,7 +240,6 @@ impl RrcUeContext {
             initial_id: None,
             is_initial_id_s_tmsi: false,
             establishment_cause: 0,
-            s_tmsi: None,
             state: RrcState::Idle,
             redcap: RedCapProcessor::new(),
             nr_capability: None,
@@ -385,11 +381,6 @@ impl RrcUeContext {
     /// Sets the RRC establishment cause
     pub fn set_establishment_cause(&mut self, cause: i64) {
         self.establishment_cause = cause;
-    }
-
-    /// Sets the S-TMSI from `RRCSetupComplete`
-    pub fn set_s_tmsi(&mut self, s_tmsi: GutiMobileIdentity) {
-        self.s_tmsi = Some(s_tmsi);
     }
 
     /// Transitions to `SetupRequest` state (`RRCSetupRequest` received)
@@ -728,17 +719,6 @@ impl RrcUeContextManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nextgsim_common::Plmn;
-
-    fn create_test_s_tmsi() -> GutiMobileIdentity {
-        GutiMobileIdentity {
-            plmn: Plmn::new(1, 1, false),
-            amf_region_id: 1,
-            amf_set_id: 1,
-            amf_pointer: 1,
-            tmsi: 0x12345678,
-        }
-    }
 
     #[test]
     fn test_rrc_state_default() {
@@ -762,7 +742,6 @@ mod tests {
         assert!(ctx.initial_id.is_none());
         assert!(!ctx.is_initial_id_s_tmsi);
         assert_eq!(ctx.establishment_cause, 0);
-        assert!(ctx.s_tmsi.is_none());
         assert_eq!(ctx.state, RrcState::Idle);
         assert!(ctx.is_idle());
         assert!(!ctx.is_connected());
@@ -788,15 +767,6 @@ mod tests {
         let mut ctx = RrcUeContext::new(1);
         ctx.set_establishment_cause(3); // e.g., mo-Data
         assert_eq!(ctx.establishment_cause, 3);
-    }
-
-    #[test]
-    fn test_rrc_ue_context_set_s_tmsi() {
-        let mut ctx = RrcUeContext::new(1);
-        let s_tmsi = create_test_s_tmsi();
-        ctx.set_s_tmsi(s_tmsi.clone());
-        assert!(ctx.s_tmsi.is_some());
-        assert_eq!(ctx.s_tmsi.as_ref().unwrap().tmsi, 0x12345678);
     }
 
     #[test]

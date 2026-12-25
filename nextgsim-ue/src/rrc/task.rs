@@ -47,7 +47,7 @@ fn downlink_rrc_level(channel: RrcChannel) -> tracing::Level {
 }
 
 use crate::rrc::cell_selection::{
-    CellCategory, CellChangeEvent, CellSelector, MibInfo, Plmn as CellPlmn, Sib1Info,
+    plmn_from_bcd, CellCategory, CellChangeEvent, CellSelector, MibInfo, Plmn as CellPlmn, Sib1Info,
 };
 use crate::rrc::conditional_handover::{handover_command_for, CondReconfigStore};
 use crate::rrc::handover::{
@@ -73,7 +73,8 @@ use crate::tasks::NwdafReporterMessage;
 #[cfg(feature = "nextgsim-she")]
 use crate::tasks::SheClientMessage;
 use crate::tasks::{
-    AccessCategory, NasMessage, RlfCause, RlsMessage, RrcMessage, Task, TaskMessage, UeTaskBase,
+    AccessCategory, NasMessage, RegisteredIdentity, RlfCause, RlsMessage, RrcMessage, Task,
+    TaskMessage, UeTaskBase,
 };
 #[cfg(feature = "nextgsim-isac")]
 use crate::tasks::{IsacMeasurementType, IsacSensorMessage};
@@ -126,9 +127,9 @@ use nextgsim_rrc::procedures::rrc_resume::{
     RrcResumeCompleteParams, RrcResumeData, RrcResumeRequest1Params,
 };
 use nextgsim_rrc::procedures::rrc_setup::{
-    encode_rrc_setup_complete, encode_rrc_setup_request,
-    RrcEstablishmentCause as AsnEstablishmentCause, RrcSetupCompleteParams, RrcSetupData,
-    RrcSetupRequestParams, SNssai as RrcSNssai, UeIdentity,
+    encode_rrc_setup_complete, encode_rrc_setup_request, GuamiType, Ng5gSTmsiValue,
+    RegisteredAmfParams, RegisteredAmfPlmn, RrcEstablishmentCause as AsnEstablishmentCause,
+    RrcSetupCompleteParams, RrcSetupData, RrcSetupRequestParams, SNssai as RrcSNssai, UeIdentity,
 };
 use nextgsim_rrc::procedures::scell_config::decode_scell_config;
 use nextgsim_rrc::procedures::security_mode::{
@@ -278,6 +279,13 @@ fn handover_command_log_line(
         level(serving_dbm),
         level(target_dbm)
     )
+}
+
+/// A 5G-S-TMSI as the 48-bit number of which RRC sends the parts.
+fn s_tmsi_value(s_tmsi: [u8; FIVE_G_S_TMSI_LEN]) -> u64 {
+    s_tmsi
+        .iter()
+        .fold(0, |value, octet| (value << 8) | u64::from(*octet))
 }
 
 /// Converts a broadcast SIB1 PLMN identity into the cell-selection PLMN type.
@@ -696,6 +704,12 @@ pub struct RrcTask {
     /// against it (TS 38.331 §5.3.2.3). `None` until the UE has a GUTI, and no
     /// paging record can match then — the AS has no identity to compare.
     paging_s_tmsi: Option<[u8; FIVE_G_S_TMSI_LEN]>,
+    /// The identity from the NAS that a connection establishment carries, so that
+    /// the gNB finds the AMF of the UE (`RrcMessage::RegisteredIdentity`)
+    registered_identity: Option<RegisteredIdentity>,
+    /// The 5G-S-TMSI whose Part1 the last RRCSetupRequest carried, for the Part2 in
+    /// the RRCSetupComplete
+    setup_request_s_tmsi: Option<u64>,
     /// Configured secondary cells (TS 38.331 §5.3.5.5.9), `sCellIndex` -> the
     /// simulator cell id its `physCellId` names. Released individually by
     /// `sCellToReleaseList` and wholesale on going to RRC_IDLE (§5.3.11).
@@ -943,6 +957,8 @@ impl RrcTask {
             cond_reconfig: CondReconfigStore::new(),
             cho_transaction_id: 0,
             paging_s_tmsi: None,
+            registered_identity: None,
+            setup_request_s_tmsi: None,
             configured_scells: std::collections::BTreeMap::new(),
             granted_sl_config: None,
             #[cfg(feature = "sidelink")]
@@ -1079,7 +1095,7 @@ impl RrcTask {
     /// (`tests/src/paging_mt_service_request.rs`).
     pub fn set_paging_identity(&mut self, s_tmsi: Option<[u8; FIVE_G_S_TMSI_LEN]>) {
         match s_tmsi {
-            Some(tmsi) => debug!("Paging identity installed: 5G-S-TMSI {:02x?}", tmsi),
+            Some(_) => debug!("Paging identity installed"),
             None => debug!("Paging identity deleted"),
         }
         self.paging_s_tmsi = s_tmsi;
@@ -3872,8 +3888,34 @@ impl RrcTask {
             );
         }
 
+        // TS 38.331 §5.3.3.4: the 5G-S-TMSI, of which the RRCSetupRequest may have
+        // carried the first part, or the registered AMF
+        let part1_of = self.setup_request_s_tmsi.take();
+        let ng_5g_s_tmsi_value = match (part1_of, self.registered_identity) {
+            (Some(s_tmsi), _) => Some(Ng5gSTmsiValue::Part2((s_tmsi >> 39) as u16)),
+            (None, Some(RegisteredIdentity::STmsi(s_tmsi))) => {
+                Some(Ng5gSTmsiValue::Full(s_tmsi_value(s_tmsi)))
+            }
+            _ => None,
+        };
+        let registered_amf = match self.registered_identity {
+            Some(RegisteredIdentity::Guami {
+                plmn,
+                amf_region_id,
+                amf_set_id,
+                amf_pointer,
+            }) if ng_5g_s_tmsi_value.is_none() => Some(RegisteredAmfParams {
+                plmn: self.plmn_unless_selected(plmn),
+                amf_region_id,
+                amf_set_id,
+                amf_pointer,
+            }),
+            _ => None,
+        };
+
         let params = RrcSetupCompleteParams {
-            registered_amf: None,
+            guami_type: registered_amf.as_ref().map(|_| GuamiType::Native),
+            registered_amf,
             // The tid the RRCSetup carried, echoed as TS 38.331 §5.3.3.4
             // requires. No longer pinned to 0 (issue #151): the gNB now cycles
             // 0..3 per UE and verifies this echo FAIL-CLOSED, so a pinned 0
@@ -3881,10 +3923,9 @@ impl RrcTask {
             // when the peer's RRCSetup was undecodable and no tid was learned.
             rrc_transaction_id: self.rrc_setup_transaction_id.unwrap_or(0),
             selected_plmn_identity: 1,
-            guami_type: None,
             s_nssai_list,
             dedicated_nas_message: nas_data.clone(),
-            ng_5g_s_tmsi_value: None,
+            ng_5g_s_tmsi_value,
         };
 
         let pdu = match encode_rrc_setup_complete(&params) {
@@ -3907,6 +3948,33 @@ impl RrcTask {
         };
 
         self.send_uplink_rrc(RrcChannel::UlDcch, pdu).await;
+    }
+
+    /// The PLMN of a registered AMF, which is left out when it is the selected PLMN
+    /// (TS 38.331 §5.3.3.4).
+    fn plmn_unless_selected(&self, bcd: [u8; 3]) -> Option<RegisteredAmfPlmn> {
+        let plmn = plmn_from_bcd(&bcd);
+        let selected = self
+            .serving_cell_id
+            .and_then(|id| self.cell_selector.get_cell(id))
+            .map(|cell| cell.sib1.plmn);
+        if selected == Some(plmn) {
+            return None;
+        }
+        let digit = |value: u16, unit: u16| (value / unit % 10) as u8;
+        let mcc = [100, 10, 1].map(|unit| digit(plmn.mcc, unit));
+        let mnc_units: &[u16] = if plmn.long_mnc {
+            &[100, 10, 1]
+        } else {
+            &[10, 1]
+        };
+        Some(RegisteredAmfPlmn {
+            mcc: Some(mcc),
+            mnc: mnc_units
+                .iter()
+                .map(|unit| digit(plmn.mnc, *unit))
+                .collect(),
+        })
     }
 
     /// Handle RRC Reject message
@@ -4099,6 +4167,13 @@ impl RrcTask {
             self.enter_rrc_inactive(&config).await;
         } else {
             self.handle_rrc_release().await;
+            // §5.3.8.3: T302 runs for the `waitTime`, and access is barred for all
+            // categories except '0' and '2'. The NAS hears of it after the release,
+            // when its attempt has ended (#874).
+            if let Some(wait_time) = release.and_then(|release| release.wait_time) {
+                self.start_t302(wait_time);
+                self.report_access_barred().await;
+            }
         }
     }
 
@@ -5833,7 +5908,18 @@ impl RrcTask {
 
         info!("Starting RRC connection establishment");
 
-        let random_id: u64 = rand::random::<u64>() & 0x7FFFFFFFFF; // 39-bit value
+        // TS 38.331 §5.3.3.3: the 39 rightmost bits of the 5G-S-TMSI if the NAS gave
+        // one, otherwise a random value
+        self.setup_request_s_tmsi = match self.registered_identity {
+            Some(RegisteredIdentity::STmsi(s_tmsi)) => Some(s_tmsi_value(s_tmsi)),
+            _ => None,
+        };
+        let initial_id = self.setup_request_s_tmsi.unwrap_or_else(rand::random) & 0x7F_FFFF_FFFF;
+        let ue_identity = if self.setup_request_s_tmsi.is_some() {
+            UeIdentity::Ng5gSTmsiPart1(initial_id)
+        } else {
+            UeIdentity::RandomValue(initial_id)
+        };
 
         let establishment_cause = match self.establishment_cause {
             0 => AsnEstablishmentCause::Emergency,
@@ -5849,17 +5935,13 @@ impl RrcTask {
         };
 
         let params = RrcSetupRequestParams {
-            ue_identity: UeIdentity::RandomValue(random_id),
+            ue_identity,
             establishment_cause,
         };
 
         let pdu = match encode_rrc_setup_request(&params) {
             Ok(bytes) => {
-                debug!(
-                    "ASN.1 RRCSetupRequest encoded: {} bytes, random_id={:x}",
-                    bytes.len(),
-                    random_id
-                );
+                debug!("ASN.1 RRCSetupRequest encoded: {} bytes", bytes.len());
                 OctetString::from_slice(&bytes)
             }
             Err(e) => {
@@ -5869,7 +5951,7 @@ impl RrcTask {
                 );
                 let mut rrc_pdu = Vec::with_capacity(8);
                 rrc_pdu.push(0x00);
-                rrc_pdu.extend_from_slice(&random_id.to_be_bytes()[3..8]);
+                rrc_pdu.extend_from_slice(&initial_id.to_be_bytes()[3..8]);
                 rrc_pdu.push(self.establishment_cause as u8);
                 OctetString::from_slice(&rrc_pdu)
             }
@@ -6927,6 +7009,9 @@ impl Task for RrcTask {
                             RrcMessage::PagingIdentity { s_tmsi } => {
                                 self.set_paging_identity(s_tmsi);
                             }
+                            RrcMessage::RegisteredIdentity { identity } => {
+                                self.registered_identity = identity;
+                            }
                             RrcMessage::DownlinkRrcDelivery { cell_id, channel, pdu } => {
                                 self.handle_downlink_rrc(cell_id, channel, pdu).await;
                             }
@@ -7847,6 +7932,145 @@ mod tests {
             })
             .expect("encode the release"),
         )
+    }
+
+    /// #874, TS 38.331 §5.3.8.3: a release with a `waitTime` starts T302. The NAS
+    /// hears of the release first and then of the barring, and the next setup waits
+    /// until T302 expires. A release without one bars nothing.
+    #[test]
+    fn a_release_with_a_wait_time_bars_the_next_setup_874() {
+        use nextgsim_rrc::procedures::rrc_release::{encode_rrc_release, RrcReleaseParams};
+        let release = |wait_time| {
+            let params = RrcReleaseParams {
+                rrc_transaction_id: 0,
+                cell_reselection_priorities: None,
+                redirected_carrier_info: None,
+                suspend_config: None,
+                deprioritisation_req: None,
+                wait_time,
+            };
+            OctetString::from_slice(&encode_rrc_release(&params).expect("encode"))
+        };
+        for (wait_time, told) in [(Some(10), &["other", "barred"][..]), (None, &["other"][..])] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camp_and_request(&mut task, &mut rls_rx).await;
+                task.handle_downlink_rrc(
+                    1,
+                    RrcChannel::DlCcch,
+                    OctetString::from_slice(&GOLDEN_RRC_SETUP_SRB1_TID0),
+                )
+                .await;
+                assert_eq!(task.state_machine.state(), RrcState::Connected);
+                while nas_rx.try_recv().is_ok() {}
+                while rls_rx.try_recv().is_ok() {}
+
+                task.handle_downlink_rrc(1, RrcChannel::DlDcch, release(wait_time))
+                    .await;
+                assert_eq!(task.state_machine.state(), RrcState::Idle);
+                assert_eq!(barring_reports_738(&mut nas_rx), told);
+                assert_eq!(task.access_barred_by_t302(), wait_time.is_some());
+
+                let sr = OctetString::from_slice(&[0x7E, 0x00, 0x4C, 0x01]);
+                task.deliver_uplink_nas(2, sr, Some(AccessCategory::MO_DATA))
+                    .await;
+                let sent = next_uplink_rrc_opt(&mut rls_rx).is_some();
+                assert_eq!(sent, wait_time.is_none());
+            });
+        }
+    }
+
+    /// The RRCSetupRequest and the RRCSetupComplete of a UE that has `identity`.
+    fn setup_with_identity(
+        identity: Option<RegisteredIdentity>,
+    ) -> (
+        UeIdentity,
+        nextgsim_rrc::procedures::rrc_setup::RrcSetupCompleteData,
+    ) {
+        use nextgsim_rrc::procedures::rrc_setup::decode_rrc_setup_request;
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        task.registered_identity = identity;
+        run_async(async {
+            task.handle_signal_changed(1, -60).await;
+            task.perform_cycle().await;
+            let nas = OctetString::from_slice(&[0x7E, 0x00, 0x4C, 0x01]);
+            task.handle_uplink_nas_delivery(1, nas).await;
+            let (_, request) = next_uplink_rrc(&mut rls_rx);
+            task.handle_downlink_rrc(
+                1,
+                RrcChannel::DlCcch,
+                OctetString::from_slice(&GOLDEN_RRC_SETUP_SRB1_TID0),
+            )
+            .await;
+            let (_, complete) = next_uplink_rrc(&mut rls_rx);
+            (
+                decode_rrc_setup_request(request.data())
+                    .expect("request")
+                    .ue_identity,
+                decode_rrc_setup_complete(complete.data()).expect("complete"),
+            )
+        })
+    }
+
+    /// #871, TS 38.331 §5.3.3.3, §5.3.3.4: the 5G-S-TMSI goes in two parts, the
+    /// GUAMI goes as the registered AMF, with its PLMN when that is not the selected
+    /// one.
+    #[test]
+    fn a_setup_names_the_amf_of_the_ue_871() {
+        let s_tmsi = [0xFF, 0x42, 0xC0, 0xA8, 0x00, 0x01];
+        let (request, complete) = setup_with_identity(Some(RegisteredIdentity::STmsi(s_tmsi)));
+        assert_eq!(request, UeIdentity::Ng5gSTmsiPart1(0x42_C0A8_0001));
+        assert_eq!(
+            complete.ng_5g_s_tmsi_value,
+            Some(Ng5gSTmsiValue::Part2(0xFF42 >> 7))
+        );
+        assert_eq!(complete.registered_amf, None);
+
+        let hplmn = test_config().hplmn.encode();
+        for (plmn, sent) in [
+            (hplmn, None),
+            (
+                [0x13, 0x40, 0x62],
+                Some(RegisteredAmfPlmn {
+                    mcc: Some([3, 1, 0]),
+                    mnc: vec![2, 6, 4],
+                }),
+            ),
+        ] {
+            let (request, complete) = setup_with_identity(Some(RegisteredIdentity::Guami {
+                plmn,
+                amf_region_id: 2,
+                amf_set_id: 0x3FD,
+                amf_pointer: 5,
+            }));
+            assert!(matches!(request, UeIdentity::RandomValue(_)));
+            assert_eq!(complete.ng_5g_s_tmsi_value, None);
+            assert_eq!(
+                complete.registered_amf,
+                Some(RegisteredAmfParams {
+                    plmn: sent,
+                    amf_region_id: 2,
+                    amf_set_id: 0x3FD,
+                    amf_pointer: 5,
+                })
+            );
+            assert_eq!(complete.guami_type, Some(GuamiType::Native));
+        }
+
+        let (request, complete) = setup_with_identity(None);
+        assert!(matches!(request, UeIdentity::RandomValue(_)));
+        assert_eq!(complete.ng_5g_s_tmsi_value, None);
+        assert_eq!(complete.registered_amf, None);
+    }
+
+    /// The identity is not written to a log.
+    #[test]
+    fn a_registered_identity_is_not_in_its_debug_output_871() {
+        let identity = RegisteredIdentity::STmsi([0xFF, 0x42, 0xC0, 0xA8, 0x00, 0x01]);
+        assert_eq!(format!("{identity:?}"), "5G-S-TMSI");
     }
 
     /// Camp, connect and install AS security, so the UE can be suspended.

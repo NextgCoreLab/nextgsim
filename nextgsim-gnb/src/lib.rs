@@ -152,8 +152,8 @@ pub use app::{
 // Re-export commonly used types
 pub use tasks::{
     AppMessage, CliCommand, GnbCliCommandType, GnbTaskBase, GtpMessage, GtpUeContextUpdate,
-    GutiMobileIdentity, NgapMessage, PduSessionResource, RlfCause, RlsMessage, RrcMessage,
-    SctpMessage, StatusType, StatusUpdate, Task, TaskHandle, TaskMessage, UeContextUpdate,
+    NgapMessage, PduSessionResource, RegisteredAmf, RlfCause, RlsMessage, RrcMessage, SctpMessage,
+    StatusType, StatusUpdate, Task, TaskHandle, TaskMessage, UeContextUpdate,
     DEFAULT_CHANNEL_CAPACITY, NGAP_PPID,
 };
 

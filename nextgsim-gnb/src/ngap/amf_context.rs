@@ -7,10 +7,15 @@
 //! - Served GUAMIs and PLMNs
 //! - Stream allocation for UE-associated signaling
 
+use nextgsim_ngap::procedures::initial_context_setup::GuamiValue;
 use nextgsim_ngap::procedures::{
-    Guami, NgSetupResponseData, PlmnSupportItem, SNssai, ServedGuamiItem,
+    Guami, NgSetupResponseData, OverloadData, PlmnSupportItem, RrcEstablishmentCauseValue, SNssai,
+    ServedGuamiItem,
 };
 use std::collections::HashSet;
+
+use super::overload::OverloadControl;
+use crate::tasks::RegisteredAmf;
 
 /// AMF connection state
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +61,40 @@ pub struct AmfIdentity {
     pub amf_pointer: u8,
 }
 
+impl From<&Guami> for AmfIdentity {
+    fn from(guami: &Guami) -> Self {
+        Self {
+            plmn_identity: guami.plmn_identity,
+            amf_region_id: guami.amf_region_id,
+            amf_set_id: guami.amf_set_id,
+            amf_pointer: guami.amf_pointer,
+        }
+    }
+}
+
+impl From<&GuamiValue> for AmfIdentity {
+    fn from(guami: &GuamiValue) -> Self {
+        Self {
+            plmn_identity: guami.plmn_identity,
+            amf_region_id: guami.amf_region_id,
+            amf_set_id: guami.amf_set_id,
+            amf_pointer: guami.amf_pointer,
+        }
+    }
+}
+
+/// Whether `guami` is of the AMF Set of `registered`. A 5G-S-TMSI has no PLMN and
+/// no AMF Region ID (TS 23.003 §2.10.1), so these count only when the UE gave them.
+fn in_same_set(guami: &AmfIdentity, registered: &RegisteredAmf) -> bool {
+    guami.amf_set_id == registered.amf_set_id
+        && registered
+            .amf_region_id
+            .is_none_or(|region| region == guami.amf_region_id)
+        && registered
+            .plmn
+            .is_none_or(|plmn| plmn == guami.plmn_identity)
+}
+
 /// AMF context for tracking AMF connection state and capabilities
 #[derive(Debug, Clone)]
 pub struct NgapAmfContext {
@@ -77,20 +116,12 @@ pub struct NgapAmfContext {
     pub served_guami_list: Vec<ServedGuamiItem>,
     /// List of supported PLMNs with slice support
     pub plmn_support_list: Vec<PlmnSupportItem>,
-    /// AMF Traffic Load Reduction Indication (percentage) while overloaded
-    /// (TS 38.413 §8.7.7); set on OVERLOAD START, cleared on OVERLOAD STOP.
-    pub traffic_load_reduction: Option<u8>,
-    /// Marked unavailable for UE selection because an AMF STATUS INDICATION
-    /// reported one of this AMF's served GUAMIs as unavailable (TS 38.413
-    /// §8.7.6). Cleared on association-down and on a fresh NG Setup Response.
-    pub unavailable: bool,
-    /// Accumulator implementing the `traffic_load_reduction` gate (issue #41).
-    ///
-    /// Deterministic rather than randomised, on purpose: a probabilistic gate
-    /// makes any test of it a coin flip, and this repo has already recorded a
-    /// nondeterminism guard that was itself a coin flip. See
-    /// [`Self::admit_initial_ue_message`] for the arithmetic.
-    admission_credit: u32,
+    /// What the AMF asked for in its last OVERLOAD START (TS 38.413 §8.7.7);
+    /// `None` when it is not overloaded.
+    overload: Option<OverloadControl>,
+    /// Served GUAMIs that an AMF STATUS INDICATION reported as unavailable
+    /// (TS 38.413 §8.7.6). A new served GUAMI list starts without any.
+    unavailable_guamis: HashSet<AmfIdentity>,
     /// TNL association addresses this AMF asked the NG-RAN node to ADD, that it
     /// actually brought up (TS 38.413 §9.2.6.5, issue #41).
     ///
@@ -120,9 +151,8 @@ impl NgapAmfContext {
             relative_capacity: 0,
             served_guami_list: Vec::new(),
             plmn_support_list: Vec::new(),
-            traffic_load_reduction: None,
-            unavailable: false,
-            admission_credit: 0,
+            overload: None,
+            unavailable_guamis: HashSet::new(),
             tnla_established: Vec::new(),
             next_stream: 1, // Stream 0 is for non-UE-associated signaling
             allocated_streams: HashSet::new(),
@@ -146,9 +176,8 @@ impl NgapAmfContext {
         self.amf_name = None;
         self.served_guami_list.clear();
         self.plmn_support_list.clear();
-        self.traffic_load_reduction = None;
-        self.unavailable = false;
-        self.admission_credit = 0;
+        self.overload = None;
+        self.unavailable_guamis.clear();
         self.tnla_established.clear();
         self.allocated_streams.clear();
         self.next_stream = 1;
@@ -176,9 +205,8 @@ impl NgapAmfContext {
     pub fn on_ng_setup_response(&mut self, response: NgSetupResponseData) {
         self.amf_name = Some(response.amf_name);
         self.relative_capacity = response.relative_amf_capacity;
-        self.served_guami_list = response.served_guami_list;
+        self.set_served_guamis(response.served_guami_list);
         self.plmn_support_list = response.plmn_support_list;
-        self.unavailable = false;
         self.state = AmfState::Ready;
         self.ng_setup_failures = 0;
     }
@@ -188,71 +216,48 @@ impl NgapAmfContext {
         self.state = AmfState::WaitingNgSetup;
     }
 
-    /// Marks the AMF as overloaded
-    pub fn on_overload_start(&mut self) {
-        if self.state == AmfState::Ready {
+    /// Overwrites the served GUAMI list (TS 38.413 §8.7.1.2, §8.7.3.2). What was
+    /// unavailable of the old one does not count any more (#877).
+    pub fn set_served_guamis(&mut self, served: Vec<ServedGuamiItem>) {
+        self.served_guami_list = served;
+        self.unavailable_guamis.clear();
+    }
+
+    /// The AMF is overloaded. A further OVERLOAD START replaces what an earlier
+    /// one asked for (TS 38.413 §8.7.7.2).
+    pub fn on_overload_start(&mut self, data: OverloadData) {
+        if self.is_selectable() {
             self.state = AmfState::Overloaded;
+            self.overload = Some(OverloadControl::new(data));
         }
     }
 
-    /// Clears the overload state
+    /// The overload has ended, and with it everything it asked for.
     pub fn on_overload_stop(&mut self) {
         if self.state == AmfState::Overloaded {
             self.state = AmfState::Ready;
         }
-        // The credit is reset with the overload, not carried across: a reduction
-        // that ended should not leave a partial block behind.
-        self.admission_credit = 0;
+        self.overload = None;
     }
 
-    /// Whether a NEW UE's Initial UE Message may be sent to this AMF, applying
-    /// the `AMFTrafficLoadReductionIndication` from OVERLOAD START
-    /// (TS 38.413 §8.7.7, §9.3.1.57, issue #41).
+    /// The OVERLOAD START that is in force.
+    pub fn overload(&self) -> Option<&OverloadData> {
+        self.overload.as_ref().map(OverloadControl::data)
+    }
+
+    /// Whether the INITIAL UE MESSAGE of a new UE with this establishment cause
+    /// and these requested slices may go to this AMF (TS 38.413 §8.7.7.2, #41).
     ///
-    /// The IE is a **percentage of signalling traffic to reduce**, so a value of
-    /// 75 must let roughly one message in four through — not block everything and
-    /// not nothing. Before this the value was stored and read only in a log line.
-    ///
-    /// # Why an accumulator and not a random draw
-    ///
-    /// Each call adds `reduction` to an accumulator; when it reaches 100 the
-    /// message is **blocked** and 100 is subtracted. So exactly `reduction` of
-    /// every 100 attempts are blocked, spread evenly rather than in a burst, and
-    /// the sequence is **deterministic**. A probabilistic gate would give the right
-    /// long-run rate and make every test of it a coin flip, which this repo has
-    /// already been bitten by.
-    ///
-    /// Counting BLOCKS rather than admissions matters at both ends of the range. A
-    /// 1% reduction admits the first attempt, which is what "reduce by 1%" should
-    /// feel like — an accumulator counting admissions blocks the first one, which a
-    /// revert round's positive control caught. And a reduction of 100 blocks
-    /// everything with no special case, because the accumulator reaches 100 on
-    /// every call.
-    ///
-    /// # Only new UEs
-    ///
-    /// This gates the Initial UE Message alone. Throttling an established UE's
-    /// signalling would break sessions that are already up, which is worse for the
-    /// AMF than the load it saves — TS 38.413's overload actions are about
-    /// rejecting NEW access, not about abandoning existing contexts.
-    pub fn admit_initial_ue_message(&mut self) -> bool {
-        let Some(reduction) = self.traffic_load_reduction else {
-            return true;
-        };
-        // The IE is INTEGER (1..99), so 0 and >=100 are out of range on the wire.
-        // Clamped rather than trusted, because a peer that sends 100 means "stop"
-        // and one that sends 0 means "nothing to reduce".
-        let reduction = u32::from(reduction.min(100));
-        if reduction == 0 {
-            return true;
-        }
-        self.admission_credit += reduction;
-        if self.admission_credit >= 100 {
-            self.admission_credit -= 100;
-            false
-        } else {
-            true
-        }
+    /// Only new UEs are asked about. The signalling of a UE that is already
+    /// connected goes on.
+    pub fn admit_initial_ue_message(
+        &mut self,
+        cause: RrcEstablishmentCauseValue,
+        requested: &[SNssai],
+    ) -> bool {
+        self.overload
+            .as_mut()
+            .is_none_or(|overload| overload.admit(cause, requested))
     }
 
     /// Records a TNL association this NG-RAN node brought up at the AMF's request.
@@ -273,25 +278,9 @@ impl NgapAmfContext {
         self.tnla_established.len() != before
     }
 
-    /// Returns true if the AMF is ready for operation
-    pub fn is_ready(&self) -> bool {
-        self.state == AmfState::Ready
-    }
-
-    /// Whether this AMF may be SELECTED for a new UE (issue #41).
-    ///
-    /// An **overloaded** AMF is still a candidate. That is the correction, not a
-    /// relaxation: `AMFTrafficLoadReductionIndication` (TS 38.413 §9.3.1.57) asks
-    /// the NG-RAN node to reduce signalling by a PERCENTAGE, so excluding the AMF
-    /// from selection outright applies a 100% reduction whatever the AMF asked for
-    /// — and in a single-AMF deployment it stops the gNB serving anyone the moment
-    /// the AMF asks for a 10% cut.
-    ///
-    /// The proportional part is [`Self::admit_initial_ue_message`], which is only
-    /// reachable BECAUSE this returns true while overloaded. A revert round caught
-    /// exactly that: with the old `is_ready()` predicate the gate could never run,
-    /// and the test asserting a throttle passed because no AMF was selectable at
-    /// all.
+    /// Whether this AMF serves the cell: NG Setup is done and the association is
+    /// up. An overloaded AMF still serves it (#41, #876): it asks for less
+    /// traffic, not for none, and [`Self::admit_initial_ue_message`] applies that.
     pub fn is_selectable(&self) -> bool {
         matches!(self.state, AmfState::Ready | AmfState::Overloaded)
     }
@@ -363,12 +352,50 @@ impl NgapAmfContext {
     /// Update) has supplied a served GUAMI list. Associations that report the
     /// same identity are the same AMF reached over multiple TNLAs.
     pub fn amf_identity(&self) -> Option<AmfIdentity> {
-        self.served_guami_list.first().map(|item| AmfIdentity {
-            plmn_identity: item.guami.plmn_identity,
-            amf_region_id: item.guami.amf_region_id,
-            amf_set_id: item.guami.amf_set_id,
-            amf_pointer: item.guami.amf_pointer,
+        self.served_guami_list
+            .first()
+            .map(|item| AmfIdentity::from(&item.guami))
+    }
+
+    /// Marks `guami` unavailable if this AMF serves it, and says whether it does
+    /// (TS 38.413 §8.7.6.2, #877).
+    pub fn mark_guami_unavailable(&mut self, guami: AmfIdentity) -> bool {
+        let served = self
+            .served_guami_list
+            .iter()
+            .any(|item| AmfIdentity::from(&item.guami) == guami);
+        if served {
+            self.unavailable_guamis.insert(guami);
+        }
+        served
+    }
+
+    /// The served GUAMIs that are available.
+    fn available_guamis(&self) -> impl Iterator<Item = AmfIdentity> + '_ {
+        self.served_guami_list
+            .iter()
+            .map(|item| AmfIdentity::from(&item.guami))
+            .filter(|guami| !self.unavailable_guamis.contains(guami))
+    }
+
+    /// Whether a new UE can get a 5G-GUTI from this AMF: one of its GUAMIs is
+    /// available, or it named none at all.
+    pub fn takes_new_ues(&self) -> bool {
+        self.served_guami_list.is_empty() || self.available_guamis().next().is_some()
+    }
+
+    /// Whether this is the AMF that the UE is registered with, under a GUAMI that
+    /// is available.
+    pub fn serves(&self, registered: &RegisteredAmf) -> bool {
+        self.available_guamis().any(|guami| {
+            in_same_set(&guami, registered) && guami.amf_pointer == registered.amf_pointer
         })
+    }
+
+    /// Whether this AMF is in the AMF Set that the UE is registered with.
+    pub fn serves_set_of(&self, registered: &RegisteredAmf) -> bool {
+        self.available_guamis()
+            .any(|guami| in_same_set(&guami, registered))
     }
 }
 
@@ -434,7 +461,7 @@ mod tests {
         };
         ctx.on_ng_setup_response(response);
         assert_eq!(ctx.state, AmfState::Ready);
-        assert!(ctx.is_ready());
+        assert!(ctx.is_selectable());
         assert_eq!(ctx.amf_name, Some("test-amf".to_string()));
 
         // Association down
@@ -484,13 +511,13 @@ mod tests {
         assert_eq!(ctx.state, AmfState::Ready);
 
         // Overload
-        ctx.on_overload_start();
+        ctx.on_overload_start(OverloadData::default());
         assert_eq!(ctx.state, AmfState::Overloaded);
-        assert!(!ctx.is_ready());
+        assert!(ctx.is_selectable());
 
         // Clear overload
         ctx.on_overload_stop();
         assert_eq!(ctx.state, AmfState::Ready);
-        assert!(ctx.is_ready());
+        assert!(ctx.is_selectable());
     }
 }

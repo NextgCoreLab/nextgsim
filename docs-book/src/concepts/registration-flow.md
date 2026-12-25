@@ -249,8 +249,8 @@ sends a `UECapabilityEnquiry`.
 
 `send_initial_nas_delivery` posts `NgapMessage::InitialNasDelivery` to the NGAP
 task, handled by `handle_initial_nas_delivery`
-(`nextgsim-gnb/src/ngap/task.rs`). It selects an AMF (`select_amf`), creates the
-NGAP UE context (allocating the RAN-UE-NGAP-ID), and fills
+(`nextgsim-gnb/src/ngap/task.rs`). It selects an AMF (`choose_amf`): the one the
+UE is registered with, or one by capacity. It creates the NGAP UE context (allocating the RAN-UE-NGAP-ID), and fills
 `InitialUeMessageParams` (`nextgsim-ngap/src/procedures/initial_ue_message.rs`):
 the NAS PDU, `UserLocationInfoNr` (NR-CGI from `config.nci`, TAI from
 `config.plmn`/`config.tac`), the RRC establishment cause, and

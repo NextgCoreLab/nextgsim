@@ -22,12 +22,13 @@ use tracing::{debug, error, info, warn};
 
 use crate::tasks::{
     AppMessage, GnbTaskBase, GtpMessage, GtpUeContextUpdate, HandoverInitiation, NgapMessage,
-    PduSessionResource, RrcMessage, SctpMessage, StatusType, StatusUpdate, Task, TaskMessage,
-    UeContextUpdate, UeReleaseRequestCause, NGAP_PPID,
+    PduSessionResource, RegisteredAmf, RrcMessage, SctpMessage, StatusType, StatusUpdate, Task,
+    TaskMessage, UeContextUpdate, UeReleaseRequestCause, NGAP_PPID,
 };
 use nextgsim_common::OctetString;
 
 use super::amf_context::{AmfIdentity, AmfState, NgapAmfContext};
+use super::amf_selection::{AmfChoice, AmfSelector, NewUe};
 use super::ue_context::{AsSecurityContext, NgapPduSession, NgapUeContext};
 use super::up_security::{self, DrbSecurityDecision, UpSecurityRefusal};
 use crate::mbs_ngap::{GnbMbsSession, MbsJoinRefusal, NgapMbsManager};
@@ -213,7 +214,6 @@ use nextgsim_ngap::procedures::{
     is_ng_setup_response,
     parse_ng_setup_failure,
     parse_ng_setup_response,
-    AllowedSnssai,
     BroadcastPlmnItem,
     DownlinkNasTransportData,
     GnbId,
@@ -236,6 +236,8 @@ pub struct NgapTask {
     task_base: GnbTaskBase,
     /// AMF contexts indexed by client ID
     amf_contexts: HashMap<i32, NgapAmfContext>,
+    /// Selection of the AMF for new UEs
+    amf_selector: AmfSelector,
     /// UE contexts indexed by UE ID
     ue_contexts: HashMap<i32, NgapUeContext>,
     /// Counter for generating RAN UE NGAP IDs
@@ -368,6 +370,10 @@ const NG_SETUP_BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// so an AMF is never retried less often than it could have asked for.
 const NG_SETUP_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
+/// Wait time (T302 of the UE, 1 to 16 s) of a UE that is refused because the AMF is
+/// overloaded.
+const OVERLOAD_WAIT_TIME_S: u8 = 10;
+
 /// The largest `UE-Measurement-ID`: `INTEGER (1..15, ..., 16..256)` (TS 38.455
 /// §9.2.4). The RAN-side allocator wraps back to 1 after it.
 const NRPPA_UE_MEASUREMENT_ID_MAX: u16 = 256;
@@ -415,6 +421,7 @@ impl NgapTask {
         Self {
             task_base,
             amf_contexts: HashMap::new(),
+            amf_selector: AmfSelector::default(),
             ue_contexts: HashMap::new(),
             ran_ue_ngap_id_counter: 0,
             next_handover_ue_id: FIRST_HANDOVER_UE_ID,
@@ -512,93 +519,32 @@ impl NgapTask {
         self.amf_contexts.get_mut(&client_id)
     }
 
-    /// Selects an AMF for a new UE by slice support and capacity, treating
-    /// multiple TNLAs of one AMF as a single AMF and load-balancing across them
-    /// (TS 38.413 §8.6.1.2, TS 38.412 §7, TS 23.501 §5.15.5.2.1).
-    ///
-    /// Candidate TNLAs are `Ready`, not marked `unavailable` by an AMF Status
-    /// Indication (TS 38.413 §8.7.6), and — when the UE requested one or more
-    /// S-NSSAIs — advertise support for *every* requested slice on the serving
-    /// `plmn`. Candidates are grouped into logical AMFs by GUAMI identity so
-    /// two associations for the same AMF are not double-counted; the
-    /// highest-capacity AMF wins, and among that AMF's TNLAs the least-loaded
-    /// association is chosen. An empty `requested` list imposes no slice
-    /// constraint.
-    ///
-    /// If no Ready AMF serves the requested slices, selection falls back to the
-    /// highest-capacity Ready AMF so the UE can still attach (the AMF then
-    /// applies its own NSSAI policy) — this also preserves the pre-slice
-    /// behaviour for deployments whose AMFs advertise no slice support.
-    ///
-    /// Returns the client_id of the chosen TNLA (the transport association the
-    /// UE binds to), or `None` if no AMF is available.
-    fn select_amf(&self, plmn: &[u8; 3], requested: &[SNssai]) -> Option<i32> {
-        // A candidate TNLA is Ready, available, and (if a slice was requested)
-        // serves every requested S-NSSAI on the serving PLMN.
-        let is_candidate = |ctx: &&NgapAmfContext| {
-            // `is_selectable`, not `is_ready`: an OVERLOADED AMF is still a
-            // candidate, and the traffic-load-reduction percentage throttles it
-            // proportionally at admission (issue #41). Excluding it here applied a
-            // 100% reduction whatever the AMF asked for.
-            ctx.is_selectable()
-                && !ctx.unavailable
-                && (requested.is_empty() || requested.iter().all(|s| ctx.supports_snssai(plmn, s)))
+    /// Selects the AMF for a new UE (TS 23.501 §6.3.5, [`AmfSelector::select`]).
+    fn choose_amf(&mut self, ue: &NewUe<'_>) -> AmfChoice {
+        let ue_contexts = &self.ue_contexts;
+        let load = |association| {
+            ue_contexts
+                .values()
+                .filter(|ue| ue.amf_ctx_id == association)
+                .count()
         };
-
-        // Group candidate TNLAs into logical AMFs by GUAMI identity so that
-        // multiple TNLAs serving one AMF (TS 38.412 §7) are one selection
-        // target. A TNLA with no served GUAMI yet is its own singleton AMF.
-        #[derive(PartialEq, Eq, Hash)]
-        enum AmfKey {
-            Guami(AmfIdentity),
-            Association(i32),
-        }
-        let mut instances: HashMap<AmfKey, Vec<i32>> = HashMap::new();
-        for ctx in self.amf_contexts.values().filter(is_candidate) {
-            let key = match ctx.amf_identity() {
-                Some(id) => AmfKey::Guami(id),
-                None => AmfKey::Association(ctx.ctx_id),
-            };
-            instances.entry(key).or_default().push(ctx.ctx_id);
-        }
-
-        if instances.is_empty() {
-            if !requested.is_empty() {
-                warn!(
-                    "No Ready AMF advertises the requested S-NSSAI {:?} for PLMN {:02x?}; falling back to capacity-only AMF selection",
-                    requested, plmn
-                );
-                return self.select_amf(plmn, &[]);
-            }
-            return None;
-        }
-
-        // Highest-capacity AMF wins (deterministic tie-break: lowest member
-        // TNLA id); then load-balance across that AMF's TNLAs by choosing the
-        // least-loaded association (tie-break: lowest TNLA id).
-        let best = instances.values().max_by_key(|tnlas| {
-            let capacity = tnlas
-                .iter()
-                .filter_map(|id| self.amf_contexts.get(id))
-                .map(|ctx| ctx.relative_capacity)
-                .max()
-                .unwrap_or(0);
-            let lowest_tnla = tnlas.iter().min().copied().unwrap_or(i32::MAX);
-            (capacity, std::cmp::Reverse(lowest_tnla))
-        })?;
-
-        best.iter()
-            .copied()
-            .min_by_key(|id| (self.ue_load(*id), *id))
+        self.amf_selector.select(&mut self.amf_contexts, load, ue)
     }
 
-    /// Number of UE contexts currently bound to the given AMF association
-    /// (TNLA). Used to spread new UEs across the TNLAs of a multi-TNLA AMF.
-    fn ue_load(&self, amf_ctx_id: i32) -> usize {
-        self.ue_contexts
+    /// The associations of the AMF that `association` belongs to. What an AMF says
+    /// about itself on one of them holds for all.
+    fn associations_of_same_amf(&self, association: i32) -> Vec<i32> {
+        let identity = self
+            .amf_contexts
+            .get(&association)
+            .and_then(NgapAmfContext::amf_identity);
+        self.amf_contexts
             .values()
-            .filter(|ue| ue.amf_ctx_id == amf_ctx_id)
-            .count()
+            .filter(|ctx| {
+                ctx.ctx_id == association || (identity.is_some() && ctx.amf_identity() == identity)
+            })
+            .map(|ctx| ctx.ctx_id)
+            .collect()
     }
 
     /// Groups AMF associations (TNLAs) by GUAMI identity so that multiple TNLAs
@@ -3422,7 +3368,7 @@ impl NgapTask {
         ue_id: i32,
         pdu: OctetString,
         rrc_establishment_cause: i64,
-        _s_tmsi: Option<crate::tasks::GutiMobileIdentity>,
+        registered_amf: Option<RegisteredAmf>,
         s_nssai_list: Vec<nextgsim_common::SNssai>,
     ) {
         debug!(
@@ -3434,8 +3380,7 @@ impl NgapTask {
         );
 
         // The UE's requested S-NSSAI(s) (from RRCSetupComplete) drive slice-aware
-        // AMF selection and are echoed as the Allowed NSSAI in the Initial UE
-        // Message (TS 38.413 §8.6.1.2). Map the common S-NSSAI onto the NGAP type.
+        // AMF selection. Map the common S-NSSAI onto the NGAP type.
         let requested_nssai: Vec<SNssai> = s_nssai_list
             .iter()
             .map(|s| SNssai {
@@ -3445,10 +3390,44 @@ impl NgapTask {
             .collect();
         let serving_plmn = self.task_base.config.plmn.encode();
 
-        // Select an AMF for this UE, honouring the requested slice(s)
-        let amf_id = match self.select_amf(&serving_plmn, &requested_nssai) {
-            Some(id) => id,
-            None => {
+        // Convert RRC establishment cause to NGAP value
+        let rrc_cause = match rrc_establishment_cause {
+            0 => RrcEstablishmentCauseValue::Emergency,
+            1 => RrcEstablishmentCauseValue::HighPriorityAccess,
+            2 => RrcEstablishmentCauseValue::MtAccess,
+            3 => RrcEstablishmentCauseValue::MoSignalling,
+            4 => RrcEstablishmentCauseValue::MoData,
+            5 => RrcEstablishmentCauseValue::MoVoiceCall,
+            6 => RrcEstablishmentCauseValue::MoVideoCall,
+            7 => RrcEstablishmentCauseValue::MoSms,
+            8 => RrcEstablishmentCauseValue::MpsHighPriorityAccess,
+            9 => RrcEstablishmentCauseValue::McsHighPriorityAccess,
+            _ => RrcEstablishmentCauseValue::MoSignalling, // Default
+        };
+
+        let new_ue = NewUe {
+            plmn: serving_plmn,
+            requested: &requested_nssai,
+            registered: registered_amf.as_ref(),
+            cause: rrc_cause,
+        };
+        // No UE context is created before this: one that is abandoned leaks a RAN
+        // UE NGAP ID and a stream for a UE the AMF never heard of.
+        let amf_id = match self.choose_amf(&new_ue) {
+            AmfChoice::Selected(id) => id,
+            AmfChoice::Overloaded => {
+                // TS 38.413 §8.7.7.2: the connection is refused. The UE is told to
+                // wait, so that it does not come back at once (#874).
+                warn!(
+                    "Initial UE Message for UE {ue_id} refused: the AMF is overloaded \
+                     (TS 38.413 §8.7.7); releasing the RRC connection with a wait time of \
+                     {OVERLOAD_WAIT_TIME_S} s"
+                );
+                self.send_an_release_and_wait(ue_id, Some(OVERLOAD_WAIT_TIME_S))
+                    .await;
+                return;
+            }
+            AmfChoice::NoAmf => {
                 // The RRC connection this NAS arrived on can reach no core: release
                 // it, so the UE sees its connection go and retries once a cell is
                 // usable, instead of sitting on a connection that leads nowhere
@@ -3461,28 +3440,6 @@ impl NgapTask {
                 return;
             }
         };
-
-        // TS 38.413 §8.7.7: honour the AMFTrafficLoadReductionIndication the
-        // selected AMF gave in OVERLOAD START. Before this the percentage was
-        // stored and read only in a log line, so an AMF that asked for a 75%
-        // reduction kept receiving 100% of the gNB's Initial UE Messages
-        // (issue #41).
-        //
-        // The UE context is deliberately NOT created before this check: creating
-        // one and then abandoning it leaks a RAN UE NGAP ID and a stream for a UE
-        // the AMF never heard of.
-        if let Some(ctx) = self.amf_contexts.get_mut(&amf_id) {
-            if !ctx.admit_initial_ue_message() {
-                warn!(
-                    "Initial UE Message for UE {} blocked: AMF[{}] asked for a {}% \
-                     traffic reduction (TS 38.413 §8.7.7)",
-                    ue_id,
-                    amf_id,
-                    ctx.traffic_load_reduction.unwrap_or(0)
-                );
-                return;
-            }
-        }
 
         // Create UE context
         let ran_ue_ngap_id = match self.create_ue_context(ue_id, amf_id).await {
@@ -3509,32 +3466,6 @@ impl NgapTask {
             (config.tac & 0xFF) as u8,
         ];
 
-        // Convert RRC establishment cause to NGAP value
-        let rrc_cause = match rrc_establishment_cause {
-            0 => RrcEstablishmentCauseValue::Emergency,
-            1 => RrcEstablishmentCauseValue::HighPriorityAccess,
-            2 => RrcEstablishmentCauseValue::MtAccess,
-            3 => RrcEstablishmentCauseValue::MoSignalling,
-            4 => RrcEstablishmentCauseValue::MoData,
-            5 => RrcEstablishmentCauseValue::MoVoiceCall,
-            6 => RrcEstablishmentCauseValue::MoVideoCall,
-            7 => RrcEstablishmentCauseValue::MoSms,
-            8 => RrcEstablishmentCauseValue::MpsHighPriorityAccess,
-            9 => RrcEstablishmentCauseValue::McsHighPriorityAccess,
-            _ => RrcEstablishmentCauseValue::MoSignalling, // Default
-        };
-
-        // Convert GutiMobileIdentity to FiveGSTmsi if provided
-        let five_g_s_tmsi = _s_tmsi.map(|guti| {
-            // Convert 5G-TMSI (u32) to bytes
-            let tmsi_bytes = guti.tmsi.to_be_bytes();
-            FiveGSTmsi {
-                amf_set_id: guti.amf_set_id,
-                amf_pointer: guti.amf_pointer,
-                five_g_tmsi: tmsi_bytes,
-            }
-        });
-
         let params = InitialUeMessageParams {
             ran_ue_ngap_id: ran_ue_ngap_id as u32,
             nas_pdu: pdu.data().to_vec(),
@@ -3550,24 +3481,18 @@ impl NgapTask {
                 time_stamp: None,
             },
             rrc_establishment_cause: rrc_cause,
-            five_g_s_tmsi,
+            five_g_s_tmsi: registered_amf.and_then(|amf| {
+                Some(FiveGSTmsi {
+                    amf_set_id: amf.amf_set_id,
+                    amf_pointer: amf.amf_pointer,
+                    five_g_tmsi: amf.tmsi?,
+                })
+            }),
             amf_set_id: None,
             ue_context_request: Some(UeContextRequestValue::Requested),
-            // Carry the UE's requested slice(s) as the Allowed NSSAI so the AMF
-            // sees the slice context used for selection (TS 38.413 §8.6.1.2).
-            allowed_nssai: if requested_nssai.is_empty() {
-                None
-            } else {
-                Some(
-                    requested_nssai
-                        .iter()
-                        .map(|s| AllowedSnssai {
-                            sst: s.sst,
-                            sd: s.sd,
-                        })
-                        .collect(),
-                )
-            },
+            // Only an INITIAL UE MESSAGE after a REROUTE NAS REQUEST carries the
+            // Allowed NSSAI, which the AMF gave (TS 38.413 §8.6.1.2, §8.6.5.2)
+            allowed_nssai: None,
         };
 
         match encode_initial_ue_message(&params) {
@@ -4929,42 +4854,42 @@ impl NgapTask {
         }
     }
 
-    /// Handle an inbound OVERLOAD START (TS 38.413 §8.7.7): mark the AMF as
-    /// overloaded and record the traffic-load-reduction indication. Because
-    /// `select_amf` only picks `Ready` AMFs, an overloaded AMF is automatically
-    /// diverted from new UE routing. No reply is sent (Overload Start is a
-    /// class-2 procedure), and it is no longer answered with an Error Indication.
+    /// Handle an inbound OVERLOAD START (TS 38.413 §8.7.7): from now on the AMF
+    /// gets the new UEs that it still wants, on all its associations. No reply is
+    /// sent (Overload Start is a class-2 procedure).
     async fn handle_overload_start(&mut self, amf_id: i32, overload: OverloadData) {
-        if let Some(ctx) = self.amf_contexts.get_mut(&amf_id) {
-            ctx.on_overload_start();
-            ctx.traffic_load_reduction = overload.traffic_load_reduction;
-            info!(
-                "AMF[{}] entered OVERLOAD (state={:?}, traffic_load_reduction={:?})",
-                amf_id, ctx.state, ctx.traffic_load_reduction
-            );
-        } else {
+        if !self.amf_contexts.contains_key(&amf_id) {
             warn!("OVERLOAD START for unknown AMF association {}", amf_id);
+            return;
+        }
+        info!("AMF[{amf_id}] is overloaded: {overload:?}");
+        for id in self.associations_of_same_amf(amf_id) {
+            if let Some(ctx) = self.amf_contexts.get_mut(&id) {
+                ctx.on_overload_start(overload.clone());
+            }
         }
     }
 
-    /// Handle an inbound OVERLOAD STOP (TS 38.413 §8.7.8): clear the overload
-    /// state so the AMF is eligible for UE routing again.
+    /// Handle an inbound OVERLOAD STOP (TS 38.413 §8.7.8): the AMF gets all new
+    /// UEs again.
     async fn handle_overload_stop(&mut self, amf_id: i32) {
-        if let Some(ctx) = self.amf_contexts.get_mut(&amf_id) {
-            ctx.on_overload_stop();
-            ctx.traffic_load_reduction = None;
-            info!("AMF[{}] cleared OVERLOAD (state={:?})", amf_id, ctx.state);
-        } else {
+        if !self.amf_contexts.contains_key(&amf_id) {
             warn!("OVERLOAD STOP for unknown AMF association {}", amf_id);
+            return;
+        }
+        info!("AMF[{amf_id}] is not overloaded any more");
+        for id in self.associations_of_same_amf(amf_id) {
+            if let Some(ctx) = self.amf_contexts.get_mut(&id) {
+                ctx.on_overload_stop();
+            }
         }
     }
 
-    /// Handle an inbound AMF STATUS INDICATION (TS 38.413 §8.7.6): mark every AMF
-    /// context that serves one of the reported unavailable GUAMIs as unavailable
-    /// for UE selection, so `select_amf` reselects toward another (backup) AMF.
-    /// No reply is sent, and it is no longer answered with an Error Indication.
-    /// Migrating already-connected UEs to the backup AMF is out of scope here;
-    /// they reselect on their next Initial UE Message.
+    /// Handle an inbound AMF STATUS INDICATION (TS 38.413 §8.7.6): mark the
+    /// reported GUAMIs unavailable on every association that serves them. An AMF
+    /// gets new UEs as long as one of its GUAMIs is available (#877). No reply is
+    /// sent. Migrating already-connected UEs to the backup AMF is out of scope
+    /// here; they reselect on their next Initial UE Message.
     async fn handle_amf_status_indication(&mut self, amf_id: i32, status: AmfStatusIndicationData) {
         if status.unavailable_guami_list.is_empty() {
             warn!("AMF Status Indication from AMF[{amf_id}] with empty unavailable GUAMI list");
@@ -4972,24 +4897,22 @@ impl NgapTask {
         }
         let mut marked = 0;
         for ctx in self.amf_contexts.values_mut() {
-            let hit = status.unavailable_guami_list.iter().any(|u| {
-                ctx.served_guami_list.iter().any(|s| {
-                    u.guami.plmn_identity == s.guami.plmn_identity
-                        && u.guami.amf_region_id == s.guami.amf_region_id
-                        && u.guami.amf_set_id == s.guami.amf_set_id
-                        && u.guami.amf_pointer == s.guami.amf_pointer
-                })
-            });
-            if hit {
-                ctx.unavailable = true;
-                marked += 1;
+            for item in &status.unavailable_guami_list {
+                marked += usize::from(ctx.mark_guami_unavailable(AmfIdentity::from(&item.guami)));
             }
         }
+        let takes_none = self
+            .amf_contexts
+            .values()
+            .filter(|ctx| !ctx.takes_new_ues())
+            .count();
         info!(
-            "AMF Status Indication from AMF[{}]: {} unavailable GUAMI(s) -> {} AMF context(s) excluded from selection",
+            "AMF Status Indication from AMF[{}]: {} unavailable GUAMI(s), {} of them served; \
+             {} AMF association(s) without an available GUAMI",
             amf_id,
             status.unavailable_guami_list.len(),
-            marked
+            marked,
+            takes_none
         );
     }
 
@@ -5064,7 +4987,10 @@ impl NgapTask {
             update.plmn_support_list.len()
         );
 
-        if let Some(ctx) = self.amf_contexts.get_mut(&client_id) {
+        for id in self.associations_of_same_amf(client_id) {
+            let Some(ctx) = self.amf_contexts.get_mut(&id) else {
+                continue;
+            };
             if let Some(ref name) = update.amf_name {
                 ctx.amf_name = Some(name.clone());
             }
@@ -5074,7 +5000,7 @@ impl NgapTask {
             // TS 38.413 §8.7.3: apply the updated served-GUAMI and PLMN-support
             // lists when present (an empty list means the IE was absent).
             if !update.served_guami_list.is_empty() {
-                ctx.served_guami_list = update.served_guami_list.clone();
+                ctx.set_served_guamis(update.served_guami_list.clone());
             }
             if !update.plmn_support_list.is_empty() {
                 ctx.plmn_support_list = update.plmn_support_list.clone();
@@ -7216,7 +7142,13 @@ impl NgapTask {
 
     /// Sends AN release to RRC
     async fn send_an_release(&self, ue_id: i32) {
-        let msg = RrcMessage::AnRelease { ue_id };
+        self.send_an_release_and_wait(ue_id, None).await;
+    }
+
+    /// Sends AN release to RRC, with the seconds that the UE has to wait before it
+    /// tries again
+    async fn send_an_release_and_wait(&self, ue_id: i32, wait_time: Option<u8>) {
+        let msg = RrcMessage::AnRelease { ue_id, wait_time };
         if let Err(e) = self.task_base.rrc_tx.send(msg).await {
             error!("Failed to send AN release to RRC: {}", e);
         }
@@ -7239,7 +7171,7 @@ impl NgapTask {
         let any_ready = self
             .amf_contexts
             .values()
-            .any(super::amf_context::NgapAmfContext::is_ready);
+            .any(NgapAmfContext::is_selectable);
 
         if any_ready != self.is_initialized {
             self.is_initialized = any_ready;
@@ -8091,14 +8023,14 @@ impl Task for NgapTask {
                         ue_id,
                         pdu,
                         rrc_establishment_cause,
-                        s_tmsi,
+                        registered_amf,
                         s_nssai_list,
                     } => {
                         self.handle_initial_nas_delivery(
                             ue_id,
                             pdu,
                             rrc_establishment_cause,
-                            s_tmsi,
+                            registered_amf,
                             s_nssai_list,
                         )
                         .await;
@@ -8143,7 +8075,7 @@ impl Task for NgapTask {
                             None => self
                                 .amf_contexts
                                 .values()
-                                .filter(|c| c.is_ready())
+                                .filter(|c| c.is_selectable())
                                 .map(|c| c.ctx_id)
                                 .collect(),
                         };
@@ -8216,6 +8148,9 @@ pub(crate) mod tests {
     use nextgsim_common::config::GnbConfig;
     use nextgsim_common::Plmn;
     use nextgsim_ngap::procedures::initial_context_setup::UeSecurityCapabilitiesValue;
+    use nextgsim_ngap::procedures::initial_ue_message::{
+        parse_initial_ue_message, InitialUeMessageData,
+    };
 
     fn test_config() -> GnbConfig {
         GnbConfig {
@@ -8741,6 +8676,248 @@ pub(crate) mod tests {
         assert_eq!(ue_ctx.amf_ctx_id, 1);
     }
 
+    impl NgapTask {
+        /// The AMF for a new UE that is not registered.
+        fn select_amf(&mut self, plmn: &[u8; 3], requested: &[SNssai]) -> Option<i32> {
+            match self.choose_amf(&NewUe {
+                plmn: *plmn,
+                requested,
+                registered: None,
+                cause: RrcEstablishmentCauseValue::MoSignalling,
+            }) {
+                AmfChoice::Selected(id) => Some(id),
+                AmfChoice::Overloaded | AmfChoice::NoAmf => None,
+            }
+        }
+    }
+
+    /// An OVERLOAD START that asks for `percentage` less traffic
+    fn reduction(percentage: u8) -> OverloadData {
+        OverloadData {
+            traffic_load_reduction: Some(percentage),
+            ..Default::default()
+        }
+    }
+
+    fn admit(ctx: &mut NgapAmfContext) -> bool {
+        ctx.admit_initial_ue_message(RrcEstablishmentCauseValue::MoSignalling, &[])
+    }
+
+    fn served_guami(
+        amf_set_id: u16,
+        amf_pointer: u8,
+    ) -> nextgsim_ngap::procedures::ServedGuamiItem {
+        nextgsim_ngap::procedures::ServedGuamiItem {
+            guami: nextgsim_ngap::procedures::Guami {
+                plmn_identity: [0x00, 0xf1, 0x10],
+                amf_region_id: 1,
+                amf_set_id,
+                amf_pointer,
+            },
+            backup_amf_name: None,
+        }
+    }
+
+    /// An AMF that is ready, with one association.
+    fn add_amf(task: &mut NgapTask, id: i32, amf_set_id: u16, amf_pointer: u8, capacity: u8) {
+        task.create_amf_context(id);
+        let ctx = task.find_amf_context_mut(id).expect("context");
+        ctx.on_association_up(100 + id, 4, 4);
+        ctx.state = AmfState::Ready;
+        ctx.relative_capacity = capacity;
+        ctx.set_served_guamis(vec![served_guami(amf_set_id, amf_pointer)]);
+    }
+
+    /// Decodes the INITIAL UE MESSAGE that went to SCTP: its association, the
+    /// message, and whether it has an Allowed NSSAI.
+    fn sent_initial_ue_message(
+        sctp_rx: &mut mpsc::Receiver<TaskMessage<SctpMessage>>,
+    ) -> Option<(i32, (InitialUeMessageData, bool))> {
+        while let Ok(msg) = sctp_rx.try_recv() {
+            if let TaskMessage::Message(SctpMessage::SendMessage {
+                client_id, buffer, ..
+            }) = msg
+            {
+                let pdu = nextgsim_ngap::codec::decode_ngap_pdu(buffer.data()).expect("NGAP");
+                if let Ok(data) = parse_initial_ue_message(&pdu) {
+                    let allowed_nssai = format!("{pdu:?}").contains("Id_AllowedNSSAI");
+                    return Some((client_id, (data, allowed_nssai)));
+                }
+            }
+        }
+        None
+    }
+
+    /// #871, #872, #873: a registered UE goes back to its AMF although another has
+    /// more capacity, its 5G-S-TMSI is in the INITIAL UE MESSAGE, and there is no
+    /// Allowed NSSAI in it.
+    #[tokio::test]
+    async fn a_registered_ue_goes_back_to_its_amf_871() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, mut sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        add_amf(&mut task, 1, 5, 1, 255);
+        add_amf(&mut task, 2, 5, 2, 1);
+        let s_tmsi = (5 << 38) | (2 << 32) | 0xc0a8_0001;
+
+        for ue in 0..4 {
+            task.handle_initial_nas_delivery(
+                ue,
+                OctetString::from_slice(&[0x7e, 0x00, 0x4c]),
+                3,
+                Some(RegisteredAmf::from_s_tmsi(s_tmsi)),
+                vec![nextgsim_common::SNssai::new(1)],
+            )
+            .await;
+            let (amf, message) = sent_initial_ue_message(&mut sctp_rx).expect("sent");
+            let (message, has_allowed_nssai) = message;
+            assert_eq!(amf, 2);
+            assert_eq!(
+                message.five_g_s_tmsi,
+                Some(FiveGSTmsi {
+                    amf_set_id: 5,
+                    amf_pointer: 2,
+                    five_g_tmsi: [0xc0, 0xa8, 0x00, 0x01],
+                })
+            );
+            assert!(!has_allowed_nssai);
+        }
+    }
+
+    /// #874: the RRC connection of a UE that is refused because of overload is
+    /// released with a wait time, and nothing is left of the UE.
+    #[tokio::test]
+    async fn a_refused_ue_is_released_with_a_wait_time_874() {
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, mut sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        add_amf(&mut task, 1, 5, 1, 100);
+        task.handle_overload_start(1, reduction(99)).await;
+
+        for ue in [7, 8] {
+            task.handle_initial_nas_delivery(
+                ue,
+                OctetString::from_slice(&[0x7e, 0x00, 0x41]),
+                3,
+                None,
+                Vec::new(),
+            )
+            .await;
+        }
+
+        // The first adds 99 and passes; the second is refused
+        assert!(task.find_ue_context(7).is_some());
+        assert!(sent_initial_ue_message(&mut sctp_rx).is_some());
+        assert!(task.find_ue_context(8).is_none());
+        assert!(sent_initial_ue_message(&mut sctp_rx).is_none());
+        let released = std::iter::from_fn(|| rrc_rx.try_recv().ok()).find_map(|msg| match msg {
+            TaskMessage::Message(RrcMessage::AnRelease { ue_id, wait_time }) => {
+                Some((ue_id, wait_time))
+            }
+            _ => None,
+        });
+        assert_eq!(released, Some((8, Some(OVERLOAD_WAIT_TIME_S))));
+        assert!((1..=16).contains(&OVERLOAD_WAIT_TIME_S));
+    }
+
+    /// #875: an overload holds for all associations of the AMF, and so does its end.
+    #[tokio::test]
+    async fn an_overload_holds_for_all_associations_of_the_amf_875() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        add_amf(&mut task, 1, 5, 1, 100);
+        add_amf(&mut task, 2, 5, 1, 100);
+        add_amf(&mut task, 3, 5, 9, 100);
+        let state = |task: &NgapTask| [1, 2, 3].map(|id| task.find_amf_context(id).unwrap().state);
+
+        task.handle_overload_start(2, reduction(50)).await;
+        assert_eq!(
+            state(&task),
+            [AmfState::Overloaded, AmfState::Overloaded, AmfState::Ready]
+        );
+        task.handle_overload_stop(1).await;
+        assert_eq!(state(&task), [AmfState::Ready; 3]);
+    }
+
+    /// #876: an overloaded AMF serves the cell. The radio stays on when the other
+    /// AMF is lost, and goes off with the last one.
+    #[tokio::test]
+    async fn an_overloaded_amf_keeps_the_radio_on_876() {
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        add_amf(&mut task, 1, 5, 1, 100);
+        add_amf(&mut task, 2, 5, 2, 100);
+        task.update_initialization_status().await;
+        assert!(matches!(
+            rrc_rx.try_recv(),
+            Ok(TaskMessage::Message(RrcMessage::RadioPowerOn))
+        ));
+
+        task.handle_overload_start(1, reduction(50)).await;
+        task.find_amf_context_mut(2).unwrap().on_association_down();
+        task.update_initialization_status().await;
+        assert!(rrc_rx.try_recv().is_err(), "the radio stays on");
+        assert!(task.is_initialized);
+
+        task.find_amf_context_mut(1).unwrap().on_association_down();
+        task.update_initialization_status().await;
+        assert!(matches!(
+            rrc_rx.try_recv(),
+            Ok(TaskMessage::Message(RrcMessage::RadioPowerOff))
+        ));
+    }
+
+    /// #877: an AMF that loses one of its two GUAMIs still gets new UEs, without
+    /// both it gets none, and a configuration update brings it back.
+    #[tokio::test]
+    async fn an_amf_is_available_while_one_guami_is_877() {
+        use nextgsim_ngap::procedures::amf_status_indication::UnavailableGuamiItem;
+        use nextgsim_ngap::procedures::ng_reset::AmfConfigurationUpdateData;
+
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NgapTask::new(task_base);
+        let plmn = [0x00, 0xf1, 0x10];
+        add_amf(&mut task, 1, 5, 1, 100);
+        let guamis = vec![served_guami(5, 1), served_guami(5, 2)];
+        let ctx = task.find_amf_context_mut(1).unwrap();
+        ctx.set_served_guamis(guamis.clone());
+        let lost = |pointer| AmfStatusIndicationData {
+            unavailable_guami_list: vec![UnavailableGuamiItem {
+                guami: nextgsim_ngap::procedures::initial_context_setup::GuamiValue {
+                    plmn_identity: [0x00, 0xf1, 0x10],
+                    amf_region_id: 1,
+                    amf_set_id: 5,
+                    amf_pointer: pointer,
+                },
+                backup_amf_name: None,
+            }],
+        };
+
+        task.handle_amf_status_indication(1, lost(1)).await;
+        assert_eq!(task.select_amf(&plmn, &[]), Some(1));
+        let registered = |pointer: u64| RegisteredAmf::from_s_tmsi((5 << 38) | (pointer << 32));
+        let ctx = task.find_amf_context(1).unwrap();
+        assert!(!ctx.serves(&registered(1)));
+        assert!(ctx.serves(&registered(2)));
+
+        task.handle_amf_status_indication(1, lost(2)).await;
+        assert_eq!(task.select_amf(&plmn, &[]), None);
+
+        task.handle_amf_configuration_update(
+            1,
+            0,
+            AmfConfigurationUpdateData {
+                served_guami_list: guamis,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(task.select_amf(&plmn, &[]), Some(1));
+    }
+
     #[test]
     fn test_ngap_task_select_amf() {
         let config = test_config();
@@ -8814,11 +8991,10 @@ pub(crate) mod tests {
         );
         // No slice constraint → highest capacity (AMF 1).
         assert_eq!(task.select_amf(&plmn, &[]), Some(1));
-        // A slice no AMF serves → capacity-only fallback (AMF 1), still attaches.
-        assert_eq!(
-            task.select_amf(&plmn, &[SNssai { sst: 9, sd: None }]),
-            Some(1)
-        );
+        // A slice no AMF serves: the UE can still attach.
+        assert!(task
+            .select_amf(&plmn, &[SNssai { sst: 9, sd: None }])
+            .is_some());
     }
 
     /// AMF identity by GUAMI (TS 38.412 §7, issue #41 criterion 8): two SCTP
@@ -9885,9 +10061,8 @@ pub(crate) mod tests {
 
     // ---- Overload Start / Stop (issue #41) ----------------------------------
 
-    /// OVERLOAD START drives the AMF context into `Overloaded` (which excludes it
-    /// from `select_amf`) and records the traffic-load-reduction; OVERLOAD STOP
-    /// clears it. Neither is echoed with an Error Indication (TS 38.413 §8.7.7/8).
+    /// OVERLOAD START drives the AMF context into `Overloaded` and records what the
+    /// AMF asks for; OVERLOAD STOP clears it. Neither is echoed with an Error Indication (TS 38.413 §8.7.7/8).
     #[tokio::test]
     async fn test_overload_start_stop_marks_amf_without_echo() {
         use nextgsim_ngap::procedures::overload::{encode_overload_start, encode_overload_stop};
@@ -9903,13 +10078,13 @@ pub(crate) mod tests {
         }
 
         // OVERLOAD START → Overloaded + reduction stored, no reply.
-        let start = encode_overload_start(Some(75)).expect("encode start");
+        let start = encode_overload_start(&reduction(75)).expect("encode start");
         task.handle_ngap_pdu(1, 0, OctetString::from_slice(&start))
             .await;
         {
             let ctx = task.find_amf_context_mut(1).unwrap();
             assert_eq!(ctx.state, AmfState::Overloaded);
-            assert_eq!(ctx.traffic_load_reduction, Some(75));
+            assert_eq!(ctx.overload(), Some(&reduction(75)));
         }
         assert!(
             sctp_rx.try_recv().is_err(),
@@ -9923,7 +10098,7 @@ pub(crate) mod tests {
         {
             let ctx = task.find_amf_context_mut(1).unwrap();
             assert_eq!(ctx.state, AmfState::Ready);
-            assert_eq!(ctx.traffic_load_reduction, None);
+            assert_eq!(ctx.overload(), None);
         }
         assert!(
             sctp_rx.try_recv().is_err(),
@@ -9980,7 +10155,7 @@ pub(crate) mod tests {
             .await;
 
         // The AMF is excluded from selection, and nothing was echoed.
-        assert!(task.find_amf_context_mut(1).unwrap().unavailable);
+        assert!(!task.find_amf_context(1).unwrap().takes_new_ues());
         assert_eq!(
             task.select_amf(&[0x00, 0xf1, 0x10], &[]),
             None,
@@ -10197,7 +10372,7 @@ pub(crate) mod tests {
 
         let mut an_released = Vec::new();
         while let Ok(msg) = rrc_rx.try_recv() {
-            if let TaskMessage::Message(RrcMessage::AnRelease { ue_id }) = msg {
+            if let TaskMessage::Message(RrcMessage::AnRelease { ue_id, .. }) = msg {
                 an_released.push(ue_id);
             }
         }
@@ -10237,7 +10412,7 @@ pub(crate) mod tests {
         .await;
         let mut released = false;
         while let Ok(msg) = rrc_rx.try_recv() {
-            if let TaskMessage::Message(RrcMessage::AnRelease { ue_id: 42 }) = msg {
+            if let TaskMessage::Message(RrcMessage::AnRelease { ue_id: 42, .. }) = msg {
                 released = true;
             }
         }
@@ -15416,15 +15591,14 @@ pub(crate) mod tests {
         // No overload: everything is admitted.
         for i in 0..100 {
             assert!(
-                ctx.admit_initial_ue_message(),
+                admit(&mut ctx),
                 "attempt {i} must be admitted with no reduction in force"
             );
         }
 
         // 75% reduction: exactly 25 of the next 100 attempts get through.
-        ctx.on_overload_start();
-        ctx.traffic_load_reduction = Some(75);
-        let admitted = (0..100).filter(|_| ctx.admit_initial_ue_message()).count();
+        ctx.on_overload_start(reduction(75));
+        let admitted = (0..100).filter(|_| admit(&mut ctx)).count();
         assert_eq!(
             admitted, 25,
             "a 75% reduction must admit 25 of 100, not 0 and not 100"
@@ -15434,10 +15608,9 @@ pub(crate) mod tests {
         // > 0" gate would get wrong by blocking everything.
         let mut ctx = NgapAmfContext::new(2);
         ctx.state = AmfState::Ready;
-        ctx.on_overload_start();
-        ctx.traffic_load_reduction = Some(1);
+        ctx.on_overload_start(reduction(1));
         assert_eq!(
-            (0..100).filter(|_| ctx.admit_initial_ue_message()).count(),
+            (0..100).filter(|_| admit(&mut ctx)).count(),
             99,
             "a 1% reduction must barely throttle"
         );
@@ -15445,10 +15618,9 @@ pub(crate) mod tests {
         // 99% admits 1 -- the other boundary.
         let mut ctx = NgapAmfContext::new(3);
         ctx.state = AmfState::Ready;
-        ctx.on_overload_start();
-        ctx.traffic_load_reduction = Some(99);
+        ctx.on_overload_start(reduction(99));
         assert_eq!(
-            (0..100).filter(|_| ctx.admit_initial_ue_message()).count(),
+            (0..100).filter(|_| admit(&mut ctx)).count(),
             1,
             "a 99% reduction must still let one through: the IE is a REDUCTION, \
              not a bar"
@@ -15461,17 +15633,15 @@ pub(crate) mod tests {
     fn overload_stop_restores_full_admission() {
         let mut ctx = NgapAmfContext::new(1);
         ctx.state = AmfState::Ready;
-        ctx.on_overload_start();
-        ctx.traffic_load_reduction = Some(90);
+        ctx.on_overload_start(reduction(90));
         // Consume a few attempts so the credit is mid-cycle.
         for _ in 0..5 {
-            ctx.admit_initial_ue_message();
+            admit(&mut ctx);
         }
         ctx.on_overload_stop();
-        ctx.traffic_load_reduction = None;
         for i in 0..20 {
             assert!(
-                ctx.admit_initial_ue_message(),
+                admit(&mut ctx),
                 "attempt {i} after OVERLOAD STOP must be admitted"
             );
         }
@@ -15490,16 +15660,13 @@ pub(crate) mod tests {
         if let Some(ctx) = task.find_amf_context_mut(1) {
             ctx.on_association_up(100, 8, 8);
             ctx.state = AmfState::Ready;
-            ctx.on_overload_start();
-            // 100 is out of the wire range (1..99) and means "stop"; the gate
-            // clamps it rather than looping on zero credit.
-            ctx.traffic_load_reduction = Some(100);
+            ctx.on_overload_start(reduction(100));
         }
 
         task.handle_initial_nas_delivery(
             77,
             OctetString::from_slice(&[0x7e, 0x00, 0x41]),
-            0,
+            3,
             None,
             Vec::new(),
         )
@@ -15520,7 +15687,7 @@ pub(crate) mod tests {
     /// round needed it.
     ///
     /// Disabling the admission gate left that test GREEN: an `Overloaded` AMF was
-    /// excluded from `select_amf` outright (the old `is_ready()` predicate), so the
+    /// excluded from the selection outright, so the
     /// Initial UE Message was blocked for a completely different reason and the
     /// gate could never run at all. This asserts the SAME overloaded AMF DOES get
     /// the message when its reduction admits one — so "blocked" above means the
@@ -15534,9 +15701,7 @@ pub(crate) mod tests {
         if let Some(ctx) = task.find_amf_context_mut(1) {
             ctx.on_association_up(100, 8, 8);
             ctx.state = AmfState::Ready;
-            ctx.on_overload_start();
-            // 1% reduction: the very first attempt is admitted.
-            ctx.traffic_load_reduction = Some(1);
+            ctx.on_overload_start(reduction(1));
         }
         assert_eq!(
             task.find_amf_context(1).map(|c| c.state),
@@ -18644,7 +18809,7 @@ pub(crate) mod tests {
     ) -> (Vec<i32>, Vec<i32>) {
         let rrc = std::iter::from_fn(|| rrc_rx.try_recv().ok())
             .filter_map(|msg| match msg {
-                TaskMessage::Message(RrcMessage::AnRelease { ue_id }) => Some(ue_id),
+                TaskMessage::Message(RrcMessage::AnRelease { ue_id, .. }) => Some(ue_id),
                 _ => None,
             })
             .collect();
