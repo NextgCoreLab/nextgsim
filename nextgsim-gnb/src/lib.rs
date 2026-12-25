@@ -118,6 +118,8 @@ pub mod mbs_ngap; // MBS NGAP session procedures (TS 38.413 §8.21)
 
 #[cfg(test)]
 mod radio_link_loss_tests;
+#[cfg(test)]
+mod task_queue_tests;
 
 // Re-export NGAP module types
 pub use ngap::{AmfContextInfo, AmfState, NgapAmfContext, NgapTask, NgapUeContext, UeState};

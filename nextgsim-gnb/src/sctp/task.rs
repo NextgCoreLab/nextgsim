@@ -173,7 +173,7 @@ impl SctpTask {
         let (connect_tx, connect_rx) = mpsc::unbounded_channel();
         let (reresolve_tx, reresolve_rx) = mpsc::unbounded_channel();
         Self {
-            to_ngap: Outbox::new("NGAP", &task_base.ngap_tx),
+            to_ngap: Outbox::new("NGAP", &task_base.ngap_tx, &task_base.signalling_backlogs),
             task_base,
             connections: HashMap::new(),
             targets: HashMap::new(),
@@ -1940,6 +1940,43 @@ mod tests {
                 .expect("lost within 3 s"),
             NgapMessage::SctpAssociationDown { client_id: 0 }
         ));
+        runner.abort();
+    }
+
+    /// #902: an association without traffic costs nothing. The task sleeps until a message, a
+    /// packet or a timer of the association is due, and does not look for work in a fixed step.
+    #[tokio::test]
+    async fn an_idle_association_does_not_wake_the_task() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        let (amf, _amf_task) = amf_stand_in("127.0.0.1:0".parse().unwrap()).await;
+        let (base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = SctpTask::new(base.clone());
+        let polls = Arc::new(AtomicU32::new(0));
+        let counted = polls.clone();
+        let runner = tokio::spawn(async move {
+            let mut run = Box::pin(task.run(sctp_rx));
+            std::future::poll_fn(|cx| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                run.as_mut().poll(cx)
+            })
+            .await;
+        });
+        base.sctp_tx.send(connect_to(0, amf)).await.unwrap();
+        assert!(matches!(
+            next_association_event(&mut ngap_rx).await,
+            NgapMessage::SctpAssociationUp { .. }
+        ));
+        // The end of the handshake is not idle time.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let before = polls.load(Ordering::Relaxed);
+        assert!(before > 0, "the task ran");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let idle = polls.load(Ordering::Relaxed) - before;
+        assert!(idle <= 10, "{idle} wake-ups in 2 s without traffic");
         runner.abort();
     }
 

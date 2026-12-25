@@ -669,6 +669,13 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
+    impl AppTask {
+        /// How many UEs the CLI lists.
+        pub(crate) fn listed_ues(&self) -> usize {
+            self.ue_contexts.len()
+        }
+    }
+
     fn test_config() -> GnbConfig {
         GnbConfig {
             nci: 0x000000010,
@@ -714,6 +721,7 @@ mod tests {
             rel18: None,
             ue_distances: crate::tasks::UeDistances::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
+            signalling_backlogs: crate::queues::SignallingBacklogs::default(),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             sensing_hints: crate::sensing_hints::SensingHints::default(),
         }
