@@ -3659,7 +3659,7 @@ impl RrcTask {
         }
     }
 
-    /// Reports the NAS PDUs in `held`, which the UE did not get, to NGAP.
+    /// Reports the NAS PDUs and new keys in `held`, which the UE did not get, to NGAP.
     async fn report_undelivered(
         &self,
         ue_id: i32,
@@ -3675,6 +3675,10 @@ impl RrcTask {
                         .into_iter()
                         .map(OctetString::from)
                         .collect()
+                }
+                RrcMessage::ChangeKgnb { change, .. } => {
+                    self.report_key_change(ue_id, Some(change), None).await;
+                    Vec::new()
                 }
                 _ => Vec::new(),
             };
@@ -4159,8 +4163,9 @@ impl RrcTask {
         self.send_rrc_pdu(rls_id, channel, data).await;
     }
 
-    /// Holds a DL-DCCH message for `context` while its key changes (#994), which the
-    /// same reasons ask for, or a secured re-establishment of it is pending and unexpired (#414 review); returns whether it did.
+    /// Holds a DL-DCCH message for `context` while its key changes (#994), or while a
+    /// secured re-establishment of it is pending and unexpired (#414 review); returns
+    /// whether it did. What follows is on the second and holds for the first too.
     ///
     /// TS 38.331 §5.3.7.4: the re-establishing UE re-establishes SRB1's PDCP
     /// and expects the RRCReestablishment, integrity protected under the
@@ -7825,9 +7830,7 @@ mod tests {
             let mut refreshed = Vec::new();
             while let Ok(TaskMessage::Message(m)) = ngap_rx.try_recv() {
                 match m {
-                    NgapMessage::AsKeyRefreshed { ue_id, kgnb, .. } => {
-                        refreshed.push((ue_id, kgnb))
-                    }
+                    NgapMessage::AsKeyRefreshed { ue_id, kgnb } => refreshed.push((ue_id, kgnb)),
                     NgapMessage::UeInactivity { .. } => panic!("not resumed yet"),
                     _ => {}
                 }
@@ -10498,6 +10501,19 @@ mod tests {
             assert!(!format!("{ctx:?}").contains("120, 120, 120"), "no key");
             while rls_rx.try_recv().is_ok() {}
         }
+    }
+
+    /// #994: NGAP hears of a new key that a UE in RRC_INACTIVE was not reached for.
+    #[test]
+    fn a_new_key_for_a_ue_that_is_not_reached_is_reported_994() {
+        let (task, mut ngap_rx, _rls_rx, _sec) = changing_key_994();
+        let held = vec![RrcMessage::ChangeKgnb {
+            ue_id: 5,
+            change: 7,
+            kgnb: [0x79; 32],
+        }];
+        run_async(task.report_undelivered(5, held, UeReleaseRequestCause::RanPagingFailure));
+        assert_eq!(key_changes_994(&mut ngap_rx), [(Some(7), None)]);
     }
 
     /// #994: a release in the middle of a change goes out on the new key, which the UE
