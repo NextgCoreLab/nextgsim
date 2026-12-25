@@ -2,19 +2,12 @@
 //!
 //! This module manages SCTP connections to AMF (Access and Mobility Management Function).
 //! Each AMF connection is represented by an `AmfConnection` which wraps an SCTP association.
-//!
-//! When `AmfConnectionConfig::secondary_addresses` is non-empty a
-//! `MultihomeSctpAssociation` is used so the transport can fail over to an
-//! alternate path without tearing down the NGAP session.
 
 use std::net::SocketAddr;
 use tracing::{debug, info, warn};
 
 use nextgsim_common::OctetString;
-use nextgsim_sctp::{
-    MultihomeSctpAssociation, MultihomingConfig, ReceivedMessage, SctpAssociation, SctpBackend,
-    SctpConfig, SctpError,
-};
+use nextgsim_sctp::{ReceivedMessage, SctpAssociation, SctpBackend, SctpConfig, SctpError};
 
 #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
 use nextgsim_sctp::KernelSctpAssociation;
@@ -23,13 +16,10 @@ use nextgsim_sctp::KernelSctpAssociation;
 // Internal association abstraction
 // ---------------------------------------------------------------------------
 
-/// Thin enum that lets `AmfConnection` hold either a plain SCTP association,
-/// a multi-homed one, or (on Linux + `kernel-sctp`) a real kernel-SCTP one,
-/// without boxing.  Every variant exposes the same async API
-/// (`send`, `recv`, `shutdown`, `poll`, `try_recv`).
+/// Thin enum that lets `AmfConnection` hold either a userspace SCTP association
+/// or (on Linux + `kernel-sctp`) a real kernel-SCTP one, without boxing.
 enum AssociationKind {
     Single(SctpAssociation),
-    Multihome(MultihomeSctpAssociation),
     /// Real kernel SCTP (IP proto 132). Only on Linux builds with the
     /// `kernel-sctp` feature; selected when `SctpBackend::Kernel` is configured.
     #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
@@ -40,25 +30,14 @@ impl AssociationKind {
     async fn send(&mut self, stream_id: u16, data: &[u8]) -> Result<(), SctpError> {
         match self {
             Self::Single(a) => a.send(stream_id, data).await,
-            Self::Multihome(a) => a.send(stream_id, data).await,
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(a) => a.send(stream_id, data).await,
-        }
-    }
-
-    async fn recv(&mut self) -> Result<Option<ReceivedMessage>, SctpError> {
-        match self {
-            Self::Single(a) => a.recv().await,
-            Self::Multihome(a) => a.recv().await,
-            #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
-            Self::Kernel(a) => a.recv().await,
         }
     }
 
     async fn shutdown(&mut self) -> Result<(), SctpError> {
         match self {
             Self::Single(a) => a.shutdown().await,
-            Self::Multihome(a) => a.shutdown().await,
             // Kernel SCTP has no async graceful-shutdown handshake to drive;
             // `close()` performs the shutdown(2) and the fd is closed on drop.
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
@@ -74,7 +53,6 @@ impl AssociationKind {
     fn outbound_streams(&self) -> Option<u16> {
         match self {
             Self::Single(a) => Some(a.outbound_streams()),
-            Self::Multihome(a) => Some(a.outbound_streams()),
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(a) => match a.outbound_streams() {
                 Ok(n) => Some(n),
@@ -86,12 +64,20 @@ impl AssociationKind {
         }
     }
 
-    async fn poll(&mut self) -> Result<(), SctpError> {
+    /// Wait until [`Self::service`] and [`Self::try_recv`] have something to do.
+    async fn ready(&self) {
         match self {
-            Self::Single(a) => a.poll().await,
-            Self::Multihome(a) => a.poll().await,
-            // Kernel SCTP is reactor-driven; there is no UDP datagram pump to
-            // service, so polling is a no-op (recv awaits readiness directly).
+            Self::Single(a) => a.ready().await,
+            #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+            Self::Kernel(a) => a.ready().await,
+        }
+    }
+
+    /// Take in what has arrived and run the timers.
+    async fn service(&mut self) -> Result<(), SctpError> {
+        match self {
+            Self::Single(a) => a.service().await,
+            // The kernel does both.
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(_) => Ok(()),
         }
@@ -100,34 +86,24 @@ impl AssociationKind {
     fn try_recv(&mut self) -> Result<Option<ReceivedMessage>, SctpError> {
         match self {
             Self::Single(a) => a.try_recv(),
-            Self::Multihome(a) => a.try_recv(),
-            // Real kernel SCTP: one non-blocking `sctp_recvmsg`. The socket is
-            // non-blocking, so this returns `Ok(None)` (EWOULDBLOCK) when no PDU
-            // is pending, letting the read side run from the same 10 ms poll
-            // loop as the userspace backends instead of a separate awaited
-            // `recv`. Without this the NG Setup Response (and all AMF→gNB PDUs)
-            // would sit unread in the socket buffer forever.
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(a) => a.try_recv(),
         }
     }
 
-    /// Whether the userspace association closed under the poll: lost after
-    /// Association.Max.Retrans, or ABORTed by the peer (#338). Kernel SCTP
-    /// reports a closed association through recv instead.
+    /// Whether the association has ended: lost after Association.Max.Retrans, or shut down or
+    /// ABORTed by the peer (#338). Kernel SCTP can also report it first through `try_recv`.
     fn is_closed(&self) -> bool {
         match self {
             Self::Single(a) => a.is_closed(),
-            Self::Multihome(a) => a.is_closed(),
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
-            Self::Kernel(_) => false,
+            Self::Kernel(a) => a.is_closed(),
         }
     }
 
     fn local_addr(&self) -> SocketAddr {
         match self {
             Self::Single(a) => a.local_addr(),
-            Self::Multihome(a) => a.local_addr(),
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(a) => a.local_addr(),
         }
@@ -191,10 +167,8 @@ pub struct AmfConnectionConfig {
     pub local_address: SocketAddr,
     /// Remote AMF address (primary)
     pub remote_address: SocketAddr,
-    /// Secondary remote addresses for SCTP multi-homing.
-    ///
-    /// When non-empty a `MultihomeSctpAssociation` is used.  Each entry must
-    /// be a valid `SocketAddr` string (e.g. `"192.168.1.2:38412"`).
+    /// The further addresses of an AMF that has several (SCTP multi-homing, TS 38.412 §7).
+    /// Kernel transport only.
     pub secondary_addresses: Vec<SocketAddr>,
     /// SCTP configuration
     pub sctp_config: SctpConfig,
@@ -215,7 +189,7 @@ impl Default for AmfConnectionConfig {
 pub struct AmfConnection {
     /// Client ID for this connection
     client_id: i32,
-    /// SCTP association (single-homed or multi-homed)
+    /// SCTP association
     association: Option<AssociationKind>,
     /// Connection state
     state: AmfConnectionState,
@@ -247,18 +221,13 @@ impl AmfConnection {
     }
 
     /// Establishes the SCTP connection to the AMF.
-    ///
-    /// When `AmfConnectionConfig::secondary_addresses` is non-empty a
-    /// `MultihomeSctpAssociation` is used, enabling automatic path failover.
     pub async fn connect(
         &mut self,
         config: &AmfConnectionConfig,
     ) -> Result<AmfConnectionEvent, SctpError> {
         info!(
-            "Connecting to AMF at {} (client_id: {}, multi-homed: {})",
-            self.remote_address,
-            self.client_id,
-            !config.secondary_addresses.is_empty(),
+            "Connecting to AMF at {} (client_id: {}, further addresses: {:?})",
+            self.remote_address, self.client_id, config.secondary_addresses,
         );
 
         self.state = AmfConnectionState::Connecting;
@@ -266,17 +235,15 @@ impl AmfConnection {
         let kind = if config.sctp_config.backend == SctpBackend::Kernel {
             // Real kernel SCTP (IP proto 132) — required to associate with a
             // real / Open5GS AMF.  Only available on Linux builds compiled with
-            // the `kernel-sctp` feature.  Multi-homing for the kernel backend
-            // is configured via SCTP_INITMSG/bindx at the OS level and is not
-            // wired through the userspace MultihomeSctpAssociation, so we ignore
-            // `secondary_addresses` here and use the primary path.
+            // the `kernel-sctp` feature.
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             {
                 // N2 carries NGAP only (TS 38.412 §7): a received message with
                 // any other PPID is warned about and counted.
-                let association = KernelSctpAssociation::connect(
+                let association = KernelSctpAssociation::connect_multihomed(
                     self.local_address,
                     self.remote_address,
+                    &config.secondary_addresses,
                     &config.sctp_config,
                     nextgsim_sctp::NGAP_PPID,
                 )
@@ -293,8 +260,16 @@ impl AmfConnection {
                     "kernel SCTP requires a Linux build with --features kernel-sctp".to_string(),
                 ));
             }
-        } else if config.secondary_addresses.is_empty() {
-            // Plain single-homed SCTP association (userspace, sctp-proto/UDP).
+        } else if !config.secondary_addresses.is_empty() {
+            // The configuration check refuses this at start-up (#895).
+            self.state = AmfConnectionState::Closed;
+            return Err(SctpError::InvalidState(
+                "the userspace SCTP transport has one path: secondary addresses need the kernel \
+                 transport"
+                    .to_string(),
+            ));
+        } else {
+            // Userspace, sctp-proto over UDP.
             let association = SctpAssociation::connect_with_local(
                 self.local_address,
                 self.remote_address,
@@ -303,20 +278,6 @@ impl AmfConnection {
             .await?;
             self.local_address = association.local_addr();
             AssociationKind::Single(association)
-        } else {
-            // Multi-homed SCTP association.
-            let mut mh_config = MultihomingConfig::new(self.local_address, self.remote_address);
-            for &secondary in &config.secondary_addresses {
-                warn!(
-                    "SCTP multi-homing: registering secondary AMF address {} (client_id: {})",
-                    secondary, self.client_id
-                );
-                mh_config = mh_config.with_remote_address(secondary);
-            }
-            let association =
-                MultihomeSctpAssociation::connect(mh_config, config.sctp_config.clone()).await?;
-            self.local_address = association.local_addr();
-            AssociationKind::Multihome(association)
         };
 
         // The inbound count stays the configured one. The outbound count is the
@@ -367,93 +328,67 @@ impl AmfConnection {
         }
     }
 
-    /// Receives a message from the AMF (blocking).
-    pub async fn recv(&mut self) -> Result<Option<AmfConnectionEvent>, SctpError> {
-        if self.state == AmfConnectionState::Closed {
-            return Ok(None);
-        }
-
-        if let Some(ref mut kind) = self.association {
-            match kind.recv().await {
-                Ok(Some(msg)) => {
-                    debug!(
-                        "Received {} bytes from AMF on stream {} (client_id: {})",
-                        msg.data.len(),
-                        msg.stream_id,
-                        self.client_id
-                    );
-                    Ok(Some(AmfConnectionEvent::MessageReceived {
-                        client_id: self.client_id,
-                        stream: msg.stream_id,
-                        data: OctetString::from_slice(&msg.data),
-                    }))
-                }
-                Ok(None) => {
-                    self.state = AmfConnectionState::Closed;
-                    Ok(Some(AmfConnectionEvent::AssociationDown {
-                        client_id: self.client_id,
-                    }))
-                }
-                Err(SctpError::AssociationClosed) => {
-                    self.state = AmfConnectionState::Closed;
-                    Ok(Some(AmfConnectionEvent::AssociationDown {
-                        client_id: self.client_id,
-                    }))
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            Ok(None)
+    /// Wait until [`Self::service`] and [`Self::next_event`] have something to do: the socket has
+    /// something, an SCTP timer ran out, or the association has ended. Call `next_event` until it
+    /// returns `None` before each wait, the first one after [`Self::connect`] included.
+    pub async fn ready(&self) {
+        match &self.association {
+            Some(kind) => kind.ready().await,
+            None => std::future::pending().await,
         }
     }
 
-    /// Tries to receive a message without blocking.
-    ///
-    /// Polls the underlying SCTP association for incoming UDP packets, then
-    /// returns any buffered message.
-    pub async fn try_recv(&mut self) -> Result<Option<AmfConnectionEvent>, SctpError> {
+    /// Take in what has arrived and run the SCTP timers, without waiting for the AMF.
+    pub async fn service(&mut self) -> Result<(), SctpError> {
+        match &mut self.association {
+            Some(kind) => kind.service().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the association has ended. [`Self::next_event`] still returns what arrived before
+    /// the end.
+    pub fn has_ended(&self) -> bool {
+        self.association
+            .as_ref()
+            .is_some_and(AssociationKind::is_closed)
+    }
+
+    /// The next message from the AMF, or the end of the association (#338); `None` when there is
+    /// neither. The messages that arrived before the end come before it.
+    pub fn next_event(&mut self) -> Result<Option<AmfConnectionEvent>, SctpError> {
         if self.state == AmfConnectionState::Closed {
             return Ok(None);
         }
-
-        if let Some(ref mut kind) = self.association {
-            // Drive the state machine with any pending UDP datagrams.
-            kind.poll().await?;
-            // A loss the poll detected (Association.Max.Retrans exceeded, or
-            // an ABORT) is reported here. Before #338 it was swallowed: the
-            // poll path returned "no message" for a closed association
-            // forever, so the reconnect (#289) and release (#310) never ran.
-            if kind.is_closed() {
-                warn!(
-                    "SCTP association to AMF {} lost (client_id: {})",
-                    self.remote_address, self.client_id
+        let Some(kind) = &mut self.association else {
+            return Ok(None);
+        };
+        match kind.try_recv() {
+            Ok(Some(msg)) => {
+                debug!(
+                    "Received {} bytes from AMF on stream {} (client_id: {})",
+                    msg.data.len(),
+                    msg.stream_id,
+                    self.client_id
                 );
-                self.state = AmfConnectionState::Closed;
-                return Ok(Some(AmfConnectionEvent::AssociationDown {
+                return Ok(Some(AmfConnectionEvent::MessageReceived {
                     client_id: self.client_id,
+                    stream: msg.stream_id,
+                    data: OctetString::from_slice(&msg.data),
                 }));
             }
-
-            match kind.try_recv() {
-                Ok(Some(msg)) => {
-                    debug!(
-                        "Received {} bytes from AMF on stream {} (client_id: {})",
-                        msg.data.len(),
-                        msg.stream_id,
-                        self.client_id
-                    );
-                    Ok(Some(AmfConnectionEvent::MessageReceived {
-                        client_id: self.client_id,
-                        stream: msg.stream_id,
-                        data: OctetString::from_slice(&msg.data),
-                    }))
-                }
-                Ok(None) => Ok(None),
-                Err(e) => Err(e),
-            }
-        } else {
-            Ok(None)
+            Ok(None) if !kind.is_closed() => return Ok(None),
+            Ok(None) | Err(SctpError::AssociationClosed) => {}
+            Err(e) => return Err(e),
         }
+        warn!(
+            "SCTP association to AMF {} lost (client_id: {})",
+            self.remote_address, self.client_id
+        );
+        self.state = AmfConnectionState::Closed;
+        Ok(Some(AmfConnectionEvent::AssociationDown {
+            client_id: self.client_id,
+        }))
     }
 
     /// Gracefully closes the connection.
@@ -531,6 +466,63 @@ mod tests {
         assert!(!conn.is_connected());
     }
 
+    /// The AMF sends a message and ends the association: the message is delivered, then the end
+    /// is reported, once.
+    #[tokio::test]
+    async fn the_last_message_comes_before_the_end_of_the_association() {
+        use std::time::Duration;
+        let mut server = nextgsim_sctp::SctpServer::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            Default::default(),
+        )
+        .await
+        .expect("bind AMF stand-in");
+        let config = AmfConnectionConfig {
+            local_address: "127.0.0.1:0".parse().expect("addr"),
+            remote_address: server.local_addr(),
+            ..AmfConnectionConfig::default()
+        };
+        tokio::spawn(async move {
+            while server.num_associations() == 0 {
+                let _ = server.recv(Duration::from_millis(5)).await;
+            }
+            server.send(1, 0, b"last").await.expect("send");
+            server.shutdown_association(1).await.expect("shutdown");
+            loop {
+                let _ = server.recv(Duration::from_millis(5)).await;
+            }
+        });
+        let mut conn = AmfConnection::new(1, config.clone());
+        conn.connect(&config).await.expect("connect");
+        let mut events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // The message can come with the end of the handshake, so read before the wait.
+                while let Some(event) = conn.next_event().expect("event") {
+                    events.push(event);
+                }
+                if !conn.is_connected() {
+                    break;
+                }
+                conn.ready().await;
+                conn.service().await.expect("service");
+            }
+        })
+        .await
+        .expect("the AMF ends the association");
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    AmfConnectionEvent::MessageReceived { data, .. },
+                    AmfConnectionEvent::AssociationDown { client_id: 1 }
+                ] if data.data() == b"last"
+            ),
+            "{events:?}"
+        );
+        assert!(matches!(conn.next_event(), Ok(None)));
+    }
+
     /// #335, RFC 9260 §5.1.1: the AssociationUp the NGAP task allocates
     /// UE-associated streams from carries the negotiated outbound count -- the
     /// AMF's MIS (2) here, not the gNB's configured 8.
@@ -591,5 +583,69 @@ mod tests {
         );
         assert_ne!(AmfConnectionState::Connected, AmfConnectionState::Closing);
         assert_ne!(AmfConnectionState::Closing, AmfConnectionState::Closed);
+    }
+
+    /// Kernel transport: the AMF sends messages and hangs up while nobody reads. The end is seen
+    /// first, and `next_event` returns every message before it. Skips, saying so, on a host
+    /// without kernel SCTP.
+    #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+    #[tokio::test]
+    async fn a_kernel_association_that_ended_still_has_its_messages() {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        const IPPROTO_SCTP: i32 = 132;
+        let listener = match Socket::new(
+            Domain::IPV4,
+            Type::STREAM,
+            Some(Protocol::from(IPPROTO_SCTP)),
+        ) {
+            Ok(socket) => socket,
+            Err(e) => {
+                eprintln!("skipping: no kernel SCTP on this host ({e})");
+                return;
+            }
+        };
+        let any: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        listener.bind(&SockAddr::from(any)).expect("bind");
+        listener.listen(1).expect("listen");
+        let amf = listener.local_addr().expect("address").as_socket();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().expect("accept");
+            for n in 0..5u8 {
+                conn.send(&[n; 4]).expect("send");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let config = AmfConnectionConfig {
+            local_address: any,
+            remote_address: amf.expect("inet"),
+            sctp_config: SctpConfig {
+                backend: SctpBackend::Kernel,
+                ..SctpConfig::default()
+            },
+            ..AmfConnectionConfig::default()
+        };
+        let mut conn = AmfConnection::new(1, config.clone());
+        conn.connect(&config).await.expect("connect");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !conn.has_ended() {
+                conn.ready().await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the end is seen");
+        for n in 0..5u8 {
+            match conn.next_event().expect("event") {
+                Some(AmfConnectionEvent::MessageReceived { data, .. }) => {
+                    assert_eq!(data.data(), [n; 4]);
+                }
+                other => panic!("message {n}, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            conn.next_event(),
+            Ok(Some(AmfConnectionEvent::AssociationDown { client_id: 1 }))
+        ));
+        server.join().expect("server thread");
     }
 }

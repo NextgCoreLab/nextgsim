@@ -16,7 +16,7 @@
 
 use std::path::Path;
 
-use nextgsim_common::config::GnbConfig;
+use nextgsim_common::config::{GnbConfig, SctpBackendKind};
 use thiserror::Error;
 
 /// Errors that can occur during configuration loading.
@@ -244,7 +244,24 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
                 "AMF {i} address: {e}"
             )));
         }
+        if let Err(e) = amf.secondary_socket_addrs(config.ngap_ip) {
+            return Err(ConfigValidationError::InvalidAmfConfig(format!(
+                "AMF {i}: {e}"
+            )));
+        }
+        // #895: the setting promises that the UEs survive the loss of a path.
+        if !amf.secondary_addresses.is_empty() && config.sctp_backend == SctpBackendKind::Userspace
+        {
+            return Err(ConfigValidationError::InvalidAmfConfig(format!(
+                "AMF {i} has secondary_addresses, which need sctp_backend: kernel; the userspace \
+                 transport has one path"
+            )));
+        }
     }
+    config
+        .sctp_failure_detection
+        .validate()
+        .map_err(|e| ConfigValidationError::InvalidTimer(format!("sctp_failure_detection: {e}")))?;
 
     // Validate IP addresses are not unspecified (0.0.0.0 or ::)
     if config.link_ip.is_unspecified() {
@@ -759,6 +776,64 @@ upf_port: 2152
             validate_gnb_config(&config),
             Err(ConfigValidationError::InvalidTimer(_))
         ));
+    }
+
+    /// #895: further AMF addresses need a transport that uses them, and have to be usable.
+    #[test]
+    fn secondary_amf_addresses_are_checked_at_start_up() {
+        let with = |backend, addresses: &[&str]| {
+            let mut config = valid_config();
+            config.sctp_backend = backend;
+            config.amf_configs[0].secondary_addresses =
+                addresses.iter().map(ToString::to_string).collect();
+            validate_gnb_config(&config)
+        };
+        let port = valid_config().amf_configs[0].port;
+        assert!(with(SctpBackendKind::Userspace, &[]).is_ok());
+        assert!(with(SctpBackendKind::Kernel, &["192.0.2.7"]).is_ok());
+        assert!(with(SctpBackendKind::Kernel, &[&format!("192.0.2.7:{port}")]).is_ok());
+        for (backend, address) in [
+            (SctpBackendKind::Userspace, "192.0.2.7"),
+            (SctpBackendKind::Kernel, "amf.example"),
+            (SctpBackendKind::Kernel, "192.0.2.7:9"),
+            (SctpBackendKind::Kernel, "2001:db8::7"),
+        ] {
+            assert!(
+                matches!(
+                    with(backend, &[address]),
+                    Err(ConfigValidationError::InvalidAmfConfig(_))
+                ),
+                "{backend:?} {address}"
+            );
+        }
+    }
+
+    /// #914: values the SCTP timers cannot work with fail at start-up.
+    #[test]
+    fn sctp_failure_detection_is_checked_at_start_up() {
+        let with = |change: fn(&mut nextgsim_common::config::SctpFailureDetection)| {
+            let mut config = valid_config();
+            change(&mut config.sctp_failure_detection);
+            validate_gnb_config(&config)
+        };
+        assert!(with(|_| {}).is_ok());
+        assert!(with(|d| d.heartbeat_interval_ms = 3_600_000).is_ok());
+        assert!(with(|d| (d.rto_min_ms, d.rto_initial_ms, d.rto_max_ms) = (7, 7, 7)).is_ok());
+        for change in [
+            (|d| d.heartbeat_interval_ms = 0)
+                as fn(&mut nextgsim_common::config::SctpFailureDetection),
+            |d| d.heartbeat_interval_ms = 3_600_001,
+            |d| d.rto_min_ms = 0,
+            |d| d.max_retransmissions = 0,
+            |d| d.rto_max_ms = 999,
+            |d| d.rto_initial_ms = 5_001,
+            |d| d.rto_initial_ms = 999,
+        ] {
+            assert!(matches!(
+                with(change),
+                Err(ConfigValidationError::InvalidTimer(_))
+            ));
+        }
     }
 
     #[test]

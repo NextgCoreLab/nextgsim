@@ -172,7 +172,7 @@ Strong GTP-U implementation for simulation.
 
 | Component | File | Status |
 |-----------|------|--------|
-| Association | `association.rs` | Complete (connect, send, recv, shutdown, state machine), including `MultihomeSctpAssociation` |
+| Association | `association.rs` | Complete (connect, send, recv, shutdown, state machine). One path per association; HEARTBEAT on an idle one |
 | Server | `server.rs` | Complete (accept connections, multi-association) |
 | Kernel backend | `kernel.rs` | Complete behind `kernel-sctp`: real SCTP via libsctp, partial-delivery reassembly |
 | Config | `lib.rs` | Complete (streams, buffer sizes, NGAP PPID); the shared constants come from nextgcore's `nextgcore-sctp` |
