@@ -31,6 +31,11 @@ on:
   # commit that has itself just been validated, instead of racing it.
   schedule:
     - cron: "0 5 * * *"
+    # LIGHT-CI: for the time of many merges a day, a pull request and a push run only Check,
+    # Clippy, Format and Test. This run has every other
+    # job that needs no Docker image. Reverting the commit that added this line brings
+    # them back to every pull request.
+    - cron: "30 2,8,11,14,17,20,23 * * *"
   workflow_dispatch:
     inputs:
       nextgcore_ref:
@@ -96,6 +101,7 @@ jobs:
 
   all-features:
     name: Check (all features)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -233,6 +239,7 @@ jobs:
 
   rustdoc:
     name: Rustdoc
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -259,6 +266,7 @@ jobs:
     # the same pinned mdBook and the same script, so a change that breaks the
     # book, or a page the book leaves out, is caught here on its PR.
     name: Book
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -284,6 +292,7 @@ jobs:
     # pull in no HTTP/2 stack; the `sbi-client` arm is the positive control,
     # so the grep cannot pass vacuously.
     name: SBI client (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -333,6 +342,7 @@ jobs:
     # in its `excluded` list, with a reason) fails here, on the PR that adds
     # it, rather than shipping a release without it.
     name: Release image list
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -360,6 +370,7 @@ jobs:
     # nextgcore's deploy/check_no_demo_block.py (#1394). The nextgsim-demo
     # crate's tests run in the Test job.
     name: Demo guard
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -387,6 +398,7 @@ jobs:
     # restored), and that every committed revert patch still applies. The real
     # stack runs in the nightly demo-n2ho job.
     name: Demo check harness
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -441,6 +453,7 @@ jobs:
 
   event-bus:
     name: Event bus (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -472,6 +485,7 @@ jobs:
 
   model-registry:
     name: Model registry (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -511,6 +525,7 @@ jobs:
     # --include-ignored; each FAILS rather than skips without ORT_DYLIB_PATH.
     # The golden vectors are valid only on this pinned runtime.
     name: Model verify (pinned ONNX Runtime)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -557,6 +572,7 @@ jobs:
 
   uuaa-mm:
     name: UUAA-MM (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -578,6 +594,7 @@ jobs:
 
   sixg:
     name: 6G crates (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -728,6 +745,7 @@ jobs:
     # A job of its own, beside the tests: clippy shares no build output with them,
     # and together they were by far the longest job.
     name: 6G crates clippy (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -780,6 +798,7 @@ jobs:
 
   drb-pdcp:
     name: DRB PDCP (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -812,6 +831,7 @@ jobs:
 
   lte-enb-kernel-sctp:
     name: LTE eNB kernel SCTP (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -844,6 +864,7 @@ jobs:
 
   up-security:
     name: UP security (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -879,6 +900,7 @@ jobs:
 
   sdap-dataplane:
     name: SDAP data plane (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -934,6 +956,7 @@ jobs:
 
   sidelink:
     name: Sidelink facade (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -959,6 +982,7 @@ jobs:
 
   as-security:
     name: AS security (config-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -991,6 +1015,7 @@ jobs:
 
   ranging:
     name: Sidelink ranging (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -1020,6 +1045,7 @@ jobs:
 
   sidelink-pc5:
     name: Sidelink PC5 procedures (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -1066,6 +1092,7 @@ jobs:
 
   pqc:
     name: Post-quantum crypto (feature-gated)
+    if: github.event_name != 'pull_request' && github.event_name != 'push' # LIGHT-CI
     runs-on: ubuntu-latest
     needs: check
     steps:
@@ -1114,7 +1141,8 @@ jobs:
     name: Docker Build
     # Nightly OR on demand (#206). A disjunction, not a replacement: the dispatch
     # path is unchanged.
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'docker-build') }}
+    # LIGHT-CI, was: if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'docker-build') }}
+    if: ${{ (github.event.schedule == '0 5 * * *' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'docker-build') }}
     runs-on: ubuntu-latest
     needs: test
     steps:
@@ -1247,7 +1275,8 @@ jobs:
   # ====================================================================
   interop-e2e:
     name: Interop E2E (registers a real UE against nextgcore)
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'interop-e2e') }}
+    # LIGHT-CI, was: if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'interop-e2e') }}
+    if: ${{ (github.event.schedule == '0 5 * * *' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'interop-e2e') }}
     runs-on: ubuntu-latest
     # About twice the slowest healthy run (61 min): with swap headroom a
     # memory squeeze slows the build instead of killing it, and this turns a
@@ -1879,7 +1908,8 @@ jobs:
   # ====================================================================
   sixg-live-e2e:
     name: 6G live E2E (6G-featured gNB and UE against nextgcore)
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'sixg-live-e2e') }}
+    # LIGHT-CI, was: if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'sixg-live-e2e') }}
+    if: ${{ (github.event.schedule == '0 5 * * *' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'sixg-live-e2e') }}
     runs-on: ubuntu-latest
     # About twice the slowest healthy run (74 min): with swap headroom a
     # memory squeeze slows the build instead of killing it, and this turns a
@@ -2131,7 +2161,8 @@ jobs:
   # ====================================================================
   demo-n2ho:
     name: Demo N2 handover (two gNBs against pinned nextgcore)
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-n2ho') }}
+    # LIGHT-CI, was: if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-n2ho') }}
+    if: ${{ (github.event.schedule == '0 5 * * *' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-n2ho') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -2318,7 +2349,8 @@ jobs:
   # ====================================================================
   demo-d446a:
     name: Demo D446A agent conflict (two gNBs against pinned nextgcore)
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d446a') }}
+    # LIGHT-CI, was: if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d446a') }}
+    if: ${{ (github.event.schedule == '0 5 * * *' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d446a') }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -2525,7 +2557,8 @@ jobs:
   # ====================================================================
   demo-d441d:
     name: Demo D441D predictive handover vs A3 (${{ matrix.arm }})
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d441d') }}
+    # LIGHT-CI, was: if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d441d') }}
+    if: ${{ (github.event.schedule == '0 5 * * *' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d441d') }}
     runs-on: ubuntu-latest
     timeout-minutes: 200
     strategy:
@@ -2759,7 +2792,8 @@ jobs:
   # ====================================================================
   demo-d440a:
     name: Demo D440A (M0 gate, six-gNB live arms)
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d440a') }}
+    # LIGHT-CI, was: if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d440a') }}
+    if: ${{ (github.event.schedule == '0 5 * * *' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d440a') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -3022,7 +3056,8 @@ jobs:
 
   demo-d443a:
     name: Demo D443A edge budget (compose stack against pinned nextgcore)
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d443a') }}
+    # LIGHT-CI, was: if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d443a') }}
+    if: ${{ (github.event.schedule == '0 5 * * *' || github.event_name == 'workflow_dispatch') && (!inputs.only_job || inputs.only_job == 'demo-d443a') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
