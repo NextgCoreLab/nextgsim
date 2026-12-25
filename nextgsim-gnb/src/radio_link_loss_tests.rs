@@ -55,6 +55,7 @@ fn uplink(ue_id: i32) -> Bytes {
         payload: 1,
         pdu: Bytes::from(rlc.encode_sn12()),
         c_rnti: None,
+        srb: None,
     }))
 }
 

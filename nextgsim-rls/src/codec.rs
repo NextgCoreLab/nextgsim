@@ -9,10 +9,14 @@ use thiserror::Error;
 /// Tag of the optional C-RNTI trailer of a PDU transmission (#355 review).
 const C_RNTI_TRAILER_TAG: u8 = 0x01;
 
+/// Tag of the optional trailer with the sequence of a DCCH message (#925).
+const SRB_TRAILER_TAG: u8 = 0x02;
+
 use crate::protocol::{
     version, MessageType, Motion, PduType, RlsHeartbeat, RlsHeartbeatAck, RlsMessage,
     RlsPduTransmission, RlsPduTransmissionAck, SimCoord, MAX_OFFSET_MM,
 };
+use crate::srb_link::SrbSequence;
 
 /// Maximum PDU length allowed (16KB)
 const MAX_PDU_LENGTH: usize = 16384;
@@ -124,6 +128,13 @@ pub fn encode_into(msg: &RlsMessage, buf: &mut BytesMut) {
             if let Some(c_rnti) = m.c_rnti {
                 buf.put_u8(C_RNTI_TRAILER_TAG);
                 buf.put_u16(c_rnti);
+            }
+            // Optional trailer: tag 0x02, then epoch, number and base (#925)
+            if let Some(srb) = m.srb {
+                buf.put_u8(SRB_TRAILER_TAG);
+                buf.put_u32(srb.epoch);
+                buf.put_u32(srb.sn);
+                buf.put_u32(srb.base);
             }
         }
         RlsMessage::PduTransmissionAck(m) => {
@@ -272,11 +283,27 @@ fn decode_pdu_transmission(sti: u64, mut buf: &[u8]) -> Result<RlsMessage> {
     }
 
     let pdu = Bytes::copy_from_slice(&buf[..pdu_length]);
-    let trailer = &buf[pdu_length..];
-    let c_rnti = match trailer {
-        [C_RNTI_TRAILER_TAG, hi, lo, ..] => Some(u16::from_be_bytes([*hi, *lo])),
-        _ => None,
-    };
+    let mut trailer = &buf[pdu_length..];
+    let (mut c_rnti, mut srb) = (None, None);
+    loop {
+        match trailer {
+            [C_RNTI_TRAILER_TAG, value @ ..] if value.len() >= 2 => {
+                let mut value = value;
+                c_rnti = Some(value.get_u16());
+                trailer = value;
+            }
+            [SRB_TRAILER_TAG, value @ ..] if value.len() >= 12 => {
+                let mut value = value;
+                srb = Some(SrbSequence {
+                    epoch: value.get_u32(),
+                    sn: value.get_u32(),
+                    base: value.get_u32(),
+                });
+                trailer = value;
+            }
+            _ => break,
+        }
+    }
 
     Ok(RlsMessage::PduTransmission(RlsPduTransmission {
         sti,
@@ -285,6 +312,7 @@ fn decode_pdu_transmission(sti: u64, mut buf: &[u8]) -> Result<RlsMessage> {
         payload,
         pdu,
         c_rnti,
+        srb,
     }))
 }
 
@@ -438,12 +466,37 @@ mod tests {
             payload: 7,
             pdu: Bytes::from_static(b"test pdu data"),
             c_rnti: None,
+            srb: None,
         });
 
         let encoded = encode(&msg);
         let decoded = decode(&encoded).unwrap();
 
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn a_sequence_trailer_round_trips_with_and_without_a_c_rnti_925() {
+        for c_rnti in [None, Some(0x0102)] {
+            let mut pdu = RlsPduTransmission::rrc(1, 42, 7, Bytes::from_static(b"rrc"));
+            pdu.c_rnti = c_rnti;
+            pdu.srb = Some(SrbSequence {
+                epoch: 0xAABB_CCDD,
+                sn: 5,
+                base: 3,
+            });
+            let encoded = encode(&RlsMessage::PduTransmission(pdu.clone()));
+            assert_eq!(
+                decode(&encoded).unwrap(),
+                RlsMessage::PduTransmission(pdu.clone())
+            );
+            // A cut trailer is no sequence, and the PDU is still read.
+            let RlsMessage::PduTransmission(cut) = decode(&encoded[..encoded.len() - 1]).unwrap()
+            else {
+                panic!("a PDU transmission");
+            };
+            assert_eq!((cut.srb, cut.c_rnti, cut.pdu), (None, c_rnti, pdu.pdu));
+        }
     }
 
     /// #355 review: an uplink RRC PDU carries the UE's C-RNTI as an optional
@@ -458,6 +511,7 @@ mod tests {
             payload: 7,
             pdu: Bytes::from_static(b"rrc"),
             c_rnti: Some(0x03E8),
+            srb: None,
         };
         let without = RlsPduTransmission {
             c_rnti: None,
@@ -500,6 +554,7 @@ mod tests {
             payload: 0,
             pdu: Bytes::new(),
             c_rnti: None,
+            srb: None,
         });
 
         let encoded = encode(&msg);

@@ -186,6 +186,7 @@ impl RlsTransport {
             payload: channel as u32,
             pdu: data,
             c_rnti: None,
+            srb: None,
         })
     }
 
@@ -200,6 +201,7 @@ impl RlsTransport {
             payload: psi,
             pdu: data,
             c_rnti: None,
+            srb: None,
         }
     }
 
@@ -416,6 +418,7 @@ mod tests {
             payload: RrcChannel::DlDcch as u32,
             pdu: Bytes::from_static(b"rrc message"),
             c_rnti: None,
+            srb: None,
         };
 
         let events = transport.process_pdu_transmission(1, &pdu);
@@ -443,6 +446,7 @@ mod tests {
             payload: 5,
             pdu: Bytes::from_static(b"user data"),
             c_rnti: None,
+            srb: None,
         };
 
         let events = transport.process_pdu_transmission(1, &pdu);
@@ -466,6 +470,7 @@ mod tests {
             payload: 5,
             pdu: Bytes::from_static(b"user data"),
             c_rnti: None,
+            srb: None,
         };
 
         // Data from non-serving endpoint should be ignored
@@ -504,6 +509,7 @@ mod tests {
             payload: 0,
             pdu: Bytes::new(),
             c_rnti: None,
+            srb: None,
         };
         let pdu2 = RlsPduTransmission {
             sti: 67890,
@@ -512,6 +518,7 @@ mod tests {
             payload: 0,
             pdu: Bytes::new(),
             c_rnti: None,
+            srb: None,
         };
 
         transport.process_pdu_transmission(1, &pdu1);

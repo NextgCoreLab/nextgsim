@@ -7,6 +7,8 @@
 use bytes::Bytes;
 use std::fmt;
 
+use crate::srb_link::SrbSequence;
+
 /// RLS protocol version information
 pub mod version {
     /// Major version number
@@ -312,6 +314,9 @@ pub struct RlsPduTransmission {
     /// UE ids, so nothing else ties the UE to the C-RNTI the target allocated.
     /// Encoded as an optional trailer that older decoders skip.
     pub c_rnti: Option<u16>,
+    /// The place of a DCCH message in the sequence of its sender (see
+    /// [`crate::srb_link`]); absent on every other PDU. An optional trailer too.
+    pub srb: Option<SrbSequence>,
 }
 
 impl RlsPduTransmission {
@@ -324,6 +329,7 @@ impl RlsPduTransmission {
             payload: 0,
             pdu: Bytes::new(),
             c_rnti: None,
+            srb: None,
         }
     }
 
@@ -336,6 +342,7 @@ impl RlsPduTransmission {
             payload: rrc_channel,
             pdu,
             c_rnti: None,
+            srb: None,
         }
     }
 
@@ -348,6 +355,7 @@ impl RlsPduTransmission {
             payload: 0,
             pdu,
             c_rnti: None,
+            srb: None,
         }
     }
 }

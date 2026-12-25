@@ -9412,7 +9412,7 @@ pub(crate) mod tests {
     async fn the_security_mode_command_from_initial_context_setup_carries_a_mac_i() {
         use crate::rrc::RrcTask;
         use crate::tasks::{RlsMessage, Task};
-        use nextgsim_pdcp::srb_security::{SrbSecurity, MAC_I_LEN};
+        use nextgsim_pdcp::srb_security::SrbSecurity;
         use nextgsim_rls::RrcChannel;
         use nextgsim_rrc::procedures::rrc_setup::{
             encode_rrc_setup_request, RrcEstablishmentCause, RrcSetupRequestParams, UeIdentity,
@@ -9473,16 +9473,12 @@ pub(crate) mod tests {
         rrc_handle.abort();
 
         let bytes = smc.data();
-        assert!(bytes.len() > MAC_I_LEN, "too short to carry a MAC-I");
-        let (body, mac) = bytes.split_at(bytes.len() - MAC_I_LEN);
-        decode_security_mode_command(body).expect("the body is the plain (unciphered) command");
         // NIA2, COUNT 0, SRB1 bearer 0, downlink (TS 38.331 §5.3.4.2).
         let verifier = SrbSecurity::new([0u8; 16], k_rrc_int, 0, 2).expect("NIA2");
-        assert_eq!(
-            verifier.compute_mac_i(0, 0, 1, body).as_slice(),
-            mac,
-            "the SecurityModeCommand must carry a MAC-I computed with K_RRCint"
-        );
+        let body = verifier
+            .verify_integrity_only(0, 0, 1, bytes)
+            .expect("the SecurityModeCommand must carry a MAC-I computed with K_RRCint");
+        decode_security_mode_command(body).expect("the body is the plain (unciphered) command");
     }
 
     /// A UE CONTEXT MODIFICATION REQUEST carrying a new Security Key re-derives

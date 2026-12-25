@@ -72,6 +72,7 @@ pub mod channel;
 pub mod codec;
 pub mod lte;
 pub mod protocol;
+pub mod srb_link;
 pub mod transport;
 
 // Re-export commonly used types from protocol
@@ -88,6 +89,8 @@ pub use cell_search::{
     DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_HEARTBEAT_THRESHOLD_MS, DETECTED_UE_ID_LIMIT,
     MAX_DISCOVERED_CELLS, MIN_ALLOWED_DBM,
 };
+
+pub use srb_link::{SrbPoll, SrbReceived, SrbReceiver, SrbSender, SrbSequence};
 
 // Re-export transport types
 pub use transport::{RlsTransport, RrcChannel, TransportEvent, MAX_PDU_COUNT, MAX_PDU_TTL_MS};

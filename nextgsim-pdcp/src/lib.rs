@@ -67,7 +67,7 @@ pub use psi_discard::{
 };
 pub use sdap::{SdapError, SdapHeader, SDAP_HEADER_LEN};
 pub use sn_gap_report::{SnGapReport, SnGapReportError};
-pub use srb_security::{SrbSecurity, SrbSecurityError, MAC_I_LEN};
+pub use srb_security::{SrbSecurity, SrbSecurityError, MAC_I_LEN, SRB_HEADER_LEN};
 pub use up_security::{UpSecurity, UpSecurityError, DIRECTION_DOWNLINK, DIRECTION_UPLINK};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -923,7 +923,11 @@ impl Pdcp {
         }
         let sn_size = self.config.sn_size;
         let rcvd_sn = Self::decode_header(sn_size, pdu)?;
-        let rcvd_count = self.rcvd_count(rcvd_sn);
+        let Some(rcvd_count) = self.rcvd_count(rcvd_sn) else {
+            // Of the hyperframe before the first one, so of no COUNT at all (#940)
+            self.discarded_out_of_window += 1;
+            return Err(PdcpReceiveError::BelowDeliveryWindow);
+        };
 
         if rcvd_count < self.rx_deliv {
             self.discarded_out_of_window += 1;
@@ -1119,7 +1123,9 @@ impl Pdcp {
     /// The three-way comparison against `SN(RX_DELIV) +/- Window_Size` is the
     /// spec's own, and it is what makes an SN that has wrapped resolve to the
     /// *next* hyper-frame rather than to a COUNT far in the past.
-    fn rcvd_count(&self, rcvd_sn: u32) -> u32 {
+    ///
+    /// `None` when the HFN would be the one before 0.
+    fn rcvd_count(&self, rcvd_sn: u32) -> Option<u32> {
         let sn_bits = self.config.sn_size.bits();
         let window = self.config.sn_size.window_size();
         let sn_modulus = self.config.sn_size.sn_modulus();
@@ -1131,12 +1137,12 @@ impl Pdcp {
             // RCVD_SN < SN(RX_DELIV) - Window_Size, without underflowing.
             hfn_deliv.wrapping_add(1)
         } else if rcvd_sn >= sn_deliv.saturating_add(window) {
-            hfn_deliv.wrapping_sub(1)
+            hfn_deliv.checked_sub(1)?
         } else {
             hfn_deliv
         };
 
-        (rcvd_hfn << sn_bits) | rcvd_sn
+        Some((rcvd_hfn << sn_bits) | rcvd_sn)
     }
 
     fn start_t_reordering(&mut self, now_ms: u64) {
@@ -1713,16 +1719,41 @@ mod tests {
         pdcp.rx_next = modulus - 1;
 
         assert_eq!(
-            pdcp.rcvd_count(modulus - 1),
+            pdcp.rcvd_count(modulus - 1).unwrap(),
             modulus - 1,
             "the current frame"
         );
         assert_eq!(
-            pdcp.rcvd_count(0),
+            pdcp.rcvd_count(0).unwrap(),
             modulus,
             "SN 0 after the wrap is COUNT 4096, not COUNT 0"
         );
-        assert_eq!(pdcp.rcvd_count(5), modulus + 5);
+        assert_eq!(pdcp.rcvd_count(5), Some(modulus + 5));
+    }
+
+    /// #940: an SN of the hyperframe before the first one has no COUNT. The PDU is
+    /// discarded, and the bearer goes on.
+    #[test]
+    fn an_sn_before_the_first_hyperframe_is_discarded_940() {
+        for size in [PdcpSnSize::Sn12, PdcpSnSize::Sn18] {
+            let mut pdcp = Pdcp::new(PdcpConfig {
+                sn_size: size,
+                ..PdcpConfig::default()
+            });
+            for sn in [size.window_size(), size.sn_modulus() - 1] {
+                assert_eq!(
+                    pdcp.receive_pdu(&pdu(size, sn, b"early"), 0),
+                    Err(PdcpReceiveError::BelowDeliveryWindow),
+                    "{size:?} SN {sn}"
+                );
+            }
+            assert_eq!((pdcp.rx_next(), pdcp.buffered_count()), (0, 0));
+            assert_eq!(pdcp.discarded_out_of_window(), 2);
+            assert_eq!(
+                pdcp.receive_pdu(&pdu(size, 0, b"first"), 0),
+                Ok(vec![b"first".to_vec()])
+            );
+        }
     }
 
     #[test]
@@ -1734,10 +1765,10 @@ mod tests {
         pdcp.rx_deliv = modulus + 2; // HFN 1, SN 2
         pdcp.rx_next = modulus + 2;
 
-        assert_eq!(pdcp.rcvd_count(3), modulus + 3, "same hyper-frame");
+        assert_eq!(pdcp.rcvd_count(3), Some(modulus + 3), "same hyper-frame");
         // SN 4000 is far above SN(RX_DELIV) + Window_Size (2 + 2048).
         assert_eq!(
-            pdcp.rcvd_count(4_000),
+            pdcp.rcvd_count(4_000).unwrap(),
             4_000,
             "HFN 0, i.e. the previous frame"
         );

@@ -82,7 +82,7 @@ use crate::tasks::{SemanticCodecMessage, SemanticTaskType};
 use nextgsim_common::frame_clock;
 use nextgsim_common::OctetString;
 use nextgsim_common::Plmn;
-use nextgsim_pdcp::srb_security::MAC_I_LEN;
+use nextgsim_pdcp::srb_security::{MAC_I_LEN, SRB_HEADER_LEN};
 use nextgsim_rls::RrcChannel;
 use nextgsim_rrc::codec::{decode_rrc, BCCH_DL_SCH_Message, CellGroupConfig, RadioBearerConfig};
 use nextgsim_rrc::procedures::conditional_handover::decode_cho_config;
@@ -437,6 +437,19 @@ struct HandoverSourceSecurity {
     rekeyed: bool,
 }
 
+/// The AS security context a resume replaced (#922).
+#[derive(Clone)]
+struct SecurityBeforeResume {
+    as_security: Option<AsSecurityContext>,
+    inactive_as_security: Option<AsSecurityContext>,
+    as_ncc: u8,
+    nh_chain: Option<NhChain>,
+}
+
+/// An SRB1 PDU that failed its integrity check (TS 38.331 §5.3.7.2, #926).
+#[derive(Debug, PartialEq, Eq)]
+struct SrbIntegrityFailure;
+
 /// The UE's NH chain (TS 33.501 §6.9.2.1.1, Annex A.10; #325): the NH that
 /// belongs to `ncc`. At NCC 0 it is the KgNB of the AS SecurityModeCommand (the
 /// "virtual NH"), which is the SYNC-input of NH(1).
@@ -578,9 +591,7 @@ pub struct RrcTask {
     inactive_as_security: Option<AsSecurityContext>,
     /// SRB1 PDCP protection state (TS 38.323 §5.8/§5.9, #285): `Some` while every
     /// UL-DCCH PDU is ciphered and integrity protected and every DL-DCCH PDU is
-    /// verified and deciphered with [`Self::as_security`]'s keys. The COUNTs are
-    /// implicit -- SRB1 here carries no PDCP SN -- so both ends count the same
-    /// PDUs in the same order, from the same reset points (see `Srb1Pdcp`).
+    /// verified and deciphered with [`Self::as_security`]'s keys (see `Srb1Pdcp`).
     srb1_pdcp: Option<Srb1Pdcp>,
     /// SRB1 integrity protection and ciphering are suspended between an
     /// RRCReestablishmentRequest and the RRCReestablishment that answers it
@@ -588,6 +599,9 @@ pub struct RrcTask {
     /// and ciphering for SRB1"; #285 review). Only an RRCReestablishment is accepted
     /// then, and it is verified integrity-only with the re-derived key (§5.3.7.5).
     srb1_suspended_for_reestablishment: bool,
+    /// The keys from before a resume in progress, to go back to on an RRCReject
+    /// (TS 38.331 §5.3.15.2, #922).
+    security_before_resume: Option<SecurityBeforeResume>,
     /// The NCC associated with the current KgNB (TS 33.501 §6.9.2.1.1): 0 for
     /// the KgNB of the AS SecurityModeCommand, then the `nextHopChainingCount`
     /// last received in a reconfigurationWithSync or an RRCReestablishment
@@ -919,6 +933,7 @@ impl RrcTask {
             inactive_as_security: None,
             srb1_pdcp: None,
             srb1_suspended_for_reestablishment: false,
+            security_before_resume: None,
             as_ncc: 0,
             kamf: None,
             nh_chain: None,
@@ -1339,17 +1354,20 @@ impl RrcTask {
                 // not protect it a second time (#285).
                 let wire_protection = as_security_enabled(&self.task_base.config);
                 if let (true, Some(ctx)) = (wire_protection, self.as_security.as_ref()) {
-                    let integrity_only = AsSecurityContext {
-                        ciphering_algorithm: CipheringAlgorithm::Nea0,
-                        ..ctx.clone()
-                    };
-                    let mac = integrity_only.compute_rrc_mac_i(
-                        SMC_COMPLETE_PDCP_COUNT,
-                        SRB1_BEARER,
-                        DIRECTION_UPLINK,
-                        &bytes,
-                    );
-                    bytes.extend_from_slice(&mac);
+                    match ctx.srb_security() {
+                        Ok(srb) => {
+                            bytes = srb.protect_integrity_only(
+                                SMC_COMPLETE_PDCP_COUNT,
+                                SRB1_BEARER,
+                                DIRECTION_UPLINK,
+                                &bytes,
+                            );
+                        }
+                        Err(e) => {
+                            error!("SecurityModeComplete not sent: {e}");
+                            return;
+                        }
+                    }
                 }
                 info!("Sending AS SecurityModeComplete (tid={tid}), integrity protected");
                 self.send_uplink_rrc(RrcChannel::UlDcch, OctetString::from_slice(&bytes))
@@ -3214,23 +3232,12 @@ impl RrcTask {
             info!("CN paging while a resume is in progress: the resume is abandoned");
         }
         self.resume_proc.reset();
-        self.inactive = None;
-        // §5.3.11: going to RRC_IDLE clears pendingRNA-Update (nextgsim#745).
-        self.pending_rna_update = false;
-        self.suspended_in_cell_identity = None;
-        self.as_security = None;
-        self.inactive_as_security = None;
         self.initial_nas_pdu = None;
         if let Err(e) = self.state_machine.on_rrc_release() {
             warn!("Could not leave RRC_INACTIVE for RRC_IDLE on CN paging: {e}");
             return;
         }
-        // §5.3.11: the radio bearers the suspension kept for the resume are
-        // released, as on a release from RRC_CONNECTED (#315, #285).
-        self.send_rls(RlsMessage::ReleaseDrbs).await;
-        self.keyed_drbs.clear();
-        self.drb_sessions.clear();
-        self.srb1_pdcp = None;
+        self.discard_connection_context().await;
         info!("CN paging in RRC_INACTIVE: UE Inactive AS context discarded, RRC_IDLE (TS 38.331 §5.3.11)");
     }
 
@@ -3325,8 +3332,13 @@ impl RrcTask {
         // SRB1 PDCP (#285): once AS security is active every DL-DCCH PDU is
         // verified and deciphered first, because everything below reads its
         // leading bytes and a ciphered PDU has none worth reading.
-        let Some(plain) = self.unprotect_dl_dcch(pdu.data()) else {
-            return;
+        let plain = match self.unprotect_dl_dcch(pdu.data()) {
+            Ok(Some(plain)) => plain,
+            Ok(None) => return,
+            Err(SrbIntegrityFailure) => {
+                self.handle_srb1_integrity_failure(cell_id).await;
+                return;
+            }
         };
         let bytes = plain.as_slice();
         if bytes.is_empty() {
@@ -3335,26 +3347,31 @@ impl RrcTask {
 
         // The INTEGRITY-PROTECTED AS SecurityModeCommand is recognised before the
         // typed dispatch below, and the reason is not routing: its PDCP payload is
-        // `smc_uper || MAC-I`, which is not a bare DL-DCCH-Message, so the typed
+        // `header || smc_uper || MAC-I`, which is not a bare DL-DCCH-Message, so the typed
         // decode would reject it (or, worse, accept a prefix). Default-off: with
         // the AS-security wire gate off this whole block is skipped and an
         // unprotected SMC is answered by the dispatch arm below (TS 38.331
         // §5.3.4.2 requires the protection, so "unprotected" is not compliant).
-        if as_security_enabled(&self.task_base.config) && bytes.len() > MAC_I_LEN {
+        if as_security_enabled(&self.task_base.config)
+            && bytes.len() > SRB_HEADER_LEN + MAC_I_LEN
+            && bytes[..SRB_HEADER_LEN] == [0, 0]
+        {
             // The SecurityModeCommand arrives INTEGRITY PROTECTED and unciphered
-            // (TS 38.331 §5.3.4.2), so the PDCP payload is `smc_uper || MAC-I`.
+            // (TS 38.331 §5.3.4.2) at COUNT 0, so the PDCP PDU is
+            // `header || smc_uper || MAC-I`, and the header is covered by the MAC-I.
             // Split explicitly rather than relying on the UPER decoder to tolerate
             // trailing octets: the MAC-I must be verified over exactly the bytes the
             // gNB signed, and "whatever the decoder did not consume" is not that.
-            let (pdu, mac) = bytes.split_at(bytes.len() - MAC_I_LEN);
-            if let Ok(smc) = decode_security_mode_command(pdu) {
+            let (signed, mac) = bytes.split_at(bytes.len() - MAC_I_LEN);
+            if let Ok(smc) = decode_security_mode_command(&signed[SRB_HEADER_LEN..]) {
                 info!(
                     "Received AS SecurityModeCommand from cell {} (tid {})",
                     cell_id, smc.rrc_transaction_id
                 );
                 let mac_i: [u8; MAC_I_LEN] =
                     mac.try_into().expect("split_at yields exactly MAC_I_LEN");
-                self.handle_as_security_mode_command(smc, pdu, mac_i).await;
+                self.handle_as_security_mode_command(smc, signed, mac_i)
+                    .await;
                 return;
             }
         }
@@ -3528,6 +3545,7 @@ impl RrcTask {
                 // exists -- or, worse, another UE's.
                 self.inactive = None;
                 self.suspended_in_cell_identity = None;
+                self.security_before_resume = None;
                 self.serving_cell_id = Some(cell_id);
 
                 // §5.3.13.4: apply the resume's `measConfig` (issue #170). The
@@ -3565,6 +3583,10 @@ impl RrcTask {
                             .await
                     }
                     None => {}
+                }
+                if !resume.full_config {
+                    // The DRBs that stay run on the keys of the resume (#922)
+                    self.rekey_drbs().await;
                 }
 
                 // A real UPER `RRCResumeComplete` (TS 38.331 §6.2.2). It used to be
@@ -3756,6 +3778,7 @@ impl RrcTask {
         self.suspended_in_cell_identity = None;
         self.as_security = None;
         self.inactive_as_security = None;
+        self.security_before_resume = None;
         self.initial_nas_pdu = None;
         if self.state_machine.state() == RrcState::Inactive {
             if let Err(e) = self.state_machine.on_rrc_release() {
@@ -3932,6 +3955,14 @@ impl RrcTask {
 
         if self.state_machine.state() == RrcState::Inactive && self.resume_proc.is_in_progress() {
             let cause = self.resume_proc.on_reject_received();
+            if let Some(before) = self.security_before_resume.take() {
+                // §5.3.15.2: the keys derived for the resume go, and the UE
+                // Inactive AS context is as it was suspended (#922).
+                self.as_security = before.as_security;
+                self.inactive_as_security = before.inactive_as_security;
+                self.as_ncc = before.as_ncc;
+                self.nh_chain = before.nh_chain;
+            }
             if cause == Some(ResumeCause::RnaUpdate) {
                 // §5.3.15.2: the RNA update is still owed (nextgsim#745).
                 info!("RRCReject of an RNA update: pendingRNA-Update set");
@@ -4088,11 +4119,15 @@ impl RrcTask {
             }
             None => None,
         };
-        // If a resume was in progress, the network is rejecting it
         if self.resume_proc.is_in_progress() {
-            self.resume_proc
-                .on_release_received(&mut self.state_machine);
-        } else if let Some(config) = suspend_config {
+            // The answer to an RRCResumeRequest: T319 stops, and the release does
+            // what it does on any connection (§5.3.8.3, §5.3.11, #935). The keys
+            // stay those derived for the resume.
+            self.resume_proc.on_release_received();
+            self.security_before_resume = None;
+            self.initial_nas_pdu = None;
+        }
+        if let Some(config) = suspend_config {
             // TS 38.331 §5.3.8.3: a release CARRYING a suspendConfig moves the UE to
             // RRC_INACTIVE; the same message without one moves it to RRC_IDLE. This
             // branch is what made `RrcState::Inactive` reachable at all (issue #38).
@@ -4124,7 +4159,13 @@ impl RrcTask {
         // re-establishment does.
         let source_pci = phys_cell_id_from_nci(cell_identity);
 
-        if let Err(e) = self.state_machine.on_rrc_suspend() {
+        let suspended = if self.state_machine.state().is_inactive() {
+            // The answer to a resume, such as an RNA update: the UE stays here
+            Ok(())
+        } else {
+            self.state_machine.on_rrc_suspend().map(|_| ())
+        };
+        if let Err(e) = suspended {
             // Only reachable from a state that is not CONNECTED. Reported and treated
             // as a release rather than left half-applied: a UE holding an I-RNTI it
             // never transitioned into INACTIVE for would resume from a state the
@@ -4302,12 +4343,47 @@ impl RrcTask {
                 return;
             }
         };
+        // §5.3.13.3: the resumeMAC-I above is over the old K_RRCint. All that
+        // follows runs on the keys of a new KgNB (TS 33.501 §6.8.2.1.3, #922).
+        let ncc = ctx.next_hop_chaining_count();
+        let full_i_rnti = ctx.full_i_rnti();
+        let pci = phys_cell_id_from_nci(target_cell_identity);
+        let (kgnb_star, chain) = match self.kgnb_star_for(ncc, pci, &security.kgnb) {
+            Ok(derived) => derived,
+            Err(e) => {
+                warn!("Cannot resume: no KgNB for NCC {ncc} ({e}); falling back to RRC_IDLE");
+                self.resume_proc.reset();
+                self.leave_rrc_inactive_to_idle().await;
+                return;
+            }
+        };
+        let resumed = AsSecurityContext::derive_from_kgnb(
+            &kgnb_star,
+            security.ciphering_algorithm,
+            security.integrity_algorithm,
+            security.c_rnti,
+        );
+        self.security_before_resume = Some(SecurityBeforeResume {
+            as_security: self.as_security.clone(),
+            inactive_as_security: self.inactive_as_security.clone(),
+            as_ncc: self.as_ncc,
+            nh_chain: self.nh_chain,
+        });
+        if self.as_security.is_some() {
+            self.as_security = Some(resumed);
+        } else {
+            self.inactive_as_security = Some(resumed);
+        }
+        self.as_ncc = ncc % 8;
+        if chain.is_some() {
+            self.nh_chain = chain;
+        }
         // §5.3.13.2: with T319 started, whatever the resume cause, the pending
         // RNA update is no longer owed (nextgsim#745).
         self.pending_rna_update = false;
 
         let request_params = RrcResumeRequest1Params {
-            resume_identity: ctx.full_i_rnti(),
+            resume_identity: full_i_rnti,
             resume_mac_i: params.resume_mac_i,
             resume_cause: resume_cause_to_asn(cause),
         };
@@ -4321,8 +4397,7 @@ impl RrcTask {
         };
         info!(
             "Sending RRCResumeRequest1: cause={cause}, I-RNTI={:#x}, resumeMAC-I={:#06x}",
-            ctx.full_i_rnti(),
-            params.resume_mac_i
+            full_i_rnti, params.resume_mac_i
         );
         // §5.3.13.3: "re-establish PDCP entities for SRB1" -- the RRCResume is the
         // first DL PDU of the re-established SRB1, ciphered and integrity protected
@@ -4358,10 +4433,7 @@ impl RrcTask {
     /// say nothing on it would be worse than waiting for the next real trigger, and the
     /// gNB's context is then discarded whenever that trigger arrives.
     async fn leave_rrc_inactive_to_idle(&mut self) {
-        self.inactive = None;
-        // §5.3.11: going to RRC_IDLE clears pendingRNA-Update (nextgsim#745).
-        self.pending_rna_update = false;
-        self.suspended_in_cell_identity = None;
+        self.discard_connection_context().await;
         if let Err(e) = self.state_machine.on_rrc_release() {
             warn!("Could not leave RRC_INACTIVE for RRC_IDLE: {e}");
             return;
@@ -4416,25 +4488,7 @@ impl RrcTask {
             warn!("Failed to transition to idle state: {}", e);
         }
 
-        // Conditional reconfigurations belong to the released connection: the
-        // candidates were prepared by a cell the UE is no longer connected to,
-        // and TS 38.331 §5.3.11 releases the RRC configuration on release.
-        self.cond_reconfig.clear();
-        // Secondary cells are part of that configuration (§5.3.5.5.9), so they
-        // go the same way: A6 has no reference in RRC_IDLE.
-        self.release_all_scells();
-        // §5.3.11: the release takes every radio bearer's PDCP and RLC entity
-        // with it (#315).
-        self.send_rls(RlsMessage::ReleaseDrbs).await;
-        self.keyed_drbs.clear();
-        self.drb_sessions.clear();
-        // SRB1 goes with the connection; a resume re-establishes it (#285).
-        self.srb1_pdcp = None;
-        // A suspension for a re-establishment does not outlive the connection it
-        // was for: the next connection's SRB1 starts afresh (#348 run).
-        self.srb1_suspended_for_reestablishment = false;
-        // Nor does a handover's source snapshot (#415 review).
-        self.handover_source = None;
+        self.discard_connection_context().await;
         self.select_cell_on_leaving_connected();
 
         info!("RRC connection released");
@@ -6087,13 +6141,7 @@ impl RrcTask {
         // T319: the network never answered the RRCResumeRequest.
         if self.resume_proc.t319_expired() {
             warn!("T319 expired: the resume was not answered (TS 38.331 §5.3.13.5)");
-            self.resume_proc.on_t319_expired(&mut self.state_machine);
-            // The suspend configuration goes with it. A UE that kept its I-RNTI would
-            // present it on a later resume against a context the network has released
-            // -- the same reasoning `handle_rrc_resume` applies when a resume succeeds.
-            self.inactive = None;
-            self.suspended_in_cell_identity = None;
-            self.handle_establishment_failure().await;
+            self.fail_resume().await;
         }
 
         // T301 (no RRCReestablishment arrived) and T311 (no suitable cell found) share
@@ -6192,24 +6240,11 @@ impl RrcTask {
     /// NAS is told the connection is gone, so it enters CM-IDLE.
     async fn enter_idle_after_radio_link_failure(&mut self) {
         let _ = self.state_machine.on_rrc_release();
-        // Going to RRC_IDLE releases the radio bearers (§5.3.11, #315).
-        self.send_rls(RlsMessage::ReleaseDrbs).await;
-        self.keyed_drbs.clear();
-        self.drb_sessions.clear();
-        self.srb1_pdcp = None;
-        // A suspension for a re-establishment does not outlive the connection it
-        // was for: the next connection's SRB1 starts afresh (#348 run).
-        self.srb1_suspended_for_reestablishment = false;
-        self.reestablishment_awaiting_sib1 = None;
-        // A source snapshot does not outlive the connection (#415 review).
-        self.handover_source = None;
+        self.discard_connection_context().await;
         self.serving_cell_id = None;
         self.measurement_manager.set_serving_cell(None);
         self.cell_selector.clear_camp();
         self.last_cell_selection = None;
-        // The stored conditional reconfigurations belong to the connection
-        // that is over, as on a release (§5.3.11, #399).
-        self.cond_reconfig.clear();
         if let Err(e) = self
             .task_base
             .nas_tx
@@ -6244,6 +6279,7 @@ impl RrcTask {
         let trigger = match cause {
             RlfCause::PduIdExists
             | RlfCause::PduIdFull
+            | RlfCause::MaxRetransmissions
             | RlfCause::SignalLostToConnectedCell
             | RlfCause::RadioLinkQualityLost => ReestablishmentTrigger::RadioLinkFailure,
         };
@@ -6455,8 +6491,8 @@ impl RrcTask {
 
         // Transition to idle
         let _ = self.state_machine.on_rrc_release();
-        // §5.3.11: going to RRC_IDLE clears pendingRNA-Update (nextgsim#745).
-        self.pending_rna_update = false;
+        self.resume_proc.reset();
+        self.discard_connection_context().await;
         self.serving_cell_id = None;
 
         // Reset STI in RLS
@@ -6511,20 +6547,24 @@ impl RrcTask {
     }
 
     /// Verify and decipher a DL-DCCH PDU when SRB1 protection is on (#285).
-    /// `None` means discard: a PDU that fails integrity is never acted on
+    /// `None` means discard. A PDU that fails integrity is never acted on
     /// (TS 33.501 §6.5), and the expected COUNT does not advance for it.
-    fn unprotect_dl_dcch(&mut self, pdu: &[u8]) -> Option<Vec<u8>> {
+    fn unprotect_dl_dcch(&mut self, pdu: &[u8]) -> Result<Option<Vec<u8>>, SrbIntegrityFailure> {
         let Some(counts) = self.srb1_pdcp.as_mut() else {
-            return Some(pdu.to_vec());
+            return Ok(Some(pdu.to_vec()));
         };
         let Some(ctx) = self.as_security.as_ref() else {
             warn!("Discarding a DL-DCCH PDU: SRB1 protection is on but no AS security context");
-            return None;
+            return Ok(None);
         };
-        match ctx.unprotect_srb(counts.rx_count, SRB1_BEARER, DIRECTION_DOWNLINK, pdu) {
-            Ok(plain) => {
-                counts.rx_count = counts.rx_count.wrapping_add(1);
-                Some(plain)
+        match ctx.receive_srb(counts.rx_count, SRB1_BEARER, DIRECTION_DOWNLINK, pdu) {
+            Ok((count, plain)) => {
+                counts.rx_count = count.wrapping_add(1);
+                Ok(Some(plain))
+            }
+            Err(e @ (AsSecurityError::AlreadyReceived | AsSecurityError::PduTooShort)) => {
+                debug!("Discarding a DL-DCCH PDU: {e}");
+                Ok(None)
             }
             Err(e) => {
                 warn!(
@@ -6532,9 +6572,59 @@ impl RrcTask {
                      -- TS 33.501 §6.5",
                     counts.rx_count
                 );
-                None
+                Err(SrbIntegrityFailure)
             }
         }
+    }
+
+    /// Lower layers indicate an integrity check failure on SRB1 from `cell_id`
+    /// (#926). During a resume the UE goes to RRC_IDLE (TS 38.331 §5.3.13.5),
+    /// otherwise it re-establishes the connection (§5.3.7.2).
+    async fn handle_srb1_integrity_failure(&mut self, cell_id: i32) {
+        if self.resume_proc.is_in_progress() {
+            warn!("The answer to the resume fails its integrity check: the resume has failed");
+            self.fail_resume().await;
+            return;
+        }
+        if self.serving_cell_id != Some(cell_id) {
+            // A late PDU of the cell a handover has left, under its old keys
+            debug!("SRB1 integrity failure on cell {cell_id}, which does not serve this UE");
+            return;
+        }
+        self.initiate_reestablishment(ReestablishmentTrigger::IntegrityCheckFailure)
+            .await;
+    }
+
+    /// The resume in progress has failed: RRC_IDLE with the release cause 'RRC
+    /// Resume failure' (TS 38.331 §5.3.13.5).
+    async fn fail_resume(&mut self) {
+        self.resume_proc.on_t319_expired(&mut self.state_machine);
+        self.discard_connection_context().await;
+        self.handle_establishment_failure().await;
+    }
+
+    /// What the UE discards on going to RRC_IDLE, whatever the reason (TS 38.331
+    /// §5.3.11): the AS keys, the UE Inactive AS context, the radio bearers and
+    /// the configuration of the connection (#934). The KgNB that NAS handed over
+    /// stays: it can already be the one for the next connection.
+    async fn discard_connection_context(&mut self) {
+        self.as_security = None;
+        self.inactive_as_security = None;
+        self.security_before_resume = None;
+        self.as_ncc = 0;
+        self.nh_chain = None;
+        self.handover_source = None;
+        self.srb1_pdcp = None;
+        self.srb1_suspended_for_reestablishment = false;
+        self.reestablishment_awaiting_sib1 = None;
+        self.inactive = None;
+        self.suspended_in_cell_identity = None;
+        self.pending_rna_update = false;
+        self.cond_reconfig.clear();
+        self.release_all_scells();
+        self.keyed_drbs.clear();
+        self.drb_sessions.clear();
+        self.send_rls(RlsMessage::ReleaseDrbs).await;
     }
 
     /// PDCP for SRB1 is (re-)established (§5.3.7.4, §5.3.13.3, §5.3.5.8.3):
@@ -6576,11 +6666,11 @@ impl RrcTask {
     async fn handle_suspended_srb1_pdu(&mut self, cell_id: i32, pdu: &[u8]) {
         use nextgsim_rrc::procedures::rrc_reestablishment::decode_rrc_reestablishment;
 
-        if pdu.len() <= MAC_I_LEN {
+        if pdu.len() <= SRB_HEADER_LEN + MAC_I_LEN {
             warn!("Discarding a DL-DCCH PDU while SRB1 is suspended: too short for a MAC-I");
             return;
         }
-        let (body, mac) = pdu.split_at(pdu.len() - MAC_I_LEN);
+        let body = &pdu[SRB_HEADER_LEN..pdu.len() - MAC_I_LEN];
         let Ok(reestablishment) = decode_rrc_reestablishment(body) else {
             warn!(
                 "Discarding a DL-DCCH PDU while SRB1 is suspended for re-establishment: \
@@ -6629,12 +6719,11 @@ impl RrcTask {
             current.c_rnti,
         );
         // Integrity only: the RRCReestablishment is not ciphered (§5.3.7.4 NOTE).
-        let integrity_only = AsSecurityContext {
-            ciphering_algorithm: CipheringAlgorithm::Nea0,
-            ..rekeyed.clone()
-        };
-        let expected = integrity_only.compute_rrc_mac_i(0, SRB1_BEARER, DIRECTION_DOWNLINK, body);
-        if !nextgsim_pdcp::algorithms::ct_eq_mac(&expected, mac) {
+        let verified = rekeyed.srb_security().is_ok_and(|srb| {
+            srb.verify_integrity_only(0, SRB1_BEARER, DIRECTION_DOWNLINK, pdu)
+                .is_ok()
+        });
+        if !verified {
             warn!(
                 "RRCReestablishment failed its integrity check with the re-derived K_RRCint \
                  (PCI {pci}, ARFCN-DL {arfcn}); going to RRC_IDLE, 'RRC connection failure' \
@@ -7817,7 +7906,7 @@ mod tests {
             ran_paging_cycle_rf: 64,
             ran_notification_area: Some(RanNotificationArea::CellList(rna_cells)),
             t380_minutes,
-            next_hop_chaining_count: 3,
+            next_hop_chaining_count: 0,
         })
         .expect("encode the suspendConfig");
         OctetString::from_slice(
@@ -7901,7 +7990,7 @@ mod tests {
             assert_eq!(ctx.full_i_rnti(), 0x12_3456_789A);
             assert_eq!(ctx.short_i_rnti(), 0x0056_789A);
             assert_eq!(ctx.t380_minutes(), Some(30));
-            assert_eq!(ctx.next_hop_chaining_count(), 3);
+            assert_eq!(ctx.next_hop_chaining_count(), 0);
             assert!(ctx.ran_notification_area().is_some());
         });
     }
@@ -8187,9 +8276,11 @@ mod tests {
             // The resumeMAC-I is the one the network will recompute. Asserted against a
             // fresh derivation rather than against a literal, because a literal would
             // pass even if BOTH sides computed something else.
+            // With the keys from before the resume, not the new ones (#922)
             let security = task
-                .as_security
+                .security_before_resume
                 .as_ref()
+                .and_then(|before| before.as_security.as_ref())
                 .expect("AS security was installed");
             let expected = nextgsim_rrc::procedures::rrc_resume::compute_resume_mac_i(
                 &security.k_rrc_int,
@@ -12045,7 +12136,9 @@ mod tests {
             let (ch, pdu) = next_uplink_rrc(&mut rls_rx);
             assert_eq!(ch, RrcChannel::UlDcch);
             let bytes = pdu.data();
-            let (body, mac) = bytes.split_at(bytes.len() - MAC_I_LEN);
+            let body = gnb_srb_security()
+                .verify_integrity_only(0, SRB1_BEARER, DIRECTION_UPLINK, bytes)
+                .expect("MAC-I at UL COUNT 0");
             assert_eq!(
                 decode_security_mode_complete(body)
                     .unwrap()
@@ -12053,8 +12146,6 @@ mod tests {
                 1,
                 "the body is the unciphered SecurityModeComplete"
             );
-            let expected = gnb_srb_security().compute_mac_i(0, SRB1_BEARER, DIRECTION_UPLINK, body);
-            assert_eq!(mac, &expected[..], "MAC-I at UL COUNT 0");
             assert_eq!(
                 task.srb1_pdcp,
                 Some(Srb1Pdcp {
@@ -12065,10 +12156,275 @@ mod tests {
         });
     }
 
+    /// #926, TS 38.331 §5.3.7.2: a DL-DCCH PDU of the serving cell that fails its
+    /// integrity check starts a re-establishment, and the UE sends the request on
+    /// the cell it selects. One of another cell does not.
+    #[test]
+    fn an_srb1_integrity_failure_starts_a_reestablishment_926() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(as_security_on_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            connected_with_broadcast_timers(&mut task, &mut rls_rx, 1, 1, 2000).await;
+            task.reestablish_srb1_pdcp();
+            while rls_rx.try_recv().is_ok() {}
+            let mut forged = task
+                .as_security()
+                .unwrap()
+                .protect_srb(0, SRB1_BEARER, DIRECTION_DOWNLINK, &[0x28, 0x00])
+                .unwrap();
+            *forged.last_mut().unwrap() ^= 0x01;
+            let forged = OctetString::from_slice(&forged);
+
+            task.handle_downlink_rrc(2, RrcChannel::DlDcch, forged.clone())
+                .await;
+            assert!(!task.reestablishment_proc.is_in_progress(), "not serving");
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, forged)
+                .await;
+            assert!(task.reestablishment_proc.is_in_progress());
+            assert_eq!(
+                task.reestablishment_proc.trigger(),
+                Some(ReestablishmentTrigger::IntegrityCheckFailure)
+            );
+            task.force_cell_selection_now();
+            task.perform_cycle().await;
+            let (channel, pdu) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(channel, RrcChannel::UlCcch);
+            let request =
+                nextgsim_rrc::procedures::rrc_reestablishment::decode_rrc_reestablishment_request(
+                    pdu.data(),
+                )
+                .expect("an RRCReestablishmentRequest");
+            assert_eq!(
+                request.reestablishment_cause,
+                ReestablishmentCauseValue::OtherFailure
+            );
+        });
+    }
+
+    /// #926, TS 38.331 §5.3.13.5: when the answer to a resume fails its integrity
+    /// check, the resume has failed and the UE goes to RRC_IDLE.
+    #[test]
+    fn an_integrity_failure_during_a_resume_goes_to_idle_926() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(as_security_on_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_922(&mut task, &mut rls_rx).await;
+            task.initiate_resume(ResumeCause::MoData).await;
+            // A gNB that kept the old keys
+            let old = AsSecurityContext::derive_from_kgnb(
+                &[0x5A; 32],
+                CipheringAlgorithm::Nea2,
+                IntegrityAlgorithm::Nia2,
+                AS_SECURITY_C_RNTI,
+            );
+            let pdu = old
+                .protect_srb(0, SRB1_BEARER, DIRECTION_DOWNLINK, &[0x10, 0x00])
+                .unwrap();
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
+            assert!(!task.resume_proc.is_in_progress());
+            assert_no_connection_context_934(&task);
+        });
+    }
+
+    /// Camped, connected with AS security, and suspended with NCC 0.
+    async fn suspended_922(
+        task: &mut RrcTask,
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+    ) {
+        camped_connected_and_keyed(task, rls_rx).await;
+        task.handle_downlink_rrc(1, RrcChannel::DlDcch, suspending_release(Some(30), vec![1]))
+            .await;
+        assert_eq!(task.state_machine.state(), RrcState::Inactive);
+        while rls_rx.try_recv().is_ok() {}
+    }
+
+    /// The keys of a resume from `kgnb` in the cell the UE is on.
+    fn resumed_keys_922(task: &RrcTask, kgnb: &[u8; 32]) -> AsSecurityContext {
+        let pci = phys_cell_id_from_nci(task.serving_cell_identity());
+        AsSecurityContext::derive_from_kgnb(
+            &nextgsim_crypto::kdf::derive_kgnb_star(kgnb, pci, task.task_base.config.dl_arfcn),
+            CipheringAlgorithm::Nea2,
+            IntegrityAlgorithm::Nia2,
+            AS_SECURITY_C_RNTI,
+        )
+    }
+
+    /// #922, TS 38.331 §5.3.13.3: the resumeMAC-I is over the old K_RRCint, and
+    /// all that follows runs on new keys. An RRCReject brings the old ones back
+    /// (§5.3.15.2), so the next attempt derives the same new keys again.
+    #[test]
+    fn a_resume_takes_new_keys_and_a_reject_drops_them_922() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(as_security_on_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_922(&mut task, &mut rls_rx).await;
+            let old = task.as_security().unwrap().clone();
+            let new = resumed_keys_922(&task, &old.kgnb);
+            assert_ne!(old.k_rrc_int, new.k_rrc_int);
+            let cell = task.serving_cell_identity();
+            let expected_mac =
+                crate::rrc::security::compute_resume_mac_i(&old, phys_cell_id_from_nci(cell), cell)
+                    .unwrap();
+            for attempt in 0..2 {
+                task.initiate_resume(ResumeCause::MoData).await;
+                let (_, pdu) = next_uplink_rrc(&mut rls_rx);
+                let request =
+                    nextgsim_rrc::procedures::rrc_resume::decode_rrc_resume_request1(pdu.data())
+                        .unwrap();
+                assert_eq!(request.resume_mac_i, expected_mac, "attempt {attempt}");
+                let now = task.as_security().unwrap();
+                assert_eq!(now.k_rrc_int, new.k_rrc_int);
+                assert_eq!(now.k_up_enc, new.k_up_enc);
+                assert_eq!(task.srb1_pdcp, Some(Srb1Pdcp::RE_ESTABLISHED));
+
+                let reject = nextgsim_rrc::procedures::encode_rrc_reject(Some(1)).unwrap();
+                task.handle_downlink_rrc(1, RrcChannel::DlCcch, OctetString::from_slice(&reject))
+                    .await;
+                assert_eq!(task.as_security().unwrap().kgnb, old.kgnb);
+                assert_eq!(task.state_machine.state(), RrcState::Inactive);
+                task.on_t302_expiry().await;
+            }
+        });
+    }
+
+    /// #935, TS 38.331 §5.3.8.3: a release with suspendConfig that answers a
+    /// resume keeps the UE in RRC_INACTIVE with the new configuration, on the keys
+    /// of that resume. One without it is a normal release, and NAS is told.
+    #[test]
+    fn a_release_that_answers_a_resume_suspends_again_or_releases_935() {
+        for suspends in [true, false] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(as_security_on_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                suspended_922(&mut task, &mut rls_rx).await;
+                let new = resumed_keys_922(&task, &[0x5A; 32]);
+                task.initiate_resume(ResumeCause::RnaUpdate).await;
+                while nas_rx.try_recv().is_ok() {}
+                let release = if suspends {
+                    suspending_release(Some(60), vec![1])
+                } else {
+                    use nextgsim_rrc::procedures::rrc_release::{
+                        encode_rrc_release, RrcReleaseParams,
+                    };
+                    OctetString::from_slice(
+                        &encode_rrc_release(&RrcReleaseParams {
+                            rrc_transaction_id: 0,
+                            cell_reselection_priorities: None,
+                            redirected_carrier_info: None,
+                            suspend_config: None,
+                            deprioritisation_req: None,
+                            wait_time: None,
+                        })
+                        .unwrap(),
+                    )
+                };
+                let pdu = new
+                    .protect_srb(0, SRB1_BEARER, DIRECTION_DOWNLINK, release.data())
+                    .unwrap();
+                task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
+                    .await;
+                assert!(!task.resume_proc.is_in_progress());
+                let mut told = Vec::new();
+                while let Ok(TaskMessage::Message(m)) = nas_rx.try_recv() {
+                    match m {
+                        NasMessage::RrcConnectionSuspended => told.push("suspended"),
+                        NasMessage::RrcConnectionRelease => told.push("released"),
+                        _ => {}
+                    }
+                }
+                if suspends {
+                    assert_eq!(task.state_machine.state(), RrcState::Inactive);
+                    assert_eq!(
+                        task.inactive.as_ref().unwrap().t380_minutes(),
+                        Some(60),
+                        "the new configuration"
+                    );
+                    assert_eq!(task.as_security().unwrap().kgnb, new.kgnb);
+                    assert_eq!(told, ["suspended"]);
+                } else {
+                    assert_eq!(task.state_machine.state(), RrcState::Idle);
+                    assert_no_connection_context_934(&task);
+                    assert_eq!(told, ["released"]);
+                }
+            });
+        }
+    }
+
+    fn assert_no_connection_context_934(task: &RrcTask) {
+        assert!(task.as_security.is_none() && task.inactive_as_security.is_none());
+        assert!(task.security_before_resume.is_none());
+        assert!(task.nh_chain.is_none() && task.as_ncc == 0);
+        assert!(task.srb1_pdcp.is_none() && !task.srb1_suspended_for_reestablishment);
+        assert!(task.inactive.is_none() && task.keyed_drbs.is_empty());
+    }
+
+    /// #934, TS 38.331 §5.3.11: every way to RRC_IDLE discards the keys. A radio
+    /// link failure on the next connection, before its SecurityModeCommand, then
+    /// goes to RRC_IDLE and re-establishes nothing (§5.3.7.1).
+    #[test]
+    fn every_way_to_idle_discards_the_as_security_context_934() {
+        for way in ["release", "radio link failure", "local", "t319", "resume"] {
+            let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(as_security_on_config(), 64);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                if matches!(way, "t319" | "resume") {
+                    suspended_922(&mut task, &mut rls_rx).await;
+                } else {
+                    camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                }
+                task.nh_chain = Some(NhChain {
+                    nh: [1; 32],
+                    ncc: 0,
+                });
+                task.keyed_drbs = vec![(1, 1, true)];
+                match way {
+                    "release" => task.handle_rrc_release().await,
+                    "radio link failure" => {
+                        task.handle_radio_link_failure(RlfCause::RadioLinkQualityLost)
+                            .await;
+                        assert!(task.reestablishment_proc.is_in_progress());
+                        task.reestablishment_proc
+                            .on_timer_expired(&mut task.state_machine);
+                        task.enter_idle_after_radio_link_failure().await;
+                    }
+                    "local" => task.handle_local_release_connection(false).await,
+                    "t319" => {
+                        task.initiate_resume(ResumeCause::MoData).await;
+                        task.resume_proc.expire_t319_for_test();
+                        task.check_guard_timers().await;
+                    }
+                    _ => task.leave_rrc_inactive_to_idle().await,
+                }
+                assert_eq!(task.state_machine.state(), RrcState::Idle, "{way}");
+                assert_no_connection_context_934(&task);
+            });
+        }
+
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(as_security_on_config(), 64);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_rrc_release().await;
+            while rls_rx.try_recv().is_ok() {}
+            camped_and_connected_without_keys(&mut task, &mut rls_rx).await;
+            task.handle_radio_link_failure(RlfCause::RadioLinkQualityLost)
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
+            assert!(!task.reestablishment_proc.is_in_progress());
+        });
+    }
+
     /// #285: after activation every UL-DCCH PDU is protected at the next UL COUNT
-    /// and every DL-DCCH PDU is verified at the next DL COUNT. A forged DL PDU is
-    /// discarded without advancing the COUNT, so the next genuine one is still
-    /// accepted. Before #285 the UE had no SRB1 PDCP site at all: it sent plaintext
+    /// and every DL-DCCH PDU is verified at the COUNT that its SN gives.
+    /// Before #285 the UE had no SRB1 PDCP site at all: it sent plaintext
     /// the gNB discarded and never deciphered what the gNB protected.
     #[test]
     fn after_activation_srb1_is_protected_both_ways() {
@@ -12105,31 +12461,22 @@ mod tests {
                 dedicated_nas_message: Some(nas.clone()),
             })
             .expect("encode");
-            let mut forged = gnb.protect(1, SRB1_BEARER, DIRECTION_DOWNLINK, &dl);
-            let last = forged.len() - 1;
-            forged[last] ^= 0x01;
-            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&forged))
-                .await;
-            assert_eq!(
-                task.srb1_pdcp.unwrap().rx_count,
-                1,
-                "a forgery does not advance"
-            );
-            let genuine = gnb.protect(1, SRB1_BEARER, DIRECTION_DOWNLINK, &dl);
-            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&genuine))
-                .await;
-            assert_eq!(task.srb1_pdcp.unwrap().rx_count, 2);
-            let mut got = None;
+            // COUNT 1 and 2 were lost; the SN says that this one is COUNT 3 (#925).
+            // A replay of it is discarded and changes nothing.
+            let genuine = gnb.protect(3, SRB1_BEARER, DIRECTION_DOWNLINK, &dl);
+            for _ in 0..2 {
+                task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&genuine))
+                    .await;
+                assert_eq!(task.srb1_pdcp.unwrap().rx_count, 4);
+            }
+            assert!(!task.reestablishment_proc.is_in_progress());
+            let mut got = Vec::new();
             while let Ok(m) = nas_rx.try_recv() {
                 if let TaskMessage::Message(NasMessage::NasDelivery { pdu }) = m {
-                    got = Some(pdu.data().to_vec());
+                    got.push(pdu.data().to_vec());
                 }
             }
-            assert_eq!(
-                got.as_deref(),
-                Some(&nas[..]),
-                "the deciphered NAS reaches NAS once"
-            );
+            assert_eq!(got, [nas], "the deciphered NAS reaches NAS once");
         });
     }
 

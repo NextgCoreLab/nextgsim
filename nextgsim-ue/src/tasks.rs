@@ -844,6 +844,9 @@ pub enum RlfCause {
     PduIdExists,
     /// PDU ID buffer full
     PduIdFull,
+    /// A DCCH message was repeated the maximum number of times without an
+    /// acknowledgement (TS 38.331 §5.3.10.3, #925).
+    MaxRetransmissions,
     /// Signal lost to connected cell
     SignalLostToConnectedCell,
     /// The measured downlink quality of the serving cell stayed below Qout for T310

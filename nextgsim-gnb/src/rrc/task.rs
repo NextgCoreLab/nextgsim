@@ -110,7 +110,7 @@ use super::transaction::{RrcProcedure, TidVerification, C5_TYPED_DCCH_DISPATCH};
 use super::ue_context::{
     PendingReestablishment, ReestablishmentSecurity, RrcUeContextManager, SuspendedIdentity,
 };
-use nextgsim_pdcp::srb_security::{SrbSecurity, MAC_I_LEN as SRB_MAC_I_LEN};
+use nextgsim_pdcp::srb_security::{SrbSecurity, SrbSecurityError};
 use nextgsim_rrc::procedures::system_information::Sib19Params;
 
 /// The NTN configuration this cell broadcasts, held at RRC level (issue #56).
@@ -302,7 +302,7 @@ const MAX_CHO_CANDIDATES: u8 = 8;
 const CHO_SSB_SCS_KHZ: u16 = 30;
 
 /// PDCP BEARER for SRB1 (TS 38.323 §5.9: the SRB identity minus one, so 0).
-const SRB1_PDCP_BEARER: u8 = 0;
+pub(super) const SRB1_PDCP_BEARER: u8 = 0;
 
 /// The confidence below which an NWDAF handover recommendation is ignored.
 ///
@@ -311,7 +311,7 @@ const SRB1_PDCP_BEARER: u8 = 0;
 const NWDAF_HANDOVER_CONFIDENCE_THRESHOLD: f32 = 0.7;
 
 /// PDCP DIRECTION for downlink (TS 33.501 Annex D: 1).
-const PDCP_DIRECTION_DOWNLINK: u8 = 1;
+pub(super) const PDCP_DIRECTION_DOWNLINK: u8 = 1;
 
 /// PDCP DIRECTION for uplink (0).
 const PDCP_DIRECTION_UPLINK: u8 = 0;
@@ -325,6 +325,8 @@ const GNB_SMC_PDCP_COUNT: u32 = 0;
 /// Re-exported for the tests, which assert the appended MAC-I's length.
 #[cfg(test)]
 const MAC_I_LEN_GNB: usize = nextgsim_pdcp::srb_security::MAC_I_LEN;
+#[cfg(test)]
+use nextgsim_pdcp::srb_security::SRB_HEADER_LEN;
 
 impl RrcTask {
     pub fn new(task_base: GnbTaskBase) -> Self {
@@ -1822,7 +1824,7 @@ impl RrcTask {
             // RRCReestablishment spent DL COUNT 0 and the Complete UL COUNT 0.
             ctx.reestablish_srb1_pdcp();
             let _ = ctx.next_dl_pdcp_count();
-            let _ = ctx.next_ul_pdcp_count();
+            ctx.ul_pdcp_received(0);
             kgnb
         });
         info!(
@@ -1969,7 +1971,7 @@ impl RrcTask {
                 ctx.set_reestablishment_security(security);
                 ctx.on_as_security_activated();
                 ctx.reestablish_srb1_pdcp();
-                let _ = ctx.next_ul_pdcp_count();
+                ctx.ul_pdcp_received(0);
                 info!(
                     "UE[{admitted}]: handover arrival verified with KgNB*; SRB1 integrity \
                      protection and ciphering active on this cell"
@@ -2769,15 +2771,12 @@ impl RrcTask {
                             );
                             return;
                         };
-                        let body = result.rrc_reestablishment_pdu.data();
-                        let mut out = body.to_vec();
-                        out.extend_from_slice(&srb.compute_mac_i(
+                        OctetString::from_slice(&srb.protect_integrity_only(
                             0,
                             SRB1_PDCP_BEARER,
                             PDCP_DIRECTION_DOWNLINK,
-                            body,
-                        ));
-                        OctetString::from_slice(&out)
+                            result.rrc_reestablishment_pdu.data(),
+                        ))
                     }
                     None => result.rrc_reestablishment_pdu,
                 };
@@ -3015,6 +3014,11 @@ impl RrcTask {
             meas_config,
         ) {
             Ok(result) => {
+                // The resumeMAC-I verified with the old key. The RRCResume and all
+                // after it run on the keys of a new KgNB (TS 33.501 §6.8.2.1.3,
+                // #922).
+                let pci = phys_cell_id_from_nci(self.cell_identity());
+                self.rekey_srb1(result.ue_id, pci, "the RRC resume").await;
                 self.send_rrc_message(result.ue_id, result.channel, result.rrc_resume_pdu)
                     .await;
             }
@@ -3047,7 +3051,8 @@ impl RrcTask {
             cell_identity,
             params,
         ) {
-            self.send_rrc_message(result.ue_id, result.channel, result.rrc_release_pdu)
+            // Protected already, with the context that is now in the suspended store
+            self.send_rrc_pdu(result.ue_id, result.channel, result.rrc_release_pdu)
                 .await;
             return;
         }
@@ -3343,21 +3348,18 @@ impl RrcTask {
             );
             return pdu;
         };
-        let mac = integrity_only.compute_mac_i(
+        OctetString::from_slice(&integrity_only.protect_integrity_only(
             GNB_SMC_PDCP_COUNT,
             SRB1_PDCP_BEARER,
             PDCP_DIRECTION_DOWNLINK,
             pdu.data(),
-        );
-        let mut out = pdu.data().to_vec();
-        out.extend_from_slice(&mac);
-        OctetString::from_slice(&out)
+        ))
     }
 
     /// PDCP-protects a DL-DCCH PDU when AS security is active for the UE.
     ///
     /// Returns `None` only when the PDU must be DROPPED — an unusable security
-    /// state for a UE whose security is active. Any other case returns the PDU,
+    /// state for a UE whose security is active, or no context at all. Any other case returns the PDU,
     /// protected or not, so the pre-#31 path is byte-for-byte unchanged with the
     /// switch off.
     fn protect_dl_dcch(
@@ -3370,41 +3372,17 @@ impl RrcTask {
             return Some(data);
         }
         let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
-            return Some(data);
+            warn!("Dropping DL-DCCH PDU for UE[{ue_id}]: it has no context to protect it with");
+            return None;
         };
-        if !ctx.dl_protection_active {
-            // Not yet activated: the SecurityModeCommand itself is handled by
-            // `protect_security_mode_command`, and everything before it
-            // legitimately goes in the clear.
-            return Some(data);
-        }
-        let Some(sec) = ctx.srb_security() else {
+        let protected = ctx.protect_dl_dcch(data);
+        if protected.is_none() {
             error!(
                 "Dropping DL-DCCH PDU for UE[{ue_id}]: AS security is active but the \
                  security state is unusable"
             );
-            return None;
-        };
-        let count = ctx.next_dl_pdcp_count();
-        if std::mem::take(&mut ctx.dl_next_integrity_only) {
-            // TS 38.331 §5.3.7.5: the RRCReestablishment is integrity protected
-            // and NOT ciphered; ciphering resumes after it (#285).
-            let mac = sec.compute_mac_i(
-                count,
-                SRB1_PDCP_BEARER,
-                PDCP_DIRECTION_DOWNLINK,
-                data.data(),
-            );
-            let mut out = data.data().to_vec();
-            out.extend_from_slice(&mac);
-            return Some(OctetString::from_slice(&out));
         }
-        Some(OctetString::from_slice(&sec.protect(
-            count,
-            SRB1_PDCP_BEARER,
-            PDCP_DIRECTION_DOWNLINK,
-            data.data(),
-        )))
+        protected
     }
 
     /// PDCP-unprotects an UL-DCCH PDU when AS security is active for the UE.
@@ -3434,16 +3412,26 @@ impl RrcTask {
                 // (#285, #704). Only the verified Complete ends the wait: an
                 // unprotected PDU the UE sent before it read the command is
                 // passed on and leaves the Complete still to come (#704).
-                let bytes = data.data();
-                if let (Some(sec), true) = (ctx.srb_security(), bytes.len() > SRB_MAC_I_LEN) {
-                    let (body, mac) = bytes.split_at(bytes.len() - SRB_MAC_I_LEN);
-                    let expected =
-                        sec.compute_mac_i(0, SRB1_PDCP_BEARER, PDCP_DIRECTION_UPLINK, body);
-                    if nextgsim_pdcp::algorithms::ct_eq_mac(&expected, mac) {
+                if let Some(sec) = ctx.srb_security() {
+                    if let Ok(body) = sec.verify_integrity_only(
+                        0,
+                        SRB1_PDCP_BEARER,
+                        PDCP_DIRECTION_UPLINK,
+                        data.data(),
+                    ) {
                         ctx.smc_awaiting_answer = false;
                         ctx.smc_complete_verified = true;
                         // UL COUNT 0 is spent; the next protected UL PDU is COUNT 1.
-                        let _ = ctx.next_ul_pdcp_count();
+                        ctx.ul_pdcp_received(0);
+                        return Some(OctetString::from_slice(body));
+                    }
+                }
+                // A Complete whose MAC-I is wrong: its handler fails the activation
+                if let Some(body) = data.data().strip_prefix(&[0, 0]) {
+                    if matches!(
+                        dispatch_ul_dcch(body),
+                        Ok(UlDcchMessage::SecurityModeComplete(_))
+                    ) {
                         return Some(OctetString::from_slice(body));
                     }
                 }
@@ -3457,13 +3445,28 @@ impl RrcTask {
             );
             return None;
         };
-        let count = ctx.next_ul_pdcp_count();
-        match sec.unprotect(count, SRB1_PDCP_BEARER, PDCP_DIRECTION_UPLINK, data.data()) {
-            Ok(plain) => Some(OctetString::from_slice(&plain)),
+        // The COUNT moves on only for a PDU that verifies: a damaged or forged
+        // one is "considered as not received" (TS 38.323 §5.2.2.1, #924).
+        match sec.receive(
+            ctx.peek_ul_pdcp_count(),
+            SRB1_PDCP_BEARER,
+            PDCP_DIRECTION_UPLINK,
+            data.data(),
+        ) {
+            Ok((count, plain)) => {
+                ctx.ul_pdcp_received(count);
+                Some(OctetString::from_slice(&plain))
+            }
+            Err(e @ SrbSecurityError::AlreadyReceived) => {
+                debug!("Discarding UL-DCCH PDU from UE[{ue_id}]: {e}");
+                None
+            }
             Err(e) => {
+                ctx.ul_integrity_failures += 1;
                 warn!(
                     "Discarding UL-DCCH PDU from UE[{ue_id}]: integrity check failed \
-                     ({e}) -- TS 33.501 §6.5 discards it rather than acting on it"
+                     ({e}), failure {} of this UE -- TS 33.501 §6.5",
+                    ctx.ul_integrity_failures
                 );
                 None
             }
@@ -6000,15 +6003,12 @@ mod tests {
             .await;
             let genuine = downlinks(&mut rls_rx);
             let new = pending_srb(&task, 1);
-            let (body, mac) = genuine[0].1.split_at(genuine[0].1.len() - SRB_MAC_I_LEN);
+            let body = new
+                .verify_integrity_only(0, SRB1_PDCP_BEARER, PDCP_DIRECTION_DOWNLINK, &genuine[0].1)
+                .expect("MAC-I under the re-derived K_RRCint at DL COUNT 0");
             let tid = decode_rrc_reestablishment(body)
                 .expect("an RRCReestablishment, not ciphered")
                 .rrc_transaction_id;
-            assert_eq!(
-                mac,
-                &new.compute_mac_i(0, SRB1_PDCP_BEARER, PDCP_DIRECTION_DOWNLINK, body)[..],
-                "MAC-I under the re-derived K_RRCint at DL COUNT 0"
-            );
 
             task.handle_uplink_rrc(
                 9,
@@ -6870,13 +6870,111 @@ mod tests {
         use nextgsim_rrc::procedures::security_mode::{
             encode_security_mode_complete, SecurityModeCompleteParams,
         };
-        let mut pdu = encode_security_mode_complete(&SecurityModeCompleteParams {
+        let pdu = encode_security_mode_complete(&SecurityModeCompleteParams {
             rrc_transaction_id: tid,
         })
         .expect("encode");
-        let mac = ue_side_security().compute_mac_i(0, 0, 0, &pdu);
-        pdu.extend_from_slice(&mac);
-        pdu
+        ue_side_security().protect_integrity_only(0, 0, 0, &pdu)
+    }
+
+    fn ue_failures(task: &RrcTask) -> u64 {
+        task.ue_manager
+            .try_find_ue(7)
+            .unwrap()
+            .ul_integrity_failures
+    }
+
+    /// #922, TS 33.501 §6.8.2.1.3: the gNB verifies the resumeMAC-I with the old
+    /// key, answers on the keys of KgNB*, and tells NGAP so that the DRBs follow.
+    /// A message protected before the suspend is refused after the resume.
+    #[test]
+    fn a_resume_runs_on_the_keys_of_a_new_kgnb_922() {
+        use nextgsim_crypto::kdf::derive_kgnb_star;
+        use nextgsim_rrc::procedures::dcch_dispatch::{dispatch_dl_dcch, DlDcchMessage};
+        use nextgsim_rrc::procedures::rrc_resume::{
+            compute_resume_mac_i, encode_rrc_resume_request1, ResumeCauseValue,
+            RrcResumeRequest1Params,
+        };
+        use nextgsim_rrc::procedures::suspend_config::decode_suspend_config;
+
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(as_security_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            activate_as_security(&mut task, 7).await;
+            let ctx = task.ue_manager.try_find_ue_mut(7).unwrap();
+            ctx.on_setup_complete();
+            let old = task
+                .ue_manager
+                .try_find_ue(7)
+                .unwrap()
+                .reestablishment_security
+                .clone()
+                .unwrap();
+            let before = ue_side_security().protect(0, 0, 0, &[0x3A, 0x00]);
+            while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+            task.handle_suspend_ue(7, SuspendParams::default()).await;
+            let (_, release) = try_take_downlink_rrc(&mut rls_rx, 7).expect("the release");
+            let release = ue_side_security()
+                .unprotect(1, 0, 1, release.data())
+                .unwrap();
+            let Ok(DlDcchMessage::RrcRelease(release)) = dispatch_dl_dcch(&release) else {
+                panic!("an RRCRelease");
+            };
+            let config = decode_suspend_config(&release.suspend_config.unwrap()).unwrap();
+            assert_eq!(config.next_hop_chaining_count, 0);
+
+            let cell = task.cell_identity();
+            let request = encode_rrc_resume_request1(&RrcResumeRequest1Params {
+                resume_identity: config.full_i_rnti,
+                resume_mac_i: compute_resume_mac_i(
+                    &old.k_rrc_int,
+                    old.integrity_alg_id,
+                    old.c_rnti,
+                    old.phys_cell_id,
+                    cell,
+                )
+                .unwrap(),
+                resume_cause: ResumeCauseValue::MoData,
+            })
+            .unwrap();
+            while ngap_rx.try_recv().is_ok() {}
+            task.handle_uplink_rrc(7, RrcChannel::UlCcch1, OctetString::from_slice(&request))
+                .await;
+
+            let kgnb = derive_kgnb_star(
+                &old.kgnb,
+                phys_cell_id_from_nci(cell),
+                task.task_base.config.dl_arfcn,
+            );
+            let mut refreshed = Vec::new();
+            while let Ok(TaskMessage::Message(m)) = ngap_rx.try_recv() {
+                if let NgapMessage::AsKeyRefreshed { ue_id, kgnb } = m {
+                    refreshed.push((ue_id, kgnb));
+                }
+            }
+            assert_eq!(refreshed, [(7, kgnb)]);
+            let new = task
+                .ue_manager
+                .try_find_ue(7)
+                .unwrap()
+                .srb_security()
+                .unwrap();
+            let (_, resume) = try_take_downlink_rrc(&mut rls_rx, 7).expect("the RRCResume");
+            assert!(ue_side_security()
+                .unprotect(0, 0, 1, resume.data())
+                .is_err());
+            let resume = new.unprotect(0, 0, 1, resume.data()).expect("the new keys");
+            assert!(matches!(
+                dispatch_dl_dcch(&resume),
+                Ok(DlDcchMessage::RrcResume(_))
+            ));
+            assert!(
+                task.unprotect_ul_dcch(7, &OctetString::from_slice(&before))
+                    .is_none(),
+                "a message from before the suspend"
+            );
+        });
     }
 
     /// The UE's view of the same security state, built through the SHARED layer.
@@ -6940,32 +7038,31 @@ mod tests {
         let bytes = out.data();
         assert_eq!(
             bytes.len(),
-            smc.len() + MAC_I_LEN_GNB,
-            "the command must carry a MAC-I"
+            SRB_HEADER_LEN + smc.len() + MAC_I_LEN_GNB,
+            "the command must carry a PDCP header and a MAC-I"
         );
         assert_eq!(
-            &bytes[..smc.len()],
+            &bytes[SRB_HEADER_LEN..][..smc.len()],
             &smc[..],
             "and must NOT be ciphered: the UE has not confirmed it can decipher \
              anything yet (TS 38.331 §5.3.4.2)"
         );
         assert!(
-            decode_security_mode_command(&bytes[..smc.len()]).is_ok(),
+            decode_security_mode_command(&bytes[SRB_HEADER_LEN..][..smc.len()]).is_ok(),
             "so the command is still decodable as it stands on the wire"
         );
 
         // The MAC-I the UE would compute: integrity only, COUNT 0.
-        let expected = nextgsim_pdcp::srb_security::SrbSecurity::new([0u8; 16], AS_K_INT, 0, 2)
-            .expect("ids")
-            .compute_mac_i(
+        let verified =
+            nextgsim_pdcp::srb_security::SrbSecurity::new([0u8; 16], AS_K_INT, 0, 2).expect("ids");
+        assert_eq!(
+            verified.verify_integrity_only(
                 GNB_SMC_PDCP_COUNT,
                 SRB1_PDCP_BEARER,
                 PDCP_DIRECTION_DOWNLINK,
-                &smc,
-            );
-        assert_eq!(
-            &bytes[smc.len()..],
-            &expected[..],
+                bytes,
+            ),
+            Ok(&smc[..]),
             "the MAC must be the one the UE computes, or activation fails with no \
              other symptom"
         );
@@ -6993,11 +7090,11 @@ mod tests {
         let bytes = protected.data();
         assert_eq!(
             bytes.len(),
-            plaintext.len() + MAC_I_LEN_GNB,
-            "a MAC-I must be appended"
+            SRB_HEADER_LEN + plaintext.len() + MAC_I_LEN_GNB,
+            "a PDCP header and a MAC-I"
         );
         assert_ne!(
-            &bytes[..plaintext.len()],
+            &bytes[SRB_HEADER_LEN..][..plaintext.len()],
             &plaintext[..],
             "and the PDU must be ciphered, not just tagged"
         );
@@ -7080,6 +7177,21 @@ mod tests {
                 "a forged MAC-I must yield None -- the PDU is DISCARDED, not passed \
                  on for a dispatcher to fail on (TS 33.501 §6.5)"
             );
+            assert_eq!(ue_failures(&task), 1, "counted (#924)");
+
+            // It moved nothing: the genuine COUNT 2 is accepted (#924), and so is
+            // COUNT 5 after three lost ones (#925). A replay is discarded and is
+            // no integrity failure.
+            for (count, accepted) in [(2, true), (5, true), (5, false), (3, false), (6, true)] {
+                let pdu = ue_side_security().protect(count, 0, 0, &nas);
+                assert_eq!(
+                    task.unprotect_ul_dcch(7, &OctetString::from_slice(&pdu))
+                        .is_some(),
+                    accepted,
+                    "COUNT {count}"
+                );
+            }
+            assert_eq!(ue_failures(&task), 1);
         });
     }
 
@@ -7210,12 +7322,10 @@ mod tests {
             let sent = task
                 .protect_dl_dcch(7, RrcChannel::DlDcch, OctetString::from_slice(&plain))
                 .expect("sent");
-            let (body, mac) = sent.data().split_at(sent.len() - SRB_MAC_I_LEN);
-            assert_eq!(body, &plain[..], "not ciphered");
             assert_eq!(
-                mac,
-                &ue_side_security().compute_mac_i(0, 0, 1, &plain)[..],
-                "MAC-I at DL COUNT 0"
+                ue_side_security().verify_integrity_only(0, 0, 1, sent.data()),
+                Ok(&plain[..]),
+                "MAC-I at DL COUNT 0, not ciphered"
             );
             // The next one is ciphered again, at DL COUNT 1.
             let next = task

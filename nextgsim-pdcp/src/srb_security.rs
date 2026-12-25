@@ -16,12 +16,17 @@
 //! # The layout
 //!
 //! ```text
-//! transmit:  MAC-I = f(K_RRCint, COUNT, BEARER, DIRECTION, plaintext)
-//!            payload = cipher(K_RRCenc, COUNT, BEARER, DIRECTION,
-//!                             plaintext || MAC-I)
-//! receive:   plaintext || MAC-I = cipher(...)   // NEA is a stream cipher
+//! transmit:  header = R R R R | PDCP SN (12 bit)           // §6.2.2.1
+//!            MAC-I = f(K_RRCint, COUNT, BEARER, DIRECTION, header || plaintext)
+//!            PDU = header || cipher(K_RRCenc, COUNT, BEARER, DIRECTION,
+//!                                   plaintext || MAC-I)
+//! receive:   COUNT from the SN and the next COUNT expected // §5.2.2.1
+//!            plaintext || MAC-I = cipher(...)   // NEA is a stream cipher
 //!            verify MAC-I in constant time, discard on mismatch
 //! ```
+//!
+//! RRC messages before AS security is activated have no PDCP header in this
+//! simulator; the SecurityModeCommand is the first PDU with one, at COUNT 0.
 //!
 //! The MAC is computed over the **plaintext** and the concatenation is ciphered
 //! as one, which is the order TS 38.323 §5.8 gives. Getting it the other way
@@ -36,17 +41,47 @@ use crate::algorithms::{apply_ciphering, compute_mac_i, ct_eq_mac};
 // caller reaches them through this module.
 pub use crate::algorithms::{ALG_ID_MAX, ALG_ID_NULL, MAC_I_LEN};
 
+/// Octets of the PDCP Data PDU header with a 12 bit SN (TS 38.323 §6.2.2.1).
+pub const SRB_HEADER_LEN: usize = 2;
+
+const SN_MODULUS: u32 = 1 << 12;
+const WINDOW_SIZE: u32 = SN_MODULUS / 2;
+
+fn header(count: u32) -> [u8; SRB_HEADER_LEN] {
+    ((count % SN_MODULUS) as u16).to_be_bytes()
+}
+
+/// The COUNT of a PDU with the header `header`, when `next` is the next COUNT
+/// expected: the one nearest to `next` (TS 38.323 §5.2.2.1).
+fn received_count(next: u32, header: [u8; SRB_HEADER_LEN]) -> Option<u32> {
+    let sn = u32::from(u16::from_be_bytes(header)) % SN_MODULUS;
+    let same_hfn = next - next % SN_MODULUS + sn;
+    if same_hfn + WINDOW_SIZE < next {
+        same_hfn.checked_add(SN_MODULUS)
+    } else if same_hfn >= next.checked_add(WINDOW_SIZE)? {
+        // Before the first hyperframe there is none
+        same_hfn.checked_sub(SN_MODULUS)
+    } else {
+        Some(same_hfn)
+    }
+}
+
 /// Errors from SRB PDCP protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SrbSecurityError {
-    /// A protected PDU shorter than the MAC-I it must contain.
-    #[error("SRB PDCP payload is shorter than the MAC-I")]
+    /// A protected PDU shorter than the header and MAC-I it must contain.
+    #[error("SRB PDCP PDU is shorter than its header and MAC-I")]
     PduTooShort,
 
     /// The MAC-I did not match. The plaintext is NOT returned
     /// (TS 33.501 §6.5: a PDU failing integrity is discarded).
     #[error("SRB PDCP integrity check failed")]
     IntegrityCheckFailed,
+
+    /// The COUNT of the PDU is before the next one expected: a repetition or a
+    /// replay (TS 38.323 §5.2.2.1). Not an integrity failure.
+    #[error("SRB PDCP PDU with a COUNT that was received before")]
+    AlreadyReceived,
 
     /// An algorithm identity outside 0..=3.
     #[error("unknown 3GPP algorithm identity {0}; refusing rather than falling back")]
@@ -151,38 +186,100 @@ impl SrbSecurity {
 
     /// Protects an SRB RRC message for transmission.
     ///
-    /// MAC over the plaintext, appended, then the concatenation ciphered.
+    /// Header, then plaintext and MAC-I ciphered as one.
     pub fn protect(&self, count: u32, bearer: u8, direction: u8, plaintext: &[u8]) -> Vec<u8> {
-        let mac = self.compute_mac_i(count, bearer, direction, plaintext);
-        let mut out = Vec::with_capacity(plaintext.len() + MAC_I_LEN);
-        out.extend_from_slice(plaintext);
-        out.extend_from_slice(&mac);
-        self.apply_ciphering(count, bearer, direction, &mut out);
+        let mut out = self.protect_integrity_only(count, bearer, direction, plaintext);
+        self.apply_ciphering(count, bearer, direction, &mut out[SRB_HEADER_LEN..]);
         out
     }
 
-    /// Unprotects a received SRB PDCP payload.
+    /// Protects a message that is sent before ciphering starts: the
+    /// SecurityModeCommand, the SecurityModeComplete and the RRCReestablishment
+    /// (TS 38.331 §5.3.4.2, §5.3.4.3, §5.3.7.5).
+    pub fn protect_integrity_only(
+        &self,
+        count: u32,
+        bearer: u8,
+        direction: u8,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SRB_HEADER_LEN + plaintext.len() + MAC_I_LEN);
+        out.extend_from_slice(&header(count));
+        out.extend_from_slice(plaintext);
+        let mac = self.compute_mac_i(count, bearer, direction, &out);
+        out.extend_from_slice(&mac);
+        out
+    }
+
+    /// Unprotects a received SRB PDU whose COUNT is `next` or later, and returns
+    /// that COUNT with the plaintext. The caller then expects the one after it.
     ///
-    /// Fail-closed: on a MAC mismatch or a too-short payload the plaintext is
+    /// Fail-closed: on a MAC mismatch or a too-short PDU the plaintext is
     /// **never** returned, so a caller cannot accidentally act on an unverified
     /// PDU (TS 33.501 §6.5).
+    pub fn receive(
+        &self,
+        next: u32,
+        bearer: u8,
+        direction: u8,
+        pdu: &[u8],
+    ) -> Result<(u32, Vec<u8>), SrbSecurityError> {
+        let count = self.count_of(next, pdu)?;
+        let mut clear = pdu.to_vec();
+        self.apply_ciphering(count, bearer, direction, &mut clear[SRB_HEADER_LEN..]);
+        let plaintext = self.verify(count, bearer, direction, &clear)?;
+        Ok((count, plaintext.to_vec()))
+    }
+
+    /// [`Self::receive`] for a PDU that must have exactly `count`.
     pub fn unprotect(
         &self,
         count: u32,
         bearer: u8,
         direction: u8,
-        protected: &[u8],
+        pdu: &[u8],
     ) -> Result<Vec<u8>, SrbSecurityError> {
-        if protected.len() < MAC_I_LEN {
+        match self.receive(count, bearer, direction, pdu)? {
+            (received, plaintext) if received == count => Ok(plaintext),
+            _ => Err(SrbSecurityError::IntegrityCheckFailed),
+        }
+    }
+
+    /// The plaintext of a PDU from [`Self::protect_integrity_only`] that must have
+    /// exactly `count`.
+    pub fn verify_integrity_only<'a>(
+        &self,
+        count: u32,
+        bearer: u8,
+        direction: u8,
+        pdu: &'a [u8],
+    ) -> Result<&'a [u8], SrbSecurityError> {
+        if self.count_of(count, pdu)? != count {
+            return Err(SrbSecurityError::IntegrityCheckFailed);
+        }
+        self.verify(count, bearer, direction, pdu)
+    }
+
+    fn count_of(&self, next: u32, pdu: &[u8]) -> Result<u32, SrbSecurityError> {
+        if pdu.len() < SRB_HEADER_LEN + MAC_I_LEN {
             return Err(SrbSecurityError::PduTooShort);
         }
-        let mut buf = protected.to_vec();
-        self.apply_ciphering(count, bearer, direction, &mut buf);
-        let split = buf.len() - MAC_I_LEN;
-        let (data, mac_recv) = buf.split_at(split);
-        let mac_calc = self.compute_mac_i(count, bearer, direction, data);
-        if ct_eq_mac(&mac_calc, mac_recv) {
-            Ok(data.to_vec())
+        received_count(next, [pdu[0], pdu[1]])
+            .filter(|count| *count >= next)
+            .ok_or(SrbSecurityError::AlreadyReceived)
+    }
+
+    /// Checks the MAC-I at the end of the deciphered `pdu`.
+    fn verify<'a>(
+        &self,
+        count: u32,
+        bearer: u8,
+        direction: u8,
+        pdu: &'a [u8],
+    ) -> Result<&'a [u8], SrbSecurityError> {
+        let (signed, mac) = pdu.split_at(pdu.len() - MAC_I_LEN);
+        if ct_eq_mac(&self.compute_mac_i(count, bearer, direction, signed), mac) {
+            Ok(&signed[SRB_HEADER_LEN..])
         } else {
             Err(SrbSecurityError::IntegrityCheckFailed)
         }
@@ -222,7 +319,7 @@ mod tests {
                 let protected = gnb.protect(7, SRB1, DOWNLINK, &msg);
                 assert_eq!(
                     protected.len(),
-                    msg.len() + MAC_I_LEN,
+                    SRB_HEADER_LEN + msg.len() + MAC_I_LEN,
                     "NEA{ciph}/NIA{integ}: the MAC-I must be appended"
                 );
                 let recovered = ue
@@ -258,7 +355,7 @@ mod tests {
             for integ in 1..=ALG_ID_MAX {
                 let s = sec(ciph, integ);
                 let mut protected = s.protect(1, SRB1, DOWNLINK, &msg);
-                protected[0] ^= 0x01;
+                protected[SRB_HEADER_LEN] ^= 0x01;
                 assert_eq!(
                     s.unprotect(1, SRB1, DOWNLINK, &protected),
                     Err(SrbSecurityError::IntegrityCheckFailed),
@@ -296,16 +393,69 @@ mod tests {
         assert!(s.unprotect(5, SRB1, DOWNLINK, &protected).is_ok());
         assert_eq!(
             s.unprotect(6, SRB1, DOWNLINK, &protected),
-            Err(SrbSecurityError::IntegrityCheckFailed),
+            Err(SrbSecurityError::AlreadyReceived),
             "a different COUNT must not verify, or a captured PDU replays forever"
         );
+    }
+
+    /// The SN names the COUNT: PDUs that were lost in between do no harm, a
+    /// repetition is told from a forgery, and the HFN goes on where the SN wraps.
+    #[test]
+    fn the_count_comes_from_the_sn_925() {
+        let s = sec(2, 2);
+        for (count, next) in [
+            (5, 5),
+            (9, 5),
+            (4095, 4090),
+            (4096, 4090),
+            (4099, 4096),
+            (0x0012_3001, 0x0012_2FFF),
+        ] {
+            let pdu = s.protect(count, SRB1, UPLINK, b"rrc");
+            assert_eq!(pdu[..2], ((count % 4096) as u16).to_be_bytes());
+            assert_eq!(
+                s.receive(next, SRB1, UPLINK, &pdu),
+                Ok((count, b"rrc".to_vec())),
+                "COUNT {count} where {next} is expected"
+            );
+            assert_eq!(
+                s.receive(count + 1, SRB1, UPLINK, &pdu),
+                Err(SrbSecurityError::AlreadyReceived)
+            );
+        }
+        // An SN of the hyperframe before the first one
+        let early = s.protect(4000, SRB1, UPLINK, b"rrc");
+        assert_eq!(
+            s.receive(1, SRB1, UPLINK, &early),
+            Err(SrbSecurityError::AlreadyReceived)
+        );
+    }
+
+    /// The MAC-I covers the header (TS 38.323 §5.9).
+    #[test]
+    fn a_changed_header_fails_the_integrity_check_925() {
+        let s = sec(0, 2);
+        for octet in 0..SRB_HEADER_LEN {
+            let mut pdu = s.protect(1, SRB1, UPLINK, b"rrc");
+            pdu[octet] ^= if octet == 0 { 0x10 } else { 0x02 };
+            assert_eq!(
+                s.receive(1, SRB1, UPLINK, &pdu),
+                Err(SrbSecurityError::IntegrityCheckFailed)
+            );
+        }
+        let clear = s.protect_integrity_only(0, SRB1, UPLINK, b"rrc");
+        assert_eq!(
+            s.verify_integrity_only(0, SRB1, UPLINK, &clear),
+            Ok(&b"rrc"[..])
+        );
+        assert!(s.verify_integrity_only(1, SRB1, UPLINK, &clear).is_err());
     }
 
     /// A payload with no room for a MAC-I is refused rather than indexed into.
     #[test]
     fn a_payload_shorter_than_the_mac_is_refused() {
         let s = sec(2, 2);
-        for len in 0..MAC_I_LEN {
+        for len in 0..SRB_HEADER_LEN + MAC_I_LEN {
             assert_eq!(
                 s.unprotect(1, SRB1, DOWNLINK, &vec![0u8; len]),
                 Err(SrbSecurityError::PduTooShort)
@@ -338,12 +488,12 @@ mod tests {
         let s = sec(ALG_ID_NULL, ALG_ID_NULL);
         let protected = s.protect(1, SRB1, DOWNLINK, b"plain");
         assert_eq!(
-            &protected[..5],
+            &protected[SRB_HEADER_LEN..][..5],
             b"plain",
             "NEA0 must leave the plaintext in the clear"
         );
         assert_eq!(
-            &protected[5..],
+            &protected[SRB_HEADER_LEN + 5..],
             &[0u8; MAC_I_LEN],
             "NIA0's MAC is all zeros, so a successful verify proves nothing"
         );
