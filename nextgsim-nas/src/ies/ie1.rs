@@ -274,6 +274,10 @@ pub enum PayloadContainerType {
     UePolicyContainer = 0b0101,
     /// UE parameters update transparent container
     UeParametersUpdateTransparentContainer = 0b0110,
+    /// Location services message container (TS 24.501 §5.4.5.2.2 case g): a
+    /// supplementary services message of TS 24.571 between the UE and the LMF or
+    /// the AMF.
+    LocationServices = 0b0111,
     /// Service-level-AA container. The payload container contents are coded the
     /// same way as a Service-level-AA container's contents (TS 24.501
     /// §9.11.2.10) — see [`crate::ies::service_level_aa`] — and this is the

@@ -73,6 +73,7 @@ and the crate that backs it:
 | `app/` | `nextgsim-common` | App task, CLI command parsing/handling (`parse_ue_cli_command`, `cli_handler.rs`), status/`info` reporting (`status.rs`), config loading (`config_loader.rs`) |
 | `nas/mm/` | `nextgsim-nas`, `nextgsim-crypto` | 5GMM: `MmOrchestrator`, MM state machine, SUCI build, authentication, NAS security, deregistration/service-request/config-update/emergency/MINT procedures |
 | `nas/sm/` | `nextgsim-nas` | 5GSM: `SmOrchestrator`, PDU-session establishment/modification/release, PSI/PTI allocation, T3580/T3581/T3582, UL/DL NAS Transport wrapping |
+| `nas/lcs/` | `nextgsim-nas` | Periodic, area and motion events of a deferred location request (TS 23.273 §6.3.1): answers the LMF's LCS Periodic-Triggered Invoke, watches the camped cell and the simulated position, and sends the event reports |
 | `rrc/` | `nextgsim-rrc`, `nextgsim-crypto`, `nextgsim-pdcp` | The `RrcTask`: RRC state machine, cell selection (TS 38.304), measurement, handover and conditional handover, RedCap, re-establishment, RRC_INACTIVE and resume, AS security (`security.rs`), UAV RRC types |
 | `rls/` | `nextgsim-rls`, `nextgsim-rlc` | Radio Link Simulation transport: cell search over UDP, RRC + user-plane PDU transport, per-DRB RLC segmentation/reassembly (the entity each DRB's received `rlc-Config` names) |
 | `tun/` | `nextgsim-common`, `tun-rs` | TUN device lifecycle and IP-packet I/O for the user plane (`TunTask`, `TunInterface`, `packet.rs`) |

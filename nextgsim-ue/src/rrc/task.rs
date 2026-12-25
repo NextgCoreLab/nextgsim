@@ -525,6 +525,8 @@ pub struct RrcTask {
     /// means nothing has been reported yet, which is distinct from "the same as last
     /// time" -- the first measurement after a cell change must always go out.
     reported_serving_measurement: Option<(u16, i32)>,
+    /// The serving cell last reported to NAS (nextgsim#974).
+    reported_serving_cell: Option<crate::nas::lcs::ServingCell>,
     /// Pending NAS PDU for initial message
     initial_nas_pdu: Option<OctetString>,
     /// RRC establishment cause
@@ -939,6 +941,7 @@ impl RrcTask {
             pdu_id_counter: 0,
             serving_cell_id: None,
             reported_serving_measurement: None,
+            reported_serving_cell: None,
             initial_nas_pdu: None,
             establishment_cause: 3, // mo-Data
             last_cell_selection: None,
@@ -1453,6 +1456,7 @@ impl RrcTask {
                 self.evaluate_radio_link_quality();
             }
         }
+        self.report_serving_cell().await;
         // The UE NWDAF reporter's production producer (#459): one serving-cell
         // measurement per cycle, in every state, once a cell is selected.
         #[cfg(feature = "nextgsim-nwdaf")]
@@ -2320,6 +2324,32 @@ impl RrcTask {
                 .set_eutra_cell_offset(cell, neighbour.cell_individual_offset_db);
             self.measurement_manager
                 .set_eutra_frequency_offset(neighbour.earfcn, neighbour.frequency_offset_db);
+        }
+    }
+
+    /// Tell NAS which cell the UE is on when that has changed (nextgsim#974), in every
+    /// RRC state: an area event can happen in RRC_IDLE. A cell counts once its SIB1 is
+    /// read, because the cell identity comes from there.
+    async fn report_serving_cell(&mut self) {
+        let cell = self
+            .serving_cell_id
+            .and_then(|id| self.cell_selector.get_cell(id))
+            .filter(|cell| cell.sib1.has_sib1)
+            .map(|cell| crate::nas::lcs::ServingCell {
+                tai: self.get_current_tai().encode(),
+                nci: cell.sib1.nci as u64,
+            });
+        if self.reported_serving_cell == cell {
+            return;
+        }
+        self.reported_serving_cell = cell;
+        if let Err(e) = self
+            .task_base
+            .nas_tx
+            .send(NasMessage::ServingCell { cell })
+            .await
+        {
+            error!("Failed to report the serving cell to NAS: {e}");
         }
     }
 
@@ -10676,6 +10706,40 @@ mod tests {
                 serving, expected,
                 "the reported serving PLMN must be the one the cell broadcast"
             );
+        });
+    }
+
+    /// nextgsim#974: NAS learns the cell the UE is on, in RRC_IDLE too, once per change,
+    /// and that it has none.
+    #[test]
+    fn nas_learns_the_serving_cell_when_it_changes() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        let mut reported = || {
+            let mut cells = Vec::new();
+            while let Ok(msg) = nas_rx.try_recv() {
+                if let TaskMessage::Message(NasMessage::ServingCell { cell }) = msg {
+                    cells.push(cell);
+                }
+            }
+            cells
+        };
+
+        run_async(async {
+            task.report_serving_cell().await;
+            assert!(reported().is_empty(), "no cell yet");
+            task.handle_signal_changed(1, -60).await;
+            task.perform_cycle().await;
+            task.perform_cycle().await;
+            let expected = crate::nas::lcs::ServingCell {
+                tai: task.get_current_tai().encode(),
+                nci: task.cell_selector.get_cell(1).expect("cell 1").sib1.nci as u64,
+            };
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
+            assert_eq!(reported(), [Some(expected)], "once");
+            task.serving_cell_id = None;
+            task.report_serving_cell().await;
+            assert_eq!(reported(), [None]);
         });
     }
 
