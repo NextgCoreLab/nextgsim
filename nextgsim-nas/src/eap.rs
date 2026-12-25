@@ -771,6 +771,32 @@ pub fn decode_eap<B: Buf>(buf: &mut B) -> Result<Eap, EapError> {
     }
 }
 
+/// What the AT_MAC of an EAP-AKA' message as received is calculated over, and its
+/// value (RFC 4187 §10.15): the EAP packet with the value of AT_MAC set to zero.
+/// Taken from the received bytes, so that attributes this decoder does not keep
+/// count too. `None` when the packet is cut short or has no 16 octet AT_MAC.
+pub fn eap_aka_mac_input(packet: &[u8]) -> Option<(Vec<u8>, [u8; 16])> {
+    /// EAP header, type, subtype and the reserved octets
+    const ATTRIBUTES: usize = 8;
+    let length = usize::from(u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]));
+    let mut input = packet.get(..length)?.to_vec();
+    let mut at = ATTRIBUTES;
+    while let (Some(&kind), Some(&units)) = (input.get(at), input.get(at + 1)) {
+        let end = at + usize::from(units) * 4;
+        if units == 0 || end > input.len() {
+            return None;
+        }
+        if kind == u8::from(EapAttributeType::AtMac) {
+            let value = &mut input[at + 4..end];
+            let mac = <[u8; 16]>::try_from(&*value).ok()?;
+            value.fill(0);
+            return Some((input, mac));
+        }
+        at = end;
+    }
+    None
+}
+
 /// Decode an EAP-AKA' message
 fn decode_eap_aka_prime<B: Buf>(
     buf: &mut B,
@@ -832,6 +858,11 @@ fn decode_eap_aka_prime<B: Buf>(
         buf.copy_to_slice(&mut value);
         read_bytes += value_length;
 
+        // AT_KDF may be repeated, the network's preferred function first (RFC
+        // 5448 §3.2): the first one is the one the message is keyed with.
+        if attr_type == EapAttributeType::AtKdf && aka_prime.attributes.get_kdf().is_some() {
+            continue;
+        }
         aka_prime.attributes.put_raw_attribute(attr_type, value);
     }
 
