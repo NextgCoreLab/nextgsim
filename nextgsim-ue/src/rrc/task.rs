@@ -46,6 +46,7 @@ fn downlink_rrc_level(channel: RrcChannel) -> tracing::Level {
     }
 }
 
+use crate::rrc::access_control::AccessControl;
 use crate::rrc::cell_selection::{
     plmn_from_bcd, CellCategory, CellChangeEvent, CellSelector, MibInfo, Plmn as CellPlmn, Sib1Info,
 };
@@ -74,8 +75,8 @@ use crate::tasks::NwdafReporterMessage;
 #[cfg(feature = "nextgsim-she")]
 use crate::tasks::SheClientMessage;
 use crate::tasks::{
-    AccessCategory, AppMessage, NasMessage, RegisteredIdentity, RlfCause, RlsMessage, RrcMessage,
-    Task, TaskMessage, UeStatusUpdate, UeTaskBase,
+    AccessCategories, AccessCategory, AccessIdentities, AppMessage, NasMessage, RegisteredIdentity,
+    RlfCause, RlsMessage, RrcMessage, Task, TaskMessage, UeStatusUpdate, UeTaskBase,
 };
 #[cfg(feature = "nextgsim-isac")]
 use crate::tasks::{IsacMeasurementType, IsacSensorMessage};
@@ -312,29 +313,6 @@ fn broadcast_plmn(identity: &SibPlmnIdentity) -> Option<CellPlmn> {
     Some(CellPlmn::new(mcc, mnc, identity.mnc.len() == 3))
 }
 
-/// UAC barring configuration per 3GPP TS 38.331
-/// Represents the uac-BarringInfoSetList from SIB1
-#[derive(Debug, Clone)]
-pub struct UacBarringConfig {
-    /// Barring factor (0..95 in steps of 5, percent probability of being barred)
-    /// 0 means no barring, 95 means 95% of attempts are barred
-    pub barring_factor_percent: u8,
-    /// Barring time in seconds (range: 5, 10, 20, 30, 60, 120, 240, 512)
-    pub barring_time_secs: u16,
-    /// Bitmask of access categories subject to barring (bit 0 = category 0, etc.)
-    pub barring_for_access_category: u32,
-}
-
-impl Default for UacBarringConfig {
-    fn default() -> Self {
-        Self {
-            barring_factor_percent: 0,
-            barring_time_secs: 5,
-            barring_for_access_category: 0,
-        }
-    }
-}
-
 /// RRC cycle interval in milliseconds. Measurement events are evaluated once
 /// per cycle (`perform_cycle`), so this is also the UE's A3 evaluation cadence;
 /// public so the gNB's D441D A3 replica can be pinned to it (nextgsim#467).
@@ -535,8 +513,14 @@ pub struct RrcTask {
     last_cell_selection: Option<Instant>,
     /// NTN timing advance state (if operating via satellite)
     ntn_timing: Option<UeNtnTiming>,
-    /// UAC barring configuration from SIB1
-    uac_barring: UacBarringConfig,
+    /// Unified access control: the barring in SIB1 of each cell, and T390 (TS
+    /// 38.331 §5.3.14)
+    access_control: AccessControl,
+    /// The access identities that the NAS determined (TS 24.501 §4.5.2)
+    access_identities: AccessIdentities,
+    /// The access category of the last attempt the NAS made, which an RRCReject
+    /// answers
+    nas_access_attempt: AccessCategory,
     /// RRC re-establishment procedure state
     reestablishment_proc: ReestablishmentProcedure,
     /// A re-establishment's selected cell whose SIB1 has not been read yet
@@ -669,14 +653,13 @@ pub struct RrcTask {
     /// (§5.3.14.2), so a resume the upper layers ask for is refused; its expiry
     /// alleviates the barring (§5.3.14.4, nextgsim#738).
     t302_deadline: Option<tokio::time::Instant>,
-    /// Whether the upper layers were told access is barred while T302 runs, so
-    /// its expiry tells them it is alleviated (§5.3.14.4).
-    t302_barring_informed: bool,
-    /// Whether the upper layers were told that the resume they asked for is
-    /// barred (§5.3.15.2). At the alleviation they ask for it again, and a
-    /// pending RNA update leaves the resumption to them (§5.3.13.8,
-    /// nextgsim#745).
-    nas_resume_barred: bool,
+    /// The access categories the upper layers were told are barred, so that they
+    /// are told when that is alleviated (§5.3.14.4).
+    barring_informed: AccessCategories,
+    /// The access categories of the resumes that the upper layers were told are
+    /// barred (§5.3.15.2). At the alleviation they ask again, and a pending RNA
+    /// update leaves the resumption to them (§5.3.13.8, nextgsim#745).
+    nas_resume_barred: AccessCategories,
     /// `pendingRNA-Update` (TS 38.331 §5.3.13.2, §5.3.15.2): an RNA update that
     /// was barred or rejected is owed, and is performed when the barring is
     /// alleviated (§5.3.13.8). Cleared when a resume is initiated (§5.3.13.2)
@@ -946,7 +929,9 @@ impl RrcTask {
             establishment_cause: 3, // mo-Data
             last_cell_selection: None,
             ntn_timing: None,
-            uac_barring: UacBarringConfig::default(),
+            access_control: AccessControl::default(),
+            access_identities: AccessIdentities::default(),
+            nas_access_attempt: AccessCategory::MO_SIGNALLING,
             reestablishment_proc: ReestablishmentProcedure::new(),
             reestablishment_awaiting_sib1: None,
             pinned_sfn: None,
@@ -972,8 +957,8 @@ impl RrcTask {
             rrc_setup_transaction_id: None,
             t300_deadline: None,
             t302_deadline: None,
-            t302_barring_informed: false,
-            nas_resume_barred: false,
+            barring_informed: AccessCategories::NONE,
+            nas_resume_barred: AccessCategories::NONE,
             pending_rna_update: false,
             t300_duration_ms: T300_DEFAULT_MS,
             fallback_nas_deadline: None,
@@ -3102,6 +3087,10 @@ impl RrcTask {
             }
         }
 
+        // This UE uses the first PLMN of SIB1 as that of the cell, so its
+        // `plmn-IdentityIndex` is 1.
+        self.access_control
+            .set_cell_barring(cell_id, sib1.uac_barring.clone(), Some(1));
         self.cells_with_broadcast_si.insert(cell_id);
         self.cells_with_broadcast_sib1.insert(cell_id);
         self.cells_waiting_for_sib1.remove(&cell_id);
@@ -4140,6 +4129,7 @@ impl RrcTask {
             // T302, so nothing bars the next attempt.
             None => warn!("RRCReject without waitTime: T302 not started"),
         }
+        let barred = AccessCategories::BARRED_BY_T302;
 
         if self.state_machine.state() == RrcState::Inactive && self.resume_proc.is_in_progress() {
             let cause = self.resume_proc.on_reject_received();
@@ -4164,10 +4154,11 @@ impl RrcTask {
                 );
                 return;
             }
-            self.report_resume_failure_barred().await;
+            self.report_resume_failure_barred(barred, self.nas_access_attempt)
+                .await;
             if self.t302_deadline.is_none() {
                 // No T302 runs, so the barring is alleviated at once (§5.3.14.4).
-                self.alleviate_barring().await;
+                self.end_t302().await;
             }
             return;
         }
@@ -4176,10 +4167,11 @@ impl RrcTask {
         // tells them that access barring is applicable for all access
         // categories except '0' and '2', and that the setup failed. The NAS
         // takes one from the other by the access category of its attempt.
-        self.report_access_barred().await;
+        self.report_access_barred(barred, self.nas_access_attempt)
+            .await;
         if self.t302_deadline.is_none() {
             // No T302 runs, so the barring is alleviated at once (§5.3.14.4).
-            self.alleviate_barring().await;
+            self.end_t302().await;
         }
     }
 
@@ -4327,9 +4319,15 @@ impl RrcTask {
             // when its attempt has ended (#874).
             if let Some(wait_time) = release.and_then(|release| release.wait_time) {
                 self.start_t302(wait_time);
-                self.report_access_barred().await;
+                self.report_access_barred(
+                    AccessCategories::BARRED_BY_T302,
+                    self.nas_access_attempt,
+                )
+                .await;
             }
         }
+        // §5.3.8.3: the release stops T390, also when it suspends the UE again.
+        self.stop_t390().await;
     }
 
     /// Enter RRC_INACTIVE from an `RRCRelease` carrying a `suspendConfig`
@@ -4457,18 +4455,27 @@ impl RrcTask {
         // carry the same cause on the wire, and the log line is the only place the two
         // can be told apart.
         debug!("RNAU cause is rna-Update for both triggers; this one was {trigger}");
-        // §5.3.13.2: an RNA update selects access category '8' for the unified
-        // access control check. Barred, it sets pendingRNA-Update and the
-        // procedure ends, until the barring is alleviated (§5.3.13.8,
-        // nextgsim#745). How RRC knows of an ongoing emergency service, for
-        // which it would select '2', is left to the implementation (NOTE 1);
-        // this RRC does not, so it always selects '8'. An RNA crossing fires
-        // on every cycle while the UE is outside its area, so only the first
-        // barred one is logged.
-        if self.t302_bars(AccessCategory::MO_SIGNALLING_RRC) {
+        self.start_rna_update().await;
+    }
+
+    /// Resumes the connection for an RNA update (TS 38.331 §5.3.13.2), if the
+    /// access is not barred.
+    ///
+    /// An RNA update selects access category '8' for the unified access control
+    /// check. Barred, it sets pendingRNA-Update and the procedure ends, until the
+    /// barring is alleviated (§5.3.13.8, nextgsim#745). How RRC knows of an
+    /// ongoing emergency service, for which it would select '2', is left to the
+    /// implementation (NOTE 1); this RRC does not, so it always selects '8'. An
+    /// RNA crossing fires on every cycle while the UE is outside its area, so
+    /// only the first barred one is logged.
+    async fn start_rna_update(&mut self) {
+        if self
+            .check_access(AccessCategory::MO_SIGNALLING_RRC)
+            .is_some()
+        {
             if !self.pending_rna_update {
                 info!(
-                    "RNA update barred ({}): T302 is running; pendingRNA-Update set",
+                    "RNA update barred ({}): pendingRNA-Update set",
                     AccessCategory::MO_SIGNALLING_RRC
                 );
             }
@@ -5941,10 +5948,10 @@ impl RrcTask {
 
     /// [`Self::handle_uplink_nas_delivery`] with the access category the NAS
     /// determined for the access attempt (TS 24.501 §4.5.4, nextgsim#743). From
-    /// RRC_IDLE or RRC_INACTIVE the message makes an access attempt, which T302
-    /// bars unless its access category is '0' or '2' (TS 38.331 §5.3.14.2); a
-    /// barred attempt is reported to the NAS and its message is not sent. With
-    /// no category given, the attempt counts as mobile originated signalling.
+    /// RRC_IDLE or RRC_INACTIVE the message makes an access attempt, which takes
+    /// the access barring check (TS 38.331 §5.3.14.2); a barred attempt is
+    /// reported to the NAS and its message is not sent. With no category given,
+    /// the attempt counts as mobile originated signalling.
     pub async fn deliver_uplink_nas(
         &mut self,
         pdu_id: u32,
@@ -5963,11 +5970,12 @@ impl RrcTask {
         }
         // If not connected, this is initial NAS - start connection establishment
         if self.state_machine.state() == RrcState::Idle {
-            if self.t302_bars(category) {
+            self.nas_access_attempt = category;
+            if let Some(barred) = self.check_access(category) {
                 // §5.3.3.2: the unified access control check (§5.3.14) bars the
-                // attempt while T302 runs, and the procedure ends (#744).
-                info!("RRC setup for an uplink NAS message barred ({category}): T302 is running");
-                self.report_access_barred().await;
+                // attempt, and the procedure ends (#744).
+                info!("RRC setup for an uplink NAS message barred ({category})");
+                self.report_access_barred(barred, category).await;
                 return;
             }
             self.initial_nas_pdu = Some(pdu.clone());
@@ -5978,13 +5986,13 @@ impl RrcTask {
             // the point of RRC_INACTIVE. The NAS PDU is kept so it can ride the
             // `RRCResumeComplete` once the resume lands -- dropping it would lose the
             // very message that caused the resume.
-            if self.t302_bars(category) {
-                // §5.3.13.2: the unified access control check bars the attempt
-                // while T302 runs, and the procedure ends (nextgsim#738); an
-                // emergency attempt, access category '2', goes (#743). The NAS
-                // message is not sent; the NAS's procedure fails with it.
-                info!("Resume for an uplink NAS message barred ({category}): T302 is running");
-                self.report_resume_failure_barred().await;
+            self.nas_access_attempt = category;
+            if let Some(barred) = self.check_access(category) {
+                // §5.3.13.2: the unified access control check bars the attempt,
+                // and the procedure ends (nextgsim#738). The NAS message is not
+                // sent; the NAS's procedure fails with it.
+                info!("Resume for an uplink NAS message barred ({category})");
+                self.report_resume_failure_barred(barred, category).await;
                 return;
             }
             self.initial_nas_pdu = Some(pdu);
@@ -6032,11 +6040,14 @@ impl RrcTask {
     /// the NAS is told here as well.
     pub async fn handle_resume_request_from_nas(&mut self) {
         match self.state_machine.state() {
-            RrcState::Inactive if self.t302_bars(AccessCategory::MO_DATA) => {
-                info!("Resume for uplink user data barred: T302 is running (TS 38.331 §5.3.14.2)");
-                self.report_resume_failure_barred().await;
-            }
             RrcState::Inactive => {
+                self.nas_access_attempt = AccessCategory::MO_DATA;
+                if let Some(barred) = self.check_access(AccessCategory::MO_DATA) {
+                    info!("Resume for uplink user data barred (TS 38.331 §5.3.14.2)");
+                    self.report_resume_failure_barred(barred, AccessCategory::MO_DATA)
+                        .await;
+                    return;
+                }
                 info!("NAS asks to resume the RRC connection for uplink user data (TS 24.501 §5.3.1.4)");
                 self.initiate_resume(ResumeCause::MoData).await;
                 if self.state_machine.state() == RrcState::Idle {
@@ -6217,58 +6228,123 @@ impl RrcTask {
             .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
     }
 
-    /// Whether T302 bars an access attempt of `category`: it runs, and the
-    /// category is neither '0' nor '2' (TS 38.331 §5.3.14.2, nextgsim#743).
-    fn t302_bars(&self, category: AccessCategory) -> bool {
-        category.barred_by_t302() && self.access_barred_by_t302()
+    /// The unified access control check of an access attempt (TS 38.331
+    /// §5.3.14.2): `None` when it is allowed, else the access categories for
+    /// which the upper layers are told that access is barred.
+    fn check_access(&mut self, category: AccessCategory) -> Option<AccessCategories> {
+        let t302_running = self.access_barred_by_t302();
+        self.access_control.check(
+            category,
+            self.access_identities,
+            self.serving_cell_id,
+            self.state_machine.state(),
+            t302_running,
+            rand::random::<f64>,
+        )
     }
 
     /// Tells the NAS that its access attempt from RRC_IDLE is barred, access
-    /// barring being applicable for all access categories except '0' and '2'
-    /// (TS 38.331 §5.3.14.2, §5.3.15.2, nextgsim#744).
-    async fn report_access_barred(&mut self) {
-        self.t302_barring_informed = true;
-        if let Err(e) = self.task_base.nas_tx.send(NasMessage::AccessBarred).await {
+    /// barring being applicable for the categories in `barred` (TS 38.331
+    /// §5.3.14.2, §5.3.15.2, nextgsim#744).
+    async fn report_access_barred(&mut self, barred: AccessCategories, attempt: AccessCategory) {
+        self.barring_informed = self.barring_informed.union(barred);
+        if let Err(e) = self
+            .task_base
+            .nas_tx
+            .send(NasMessage::AccessBarred { barred, attempt })
+            .await
+        {
             error!("Failed to notify NAS of the access barring: {e}");
         }
     }
 
     /// Tells the NAS that the resume it asked for failed with access barring
-    /// applicable for all access categories except '0' and '2' (TS 38.331
+    /// applicable for the categories in `barred` (TS 38.331 §5.3.14.2,
     /// §5.3.15.2), so it stays in 5GMM-CONNECTED mode with RRC inactive
     /// indication (TS 24.501 §5.3.1.4 a), nextgsim#738).
-    async fn report_resume_failure_barred(&mut self) {
-        self.t302_barring_informed = true;
-        self.nas_resume_barred = true;
+    async fn report_resume_failure_barred(
+        &mut self,
+        barred: AccessCategories,
+        attempt: AccessCategory,
+    ) {
+        self.barring_informed = self.barring_informed.union(barred);
+        self.nas_resume_barred = self
+            .nas_resume_barred
+            .union(AccessCategories::only(attempt));
         if let Err(e) = self
             .task_base
             .nas_tx
-            .send(NasMessage::RrcResumeFailure {
-                access_barred: true,
-            })
+            .send(NasMessage::RrcResumeFailure { barred, attempt })
             .await
         {
             error!("Failed to notify NAS of the failed resume: {e}");
         }
     }
 
-    /// T302 expired or stopped: the barring is alleviated, and the NAS is told
-    /// if it was told of the barring (TS 38.331 §5.3.14.4).
-    async fn alleviate_barring(&mut self) {
+    /// T302 expired or stopped: the barring is alleviated for each access
+    /// category whose T390 does not run (TS 38.331 §5.3.14.4).
+    async fn end_t302(&mut self) {
         self.t302_deadline = None;
-        let nas_resumes = std::mem::take(&mut self.nas_resume_barred);
-        if std::mem::take(&mut self.t302_barring_informed) {
-            info!("Access barring alleviated (TS 38.331 §5.3.14.4)");
+        let alleviated = AccessCategories::ALL.minus(self.access_control.t390_running());
+        self.alleviate_barring(alleviated).await;
+    }
+
+    /// T390 expired or stopped for `categories` (TS 38.331 §5.3.14.4): while
+    /// T302 runs, it still bars them, except category '2'.
+    async fn end_t390(&mut self, categories: AccessCategories) {
+        let alleviated = if self.access_barred_by_t302() {
+            categories.minus(AccessCategories::BARRED_BY_T302)
+        } else {
+            categories
+        };
+        self.alleviate_barring(alleviated).await;
+    }
+
+    /// Stops T390 for all access categories.
+    async fn stop_t390(&mut self) {
+        let stopped = self.access_control.stop_t390();
+        self.end_t390(stopped).await;
+    }
+
+    /// Stops T390 when the UE has left the cell or the RRC state it was barred
+    /// in. Runs after the event was handled, so the NAS knows of it when it is
+    /// told that the barring is alleviated.
+    async fn stop_t390_after_a_move(&mut self) {
+        if self
+            .access_control
+            .has_moved(self.serving_cell_id, self.state_machine.state())
+        {
+            info!("T390 stopped: the UE left the cell or the state in which it was barred");
+            self.stop_t390().await;
+        }
+    }
+
+    /// The barring of `categories` is alleviated: the NAS is told of those that
+    /// it was told are barred, and a pending RNA update goes (TS 38.331
+    /// §5.3.14.4).
+    async fn alleviate_barring(&mut self, categories: AccessCategories) {
+        let nas_resumes = self.nas_resume_barred.intersects(categories);
+        self.nas_resume_barred = self.nas_resume_barred.minus(categories);
+        let informed = self.barring_informed.intersection(categories);
+        self.barring_informed = self.barring_informed.minus(categories);
+        if !informed.is_empty() {
+            info!("Access barring alleviated for {informed} (TS 38.331 §5.3.14.4)");
             if let Err(e) = self
                 .task_base
                 .nas_tx
-                .send(NasMessage::AccessBarringAlleviated)
+                .send(NasMessage::AccessBarringAlleviated {
+                    categories: informed,
+                })
                 .await
             {
                 error!("Failed to notify NAS of barring alleviation: {e}");
             }
         }
-        self.perform_pending_rna_update(nas_resumes).await;
+        if categories.contains(AccessCategory::MO_SIGNALLING_RRC)
+            || categories.contains(AccessCategory::EMERGENCY)
+        {
+            self.perform_pending_rna_update(nas_resumes).await;
+        }
     }
 
     /// TS 38.331 §5.3.13.8 (nextgsim#745): when the barring of access category
@@ -6292,13 +6368,20 @@ impl RrcTask {
             return;
         }
         info!("Barring alleviated: performing the pending RNA update (TS 38.331 §5.3.13.8)");
-        self.initiate_resume(ResumeCause::RnaUpdate).await;
+        self.start_rna_update().await;
     }
 
     /// Handles T302 expiry (TS 38.331 §5.3.14.4).
     async fn on_t302_expiry(&mut self) {
         debug!("T302 expired");
-        self.alleviate_barring().await;
+        self.end_t302().await;
+    }
+
+    /// Handles T390 expiry (TS 38.331 §5.3.14.4).
+    async fn on_t390_expiry(&mut self) {
+        let expired = self.access_control.take_expired();
+        debug!("T390 expired for {expired}");
+        self.end_t390(expired).await;
     }
 
     /// Handles T300 expiry (TS 38.331 §5.3.3.2): the RRC connection
@@ -6312,6 +6395,8 @@ impl RrcTask {
         self.t300_deadline = None;
         self.initial_nas_pdu = None;
         self.handle_establishment_failure().await;
+        // §5.3.3.7, §5.3.11: the UE goes to RRC_IDLE, which stops T390.
+        self.stop_t390().await;
     }
 
     /// Check the guard timers armed inside the resume and re-establishment
@@ -6636,52 +6721,6 @@ impl RrcTask {
         }
     }
 
-    /// Perform Unified Access Control check per 3GPP TS 38.331 Section 5.3.14
-    ///
-    /// Returns true if access is allowed, false if barred.
-    fn perform_uac_check(&self, access_category: i32, access_identities: u32) -> bool {
-        // Access categories 0 (MT access) and 2 (emergency) are never barred
-        if access_category == 0 || access_category == 2 {
-            return true;
-        }
-
-        // Check if access identities indicate high-priority (bit 0 = priority access)
-        // Access identity 0 is always allowed per TS 38.331
-        if access_identities & 0x01 != 0 {
-            return true;
-        }
-
-        // Check if this access category is subject to barring
-        if access_category >= 0 && (access_category as u32) < 32 {
-            let category_mask = 1u32 << (access_category as u32);
-            if self.uac_barring.barring_for_access_category & category_mask == 0 {
-                // This category is not subject to barring
-                return true;
-            }
-        }
-
-        // Apply barring factor check
-        if self.uac_barring.barring_factor_percent == 0 {
-            return true; // No barring configured
-        }
-
-        // Generate random number 0..99 and compare against barring factor
-        let random: u8 = rand::random::<u8>() % 100;
-        let allowed = random >= self.uac_barring.barring_factor_percent;
-
-        if !allowed {
-            info!(
-                "UAC barred: category={}, identities={:#x}, factor={}%, barring_time={}s",
-                access_category,
-                access_identities,
-                self.uac_barring.barring_factor_percent,
-                self.uac_barring.barring_time_secs
-            );
-        }
-
-        allowed
-    }
-
     /// Handle local release connection request from NAS
     async fn handle_local_release_connection(&mut self, treat_barred: bool) {
         info!("Local release connection requested (cell treated as barred: {treat_barred})");
@@ -6713,6 +6752,7 @@ impl RrcTask {
         // The cell ids are reassigned with the STI, so what was read from a cell
         // under an old id says nothing about the cell under that id now.
         self.cells_with_broadcast_sib1.clear();
+        self.access_control.forget_cells();
         self.cells_waiting_for_sib1.clear();
         // So does what each cell last broadcast: a cell rediscovered under a
         // reused id is logged as new (#602).
@@ -7215,15 +7255,8 @@ impl Task for RrcTask {
                                 // than sending it itself.
                                 self.handle_relayed_uplink(remote_l2_id, pdu).await;
                             }
-                            RrcMessage::PerformUac { access_category, access_identities } => {
-                                let allowed = self.perform_uac_check(access_category, access_identities);
-                                debug!("UAC check: category={}, identities={}, allowed={}", access_category, access_identities, allowed);
-                                if !allowed {
-                                    // Notify NAS that access is barred
-                                    if let Err(e) = self.task_base.nas_tx.send(NasMessage::RrcEstablishmentFailure).await {
-                                        error!("Failed to notify NAS of UAC barring: {}", e);
-                                    }
-                                }
+                            RrcMessage::AccessIdentities { identities } => {
+                                self.access_identities = identities;
                             }
                             RrcMessage::PagingIdentity { s_tmsi } => {
                                 self.set_paging_identity(s_tmsi);
@@ -7282,10 +7315,14 @@ impl Task for RrcTask {
                 _ = wait_deadline(self.t302_deadline) => {
                     self.on_t302_expiry().await;
                 }
+                _ = wait_deadline(self.access_control.next_expiry()) => {
+                    self.on_t390_expiry().await;
+                }
                 _ = guard_timer_poll.tick() => {
                     self.check_guard_timers().await;
                 }
             }
+            self.stop_t390_after_a_move().await;
         }
 
         info!(
@@ -8482,14 +8519,15 @@ mod tests {
         let mut out = Vec::new();
         while let Ok(msg) = nas_rx.try_recv() {
             out.push(match msg {
-                TaskMessage::Message(NasMessage::RrcResumeFailure {
-                    access_barred: true,
-                }) => "resume failed, barred",
-                TaskMessage::Message(NasMessage::RrcResumeFailure {
-                    access_barred: false,
-                }) => "resume failed",
-                TaskMessage::Message(NasMessage::AccessBarringAlleviated) => "alleviated",
-                TaskMessage::Message(NasMessage::AccessBarred) => "barred",
+                TaskMessage::Message(NasMessage::RrcResumeFailure { barred, .. }) => {
+                    if barred.is_empty() {
+                        "resume failed"
+                    } else {
+                        "resume failed, barred"
+                    }
+                }
+                TaskMessage::Message(NasMessage::AccessBarringAlleviated { .. }) => "alleviated",
+                TaskMessage::Message(NasMessage::AccessBarred { .. }) => "barred",
                 TaskMessage::Message(NasMessage::RrcEstablishmentFailure) => "establishment failed",
                 _ => "other",
             });
@@ -9057,6 +9095,253 @@ mod tests {
                 .await;
             let (channel, _) = next_uplink_rrc(&mut rls_rx);
             assert_eq!(channel, RrcChannel::UlCcch, "alleviated: the setup goes");
+        });
+    }
+
+    /// Gives the UE a SIB1 of cell `cell_id` in which nobody of access category 3
+    /// and 7 to 8 passes, except access identity 1.
+    fn bar_by_sib1(task: &mut RrcTask, cell_id: i32) {
+        use nextgsim_rrc::procedures::access_barring::{
+            UacBarringInfo, UacBarringInfoSet, UacCategoryBarring,
+        };
+        let sib1 = sib1_with_barring(
+            broadcast_guard_timers(),
+            0x10,
+            Some(UacBarringInfo {
+                info_sets: vec![UacBarringInfoSet {
+                    factor_percent: 0,
+                    time_s: 512,
+                    checked_identities: vec![2, 11, 12, 13, 14, 15],
+                }],
+                common: [3, 7, 8]
+                    .map(|access_category| UacCategoryBarring {
+                        access_category,
+                        info_set_index: 1,
+                    })
+                    .to_vec(),
+                per_plmn: vec![],
+            }),
+        );
+        let message = decode_rrc(&sib1).expect("a BCCH-DL-SCH message");
+        task.handle_broadcast_sib1_message(cell_id, &message);
+    }
+
+    /// What RRC told the NAS of access barring: the categories, and whether they
+    /// are barred or alleviated.
+    fn barring_messages(
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> Vec<(&'static str, AccessCategories)> {
+        let mut out = Vec::new();
+        while let Ok(msg) = nas_rx.try_recv() {
+            match msg {
+                TaskMessage::Message(NasMessage::AccessBarred { barred, .. }) => {
+                    out.push(("barred", barred));
+                }
+                TaskMessage::Message(NasMessage::RrcResumeFailure { barred, .. }) => {
+                    out.push(("resume barred", barred));
+                }
+                TaskMessage::Message(NasMessage::AccessBarringAlleviated { categories }) => {
+                    out.push(("alleviated", categories));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// **#936**, TS 38.331 §5.3.14.2, §5.3.14.5: SIB1 bars access categories 3
+    /// and 7. Their setups do not go, the NAS is told of the one category, and
+    /// T390 runs for each. Categories 0 and 2 set up. At the end of T390 the NAS
+    /// is told, and with a SIB1 that no longer bars, the setup goes.
+    #[test]
+    fn the_barring_in_sib1_bars_a_setup_until_t390_expires_936() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_in_rrc_idle_744(&mut task, &mut nas_rx).await;
+            bar_by_sib1(&mut task, 1);
+            while rls_rx.try_recv().is_ok() {}
+            let nas = OctetString::from_slice(&[0x7E, 0x00, 0x4C, 0x01]);
+            let data = AccessCategories::only(AccessCategory::MO_DATA);
+            let signalling = AccessCategories::only(AccessCategory::MO_SIGNALLING);
+            task.deliver_uplink_nas(1, nas.clone(), Some(AccessCategory::MO_DATA))
+                .await;
+            task.deliver_uplink_nas(2, nas.clone(), Some(AccessCategory::MO_SIGNALLING))
+                .await;
+            assert!(rls_rx.try_recv().is_err(), "barred: nothing on the air");
+            assert!(task.initial_nas_pdu.is_none() && !task.t300_running());
+            assert_eq!(
+                barring_messages(&mut nas_rx),
+                [("barred", data), ("barred", signalling)]
+            );
+            for category in [AccessCategory::MT_ACCESS, AccessCategory::EMERGENCY] {
+                task.deliver_uplink_nas(3, nas.clone(), Some(category))
+                    .await;
+                let (channel, _) = next_uplink_rrc(&mut rls_rx);
+                assert_eq!(channel, RrcChannel::UlCcch, "{category} sets up");
+                task.stop_t300();
+                task.initial_nas_pdu = None;
+            }
+
+            let sib1 = decode_rrc(&sib1_with_nci(0x10)).expect("a SIB1 without barring");
+            task.handle_broadcast_sib1_message(1, &sib1);
+            task.deliver_uplink_nas(4, nas.clone(), Some(AccessCategory::MO_DATA))
+                .await;
+            assert_eq!(
+                barring_messages(&mut nas_rx),
+                [("barred", data)],
+                "T390 runs, whatever SIB1 says now"
+            );
+            task.access_control.expire_t390();
+            task.on_t390_expiry().await;
+            assert_eq!(
+                barring_messages(&mut nas_rx),
+                [("alleviated", data.union(signalling))]
+            );
+            task.deliver_uplink_nas(5, nas, Some(AccessCategory::MO_DATA))
+                .await;
+            let (channel, _) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(channel, RrcChannel::UlCcch, "alleviated: the setup goes");
+        });
+    }
+
+    /// **#936**, TS 38.331 §5.3.14.5: the attempt of a UE with access identity 1,
+    /// whose bit in SIB1 is zero, is allowed; one with identity 2 is not.
+    #[test]
+    fn the_access_identities_of_the_nas_count_in_the_check_936() {
+        for (identity, allowed) in [(1, true), (2, false)] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_in_rrc_idle_744(&mut task, &mut nas_rx).await;
+                bar_by_sib1(&mut task, 1);
+                while rls_rx.try_recv().is_ok() {}
+                task.access_identities = [identity].into_iter().collect();
+                let nas = OctetString::from_slice(&[0x7E, 0x00, 0x4C, 0x01]);
+                task.deliver_uplink_nas(1, nas, Some(AccessCategory::MO_DATA))
+                    .await;
+                assert_eq!(task.t300_running(), allowed, "identity {identity}");
+                assert_eq!(barring_messages(&mut nas_rx).is_empty(), allowed);
+            });
+        }
+    }
+
+    /// **#936**, TS 38.331 §5.3.14.4: T302 and T390 of a category end one after
+    /// the other. The category is alleviated when neither bars it any more.
+    #[test]
+    fn a_category_is_alleviated_when_neither_t302_nor_t390_bars_it_936() {
+        let data = AccessCategories::only(AccessCategory::MO_DATA);
+        let nas = OctetString::from_slice(&[0x7E, 0x00, 0x4C, 0x01]);
+        for t390_first in [true, false] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_in_rrc_idle_744(&mut task, &mut nas_rx).await;
+                bar_by_sib1(&mut task, 1);
+                while rls_rx.try_recv().is_ok() {}
+                task.deliver_uplink_nas(1, nas.clone(), Some(AccessCategory::MO_DATA))
+                    .await;
+                task.start_t302(30);
+                task.deliver_uplink_nas(2, nas.clone(), Some(AccessCategory::MO_DATA))
+                    .await;
+                let t302 = AccessCategories::BARRED_BY_T302;
+                assert_eq!(
+                    barring_messages(&mut nas_rx),
+                    [("barred", data), ("barred", t302)]
+                );
+                if t390_first {
+                    task.access_control.expire_t390();
+                    task.on_t390_expiry().await;
+                    assert!(barring_messages(&mut nas_rx).is_empty(), "T302 still bars");
+                    task.on_t302_expiry().await;
+                    assert_eq!(barring_messages(&mut nas_rx), [("alleviated", t302)]);
+                } else {
+                    task.on_t302_expiry().await;
+                    assert_eq!(
+                        barring_messages(&mut nas_rx),
+                        [("alleviated", t302.minus(data))],
+                        "T390 still bars category 7"
+                    );
+                    task.stop_t390().await;
+                    assert_eq!(barring_messages(&mut nas_rx), [("alleviated", data)]);
+                }
+            });
+        }
+    }
+
+    /// **#936**, TS 38.331 §5.3.3.6, §5.3.3.4: T390 stops when the UE selects
+    /// another cell or gets a connection, and the NAS is told. In the same cell
+    /// and state it goes on.
+    #[test]
+    fn t390_stops_when_the_ue_leaves_the_cell_or_the_state_936() {
+        let data = AccessCategories::only(AccessCategory::MO_DATA);
+        let nas = OctetString::from_slice(&[0x7E, 0x00, 0x4C, 0x01]);
+        for new_cell in [true, false] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_in_rrc_idle_744(&mut task, &mut nas_rx).await;
+                bar_by_sib1(&mut task, 1);
+                while rls_rx.try_recv().is_ok() {}
+                task.deliver_uplink_nas(1, nas.clone(), Some(AccessCategory::MO_DATA))
+                    .await;
+                task.stop_t390_after_a_move().await;
+                assert_eq!(barring_messages(&mut nas_rx), [("barred", data)]);
+                if new_cell {
+                    task.serving_cell_id = Some(2);
+                } else {
+                    task.state_machine.on_rrc_setup().expect("from RRC_IDLE");
+                }
+                task.stop_t390_after_a_move().await;
+                assert_eq!(barring_messages(&mut nas_rx), [("alleviated", data)]);
+            });
+        }
+    }
+
+    /// **#936**, TS 38.331 §5.3.13.2, §5.3.13.8: SIB1 bars the resume for uplink
+    /// data and the RNA update (category 8) of an RRC_INACTIVE UE. The NAS hears
+    /// of its own category only. The RNA update is owed, and goes at the end of
+    /// its T390, if the check then lets it.
+    #[test]
+    fn the_barring_in_sib1_bars_resumes_and_rna_updates_936() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+            bar_by_sib1(&mut task, 1);
+            while rls_rx.try_recv().is_ok() {}
+            task.check_rnau(t380_expired_745()).await;
+            assert!(task.pending_rna_update, "barred: owed");
+            assert!(
+                barring_messages(&mut nas_rx).is_empty(),
+                "not the NAS's attempt"
+            );
+            task.access_control.expire_t390();
+            task.on_t390_expiry().await;
+            assert!(task.pending_rna_update, "barred again");
+            assert!(rls_rx.try_recv().is_err(), "nothing on the air");
+
+            task.handle_resume_request_from_nas().await;
+            let data = AccessCategories::only(AccessCategory::MO_DATA);
+            assert_eq!(barring_messages(&mut nas_rx), [("resume barred", data)]);
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+
+            let sib1 = decode_rrc(&sib1_with_nci(0x10)).expect("a SIB1 without barring");
+            task.handle_broadcast_sib1_message(1, &sib1);
+            task.access_control.expire_t390();
+            task.on_t390_expiry().await;
+            assert_eq!(barring_messages(&mut nas_rx), [("alleviated", data)]);
+            assert!(
+                task.pending_rna_update && rls_rx.try_recv().is_err(),
+                "the NAS asks for the resume, which reports the RNA too (§5.3.13.8)"
+            );
+            task.handle_resume_request_from_nas().await;
+            assert!(task.resume_proc.is_in_progress() && !task.pending_rna_update);
         });
     }
 
@@ -13143,6 +13428,7 @@ mod tests {
             ecall_over_ims_support: false,
             ue_timers_and_constants: None,
             intra_freq_reselection_redcap: false,
+            uac_barring: None,
         })
         .expect("SIB1");
 
@@ -13404,6 +13690,7 @@ mod tests {
             ecall_over_ims_support: false,
             ue_timers_and_constants: None,
             intra_freq_reselection_redcap: false,
+            uac_barring: None,
         })
         .expect("SIB1");
 
@@ -16289,6 +16576,14 @@ mod tests {
         timers: nextgsim_rrc::procedures::system_information::UeTimersAndConstantsParams,
         nci: u64,
     ) -> Vec<u8> {
+        sib1_with_barring(timers, nci, None)
+    }
+
+    fn sib1_with_barring(
+        timers: nextgsim_rrc::procedures::system_information::UeTimersAndConstantsParams,
+        nci: u64,
+        uac_barring: Option<nextgsim_rrc::procedures::access_barring::UacBarringInfo>,
+    ) -> Vec<u8> {
         use nextgsim_rrc::procedures::system_information::{
             encode_sib1, CellSelectionInfo, PlmnIdentityInfo, Sib1Params,
         };
@@ -16317,6 +16612,7 @@ mod tests {
             ecall_over_ims_support: false,
             ue_timers_and_constants: Some(timers),
             intra_freq_reselection_redcap: false,
+            uac_barring,
         })
         .expect("the gNB's own SIB1 encoder")
     }

@@ -72,7 +72,7 @@ use crate::nas::lcs::{LcsEndpoint, ServingCell, Situation};
 use crate::nas::lpp::{LppEndpoint, LppUplink, ServingCellMeasurements};
 use crate::nas::slpp::{SlRttMeasurement, SlppEndpoint, SlppUplink};
 use crate::nas::sm::PduSessionStatusMessage;
-use crate::tasks::{AccessCategory, RegisteredIdentity};
+use crate::tasks::{AccessCategories, AccessCategory, AccessIdentities, RegisteredIdentity};
 use crate::uav::{UavAuthorizationState, UavContext, UavIdentity};
 
 /// Maximum registration attempts before falling back to T3502
@@ -416,6 +416,9 @@ pub struct MmUeIdentity {
     /// The UE is configured for high priority access in the selected PLMN
     /// (`UeConfig::high_priority_access`; TS 24.501 §5.6.1.7 c) 4)).
     pub high_priority_access: bool,
+    /// The access identities that the USIM configures (`UeConfig::access_identities`;
+    /// TS 24.501 §4.5.2).
+    pub access_identities: Vec<u8>,
     /// The UE registers for disaster roaming services (`MintConfig::disaster_roaming`,
     /// a secondary subscription only)
     pub disaster_roaming: bool,
@@ -494,6 +497,7 @@ impl MmUeIdentity {
                 .as_ref()
                 .map(|s| s.nid.to_ascii_uppercase()),
             high_priority_access: config.high_priority_access,
+            access_identities: config.access_identities.clone(),
             // MINT (TS 23.761 §4.2, #419): a secondary subscription's UE
             // instance sets the disaster-roaming indication when configured;
             // the primary never does.
@@ -756,16 +760,16 @@ pub struct MmOrchestrator {
     /// Whether [`MmOutput::RequestRrcResume`] went out for the current
     /// RRC_INACTIVE period, so a burst of held uplink asks RRC once (#726).
     rrc_resume_requested: bool,
-    /// The lower layers reported access barring applicable for all access
-    /// categories except '0' and '2' (TS 38.331 §5.3.14.2, §5.3.15.2): a
-    /// resumption of the RRC connection failed and the UE stayed in RRC
-    /// inactive indication (TS 24.501 §5.3.1.4 a), nextgsim#738), or an access
-    /// attempt from 5GMM-IDLE was barred (#743, #744). Until RRC reports the
-    /// barring alleviated (T302, §5.3.14.4) the held uplink does not ask again
-    /// and only the exempt service requests may start. Cleared when a NAS
+    /// The access categories for which the lower layers reported access barring
+    /// (TS 38.331 §5.3.14.2, §5.3.15.2): all except '0' and '2' for T302, one
+    /// for T390. A resumption of the RRC connection failed and the UE stayed in
+    /// RRC inactive indication (TS 24.501 §5.3.1.4 a), nextgsim#738), or an
+    /// access attempt from 5GMM-IDLE was barred (#743, #744). Until RRC reports
+    /// the barring alleviated (§5.3.14.4) the held uplink does not ask again and
+    /// no service request of a barred category starts. Cleared when a NAS
     /// signalling connection is set up or resumed, and on entering 5GMM-IDLE
     /// from RRC inactive indication.
-    access_barred: bool,
+    barred: AccessCategories,
     /// A registration was not started because the lower layers barred its
     /// access attempt (TS 24.501 §5.5.1.2.7 b), ba), §5.5.1.3.7, #744): the UE
     /// waits in 5GMM-REGISTERED.UPDATE-NEEDED (§5.1.3.2.1.4.8) or
@@ -940,6 +944,12 @@ pub struct MmOrchestrator {
     /// The identity last handed to the AS for the routing of an initial NAS message
     /// ([`MmOrchestrator::take_registered_identity_update`])
     signalled_registered_identity: Option<RegisteredIdentity>,
+    /// The access identities last given to the AS ([`Self::access_identities`]).
+    signalled_access_identities: AccessIdentities,
+    /// The MPS and MCS indicators of the last 5GS network feature support IE,
+    /// and the PLMN that sent it (TS 24.501 §9.11.3.5): whether access identity
+    /// 1 and 2 are valid there and in its equivalent PLMNs.
+    priority_indicators: Option<([u8; 3], bool, bool)>,
     /// The network asked for a registration with nothing but new slices to go with
     /// it: that registration names no AMF (TS 24.501 §5.3.1.1 a))
     registration_without_identity: bool,
@@ -1130,7 +1140,9 @@ impl MmOrchestrator {
             secure_exchange: false,
             rrc_inactive: false,
             rrc_resume_requested: false,
-            access_barred: false,
+            barred: AccessCategories::NONE,
+            signalled_access_identities: AccessIdentities::default(),
+            priority_indicators: None,
             registration_barred: false,
             up_down: 0,
             lower_layer_reported: 0,
@@ -1960,6 +1972,55 @@ impl MmOrchestrator {
         Some(current)
     }
 
+    /// The access identities of the access attempts in the serving PLMN (TS
+    /// 24.501 §4.5.2, table 4.5.2.1). Those that the USIM configures count in
+    /// their PLMNs: 11 and 15 in the home PLMN, 1, 2 and 12 to 14 in each PLMN of
+    /// the home country. The network can make 1 and 2 valid for the registered
+    /// PLMN and its equivalents too. Empty is access identity 0.
+    pub fn access_identities(&self) -> AccessIdentities {
+        let plmn = self.serving_plmn_bcd();
+        let home = self.identity.plmn_bcd;
+        // The MCC is octet 1 and the low half of octet 2 (TS 24.501 §9.11.3.4).
+        let home_country = plmn[0] == home[0] && plmn[1] & 0x0F == home[1] & 0x0F;
+        let configured = self
+            .identity
+            .access_identities
+            .iter()
+            .copied()
+            .filter(|identity| match identity {
+                11 | 15 => plmn == home,
+                _ => home_country,
+            });
+        let (mps, mcs) = match self.priority_indicators {
+            Some((sender, mps, mcs)) if sender == plmn || self.equivalent_plmns.contains(&plmn) => {
+                (mps, mcs)
+            }
+            _ => (false, false),
+        };
+        configured
+            .chain(mps.then_some(1))
+            .chain(mcs.then_some(2))
+            .collect()
+    }
+
+    /// [`Self::access_identities`] when they have changed since the last call,
+    /// otherwise `None`, like [`Self::take_paging_identity_update`].
+    pub fn take_access_identities_update(&mut self) -> Option<AccessIdentities> {
+        let current = self.access_identities();
+        if current == self.signalled_access_identities {
+            return None;
+        }
+        self.signalled_access_identities = current;
+        Some(current)
+    }
+
+    /// Whether the UE is configured for high priority access in the selected
+    /// PLMN: one of the access identities 1, 2 and 11 to 15 applies (TS 24.501
+    /// §3.1), or the configuration says so.
+    fn has_high_priority_access(&self) -> bool {
+        self.high_priority_access || !self.access_identities().is_empty()
+    }
+
     /// The SUPI this orchestrator registers (used by MINT to report a
     /// secondary subscription's identity, TS 23.761).
     pub fn supi(&self) -> &str {
@@ -2728,7 +2789,7 @@ impl MmOrchestrator {
         }
         self.sr_from_idle = false;
         let service_type = self.pending_service_type;
-        let counted = !self.high_priority_access
+        let counted = !self.has_high_priority_access()
             && !matches!(
                 service_type,
                 Some(
@@ -2943,7 +3004,7 @@ impl MmOrchestrator {
         //   configured for high priority access. Its held uplink waits for an
         //   allowed area, or for a Service Request after the Accept.
         let non_allowed = self.state.mm_substate() == MmSubState::RegisteredNonAllowedService
-            && !self.high_priority_access;
+            && !self.has_high_priority_access();
         let uplink_data_status = match reg_type {
             RegistrationType::MobilityRegistrationUpdating
                 if !non_allowed && (self.state.is_idle() || self.up_down != 0) =>
@@ -3276,6 +3337,13 @@ impl MmOrchestrator {
             .switch_mm_state(MmSubState::RegisteredNormalService);
         self.state.switch_update_status(UpdateStatus::Updated);
         info!("Received Registration Accept: UE is now {}", self.state);
+
+        // §5.5.1.2.4, §5.5.1.3.4: which of the access identities 1 and 2 the
+        // network makes valid. Without the IE the last indication stays.
+        if let Some(support) = acc.network_feature_support.as_deref() {
+            let bit = |octet: usize, mask: u8| support.get(octet).is_some_and(|o| o & mask != 0);
+            self.priority_indicators = Some((self.serving_plmn_bcd(), bit(0, 0x80), bit(1, 0x02)));
+        }
 
         // Mandatory registration area / slice assignment from the network
         if let Some(ref tai_list) = acc.tai_list {
@@ -5612,7 +5680,7 @@ impl MmOrchestrator {
         // for high priority access -- the same configuration-keyed exemption the
         // T3346 bar uses, not the request's service type (#277, #333 review).
         if self.state.mm_substate() == MmSubState::RegisteredAttemptingRegistrationUpdate
-            && !self.high_priority_access
+            && !self.has_high_priority_access()
             && !matches!(
                 service_type,
                 ServiceType::MobileTerminatedServices
@@ -5941,7 +6009,7 @@ impl MmOrchestrator {
             ServiceType::MobileTerminatedServices
                 | ServiceType::EmergencyServices
                 | ServiceType::EmergencyServicesFallback
-        ) || self.high_priority_access;
+        ) || self.has_high_priority_access();
         // §5.6.1.7 c) 7): elevated signalling is also exempt from T3346.
         if !exempt
             && service_type != ServiceType::ElevatedSignalling
@@ -5949,14 +6017,18 @@ impl MmOrchestrator {
         {
             return Some("T3346 (congestion backoff) is running");
         }
+        // TS 24.501 §4.5.4.1, §5.3.1.4 a) (#738), §5.6.1.7 (#744): the lower
+        // layers indicated access barring for the category of the request, which
+        // would only ask RRC for the barred access again.
+        if self
+            .barred
+            .contains(access_category_of_service(service_type))
+            && (self.is_rrc_inactive() || self.state.is_idle())
+        {
+            return Some("access is barred for its access category (T302 or T390)");
+        }
         if exempt {
             return None;
-        }
-        // TS 24.501 §5.3.1.4 a) (#738), §5.6.1.7 (#744): the lower layers
-        // indicated access barring for every access category except '0' and
-        // '2'; a request would only ask RRC for the barred access again.
-        if self.access_barred && (self.is_rrc_inactive() || self.state.is_idle()) {
-            return Some("access barred for all categories except 0 and 2 (T302)");
         }
         // §5.6.1.7 a): no service request until T3525 expires. The exempt
         // requests above (paging response, emergency, emergency services
@@ -6938,35 +7010,49 @@ impl MmOrchestrator {
 
     /// RRC reports that the resumption of the RRC connection the NAS asked for
     /// failed, and that it stays in RRC_INACTIVE (TS 38.331 §5.3.15.2: an
-    /// RRCReject, or a resume refused while T302 runs).
+    /// RRCReject; §5.3.14.2: the access is barred). `barred` are the access
+    /// categories for which access barring is applicable, `attempt` that of the
+    /// resume.
     ///
-    /// TS 24.501 §5.3.1.4 a) (#738): with access barring applicable for all
-    /// access categories except '0' and '2', the UE stays in 5GMM-CONNECTED mode
-    /// with RRC inactive indication. The procedure the resume was for cannot
-    /// complete: a service request in progress is aborted and its held uplink
-    /// retried after its backoff, a de-registration is aborted (§5.5.2.2.6 a),
-    /// #606), a registration is left to T3510, as on any establishment failure.
-    /// The held uplink waits for the barring to be alleviated
-    /// ([`Self::on_access_barring_alleviated`]).
+    /// TS 24.501 §5.3.1.4 a) (#738): with access barring the UE stays in
+    /// 5GMM-CONNECTED mode with RRC inactive indication. The procedure the resume
+    /// was for cannot complete: a service request in progress is aborted and its
+    /// held uplink retried after its backoff, a de-registration is aborted
+    /// (§5.5.2.2.6 a), #606), and a registration of a barred category is not
+    /// started (§5.5.1.3.7). They wait for the barring to be alleviated
+    /// ([`Self::on_access_barring_alleviated`]). A procedure of another access
+    /// category than `attempt` has its own attempt, and goes on.
     ///
     /// Without the barring indication, or outside RRC inactive indication, this
     /// is §5.3.1.4 b): [`Self::on_rrc_establishment_failure`].
-    pub fn on_rrc_resume_failure(&mut self, access_barred: bool) -> Vec<MmOutput> {
-        if !access_barred || !self.is_rrc_inactive() {
+    pub fn on_rrc_resume_failure(
+        &mut self,
+        barred: AccessCategories,
+        attempt: AccessCategory,
+    ) -> Vec<MmOutput> {
+        if barred.is_empty() || !self.is_rrc_inactive() {
             return self.on_rrc_establishment_failure();
         }
         info!(
-            "Resumption of the RRC connection failed with access barring: staying in \
+            "Resumption of the RRC connection failed with access barring ({barred}): staying in \
              5GMM-CONNECTED mode with RRC inactive indication (TS 24.501 §5.3.1.4 a))"
         );
+        self.barred = self.barred.union(barred);
+        if self.barred.contains(AccessCategory::MO_DATA) {
+            // Held uplink must not ask for the barred resume again; the
+            // alleviation asks for it.
+            self.rrc_resume_requested = true;
+        }
+        if self.access_category() != Some(attempt) {
+            return Vec::new();
+        }
         if self.abort_service_request("RRC connection resume barred") {
             self.schedule_aborted_service_request_retry();
         }
         self.abort_deregistration("RRC connection resume barred");
-        self.access_barred = true;
-        // Held uplink must not ask for the barred resume again; the alleviation
-        // asks for it.
-        self.rrc_resume_requested = true;
+        if barred.contains(attempt) {
+            self.leave_registration_to_the_alleviation();
+        }
         Vec::new()
     }
 
@@ -6986,61 +7072,66 @@ impl MmOrchestrator {
             return None;
         }
         Some(match self.state.mm_substate() {
-            MmSubState::ServiceRequestInitiated => match self.pending_service_type {
-                Some(ServiceType::MobileTerminatedServices) => AccessCategory::MT_ACCESS,
-                Some(ServiceType::EmergencyServices | ServiceType::EmergencyServicesFallback) => {
-                    AccessCategory::EMERGENCY
-                }
-                Some(ServiceType::Data | ServiceType::HighPriorityAccess) => {
-                    AccessCategory::MO_DATA
-                }
-                _ => AccessCategory::MO_SIGNALLING,
-            },
-            MmSubState::RegisteredInitiated
-                if self.pending_reg_type == RegistrationType::EmergencyRegistration =>
-            {
-                AccessCategory::EMERGENCY
+            MmSubState::ServiceRequestInitiated => self
+                .pending_service_type
+                .map_or(AccessCategory::MO_SIGNALLING, access_category_of_service),
+            MmSubState::RegisteredInitiated => {
+                access_category_of_registration(self.pending_reg_type)
             }
             _ => AccessCategory::MO_SIGNALLING,
         })
     }
 
     /// RRC reports that an access attempt from 5GMM-IDLE is barred, access
-    /// barring being applicable for all access categories except '0' and '2'
-    /// (TS 38.331 §5.3.14.2: T302 is running; §5.3.15.2: an RRCReject answered
-    /// the setup), nextgsim#743, #744. The initial NAS message was not sent.
+    /// barring being applicable for the access categories in `barred` (TS 38.331
+    /// §5.3.14.2: T302 or T390 is running, or the check with the barring in SIB1
+    /// failed; §5.3.15.2: an RRCReject answered the setup), nextgsim#743, #744.
+    /// The initial NAS message, of access category `attempt`, was not sent.
     ///
-    /// For an attempt of category '0' or '2' the barring does not apply
-    /// (TS 24.501 §5.5.1.2.7 ba), §5.6.1.7): an RRCReject of it is a failed
-    /// setup ([`Self::on_rrc_establishment_failure`]). Otherwise the procedure
-    /// is not started, and the alleviation starts it
+    /// For an attempt of a category that is not barred (TS 24.501 §5.5.1.2.7
+    /// ba), §5.6.1.7) this is an RRCReject, a failed setup
+    /// ([`Self::on_rrc_establishment_failure`]). Otherwise the procedure is not
+    /// started, and the alleviation starts it
     /// ([`Self::on_access_barring_alleviated`]):
     /// - a service request is aborted, its uplink still held, and not retried
     ///   before then (§5.6.1.7);
     /// - a registration whose REGISTRATION REQUEST rode the barred setup is not
-    ///   started (§5.5.1.2.7 b), ba), §5.5.1.3.7): T3510 stops, and the UE
-    ///   waits in 5GMM-REGISTERED.UPDATE-NEEDED (§5.1.3.2.1.4.8) for an update,
-    ///   in 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION for an initial one;
+    ///   started: it waits in 5GMM-REGISTERED.UPDATE-NEEDED or
+    ///   5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION (§5.5.1.2.7, §5.5.1.3.7);
     /// - a de-registration is aborted (§5.5.2.2.6), as on any failed setup.
     ///
-    /// In RRC inactive indication this is [`Self::on_rrc_resume_failure`].
-    pub fn on_access_barred(&mut self) -> Vec<MmOutput> {
+    /// When another procedure has taken the place of the barred one, it goes on
+    /// with an attempt of its own. In RRC inactive indication this is
+    /// [`Self::on_rrc_resume_failure`].
+    pub fn on_access_barred(
+        &mut self,
+        barred: AccessCategories,
+        attempt: AccessCategory,
+    ) -> Vec<MmOutput> {
         if self.is_rrc_inactive() {
-            return self.on_rrc_resume_failure(true);
+            return self.on_rrc_resume_failure(barred, attempt);
         }
         if self.state.is_connected() {
             debug!("Access barring indication ignored: the NAS signalling connection is up");
             return Vec::new();
         }
-        if let Some(category) = self.access_category().filter(|c| !c.barred_by_t302()) {
-            info!("Setup failed for an attempt of {category}, which the barring does not bar");
-            return self.on_rrc_establishment_failure();
+        let in_progress = self.access_category() == Some(attempt);
+        if !barred.contains(attempt) {
+            info!("Setup failed for an attempt of {attempt}, which the barring does not bar");
+            return if in_progress {
+                self.on_rrc_establishment_failure()
+            } else {
+                Vec::new()
+            };
         }
         info!(
-            "Access barred for all categories except 0 and 2: the procedure is not started \
-             (TS 24.501 §5.5.1.2.7 b), §5.6.1.7)"
+            "Access barred for {barred}: the procedure is not started (TS 24.501 §5.5.1.2.7 b), \
+             §5.6.1.7)"
         );
-        self.access_barred = true;
+        self.barred = self.barred.union(barred);
+        if !in_progress {
+            return Vec::new();
+        }
         self.abort_service_request("access barred");
         if self.deregistration_in_progress() {
             // §5.5.2.2.6 b): the signalling is not started, and the UE may
@@ -7049,25 +7140,35 @@ impl MmOrchestrator {
             info!("De-registration barred: local de-registration (TS 24.501 §5.5.2.2.6 b))");
             self.end_deregistration();
         }
-        if self.state.mm_substate() == MmSubState::RegisteredInitiated {
-            self.timers.stop(TIMER_T3510, true);
-            self.registration_barred = true;
-            let substate = if self.pending_is_registration_update() {
-                MmSubState::RegisteredUpdateNeeded
-            } else {
-                MmSubState::DeregisteredAttemptingRegistration
-            };
-            info!(
-                "{:?} not started: {substate:?} until the barring is alleviated",
-                self.pending_reg_type
-            );
-            self.state.switch_mm_state(substate);
-        }
+        self.leave_registration_to_the_alleviation();
         Vec::new()
     }
 
-    /// RRC reports that the barring it indicated is alleviated (T302 expired or
-    /// stopped, TS 38.331 §5.3.14.4, #738).
+    /// The registration in progress, if any, is not started because its access is
+    /// barred (TS 24.501 §5.5.1.2.7 b), ba), §5.5.1.3.7): T3510 stops, and the UE
+    /// waits in 5GMM-REGISTERED.UPDATE-NEEDED (§5.1.3.2.1.4.8) for an update, in
+    /// 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION for an initial one.
+    fn leave_registration_to_the_alleviation(&mut self) {
+        if self.state.mm_substate() != MmSubState::RegisteredInitiated {
+            return;
+        }
+        self.timers.stop(TIMER_T3510, true);
+        self.registration_barred = true;
+        let substate = if self.pending_is_registration_update() {
+            MmSubState::RegisteredUpdateNeeded
+        } else {
+            MmSubState::DeregisteredAttemptingRegistration
+        };
+        info!(
+            "{:?} not started: {substate:?} until the barring is alleviated",
+            self.pending_reg_type
+        );
+        self.state.switch_mm_state(substate);
+    }
+
+    /// RRC reports that the barring it indicated is alleviated for `categories`
+    /// (T302 or T390 expired or stopped, TS 38.331 §5.3.14.4, #738). What another
+    /// category bars goes on waiting.
     ///
     /// - A registration the barring kept from starting starts now, if still
     ///   needed (TS 24.501 §5.2.3.2.7 d), §5.5.1.2.7 b), #744).
@@ -7077,9 +7178,18 @@ impl MmOrchestrator {
     ///   (§5.3.1.4 b)).
     /// - In 5GMM-IDLE the held uplink starts the service request the barring
     ///   kept from starting (§5.6.1.7, #744).
-    pub fn on_access_barring_alleviated(&mut self) -> Vec<MmOutput> {
-        let registration = std::mem::take(&mut self.registration_barred);
-        let barred = std::mem::take(&mut self.access_barred);
+    pub fn on_access_barring_alleviated(&mut self, categories: AccessCategories) -> Vec<MmOutput> {
+        let was_barred = std::mem::take(&mut self.barred);
+        self.barred = was_barred.minus(categories);
+        let registration = self.registration_barred
+            && categories.contains(access_category_of_registration(self.pending_reg_type));
+        if registration {
+            self.registration_barred = false;
+        }
+        // The held uplink asks with access category '7'.
+        let data = was_barred
+            .intersection(categories)
+            .contains(AccessCategory::MO_DATA);
         // Still needed (§5.2.3.2.7 d)): a registration started since clears
         // the flag (`build_and_send_registration`); an initial one waits in
         // 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION, an update in
@@ -7102,7 +7212,7 @@ impl MmOrchestrator {
             self.rrc_resume_requested = false;
             return self.build_and_send_registration(self.pending_reg_type);
         }
-        if !barred {
+        if !data {
             return Vec::new();
         }
         self.rrc_resume_requested = false;
@@ -7188,7 +7298,7 @@ impl MmOrchestrator {
         self.state.switch_cm_state(CmState::Idle);
         self.rrc_inactive = false;
         self.rrc_resume_requested = false;
-        self.access_barred = false;
+        self.barred = AccessCategories::NONE;
         self.forget_secure_exchange();
         if self.state.is_registered() {
             self.up_down = self.active_pdu_sessions;
@@ -7257,7 +7367,7 @@ impl MmOrchestrator {
         // not bar) ends a barring of the NAS's own (#738), whose alleviation
         // then changes nothing. The uplink held under it, whose aborted
         // SERVICE REQUEST's retry was spent while barred, asks at the next tick.
-        if std::mem::take(&mut self.access_barred) && self.held_uplink_data_status.is_some() {
+        if !std::mem::take(&mut self.barred).is_empty() && self.held_uplink_data_status.is_some() {
             self.sr_abort_retry_at = Some(std::time::Instant::now());
         }
         // #643: the DRBs came back with the resume, and RRC indicated none.
@@ -7304,7 +7414,7 @@ impl MmOrchestrator {
         // barred (#744): the connection is up, so nothing waits for the access.
         // A registration the barring kept from starting still waits for the
         // alleviation (§5.2.3.2.7 d)).
-        self.access_barred = false;
+        self.barred = AccessCategories::NONE;
         self.state.switch_cm_state(CmState::Connected);
     }
 
@@ -8458,6 +8568,27 @@ fn parse_equivalent_plmns(value: &[u8]) -> Vec<[u8; 3]> {
     value.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
 }
 
+/// The access category of a SERVICE REQUEST (TS 24.501 §4.5.2, table 4.5.2.2).
+fn access_category_of_service(service_type: ServiceType) -> AccessCategory {
+    match service_type {
+        ServiceType::MobileTerminatedServices => AccessCategory::MT_ACCESS,
+        ServiceType::EmergencyServices | ServiceType::EmergencyServicesFallback => {
+            AccessCategory::EMERGENCY
+        }
+        ServiceType::Data | ServiceType::HighPriorityAccess => AccessCategory::MO_DATA,
+        _ => AccessCategory::MO_SIGNALLING,
+    }
+}
+
+/// The access category of a REGISTRATION REQUEST (TS 24.501 §4.5.2, table 4.5.2.2).
+fn access_category_of_registration(reg_type: RegistrationType) -> AccessCategory {
+    if reg_type == RegistrationType::EmergencyRegistration {
+        AccessCategory::EMERGENCY
+    } else {
+        AccessCategory::MO_SIGNALLING
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8506,6 +8637,7 @@ mod tests {
             plmn_bcd: encode_plmn_bcd(999, 70, false),
             snpn_nid: None,
             high_priority_access: false,
+            access_identities: Vec::new(),
             disaster_roaming: false,
             disaster_plmn: None,
             uav_indication: None,
@@ -25229,6 +25361,25 @@ mod tests {
     // A resume that fails with access barring (#738)
     // ========================================================================
 
+    /// T302 runs and bars the resume of the procedure in progress, or of held
+    /// uplink data without one.
+    fn resume_barred_by_t302(orch: &mut MmOrchestrator) -> Vec<MmOutput> {
+        let attempt = match orch.access_category() {
+            Some(category) if orch.service_request_in_progress() => category,
+            _ => AccessCategory::MO_DATA,
+        };
+        orch.on_rrc_resume_failure(AccessCategories::BARRED_BY_T302, attempt)
+    }
+
+    /// T302 runs, or an RRCReject starts it, for the setup of the NAS message in
+    /// progress.
+    fn setup_barred_by_t302(orch: &mut MmOrchestrator) -> Vec<MmOutput> {
+        let attempt = orch
+            .access_category()
+            .unwrap_or(AccessCategory::MO_SIGNALLING);
+        orch.on_access_barred(AccessCategories::BARRED_BY_T302, attempt)
+    }
+
     /// **#738**, TS 24.501 §5.3.1.4 a): a resume that fails with access barring
     /// applicable for all access categories except '0' and '2' leaves the UE in
     /// 5GMM-CONNECTED mode with RRC inactive indication: no 5GMM-IDLE, no
@@ -25248,7 +25399,7 @@ mod tests {
             [MmOutput::RequestRrcResume]
         ));
         assert!(
-            orch.on_rrc_resume_failure(true).is_empty(),
+            resume_barred_by_t302(&mut orch).is_empty(),
             "nothing is sent"
         );
         assert!(
@@ -25263,12 +25414,17 @@ mod tests {
 
         assert!(
             matches!(
-                orch.on_access_barring_alleviated().as_slice(),
+                orch.on_access_barring_alleviated(AccessCategories::ALL)
+                    .as_slice(),
                 [MmOutput::RequestRrcResume]
             ),
             "alleviated: the held uplink asks for the resume"
         );
-        assert!(orch.on_access_barring_alleviated().is_empty(), "once");
+        assert!(
+            orch.on_access_barring_alleviated(AccessCategories::ALL)
+                .is_empty(),
+            "once"
+        );
     }
 
     /// **#738**: a service request in progress when the resume is barred is
@@ -25290,7 +25446,7 @@ mod tests {
             Some((false, Some(psi6)))
         );
 
-        assert!(orch.on_rrc_resume_failure(true).is_empty());
+        assert!(resume_barred_by_t302(&mut orch).is_empty());
         assert!(!orch.service_request_in_progress() && !orch.timers().t3517.is_running());
         let outs = orch.uplink_pending(Some(6));
         assert_eq!(
@@ -25303,7 +25459,7 @@ mod tests {
             "barred: the suspended session's uplink does not ask for the resume"
         );
 
-        let outs = orch.on_access_barring_alleviated();
+        let outs = orch.on_access_barring_alleviated(AccessCategories::ALL);
         assert_eq!(
             sent_service_request_601(&orch, &outs),
             Some((false, Some(psi6))),
@@ -25318,7 +25474,7 @@ mod tests {
     #[test]
     fn the_edges_of_a_barred_resume_failure_738() {
         let mut orch = suspended_with_sessions_726();
-        let outs = orch.on_rrc_resume_failure(false);
+        let outs = orch.on_rrc_resume_failure(AccessCategories::NONE, AccessCategory::MO_DATA);
         assert!(orch.state().is_idle(), "no barring: 5GMM-IDLE");
         let (_outer, full) = open_registration_request(&orch, first_sent_pdu(&outs));
         assert_eq!(
@@ -25327,15 +25483,17 @@ mod tests {
         );
 
         let mut orch = registered_ue_in(CmState::Connected);
-        assert!(orch.on_rrc_resume_failure(true).is_empty());
-        assert!(orch.state().is_connected() && !orch.access_barred);
+        assert!(resume_barred_by_t302(&mut orch).is_empty());
+        assert!(orch.state().is_connected() && orch.barred.is_empty());
 
         let mut orch = suspended_with_sessions_726();
         orch.uplink_pending(Some(5));
-        orch.on_rrc_resume_failure(true);
+        resume_barred_by_t302(&mut orch);
         orch.on_rrc_connection_event(RrcConnectionEvent::Released);
-        assert!(orch.state().is_idle() && !orch.access_barred);
-        assert!(orch.on_access_barring_alleviated().is_empty());
+        assert!(orch.state().is_idle() && orch.barred.is_empty());
+        assert!(orch
+            .on_access_barring_alleviated(AccessCategories::ALL)
+            .is_empty());
     }
 
     // ========================================================================
@@ -25354,9 +25512,11 @@ mod tests {
             sent_service_request_601(&orch, &outs).is_some(),
             "precondition: a SERVICE REQUEST asks for the resume"
         );
-        assert!(orch.on_rrc_resume_failure(true).is_empty());
+        assert!(resume_barred_by_t302(&mut orch).is_empty());
         assert!(
-            orch.is_rrc_inactive() && orch.access_barred && !orch.service_request_in_progress(),
+            orch.is_rrc_inactive()
+                && !orch.barred.is_empty()
+                && !orch.service_request_in_progress(),
             "precondition: barred in RRC inactive indication"
         );
         orch
@@ -25382,7 +25542,7 @@ mod tests {
             orch.state().is_idle() && !orch.is_rrc_inactive(),
             "5GMM-IDLE"
         );
-        assert!(!orch.access_barred, "5GMM-IDLE ends the barred resume");
+        assert!(orch.barred.is_empty(), "5GMM-IDLE ends the barred resume");
         assert_eq!(
             initial_service_request_739(&orch, &outs),
             Some((
@@ -25394,7 +25554,8 @@ mod tests {
         assert!(orch.service_request_in_progress());
 
         assert!(
-            orch.on_access_barring_alleviated().is_empty(),
+            orch.on_access_barring_alleviated(AccessCategories::ALL)
+                .is_empty(),
             "T302's later expiry changes nothing"
         );
         orch.sr_abort_retry_at = Some(std::time::Instant::now());
@@ -25433,7 +25594,7 @@ mod tests {
 
         orch.on_rrc_connection_resumed();
         assert!(orch.state().is_connected() && !orch.is_rrc_inactive());
-        assert!(!orch.access_barred && !orch.rrc_resume_requested);
+        assert!(orch.barred.is_empty() && !orch.rrc_resume_requested);
         let outs = orch.tick();
         assert_eq!(
             sent_service_request_601(&orch, &outs),
@@ -25441,7 +25602,8 @@ mod tests {
             "the uplink held under the barring asks once resumed"
         );
         assert!(
-            orch.on_access_barring_alleviated().is_empty(),
+            orch.on_access_barring_alleviated(AccessCategories::ALL)
+                .is_empty(),
             "T302's later expiry changes nothing"
         );
     }
@@ -25520,8 +25682,8 @@ mod tests {
         let outs = orch.uplink_pending(Some(5));
         assert_eq!(sent_service_type_744(&orch, &outs), Some(ServiceType::Data));
 
-        assert!(orch.on_access_barred().is_empty());
-        assert!(orch.access_barred, "barred");
+        assert!(setup_barred_by_t302(&mut orch).is_empty());
+        assert!(!orch.barred.is_empty(), "barred");
         assert!(!orch.service_request_in_progress() && !orch.timers().t3517.is_running());
         assert_eq!(
             orch.held_uplink_data_status,
@@ -25542,18 +25704,18 @@ mod tests {
             "nor does a retry"
         );
 
-        let outs = orch.on_access_barring_alleviated();
+        let outs = orch.on_access_barring_alleviated(AccessCategories::ALL);
         assert_eq!(
             initial_service_request_739(&orch, &outs),
             Some((ServiceType::Data, Some(psi5))),
             "alleviated: the SERVICE REQUEST goes, naming the held uplink"
         );
-        assert!(!orch.access_barred);
+        assert!(orch.barred.is_empty());
 
         // Paging is answered while barred: category '0'.
         let mut orch = idle_with_sessions_643(&[5]);
         orch.uplink_pending(Some(5));
-        orch.on_access_barred();
+        setup_barred_by_t302(&mut orch);
         let outs = orch.on_paging();
         assert_eq!(
             sent_service_type_744(&orch, &outs),
@@ -25561,7 +25723,7 @@ mod tests {
             "paging is answered while barred"
         );
         orch.on_rrc_connection_setup();
-        assert!(!orch.access_barred, "the connection is up");
+        assert!(orch.barred.is_empty(), "the connection is up");
     }
 
     /// **#744**, TS 24.501 §5.5.1.2.7 b), ba), §5.5.1.3.7, §5.2.3.2.7: a
@@ -25578,7 +25740,7 @@ mod tests {
         let mut orch = registered_ue_in(CmState::Idle);
         orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
         let attempts = orch.registration_attempt_counter;
-        assert!(orch.on_access_barred().is_empty());
+        assert!(setup_barred_by_t302(&mut orch).is_empty());
         assert_eq!(
             orch.state().mm_substate(),
             MmSubState::RegisteredUpdateNeeded,
@@ -25589,7 +25751,7 @@ mod tests {
             orch.registration_attempt_counter, attempts,
             "no attempt counted"
         );
-        let outs = orch.on_access_barring_alleviated();
+        let outs = orch.on_access_barring_alleviated(AccessCategories::ALL);
         assert!(
             sends_registration_744(&orch, &outs),
             "alleviated: the update starts"
@@ -25602,19 +25764,19 @@ mod tests {
 
         let mut orch = MmOrchestrator::new(test_identity());
         orch.start_registration(RegistrationType::InitialRegistration);
-        orch.on_access_barred();
+        setup_barred_by_t302(&mut orch);
         assert_eq!(
             orch.state().mm_substate(),
             MmSubState::DeregisteredAttemptingRegistration
         );
-        let outs = orch.on_access_barring_alleviated();
+        let outs = orch.on_access_barring_alleviated(AccessCategories::ALL);
         assert!(sends_registration_744(&orch, &outs));
 
         // Paging answered over a connection set up meanwhile: the update still
         // waits for the alleviation.
         let mut orch = registered_ue_in(CmState::Idle);
         orch.start_registration(RegistrationType::PeriodicRegistrationUpdating);
-        orch.on_access_barred();
+        setup_barred_by_t302(&mut orch);
         let outs = orch.on_paging();
         assert_eq!(
             sent_service_type_744(&orch, &outs),
@@ -25623,7 +25785,7 @@ mod tests {
         );
         orch.on_rrc_connection_setup();
         assert!(orch.registration_barred, "the update still waits");
-        let outs = orch.on_access_barring_alleviated();
+        let outs = orch.on_access_barring_alleviated(AccessCategories::ALL);
         assert!(sends_registration_744(&orch, &outs));
     }
 
@@ -25636,8 +25798,8 @@ mod tests {
     fn what_the_barring_indication_does_not_bar_743_744() {
         let mut orch = MmOrchestrator::new(test_identity());
         orch.start_registration(RegistrationType::EmergencyRegistration);
-        orch.on_access_barred();
-        assert!(!orch.access_barred && !orch.registration_barred);
+        setup_barred_by_t302(&mut orch);
+        assert!(orch.barred.is_empty() && !orch.registration_barred);
         assert_eq!(
             orch.state().mm_substate(),
             MmSubState::RegisteredInitiated,
@@ -25646,22 +25808,22 @@ mod tests {
 
         let mut orch = idle_with_sessions_643(&[5]);
         orch.on_paging();
-        orch.on_access_barred();
+        setup_barred_by_t302(&mut orch);
         assert!(
-            !orch.access_barred,
+            orch.barred.is_empty(),
             "a rejected paging response is a failed setup"
         );
 
         let mut orch = suspended_with_sessions_726();
-        orch.on_access_barred();
+        setup_barred_by_t302(&mut orch);
         assert!(
-            orch.is_rrc_inactive() && orch.access_barred,
+            orch.is_rrc_inactive() && !orch.barred.is_empty(),
             "a barred resume (#738)"
         );
 
         let mut orch = registered_ue_in(CmState::Connected);
-        assert!(orch.on_access_barred().is_empty());
-        assert!(!orch.access_barred, "stale");
+        assert!(setup_barred_by_t302(&mut orch).is_empty());
+        assert!(orch.barred.is_empty(), "stale");
     }
 
     /// **#745 follow-up**, TS 24.501 §5.5.2.2.6 b): a de-registration whose
@@ -25673,7 +25835,7 @@ mod tests {
         let mut orch =
             deregistering_ue_606(CmState::Idle, DeregistrationCause::ExplicitDeregistration);
         assert_eq!(orch.access_category(), Some(AccessCategory::MO_SIGNALLING));
-        assert!(orch.on_access_barred().is_empty());
+        assert!(setup_barred_by_t302(&mut orch).is_empty());
         assert_eq!(
             orch.state().mm_substate(),
             MmSubState::DeregisteredNormalService,
@@ -25682,10 +25844,154 @@ mod tests {
         assert!(!orch.timers().t3521.is_running(), "T3521 stopped");
         assert!(
             !orch
-                .on_access_barring_alleviated()
+                .on_access_barring_alleviated(AccessCategories::ALL)
                 .iter()
                 .any(|o| matches!(o, MmOutput::SendNasPdu(_))),
             "nothing sent at the alleviation"
         );
+    }
+
+    /// **#936**, TS 24.501 §4.5.4.1, §5.6.1.7: T390 bars one access category.
+    /// The barred data SERVICE REQUEST waits for the end of the barring of its
+    /// category, not of another; a registration, of category 3, starts
+    /// meanwhile.
+    #[test]
+    fn a_barred_category_does_not_bar_the_others_936() {
+        let data = AccessCategories::only(AccessCategory::MO_DATA);
+        let signalling = AccessCategories::only(AccessCategory::MO_SIGNALLING);
+        let psi5 = psi_bits_601(&[5]);
+        let mut orch = idle_with_sessions_643(&[5]);
+        orch.uplink_pending(Some(5));
+        assert!(orch
+            .on_access_barred(data, AccessCategory::MO_DATA)
+            .is_empty());
+        assert!(!orch.service_request_in_progress());
+        assert!(orch.uplink_pending(Some(5)).is_empty(), "barred");
+        assert!(orch.on_access_barring_alleviated(signalling).is_empty());
+        assert!(orch.uplink_pending(Some(5)).is_empty(), "still barred");
+        let outs = orch.on_access_barring_alleviated(data);
+        assert_eq!(
+            initial_service_request_739(&orch, &outs),
+            Some((ServiceType::Data, Some(psi5)))
+        );
+
+        let mut orch = idle_with_sessions_643(&[5]);
+        orch.uplink_pending(Some(5));
+        orch.on_access_barred(data, AccessCategory::MO_DATA);
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        assert!(sends_registration_744(&orch, &outs), "category 3");
+        assert!(orch
+            .on_access_barred(signalling, AccessCategory::MO_SIGNALLING)
+            .is_empty());
+        orch.on_access_barring_alleviated(data);
+        assert!(orch.registration_barred, "waits for category 3");
+        let outs = orch.on_access_barring_alleviated(signalling);
+        assert!(sends_registration_744(&orch, &outs));
+    }
+
+    /// **#936**: the report of an attempt that another procedure has overtaken
+    /// does not end that procedure, which makes an attempt of its own.
+    #[test]
+    fn a_late_barring_report_does_not_end_another_procedure_936() {
+        let mut orch = idle_with_sessions_643(&[5]);
+        orch.uplink_pending(Some(5));
+        orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        let data = AccessCategories::only(AccessCategory::MO_DATA);
+        assert!(orch
+            .on_access_barred(data, AccessCategory::MO_DATA)
+            .is_empty());
+        assert_eq!(orch.state().mm_substate(), MmSubState::RegisteredInitiated);
+        assert!(orch.timers().t3510.is_running() && !orch.registration_barred);
+        assert!(orch.barred.contains(AccessCategory::MO_DATA));
+    }
+
+    /// **#936**, TS 24.501 §5.5.1.3.7: a registration update that a barred resume
+    /// kept from starting waits in RRC inactive indication like one from
+    /// 5GMM-IDLE: T3510 stops, and the alleviation starts it.
+    #[test]
+    fn a_registration_whose_resume_is_barred_waits_for_the_alleviation_936() {
+        let signalling = AccessCategories::only(AccessCategory::MO_SIGNALLING);
+        let mut orch = suspended_with_sessions_726();
+        orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        assert!(orch
+            .on_rrc_resume_failure(signalling, AccessCategory::MO_SIGNALLING)
+            .is_empty());
+        assert!(orch.is_rrc_inactive() && !orch.timers().t3510.is_running());
+        assert_eq!(
+            orch.state().mm_substate(),
+            MmSubState::RegisteredUpdateNeeded
+        );
+        let outs = orch.on_access_barring_alleviated(signalling);
+        assert!(sends_registration_744(&orch, &outs));
+    }
+
+    /// **#936**, TS 24.501 table 4.5.2.1: which configured access identities
+    /// count in which PLMN, and those that the network makes valid.
+    #[test]
+    fn the_access_identities_depend_on_the_serving_plmn_936() {
+        let mut identity = test_identity();
+        identity.access_identities = vec![1, 11, 12];
+        let home = identity.plmn_bcd;
+        let mut orch = MmOrchestrator::new(identity);
+        let set = |ids: &[u8]| ids.iter().copied().collect::<AccessIdentities>();
+        assert_eq!(orch.access_identities(), set(&[1, 11, 12]), "home PLMN");
+        assert!(orch.has_high_priority_access());
+        assert_eq!(
+            orch.take_access_identities_update(),
+            Some(set(&[1, 11, 12]))
+        );
+        assert_eq!(orch.take_access_identities_update(), None, "once");
+
+        let serve = |orch: &mut MmOrchestrator, plmn: [u8; 3]| {
+            orch.serving_tai = Some([plmn[0], plmn[1], plmn[2], 0, 0, 1]);
+        };
+        // Another MNC of the same MCC, then another MCC
+        let visited = [home[0], home[1], home[2] ^ 0x10];
+        serve(&mut orch, visited);
+        assert_eq!(orch.access_identities(), set(&[1, 12]), "home country");
+        let abroad = [home[0] ^ 0x10, home[1], home[2]];
+        serve(&mut orch, abroad);
+        assert_eq!(orch.access_identities(), set(&[]), "abroad");
+        assert!(!orch.has_high_priority_access());
+
+        orch.priority_indicators = Some((abroad, false, true));
+        assert_eq!(orch.access_identities(), set(&[2]), "the MCS indicator");
+        serve(&mut orch, visited);
+        assert_eq!(orch.access_identities(), set(&[1, 12]), "not of this PLMN");
+        orch.equivalent_plmns = vec![visited];
+        assert_eq!(orch.access_identities(), set(&[1, 2, 12]), "equivalent");
+    }
+
+    /// **#936**, TS 24.501 §9.11.3.5: the MPS indicator is bit 8 of the first
+    /// octet of the 5GS network feature support, the MCS indicator bit 2 of the
+    /// second one. An Accept without the IE changes nothing.
+    #[test]
+    fn the_network_makes_access_identities_1_and_2_valid_936() {
+        let accept = |support: Option<Vec<u8>>| {
+            let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
+                SmsOverNasAllowed::NotAllowed,
+                RegistrationResultValue::ThreeGppAccess,
+            ));
+            acc.tai_list = Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]);
+            acc.allowed_nssai = Some(vec![0x01, 0x01]);
+            acc.network_feature_support = support;
+            let mut pdu = Vec::new();
+            acc.encode(&mut pdu);
+            pdu
+        };
+        let mut orch = establish_security_context();
+        for (count, support, expected) in [
+            (1, Some(vec![0x80, 0x02]), &[1u8, 2][..]),
+            (2, None, &[1, 2]),
+            (3, Some(vec![0x7F, 0xFD]), &[]),
+            (4, Some(vec![0x80]), &[1]),
+        ] {
+            orch.handle_downlink(&protect_downlink(&orch, &accept(support), count));
+            assert_eq!(
+                orch.access_identities(),
+                expected.iter().copied().collect(),
+                "accept {count}"
+            );
+        }
     }
 }

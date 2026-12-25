@@ -927,11 +927,11 @@ impl UeApp {
                             )
                             .await;
                         }
-                        NasMessage::RrcResumeFailure { access_barred } => {
-                            warn!("RRC resume failure (access barred: {access_barred})");
+                        NasMessage::RrcResumeFailure { barred, attempt } => {
+                            warn!("RRC resume failure of {attempt} (access barred for {barred})");
                             // TS 24.501 §5.3.1.4 a) (#738): with access barring
                             // the UE stays in RRC inactive indication.
-                            let outs = orch.on_rrc_resume_failure(access_barred);
+                            let outs = orch.on_rrc_resume_failure(barred, attempt);
                             process_mm_outputs(
                                 outs,
                                 &mut orch,
@@ -944,9 +944,9 @@ impl UeApp {
                             )
                             .await;
                         }
-                        NasMessage::AccessBarringAlleviated => {
+                        NasMessage::AccessBarringAlleviated { categories } => {
                             // TS 38.331 §5.3.14.4 (#738): the held uplink asks again.
-                            let outs = orch.on_access_barring_alleviated();
+                            let outs = orch.on_access_barring_alleviated(categories);
                             process_mm_outputs(
                                 outs,
                                 &mut orch,
@@ -959,11 +959,11 @@ impl UeApp {
                             )
                             .await;
                         }
-                        NasMessage::AccessBarred => {
+                        NasMessage::AccessBarred { barred, attempt } => {
                             // TS 24.501 §5.5.1.2.7 b), ba), §5.6.1.7 (#743, #744):
                             // the procedure is not started; the alleviation starts it.
-                            warn!("RRC: access barred for all categories except 0 and 2");
-                            let outs = orch.on_access_barred();
+                            warn!("RRC: attempt of {attempt} failed, access barred for {barred}");
+                            let outs = orch.on_access_barred(barred, attempt);
                             process_mm_outputs(
                                 outs,
                                 &mut orch,
@@ -1747,7 +1747,8 @@ async fn send_registration(
 
 /// Hands the AS the 5G-S-TMSI to match PCCH paging records against (TS 38.331
 /// §5.3.2.3), and the identity that routes an initial NAS message to the AMF of the
-/// UE (TS 24.501 §5.3.1.1), each when it changed since it was last signalled.
+/// UE (TS 24.501 §5.3.1.1), and the access identities for the access barring check
+/// (§4.5.2), each when it changed since it was last signalled.
 async fn sync_as_identities(
     orch: &mut nextgsim_ue::nas::mm::MmOrchestrator,
     task_base: &UeTaskBase,
@@ -1760,6 +1761,12 @@ async fn sync_as_identities(
         let _ = task_base
             .rrc_tx
             .send(RrcMessage::PagingIdentity { s_tmsi })
+            .await;
+    }
+    if let Some(identities) = orch.take_access_identities_update() {
+        let _ = task_base
+            .rrc_tx
+            .send(RrcMessage::AccessIdentities { identities })
             .await;
     }
     if let Some(identity) = orch.take_registered_identity_update() {

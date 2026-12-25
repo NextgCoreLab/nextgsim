@@ -108,7 +108,6 @@ The five node/infrastructure crates provide a solid 5G NR simulation baseline wi
 | ps-release-all incomplete | `src/app/cli_handler.rs:523-524` | Only releases first PDU session; comment: "In a full implementation, this would queue releases for all sessions" |
 | Simplified Measurement Report only | `src/rrc/task.rs` (`send_measurement_report`) | RRC Setup Complete and RRC Setup Request now use real UPER (`encode_rrc_setup_complete`/`encode_rrc_setup_request` from `nextgsim-rrc`); only the Measurement Report path still builds a simplified byte format. |
 | Simplified handover PDU | `src/rrc/handover.rs:255-304` | `parse_handover_command()` and `build_reconfiguration_complete()` use simplified format |
-| UAC always allows | `src/rrc/task.rs` | UAC (Unified Access Control) check always returns `true` |
 | Cell selection heuristic | `src/main.rs:780` | "Select the cell with best signal (or just the first one for now)" |
 
 ### todo!/unimplemented!/TODO Count

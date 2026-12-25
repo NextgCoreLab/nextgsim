@@ -66,6 +66,10 @@ pub enum ConfigValidationError {
     #[error("Invalid protection scheme: {0}")]
     InvalidProtectionScheme(String),
 
+    /// An access identity that a USIM does not configure
+    #[error("Invalid access identity {0}: must be 1, 2 or 11 to 15")]
+    InvalidAccessIdentity(u8),
+
     /// Invalid session configuration
     #[error("Invalid session configuration: {0}")]
     InvalidSessionConfig(String),
@@ -191,6 +195,15 @@ pub fn validate_ue_config(config: &UeConfig) -> Result<(), ConfigValidationError
             "Protection scheme {} is invalid (must be 0, 1, or 2)",
             config.protection_scheme
         )));
+    }
+
+    // TS 24.501 table 4.5.2.1: 3 is for disaster roaming, 4 to 10 are reserved
+    if let Some(identity) = config
+        .access_identities
+        .iter()
+        .find(|identity| !matches!(identity, 1 | 2 | 11..=15))
+    {
+        return Err(ConfigValidationError::InvalidAccessIdentity(*identity));
     }
 
     // Validate SUPI format if present
@@ -327,6 +340,22 @@ mod tests {
     fn test_validate_valid_config() {
         let config = valid_config();
         assert!(validate_ue_config(&config).is_ok());
+    }
+
+    /// #936: TS 24.501 table 4.5.2.1. 0 is not configured, 3 is for disaster
+    /// roaming and 4 to 10 are reserved.
+    #[test]
+    fn only_the_access_identities_of_a_usim_are_accepted() {
+        let mut config = valid_config();
+        config.access_identities = vec![1, 2, 11, 12, 13, 14, 15];
+        assert!(validate_ue_config(&config).is_ok());
+        for identity in [0, 3, 4, 10, 16] {
+            config.access_identities = vec![1, identity];
+            assert!(matches!(
+                validate_ue_config(&config),
+                Err(ConfigValidationError::InvalidAccessIdentity(refused)) if refused == identity
+            ));
+        }
     }
 
     #[test]
