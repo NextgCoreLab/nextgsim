@@ -31,6 +31,15 @@ pub struct UserPlaneChange {
     pub established: bool,
 }
 
+/// The DRBs that a reconfiguration ends and starts (nextgsim #988).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DrbChanges {
+    /// The DRBs released
+    pub released: Vec<i32>,
+    /// The DRBs established, each with its PDU session. One can be in both lists.
+    pub established: Vec<(i32, i32)>,
+}
+
 /// The DRBs of the current RRC connection, each with the PDU session its
 /// `sdap-Config` named when it was added.
 #[derive(Debug, Default, Clone)]
@@ -52,6 +61,41 @@ impl DrbSessions {
             .values()
             .filter(|&&psi| (1..16).contains(&psi))
             .fold(0, |bits, &psi| bits | (1 << psi))
+    }
+
+    /// What [`Self::apply`] will change: the DRBs of the current configuration that are
+    /// released (§5.3.5.6.4), and those of the `drb-ToAddModList` that are "not part of
+    /// the current UE configuration" (§5.3.5.6.5).
+    pub fn changes(&self, rbc: &RadioBearerConfig, full_config: bool) -> DrbChanges {
+        let listed = |id: &u8| {
+            rbc.drb_to_release_list
+                .iter()
+                .flat_map(|list| &list.0)
+                .any(|released| released.0 == *id)
+        };
+        let released: Vec<u8> = self
+            .drbs
+            .keys()
+            .copied()
+            .filter(|id| full_config || listed(id))
+            .collect();
+        let established = rbc
+            .drb_to_add_mod_list
+            .iter()
+            .flat_map(|list| &list.0)
+            .filter_map(|drb| {
+                let id = drb.drb_identity.0;
+                let Some(DRB_ToAddModCnAssociation::Sdap_Config(sdap)) = &drb.cn_association else {
+                    return None;
+                };
+                (!self.drbs.contains_key(&id) || released.contains(&id))
+                    .then_some((i32::from(id), i32::from(sdap.pdu_session.0)))
+            })
+            .collect();
+        DrbChanges {
+            released: released.into_iter().map(i32::from).collect(),
+            established,
+        }
     }
 
     /// Apply one reconfiguration's `RadioBearerConfig`: `fullConfig` (§5.3.5.11)
@@ -238,5 +282,29 @@ mod tests {
         drbs.clear();
         assert_eq!(drbs.sessions(), 0);
         assert_eq!(drbs.apply(&add(1, 1), false), vec![up(1)]);
+    }
+
+    /// #988: a DRB that the UE has is not new when it is named again, but is after a
+    /// release or a full configuration, in the same message too.
+    #[test]
+    fn the_drbs_that_end_and_start_988() {
+        let mut drbs = DrbSessions::default();
+        let changes = |released: &[i32], established: &[(i32, i32)]| DrbChanges {
+            released: released.to_vec(),
+            established: established.to_vec(),
+        };
+        assert_eq!(drbs.changes(&add(1, 1), false), changes(&[], &[(1, 1)]));
+        drbs.apply(&add(1, 1), false);
+        drbs.apply(&add(2, 2), false);
+        assert_eq!(drbs.changes(&add(1, 1), false), DrbChanges::default());
+        assert_eq!(drbs.changes(&release(&[1, 9]), false), changes(&[1], &[]));
+        assert_eq!(
+            drbs.changes(&add(1, 1), true),
+            changes(&[1, 2], &[(1, 1)]),
+            "fullConfig"
+        );
+        let mut both = add(3, 1);
+        both.drb_to_release_list = release(&[1]).drb_to_release_list;
+        assert_eq!(drbs.changes(&both, false), changes(&[1], &[(1, 3)]));
     }
 }

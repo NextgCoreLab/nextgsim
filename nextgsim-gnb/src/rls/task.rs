@@ -114,6 +114,8 @@ pub struct RlsTask {
     /// `allocate_drbs` wraps two identities into 1..=32, so inverting it would take a
     /// search that can match the wrong session.
     drb_to_psi: HashMap<(i32, i32), i32>,
+    /// The released DRBs, as `(ue_id, drb_id)`, until they are set up again (#988)
+    released_drbs: std::collections::HashSet<(i32, i32)>,
     /// When this task started, the origin for the PDCP timers.
     #[cfg(feature = "drb-pdcp")]
     started_at: Instant,
@@ -275,6 +277,7 @@ impl RlsTask {
             #[cfg(feature = "drb-pdcp")]
             pdcp_entities: HashMap::new(),
             drb_to_psi: HashMap::new(),
+            released_drbs: Default::default(),
             #[cfg(feature = "drb-pdcp")]
             started_at: Instant::now(),
             load_window_octets: 0,
@@ -327,6 +330,7 @@ impl RlsTask {
             #[cfg(feature = "drb-pdcp")]
             pdcp_entities: HashMap::new(),
             drb_to_psi: HashMap::new(),
+            released_drbs: Default::default(),
             #[cfg(feature = "drb-pdcp")]
             started_at: Instant::now(),
             load_window_octets: 0,
@@ -362,6 +366,7 @@ impl RlsTask {
         #[cfg(feature = "drb-pdcp")]
         self.pdcp_entities.retain(|(u, _), _| *u != ue_id);
         self.drb_to_psi.retain(|(u, _), _| *u != ue_id);
+        self.released_drbs.retain(|(u, _)| *u != ue_id);
         self.inactive_ues.remove(&ue_id);
         self.key_changes.remove(&ue_id);
         self.forget_lost_ue(ue_id);
@@ -382,26 +387,43 @@ impl RlsTask {
     /// setup stated (TS 38.331 §5.3.5.5: the RLC bearer is established from the
     /// received RLC-BearerConfig).
     ///
-    /// An RLC entity already on one of these bearers that belongs to another
-    /// session, or runs another mode, is dropped: the identity is a new bearer
-    /// now, and the next packet creates its entity fresh.
+    /// The DRBs are new: entities that are still there under their identities go, and
+    /// the next use creates them at COUNT 0 (TS 38.323 §5.1.1, #988).
     fn register_session_drbs(&mut self, ue_id: i32, psi: i32, drb_ids: &[i32]) {
-        let mode = RlcMode::from(drb_rlc_mode(&self.task_base.config, psi as u8));
         for &drb_id in drb_ids {
-            let previous = self.drb_to_psi.insert((ue_id, drb_id), psi);
-            let stale = self
-                .rlc_entities
-                .get(&(ue_id, drb_id))
-                .is_some_and(|e| previous.is_some_and(|p| p != psi) || e.mode != mode);
-            if stale {
-                self.rlc_entities.remove(&(ue_id, drb_id));
-                debug!(
-                    "UE[{ue_id}] DRB {drb_id}: set up for PDU session {psi}; the RLC entity \
-                     of its previous use is dropped"
-                );
-            }
+            self.drop_drb(ue_id, drb_id);
+            self.released_drbs.remove(&(ue_id, drb_id));
+            self.drb_to_psi.insert((ue_id, drb_id), psi);
         }
         debug!("UE[{ue_id}]: PDU session {psi} has DRB(s) {drb_ids:?}");
+    }
+
+    /// Release `drb_ids` of `ue_id` (TS 38.331 §5.3.5.6.4, #988). PDCP would deliver what
+    /// it holds (TS 38.323 §5.1.3), but the N3 tunnel of the session has gone before.
+    fn release_session_drbs(&mut self, ue_id: i32, drb_ids: &[i32]) {
+        for &drb_id in drb_ids {
+            self.drop_drb(ue_id, drb_id);
+            self.released_drbs.insert((ue_id, drb_id));
+        }
+        debug!("UE[{ue_id}]: DRB(s) {drb_ids:?} released");
+    }
+
+    /// Drop the L2 entities of one DRB, with the keys, and its record.
+    fn drop_drb(&mut self, ue_id: i32, drb_id: i32) {
+        let key = (ue_id, drb_id);
+        self.rlc_entities.remove(&key);
+        #[cfg(feature = "drb-pdcp")]
+        self.pdcp_entities.remove(&key);
+        self.drb_to_psi.remove(&key);
+    }
+
+    /// Whether `drb_id` is released, so that a PDU on it is discarded.
+    fn is_released(&self, ue_id: i32, drb_id: i32) -> bool {
+        let released = self.released_drbs.contains(&(ue_id, drb_id));
+        if released {
+            debug!("UE[{ue_id}] DRB {drb_id} is released; PDU discarded");
+        }
+        released
     }
 
     /// The PDCP entity for one UE's DRB, created on first use (issue #33).
@@ -1317,6 +1339,9 @@ impl RlsTask {
         // the downlink half), so it keys the entity maps. Without `sdap-dataplane`
         // that number IS the PSI, which is what this line meant before issue #44.
         let drb_id = pdu.payload as i32;
+        if self.is_released(ue_id, drb_id) {
+            return;
+        }
         // The PDU session the bearer belongs to, which is what GTP-U needs: the N3
         // tunnel is per session, and the radio bearer is not.
         let psi = self.psi_for_drb(ue_id, drb_id);
@@ -1565,6 +1590,9 @@ impl RlsTask {
             if waiting.len() == 1 {
                 self.to_rrc.send(RrcMessage::DownlinkDataWaiting { ue_id });
             }
+            return;
+        }
+        if self.is_released(ue_id, drb_id) {
             return;
         }
         let dest = match self.ue_addresses.get(&ue_id) {
@@ -1890,6 +1918,7 @@ impl RlsTask {
             }
         }
         self.drb_to_psi.retain(|(u, _), _| *u != from);
+        self.released_drbs.retain(|(u, _)| *u != from);
         info!("UE[{from}] is the handover arrival UE[{to}]: rebound");
     }
 
@@ -2061,6 +2090,9 @@ impl Task for RlsTask {
                                 RlsMessage::ForgetLostUe { ue_id } => self.forget_lost_ue(ue_id),
                                 RlsMessage::UeStartsAnew { ue_id, rrc_channel, pdu } => {
                                     self.ue_starts_anew(ue_id, rrc_channel, pdu);
+                                }
+                                RlsMessage::ReleaseSessionDrbs { ue_id, drb_ids } => {
+                                    self.release_session_drbs(ue_id, &drb_ids);
                                 }
                                 RlsMessage::RegisterSessionDrbs { ue_id, psi, drb_ids } => {
                                     self.register_session_drbs(ue_id, psi, &drb_ids);
@@ -3825,9 +3857,55 @@ mod tests {
         }
     }
 
-    /// **#683**: a DRB identity set up for a session replaces the RLC entity of
-    /// its previous use by another session, or in another mode; an entity of the
-    /// same session and mode, already carrying traffic, is kept.
+    /// #988: a released DRB has no entity any more, and what still comes on it makes
+    /// none, until it is set up again. The other DRBs of the UE stay.
+    #[tokio::test]
+    async fn a_released_drb_has_no_entities_until_it_is_set_up_again_988() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, mut gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base);
+        task.ue_addresses
+            .insert(1, "127.0.0.1:9".parse().expect("address"));
+        task.register_session_drbs(1, 1, &[1]);
+        task.register_session_drbs(1, 2, &[2]);
+        for drb in [1, 2] {
+            task.handle_downlink_data(1, drb, drb, OctetString::from_slice(&[0x45; 20]))
+                .await;
+        }
+        assert_eq!(task.rlc_entities.len(), 2);
+
+        task.release_session_drbs(1, &[1]);
+        assert!(!task.drb_to_psi.contains_key(&(1, 1)));
+        let mut ue_rlc = RlcEntity::new(RlcMode::UnacknowledgedMode, SnSize::Sn12);
+        ue_rlc.submit_sdu(vec![0x45; 20]);
+        let late = RlsPduTransmission {
+            sti: 0,
+            pdu_type: PduType::Data,
+            pdu_id: 0,
+            payload: 1,
+            pdu: Bytes::from(ue_rlc.build_pdu(MAC_GRANT_BYTES).expect("a PDU")),
+            c_rnti: None,
+            srb: None,
+        };
+        task.handle_uplink_data(1, &late).await;
+        task.handle_downlink_data(1, 1, 1, OctetString::from_slice(&[0x45; 20]))
+            .await;
+        assert!(gtp_rx.try_recv().is_err());
+        let left: Vec<_> = task.rlc_entities.keys().copied().collect();
+        assert_eq!(left, vec![(1, 2)]);
+        #[cfg(feature = "drb-pdcp")]
+        assert!(!task.pdcp_entities.contains_key(&(1, 1)));
+
+        task.register_session_drbs(1, 3, &[1]);
+        assert!(!task.is_released(1, 1));
+        assert_eq!(task.psi_for_drb(1, 1), 3);
+        task.release_session_drbs(1, &[1]);
+        task.release_ue_drbs(1);
+        assert!(!task.is_released(1, 1), "the id can be another UE's");
+    }
+
+    /// **#683**, **#988**: a DRB that is set up starts with a new RLC entity, in the
+    /// session's mode, whatever was there under its identity.
     #[test]
     fn a_drb_setup_replaces_an_entity_of_the_bearers_previous_use_683() {
         let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) = GnbTaskBase::new(
@@ -3846,19 +3924,8 @@ mod tests {
         task.rlc_entity_for(1, 1, 1).submit_sdu(vec![1, 2, 3]);
         task.register_session_drbs(1, 1, &[1, gbr]);
 
-        assert!(
-            !task.rlc_entities.contains_key(&(1, gbr)),
-            "the other session's UM entity is dropped"
-        );
+        assert!(task.rlc_entities.is_empty());
         assert_eq!(task.psi_for_drb(1, gbr), 1);
-        assert!(
-            task.rlc_entities
-                .get_mut(&(1, 1))
-                .expect("PDU session 1's entity")
-                .build_pdu(MAC_GRANT_BYTES)
-                .is_some(),
-            "PDU session 1's own entity is kept, with its queued SDU"
-        );
         assert_eq!(
             task.rlc_entity_for(1, gbr, task.psi_for_drb(1, gbr)).mode,
             RlcMode::AcknowledgedMode,

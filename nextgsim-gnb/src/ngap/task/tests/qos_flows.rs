@@ -12,12 +12,12 @@ use nextgsim_rrc::procedures::rrc_reconfiguration::{
 };
 use tokio::sync::mpsc::Receiver;
 
-type Queue<T> = Receiver<TaskMessage<T>>;
+pub(super) type Queue<T> = Receiver<TaskMessage<T>>;
 
-const UE: i32 = 61;
+pub(super) const UE: i32 = 61;
 
 /// A session item for `psi` with the flows (QFI, 5QI).
-fn setup(psi: u8, flows: &[(u8, u16)]) -> PduSessionResourceSetupItem {
+pub(super) fn setup(psi: u8, flows: &[(u8, u16)]) -> PduSessionResourceSetupItem {
     let mut item = setup_item_with_policy(psi, None);
     let mut data = decode_setup_request_transfer(&item.transfer).expect("transfer");
     data.qos_flows = flows
@@ -79,7 +79,7 @@ async fn modify(task: &mut NgapTask, flows: &[(u8, Option<u8>)], release: &[u8])
     task.handle_pdu_session_resource_modify(1, 1, request).await;
 }
 
-fn messages<T>(queue: &mut Queue<T>) -> Vec<T> {
+pub(super) fn messages<T>(queue: &mut Queue<T>) -> Vec<T> {
     let mut out = Vec::new();
     while let Ok(TaskMessage::Message(msg)) = queue.try_recv() {
         out.push(msg);
@@ -88,7 +88,7 @@ fn messages<T>(queue: &mut Queue<T>) -> Vec<T> {
 }
 
 /// The RRCReconfigurations that went to the RRC task.
-fn reconfigurations(rrc: &mut Queue<RrcMessage>) -> Vec<Vec<u8>> {
+pub(super) fn reconfigurations(rrc: &mut Queue<RrcMessage>) -> Vec<Vec<u8>> {
     messages(rrc)
         .into_iter()
         .filter_map(|msg| match msg {

@@ -3791,9 +3791,11 @@ impl RrcTask {
                     Ok(bytes) => {
                         self.send_uplink_rrc(RrcChannel::UlDcch, OctetString::from_slice(&bytes))
                             .await;
+                        self.resume_drbs().await;
                     }
                     Err(e) => {
                         error!("Failed to encode RRCResumeComplete: {e}");
+                        self.resume_drbs().await;
                         return;
                     }
                 }
@@ -4801,6 +4803,9 @@ impl RrcTask {
         // Regular reconfiguration (no handover)
         debug!("RRC Reconfiguration (no handover) - sending RRC Reconfiguration Complete");
 
+        // The DRBs that end and start, before what the message configures for them (#988)
+        self.change_drbs_of(reconfiguration).await;
+
         // Each DRB's PDCP, RLC and logical channel configuration (#681), first:
         // the keys below create a DRB's PDCP entity when it has none, and that
         // entity has to be the one the network configured.
@@ -4909,6 +4914,44 @@ impl RrcTask {
         // message and only worked because the gNB pinned the tid to 0 (issue #151).
         self.send_reconfiguration_complete(reconfiguration.rrc_transaction_id)
             .await;
+        if reconfiguration.radio_bearer_config.is_some() {
+            self.resume_drbs().await;
+        }
+    }
+
+    /// End the hold of [`Self::change_drbs`] or of a handover (#988). Not while a handover
+    /// is in progress: its own end does it.
+    async fn resume_drbs(&mut self) {
+        if self.handover_source.is_none() {
+            self.send_rls(RlsMessage::ResumeDrbs).await;
+        }
+    }
+
+    /// [`Self::change_drbs`] for a reconfiguration without sync.
+    async fn change_drbs_of(&mut self, reconfiguration: &RrcReconfigurationData) {
+        if let Some(rbc) = reconfiguration
+            .radio_bearer_config
+            .as_ref()
+            .and_then(|bytes| decode_rrc::<RadioBearerConfig>(bytes).ok())
+        {
+            self.change_drbs(&rbc, reconfiguration.full_config).await;
+        }
+    }
+
+    /// Release the DRBs that `rbc` releases, with their entities and keys, and set up
+    /// the new ones (TS 38.331 §5.3.5.6.4, §5.3.5.6.5, #988). User data waits from here:
+    /// the caller ends that with [`Self::resume_drbs`] when the DRBs have their
+    /// configuration and keys.
+    async fn change_drbs(&mut self, rbc: &RadioBearerConfig, full_config: bool) {
+        let changes = self.drb_sessions.changes(rbc, full_config);
+        if changes == Default::default() {
+            return;
+        }
+        // A later re-key keys the DRBs that are left only.
+        self.keyed_drbs
+            .retain(|(_, drb_id, _)| !changes.released.contains(&i32::from(*drb_id)));
+        self.send_rls(RlsMessage::HoldDrbs).await;
+        self.send_rls(RlsMessage::ChangeDrbs(changes)).await;
     }
 
     /// Apply a reconfiguration's DRB releases and additions to
@@ -5072,8 +5115,7 @@ impl RrcTask {
                         // BEARER is the radio bearer identity minus one
                         // (TS 33.501 Annex D.3.1.2) -- the `drb-Identity` the gNB put
                         // on the wire, which is the only value both ends can agree on
-                        // without a shared convention. The gNB's `drb_identity_for`
-                        // computes the same number.
+                        // without a shared convention.
                         bearer: drb_id.saturating_sub(1),
                         tx_direction: DIRECTION_UPLINK,
                     })),
@@ -5631,6 +5673,9 @@ impl RrcTask {
         // §5.3.5.5.2: a reconfigurationWithSync stops T310; while T304 runs the
         // source's radio link is not monitored (§5.3.10.3, #415 review).
         self.rlf_detector.reset();
+        // The target's keys start at COUNT 0 in the target cell, so no user data leaves
+        // with them before (#988). Until the handover completes or T304 expires.
+        self.send_rls(RlsMessage::HoldDrbs).await;
         if let Some(update) = key_update {
             if let Some(key) = new_key {
                 self.apply_master_key_update(update, target_pci, key);
@@ -5789,6 +5834,7 @@ impl RrcTask {
 
             // Send RRC Reconfiguration Complete
             self.send_reconfiguration_complete(transaction_id).await;
+            self.resume_drbs().await;
         }
     }
 
@@ -5844,15 +5890,12 @@ impl RrcTask {
         master_cell_group: Option<&[u8]>,
         full_config: bool,
     ) {
-        if full_config {
-            // §5.3.5.11 released them: a later re-key keys the named DRBs only.
-            self.keyed_drbs.clear();
-        }
         let cell_group = master_cell_group.and_then(|mcg| {
             decode_rrc::<CellGroupConfig>(mcg)
                 .inspect_err(|e| warn!("Could not decode the CellGroupConfig: {e:?}"))
                 .ok()
         });
+        self.change_drbs(rbc, full_config).await;
         // Before the keys, as on the reconfiguration path (#681).
         self.apply_drb_l2_config(rbc, cell_group.as_ref()).await;
         #[cfg(feature = "up-security")]
@@ -5894,6 +5937,7 @@ impl RrcTask {
             );
             self.rekey_drbs().await;
         }
+        self.resume_drbs().await;
     }
 
     /// Sends an `RRCReconfigurationComplete` echoing `transaction_id`
@@ -11987,6 +12031,250 @@ mod tests {
             }
             assert_eq!(installed, vec![(7, 3, vec![9, 10], true)]);
         });
+    }
+
+    /// #988: a DRB that a reconfiguration sets up is announced to the RLS task before its
+    /// configuration, one that it only changes is not, and one that it releases loses its
+    /// entities and is not keyed again.
+    #[test]
+    fn the_rls_task_learns_which_drbs_start_and_end_988() {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_release_reconfiguration_params, encode_rrc_reconfiguration,
+        };
+        let (setup, update) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let release = encode_rrc_reconfiguration(
+            &build_drb_release_reconfiguration_params(2, &[(3, 6)]).expect("build"),
+        )
+        .expect("encode");
+        let changes =
+            |released: &[i32], established: &[(i32, i32)]| super::super::drb_sessions::DrbChanges {
+                released: released.to_vec(),
+                established: established.to_vec(),
+            };
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            while rls_rx.try_recv().is_ok() {}
+            for (pdu, expected) in [
+                (&setup, Some(changes(&[], &[(3, 7)]))),
+                (&update, None),
+                (&release, Some(changes(&[3], &[]))),
+                (&setup, Some(changes(&[], &[(3, 7)]))),
+            ] {
+                task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(pdu))
+                    .await;
+                let mut told = None;
+                let mut held = false;
+                while let Ok(TaskMessage::Message(msg)) = rls_rx.try_recv() {
+                    match msg {
+                        RlsMessage::HoldDrbs => held = true,
+                        RlsMessage::ResumeDrbs => held = false,
+                        #[cfg(feature = "up-security")]
+                        RlsMessage::InstallDrbSecurity { .. } => {
+                            assert_eq!(held, told.is_some(), "user data waits")
+                        }
+                        RlsMessage::ChangeDrbs(changes) => {
+                            assert!(held);
+                            assert!(told.replace(changes).is_none(), "once")
+                        }
+                        RlsMessage::ConfigureDrbL2 { .. } => assert_eq!(told, expected, "first"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(told, expected);
+                assert!(!held);
+                #[cfg(feature = "up-security")]
+                assert_eq!(
+                    task.keyed_drbs.is_empty(),
+                    task.drb_sessions.sessions() == 0
+                );
+            }
+        });
+    }
+
+    /// What [`uplink_at_every_step_988`] changes the DRBs with.
+    #[cfg(feature = "up-security")]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Change988 {
+        Handover,
+        /// The target is not there, and T304 expires
+        FailedHandover,
+        Resume,
+    }
+
+    /// The messages the RRC task sent to the RLS task.
+    #[cfg(feature = "up-security")]
+    fn sent_to_rls_988(rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>) -> Vec<RlsMessage> {
+        let mut out = Vec::new();
+        while let Ok(TaskMessage::Message(msg)) = rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    /// #988, TS 38.331 §5.3.1.2: uplink packets come to the RLS task from the NAS task, so
+    /// one can be handled between any two messages of a change. Gives the RLS task what
+    /// the RRC task sends, with a packet at each place in turn, and reads what arrived at
+    /// the cells with the keys of before and of after: each packet arrives once,
+    /// protected, and each key begins at COUNT 0 and uses no COUNT twice.
+    #[cfg(feature = "up-security")]
+    async fn uplink_at_every_step_988(change: Change988) {
+        use nextgsim_pdcp::{Pdcp, PdcpConfig, PdcpSecurity, UpSecurity, DIRECTION_DOWNLINK};
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            encode_handover_command_with_bearers, HandoverCommandParams, MasterKeyUpdateParams,
+        };
+        let uplink = |n: u8| RlsMessage::UplinkData {
+            psi: 7,
+            data: OctetString::from_slice(&[n; 40]),
+        };
+        let gnb_side = |keys: &AsSecurityContext| {
+            let mut pdcp = Pdcp::new(PdcpConfig::default());
+            pdcp.set_security(Some(PdcpSecurity {
+                security: UpSecurity::new(
+                    keys.k_up_enc,
+                    keys.k_up_int,
+                    keys.ciphering_algorithm.id(),
+                    Some(keys.integrity_algorithm.id()),
+                )
+                .expect("legal"),
+                bearer: 2,
+                tx_direction: DIRECTION_DOWNLINK,
+            }));
+            pdcp
+        };
+        let (setup, _) = setup_and_mapping_update_701(&[0x2E, 0x07, 0x01, 0xCB]);
+        let mut place = 0;
+        loop {
+            let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 64);
+            let mut task = RrcTask::new(task_base);
+            let mut radio = crate::rls::task::tests::RadioSide::new().await;
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
+                .await;
+            let before = task.as_security.clone().expect("keyed");
+            radio
+                .give(RlsMessage::AssignCurrentCell { cell_id: 1 })
+                .await;
+            for msg in sent_to_rls_988(&mut rls_rx) {
+                radio.give(msg).await;
+            }
+            radio.give(uplink(1)).await;
+
+            if change == Change988::Resume {
+                let release = suspending_release(Some(30), vec![1]);
+                task.handle_downlink_rrc(1, RrcChannel::DlDcch, release)
+                    .await;
+                task.handle_uplink_nas_delivery(2, OctetString::from_slice(&[0x7E, 0x00, 0x4D]))
+                    .await;
+                for msg in sent_to_rls_988(&mut rls_rx) {
+                    radio.give(msg).await;
+                }
+                let resume = resume_naming_671(&[one_drb_671(7, 3)]);
+                task.handle_downlink_rrc(1, RrcChannel::DlDcch, resume)
+                    .await;
+                assert_eq!(task.state_machine.state(), RrcState::Connected);
+            } else {
+                let target = if change == Change988::Handover {
+                    2
+                } else {
+                    407
+                };
+                task.handle_signal_changed(2, -70).await;
+                let command = encode_handover_command_with_bearers(
+                    &HandoverCommandParams {
+                        rrc_transaction_id: 0,
+                        target_phys_cell_id: target,
+                        new_ue_identity: 1,
+                        t304_ms: 500,
+                        full_config: true,
+                        master_key_update: Some(MasterKeyUpdateParams {
+                            key_set_change_indicator: false,
+                            next_hop_chaining_count: 0,
+                            nas_container: None,
+                        }),
+                    },
+                    &[one_drb_671(7, 3)],
+                )
+                .expect("the gNB's own encoder");
+                task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&command))
+                    .await;
+                if change == Change988::FailedHandover {
+                    task.handover_manager.expire_t304_for_test();
+                    task.check_guard_timers().await;
+                } else {
+                    assert_eq!(task.serving_cell_id, Some(2), "precondition: completed");
+                }
+            }
+            let after = task.as_security.clone().expect("keyed");
+            assert_eq!(
+                after.k_up_enc == before.k_up_enc,
+                change == Change988::FailedHandover
+            );
+            let mut messages = sent_to_rls_988(&mut rls_rx);
+            let places = messages.len();
+            messages.insert(place, uplink(2));
+            messages.push(uplink(3));
+            for msg in messages {
+                radio.give(msg).await;
+            }
+
+            let mut sides = vec![gnb_side(&before)];
+            if change != Change988::FailedHandover {
+                sides.push(gnb_side(&after));
+            }
+            let mut packets = Vec::new();
+            for (drb_id, pdu) in radio.arrived().await {
+                assert_eq!(drb_id, 3);
+                // Not protected, or a COUNT again: neither side takes it
+                let read: Vec<(usize, Vec<u8>)> = sides
+                    .iter_mut()
+                    .enumerate()
+                    .flat_map(|(side, pdcp)| {
+                        let sdus = pdcp.receive_pdu(&pdu, 0).unwrap_or_default();
+                        sdus.into_iter().map(move |sdu| (side, sdu))
+                    })
+                    .collect();
+                assert_eq!(read.len(), 1, "{change:?}, place {place}: {pdu:02x?}");
+                packets.push((read[0].0, *read[0].1.last().expect("a payload")));
+            }
+            let sides_of: Vec<usize> = packets.iter().map(|(side, _)| *side).collect();
+            assert!(
+                sides_of.is_sorted(),
+                "{change:?}, place {place}: {packets:?}"
+            );
+            assert_eq!(sides_of.last(), Some(&(sides.len() - 1)));
+            let numbers: Vec<u8> = packets.iter().map(|(_, n)| *n).collect();
+            assert_eq!(numbers, [1, 2, 3], "{change:?}, place {place}");
+            if place == places {
+                assert!(places > 3);
+                return;
+            }
+            place += 1;
+        }
+    }
+
+    /// #988: see [`uplink_at_every_step_988`].
+    #[cfg(feature = "up-security")]
+    #[test]
+    fn uplink_during_a_handover_is_protected_and_uses_no_count_twice_988() {
+        run_async(uplink_at_every_step_988(Change988::Handover));
+    }
+
+    /// #988: a handover that fails goes on with the source's keys and COUNTs, and nothing
+    /// stays held.
+    #[cfg(feature = "up-security")]
+    #[test]
+    fn uplink_during_a_failed_handover_goes_on_with_the_sources_keys_988() {
+        run_async(uplink_at_every_step_988(Change988::FailedHandover));
+    }
+
+    /// #988: see [`uplink_at_every_step_988`].
+    #[cfg(feature = "up-security")]
+    #[test]
+    fn uplink_during_a_resume_is_protected_and_uses_no_count_twice_988() {
+        run_async(uplink_at_every_step_988(Change988::Resume));
     }
 
     /// #704: what the RRC task told the RLS task's SDAP rules, in order:

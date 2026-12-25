@@ -3,7 +3,7 @@
 //! This module implements the RLS (Radio Link Simulation) task for the UE,
 //! handling cell search, gNB connection, RRC message transport, and user plane data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio::time::interval;
 use tracing::{debug, error, info, trace, warn};
 
+use crate::rrc::drb_sessions::DrbChanges;
 use crate::tasks::{NasMessage, RlfCause, RlsMessage, RrcMessage, Task, TaskMessage, UeTaskBase};
 
 /// The level reported to RRC for a cell that stopped answering: below
@@ -159,6 +160,19 @@ impl Default for RlsTaskConfig {
 /// One round of gNB hostname resolutions, in `gnb_search_hosts` order (#311).
 type HostResolutions = Vec<(PeerAddr, std::io::Result<Vec<SocketAddr>>)>;
 
+/// How many user data packets wait in each direction while DRBs change (#988). More are
+/// dropped.
+const HELD_DRB_PACKETS: usize = 64;
+
+/// The user data that waits while DRBs change ([`RlsMessage::HoldDrbs`]).
+#[derive(Default)]
+struct HeldDrbData {
+    /// The PDU session and the packet
+    uplink: VecDeque<(i32, OctetString)>,
+    /// The sender and the PDU, as received
+    downlink: VecDeque<(SocketAddr, nextgsim_rls::RlsPduTransmission)>,
+}
+
 /// RLS Task for managing radio link simulation on UE side
 pub struct RlsTask {
     task_base: UeTaskBase,
@@ -223,6 +237,11 @@ pub struct RlsTask {
     /// identities into 1..=32, so inverting it would take a search that can match the
     /// wrong session.
     drb_to_psi: HashMap<i32, i32>,
+    /// The DRB of each PDU session that the network set up first (#988): the one its
+    /// uplink leaves on, when no QoS flow to DRB mapping tells another.
+    session_drb: HashMap<i32, i32>,
+    /// `Some` while DRBs change: no user data is sent or received then (#988).
+    held_drb_data: Option<HeldDrbData>,
     /// What the network configured for each DRB's L2 entities (#681), from
     /// [`RlsMessage::ConfigureDrbL2`], keyed by DRB identity.
     ///
@@ -376,6 +395,8 @@ impl RlsTask {
             #[cfg(feature = "drb-pdcp")]
             pdcp_entities: HashMap::new(),
             drb_to_psi: HashMap::new(),
+            session_drb: HashMap::new(),
+            held_drb_data: None,
             drb_l2: HashMap::new(),
             #[cfg(feature = "sdap-dataplane")]
             sdap_uplink: HashMap::new(),
@@ -659,6 +680,7 @@ impl RlsTask {
         };
         drb(&|rules| rules.qfis.contains(&qfi))
             .or_else(|| drb(&|rules| rules.default_drb))
+            .or_else(|| self.drb_of_session(psi))
             .unwrap_or(psi)
     }
 
@@ -752,11 +774,13 @@ impl RlsTask {
     /// Drop every DRB's L2 entities and DRB-to-session records (#315): no DRB
     /// outlives its RRC connection (TS 38.331 §5.3.11).
     fn release_drbs(&mut self) {
+        self.held_drb_data = None;
         let n = self.rlc_entities.len();
         self.rlc_entities.clear();
         #[cfg(feature = "drb-pdcp")]
         self.pdcp_entities.clear();
         self.drb_to_psi.clear();
+        self.session_drb.clear();
         self.drb_l2.clear();
         #[cfg(feature = "sdap-dataplane")]
         {
@@ -768,12 +792,72 @@ impl RlsTask {
         }
     }
 
+    /// See [`RlsMessage::ResumeDrbs`]. A downlink PDU of a cell that is not the serving
+    /// cell any more is discarded by the transport.
+    async fn resume_drbs(&mut self) {
+        let Some(held) = self.held_drb_data.take() else {
+            return;
+        };
+        for (source, pdu) in held.downlink {
+            self.handle_pdu_transmission(source, &pdu).await;
+        }
+        for (psi, pdu) in held.uplink {
+            self.handle_data_pdu_delivery(psi, pdu).await;
+        }
+    }
+
+    /// See [`RlsMessage::ChangeDrbs`]. A released PDCP entity delivers what it holds
+    /// (TS 38.323 §5.1.3).
+    async fn change_drbs(&mut self, changes: DrbChanges) {
+        for &drb_id in &changes.released {
+            #[cfg(feature = "drb-pdcp")]
+            if let Some(mut pdcp) = self.pdcp_entities.remove(&drb_id) {
+                let held = pdcp.reestablish();
+                self.deliver_held_sdus(held.into_iter().map(|sdu| (drb_id, sdu)).collect())
+                    .await;
+            }
+            self.drop_drb(drb_id);
+        }
+        for &(drb_id, psi) in &changes.established {
+            // Of a packet that came before the DRB
+            self.drop_drb(drb_id);
+            self.drb_to_psi.insert(drb_id, psi);
+            self.session_drb.entry(psi).or_insert(drb_id);
+        }
+        debug!("DRBs changed: {changes:?}");
+    }
+
+    /// Drop the L2 entities of one DRB, with its keys, its configuration and its record.
+    fn drop_drb(&mut self, drb_id: i32) {
+        self.rlc_entities.remove(&drb_id);
+        #[cfg(feature = "drb-pdcp")]
+        self.pdcp_entities.remove(&drb_id);
+        self.drb_l2.remove(&drb_id);
+        self.drb_to_psi.remove(&drb_id);
+        self.session_drb.retain(|_, drb| *drb != drb_id);
+    }
+
+    /// The DRB that carries the uplink of session `psi` without a QoS flow to DRB
+    /// mapping. A session for which the network has set up none has the DRB of its own
+    /// number, unless that is another session's: then `None`.
+    fn drb_of_session(&self, psi: i32) -> Option<i32> {
+        if let Some(drb_id) = self.session_drb.get(&psi) {
+            return Some(*drb_id);
+        }
+        let own = self.drb_to_psi.get(&psi).is_none_or(|other| *other == psi);
+        own.then_some(psi)
+    }
+
     /// Re-establish every DRB (#315) after a handover: RLC entities are dropped
     /// (re-created on next use, which is RLC re-establishment for UM, TS 38.322
     /// §5.1.2, from the DRB's stored configuration, #681), PDCP entities
     /// re-established in place so their keys stay (TS 38.323 §5.1.2), and the
     /// SDUs the PDCP reception buffers held are delivered.
     async fn reestablish_drbs(&mut self) {
+        if let Some(held) = &mut self.held_drb_data {
+            // Of the entities that end here
+            held.downlink.clear();
+        }
         self.rlc_entities.clear();
         #[cfg(feature = "drb-pdcp")]
         {
@@ -1434,6 +1518,17 @@ impl RlsTask {
             return;
         }
 
+        if let Some(held) = self.held_drb_data.as_mut() {
+            if pdu.pdu_type == nextgsim_rls::PduType::Data {
+                if held.downlink.len() < HELD_DRB_PACKETS {
+                    held.downlink.push_back((source, pdu.clone()));
+                } else {
+                    debug!("DRBs change: too much waits; downlink PDU dropped");
+                }
+                return;
+            }
+        }
+
         // Set when an AM bearer received data and may owe a STATUS report; the
         // send happens after the loop so the entity borrow is released first. Names the
         // DRB since issue #44, because that is what `send_pending_am_pdus` keys and what
@@ -1711,6 +1806,14 @@ impl RlsTask {
     /// packet leaves on the DRB the flow is mapped to; without it there is one DRB per
     /// session.
     async fn handle_data_pdu_delivery(&mut self, psi: i32, pdu: OctetString) {
+        if let Some(held) = self.held_drb_data.as_mut() {
+            if held.uplink.len() < HELD_DRB_PACKETS {
+                held.uplink.push_back((psi, pdu));
+            } else {
+                debug!("DRBs change: too much waits; uplink packet dropped");
+            }
+            return;
+        }
         let dest = match self
             .serving_cell
             .and_then(|id| self.cell_addresses.get(&id).copied())
@@ -1744,19 +1847,18 @@ impl RlsTask {
         let _ = qfi;
 
         // Which bearer this session's uplink rides, and what goes on the wire.
-        //
-        // Without the feature there is one DRB per session and its identity IS the
-        // PSI, so this is the number the pre-SDAP path always sent -- byte for byte.
+        let Some(session_drb) = self.drb_of_session(psi) else {
+            debug!("PDU session {psi} has no DRB; uplink packet discarded");
+            return;
+        };
+        // Without the feature there is one DRB per session.
         #[cfg(not(feature = "sdap-dataplane"))]
-        let drb_id = psi;
+        let drb_id = session_drb;
         // With it, the network told the UE which DRB carries the session's default flow
         // and which QFI names that flow. `None` when no mapping has arrived yet -- a
         // packet that beat its RRCReconfiguration -- and then the SDU goes out
-        // unstamped on the PSI-numbered bearer: that is the session's default DRB in
-        // every case (`allocate_drbs` keeps `default_drb_id == psi.clamp(1, 32)`), so
-        // the gNB's entity lookup still lands, and a gNB with the feature on will
-        // discard the headerless SDU rather than mis-deliver it. Dropping it here
-        // instead would lose the first packet of every session to a race.
+        // unstamped on the session's first bearer, and a gNB with the feature on will
+        // discard the headerless SDU rather than mis-deliver it.
         #[cfg(feature = "sdap-dataplane")]
         let (drb_id, sdap_qfi) = match (qfi, self.sdap_uplink.get(&psi)) {
             // TS 37.324 §5.2.1: the DRB that the flow is mapped to, else the default DRB
@@ -1764,10 +1866,10 @@ impl RlsTask {
             (None, Some(binding)) => (binding.drb_id, Some(binding.qfi)),
             (None, None) => {
                 debug!(
-                    "No SDAP uplink mapping for PSI {psi} yet; sending on the PSI-numbered \
-                     default DRB without a header"
+                    "No SDAP uplink mapping for PSI {psi} yet; sending on DRB {session_drb} \
+                     without a header"
                 );
-                (psi, None)
+                (session_drb, None)
             }
         };
 
@@ -1909,6 +2011,11 @@ impl RlsTask {
                 logical_channel,
             } => self.configure_drb_l2(drb_id, pdcp, rlc, logical_channel),
             RlsMessage::ReleaseDrbs => self.release_drbs(),
+            RlsMessage::ChangeDrbs(changes) => self.change_drbs(changes).await,
+            RlsMessage::HoldDrbs => {
+                self.held_drb_data.get_or_insert_default();
+            }
+            RlsMessage::ResumeDrbs => self.resume_drbs().await,
             RlsMessage::ReestablishDrbs => self.reestablish_drbs().await,
             RlsMessage::SetUplinkQos { psi, classifier } => {
                 match classifier {
@@ -2146,9 +2253,64 @@ enum UnknownSourceLog {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nextgsim_common::config::UeConfig;
+
+    /// An RLS task with two cells, for the tests that give it what the RRC task sends
+    /// (#988). It is not running: a test gives it one message after the other.
+    #[cfg(feature = "up-security")]
+    pub(crate) struct RadioSide {
+        task: RlsTask,
+        cells: [UdpSocket; 2],
+    }
+
+    #[cfg(feature = "up-security")]
+    impl RadioSide {
+        pub(crate) async fn new() -> Self {
+            let cells = [
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            ];
+            let addresses = cells.each_ref().map(|c| c.local_addr().unwrap());
+            let (task_base, ..) = UeTaskBase::new(test_config(), 16);
+            let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+            task.cell_search.set_search_space(addresses.to_vec());
+            task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+            for (sti, address) in (0x10..).zip(addresses) {
+                let ack = nextgsim_rls::RlsHeartbeatAck::with_dbm(sti, -60);
+                task.handle_heartbeat_ack(address, &ack).await;
+            }
+            assert_eq!(task.cell_addresses.len(), 2);
+            Self { task, cells }
+        }
+
+        pub(crate) async fn give(&mut self, msg: RlsMessage) {
+            self.task.handle_rls_message(msg).await;
+        }
+
+        /// The user data PDUs that arrived in the two cells, first those of cell 1: the
+        /// DRB and the PDCP PDU of each.
+        pub(crate) async fn arrived(&self) -> Vec<(u32, Vec<u8>)> {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut out = Vec::new();
+            let mut buf = [0u8; 2048];
+            for cell in &self.cells {
+                while let Ok((n, _)) = cell.try_recv_from(&mut buf) {
+                    match codec::decode(&Bytes::copy_from_slice(&buf[..n])) {
+                        Ok(RlsProtocolMessage::PduTransmission(pdu))
+                            if pdu.pdu_type == nextgsim_rls::PduType::Data =>
+                        {
+                            // One octet of UM header: a whole SDU (TS 38.322 §6.2.2.3)
+                            out.push((pdu.payload, pdu.pdu[1..].to_vec()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out
+        }
+    }
 
     fn test_config() -> UeConfig {
         UeConfig {
@@ -2967,6 +3129,135 @@ mod tests {
             RlcMode::UnacknowledgedMode,
             "after a release the DRB has no configuration, and PSI 1 is not in rlc_am_psis"
         );
+    }
+
+    /// #988: a released DRB loses its entities and configuration, one that is set up
+    /// starts without those of before, and the session's uplink goes on its new DRB.
+    #[tokio::test]
+    async fn drbs_that_change_get_new_entities_988() {
+        use nextgsim_rrc::procedures::DrbRlcMode;
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        let change = |released: &[i32], established: &[(i32, i32)]| {
+            RlsMessage::ChangeDrbs(DrbChanges {
+                released: released.to_vec(),
+                established: established.to_vec(),
+            })
+        };
+        task.handle_rls_message(change(&[], &[(1, 1), (17, 1), (2, 2)]))
+            .await;
+        task.configure_drb_l2(1, None, Some(stated_rlc(DrbRlcMode::Acknowledged)), None);
+        for (drb, psi) in [(1, 1), (2, 2), (29, 29)] {
+            task.rlc_entity_for(drb, psi).submit_sdu(vec![1]);
+            #[cfg(feature = "drb-pdcp")]
+            task.pdcp_entity_for(drb).submit_sdu(&[1], 0);
+        }
+        assert_eq!(task.drb_of_session(1), Some(1), "the first one");
+
+        task.handle_rls_message(change(&[1, 17], &[(29, 1)])).await;
+        let left: Vec<i32> = task.rlc_entities.keys().copied().collect();
+        assert_eq!(left, vec![2], "DRB 29 is new too");
+        #[cfg(feature = "drb-pdcp")]
+        assert_eq!(task.pdcp_entities.keys().copied().collect::<Vec<_>>(), [2]);
+        assert!(!task.drb_l2.contains_key(&1));
+        assert_eq!(
+            (task.psi_for_drb(29), task.drb_of_session(1)),
+            (1, Some(29))
+        );
+
+        // DRB 1 is another session's now: session 1 does not fall back to it.
+        task.handle_rls_message(change(&[29], &[(1, 3)])).await;
+        assert_eq!(task.drb_of_session(1), None);
+        assert_eq!(task.drb_of_session(3), Some(1));
+        task.handle_rls_message(RlsMessage::ReleaseDrbs).await;
+        assert_eq!(task.drb_of_session(1), Some(1));
+    }
+
+    /// #988: a downlink PDU that comes before the keys of its DRB waits for them, and
+    /// makes no entity without keys. What waits is bounded, a PDU of the entities before
+    /// a handover does not reach the new ones, and a release ends the hold.
+    #[cfg(feature = "up-security")]
+    #[tokio::test]
+    async fn downlink_waits_for_the_keys_of_its_drb_988() {
+        use nextgsim_pdcp::{
+            Pdcp, PdcpConfig, PdcpSecurity, UpSecurity, DIRECTION_DOWNLINK, DIRECTION_UPLINK,
+        };
+        let keys = |tx_direction| PdcpSecurity {
+            security: UpSecurity::new([1; 16], [2; 16], 2, Some(2)).expect("legal"),
+            bearer: 2,
+            tx_direction,
+        };
+        let install = || RlsMessage::InstallDrbSecurity {
+            psi: 7,
+            drb_id: 3,
+            security: Some(Box::new(keys(DIRECTION_UPLINK))),
+        };
+        let set_up = || {
+            RlsMessage::ChangeDrbs(DrbChanges {
+                released: vec![3],
+                established: vec![(3, 7)],
+            })
+        };
+        let gnb: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let downlink = |n: u8| {
+            let mut pdcp = Pdcp::new(PdcpConfig::default());
+            pdcp.set_security(Some(keys(DIRECTION_DOWNLINK)));
+            pdcp.submit_sdu(&[n; 20], 0);
+            let mut rlc = vec![0u8];
+            rlc.extend(pdcp.take_transmittable(0).remove(0));
+            RlsTransport::new(1).create_data_transmission(3, Bytes::from(rlc))
+        };
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, _rls_rx) =
+            UeTaskBase::new(test_config(), 256);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        task.cell_addresses.insert(1, gnb);
+        task.transport.set_serving_endpoint(1);
+        let mut to_nas = move || {
+            let mut out = Vec::new();
+            while let Ok(TaskMessage::Message(msg)) = nas_rx.try_recv() {
+                if let NasMessage::UplinkDataDelivery { psi, data } = msg {
+                    out.push((psi, *data.data().last().expect("a payload")));
+                }
+            }
+            out
+        };
+
+        for msg in [RlsMessage::HoldDrbs, set_up()] {
+            task.handle_rls_message(msg).await;
+        }
+        task.handle_pdu_transmission(gnb, &downlink(1)).await;
+        assert!(task.pdcp_entities.is_empty() && task.rlc_entities.is_empty());
+        task.handle_rls_message(install()).await;
+        assert!(to_nas().is_empty(), "not before the end of the change");
+        task.handle_rls_message(RlsMessage::ResumeDrbs).await;
+        assert_eq!(to_nas(), [(7, 1)]);
+
+        // A handover: a PDU of the source is not for the new entities
+        task.handle_rls_message(RlsMessage::HoldDrbs).await;
+        task.handle_pdu_transmission(gnb, &downlink(2)).await;
+        for msg in [RlsMessage::ReestablishDrbs, set_up(), install()] {
+            task.handle_rls_message(msg).await;
+        }
+        for n in 0..=HELD_DRB_PACKETS {
+            task.handle_pdu_transmission(gnb, &downlink(3)).await;
+            task.handle_data_pdu_delivery(7, OctetString::from_slice(&[n as u8]))
+                .await;
+        }
+        let held = task.held_drb_data.as_ref().expect("held");
+        assert_eq!(
+            (held.uplink.len(), held.downlink.len()),
+            (HELD_DRB_PACKETS, HELD_DRB_PACKETS)
+        );
+        task.handle_rls_message(RlsMessage::HoldDrbs).await;
+        task.handle_rls_message(RlsMessage::ResumeDrbs).await;
+        assert_eq!(to_nas(), [(7, 3)], "the same COUNT again is discarded");
+        assert!(task.held_drb_data.is_none());
+
+        task.handle_rls_message(RlsMessage::HoldDrbs).await;
+        task.handle_pdu_transmission(gnb, &downlink(4)).await;
+        task.handle_rls_message(RlsMessage::ReleaseDrbs).await;
+        task.handle_rls_message(RlsMessage::ResumeDrbs).await;
+        assert!(to_nas().is_empty() && task.pdcp_entities.is_empty());
     }
 
     /// #681 with `drb-pdcp`: the DRB's PDCP entity is created from the received
