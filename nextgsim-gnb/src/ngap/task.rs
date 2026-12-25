@@ -6881,6 +6881,7 @@ impl NgapTask {
                 master_key_update: Some(MasterKeyUpdateParams {
                     key_set_change_indicator: false,
                     next_hop_chaining_count: ncc,
+                    nas_container: None,
                 }),
             },
             &sessions,

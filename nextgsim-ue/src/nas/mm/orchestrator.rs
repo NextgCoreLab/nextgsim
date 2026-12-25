@@ -720,6 +720,9 @@ pub struct MmOrchestrator {
     /// every later uplink went out unprotected, and protected downlinks were
     /// discarded.
     partial_native: Option<NasSecurityContext>,
+    /// The uplink NAS COUNT of the latest SECURITY MODE COMPLETE, for the K_gNB of a
+    /// key change on the fly (TS 33.501 §6.9.4.4, #941).
+    security_mode_count: Option<u32>,
     /// Whether a secure exchange of NAS messages has been established FOR THE
     /// CURRENT NAS signalling connection (TS 24.501 §4.4.4.2, nextgsim #286).
     ///
@@ -1137,6 +1140,7 @@ impl MmOrchestrator {
             timers: NasTimerManager::new(),
             sec: NasSecurityContext::new_3gpp(),
             partial_native: None,
+            security_mode_count: None,
             secure_exchange: false,
             rrc_inactive: false,
             rrc_resume_requested: false,
@@ -5553,6 +5557,7 @@ impl MmOrchestrator {
         // left behind afterwards — is the KgNB freshness parameter (issue #203; see
         // `derive_kgnb_for_as_security`).
         let smc_complete_ul_count = self.sec.uplink_count().to_u32();
+        self.security_mode_count = Some(smc_complete_ul_count);
         let pdu = self.protect_uplink(
             plain,
             SecurityHeaderType::IntegrityProtectedAndCipheredWithNewSecurityContext,
@@ -5581,6 +5586,13 @@ impl MmOrchestrator {
             outs.push(MmOutput::AsSecurityKgnb(kgnb));
         }
         outs
+    }
+
+    /// The temporary K_gNB of a key change on the fly (TS 33.501 §6.9.4.4): from the
+    /// K_AMF in use and the uplink NAS COUNT of the latest SECURITY MODE COMPLETE.
+    /// `None` when this process has not sent one.
+    pub fn security_mode_kgnb(&self) -> Option<[u8; 32]> {
+        self.derive_kgnb_for_as_security(self.security_mode_count?)
     }
 
     /// The initial NAS message a SECURITY MODE COMPLETE carries in its NAS
@@ -12362,6 +12374,31 @@ mod tests {
         assert_eq!(response.sub_type, EapAkaSubType::AkaChallenge);
         assert!(orch.security_context().keys().has_kamf());
         assert!(orch.timers().t3510.is_running());
+    }
+
+    /// #941, TS 33.501 §6.9.4.4: the K_gNB of a key change on the fly is the one of the
+    /// latest SECURITY MODE COMPLETE, also on a connection that another message opened.
+    #[test]
+    fn the_kgnb_of_a_key_change_is_of_the_latest_security_mode_complete_941() {
+        let kgnb_in = |outs: &[MmOutput]| {
+            outs.iter().find_map(|out| match out {
+                MmOutput::AsSecurityKgnb(kgnb) => Some(*kgnb),
+                _ => None,
+            })
+        };
+        let mut orch = MmOrchestrator::new(test_identity());
+        let _ = orch.start_registration(RegistrationType::InitialRegistration);
+        let auth = build_auth_request_pdu([0, 0, 0, 0, 0, 1], [0x80, 0x00]);
+        let _ = orch.handle_downlink(&auth);
+        assert_eq!(orch.security_mode_kgnb(), None);
+        let smc = build_protected_smc(&orch, 2, 2, None);
+        let of_security_mode = kgnb_in(&orch.handle_downlink(&smc)).expect("a K_gNB");
+        assert_eq!(orch.security_mode_kgnb(), Some(of_security_mode));
+
+        // The next message has another COUNT
+        let of_initial = orch.kgnb_for_initial_nas().expect("a K_gNB");
+        assert_ne!(kgnb_in(&[of_initial]), Some(of_security_mode));
+        assert_eq!(orch.security_mode_kgnb(), Some(of_security_mode));
     }
 
     /// The K_gNB the AMF derives at the uplink COUNT of the message that opens
