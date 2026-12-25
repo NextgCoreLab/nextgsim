@@ -28,7 +28,7 @@ fn sigterm_logs_the_final_stats_and_exits_0() {
             "--route",
             &format!("name=r1,proto=udp,listen=127.0.0.1:{port},target={target},delay_ms=1"),
             "--stats-interval-s",
-            "0",
+            "1",
             "--seed",
             "7",
         ])
@@ -76,17 +76,29 @@ fn sigterm_logs_the_final_stats_and_exits_0() {
     echo.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut buf = [0u8; 8];
     assert_eq!(echo.recv(&mut buf).unwrap(), 1);
+    // The relay counts a packet after its send returns, so the echo can have it first.
+    while !next("relay stats name=r1").contains(" to_target=1 ") {}
 
     // SAFETY: kill(2) on our own child's pid.
     let rc = unsafe { libc::kill(i32::try_from(child.id()).unwrap(), libc::SIGTERM) };
     assert_eq!(rc, 0);
-    let stats = next("relay stats name=r1");
+    // The final stats line is the last one before the stop line.
+    let mut stats = None;
+    let stop = loop {
+        let line = next("");
+        if line.contains("nr-delay-relay: stopping on signal") {
+            break line;
+        }
+        if line.contains("relay stats name=r1") {
+            stats = Some(line);
+        }
+    };
+    let stats = stats.expect("a final stats line");
     assert!(stats.contains(" to_target=1 to_client=0 "), "{stats}");
     assert!(
         stats.ends_with("(delay emulated in userspace relay)"),
         "{stats}"
     );
-    let stop = next("nr-delay-relay: stopping on signal");
     assert!(
         stop.ends_with(&format!(
             "signal {} (delay emulated in userspace relay)",

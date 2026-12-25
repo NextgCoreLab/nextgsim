@@ -6,6 +6,7 @@
 
 use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
+use crate::procedures::initial_ue_message::build_nid;
 use bitvec::prelude::*;
 use thiserror::Error;
 
@@ -86,6 +87,8 @@ pub struct BroadcastPlmnItem {
     pub plmn_identity: [u8; 3],
     /// List of supported S-NSSAIs for this PLMN
     pub slice_support_list: Vec<SNssai>,
+    /// Network Identifier (44 bits) when the PLMN ID and NID identify an SNPN
+    pub nid: Option<u64>,
 }
 
 /// Supported TA (Tracking Area) item for NG Setup Request
@@ -406,7 +409,7 @@ pub(super) fn parse_global_gnb_id(id: &GlobalRANNodeID) -> Option<GnbId> {
     })
 }
 
-fn build_supported_ta_list(ta_list: &[SupportedTaItem]) -> SupportedTAList {
+pub(super) fn build_supported_ta_list(ta_list: &[SupportedTaItem]) -> SupportedTAList {
     let items: Vec<SupportedTAItem> = ta_list
         .iter()
         .map(|ta| {
@@ -433,7 +436,18 @@ fn build_supported_ta_list(ta_list: &[SupportedTaItem]) -> SupportedTAList {
                     BroadcastPLMNItem {
                         plmn_identity: PLMNIdentity(bp.plmn_identity.to_vec()),
                         tai_slice_support_list: SliceSupportList(slice_support_list),
-                        ie_extensions: None,
+                        ie_extensions: bp.nid.map(|nid| {
+                            BroadcastPLMNItemIE_Extensions(vec![
+                                BroadcastPLMNItemIE_Extensions_Entry {
+                                    id: ProtocolExtensionID(ID_NPN_SUPPORT),
+                                    criticality: Criticality(Criticality::REJECT),
+                                    extension_value:
+                                        BroadcastPLMNItemIE_Extensions_EntryExtensionValue::Id_NPN_Support(
+                                            NPN_Support::SNPN(build_nid(nid)),
+                                        ),
+                                },
+                            ])
+                        }),
                     }
                 })
                 .collect();
@@ -988,6 +1002,7 @@ mod tests {
                             sd: Some([0x00, 0x00, 0x01]),
                         },
                     ],
+                    nid: None,
                 }],
             }],
             default_paging_drx: PagingDrx::V128,

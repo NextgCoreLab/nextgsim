@@ -150,6 +150,9 @@ pub struct RrcUeContext {
     pub establishment_cause: i64,
     /// Current RRC connection state
     pub state: RrcState,
+    /// Whether the UE set up its connection on the channel of a RedCap UE (#943);
+    /// `None` for a UE that did not set it up in this cell
+    pub(crate) redcap_indicated: Option<bool>,
     /// RedCap processor for this UE (Rel-17)
     pub redcap: RedCapProcessor,
     /// UPER-encoded UE-NR-Capability container from UECapabilityInformation
@@ -245,6 +248,7 @@ impl RrcUeContext {
             initial_id: None,
             is_initial_id_s_tmsi: false,
             establishment_cause: 0,
+            redcap_indicated: None,
             state: RrcState::Idle,
             redcap: RedCapProcessor::new(),
             nr_capability: None,

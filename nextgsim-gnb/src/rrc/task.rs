@@ -150,6 +150,20 @@ const ETWS_AND_CMAS_INDICATION: u8 = 0x40;
 pub const REESTABLISHMENT_BIND_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(2000);
 
+/// The warning for a UE whose capabilities do not agree with the channel it set up its
+/// connection on (TS 38.300 §16.13.3); `None` when they agree.
+fn redcap_mismatch(ue_id: i32, indicated: bool, declared: bool) -> Option<String> {
+    let (channel, capability) = match (indicated, declared) {
+        (true, false) => ("as a RedCap UE", "does not declare"),
+        (false, true) => ("as a normal UE", "declares"),
+        _ => return None,
+    };
+    Some(format!(
+        "UE[{ue_id}] set up its connection {channel}, but its capability {capability} \
+         supportOfRedCap-r17; the AMF was told what the setup said"
+    ))
+}
+
 /// `sec` re-keyed horizontally for the cell `pci`: KgNB* = KDF(KgNB, PCI,
 /// ARFCN-DL) (TS 33.501 Annex A.11) and new K_RRCint / K_RRCenc from it with
 /// the same algorithms (§6.11: "derive new RRC keys ... based on the K_(gNB)
@@ -830,6 +844,7 @@ impl RrcTask {
         initial_id: i64,
         is_stmsi: bool,
         establishment_cause: i64,
+        redcap: bool,
         data: &OctetString,
     ) {
         if !self.connection_manager.is_barred() {
@@ -838,7 +853,11 @@ impl RrcTask {
                 self.end_lost_connection(ue_id).await;
                 let msg = RlsMessage::UeStartsAnew {
                     ue_id,
-                    rrc_channel: RrcChannel::UlCcch,
+                    rrc_channel: if redcap {
+                        RrcChannel::UlCcchRedCap
+                    } else {
+                        RrcChannel::UlCcch
+                    },
                     pdu: data.clone(),
                 };
                 if let Err(e) = self.task_base.rls_tx.send(msg).await {
@@ -858,6 +877,9 @@ impl RrcTask {
             is_stmsi,
             establishment_cause,
         ) {
+            if let Some(ctx) = self.ue_manager.try_find_ue_mut(result.ue_id) {
+                ctx.redcap_indicated = Some(redcap);
+            }
             self.release_ue_drbs(result.ue_id).await;
             self.send_rrc_message(result.ue_id, result.channel, result.rrc_setup_pdu)
                 .await;
@@ -929,8 +951,9 @@ impl RrcTask {
         );
 
         match channel {
-            RrcChannel::UlCcch | RrcChannel::UlCcch1 => {
-                self.handle_ul_ccch_message(ue_id, &data).await;
+            _ if channel.is_ul_ccch() => {
+                self.handle_ul_ccch_message(ue_id, &data, channel.is_redcap())
+                    .await;
             }
             RrcChannel::UlDcch => {
                 // A re-establishment of this very context waits for its Complete
@@ -962,7 +985,8 @@ impl RrcTask {
         }
     }
 
-    async fn handle_ul_ccch_message(&mut self, ue_id: i32, data: &OctetString) {
+    /// `redcap`: the message came on the channel of a RedCap UE.
+    async fn handle_ul_ccch_message(&mut self, ue_id: i32, data: &OctetString, redcap: bool) {
         if data.len() < 2 {
             warn!("UL-CCCH message too short: {} bytes", data.len());
             return;
@@ -974,7 +998,7 @@ impl RrcTask {
         // for the legacy fallback below rather than for the ASN.1 decoders (which
         // discriminate on the UL-CCCH c1 index and so reject each other's PDUs).
         if let Ok(request) = decode_rrc_reestablishment_request(bytes) {
-            self.handle_rrc_reestablishment_request(ue_id, &request, data)
+            self.handle_rrc_reestablishment_request(ue_id, &request, data, redcap)
                 .await;
             return;
         }
@@ -1029,8 +1053,15 @@ impl RrcTask {
                 initial_id, is_stmsi, establishment_cause
             );
 
-            self.start_rrc_setup(ue_id, initial_id, is_stmsi, establishment_cause, data)
-                .await;
+            self.start_rrc_setup(
+                ue_id,
+                initial_id,
+                is_stmsi,
+                establishment_cause,
+                redcap,
+                data,
+            )
+            .await;
             return;
         }
 
@@ -1058,8 +1089,15 @@ impl RrcTask {
                 let is_stmsi = (bytes[0] & 0x80) != 0;
                 let establishment_cause = bytes.get(6).copied().unwrap_or(3) as i64;
 
-                self.start_rrc_setup(ue_id, initial_id, is_stmsi, establishment_cause, data)
-                    .await;
+                self.start_rrc_setup(
+                    ue_id,
+                    initial_id,
+                    is_stmsi,
+                    establishment_cause,
+                    redcap,
+                    data,
+                )
+                .await;
             }
             // No legacy arm for an RRCReestablishmentRequest. There was one, on
             // 0x24, and nothing ever reached it: the UE's bespoke framing put
@@ -2682,7 +2720,17 @@ impl RrcTask {
                 // `redCapIndication` anywhere in the spec (#105). So this is the
                 // wire-conformant point at which the gNB learns a UE is RedCap,
                 // and the restrictions are applied from here.
-                match parse_nr_capability_redcap(&container.container) {
+                let redcap = parse_nr_capability_redcap(&container.container);
+                let indicated = self
+                    .ue_manager
+                    .try_find_ue(ue_id)
+                    .and_then(|ctx| ctx.redcap_indicated);
+                if let (Ok(declared), Some(indicated)) = (&redcap, indicated) {
+                    if let Some(warning) = redcap_mismatch(ue_id, indicated, *declared) {
+                        warn!("{warning}");
+                    }
+                }
+                match redcap {
                     Ok(true) => {
                         info!(
                             "UE[{}] declared supportOfRedCap-r17 in UE-NR-Capability-v1700 \
@@ -2903,6 +2951,7 @@ impl RrcTask {
         ue_id: i32,
         request: &RrcReestablishmentRequestData,
         data: &OctetString,
+        redcap: bool,
     ) {
         info!(
             "RRC Reestablishment Request on UE[{}]: c_rnti={:#06x}, pci={}, \
@@ -3022,7 +3071,7 @@ impl RrcTask {
                 info!("RRCSetup fallback for UE[{ue_id}] after {rejection:?} (TS 38.331 §5.3.3.1)");
                 // TS 38.413 §9.3.1.111 rrcCause: the UE is re-establishing an existing
                 // connection, so mo-Signalling (3) is the honest cause.
-                self.start_rrc_setup(ue_id, 0, false, 3, data).await;
+                self.start_rrc_setup(ue_id, 0, false, 3, redcap, data).await;
             }
             Err(rejection) => {
                 warn!(
@@ -3988,9 +4037,14 @@ impl RrcTask {
         registered_amf: Option<RegisteredAmf>,
         s_nssai_list: Vec<SNssai>,
     ) {
+        let redcap = self
+            .ue_manager
+            .try_find_ue(ue_id)
+            .is_some_and(|ctx| ctx.redcap_indicated == Some(true));
         let msg = NgapMessage::InitialNasDelivery {
             ue_id,
             pdu,
+            redcap,
             rrc_establishment_cause,
             registered_amf,
             s_nssai_list,
@@ -10473,6 +10527,63 @@ mod tests {
             assert_eq!(to_rls(&mut rls_rx), ["DlCcch to 2"]);
             assert!(asked_to_release(&mut ngap_rx).is_empty());
         }
+    }
+
+    /// #943: the channel of the setup request says whether the UE is a RedCap UE, also when
+    /// RLS delivers the request again under a new id. NGAP gets it with the first NAS message.
+    #[tokio::test]
+    async fn a_redcap_ue_is_known_from_its_setup_request() {
+        use nextgsim_rrc::procedures::rrc_setup::{
+            encode_rrc_setup_complete, RrcSetupCompleteParams,
+        };
+        for channel in [RrcChannel::UlCcch, RrcChannel::UlCcchRedCap] {
+            let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+                GnbTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            secured_context(&mut task);
+            to_rls(&mut rls_rx);
+            let request = setup_request(0x943);
+            task.handle_uplink_rrc(1, channel, request.clone()).await;
+            let again = std::iter::from_fn(|| rls_rx.try_recv().ok()).find_map(|msg| match msg {
+                TaskMessage::Message(RlsMessage::UeStartsAnew { rrc_channel, .. }) => {
+                    Some(rrc_channel)
+                }
+                _ => None,
+            });
+            assert_eq!(again, Some(channel));
+
+            task.handle_uplink_rrc(2, channel, request).await;
+            let complete = encode_rrc_setup_complete(&RrcSetupCompleteParams {
+                registered_amf: None,
+                rrc_transaction_id: 0,
+                selected_plmn_identity: 1,
+                guami_type: None,
+                s_nssai_list: None,
+                dedicated_nas_message: vec![0x7E, 0x00, 0x41],
+                ng_5g_s_tmsi_value: None,
+            })
+            .expect("encode RRCSetupComplete");
+            task.handle_uplink_rrc(2, RrcChannel::UlDcch, OctetString::from_slice(&complete))
+                .await;
+            let told = std::iter::from_fn(|| ngap_rx.try_recv().ok()).find_map(|msg| match msg {
+                TaskMessage::Message(NgapMessage::InitialNasDelivery { redcap, .. }) => {
+                    Some(redcap)
+                }
+                _ => None,
+            });
+            assert_eq!(told, Some(channel == RrcChannel::UlCcchRedCap));
+        }
+    }
+
+    /// The gNB warns when the capabilities say something else than the setup.
+    #[test]
+    fn a_capability_that_disagrees_with_the_setup_gives_a_warning() {
+        assert_eq!(redcap_mismatch(1, true, true), None);
+        assert_eq!(redcap_mismatch(1, false, false), None);
+        let lacking = redcap_mismatch(1, true, false).expect("warning");
+        assert!(lacking.contains("does not declare"), "{lacking}");
+        let extra = redcap_mismatch(1, false, true).expect("warning");
+        assert!(extra.contains("as a normal UE"), "{extra}");
     }
 
     /// The RRCSetup was lost. A UE without an N2 connection keeps its id and gets the

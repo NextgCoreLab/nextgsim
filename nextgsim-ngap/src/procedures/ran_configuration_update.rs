@@ -11,10 +11,11 @@
 
 use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
+use crate::procedures::initial_ue_message::parse_nid;
 use crate::procedures::ng_setup::{
-    build_global_ran_node_id, parse_global_gnb_id, BroadcastPlmnItem, GnbId, MiscCause, NasCause,
-    NgSetupFailureCause, PagingDrx, ProtocolCause, RadioNetworkCause, SNssai, SupportedTaItem,
-    TimeToWaitValue, TransportCause,
+    build_global_ran_node_id, build_supported_ta_list, parse_global_gnb_id, BroadcastPlmnItem,
+    GnbId, MiscCause, NasCause, NgSetupFailureCause, PagingDrx, ProtocolCause, RadioNetworkCause,
+    SNssai, SupportedTaItem, TimeToWaitValue, TransportCause,
 };
 use thiserror::Error;
 
@@ -152,49 +153,6 @@ pub fn build_ran_configuration_update(
     Ok(NGAP_PDU::InitiatingMessage(initiating_message))
 }
 
-fn build_supported_ta_list(ta_list: &[SupportedTaItem]) -> SupportedTAList {
-    let items: Vec<SupportedTAItem> = ta_list
-        .iter()
-        .map(|ta| {
-            let broadcast_plmn_list: Vec<BroadcastPLMNItem> = ta
-                .broadcast_plmn_list
-                .iter()
-                .map(|bp| {
-                    let slice_support_list: Vec<SliceSupportItem> = bp
-                        .slice_support_list
-                        .iter()
-                        .map(|snssai| {
-                            let sd = snssai.sd.map(|sd_bytes| SD(sd_bytes.to_vec()));
-                            SliceSupportItem {
-                                s_nssai: S_NSSAI {
-                                    sst: SST(vec![snssai.sst]),
-                                    sd,
-                                    ie_extensions: None,
-                                },
-                                ie_extensions: None,
-                            }
-                        })
-                        .collect();
-
-                    BroadcastPLMNItem {
-                        plmn_identity: PLMNIdentity(bp.plmn_identity.to_vec()),
-                        tai_slice_support_list: SliceSupportList(slice_support_list),
-                        ie_extensions: None,
-                    }
-                })
-                .collect();
-
-            SupportedTAItem {
-                tac: TAC(ta.tac.to_vec()),
-                broadcast_plmn_list: BroadcastPLMNList(broadcast_plmn_list),
-                ie_extensions: None,
-            }
-        })
-        .collect();
-
-    SupportedTAList(items)
-}
-
 /// Parse a RAN Configuration Update from an NGAP PDU
 pub fn parse_ran_configuration_update(
     pdu: &NGAP_PDU,
@@ -286,6 +244,16 @@ fn parse_supported_ta_list(list: &SupportedTAList) -> Vec<SupportedTaItem> {
                     BroadcastPlmnItem {
                         plmn_identity,
                         slice_support_list,
+                        nid: bp.ie_extensions.as_ref().and_then(|extensions| {
+                            extensions.0.iter().find_map(|e| {
+                                match &e.extension_value {
+                                BroadcastPLMNItemIE_Extensions_EntryExtensionValue::Id_NPN_Support(
+                                    NPN_Support::SNPN(nid),
+                                ) => Some(parse_nid(nid)),
+                                _ => None,
+                            }
+                            })
+                        }),
                     }
                 })
                 .collect();
@@ -483,6 +451,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 1, sd: None }],
+                    nid: None,
                 }],
             }]),
             default_paging_drx: Some(PagingDrx::V128),
@@ -590,6 +559,22 @@ mod tests {
             assert!(bytes.ends_with(&ie), "{bytes:02x?} ends with {ie:02x?}");
             let parsed = decode_ran_configuration_update(&bytes).expect("decode");
             assert_eq!(parsed.global_ran_node_id, Some(gnb_id));
+        }
+    }
+
+    /// #942: the NPN Support IE names the SNPN of a Broadcast PLMN Item.
+    #[test]
+    fn the_nid_is_in_the_broadcast_plmn_item() {
+        // id-NPN-Support (258), reject, 7 octets: sNPN, and the NID.
+        let ie = [0x01, 0x02, 0x00, 7, 0, 0x7A, 0xB0, 0x12, 0x34, 0x56, 0x70];
+        for nid in [None, Some(0x7AB_0123_4567)] {
+            let mut params = create_test_params();
+            params.supported_ta_list.as_mut().unwrap()[0].broadcast_plmn_list[0].nid = nid;
+            let bytes = encode_ran_configuration_update(&params).expect("encode");
+            assert_eq!(bytes.windows(ie.len()).any(|w| w == ie), nid.is_some());
+            let read = decode_ran_configuration_update(&bytes).expect("decode");
+            let tas = read.supported_ta_list.expect("TA list");
+            assert_eq!(tas[0].broadcast_plmn_list[0].nid, nid);
         }
     }
 }

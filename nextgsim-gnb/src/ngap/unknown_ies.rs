@@ -901,6 +901,7 @@ pub(super) mod tests {
                     tac: [0, 0, 1],
                 },
                 time_stamp: None,
+                nid: None,
             },
         })
         .unwrap();

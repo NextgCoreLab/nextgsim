@@ -43,6 +43,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 1, sd: None }],
+                    nid: None,
                 }],
             }],
             default_paging_drx: PagingDrx::V128,
@@ -94,6 +95,7 @@ mod tests {
                             sd: Some([0x00, 0x00, 0x02]),
                         }, // MIoT
                     ],
+                    nid: None,
                 }],
             }],
             default_paging_drx: PagingDrx::V64,
@@ -134,12 +136,14 @@ mod tests {
                     tac: [0x00, 0x00, 0x01],
                 },
                 time_stamp: None,
+                nid: None,
             },
             rrc_establishment_cause: RrcEstablishmentCauseValue::MoSignalling,
             five_g_s_tmsi: None,
             amf_set_id: None,
             ue_context_request: Some(UeContextRequestValue::Requested),
             allowed_nssai: None,
+            redcap: false,
         };
 
         let pdu = build_initial_ue_message(&params).expect("Failed to build");
@@ -186,12 +190,14 @@ mod tests {
                         tac: [0x00, 0x00, 0x01],
                     },
                     time_stamp: None,
+                    nid: None,
                 },
                 rrc_establishment_cause: cause,
                 five_g_s_tmsi: None,
                 amf_set_id: None,
                 ue_context_request: None,
                 allowed_nssai: None,
+                redcap: false,
             };
 
             let pdu = build_initial_ue_message(&params).expect("Failed to build");
@@ -296,6 +302,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 1, sd: None }],
+                    nid: None,
                 }],
             }],
             default_paging_drx: PagingDrx::V128,
@@ -339,12 +346,14 @@ mod tests {
                     tac: [0x00, 0x00, 0x01],
                 },
                 time_stamp: None,
+                nid: None,
             },
             rrc_establishment_cause: RrcEstablishmentCauseValue::MoSignalling,
             five_g_s_tmsi: None,
             amf_set_id: None,
             ue_context_request: Some(UeContextRequestValue::Requested),
             allowed_nssai: None,
+            redcap: false,
         };
 
         let pdu = build_initial_ue_message(&params).unwrap();
@@ -416,6 +425,7 @@ mod tests {
                         sst: 255,
                         sd: Some([0xFF, 0xFF, 0xFF]),
                     }],
+                    nid: None,
                 }],
             }],
             default_paging_drx: PagingDrx::V256,
@@ -443,6 +453,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 0, sd: None }],
+                    nid: None,
                 }],
             }],
             default_paging_drx: PagingDrx::V32,
@@ -474,12 +485,14 @@ mod tests {
                     tac: [0xFF, 0xFF, 0xFF],
                 },
                 time_stamp: Some([0x12, 0x34, 0x56, 0x78]),
+                nid: None,
             },
             rrc_establishment_cause: RrcEstablishmentCauseValue::Emergency,
             five_g_s_tmsi: None,
             amf_set_id: Some(1023), // Max 10-bit value
             ue_context_request: Some(UeContextRequestValue::Requested),
             allowed_nssai: None,
+            redcap: false,
         };
 
         let pdu = build_initial_ue_message(&params).expect("Failed to build");
@@ -654,6 +667,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 1, sd: None }],
+                    nid: None,
                 }],
             }],
             default_paging_drx: PagingDrx::V128,

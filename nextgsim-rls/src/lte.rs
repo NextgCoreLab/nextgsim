@@ -36,7 +36,8 @@ pub fn split_rrc_payload(payload: u32) -> Option<(RrcChannel, u8)> {
     if payload >> 16 != 0 {
         return None;
     }
-    let channel = RrcChannel::from_u32(payload & 0xFF)?;
+    // The RedCap channels are of NR only.
+    let channel = RrcChannel::from_u32(payload & 0xFF).filter(|c| !c.is_redcap())?;
     let lcid = (payload >> 8) as u8;
     let dcch = matches!(channel, RrcChannel::DlDcch | RrcChannel::UlDcch);
     match (dcch, lcid) {
@@ -73,6 +74,7 @@ mod tests {
         assert_eq!(split_rrc_payload(0x0102), None);
         assert_eq!(split_rrc_payload(0x0303), None);
         assert_eq!(split_rrc_payload(0x1_0107), None);
+        assert_eq!(split_rrc_payload(RrcChannel::UlCcchRedCap as u32), None);
         assert_eq!(data_lcid(2), None);
         assert_eq!(data_lcid(3), Some(3));
         assert_eq!(data_lcid(11), None);

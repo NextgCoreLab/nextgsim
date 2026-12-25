@@ -1035,10 +1035,7 @@ impl RlsTask {
         // Update UE address if changed
         self.ue_addresses.insert(ue_id, source);
 
-        let on_ccch = matches!(
-            RrcChannel::from_u32(pdu.payload),
-            Some(RrcChannel::UlCcch | RrcChannel::UlCcch1)
-        );
+        let on_ccch = RrcChannel::from_u32(pdu.payload).is_some_and(|c| c.is_ul_ccch());
         if pdu.pdu_type == PduType::Rrc && on_ccch {
             // The UE starts a connection or establishes it again: what its old
             // SRB1 had not delivered is not awaited any more (#925).
@@ -1133,7 +1130,7 @@ impl RlsTask {
         let on_ccch = match pdu.pdu_type {
             PduType::Data => false,
             PduType::Rrc => match RrcChannel::from_u32(pdu.payload) {
-                Some(RrcChannel::UlCcch | RrcChannel::UlCcch1) => true,
+                Some(channel) if channel.is_ul_ccch() => true,
                 Some(RrcChannel::UlDcch) => false,
                 _ => return,
             },
@@ -4854,7 +4851,12 @@ mod tests {
     /// a new id, and nothing leads to the old one.
     #[tokio::test]
     async fn a_returned_ue_that_starts_anew_gets_a_new_id() {
-        for channel in [RrcChannel::UlCcch, RrcChannel::UlCcch1] {
+        for channel in [
+            RrcChannel::UlCcch,
+            RrcChannel::UlCcch1,
+            RrcChannel::UlCcchRedCap,
+            RrcChannel::UlCcch1RedCap,
+        ] {
             let (mut task, mut rrc_rx) = cell_with_a_lost_ue().await;
             hear(&mut task).await;
             uplink(&mut task, PduType::Rrc, channel as u32).await;

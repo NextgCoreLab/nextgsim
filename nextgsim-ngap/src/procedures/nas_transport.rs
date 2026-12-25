@@ -7,7 +7,7 @@
 use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
 use crate::procedures::initial_ue_message::{
-    build_nr_cgi, build_tai, parse_nr_cgi, parse_tai, UserLocationInfoNr,
+    build_user_location_info, parse_nr_location, UserLocationInfoNr,
 };
 use thiserror::Error;
 
@@ -487,21 +487,6 @@ pub fn build_uplink_nas_transport(
     Ok(NGAP_PDU::InitiatingMessage(initiating_message))
 }
 
-pub(crate) fn build_user_location_info(info: &UserLocationInfoNr) -> UserLocationInformation {
-    let nr_cgi = build_nr_cgi(&info.nr_cgi);
-    let tai = build_tai(&info.tai);
-    let time_stamp = info.time_stamp.map(|ts| TimeStamp(ts.to_vec()));
-
-    let user_location_info_nr = UserLocationInformationNR {
-        nr_cgi,
-        tai,
-        time_stamp,
-        ie_extensions: None,
-    };
-
-    UserLocationInformation::UserLocationInformationNR(user_location_info_nr)
-}
-
 /// Parse an Uplink NAS Transport message from an NGAP PDU
 ///
 /// # Arguments
@@ -575,25 +560,9 @@ pub fn parse_uplink_nas_transport(
 fn parse_user_location_info(
     info: &UserLocationInformation,
 ) -> Result<UserLocationInfoNr, NasTransportError> {
-    match info {
-        UserLocationInformation::UserLocationInformationNR(nr_info) => {
-            let nr_cgi = parse_nr_cgi(&nr_info.nr_cgi);
-            let tai = parse_tai(&nr_info.tai);
-            let time_stamp = nr_info
-                .time_stamp
-                .as_ref()
-                .and_then(|ts| ts.0.as_slice().try_into().ok());
-
-            Ok(UserLocationInfoNr {
-                nr_cgi,
-                tai,
-                time_stamp,
-            })
-        }
-        _ => Err(NasTransportError::InvalidIeValue(
-            "Expected UserLocationInformationNR".to_string(),
-        )),
-    }
+    parse_nr_location(info).ok_or_else(|| {
+        NasTransportError::InvalidIeValue("Expected UserLocationInformationNR".to_string())
+    })
 }
 
 // ============================================================================
@@ -741,6 +710,7 @@ mod tests {
                     tac: [0x00, 0x00, 0x01], // TAC = 1
                 },
                 time_stamp: None,
+                nid: None,
             },
         }
     }

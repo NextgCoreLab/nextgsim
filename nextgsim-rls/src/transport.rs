@@ -41,6 +41,12 @@ pub enum RrcChannel {
     /// Short Message (TS 38.331 §6.5): one octet on the PDCCH, addressed with
     /// the P-RNTI, no RRC PDU
     ShortMessage = 8,
+    /// UL-CCCH of a RedCap UE. The MAC layer has a logical channel ID of its own for
+    /// it (35, TS 38.321 table 6.2.1-2), by which the gNB knows the UE as RedCap from
+    /// its first message on (TS 38.300 §16.13.3)
+    UlCcchRedCap = 9,
+    /// UL-CCCH1 of a RedCap UE (logical channel ID 36)
+    UlCcch1RedCap = 10,
 }
 
 impl RrcChannel {
@@ -56,6 +62,8 @@ impl RrcChannel {
             6 => Some(Self::UlCcch1),
             7 => Some(Self::UlDcch),
             8 => Some(Self::ShortMessage),
+            9 => Some(Self::UlCcchRedCap),
+            10 => Some(Self::UlCcch1RedCap),
             _ => None,
         }
     }
@@ -75,7 +83,27 @@ impl RrcChannel {
 
     /// Returns true if this is an uplink channel
     pub fn is_uplink(&self) -> bool {
-        matches!(self, Self::UlCcch | Self::UlCcch1 | Self::UlDcch)
+        self.is_ul_ccch() || *self == Self::UlDcch
+    }
+
+    /// Returns true for the uplink common control channels, on which a UE sets up,
+    /// resumes or re-establishes a connection
+    pub fn is_ul_ccch(&self) -> bool {
+        matches!(self, Self::UlCcch | Self::UlCcch1) || self.is_redcap()
+    }
+
+    /// Returns true if the channel identifies the sender as a RedCap UE
+    pub fn is_redcap(&self) -> bool {
+        matches!(self, Self::UlCcchRedCap | Self::UlCcch1RedCap)
+    }
+
+    /// The channel that a RedCap UE uses in place of this one
+    pub fn for_redcap_ue(self) -> Self {
+        match self {
+            Self::UlCcch => Self::UlCcchRedCap,
+            Self::UlCcch1 => Self::UlCcch1RedCap,
+            other => other,
+        }
     }
 }
 
@@ -380,7 +408,9 @@ mod tests {
         assert_eq!(RrcChannel::from_u32(7), Some(RrcChannel::UlDcch));
         assert_eq!(RrcChannel::from_u32(8), Some(RrcChannel::ShortMessage));
         assert!(RrcChannel::ShortMessage.is_downlink());
-        assert_eq!(RrcChannel::from_u32(9), None);
+        assert_eq!(RrcChannel::from_u32(9), Some(RrcChannel::UlCcchRedCap));
+        assert_eq!(RrcChannel::from_u32(10), Some(RrcChannel::UlCcch1RedCap));
+        assert_eq!(RrcChannel::from_u32(11), None);
     }
 
     #[test]
@@ -562,5 +592,19 @@ mod tests {
         );
 
         assert!(matches!(result, Err(RlfCause::PduIdFull)));
+    }
+
+    /// #943: a RedCap UE marks its UL-CCCH messages only, and the mark survives the wire.
+    #[test]
+    fn the_ccch_of_a_redcap_ue_is_marked() {
+        for value in 0..=8 {
+            let channel = RrcChannel::from_u32(value).unwrap();
+            assert!(!channel.is_redcap());
+            let marked = channel.for_redcap_ue();
+            assert_eq!(marked.is_redcap(), channel.is_ul_ccch(), "{channel:?}");
+            assert_eq!(marked.is_uplink(), channel.is_uplink(), "{channel:?}");
+            assert_eq!(marked.is_ul_ccch(), channel.is_ul_ccch(), "{channel:?}");
+            assert_eq!(RrcChannel::from_u32(marked as u32), Some(marked));
+        }
     }
 }

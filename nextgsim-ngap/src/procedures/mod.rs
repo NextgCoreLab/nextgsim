@@ -31,11 +31,9 @@ pub mod ue_context_release;
 pub mod ue_radio_capability;
 pub mod warning;
 
-pub use error_indication::*;
-// Note: handover exports UserLocationInfoNr which conflicts with initial_ue_message
-// Use explicit imports when both are needed
 pub use ai_native::*;
 pub use amf_status_indication::*;
+pub use error_indication::*;
 #[allow(ambiguous_glob_reexports)]
 pub use handover::*;
 pub use handover_preparation_failure::*;

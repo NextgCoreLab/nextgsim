@@ -125,13 +125,12 @@ use nextgsim_ngap::procedures::handover::{
     HandoverTypeValue, NrCgiValue as HandoverNrCgiValue, PduSessionResourceAdmittedItem,
     PduSessionResourceFailedToSetupHoAckItem, PduSessionResourceHoRequiredItem,
     SourceToTargetContainerParams, TaiValue, TargetIdValue,
-    UserLocationInfoNr as HandoverUserLocationInfoNr,
 };
 use nextgsim_ngap::procedures::initial_context_setup::{
     decode_initial_context_setup_request, encode_initial_context_setup_response,
     InitialContextSetupResponseParams, UeAggregateMaxBitRate,
 };
-use nextgsim_ngap::procedures::initial_ue_message::{FiveGSTmsi, NrCgi, Tai, UserLocationInfoNr};
+use nextgsim_ngap::procedures::initial_ue_message::{FiveGSTmsi, UserLocationInfoNr};
 use nextgsim_ngap::procedures::location_reporting::{
     decode_location_reporting_control, encode_location_report,
     encode_location_reporting_failure_indication, AreaPresence, LocationReportParams,
@@ -429,6 +428,22 @@ const OVERLOAD_WAIT_TIME_S: u8 = 10;
 /// The largest `UE-Measurement-ID`: `INTEGER (1..15, ..., 16..256)` (TS 38.455
 /// §9.2.4). The RAN-side allocator wraps back to 1 after it.
 const NRPPA_UE_MEASUREMENT_ID_MAX: u16 = 256;
+
+/// The NID of this cell when it is an SNPN cell. A wrong one is refused at start.
+fn snpn_nid(config: &nextgsim_common::config::GnbConfig) -> Option<u64> {
+    config.snpn_config.as_ref()?.nid_value()
+}
+
+/// The User Location Information of a UE in this cell (TS 38.413 §9.3.1.16).
+fn cell_location(config: &nextgsim_common::config::GnbConfig) -> UserLocationInfoNr {
+    let WarningCell { cell, tai, .. } = WarningCell::from_config(config);
+    UserLocationInfoNr {
+        nr_cgi: cell,
+        tai,
+        time_stamp: None,
+        nid: snpn_nid(config),
+    }
+}
 
 /// The C-RNTI a handover-in admission allocates for UE `ue_id`: the UE id reduced
 /// into RNTI-Value (0..65535), unique among the admissions this gNB holds at once.
@@ -1208,6 +1223,7 @@ impl NgapTask {
                     } else {
                         slice_support
                     },
+                    nid: snpn_nid(config),
                 }],
             }],
             default_paging_drx: PagingDrx::V128,
@@ -3742,6 +3758,7 @@ impl NgapTask {
         &mut self,
         ue_id: i32,
         pdu: OctetString,
+        redcap: bool,
         rrc_establishment_cause: i64,
         registered_amf: Option<RegisteredAmf>,
         s_nssai_list: Vec<nextgsim_common::SNssai>,
@@ -3832,29 +3849,10 @@ impl NgapTask {
             .map(|ctx| ctx.stream_id)
             .unwrap_or(1); // Use stream 1 for UE-associated signaling
 
-        // Build User Location Information
-        let config = &self.task_base.config;
-        let plmn_bytes = config.plmn.encode();
-        let tac_bytes = [
-            ((config.tac >> 16) & 0xFF) as u8,
-            ((config.tac >> 8) & 0xFF) as u8,
-            (config.tac & 0xFF) as u8,
-        ];
-
         let params = InitialUeMessageParams {
             ran_ue_ngap_id: ran_ue_ngap_id as u32,
             nas_pdu: pdu.data().to_vec(),
-            user_location_info: UserLocationInfoNr {
-                nr_cgi: NrCgi {
-                    plmn_identity: plmn_bytes,
-                    nr_cell_identity: config.nci,
-                },
-                tai: Tai {
-                    plmn_identity: plmn_bytes,
-                    tac: tac_bytes,
-                },
-                time_stamp: None,
-            },
+            user_location_info: cell_location(&self.task_base.config),
             rrc_establishment_cause: rrc_cause,
             five_g_s_tmsi: registered_amf.and_then(|amf| {
                 Some(FiveGSTmsi {
@@ -3868,6 +3866,7 @@ impl NgapTask {
             // Only an INITIAL UE MESSAGE after a REROUTE NAS REQUEST carries the
             // Allowed NSSAI, which the AMF gave (TS 38.413 §8.6.1.2, §8.6.5.2)
             allowed_nssai: None,
+            redcap,
         };
 
         match encode_initial_ue_message(&params) {
@@ -3918,30 +3917,11 @@ impl NgapTask {
         let amf_ctx_id = ctx.amf_ctx_id;
         let stream = ctx.stream_id;
 
-        // Build User Location Information
-        let config = &self.task_base.config;
-        let plmn_bytes = config.plmn.encode();
-        let tac_bytes = [
-            ((config.tac >> 16) & 0xFF) as u8,
-            ((config.tac >> 8) & 0xFF) as u8,
-            (config.tac & 0xFF) as u8,
-        ];
-
         let params = UplinkNasTransportParams {
             amf_ue_ngap_id,
             ran_ue_ngap_id,
             nas_pdu: pdu.data().to_vec(),
-            user_location_info: UserLocationInfoNr {
-                nr_cgi: NrCgi {
-                    plmn_identity: plmn_bytes,
-                    nr_cell_identity: config.nci,
-                },
-                tai: Tai {
-                    plmn_identity: plmn_bytes,
-                    tac: tac_bytes,
-                },
-                time_stamp: None,
-            },
+            user_location_info: cell_location(&self.task_base.config),
         };
 
         match encode_uplink_nas_transport(&params) {
@@ -5594,6 +5574,7 @@ impl NgapTask {
                     } else {
                         slice_support
                     },
+                    nid: snpn_nid(config),
                 }],
             }]),
             default_paging_drx: Some(PagingDrx::V128),
@@ -7370,16 +7351,14 @@ impl NgapTask {
             return;
         };
         let config = &self.task_base.config;
-        let WarningCell { cell, tai, .. } = WarningCell::from_config(config);
         let gnb = GnbId {
-            plmn_identity: tai.plmn_identity,
+            plmn_identity: config.plmn.encode(),
             gnb_id_value: config.gnb_id(),
             gnb_id_length: config.gnb_id_length,
         };
         let location = UserLocationInfoNr {
-            nr_cgi: cell,
-            tai,
             time_stamp: ctx.inactive_since,
+            ..cell_location(config)
         };
         let areas = report
             .areas
@@ -7454,27 +7433,10 @@ impl NgapTask {
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
     ) {
-        let config = &self.task_base.config;
-        let plmn_bytes = config.plmn.encode();
-        let tac_bytes = [
-            ((config.tac >> 16) & 0xFF) as u8,
-            ((config.tac >> 8) & 0xFF) as u8,
-            (config.tac & 0xFF) as u8,
-        ];
-
         let params = HandoverNotifyParams {
             amf_ue_ngap_id,
             ran_ue_ngap_id,
-            user_location_info: HandoverUserLocationInfoNr {
-                nr_cgi: HandoverNrCgiValue {
-                    plmn_identity: plmn_bytes,
-                    nr_cell_identity: config.nci,
-                },
-                tai: TaiValue {
-                    plmn_identity: plmn_bytes,
-                    tac: tac_bytes,
-                },
-            },
+            user_location_info: cell_location(&self.task_base.config),
         };
 
         match encode_handover_notify(&params) {
@@ -7541,25 +7503,10 @@ impl NgapTask {
             return;
         }
 
-        let config = &self.task_base.config;
-        let plmn_bytes = config.plmn.encode();
-        let tac_bytes = [
-            ((config.tac >> 16) & 0xFF) as u8,
-            ((config.tac >> 8) & 0xFF) as u8,
-            (config.tac & 0xFF) as u8,
-        ];
-
         let params = PathSwitchRequestParams {
             ran_ue_ngap_id: ran_ue_ngap_id as u32,
             source_amf_ue_ngap_id,
-            nr_cgi: NrCgi {
-                plmn_identity: plmn_bytes,
-                nr_cell_identity: config.nci,
-            },
-            tai: Tai {
-                plmn_identity: plmn_bytes,
-                tac: tac_bytes,
-            },
+            user_location_info: cell_location(&self.task_base.config),
             ue_security_capabilities: UeSecurityCapabilityBits::default(),
             sessions,
         };
@@ -8878,6 +8825,7 @@ impl Task for NgapTask {
                     NgapMessage::InitialNasDelivery {
                         ue_id,
                         pdu,
+                        redcap,
                         rrc_establishment_cause,
                         registered_amf,
                         s_nssai_list,
@@ -8885,6 +8833,7 @@ impl Task for NgapTask {
                         self.handle_initial_nas_delivery(
                             ue_id,
                             pdu,
+                            redcap,
                             rrc_establishment_cause,
                             registered_amf,
                             s_nssai_list,
@@ -9665,6 +9614,7 @@ pub(crate) mod tests {
             task.handle_initial_nas_delivery(
                 ue,
                 OctetString::from_slice(&[0x7e, 0x00, 0x4c]),
+                false,
                 3,
                 Some(RegisteredAmf::from_s_tmsi(s_tmsi)),
                 vec![nextgsim_common::SNssai::new(1)],
@@ -9699,6 +9649,7 @@ pub(crate) mod tests {
             task.handle_initial_nas_delivery(
                 ue,
                 OctetString::from_slice(&[0x7e, 0x00, 0x41]),
+                false,
                 3,
                 None,
                 Vec::new(),
@@ -11221,6 +11172,7 @@ pub(crate) mod tests {
         task.handle_initial_nas_delivery(
             42,
             OctetString::from_slice(&[0x7e, 0x00, 0x41]),
+            false,
             3,
             None,
             Vec::new(),
@@ -16529,6 +16481,7 @@ pub(crate) mod tests {
         task.handle_initial_nas_delivery(
             77,
             OctetString::from_slice(&[0x7e, 0x00, 0x41]),
+            false,
             3,
             None,
             Vec::new(),
@@ -16575,6 +16528,7 @@ pub(crate) mod tests {
         task.handle_initial_nas_delivery(
             78,
             OctetString::from_slice(&[0x7e, 0x00, 0x41]),
+            false,
             0,
             None,
             Vec::new(),

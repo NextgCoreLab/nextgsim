@@ -16,7 +16,9 @@ use bitvec::prelude::*;
 
 use crate::codec::generated::*;
 use crate::codec::{decode_aper, decode_ngap_pdu, encode_aper, encode_ngap_pdu, NgapCodecError};
-use crate::procedures::initial_ue_message::{build_nr_cgi, build_tai, NrCgi, Tai};
+use crate::procedures::initial_ue_message::{
+    build_user_location_info, parse_nr_location, UserLocationInfoNr,
+};
 use crate::procedures::ng_setup::NgSetupFailureCause;
 use crate::procedures::transfer::{
     up_security_policy_from_asn, up_security_policy_to_asn, GtpTunnelInfo, UpSecurityPolicy,
@@ -235,9 +237,7 @@ pub struct PathSwitchRequestParams {
     /// AMF UE NGAP ID as known to the source gNB (sourceAMF-UE-NGAP-ID)
     pub source_amf_ue_ngap_id: u64,
     /// User location at the target cell
-    pub nr_cgi: NrCgi,
-    /// TAI of the target cell
-    pub tai: Tai,
+    pub user_location_info: UserLocationInfoNr,
     /// UE security capabilities
     pub ue_security_capabilities: UeSecurityCapabilityBits,
     /// PDU sessions to be switched (at least one)
@@ -251,6 +251,8 @@ pub struct PathSwitchRequestData {
     pub ran_ue_ngap_id: u32,
     /// Source AMF UE NGAP ID
     pub source_amf_ue_ngap_id: u64,
+    /// User location at the target cell
+    pub user_location_info: UserLocationInfoNr,
     /// UE security capabilities
     pub ue_security_capabilities: UeSecurityCapabilityBits,
     /// PDU sessions to be switched
@@ -288,12 +290,7 @@ pub fn build_path_switch_request(
     });
 
     // IE: UserLocationInformation (mandatory)
-    let uli = UserLocationInformation::UserLocationInformationNR(UserLocationInformationNR {
-        nr_cgi: build_nr_cgi(&params.nr_cgi),
-        tai: build_tai(&params.tai),
-        time_stamp: None,
-        ie_extensions: None,
-    });
+    let uli = build_user_location_info(&params.user_location_info);
     protocol_ies.push(PathSwitchRequestProtocolIEs_Entry {
         id: ProtocolIE_ID(ID_USER_LOCATION_INFORMATION),
         criticality: Criticality(Criticality::IGNORE),
@@ -374,6 +371,7 @@ pub fn parse_path_switch_request(pdu: &NGAP_PDU) -> Result<PathSwitchRequestData
 
     let mut ran_ue_ngap_id = None;
     let mut source_amf_ue_ngap_id = None;
+    let mut user_location_info = None;
     let mut ue_security_capabilities = None;
     let mut sessions: Option<Vec<PathSwitchSessionItem>> = None;
 
@@ -384,6 +382,9 @@ pub fn parse_path_switch_request(pdu: &NGAP_PDU) -> Result<PathSwitchRequestData
             }
             PathSwitchRequestProtocolIEs_EntryValue::Id_SourceAMF_UE_NGAP_ID(id) => {
                 source_amf_ue_ngap_id = Some(id.0);
+            }
+            PathSwitchRequestProtocolIEs_EntryValue::Id_UserLocationInformation(info) => {
+                user_location_info = parse_nr_location(info);
             }
             PathSwitchRequestProtocolIEs_EntryValue::Id_UESecurityCapabilities(caps) => {
                 ue_security_capabilities = Some(UeSecurityCapabilityBits {
@@ -414,6 +415,9 @@ pub fn parse_path_switch_request(pdu: &NGAP_PDU) -> Result<PathSwitchRequestData
             .ok_or(PathSwitchError::MissingMandatoryIe("RAN-UE-NGAP-ID"))?,
         source_amf_ue_ngap_id: source_amf_ue_ngap_id
             .ok_or(PathSwitchError::MissingMandatoryIe("SourceAMF-UE-NGAP-ID"))?,
+        user_location_info: user_location_info.ok_or(PathSwitchError::MissingMandatoryIe(
+            "UserLocationInformation",
+        ))?,
         ue_security_capabilities: ue_security_capabilities.ok_or(
             PathSwitchError::MissingMandatoryIe("UESecurityCapabilities"),
         )?,
@@ -799,6 +803,7 @@ pub fn decode_path_switch_request_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procedures::initial_ue_message::{NrCgi, Tai};
 
     fn sample_session() -> PathSwitchSessionItem {
         PathSwitchSessionItem {
@@ -815,13 +820,17 @@ mod tests {
         PathSwitchRequestParams {
             ran_ue_ngap_id: 7,
             source_amf_ue_ngap_id: 4242,
-            nr_cgi: NrCgi {
-                plmn_identity: [0x00, 0xF1, 0x10],
-                nr_cell_identity: 0x10,
-            },
-            tai: Tai {
-                plmn_identity: [0x00, 0xF1, 0x10],
-                tac: [0, 0, 1],
+            user_location_info: UserLocationInfoNr {
+                nr_cgi: NrCgi {
+                    plmn_identity: [0x00, 0xF1, 0x10],
+                    nr_cell_identity: 0x10,
+                },
+                tai: Tai {
+                    plmn_identity: [0x00, 0xF1, 0x10],
+                    tac: [0, 0, 1],
+                },
+                time_stamp: None,
+                nid: None,
             },
             ue_security_capabilities: UeSecurityCapabilityBits::default(),
             sessions: vec![sample_session()],

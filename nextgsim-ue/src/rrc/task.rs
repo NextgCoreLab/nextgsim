@@ -7051,7 +7051,11 @@ impl RrcTask {
             return;
         };
         let msg = RlsMessage::RrcPduDelivery {
-            channel,
+            channel: if self.task_base.config.redcap {
+                channel.for_redcap_ue()
+            } else {
+                channel
+            },
             pdu_id,
             pdu,
         };
@@ -8376,6 +8380,31 @@ mod tests {
                 "and no I-RNTI is stored, or the UE would try to resume from IDLE"
             );
         });
+    }
+
+    /// #943: a RedCap UE sets up and resumes on the channels of a RedCap UE, and uses the
+    /// same UL-DCCH as others.
+    #[test]
+    fn a_redcap_ue_marks_its_ccch_messages() {
+        let (setup, resume) = (RrcChannel::UlCcch, RrcChannel::UlCcch1);
+        let marked = (RrcChannel::UlCcchRedCap, RrcChannel::UlCcch1RedCap);
+        for (redcap, expected) in [(false, (setup, resume)), (true, marked)] {
+            let mut config = test_config();
+            config.redcap = redcap;
+            let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(config, 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                for (channel, on_air) in [
+                    (setup, expected.0),
+                    (resume, expected.1),
+                    (RrcChannel::UlDcch, RrcChannel::UlDcch),
+                ] {
+                    task.send_uplink_rrc(channel, OctetString::from_slice(&[0, 1]))
+                        .await;
+                    assert_eq!(next_uplink_rrc(&mut rls_rx).0, on_air);
+                }
+            });
+        }
     }
 
     /// **#726**, TS 24.501 §5.3.1.4 b): the NAS asks for the suspended connection

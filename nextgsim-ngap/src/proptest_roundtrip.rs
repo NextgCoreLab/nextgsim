@@ -93,6 +93,7 @@ fn ng_setup_request_params() -> impl Strategy<Value = NgSetupRequestParams> {
                             .map(|(plmn_identity, slice_support_list)| BroadcastPlmnItem {
                                 plmn_identity,
                                 slice_support_list,
+                                nid: None,
                             })
                             .collect(),
                     })
@@ -133,6 +134,7 @@ fn initial_ue_message_params() -> impl Strategy<Value = InitialUeMessageParams> 
                     },
                     tai: Tai { plmn_identity, tac },
                     time_stamp: None,
+                    nid: None,
                 },
                 rrc_establishment_cause,
                 five_g_s_tmsi: s_tmsi.map(|(amf_set_id, amf_pointer, five_g_tmsi)| FiveGSTmsi {
@@ -148,6 +150,7 @@ fn initial_ue_message_params() -> impl Strategy<Value = InitialUeMessageParams> 
                 amf_set_id: None,
                 ue_context_request: None,
                 allowed_nssai: None,
+                redcap: false,
             },
         )
 }

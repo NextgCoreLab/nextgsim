@@ -2324,6 +2324,17 @@ pub struct SnpnConfig {
     pub onboarding_enabled: bool,
 }
 
+impl SnpnConfig {
+    /// The NID as a 44-bit value; `None` unless `nid` is 11 hexadecimal digits
+    /// (TS 23.003 §12.7.1).
+    pub fn nid_value(&self) -> Option<u64> {
+        let digits = self.nid.len() == 11 && self.nid.bytes().all(|b| b.is_ascii_hexdigit());
+        digits
+            .then(|| u64::from_str_radix(&self.nid, 16).ok())
+            .flatten()
+    }
+}
+
 /// One configured inter-RAT (E-UTRA) neighbour cell, the measurement source for
 /// events B1 and B2 (TS 38.331 §5.5.4.8, §5.5.4.9).
 ///

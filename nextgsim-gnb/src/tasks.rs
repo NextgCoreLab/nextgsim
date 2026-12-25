@@ -482,6 +482,8 @@ pub enum NgapMessage {
         ue_id: i32,
         /// NAS PDU
         pdu: OctetString,
+        /// The UE set up its connection as a RedCap UE (TS 38.300 §16.13.3)
+        redcap: bool,
         /// RRC establishment cause
         rrc_establishment_cause: i64,
         /// The AMF that the UE is registered with, if it named one

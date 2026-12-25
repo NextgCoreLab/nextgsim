@@ -23,6 +23,7 @@ fn location() -> UserLocationInfoNr {
             tac: [0, 0, 1],
         },
         time_stamp: None,
+        nid: None,
     }
 }
 
@@ -183,6 +184,7 @@ fn a_report_carries_the_location_and_the_presence_in_each_area() {
         ran_ue_ngap_id: 7,
         location: UserLocationInfoNr {
             time_stamp: Some([1, 2, 3, 4]),
+            nid: None,
             ..here
         },
         event: LocationEvent::PresenceInArea,
