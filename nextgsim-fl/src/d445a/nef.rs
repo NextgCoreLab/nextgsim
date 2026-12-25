@@ -55,6 +55,10 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Notify};
 
+/// `maximumNumberOfReports` of a subscription, which has to name an end (TS 29.122 Table
+/// 5.3.2.1.2-1 NOTE 2). Far more than a run needs: the server deletes it.
+const MAX_LOC_REPORTS: u32 = 1000;
+
 /// The callback path prefix; the subscription's id follows.
 pub const CALLBACK_PREFIX: &str = "/fl-af/v1/t8-notify/";
 /// The largest notification body accepted.
@@ -365,6 +369,7 @@ impl Nef {
         let (member, value) = gpsi.monitoring_target();
         let mut body = json!({
             "monitoringType": "LOSS_OF_CONNECTIVITY",
+            "maximumNumberOfReports": MAX_LOC_REPORTS,
             "notificationDestination": format!("{notify_base}{CALLBACK_PREFIX}{callback_id}"),
         });
         body[member] = json!(value);
