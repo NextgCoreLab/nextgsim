@@ -10,6 +10,9 @@
 
 use crate::codec::generated::*;
 use crate::codec::{decode_aper, decode_ngap_pdu, encode_aper, encode_ngap_pdu, NgapCodecError};
+use crate::procedures::location_reporting::{
+    parse_location_reporting_request, LocationReportingRequest,
+};
 use crate::procedures::ng_setup::NgSetupFailureCause;
 use crate::procedures::pdu_session_resource::SnssaiValue;
 use thiserror::Error;
@@ -688,6 +691,8 @@ pub struct HandoverRequestData {
     /// peer omitted the (mandatory) IE.
     pub ue_aggregate_max_bit_rate:
         Option<crate::procedures::initial_context_setup::UeAggregateMaxBitRate>,
+    /// Location Reporting Request Type (optional, TS 38.413 §9.3.1.65)
+    pub location_reporting: Option<LocationReportingRequest>,
 }
 
 /// Parse a Handover Request from an NGAP PDU
@@ -722,6 +727,7 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
     let mut ue_radio_capability_id = None;
     let mut ue_security_capabilities = None;
     let mut ue_aggregate_max_bit_rate = None;
+    let mut location_reporting = None;
     for ie in &request.protocol_i_es.0 {
         match &ie.value {
             HandoverRequestProtocolIEs_EntryValue::Id_AMF_UE_NGAP_ID(id) => {
@@ -757,6 +763,9 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
                     crate::procedures::initial_context_setup::parse_ue_aggregate_max_bit_rate(rate),
                 );
             }
+            HandoverRequestProtocolIEs_EntryValue::Id_LocationReportingRequestType(ie) => {
+                location_reporting = Some(parse_location_reporting_request(ie));
+            }
             _ => {}
         }
     }
@@ -775,6 +784,7 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
         ue_radio_capability_id,
         ue_security_capabilities,
         ue_aggregate_max_bit_rate,
+        location_reporting,
     })
 }
 

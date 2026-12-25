@@ -3201,6 +3201,7 @@ impl RrcTask {
             // Protected already, with the context that is now in the suspended store
             self.send_rrc_pdu(result.ue_id, result.channel, result.rrc_release_pdu)
                 .await;
+            self.tell_ngap_inactivity(ue_id, true).await;
             return;
         }
         warn!("UE[{ue_id}] could not be suspended; releasing instead");
@@ -3234,10 +3235,19 @@ impl RrcTask {
             transaction_id,
             nas_pdu,
         ) {
+            self.tell_ngap_inactivity(result.ue_id, false).await;
             // If there's a NAS PDU, forward it to NGAP as uplink NAS
             if let Some(nas_pdu) = result.nas_pdu {
                 self.send_uplink_nas_delivery(result.ue_id, nas_pdu).await;
             }
+        }
+    }
+
+    /// Tells NGAP that the UE went to RRC_INACTIVE or came back.
+    async fn tell_ngap_inactivity(&self, ue_id: i32, inactive: bool) {
+        let msg = NgapMessage::UeInactivity { ue_id, inactive };
+        if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+            warn!("NGAP not told of the RRC state of UE[{ue_id}]: {e}");
         }
     }
 
@@ -7172,16 +7182,31 @@ mod tests {
             .ul_integrity_failures
     }
 
+    /// What NGAP was told of RRC_INACTIVE: the UE, and whether it is there.
+    fn told_inactivity(
+        ngap_rx: &mut tokio::sync::mpsc::Receiver<TaskMessage<NgapMessage>>,
+    ) -> Vec<(i32, bool)> {
+        std::iter::from_fn(|| ngap_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                TaskMessage::Message(NgapMessage::UeInactivity { ue_id, inactive }) => {
+                    Some((ue_id, inactive))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// #922, TS 33.501 §6.8.2.1.3: the gNB verifies the resumeMAC-I with the old
     /// key, answers on the keys of KgNB*, and tells NGAP so that the DRBs follow.
-    /// A message protected before the suspend is refused after the resume.
+    /// A message protected before the suspend is refused after the resume. NGAP
+    /// learns that the UE is in RRC_INACTIVE and when it has left it (#899).
     #[test]
     fn a_resume_runs_on_the_keys_of_a_new_kgnb_922() {
         use nextgsim_crypto::kdf::derive_kgnb_star;
         use nextgsim_rrc::procedures::dcch_dispatch::{dispatch_dl_dcch, DlDcchMessage};
         use nextgsim_rrc::procedures::rrc_resume::{
-            compute_resume_mac_i, encode_rrc_resume_request1, ResumeCauseValue,
-            RrcResumeRequest1Params,
+            compute_resume_mac_i, encode_rrc_resume_complete, encode_rrc_resume_request1,
+            ResumeCauseValue, RrcResumeCompleteParams, RrcResumeRequest1Params,
         };
         use nextgsim_rrc::procedures::suspend_config::decode_suspend_config;
 
@@ -7226,7 +7251,7 @@ mod tests {
                 resume_cause: ResumeCauseValue::MoData,
             })
             .unwrap();
-            while ngap_rx.try_recv().is_ok() {}
+            assert_eq!(told_inactivity(&mut ngap_rx), [(7, true)]);
             task.handle_uplink_rrc(7, RrcChannel::UlCcch1, OctetString::from_slice(&request))
                 .await;
 
@@ -7237,8 +7262,10 @@ mod tests {
             );
             let mut refreshed = Vec::new();
             while let Ok(TaskMessage::Message(m)) = ngap_rx.try_recv() {
-                if let NgapMessage::AsKeyRefreshed { ue_id, kgnb } = m {
-                    refreshed.push((ue_id, kgnb));
+                match m {
+                    NgapMessage::AsKeyRefreshed { ue_id, kgnb } => refreshed.push((ue_id, kgnb)),
+                    NgapMessage::UeInactivity { .. } => panic!("not resumed yet"),
+                    _ => {}
                 }
             }
             assert_eq!(refreshed, [(7, kgnb)]);
@@ -7253,15 +7280,24 @@ mod tests {
                 .unprotect(0, 0, 1, resume.data())
                 .is_err());
             let resume = new.unprotect(0, 0, 1, resume.data()).expect("the new keys");
-            assert!(matches!(
-                dispatch_dl_dcch(&resume),
-                Ok(DlDcchMessage::RrcResume(_))
-            ));
+            let Ok(DlDcchMessage::RrcResume(resume)) = dispatch_dl_dcch(&resume) else {
+                panic!("an RRCResume");
+            };
             assert!(
                 task.unprotect_ul_dcch(7, &OctetString::from_slice(&before))
                     .is_none(),
                 "a message from before the suspend"
             );
+            let complete = encode_rrc_resume_complete(&RrcResumeCompleteParams {
+                rrc_transaction_id: resume.rrc_transaction_id,
+                dedicated_nas_message: None,
+                selected_plmn_identity: None,
+            })
+            .unwrap();
+            let complete = new.protect(0, 0, 0, &complete);
+            task.handle_uplink_rrc(7, RrcChannel::UlDcch, OctetString::from_slice(&complete))
+                .await;
+            assert_eq!(told_inactivity(&mut ngap_rx), [(7, false)]);
         });
     }
 

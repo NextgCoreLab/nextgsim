@@ -27,6 +27,7 @@
 
 mod amf_context;
 mod amf_selection;
+mod location_reporting;
 mod overload;
 mod positioning;
 pub mod racs;

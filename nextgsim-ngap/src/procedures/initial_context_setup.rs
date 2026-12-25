@@ -6,6 +6,9 @@
 
 use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
+use crate::procedures::location_reporting::{
+    parse_location_reporting_request, LocationReportingRequest,
+};
 use crate::procedures::ng_setup::{
     MiscCause, NasCause, NgSetupFailureCause, ProtocolCause, RadioNetworkCause, TransportCause,
 };
@@ -115,6 +118,8 @@ pub struct InitialContextSetupRequestData {
     pub ue_radio_capability: Option<Vec<u8>>,
     /// UE Radio Capability ID (optional, TS 38.413 §9.3.1.142) -- RACS.
     pub ue_radio_capability_id: Option<Vec<u8>>,
+    /// Location Reporting Request Type (optional, TS 38.413 §9.3.1.65)
+    pub location_reporting: Option<LocationReportingRequest>,
 }
 
 /// Parameters for building an Initial Context Setup Response
@@ -214,6 +219,7 @@ pub fn parse_initial_context_setup_request(
     let mut pdu_session_setup_list: Vec<PduSessionResourceSetupItem> = Vec::new();
     let mut ue_radio_capability: Option<Vec<u8>> = None;
     let mut ue_radio_capability_id: Option<Vec<u8>> = None;
+    let mut location_reporting: Option<LocationReportingRequest> = None;
 
     for ie in &request.protocol_i_es.0 {
         match &ie.value {
@@ -259,6 +265,11 @@ pub fn parse_initial_context_setup_request(
             InitialContextSetupRequestProtocolIEs_EntryValue::Id_UERadioCapabilityID(id) => {
                 ue_radio_capability_id = Some(id.0.clone());
             }
+            InitialContextSetupRequestProtocolIEs_EntryValue::Id_LocationReportingRequestType(
+                ie,
+            ) => {
+                location_reporting = Some(parse_location_reporting_request(ie));
+            }
             _ => {
                 // Ignore other IEs
             }
@@ -289,6 +300,7 @@ pub fn parse_initial_context_setup_request(
         pdu_session_setup_list,
         ue_radio_capability,
         ue_radio_capability_id,
+        location_reporting,
     })
 }
 
