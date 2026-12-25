@@ -12,8 +12,9 @@
 use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
 use crate::procedures::ng_setup::{
-    BroadcastPlmnItem, MiscCause, NasCause, NgSetupFailureCause, PagingDrx, ProtocolCause,
-    RadioNetworkCause, SNssai, SupportedTaItem, TimeToWaitValue, TransportCause,
+    build_global_ran_node_id, parse_global_gnb_id, BroadcastPlmnItem, GnbId, MiscCause, NasCause,
+    NgSetupFailureCause, PagingDrx, ProtocolCause, RadioNetworkCause, SNssai, SupportedTaItem,
+    TimeToWaitValue, TransportCause,
 };
 use thiserror::Error;
 
@@ -51,6 +52,9 @@ pub struct RanConfigurationUpdateParams {
     pub supported_ta_list: Option<Vec<SupportedTaItem>>,
     /// Default Paging DRX (optional)
     pub default_paging_drx: Option<PagingDrx>,
+    /// Global RAN Node ID (optional): the first message on an additional TNL
+    /// association names the gNB with it (TS 38.412 §7, TS 38.413 §8.7.2.2)
+    pub global_ran_node_id: Option<GnbId>,
 }
 
 /// Parsed RAN Configuration Update data
@@ -62,6 +66,8 @@ pub struct RanConfigurationUpdateData {
     pub supported_ta_list: Option<Vec<SupportedTaItem>>,
     /// Default Paging DRX (optional)
     pub default_paging_drx: Option<PagingDrx>,
+    /// Global RAN Node ID, when it is present and names a gNB
+    pub global_ran_node_id: Option<GnbId>,
 }
 
 /// Parsed RAN Configuration Update Acknowledge data
@@ -119,6 +125,17 @@ pub fn build_ran_configuration_update(
             id: ProtocolIE_ID(ID_DEFAULT_PAGING_DRX),
             criticality: Criticality(Criticality::IGNORE),
             value: RANConfigurationUpdateProtocolIEs_EntryValue::Id_DefaultPagingDRX(drx.into()),
+        });
+    }
+
+    // IE: GlobalRANNodeID (optional)
+    if let Some(ref gnb_id) = params.global_ran_node_id {
+        protocol_ies.push(RANConfigurationUpdateProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_GLOBAL_RAN_NODE_ID),
+            criticality: Criticality(Criticality::IGNORE),
+            value: RANConfigurationUpdateProtocolIEs_EntryValue::Id_GlobalRANNodeID(
+                build_global_ran_node_id(gnb_id),
+            ),
         });
     }
 
@@ -205,6 +222,7 @@ pub fn parse_ran_configuration_update(
     let mut ran_node_name: Option<String> = None;
     let mut supported_ta_list: Option<Vec<SupportedTaItem>> = None;
     let mut default_paging_drx: Option<PagingDrx> = None;
+    let mut global_ran_node_id: Option<GnbId> = None;
 
     for ie in &request.protocol_i_es.0 {
         match &ie.value {
@@ -217,6 +235,9 @@ pub fn parse_ran_configuration_update(
             RANConfigurationUpdateProtocolIEs_EntryValue::Id_DefaultPagingDRX(drx) => {
                 default_paging_drx = parse_paging_drx(drx);
             }
+            RANConfigurationUpdateProtocolIEs_EntryValue::Id_GlobalRANNodeID(id) => {
+                global_ran_node_id = parse_global_gnb_id(id);
+            }
             _ => {}
         }
     }
@@ -225,6 +246,7 @@ pub fn parse_ran_configuration_update(
         ran_node_name,
         supported_ta_list,
         default_paging_drx,
+        global_ran_node_id,
     })
 }
 
@@ -464,6 +486,7 @@ mod tests {
                 }],
             }]),
             default_paging_drx: Some(PagingDrx::V128),
+            global_ran_node_id: None,
         }
     }
 
@@ -507,6 +530,7 @@ mod tests {
             ran_node_name: None,
             supported_ta_list: None,
             default_paging_drx: None,
+            global_ran_node_id: None,
         };
 
         let encoded = encode_ran_configuration_update(&params).expect("Failed to encode");
@@ -523,11 +547,49 @@ mod tests {
             ran_node_name: Some("new-gnb-name".to_string()),
             supported_ta_list: None,
             default_paging_drx: None,
+            global_ran_node_id: None,
         };
 
         let encoded = encode_ran_configuration_update(&params).expect("Failed to encode");
         let parsed = decode_ran_configuration_update(&encoded).expect("Failed to decode");
 
         assert_eq!(parsed.ran_node_name, Some("new-gnb-name".to_string()));
+    }
+
+    /// The first message on an additional TNL association. The IE is `0x001b`,
+    /// ignore; its value is by hand from X.691: a CHOICE of 4 (00) and the extension
+    /// bit and optional bit of `GlobalGNB-ID` (00), padding; the PLMN; a CHOICE of 2
+    /// (0) and the length 32 of 22..32 in 4 bits (1010), padding; the 32 bits.
+    #[test]
+    fn the_global_ran_node_id_names_the_gnb() {
+        for (gnb_id_value, gnb_id_length, value) in [
+            (
+                1,
+                32,
+                &[0x00, 0x00, 0xF1, 0x10, 0x50, 0x00, 0x00, 0x00, 0x01][..],
+            ),
+            (
+                0x3F_FFFE,
+                22,
+                &[0x00, 0x00, 0xF1, 0x10, 0x00, 0xFF, 0xFF, 0xF8],
+            ),
+        ] {
+            let gnb_id = GnbId {
+                plmn_identity: [0x00, 0xF1, 0x10],
+                gnb_id_value,
+                gnb_id_length,
+            };
+            let bytes = encode_ran_configuration_update(&RanConfigurationUpdateParams {
+                ran_node_name: None,
+                supported_ta_list: None,
+                default_paging_drx: None,
+                global_ran_node_id: Some(gnb_id.clone()),
+            })
+            .expect("encode");
+            let ie = [&[0x00, 0x1B, 0x40, value.len() as u8], value].concat();
+            assert!(bytes.ends_with(&ie), "{bytes:02x?} ends with {ie:02x?}");
+            let parsed = decode_ran_configuration_update(&bytes).expect("decode");
+            assert_eq!(parsed.global_ran_node_id, Some(gnb_id));
+        }
     }
 }

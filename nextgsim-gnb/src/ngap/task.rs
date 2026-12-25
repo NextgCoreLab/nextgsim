@@ -1005,8 +1005,134 @@ impl NgapTask {
             ctx.on_association_up(association_id, in_streams, out_streams);
         }
 
-        // Send NG Setup Request
-        self.send_ng_setup_request(client_id).await;
+        self.start_association(client_id).await;
+    }
+
+    /// The associations to the AMF of `amf_id`, itself excluded: the configured one
+    /// and those the AMF asked for. Known without a served GUAMI.
+    fn sibling_associations(&self, amf_id: i32) -> impl Iterator<Item = &NgapAmfContext> {
+        let configured = self
+            .amf_contexts
+            .get(&amf_id)
+            .map(NgapAmfContext::configured_association);
+        self.amf_contexts.values().filter(move |ctx| {
+            ctx.ctx_id != amf_id && Some(ctx.configured_association()) == configured
+        })
+    }
+
+    /// Sends the first message on an association that is up. NG SETUP erases the
+    /// configuration of an NG interface that exists (TS 38.413 §8.7.1.1), so it is
+    /// sent only when no association to this AMF is set up. An additional one starts
+    /// with RAN CONFIGURATION UPDATE (TS 38.412 §7, #885).
+    async fn start_association(&mut self, amf_id: i32) {
+        let states: Vec<_> = self
+            .sibling_associations(amf_id)
+            .map(|ctx| (ctx.is_selectable(), ctx.state))
+            .collect();
+        if states.iter().any(|(set_up, _)| *set_up) {
+            if let Some(ctx) = self.amf_contexts.get_mut(&amf_id) {
+                ctx.on_association_update_sent();
+            }
+            self.guard_timers.start(
+                Instant::now(),
+                NG_SETUP_RESPONSE_TIMEOUT,
+                GuardTimer::NgSetupResponse { amf_id },
+            );
+            self.send_ran_configuration_update(amf_id, true).await;
+        } else if states
+            .iter()
+            .any(|(_, state)| *state == AmfState::WaitingNgSetup)
+        {
+            // Its outcome decides what comes first here
+            self.guard_timers.start(
+                Instant::now(),
+                NG_SETUP_BACKOFF_BASE,
+                GuardTimer::NgSetupRetry { amf_id },
+            );
+        } else {
+            self.send_ng_setup_request(amf_id).await;
+        }
+    }
+
+    /// Handles what the AMF sends on an association that waits for the RAN
+    /// CONFIGURATION UPDATE ACKNOWLEDGE.
+    async fn handle_association_update_answer(&mut self, amf_id: i32, pdu_bytes: &[u8]) {
+        if decode_ran_configuration_update_acknowledge(pdu_bytes).is_ok() {
+            self.stop_setup_timers(amf_id);
+            let set_up = self
+                .sibling_associations(amf_id)
+                .find(|ctx| ctx.is_selectable())
+                .cloned();
+            match (set_up, self.amf_contexts.get_mut(&amf_id)) {
+                (Some(other), Some(ctx)) => {
+                    ctx.join(&other);
+                    info!(
+                        "AMF[{amf_id}] is an additional association to the AMF of AMF[{}]",
+                        other.ctx_id
+                    );
+                    // It is not a new AMF
+                    self.pws_restart_indicated.insert(amf_id);
+                    self.update_initialization_status().await;
+                }
+                // The interface has gone with its last association
+                _ => self.send_ng_setup_request(amf_id).await,
+            }
+        } else if let Ok(failure) = decode_ran_configuration_update_failure(pdu_bytes) {
+            self.stop_setup_timers(amf_id);
+            warn!(
+                "AMF[{amf_id}] refuses the additional association: cause={:?}, \
+                 time_to_wait={:?}",
+                failure.cause, failure.time_to_wait
+            );
+            self.end_refused_association(amf_id, failure.time_to_wait)
+                .await;
+        } else {
+            warn!("Unexpected NGAP PDU from AMF[{amf_id}] before its RAN Configuration Update Acknowledge");
+        }
+    }
+
+    fn stop_setup_timers(&mut self, amf_id: i32) {
+        self.guard_timers
+            .cancel(GuardTimer::NgSetupResponse { amf_id });
+        self.guard_timers
+            .cancel(GuardTimer::NgSetupRetry { amf_id });
+    }
+
+    /// Closes an association that the AMF asked for and then refused. A configured
+    /// one stays wanted, so it is tried again after the wait.
+    async fn end_refused_association(
+        &mut self,
+        amf_id: i32,
+        time_to_wait: Option<nextgsim_ngap::procedures::TimeToWaitValue>,
+    ) {
+        let Some(ctx) = self.amf_contexts.get_mut(&amf_id) else {
+            return;
+        };
+        let Some(configured) = ctx.added_to else {
+            ctx.on_ng_setup_attempt_failed();
+            let wait = match time_to_wait {
+                Some(wait) => wait.as_duration(),
+                None => self.ng_setup_backoff(amf_id),
+            };
+            self.guard_timers
+                .start(Instant::now(), wait, GuardTimer::NgSetupRetry { amf_id });
+            return;
+        };
+        self.amf_contexts.remove(&amf_id);
+        let endpoint = self
+            .tnla_client_ids
+            .iter()
+            .find_map(|(endpoint, id)| (*id == amf_id).then_some(*endpoint));
+        if let Some(endpoint) = endpoint {
+            self.tnla_client_ids.remove(&endpoint);
+            if let Some(ctx) = self.amf_contexts.get_mut(&configured) {
+                ctx.on_tnla_removed(&endpoint);
+            }
+        }
+        let msg = SctpMessage::ConnectionClose { client_id: amf_id };
+        if let Err(e) = self.task_base.sctp_tx.send(msg).await {
+            error!("Failed to close the refused association AMF[{amf_id}]: {e}");
+        }
     }
 
     /// Handles SCTP association down event
@@ -4803,7 +4929,7 @@ impl NgapTask {
                     match self.amf_contexts.get(&amf_id).map(|c| c.state) {
                         Some(AmfState::Connected) => {
                             info!("NG Setup retry wait elapsed, re-initiating NG Setup toward AMF {amf_id}");
-                            self.send_ng_setup_request(amf_id).await;
+                            self.start_association(amf_id).await;
                         }
                         Some(state) => {
                             debug!(
@@ -4828,18 +4954,20 @@ impl NgapTask {
                     // of the new ... message is identical". The request is rebuilt
                     // from the same configuration, so it is. Retried after the
                     // backoff, as for a failure without Time to Wait.
-                    let waiting = self
-                        .amf_contexts
-                        .get(&amf_id)
-                        .is_some_and(|c| c.state == AmfState::WaitingNgSetup);
+                    let waiting = self.amf_contexts.get(&amf_id).is_some_and(|c| {
+                        matches!(
+                            c.state,
+                            AmfState::WaitingNgSetup | AmfState::WaitingAssociation
+                        )
+                    });
                     if waiting {
                         if let Some(ctx) = self.amf_contexts.get_mut(&amf_id) {
                             ctx.on_ng_setup_attempt_failed();
                         }
                         let wait = self.ng_setup_backoff(amf_id);
                         warn!(
-                            "No NG Setup Response from AMF {amf_id} within {:?}; \
-                             re-initiating NG Setup in {wait:?}",
+                            "No answer from AMF {amf_id} to the first message within {:?}; \
+                             sending it again in {wait:?}",
                             NG_SETUP_RESPONSE_TIMEOUT
                         );
                         self.guard_timers
@@ -5117,6 +5245,10 @@ impl NgapTask {
                 } else {
                     warn!("Unexpected NGAP PDU while waiting for NG Setup response");
                 }
+            }
+            AmfState::WaitingAssociation => {
+                self.handle_association_update_answer(client_id, pdu_bytes)
+                    .await;
             }
             AmfState::Ready | AmfState::Overloaded => {
                 if !self.check_ap_ids(client_id, stream, pdu_bytes).await {
@@ -5495,7 +5627,10 @@ impl NgapTask {
     /// nothing changes a simulator's configuration except an operator. An automatic
     /// trigger would have to invent a configuration change to have something to
     /// report.
-    async fn send_ran_configuration_update(&mut self, amf_id: i32) {
+    ///
+    /// `on_new_association`: the message is the first one on an additional
+    /// association, so it has the Global RAN Node ID (TS 38.412 §7).
+    async fn send_ran_configuration_update(&mut self, amf_id: i32, on_new_association: bool) {
         let config = &self.task_base.config;
         let plmn_bytes = config.plmn.encode();
         let slice_support: Vec<SNssai> = config
@@ -5524,6 +5659,11 @@ impl NgapTask {
                 }],
             }]),
             default_paging_drx: Some(PagingDrx::V128),
+            global_ran_node_id: on_new_association.then(|| GnbId {
+                plmn_identity: plmn_bytes,
+                gnb_id_value: config.gnb_id(),
+                gnb_id_length: config.gnb_id_length,
+            }),
         };
         match encode_ran_configuration_update(&params) {
             Ok(bytes) => {
@@ -5710,7 +5850,14 @@ impl NgapTask {
                          (usage={:?}, weight={}); connecting as AMF[{new_id}]",
                         item.usage, item.weight_factor
                     );
+                    let configured = self
+                        .amf_contexts
+                        .get(&client_id)
+                        .map_or(client_id, NgapAmfContext::configured_association);
                     self.create_amf_context(new_id);
+                    if let Some(ctx) = self.amf_contexts.get_mut(&new_id) {
+                        ctx.added_to = Some(configured);
+                    }
                     self.tnla_client_ids.insert(endpoint, new_id);
                     if let Some(ctx) = self.amf_contexts.get_mut(&client_id) {
                         ctx.on_tnla_established(endpoint);
@@ -8890,7 +9037,7 @@ impl Task for NgapTask {
                                 .collect(),
                         };
                         for id in targets {
-                            self.send_ran_configuration_update(id).await;
+                            self.send_ran_configuration_update(id, false).await;
                         }
                     }
                     NgapMessage::UeRadioCapabilityInformation {
@@ -8960,6 +9107,7 @@ mod ap_id_tests;
 pub(crate) mod tests {
     mod location_reporting;
     mod qos_flows;
+    mod tnl_associations;
 
     use super::*;
     use crate::tasks::{GnbTaskBase, DEFAULT_CHANNEL_CAPACITY};
@@ -10984,7 +11132,7 @@ pub(crate) mod tests {
         let mut task = NgapTask::new(task_base);
         task.create_amf_context(1);
 
-        task.send_ran_configuration_update(1).await;
+        task.send_ran_configuration_update(1, false).await;
 
         match sctp_rx.try_recv() {
             Ok(TaskMessage::Message(SctpMessage::SendMessage { buffer, stream, .. })) => {

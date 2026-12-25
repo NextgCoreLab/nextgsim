@@ -27,6 +27,9 @@ pub enum AmfState {
     Connected,
     /// NG Setup in progress
     WaitingNgSetup,
+    /// RAN CONFIGURATION UPDATE sent on an additional association, which the AMF
+    /// has to associate with the NG interface (TS 38.412 §7)
+    WaitingAssociation,
     /// NG Setup complete, ready for operation
     Ready,
     /// AMF is overloaded
@@ -39,6 +42,7 @@ impl std::fmt::Display for AmfState {
             AmfState::NotConnected => write!(f, "NotConnected"),
             AmfState::Connected => write!(f, "Connected"),
             AmfState::WaitingNgSetup => write!(f, "WaitingNgSetup"),
+            AmfState::WaitingAssociation => write!(f, "WaitingAssociation"),
             AmfState::Ready => write!(f, "Ready"),
             AmfState::Overloaded => write!(f, "Overloaded"),
         }
@@ -136,6 +140,9 @@ pub struct NgapAmfContext {
     /// failure or no response (#312). Sets the retry backoff; cleared by an NG
     /// Setup Response and by a new association.
     pub ng_setup_failures: u32,
+    /// For an association that the AMF asked for: the configured association to
+    /// the same AMF
+    pub added_to: Option<i32>,
 }
 
 impl NgapAmfContext {
@@ -157,6 +164,7 @@ impl NgapAmfContext {
             next_stream: 1, // Stream 0 is for non-UE-associated signaling
             allocated_streams: HashSet::new(),
             ng_setup_failures: 0,
+            added_to: None,
         }
     }
 
@@ -214,6 +222,31 @@ impl NgapAmfContext {
     /// Marks the AMF as waiting for NG Setup response
     pub fn on_ng_setup_sent(&mut self) {
         self.state = AmfState::WaitingNgSetup;
+    }
+
+    /// The configured association to the AMF of this one: itself, unless the AMF
+    /// asked for this one.
+    pub fn configured_association(&self) -> i32 {
+        self.added_to.unwrap_or(self.ctx_id)
+    }
+
+    /// Marks the association as waiting for the RAN CONFIGURATION UPDATE ACKNOWLEDGE
+    pub fn on_association_update_sent(&mut self) {
+        self.state = AmfState::WaitingAssociation;
+    }
+
+    /// The AMF has associated this association with the NG interface that `other`
+    /// belongs to: what the AMF said there holds here as well.
+    pub fn join(&mut self, other: &Self) {
+        self.state = other.state;
+        self.amf_name.clone_from(&other.amf_name);
+        self.relative_capacity = other.relative_capacity;
+        self.served_guami_list.clone_from(&other.served_guami_list);
+        self.plmn_support_list.clone_from(&other.plmn_support_list);
+        self.overload.clone_from(&other.overload);
+        self.unavailable_guamis
+            .clone_from(&other.unavailable_guamis);
+        self.ng_setup_failures = 0;
     }
 
     /// Overwrites the served GUAMI list (TS 38.413 §8.7.1.2, §8.7.3.2). What was

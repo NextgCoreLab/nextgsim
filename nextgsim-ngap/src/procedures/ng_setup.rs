@@ -111,7 +111,7 @@ pub struct NgSetupRequestParams {
 }
 
 /// gNB ID with PLMN identity
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GnbId {
     /// PLMN Identity (3 bytes)
     pub plmn_identity: [u8; 3],
@@ -389,6 +389,21 @@ pub(super) fn build_global_ran_node_id(gnb_id: &GnbId) -> GlobalRANNodeID {
     };
 
     GlobalRANNodeID::GlobalGNB_ID(global_gnb_id)
+}
+
+/// The gNB that a Global RAN Node ID names; `None` for another kind of node.
+pub(super) fn parse_global_gnb_id(id: &GlobalRANNodeID) -> Option<GnbId> {
+    let GlobalRANNodeID::GlobalGNB_ID(gnb) = id else {
+        return None;
+    };
+    let GNB_ID::GNB_ID(bits) = &gnb.gnb_id else {
+        return None;
+    };
+    Some(GnbId {
+        plmn_identity: gnb.plmn_identity.0.as_slice().try_into().ok()?,
+        gnb_id_value: bits.0.load_be::<u32>(),
+        gnb_id_length: bits.0.len() as u8,
+    })
 }
 
 fn build_supported_ta_list(ta_list: &[SupportedTaItem]) -> SupportedTAList {
