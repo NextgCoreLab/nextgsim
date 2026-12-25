@@ -175,6 +175,9 @@ impl AppTask {
                 self.cli_handler
                     .on_session_parameters_changed(psi as u8, session_ambr);
             }
+            UeStatusUpdate::SessionQosChanged { psi, flows } => {
+                self.cli_handler.on_session_qos_changed(psi as u8, flows);
+            }
             UeStatusUpdate::CmStateChanged { cm_state } => {
                 info!("CM state changed to: {}", cm_state);
                 self.cli_handler.set_cm_state(cm_state);

@@ -18,6 +18,7 @@
 
 mod orchestrator;
 mod procedure;
+pub mod qos;
 mod ursp;
 
 pub use orchestrator::*;

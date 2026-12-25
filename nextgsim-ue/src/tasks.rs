@@ -242,6 +242,13 @@ pub enum UeStatusUpdate {
         /// The Session-AMBR now in force (TS 24.501 §9.11.4.14)
         session_ambr: nextgsim_nas::messages::sm::IeSessionAmbr,
     },
+    /// The QoS flows of a PDU session are new or changed
+    SessionQosChanged {
+        /// PDU session ID
+        psi: i32,
+        /// Each QFI with the parameters of its QoS flow description
+        flows: Vec<(u8, nextgsim_nas::messages::sm::qos::QosFlowParameters)>,
+    },
     /// CM state changed
     CmStateChanged {
         /// New CM state
@@ -1065,6 +1072,14 @@ pub enum RlsMessage {
     /// reconfiguration with sync (handover) moved the UE to a target whose
     /// entities start fresh (TS 38.323 §5.1.2, TS 38.322 §5.1.2).
     ReestablishDrbs,
+    /// The QoS rules that give each uplink packet of a PDU session its QoS flow (from
+    /// NAS, TS 24.501 §6.2.5.1.3); `None` when the session is gone.
+    SetUplinkQos {
+        /// PDU session ID
+        psi: i32,
+        /// The session's rules
+        classifier: Option<crate::rls::uplink_qos::UplinkClassifier>,
+    },
     /// Data PDU delivery (from NAS)
     DataPduDelivery {
         /// PDU session ID

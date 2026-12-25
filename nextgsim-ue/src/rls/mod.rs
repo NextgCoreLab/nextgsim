@@ -17,6 +17,7 @@
 //! Based on UERANSIM's UE RLS implementation from `src/ue/rls/`.
 
 pub mod task;
+pub mod uplink_qos;
 
 // Re-export main types
 pub use task::{RlsTask, RlsTaskConfig, DEFAULT_RLS_PORT};

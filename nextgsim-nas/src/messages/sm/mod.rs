@@ -8,10 +8,12 @@
 //! - PDU Session Establishment messages - [`pdu_session_establishment`]
 //! - PDU Session Modification messages - [`pdu_session_modification`]
 //! - PDU Session Release messages - [`pdu_session_release`]
+//! - The QoS rules and QoS flow descriptions IEs - [`qos`]
 
 pub mod pdu_session_establishment;
 pub mod pdu_session_modification;
 pub mod pdu_session_release;
+pub mod qos;
 
 pub use pdu_session_establishment::*;
 pub use pdu_session_modification::*;

@@ -578,6 +578,79 @@ async fn the_uplink_header_is_added_by_the_ue_and_stripped_by_the_gnb() {
     );
 }
 
+/// The QoS rules of the session give each uplink packet its flow (TS 24.501
+/// §6.2.5.1.3): the voice packet reaches GTP-U as the GBR flow, over the second DRB,
+/// the other one as the default flow. A packet that no rule takes does not arrive.
+#[cfg(feature = "sdap-dataplane")]
+#[tokio::test]
+async fn each_uplink_packet_goes_on_the_flow_of_its_qos_rule() {
+    use nextgsim_gnb::tasks::GtpMessage;
+    use nextgsim_nas::messages::sm::PduSessionTypeValue;
+    use nextgsim_ue::nas::sm::qos::SessionQos;
+    use nextgsim_ue::rls::uplink_qos::UplinkClassifier;
+
+    let mut h = start_harness().await;
+    let _ue_id = complete_discovery(&mut h).await;
+    install_mapping(&h, PSI, PSI, vec![QFI_NON_GBR], true).await;
+    install_mapping(&h, PSI, 17, vec![QFI_GBR], false).await;
+
+    // Rule 1, the default one: TCP, flow 9. Rule 2: UDP to port 5004, flow 1, a GBR
+    // flow with its four bit rates.
+    let mut rules = vec![1, 0, 7, 0x31, 0x31, 2, 0x30, 6, 255, QFI_NON_GBR];
+    rules.extend([
+        2, 0, 10, 0x21, 0x31, 5, 0x30, 17, 0x50, 0x13, 0x8c, 10, QFI_GBR,
+    ]);
+    let mut flows = vec![QFI_GBR, 0x20, 0x44];
+    (2..=5).for_each(|rate| flows.extend([rate, 3, 6, 0, 1]));
+    let session_type = PduSessionTypeValue::Ipv4;
+    let (qos, wrong) = SessionQos::from_accept(session_type, &rules, Some(&flows)).unwrap();
+    assert_eq!(wrong, None);
+    h.ue_rls_tx
+        .send(UeRlsMessage::SetUplinkQos {
+            psi: PSI,
+            classifier: Some(UplinkClassifier::new(session_type, qos.rules().to_vec())),
+        })
+        .await
+        .expect("UE RLS task alive");
+
+    let packet = |protocol: u8, port: u16| {
+        let mut packet = vec![0u8; 40];
+        (packet[0], packet[9]) = (0x45, protocol);
+        packet[22..24].copy_from_slice(&port.to_be_bytes());
+        packet
+    };
+    let (voice, unmatched, other) = (packet(17, 5004), packet(17, 53), packet(6, 443));
+    for sdu in [&voice, &unmatched, &other] {
+        h.ue_rls_tx
+            .send(UeRlsMessage::UplinkData {
+                psi: PSI,
+                data: OctetString::from_slice(sdu),
+            })
+            .await
+            .expect("UE RLS task alive");
+    }
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while received.len() < 2 {
+            match h.gnb_gtp_rx.recv().await {
+                Some(GnbTaskMessage::Message(GtpMessage::DataPduDelivery { qfi, pdu, .. })) => {
+                    received.push((qfi, pdu.data().to_vec()));
+                }
+                Some(_) => continue,
+                None => panic!("gNB GTP channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("two uplink packets at the gNB");
+    received.sort();
+    assert_eq!(
+        received,
+        [(Some(QFI_GBR), voice), (Some(QFI_NON_GBR), other)]
+    );
+}
+
 /// Criterion 3: an over-budget flow is dropped rather than forwarded.
 ///
 /// Driven at the enforcer rather than through the radio, deliberately: the drop

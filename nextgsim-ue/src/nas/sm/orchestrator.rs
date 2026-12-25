@@ -40,7 +40,8 @@ use nextgsim_nas::messages::mm::{DlNasTransport, UlNasTransport};
 use nextgsim_nas::messages::sm::{
     IeDnn, IeIntegrityProtectionMaxDataRate, IeSelectedPduSessionType, IeSelectedSscMode,
     IeSessionAmbr, PduAddressType, PduSessionEstablishmentAccept, PduSessionEstablishmentReject,
-    PduSessionEstablishmentRequest, PduSessionModificationCommand, PduSessionModificationComplete,
+    PduSessionEstablishmentRequest, PduSessionModificationCommand,
+    PduSessionModificationCommandReject, PduSessionModificationComplete,
     PduSessionModificationReject, PduSessionModificationRequest, PduSessionReleaseCommand,
     PduSessionReleaseComplete, PduSessionReleaseReject, PduSessionReleaseRequest,
     PduSessionTypeValue, SmCause, SscModeValue,
@@ -54,6 +55,7 @@ use super::procedure::{
     ProcedureTransactionManager, SmMessageType as PtMessageType, SM_TIMER_T3580, SM_TIMER_T3581,
     SM_TIMER_T3582,
 };
+use super::qos::{QosDeletions, QosRefusal, SessionQos};
 
 /// Maximum PDU session identity value (TS 24.501 Section 9.4)
 pub const PSI_MAX: u8 = 15;
@@ -304,8 +306,8 @@ pub struct PduSession {
     pub selected_ssc_mode: Option<SscModeValue>,
     /// Assigned IPv4 address, if any
     pub ipv4: Option<[u8; 4]>,
-    /// Authorized QoS rules from the network (opaque)
-    pub authorized_qos_rules: Vec<u8>,
+    /// The authorized QoS rules and QoS flow descriptions
+    pub qos: SessionQos,
     /// Authorized session AMBR from the network
     pub session_ambr: Option<IeSessionAmbr>,
     /// The configured session this one serves, when the UE holds it as one of
@@ -330,7 +332,7 @@ impl PduSession {
             selected_type: None,
             selected_ssc_mode: None,
             ipv4: None,
-            authorized_qos_rules: Vec::new(),
+            qos: SessionQos::default(),
             session_ambr: None,
             wanted: None,
             failures: 0,
@@ -404,6 +406,16 @@ pub enum SmOutput {
         psi: u8,
         /// The Session-AMBR now in force
         session_ambr: IeSessionAmbr,
+    },
+    /// The QoS rules or QoS flow descriptions of a session are new or changed. After an
+    /// establishment this comes before `SessionEstablished`.
+    SessionQosChanged {
+        /// PDU session identity
+        psi: u8,
+        /// PDU session type
+        session_type: PduSessionTypeValue,
+        /// What is in force now
+        qos: SessionQos,
     },
     /// A UE-initiated modification was rejected
     SessionModificationFailed {
@@ -1200,6 +1212,17 @@ impl SmOrchestrator {
 
     /// Start a UE-initiated PDU session modification (TS 24.501 6.4.2.2).
     pub fn start_modification(&mut self, psi: u8) -> Vec<SmOutput> {
+        self.send_modification_request(psi, None)
+    }
+
+    /// Send a PDU SESSION MODIFICATION REQUEST for `psi` on a fresh PTI, and start
+    /// T3581. With `deletions` it asks to delete rules and descriptions that were wrong
+    /// (TS 24.501 §6.3.2.4, §6.4.1.3).
+    fn send_modification_request(
+        &mut self,
+        psi: u8,
+        deletions: Option<&QosDeletions>,
+    ) -> Vec<SmOutput> {
         let Some(session) = self.session(psi) else {
             warn!("Modification requested for unknown PSI {psi}");
             return Vec::new();
@@ -1222,7 +1245,19 @@ impl SmOrchestrator {
         };
 
         let mut req = PduSessionModificationRequest::new(psi, pti);
-        req.integrity_protection_max_data_rate = Some([0xFF, 0xFF]);
+        match deletions {
+            None => req.integrity_protection_max_data_rate = Some([0xFF, 0xFF]),
+            Some(deletions) => {
+                warn!(
+                    "PDU session {psi}: asking the network to delete QoS rules {:?} and QoS \
+                     flow descriptions {:?}, cause #{}",
+                    deletions.rules, deletions.flows, deletions.cause as u8
+                );
+                req.sm_cause = Some(ie3_cause(deletions.cause));
+                req.requested_qos_rules = deletions.encode_rules();
+                req.requested_qos_flow_descriptions = deletions.encode_flows();
+            }
+        }
         let mut sm_pdu = Vec::new();
         req.encode(&mut sm_pdu);
         let ul_pdu = build_ul_transport(sm_pdu, psi, None, None, None);
@@ -1833,6 +1868,25 @@ impl SmOrchestrator {
         self.pt.abort(pti);
         self.pending.remove(&pti);
 
+        let session_type = acc.selected_pdu_session_type.value;
+        let (qos, deletions) = match SessionQos::from_accept(
+            session_type,
+            &acc.authorized_qos_rules.data,
+            acc.authorized_qos_flow_descriptions.as_deref(),
+        ) {
+            Ok(accepted) => accepted,
+            Err(cause) => {
+                // TS 24.501 §6.4.1.3: the default QoS rule cannot be used
+                warn!(
+                    "Establishment Accept with wrong QoS rules; releasing PSI {psi} with #{}",
+                    cause as u8
+                );
+                let mut outs = vec![SmOutput::SessionEstablishmentFailed { psi, cause }];
+                outs.extend(self.send_release_request(psi, cause));
+                return outs;
+            }
+        };
+
         let ipv4 = acc
             .pdu_address
             .as_ref()
@@ -1858,7 +1912,7 @@ impl SmOrchestrator {
             s.selected_type = Some(acc.selected_pdu_session_type.value);
             s.selected_ssc_mode = Some(acc.selected_ssc_mode.value);
             s.ipv4 = ipv4;
-            s.authorized_qos_rules = acc.authorized_qos_rules.data.clone();
+            s.qos = qos.clone();
             s.session_ambr = Some(acc.session_ambr.clone());
         }
 
@@ -1871,7 +1925,18 @@ impl SmOrchestrator {
             acc.session_ambr.downlink_unit,
             acc.session_ambr.downlink
         );
-        vec![SmOutput::SessionEstablished { psi, ipv4 }]
+        let mut outs = vec![
+            SmOutput::SessionQosChanged {
+                psi,
+                session_type,
+                qos,
+            },
+            SmOutput::SessionEstablished { psi, ipv4 },
+        ];
+        if let Some(deletions) = deletions {
+            outs.extend(self.send_modification_request(psi, Some(&deletions)));
+        }
+        outs
     }
 
     /// PDU Session Establishment Reject (TS 24.501 6.4.1.4)
@@ -2130,6 +2195,63 @@ impl SmOrchestrator {
         if answered_ue_procedure {
             self.pt.abort(pti);
             self.pending.remove(&pti);
+        }
+
+        // The QoS rules and descriptions first: when they are wrong, nothing of the
+        // command is used (TS 24.501 §6.3.2.4)
+        let mut deletions = None;
+        let mut release_after = None;
+        if let Some(s) = self.sessions[psi as usize].as_mut() {
+            let session_type = s.selected_type.unwrap_or(s.params.session_type);
+            match s.qos.after_command(
+                session_type,
+                cmd.authorized_qos_rules.as_deref(),
+                cmd.authorized_qos_flow_descriptions.as_deref(),
+            ) {
+                Ok((qos, wrong)) => {
+                    if qos != s.qos {
+                        s.qos = qos.clone();
+                        outs.push(SmOutput::SessionQosChanged {
+                            psi,
+                            session_type,
+                            qos,
+                        });
+                    }
+                    deletions = wrong;
+                }
+                Err(QosRefusal::CompleteThenRelease(cause)) => release_after = Some(cause),
+                Err(QosRefusal::Reject(cause)) => {
+                    s.state = PsState::Active;
+                    warn!(
+                        "PDU session {psi}: Modification Command rejected, cause #{}",
+                        cause as u8
+                    );
+                    if answered_ue_procedure {
+                        outs.push(SmOutput::SessionModificationFailed { psi, cause });
+                    }
+                    let mut sm_pdu = Vec::new();
+                    PduSessionModificationCommandReject::new(psi, pti, ie3_cause(cause).value)
+                        .encode(&mut sm_pdu);
+                    outs.push(SmOutput::SendNasPdu(build_ul_transport(
+                        sm_pdu, psi, None, None, None,
+                    )));
+                    return outs;
+                }
+                Err(QosRefusal::Release(cause)) => {
+                    warn!(
+                        "PDU session {psi}: Modification Command breaks the default QoS rule; \
+                         releasing with #{}",
+                        cause as u8
+                    );
+                    if answered_ue_procedure {
+                        outs.push(SmOutput::SessionModificationFailed { psi, cause });
+                    }
+                    outs.extend(self.send_release_request(psi, cause));
+                    return outs;
+                }
+            }
+        }
+        if answered_ue_procedure {
             outs.push(SmOutput::SessionModified { psi });
         }
 
@@ -2165,9 +2287,6 @@ impl SmOrchestrator {
                     s.session_ambr = Some(session_ambr);
                 }
             }
-            if let Some(ref rules) = cmd.authorized_qos_rules {
-                s.authorized_qos_rules = rules.clone();
-            }
             s.state = PsState::Active;
         }
 
@@ -2179,6 +2298,11 @@ impl SmOrchestrator {
         outs.push(SmOutput::SendNasPdu(build_ul_transport(
             sm_pdu, psi, None, None, None,
         )));
+        if let Some(cause) = release_after {
+            outs.extend(self.send_release_request(psi, cause));
+        } else if let Some(deletions) = deletions {
+            outs.extend(self.send_modification_request(psi, Some(&deletions)));
+        }
         outs
     }
 
@@ -2461,6 +2585,8 @@ mod tests {
     use nextgsim_nas::enums::MmMessageType;
     use nextgsim_nas::messages::sm::{IePduAddress, IeQosRules};
 
+    mod qos_messages;
+
     fn test_params() -> SmSessionParams {
         SmSessionParams {
             session_type: PduSessionTypeValue::Ipv4,
@@ -2516,7 +2642,7 @@ mod tests {
             pti,
             IeSelectedPduSessionType::new(PduSessionTypeValue::Ipv4),
             IeSelectedSscMode::new(SscModeValue::SscMode1),
-            IeQosRules::new(vec![0x01, 0x00, 0x06, 0x31, 0x31, 0x01, 0x01, 0x01, 0x01]),
+            IeQosRules::new(vec![0x01, 0x00, 0x06, 0x31, 0x31, 0x01, 0x01, 0x01, 0x09]),
             IeSessionAmbr::new(0x06, 200, 0x06, 50),
         );
         acc.pdu_address = Some(IePduAddress::ipv4([10, 45, 0, 2]));
@@ -2591,19 +2717,21 @@ mod tests {
         let (mut orch, psi, pti) = started_establishment();
         let dl = dl_with_container(conformant_accept_bytes(psi, pti), psi);
         let outs = orch.handle_dl_nas_transport(&dl);
+        assert_eq!(outs.len(), 2, "the QoS rules, then the session");
         assert_eq!(
-            outs,
-            vec![SmOutput::SessionEstablished {
+            outs[1],
+            SmOutput::SessionEstablished {
                 psi,
                 ipv4: Some([10, 45, 0, 2])
-            }]
+            }
         );
         let s = orch.session(psi).unwrap();
         assert_eq!(s.state, PsState::Active);
         assert_eq!(s.selected_type, Some(PduSessionTypeValue::Ipv4));
         assert_eq!(s.selected_ssc_mode, Some(SscModeValue::SscMode1));
         assert!(s.session_ambr.is_some());
-        assert!(!s.authorized_qos_rules.is_empty());
+        assert_eq!(s.qos.rules().len(), 1);
+        assert!(s.qos.rules()[0].is_default);
         // PTI released
         assert!(orch.pt.get(pti).unwrap().is_inactive());
     }
@@ -3948,8 +4076,8 @@ mod tests {
 
         let outs = deliver(&mut orch, conformant_accept_bytes(psi, pti), psi);
         assert_eq!(
-            outs,
-            vec![SmOutput::SessionEstablished {
+            outs[1..],
+            [SmOutput::SessionEstablished {
                 psi,
                 ipv4: Some([10, 45, 0, 2])
             }],
