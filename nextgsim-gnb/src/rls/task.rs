@@ -613,19 +613,22 @@ impl RlsTask {
             // take this path, so the header octet would leak into the UPF for exactly
             // the packets a reordering bug is hardest to attribute to.
             #[cfg(feature = "sdap-dataplane")]
-            let sdu = match nextgsim_pdcp::sdap::decode_ul_pdu(&sdu) {
-                Ok((_, payload)) => payload.to_vec(),
+            let (qfi, sdu) = match nextgsim_pdcp::sdap::decode_ul_pdu(&sdu) {
+                Ok((qfi, payload)) => (Some(qfi), payload.to_vec()),
                 Err(e) => {
                     warn!("Dropped a reordered uplink SDU with an undecodable SDAP header: {e}");
                     continue;
                 }
             };
+            #[cfg(not(feature = "sdap-dataplane"))]
+            let qfi = None;
             // GTP-U is per PDU session, so the DRB the SDU was reordered on has to be
             // resolved back to its PSI: the tunnel is named by the session, and a DRB
             // identity here would miss the tunnel entirely once the two differ.
             let msg = GtpMessage::DataPduDelivery {
                 ue_id,
                 psi: self.psi_for_drb(ue_id, drb_id),
+                qfi,
                 pdu: OctetString::from_slice(&sdu),
             };
             self.to_gtp.offer(msg);
@@ -1272,15 +1275,13 @@ impl RlsTask {
             // encapsulates what it is handed verbatim, so leaving the octet on would
             // send the UPF an IP packet whose first byte is an SDAP header -- a
             // corrupt version/IHL nibble, which is a silent black hole rather than a
-            // failure. The UL QFI is decoded and logged but not used to select the
-            // tunnel: the session already determines that, and TS 38.415 has the gNB
-            // put the QFI in the uplink PDU Session Container, which `encapsulate_uplink`
-            // builds from the session's own QFI.
+            // failure. The UL QFI goes with the SDU: TS 38.415 §5.5.3.3 has the gNB
+            // name the packet's QoS flow in the uplink PDU Session Container (#870).
             #[cfg(feature = "sdap-dataplane")]
-            let sdu = match nextgsim_pdcp::sdap::decode_ul_pdu(&sdu) {
+            let (qfi, sdu) = match nextgsim_pdcp::sdap::decode_ul_pdu(&sdu) {
                 Ok((qfi, payload)) => {
                     debug!("SDAP UL: ue_id={ue_id}, drb_id={drb_id}, qfi={qfi}");
-                    payload.to_vec()
+                    (Some(qfi), payload.to_vec())
                 }
                 Err(e) => {
                     // A malformed header means the peer is not speaking this sublayer
@@ -1292,6 +1293,9 @@ impl RlsTask {
                 }
             };
 
+            #[cfg(not(feature = "sdap-dataplane"))]
+            let qfi = None;
+
             trace!(
                 "DRB SDU for GTP: ue_id={}, psi={}, len={}",
                 ue_id,
@@ -1302,6 +1306,7 @@ impl RlsTask {
             let msg = GtpMessage::DataPduDelivery {
                 ue_id,
                 psi,
+                qfi,
                 pdu: data,
             };
             self.to_gtp.offer(msg);
@@ -1921,7 +1926,7 @@ impl Task for RlsTask {
                                 }
                                 RlsMessage::UplinkData { ue_id, psi, pdu } => {
                                     // Internal uplink data (forwarded from receive handler)
-                                    let msg = GtpMessage::DataPduDelivery { ue_id, psi, pdu };
+                                    let msg = GtpMessage::DataPduDelivery { ue_id, psi, qfi: None, pdu };
                                     self.to_gtp.offer(msg);
                                 }
                                 RlsMessage::RadioLinkFailure { ue_id, cause } => {
@@ -2788,6 +2793,14 @@ mod tests {
         }
     }
 
+    /// The QoS flow of what [`drb_sdu`] builds, as the GTP task gets it.
+    fn sent_qfi() -> Option<u8> {
+        #[cfg(feature = "sdap-dataplane")]
+        return Some(TEST_QFI);
+        #[cfg(not(feature = "sdap-dataplane"))]
+        return None;
+    }
+
     /// The PDU of the next uplink RRC message in the RRC task's queue.
     async fn next_uplink_rrc(rx: &mut mpsc::Receiver<TaskMessage<RrcMessage>>) -> Vec<u8> {
         match tokio::time::timeout(STOPPED, rx.recv()).await {
@@ -3609,8 +3622,14 @@ mod tests {
             "the mode the DRB setup stated for PDU session 1"
         );
         match gtp_rx.try_recv() {
-            Ok(TaskMessage::Message(GtpMessage::DataPduDelivery { ue_id, psi, pdu })) => {
+            Ok(TaskMessage::Message(GtpMessage::DataPduDelivery {
+                ue_id,
+                psi,
+                qfi,
+                pdu,
+            })) => {
                 assert_eq!((ue_id, psi), (1, 1), "PDU session 1's tunnel");
+                assert_eq!(qfi, sent_qfi(), "the flow of the SDAP header (#870)");
                 assert_eq!(pdu.data(), &[0x45; 20][..]);
             }
             other => panic!("expected the SDU at GTP, got {other:?}"),
@@ -3999,8 +4018,9 @@ mod tests {
             .await
             .expect("the periodic tick must release the SDU t-Reordering gave up on");
         match released {
-            Some(TaskMessage::Message(GtpMessage::DataPduDelivery { pdu, .. })) => {
+            Some(TaskMessage::Message(GtpMessage::DataPduDelivery { qfi, pdu, .. })) => {
                 assert_eq!(pdu.data(), &vec![0x7F; 16][..], "released intact");
+                assert_eq!(qfi, sent_qfi(), "the flow of the SDAP header (#870)");
             }
             other => panic!("expected the released SDU at GTP, got {other:?}"),
         }

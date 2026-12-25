@@ -945,9 +945,65 @@ pub enum GtpMessage {
         ue_id: i32,
         /// PDU session ID
         psi: i32,
+        /// The QoS flow that the SDAP header names; `None` when the DRB has no SDAP
+        /// header, and the packet is then of the session's default flow.
+        qfi: Option<u8>,
         /// User plane PDU
         pdu: OctetString,
     },
+}
+
+/// A bit rate per direction, in bit/s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitRates {
+    /// Downlink
+    pub dl: u64,
+    /// Uplink
+    pub ul: u64,
+}
+
+/// A QoS flow that the core admitted on a PDU session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QosFlow {
+    /// QoS Flow Identifier
+    pub qfi: u8,
+    /// Its 5QI; `None` for a dynamic 5QI without a value, or when nothing stated
+    /// one
+    pub five_qi: Option<u16>,
+    /// Whether the core gave it GBR parameters
+    pub gbr: bool,
+}
+
+impl QosFlow {
+    /// A flow without GBR parameters.
+    pub fn new(qfi: u8, five_qi: Option<u16>) -> Self {
+        Self {
+            qfi,
+            five_qi,
+            gbr: false,
+        }
+    }
+
+    /// Whether this is a GBR flow: by its 5QI when that is a standardised one (TS
+    /// 23.501 table 5.7.4-1), else by its GBR parameters.
+    pub fn is_gbr(&self) -> bool {
+        use nextgsim_gtp::qos::{lookup_5qi, QosResourceType};
+        self.five_qi
+            .and_then(lookup_5qi)
+            .map_or(self.gbr, |c| c.resource_type != QosResourceType::NonGbr)
+    }
+}
+
+/// Apply a modify to the flow set of a session (TS 38.413 §8.2.3.2): `released` go,
+/// `changed` are added or replace the flow with their QFI, in place.
+pub fn amend_qos_flows(flows: &mut Vec<QosFlow>, changed: &[QosFlow], released: &[u8]) {
+    flows.retain(|f| !released.contains(&f.qfi));
+    for new in changed {
+        match flows.iter_mut().find(|f| f.qfi == new.qfi) {
+            Some(flow) => *flow = *new,
+            None => flows.push(*new),
+        }
+    }
 }
 
 /// GTP UE context update information.
@@ -957,6 +1013,8 @@ pub struct GtpUeContextUpdate {
     pub ue_id: i32,
     /// AMF UE NGAP ID
     pub amf_ue_ngap_id: Option<i64>,
+    /// The UE-AMBR that the AMF gave; `None` leaves the one known
+    pub ue_ambr: Option<BitRates>,
 }
 
 /// PDU session resource information.
@@ -966,8 +1024,7 @@ pub struct PduSessionResource {
     pub psi: i32,
     /// `QoS` flow identifier
     pub qfi: Option<u8>,
-    /// Every QoS flow the core admitted on this session, as `(qfi, five_qi)`
-    /// (issue #44).
+    /// Every QoS flow the core admitted on this session (issue #44).
     ///
     /// Kept beside `qfi` rather than replacing it because the two answer different
     /// questions: `qfi` is the session's *default* flow, which is what
@@ -981,7 +1038,9 @@ pub struct PduSessionResource {
     /// (a bare context transfer, and the loopback/UPF auto-created sessions). Empty
     /// is not a degraded state: every downlink QFI then falls to the default DRB,
     /// which is TS 37.324 §5.3.1's own rule for a flow with no explicit mapping.
-    pub qos_flows: Vec<(u8, Option<u16>)>,
+    pub qos_flows: Vec<QosFlow>,
+    /// The Session-AMBR; `None` on a modify leaves the one known
+    pub session_ambr: Option<BitRates>,
     /// The QoS flows the SMF asked this gNB to monitor, as `(qfi, request)`, from
     /// the NGAP QoS Monitoring Request (TS 38.413 §9.3.1.12, nextgsim#509).
     ///

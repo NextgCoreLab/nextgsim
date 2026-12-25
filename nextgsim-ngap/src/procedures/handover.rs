@@ -683,6 +683,11 @@ pub struct HandoverRequestData {
     /// when a peer omitted the (mandatory) IE.
     pub ue_security_capabilities:
         Option<crate::procedures::initial_context_setup::UeSecurityCapabilitiesValue>,
+    /// UE Aggregate Maximum Bit Rate (TS 38.413 §9.2.3.4), which the target
+    /// stores and uses for the UE's non-GBR QoS flows (§8.4.2.2). `None` when a
+    /// peer omitted the (mandatory) IE.
+    pub ue_aggregate_max_bit_rate:
+        Option<crate::procedures::initial_context_setup::UeAggregateMaxBitRate>,
 }
 
 /// Parse a Handover Request from an NGAP PDU
@@ -716,6 +721,7 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
 
     let mut ue_radio_capability_id = None;
     let mut ue_security_capabilities = None;
+    let mut ue_aggregate_max_bit_rate = None;
     for ie in &request.protocol_i_es.0 {
         match &ie.value {
             HandoverRequestProtocolIEs_EntryValue::Id_AMF_UE_NGAP_ID(id) => {
@@ -746,6 +752,11 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
                     crate::procedures::initial_context_setup::parse_ue_security_capabilities(caps),
                 );
             }
+            HandoverRequestProtocolIEs_EntryValue::Id_UEAggregateMaximumBitRate(rate) => {
+                ue_aggregate_max_bit_rate = Some(
+                    crate::procedures::initial_context_setup::parse_ue_aggregate_max_bit_rate(rate),
+                );
+            }
             _ => {}
         }
     }
@@ -763,6 +774,7 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
         security_context,
         ue_radio_capability_id,
         ue_security_capabilities,
+        ue_aggregate_max_bit_rate,
     })
 }
 
@@ -957,6 +969,9 @@ pub struct HandoverRequestParams {
     /// selects its AS algorithms from them (#325)
     pub ue_security_capabilities:
         Option<crate::procedures::initial_context_setup::UeSecurityCapabilitiesValue>,
+    /// UE Aggregate Maximum Bit Rate. Mandatory on the wire; `None` leaves it out.
+    pub ue_aggregate_max_bit_rate:
+        Option<crate::procedures::initial_context_setup::UeAggregateMaxBitRate>,
 }
 
 /// Build a Handover Request (AMF → target gNB, TS 38.413 §8.4.2.1).
@@ -1024,6 +1039,20 @@ pub fn build_handover_request(params: &HandoverRequestParams) -> Result<NGAP_PDU
             criticality: Criticality(Criticality::REJECT),
             value: HandoverRequestProtocolIEs_EntryValue::Id_UESecurityCapabilities(
                 crate::procedures::initial_context_setup::build_ue_security_capabilities(caps),
+            ),
+        });
+    }
+
+    if let Some(rate) = &params.ue_aggregate_max_bit_rate {
+        protocol_ies.push(HandoverRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_UE_AGGREGATE_MAXIMUM_BIT_RATE),
+            criticality: Criticality(Criticality::REJECT),
+            value: HandoverRequestProtocolIEs_EntryValue::Id_UEAggregateMaximumBitRate(
+                UEAggregateMaximumBitRate {
+                    ue_aggregate_maximum_bit_rate_dl: BitRate(rate.dl),
+                    ue_aggregate_maximum_bit_rate_ul: BitRate(rate.ul),
+                    ie_extensions: None,
+                },
             ),
         });
     }
@@ -2386,6 +2415,7 @@ mod tests {
                 qos_flows: vec![QosFlowSetupInfo {
                     qfi,
                     five_qi: Some(9),
+                    gbr: false,
                     arp_priority_level: 8,
                     qos_monitoring_request: None,
                 }],
@@ -2395,6 +2425,7 @@ mod tests {
             .expect("encode the inner setup transfer")
         };
         HandoverRequestParams {
+            ue_aggregate_max_bit_rate: None,
             amf_ue_ngap_id: 4242,
             handover_type: HandoverTypeValue::Intra5gs,
             cause: HandoverCause::RadioNetwork(RadioNetworkCause::HandoverDesirableForRadioReason),
@@ -2446,6 +2477,26 @@ mod tests {
         let data = parse_handover_request(&build_handover_request(&without).expect("build"))
             .expect("parse");
         assert_eq!(data.ue_security_capabilities, None);
+    }
+
+    /// #891: the UE Aggregate Maximum Bit Rate (TS 38.413 §8.4.2.2) reaches the
+    /// parsed Handover Request, each direction as sent; without the IE, `None`.
+    #[test]
+    fn the_ue_ambr_reaches_the_parsed_handover_request_891() {
+        use crate::procedures::initial_context_setup::UeAggregateMaxBitRate;
+        for rate in [
+            None,
+            Some(UeAggregateMaxBitRate {
+                dl: 2_000_000,
+                ul: 1_000_000,
+            }),
+        ] {
+            let mut params = ho_request_params();
+            params.ue_aggregate_max_bit_rate = rate.clone();
+            let data = parse_handover_request(&build_handover_request(&params).expect("build"))
+                .expect("parse");
+            assert_eq!(data.ue_aggregate_max_bit_rate, rate);
+        }
     }
 
     /// #39, criterion 1: the requested PDU Session Resource Setup List reaches the

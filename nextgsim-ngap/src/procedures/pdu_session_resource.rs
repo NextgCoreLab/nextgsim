@@ -75,6 +75,10 @@ pub struct PduSessionResourceSetupRequestData {
     pub ran_ue_ngap_id: u32,
     /// NAS PDU (optional)
     pub nas_pdu: Option<Vec<u8>>,
+    /// UE Aggregate Maximum Bit Rate (optional): per §8.2.1.2 the NG-RAN node
+    /// stores it and uses it for the UE's non-GBR QoS flows.
+    pub ue_aggregate_max_bit_rate:
+        Option<crate::procedures::initial_context_setup::UeAggregateMaxBitRate>,
     /// PDU Session Resource Setup List
     pub pdu_session_resource_setup_list: Vec<PduSessionResourceSetupItem>,
 }
@@ -106,6 +110,7 @@ pub fn parse_pdu_session_resource_setup_request(
     let mut amf_ue_ngap_id: Option<u64> = None;
     let mut ran_ue_ngap_id: Option<u32> = None;
     let mut nas_pdu: Option<Vec<u8>> = None;
+    let mut ue_aggregate_max_bit_rate = None;
     let mut pdu_session_resource_setup_list: Option<Vec<PduSessionResourceSetupItem>> = None;
 
     for ie in &request.protocol_i_es.0 {
@@ -118,6 +123,11 @@ pub fn parse_pdu_session_resource_setup_request(
             }
             PDUSessionResourceSetupRequestProtocolIEs_EntryValue::Id_NAS_PDU(pdu) => {
                 nas_pdu = Some(pdu.0.clone());
+            }
+            PDUSessionResourceSetupRequestProtocolIEs_EntryValue::Id_UEAggregateMaximumBitRate(rate) => {
+                ue_aggregate_max_bit_rate = Some(
+                    crate::procedures::initial_context_setup::parse_ue_aggregate_max_bit_rate(rate),
+                );
             }
             PDUSessionResourceSetupRequestProtocolIEs_EntryValue::Id_PDUSessionResourceSetupListSUReq(list) => {
                 pdu_session_resource_setup_list = Some(parse_setup_list_su_req(list));
@@ -134,6 +144,7 @@ pub fn parse_pdu_session_resource_setup_request(
             PduSessionResourceError::MissingMandatoryIe("RAN-UE-NGAP-ID".to_string())
         })?,
         nas_pdu,
+        ue_aggregate_max_bit_rate,
         pdu_session_resource_setup_list: pdu_session_resource_setup_list.ok_or_else(|| {
             PduSessionResourceError::MissingMandatoryIe(
                 "PDUSessionResourceSetupListSUReq".to_string(),

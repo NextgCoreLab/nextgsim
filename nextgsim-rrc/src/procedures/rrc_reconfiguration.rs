@@ -1295,11 +1295,51 @@ pub fn build_drb_mapping_update_params(
     pdu_session_id: u8,
     updates: &[DrbMappingUpdate],
 ) -> Result<RrcReconfigurationParams, RrcReconfigurationError> {
-    if updates.is_empty() || updates.len() > 29 {
+    build_session_drb_change_params(
+        rrc_transaction_id,
+        pdu_session_id,
+        updates,
+        &[],
+        DrbRlcMode::Unacknowledged,
+    )
+}
+
+/// [`build_drb_mapping_update_params`] that also sets up the DRBs `new_drbs` for
+/// the session, as a gNB does when the AMF adds a QoS flow that no DRB of the
+/// session suits (nextgsim #952). A new DRB is stated like at the session's setup:
+/// with its `pdcp-Config` and its RLC bearer in mode `rlc_mode` (TS 38.331
+/// §5.3.5.6.5, §5.3.5.5.4). `updates` may then be empty.
+///
+/// Refuses what the mapping update refuses, over both lists, and a new default DRB:
+/// the session has its default DRB from its setup.
+pub fn build_session_drb_change_params(
+    rrc_transaction_id: u8,
+    pdu_session_id: u8,
+    updates: &[DrbMappingUpdate],
+    new_drbs: &[DrbSpec],
+    rlc_mode: DrbRlcMode,
+) -> Result<RrcReconfigurationParams, RrcReconfigurationError> {
+    let named = updates.len() + new_drbs.len();
+    if named == 0 || named > 29 {
         return Err(RrcReconfigurationError::InvalidFieldValue(format!(
-            "a DRB mapping update names 1 to 29 DRBs, not {}",
-            updates.len()
+            "a change of a session's DRBs names 1 to 29 DRBs, not {named}"
         )));
+    }
+    for (index, new) in new_drbs.iter().enumerate() {
+        let known = || {
+            let updated = updates.iter().map(|u| &u.spec);
+            updated.chain(&new_drbs[..index])
+        };
+        if new.default_drb
+            || known().any(|s| s.drb_id == new.drb_id || s.lcid == new.lcid)
+            || new.qfis.iter().any(|q| known().any(|s| s.qfis.contains(q)))
+        {
+            return Err(RrcReconfigurationError::InvalidFieldValue(format!(
+                "new DRB {} of PDU session {pdu_session_id} is a default DRB, or repeats a DRB \
+                 identity, LCID or QFI of the session",
+                new.drb_id
+            )));
+        }
     }
     for (index, update) in updates.iter().enumerate() {
         let drb_id = update.spec.drb_id;
@@ -1330,7 +1370,7 @@ pub fn build_drb_mapping_update_params(
             )));
         }
     }
-    let drbs: Vec<DRB_ToAddMod> = updates
+    let mut drbs: Vec<DRB_ToAddMod> = updates
         .iter()
         .map(|update| {
             Ok(DRB_ToAddMod {
@@ -1350,6 +1390,16 @@ pub fn build_drb_mapping_update_params(
             })
         })
         .collect::<Result<_, RrcReconfigurationError>>()?;
+    for new in new_drbs {
+        drbs.push(build_drb_to_add_mod(
+            pdu_session_id,
+            new.drb_id,
+            &new.qfis,
+            new.default_drb,
+            new.sdap_header,
+            new.integrity_protection,
+        )?);
+    }
     let rbc = RadioBearerConfig {
         extensions: Default::default(),
         srb_to_add_mod_list: None,
@@ -1358,11 +1408,19 @@ pub fn build_drb_mapping_update_params(
         drb_to_release_list: None,
         security_config: None,
     };
+    let master_cell_group = if new_drbs.is_empty() {
+        None
+    } else {
+        let bearers: Vec<(u8, u8)> = new_drbs.iter().map(|s| (s.drb_id, s.lcid)).collect();
+        Some(encode_rrc(&build_multi_drb_cell_group_config(
+            &bearers, rlc_mode,
+        )?)?)
+    };
     Ok(RrcReconfigurationParams {
         rrc_transaction_id,
         radio_bearer_config: Some(encode_rrc(&rbc)?),
         secondary_cell_group: None,
-        master_cell_group: None,
+        master_cell_group,
         full_config: false,
         master_key_update: None,
         meas_config: None,
@@ -2216,6 +2274,53 @@ mod tests {
         .expect("decode");
         assert!(read_drb_specs(&rbc, 3)[0].qfis.is_empty());
         assert_eq!(read_drb_released_qfis(&rbc, 3), vec![(4, vec![5])]);
+    }
+
+    /// #952: a DRB set up with a mapping update is stated in full (pdcp-Config,
+    /// RLC bearer), next to an established DRB that is not (Need M). A new DRB that
+    /// is a default DRB, or repeats a DRB identity, LCID or QFI, is refused.
+    #[test]
+    fn a_new_drb_in_a_mapping_update_is_stated_in_full_952() {
+        let change = |updates: &[DrbMappingUpdate], new: &[DrbSpec]| {
+            build_session_drb_change_params(1, 3, updates, new, DrbRlcMode::Unacknowledged)
+        };
+        let update = DrbMappingUpdate {
+            spec: default_spec(3, 6, vec![1]),
+            released_qfis: vec![7],
+        };
+        let params =
+            change(std::slice::from_ref(&update), &[gbr_spec(19, 22, vec![2])]).expect("build");
+        let data =
+            decode_rrc_reconfiguration(&encode_rrc_reconfiguration(&params).expect("encode"))
+                .expect("decode");
+        let rbc: RadioBearerConfig =
+            decode_rrc(&data.radio_bearer_config.expect("a RadioBearerConfig")).expect("decode");
+        let drbs = &rbc.drb_to_add_mod_list.as_ref().expect("DRBs").0;
+        assert_eq!(
+            drbs.iter()
+                .map(|d| (d.drb_identity.0, d.pdcp_config.is_some()))
+                .collect::<Vec<_>>(),
+            vec![(3, false), (19, true)]
+        );
+        assert_eq!(read_drb_specs(&rbc, 3)[1].qfis, vec![2]);
+        let cgc: CellGroupConfig =
+            decode_rrc(&data.master_cell_group.expect("an RLC bearer")).expect("decode");
+        assert_eq!(lcid_for_drb(&cgc, 19), Some(22));
+        assert_eq!(lcid_for_drb(&cgc, 3), None, "the established DRB's is kept");
+
+        assert!(change(&[], &[gbr_spec(19, 22, vec![2])]).is_ok());
+        assert!(change(&[], &[]).is_err(), "nothing changes");
+        for new in [
+            default_spec(19, 22, vec![2]),
+            gbr_spec(3, 22, vec![2]),
+            gbr_spec(19, 6, vec![2]),
+            gbr_spec(19, 22, vec![1]),
+        ] {
+            assert!(
+                change(std::slice::from_ref(&update), std::slice::from_ref(&new)).is_err(),
+                "{new:?}"
+            );
+        }
     }
 
     /// #701: a mapping update that could not mean one thing is refused: no DRB,

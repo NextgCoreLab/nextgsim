@@ -318,7 +318,9 @@ fn parse_setup_list_cxt_req(
         .collect()
 }
 
-fn parse_ue_aggregate_max_bit_rate(rate: &UEAggregateMaximumBitRate) -> UeAggregateMaxBitRate {
+pub(crate) fn parse_ue_aggregate_max_bit_rate(
+    rate: &UEAggregateMaximumBitRate,
+) -> UeAggregateMaxBitRate {
     UeAggregateMaxBitRate {
         dl: rate.ue_aggregate_maximum_bit_rate_dl.0,
         ul: rate.ue_aggregate_maximum_bit_rate_ul.0,

@@ -2,8 +2,9 @@
 //!
 //! Implements the GTP-U task for user plane data forwarding.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -18,15 +19,19 @@ use nextgsim_gtp::codec::{
 use nextgsim_gtp::path::{EchoOutcome, PathSupervisor};
 #[cfg(feature = "sdap-dataplane")]
 use nextgsim_gtp::qfi_drb::{allocate_drbs, QfiDrbMap};
+use nextgsim_gtp::qos::Dscp;
 #[cfg(feature = "sdap-dataplane")]
-use nextgsim_gtp::qos::{Dscp, QosFlowEnforcer};
+use nextgsim_gtp::qos::QosFlowEnforcer;
 use nextgsim_gtp::restart::RestartCounter;
 use nextgsim_gtp::tunnel::{GtpTunnel, PduSession, TunnelError, TunnelManager, GTP_U_PORT};
 
 use nextgsim_ngap::procedures::pdu_session_resource_notify::NotifyCause;
 use nextgsim_ngap::procedures::transfer::QosMonitoringRequest;
 
+use super::qos::{Direction, QosState};
 use crate::queues::{Outbox, UserDataSender};
+#[cfg(any(test, feature = "sdap-dataplane"))]
+use crate::tasks::QosFlow;
 use crate::tasks::UeReleaseRequestCause;
 use crate::tasks::{
     GnbTaskBase, GtpMessage, GtpUeContextUpdate, NgapMessage, PduSessionResource, RlsMessage, Task,
@@ -94,6 +99,14 @@ struct PendingQmp {
 /// per this many drops (#293).
 const UPLINK_WITHOUT_SESSION_LOG_EVERY: u64 = 1000;
 
+/// How many UEs' lost sessions are reported to the AMF per [`NOTIFY_PERIOD`]
+/// (#889). A UPF that goes takes the sessions of all its UEs at once, and one PDU
+/// SESSION RESOURCE NOTIFY per UE would otherwise go to the AMF in one burst.
+const NOTIFIES_PER_PERIOD: usize = 10;
+
+/// See [`NOTIFIES_PER_PERIOD`].
+const NOTIFY_PERIOD: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// GTP Task
 ///
 /// Handles GTP-U tunnel management and user plane data forwarding.
@@ -116,6 +129,8 @@ pub struct GtpTask {
     loopback_mode: bool,
     /// Uplink PDUs dropped because their PDU session has no N3 tunnel (#293).
     uplink_without_session_drops: u64,
+    /// Uplink PDUs dropped because their session has no such QoS flow (#870).
+    uplink_without_flow_drops: u64,
     /// This node's GTP-U restart counter, advertised in every Echo Response
     /// Recovery IE (TS 29.281 §8.2, TS 23.007).
     restart_counter: RestartCounter,
@@ -146,6 +161,16 @@ pub struct GtpTask {
     /// Demo D443A: the relay N3 runs behind (#795). `None` unless that demo is
     /// active.
     n3_relay: Option<N3RelayConfig>,
+    /// The sessions' QoS flows, the UE-AMBRs and the DSCP map (#870, #890, #891).
+    qos: QosState,
+    /// The DSCP that the N3 socket marks its packets with now (#890).
+    marked_dscp: AtomicU8,
+    /// Whether marking failed once, which is logged once.
+    marking_failed: AtomicBool,
+    /// Lost sessions not reported to the AMF yet, per UE (#889).
+    pending_notifies: VecDeque<(i32, Vec<(u8, NotifyCause)>)>,
+    /// How many reports may still go out in this [`NOTIFY_PERIOD`].
+    notify_budget: usize,
 }
 
 impl GtpTask {
@@ -204,6 +229,7 @@ impl GtpTask {
             None
         });
         let path_supervisor = PathSupervisor::new(task_base.config.gtpu_echo_max_misses);
+        let qos = QosState::new(task_base.config.n3_dscp.clone());
         Self {
             to_rls: task_base
                 .user_plane_drops
@@ -216,6 +242,7 @@ impl GtpTask {
             recv_buffer_size: 65535,
             loopback_mode,
             uplink_without_session_drops: 0,
+            uplink_without_flow_drops: 0,
             restart_counter,
             path_supervisor,
             #[cfg(feature = "sdap-dataplane")]
@@ -223,6 +250,11 @@ impl GtpTask {
             last_user_plane_activity: HashMap::new(),
             qos_monitoring: HashMap::new(),
             n3_relay,
+            qos,
+            marked_dscp: AtomicU8::new(0),
+            marking_failed: AtomicBool::new(false),
+            pending_notifies: VecDeque::new(),
+            notify_budget: NOTIFIES_PER_PERIOD,
         }
     }
 
@@ -252,6 +284,43 @@ impl GtpTask {
         Ok(())
     }
 
+    /// Send a GTP-U message on N3, marked with `dscp` (TS 38.414 §5.4, #890).
+    async fn send_n3(
+        &self,
+        socket: &UdpSocket,
+        message: &[u8],
+        dest: SocketAddr,
+        dscp: Dscp,
+    ) -> std::io::Result<usize> {
+        // Only this task sends on the socket, so its mark can be set per packet.
+        if self.marked_dscp.swap(dscp, Ordering::Relaxed) != dscp {
+            if let Err(e) = mark_socket(socket, dscp) {
+                // Not with the mark of another flow.
+                let _ = mark_socket(socket, 0);
+                if !self.marking_failed.swap(true, Ordering::Relaxed) {
+                    warn!("N3 packets cannot be marked with DSCP {dscp}: {e}");
+                }
+            }
+        }
+        socket.send_to(message, dest).await
+    }
+
+    /// Drop what this task keeps of a PDU session next to its tunnel.
+    fn forget_session(&mut self, ue_id: i32, psi: u8) {
+        #[cfg(feature = "sdap-dataplane")]
+        self.sdap_sessions.remove(&(ue_id, psi));
+        self.qos_monitoring.remove(&(ue_id, psi));
+        self.qos.remove_session(ue_id, psi);
+        // With no PDU session left there is no user plane to be inactive (#352)
+        if self
+            .tunnel_manager
+            .get_sessions_for_ue(ue_id as u32)
+            .is_empty()
+        {
+            self.last_user_plane_activity.remove(&ue_id);
+        }
+    }
+
     /// Handle UE context update from NGAP
     fn handle_ue_context_update(&mut self, ue_id: i32, update: GtpUeContextUpdate) {
         let context = self
@@ -261,6 +330,9 @@ impl GtpTask {
 
         if let Some(amf_id) = update.amf_ue_ngap_id {
             context.amf_ue_ngap_id = Some(amf_id);
+        }
+        if let Some(ambr) = update.ue_ambr {
+            self.qos.set_ue_ambr(ue_id, ambr);
         }
 
         debug!("UE context updated: ue_id={}", ue_id);
@@ -338,6 +410,8 @@ impl GtpTask {
         // Monitoring goes too, for the same reason: a reallocated id must not
         // inherit it.
         self.qos_monitoring.retain(|(id, _), _| *id != ue_id);
+        self.qos.remove_ue(ue_id);
+        self.pending_notifies.retain(|(id, _)| *id != ue_id);
 
         // Remove UE context
         self.ue_contexts.remove(&ue_id);
@@ -347,9 +421,23 @@ impl GtpTask {
     /// Handle PDU session create from NGAP
     fn handle_session_create(&mut self, ue_id: i32, resource: PduSessionResource) {
         let created = self.create_tunnel_session(ue_id, &resource);
+        // A session with this PSI that was lost is replaced: its loss, if not
+        // reported yet, is not news any more, and would end the new one (#889).
+        for (id, sessions) in &mut self.pending_notifies {
+            if *id == ue_id {
+                sessions.retain(|(psi, _)| i32::from(*psi) != resource.psi);
+            }
+        }
+        self.pending_notifies.retain(|(_, s)| !s.is_empty());
         // A new session starts the inactivity clock (#352)
         if created {
             self.note_user_plane_activity(ue_id);
+            self.qos.install_session(
+                ue_id,
+                resource.psi as u8,
+                &resource.qos_flows,
+                resource.session_ambr,
+            );
         }
 
         // Stand up the session's SDAP entity from the flows the core admitted
@@ -428,7 +516,7 @@ impl GtpTask {
     /// assignment nothing established. See [`Self::amend_sdap_session`] for the
     /// modify case, which must not replace.
     #[cfg(feature = "sdap-dataplane")]
-    fn install_sdap_session(&mut self, ue_id: i32, psi: u8, qos_flows: &[(u8, Option<u16>)]) {
+    fn install_sdap_session(&mut self, ue_id: i32, psi: u8, qos_flows: &[QosFlow]) {
         let mut state = SdapSessionState::default();
         Self::admit_flows(&mut state, qos_flows);
         debug!(
@@ -448,7 +536,7 @@ impl GtpTask {
     /// a GBR flow would quietly start taking the default bearer instead of the GBR one
     /// the UE is still configured for.
     #[cfg(feature = "sdap-dataplane")]
-    fn amend_sdap_session(&mut self, ue_id: i32, psi: u8, qos_flows: &[(u8, Option<u16>)]) {
+    fn amend_sdap_session(&mut self, ue_id: i32, psi: u8, qos_flows: &[QosFlow]) {
         let state = self.sdap_sessions.entry((ue_id, psi)).or_default();
         Self::admit_flows(state, qos_flows);
         debug!(
@@ -485,8 +573,8 @@ impl GtpTask {
     /// a QFI in one and not the other is the half-configured state
     /// [`SdapSessionState`] exists to prevent.
     #[cfg(feature = "sdap-dataplane")]
-    fn admit_flows(state: &mut SdapSessionState, qos_flows: &[(u8, Option<u16>)]) {
-        for &(qfi, five_qi) in qos_flows {
+    fn admit_flows(state: &mut SdapSessionState, qos_flows: &[QosFlow]) {
+        for &QosFlow { qfi, five_qi, .. } in qos_flows {
             state.qfi_drb.admit_flow(qfi, five_qi);
             // `mbr_kbps` 0 is unlimited, which is deliberate: NGAP's
             // `QosFlowLevelQosParameters` carries the GBR/MBR only for a GBR flow
@@ -534,8 +622,15 @@ impl GtpTask {
             .has_session(ue_id as u32, resource.psi as u8)
         {
             self.amend_qos_monitoring(ue_id, resource.psi as u8, &resource.qos_monitoring);
+            self.qos.amend_session(
+                ue_id,
+                resource.psi as u8,
+                &resource.qos_flows,
+                &resource.qos_flows_to_release,
+                resource.session_ambr,
+            );
         } else {
-            self.qos_monitoring.remove(&(ue_id, resource.psi as u8));
+            self.forget_session(ue_id, resource.psi as u8);
         }
     }
 
@@ -683,7 +778,8 @@ impl GtpTask {
         ) {
             Ok((header, dest)) => {
                 let dest = self.n3_uplink_dest(dest);
-                if let Err(e) = socket.send_to(&header.encode(), dest).await {
+                let dscp = self.qos.dscp(ue_id, psi, qfi);
+                if let Err(e) = self.send_n3(&socket, &header.encode(), dest, dscp).await {
                     error!("Failed to send dummy UL G-PDU (QMP response): {e}");
                 } else {
                     debug!("Sent dummy UL G-PDU (QMP response): ue_id={ue_id} psi={psi} qfi={qfi}");
@@ -729,30 +825,25 @@ impl GtpTask {
 
     /// Handle PDU session release from NGAP
     fn handle_session_release(&mut self, ue_id: i32, psi: i32) {
-        // See `handle_ue_context_release` for why this is dropped and not left.
-        #[cfg(feature = "sdap-dataplane")]
-        self.sdap_sessions.remove(&(ue_id, psi as u8));
-        self.qos_monitoring.remove(&(ue_id, psi as u8));
         match self.tunnel_manager.delete_session(ue_id as u32, psi as u8) {
             Ok(_) => {
                 info!("PDU session released: ue_id={}, psi={}", ue_id, psi);
+            }
+            // Released here first, on the loss of its tunnel (#888).
+            Err(TunnelError::SessionNotFound { .. }) => {
+                debug!("PDU session ue_id={ue_id} psi={psi} is already released");
             }
             Err(e) => {
                 error!("PDU session release failed: {}", e);
             }
         }
-        // With no PDU session left there is no user plane to be inactive (#352)
-        if self
-            .tunnel_manager
-            .get_sessions_for_ue(ue_id as u32)
-            .is_empty()
-        {
-            self.last_user_plane_activity.remove(&ue_id);
-        }
+        // See `handle_ue_context_release` for why this is dropped and not left.
+        self.forget_session(ue_id, psi as u8);
     }
 
-    /// Handle uplink data PDU from RLS (UE -> UPF)
-    async fn handle_uplink_data(&mut self, ue_id: i32, psi: i32, pdu: Vec<u8>) {
+    /// Handle uplink data PDU from RLS (UE -> UPF), of the QoS flow `qfi`, or of the
+    /// session's default flow when the SDAP sublayer told none.
+    async fn handle_uplink_data(&mut self, ue_id: i32, psi: i32, qfi: Option<u8>, pdu: Vec<u8>) {
         // N3 carries the PDU session's payload whatever its PDU session type --
         // IPv4, IPv6, IPv4v6, Ethernet or Unstructured (TS 23.501 §5.6.10, TS 29.281
         // §5.1) -- so the gNB does not look inside it. Before #340 every non-IPv4
@@ -795,29 +886,47 @@ impl GtpTask {
             }
         };
 
+        // The PDU Session Container names the packet's QoS flow (TS 38.415
+        // §5.5.3.3): the one of its SDAP header (#870), else the default flow.
+        let qfi = match qfi {
+            Some(qfi) if !self.qos.may_be_flow(ue_id, psi as u8, qfi) => {
+                self.drop_uplink_without_flow(ue_id, psi, qfi);
+                return;
+            }
+            Some(qfi) => qfi,
+            None => match self.tunnel_manager.uplink_qfi(ue_id as u32, psi as u8) {
+                Ok(qfi) => qfi,
+                Err(e) => {
+                    error!("Uplink encapsulation failed: {}", e);
+                    return;
+                }
+            },
+        };
+        if !self
+            .qos
+            .admit(ue_id, psi as u8, qfi, Direction::Uplink, pdu.len())
+        {
+            return;
+        }
+
         // Encapsulate in GTP-U. An unanswered QoS Monitoring Packet of the flow
         // this packet goes on rides on it (TS 23.501 §5.33.3.2, #509).
-        let payload = Bytes::from(pdu);
-        let encapsulated = self
-            .tunnel_manager
-            .uplink_qfi(ue_id as u32, psi as u8)
-            .and_then(|qfi| {
-                let info = match self.take_pending_qmp(ue_id, psi as u8, qfi) {
-                    Some((pending, request)) => self.qmp_response(qfi, pending, request),
-                    None => PduSessionInfo::uplink(qfi),
-                };
-                self.tunnel_manager.encapsulate_uplink_with_info(
-                    ue_id as u32,
-                    psi as u8,
-                    payload,
-                    info,
-                )
-            });
+        let info = match self.take_pending_qmp(ue_id, psi as u8, qfi) {
+            Some((pending, request)) => self.qmp_response(qfi, pending, request),
+            None => PduSessionInfo::uplink(qfi),
+        };
+        let encapsulated = self.tunnel_manager.encapsulate_uplink_with_info(
+            ue_id as u32,
+            psi as u8,
+            Bytes::from(pdu),
+            info,
+        );
         match encapsulated {
             Ok((header, dest_addr)) => {
                 let encoded = header.encode();
                 let dest_addr = self.n3_uplink_dest(dest_addr);
-                if let Err(e) = socket.send_to(&encoded, dest_addr).await {
+                let dscp = self.qos.dscp(ue_id, psi as u8, qfi);
+                if let Err(e) = self.send_n3(&socket, &encoded, dest_addr, dscp).await {
                     error!("Failed to send GTP-U uplink: {}", e);
                 } else {
                     self.note_user_plane_activity(ue_id);
@@ -878,7 +987,7 @@ impl GtpTask {
         // One invented flow matching the `with_qfi(1)` this session stamps on its
         // uplink container: nothing told loopback mode a QoS flow, so a dynamic 5QI.
         #[cfg(feature = "sdap-dataplane")]
-        self.install_sdap_session(ue_id, psi as u8, &[(1, None)]);
+        self.install_sdap_session(ue_id, psi as u8, &[QosFlow::new(1, None)]);
     }
 
     /// Count, and log at a bounded rate, an uplink PDU dropped because its PDU
@@ -900,6 +1009,22 @@ impl GtpTask {
             );
         } else {
             debug!("Uplink dropped: UE[{ue_id}] PSI {psi} has no PDU session resources");
+        }
+    }
+
+    /// Count, and log at a bounded rate, an uplink PDU dropped because its SDAP
+    /// header names a QoS flow that the session does not have (#870). The core knows
+    /// no such flow, and sending the packet on another one would report it wrongly.
+    fn drop_uplink_without_flow(&mut self, ue_id: i32, psi: i32, qfi: u8) {
+        self.uplink_without_flow_drops = self.uplink_without_flow_drops.saturating_add(1);
+        let n = self.uplink_without_flow_drops;
+        if n == 1 || n.is_multiple_of(UPLINK_WITHOUT_SESSION_LOG_EVERY) {
+            warn!(
+                "Uplink dropped: UE[{ue_id}] PSI {psi} has no QoS flow with QFI {qfi}; {n} such \
+                 PDU(s) dropped so far"
+            );
+        } else {
+            debug!("Uplink dropped: UE[{ue_id}] PSI {psi} has no QoS flow with QFI {qfi}");
         }
     }
 
@@ -1093,6 +1218,24 @@ impl GtpTask {
                     }
                 }
 
+                // The packet's QoS flow; without a PDU Session Container the session's
+                // default one.
+                let qfi = dl.qfi.or_else(|| {
+                    self.tunnel_manager
+                        .get_session(dl.ue_id, dl.psi)
+                        .and_then(|s| s.qfi)
+                });
+                // TS 23.501 §5.7.2.6: the (R)AN enforces the UE-AMBR (#891).
+                if !self.qos.admit(
+                    ue_id,
+                    dl.psi,
+                    qfi.unwrap_or(0),
+                    Direction::Downlink,
+                    dl.payload.len(),
+                ) {
+                    return;
+                }
+
                 // amfg-09: the DL QFI/RQI arrive in the PDU Session Container
                 // (TS 38.415 §5.5.2.1) and are what selects the QoS flow toward the
                 // UE. Without `sdap-dataplane` there is no SDAP sublayer to act on
@@ -1114,11 +1257,6 @@ impl GtpTask {
                     // is the honest answer -- it is the flow the core set the session
                     // up with -- and 0 only if even that is unknown, which keeps the
                     // SDU on the default DRB per §5.3.1 rather than dropping it.
-                    let qfi = dl.qfi.or_else(|| {
-                        self.tunnel_manager
-                            .get_session(dl.ue_id, dl.psi)
-                            .and_then(|s| s.qfi)
-                    });
                     let Some(resolved) =
                         self.sdap_downlink(ue_id, dl.psi, qfi.unwrap_or(0), dl.rqi, dl.payload)
                     else {
@@ -1259,7 +1397,7 @@ impl GtpTask {
         debug!(
             "SDAP DL: ue_id={ue_id}, psi={psi}, qfi={qfi}, rqi={rqi} -> DRB {drb_id} \
              ({drb_choice:?}), dscp={}",
-            dscp.map_or_else(|| "unconfigured".to_string(), |d: Dscp| d.to_string())
+            dscp.map_or_else(|| "unconfigured".to_string(), |d| d.to_string())
         );
         Some((drb_id as i32, pdu))
     }
@@ -1276,7 +1414,7 @@ impl GtpTask {
         };
         let indication = GtpHeader::error_indication(teid, self.task_base.config.n3_address());
         let encoded = indication.encode();
-        if let Err(e) = socket.send_to(&encoded, dest).await {
+        if let Err(e) = self.send_n3(socket, &encoded, dest, 0).await {
             error!("Failed to send Error Indication to {dest}: {e}");
         } else {
             debug!(
@@ -1313,10 +1451,9 @@ impl GtpTask {
             return;
         };
         let (ue_id, psi) = (session.ue_id, session.psi);
-        // QoS monitoring (#509) goes with the tunnel it measures.
-        self.qos_monitoring.remove(&(ue_id as i32, psi));
         match self.tunnel_manager.delete_session(ue_id, psi) {
             Ok(_) => {
+                self.forget_session(ue_id as i32, psi);
                 info!(
                     "Released PDU session ue_id={ue_id} psi={psi} on an Error Indication for \
                      uplink TEID {teid:#x} from {peer} (TS 29.281 §4.4.2.4)"
@@ -1390,10 +1527,11 @@ impl GtpTask {
 
         let mut released = Vec::with_capacity(doomed.len());
         for (ue_id, psi) in doomed {
-            // QoS monitoring (#509) goes with the tunnel it measures.
-            self.qos_monitoring.remove(&(ue_id as i32, psi));
             match self.tunnel_manager.delete_session(ue_id, psi) {
-                Ok(_) => released.push((ue_id, psi)),
+                Ok(_) => {
+                    self.forget_session(ue_id as i32, psi);
+                    released.push((ue_id, psi));
+                }
                 // Kept going rather than returned: one session that cannot be deleted
                 // must not leave the rest of a restarted peer's tunnels in place.
                 Err(e) => error!(
@@ -1431,6 +1569,10 @@ impl GtpTask {
     /// message, so an AMF that is down when this is sent never learns. That ceiling is
     /// `send_pdu_session_resource_notify`'s and is recorded there; it is not made worse
     /// here.
+    ///
+    /// The NGAP task releases the sessions in the UE context and over Uu with it
+    /// (#888). At most [`NOTIFIES_PER_PERIOD`] go out per [`NOTIFY_PERIOD`], the rest
+    /// waits (#889).
     fn report_released_sessions(&mut self, released: Vec<(u32, u8)>, reason: &str) {
         let mut per_ue: BTreeMap<u32, Vec<(u8, NotifyCause)>> = BTreeMap::new();
         for (ue_id, psi) in released {
@@ -1441,16 +1583,34 @@ impl GtpTask {
         }
 
         for (ue_id, released_sessions) in per_ue {
-            let msg = NgapMessage::PduSessionResourceNotify {
-                ue_id: ue_id as i32,
+            debug!("Reporting the sessions released for ue_id={ue_id} after {reason}");
+            self.pending_notifies
+                .push_back((ue_id as i32, released_sessions));
+        }
+        self.send_pending_notifies();
+    }
+
+    /// Send the reports that this period still allows.
+    fn send_pending_notifies(&mut self) {
+        while self.notify_budget > 0 {
+            let Some((ue_id, released_sessions)) = self.pending_notifies.pop_front() else {
+                return;
+            };
+            self.notify_budget -= 1;
+            self.to_ngap.send(NgapMessage::PduSessionResourceNotify {
+                ue_id,
                 released_sessions,
                 // No surviving-session QoS changes to report: every session named here is
                 // gone, not degraded.
                 notified_sessions: Vec::new(),
-            };
-            debug!("Reporting the sessions released for ue_id={ue_id} after {reason}");
-            self.to_ngap.send(msg);
+            });
         }
+    }
+
+    /// A [`NOTIFY_PERIOD`] is over.
+    fn start_notify_period(&mut self) {
+        self.notify_budget = NOTIFIES_PER_PERIOD;
+        self.send_pending_notifies();
     }
 
     /// Handle GTP-U Echo Request
@@ -1472,7 +1632,7 @@ impl GtpTask {
         let response = response.with_recovery(self.restart_counter.value());
 
         let encoded = response.encode();
-        if let Err(e) = socket.send_to(&encoded, source).await {
+        if let Err(e) = self.send_n3(socket, &encoded, source, 0).await {
             error!("Failed to send Echo Response: {}", e);
         } else {
             debug!("Sent Echo Response to {}", source);
@@ -1503,7 +1663,8 @@ impl GtpTask {
     /// on liveness rather than on missed responses -- the defect nextgcore#61 records
     /// on the UPF side.
     async fn run_echo_supervision_period(&mut self) {
-        let peers = self.supervised_peers();
+        let mut peers = self.supervised_peers();
+        let mut down = Vec::new();
         for peer in &peers {
             if self.path_supervisor.note_period_elapsed(*peer) {
                 warn!(
@@ -1511,8 +1672,19 @@ impl GtpTask {
                      Echo Requests (TS 23.007 §20.3.1)",
                     self.path_supervisor.consecutive_misses(peer)
                 );
+                down.push(*peer);
             }
         }
+        // TS 23.527 §5.4.2: on a user plane path failure the NG-RAN node releases the
+        // PDU sessions on the path and tells the 5GC, which can then set them up on
+        // another one (#889). The peer is forgotten: it has no session here now, and a
+        // new session on a path that is still dead has to be found out again.
+        for peer in &down {
+            self.purge_peer_tunnels(peer.ip(), "a user plane path failure")
+                .await;
+            self.path_supervisor.forget(peer);
+        }
+        peers.retain(|p| !down.contains(p));
 
         let Some(socket) = self.udp_socket.clone() else {
             return;
@@ -1521,7 +1693,7 @@ impl GtpTask {
             let seq = self.path_supervisor.next_sequence();
             // TS 29.281 §5.1: TEID all zeros and the S flag set for an Echo Request.
             let request = GtpHeader::echo_request(0).with_sequence_number(seq);
-            match socket.send_to(&request.encode(), peer).await {
+            match self.send_n3(&socket, &request.encode(), peer, 0).await {
                 Ok(_) => {
                     self.path_supervisor.note_echo_sent(peer, seq);
                     debug!("Sent GTP-U Echo Request seq={seq} to {peer}");
@@ -1531,6 +1703,18 @@ impl GtpTask {
                 Err(e) => error!("Failed to send Echo Request to {peer}: {e}"),
             }
         }
+    }
+}
+
+/// Have the packets that `socket` sends carry `dscp`, in the Differentiated Services
+/// field of their IPv4 or IPv6 header (RFC 2474).
+fn mark_socket(socket: &UdpSocket, dscp: Dscp) -> std::io::Result<()> {
+    let ds_field = u32::from(dscp) << 2;
+    let options = socket2::SockRef::from(socket);
+    if socket.local_addr()?.is_ipv4() {
+        options.set_tos(ds_field)
+    } else {
+        options.set_tclass_v6(ds_field)
     }
 }
 
@@ -1604,6 +1788,9 @@ impl Task for GtpTask {
             );
         }
 
+        let mut notify_period = tokio::time::interval(NOTIFY_PERIOD);
+        notify_period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         info!("GTP task started");
 
         loop {
@@ -1619,6 +1806,11 @@ impl Task for GtpTask {
 
                 // Signalling the NGAP task had no room for (#868).
                 () = self.to_ngap.deliver_next() => {}
+
+                // The reports of lost sessions go out at a bounded rate (#889).
+                _ = notify_period.tick(), if self.notify_budget < NOTIFIES_PER_PERIOD => {
+                    self.start_notify_period();
+                }
 
                 // Not while earlier signalling waits, so that a stuck NGAP task
                 // does not make it grow.
@@ -1651,8 +1843,9 @@ impl Task for GtpTask {
                                 GtpMessage::SessionRelease { ue_id, psi } => {
                                     self.handle_session_release(ue_id, psi);
                                 }
-                                GtpMessage::DataPduDelivery { ue_id, psi, pdu } => {
-                                    self.handle_uplink_data(ue_id, psi, pdu.into_vec()).await;
+                                GtpMessage::DataPduDelivery { ue_id, psi, qfi, pdu } => {
+                                    self.handle_uplink_data(ue_id, psi, qfi, pdu.into_vec())
+                                        .await;
                                 }
                             }
                         }
@@ -1683,6 +1876,8 @@ impl Task for GtpTask {
 
 #[cfg(test)]
 mod tests {
+    mod user_plane_qos;
+
     use super::*;
     use nextgsim_common::config::GnbConfig;
     use nextgsim_common::Plmn;
@@ -1738,6 +1933,7 @@ mod tests {
         let update = GtpUeContextUpdate {
             ue_id: 1,
             amf_ue_ngap_id: Some(12345),
+            ue_ambr: None,
         };
 
         task.handle_ue_context_update(1, update);
@@ -1767,7 +1963,7 @@ mod tests {
         ip[0] = 0x45;
 
         for _ in 0..3 {
-            task.handle_uplink_data(0, 1, ip.clone()).await;
+            task.handle_uplink_data(0, 1, None, ip.clone()).await;
         }
 
         assert_eq!(
@@ -1802,7 +1998,7 @@ mod tests {
         )
         .with_qfi(1);
         task.tunnel_manager.create_session(session).unwrap();
-        task.handle_uplink_data(0, 1, ip).await;
+        task.handle_uplink_data(0, 1, None, ip).await;
         let (n, _) =
             tokio::time::timeout(std::time::Duration::from_secs(2), upf.recv_from(&mut buf))
                 .await
@@ -1868,7 +2064,7 @@ mod tests {
         // UE 2 sends uplink: its clock restarts
         let mut ip = vec![0u8; 20];
         ip[0] = 0x45;
-        task.handle_uplink_data(2, 1, ip).await;
+        task.handle_uplink_data(2, 1, None, ip).await;
         let now = tokio::time::Instant::now();
         assert_eq!(
             task.take_inactive_ues(now),
@@ -1988,7 +2184,7 @@ mod tests {
 
         let mut buf = [0u8; 256];
         for sdu in [ipv6, ethernet, unstructured] {
-            task.handle_uplink_data(0, 1, sdu.clone()).await;
+            task.handle_uplink_data(0, 1, None, sdu.clone()).await;
             let (n, _) =
                 tokio::time::timeout(std::time::Duration::from_secs(2), upf.recv_from(&mut buf))
                     .await
@@ -1999,7 +2195,7 @@ mod tests {
             assert_eq!(gpdu.payload.as_ref(), sdu.as_slice(), "T-PDU unchanged");
         }
 
-        task.handle_uplink_data(0, 1, Vec::new()).await;
+        task.handle_uplink_data(0, 1, None, Vec::new()).await;
         let got = tokio::time::timeout(
             std::time::Duration::from_millis(200),
             upf.recv_from(&mut buf),
@@ -2090,6 +2286,7 @@ mod tests {
         let work = async {
             for pdu in [&b"up 1"[..], b"up 2", b"up 3"] {
                 let msg = GtpMessage::DataPduDelivery {
+                    qfi: None,
                     ue_id: 1,
                     psi: 1,
                     pdu: pdu.to_vec().into(),
@@ -2119,7 +2316,7 @@ mod tests {
         let drops = task_base.user_plane_drops.clone();
         let mut task = GtpTask::with_loopback(task_base, true);
         for _ in 0..3 {
-            let echo = task.handle_uplink_data(1, 1, vec![0x60; 40]);
+            let echo = task.handle_uplink_data(1, 1, None, vec![0x60; 40]);
             tokio::time::timeout(std::time::Duration::from_secs(5), echo)
                 .await
                 .expect("the echo does not wait for the RLS task");
@@ -2161,6 +2358,7 @@ mod tests {
 
         for _ in 0..3 {
             let msg = GtpMessage::DataPduDelivery {
+                qfi: None,
                 ue_id: 1,
                 psi: 1,
                 pdu: b"up".to_vec().into(),
@@ -2260,7 +2458,8 @@ mod tests {
             other => panic!("expected the T-PDU to reach the UE, got {other:?}"),
         }
 
-        task.handle_uplink_data(1, 1, b"uplink".to_vec()).await;
+        task.handle_uplink_data(1, 1, None, b"uplink".to_vec())
+            .await;
         let ul = recv_gpdu(&upf, std::time::Duration::from_secs(2))
             .await
             .expect("the uplink reaches the UPF");
@@ -2281,7 +2480,7 @@ mod tests {
         assert_eq!(info.ul_delay_result, Some(4));
 
         // Answered once: the packet after carries a plain container again.
-        task.handle_uplink_data(1, 1, b"again".to_vec()).await;
+        task.handle_uplink_data(1, 1, None, b"again".to_vec()).await;
         let ul = recv_gpdu(&upf, std::time::Duration::from_secs(2))
             .await
             .unwrap();
@@ -2411,7 +2610,8 @@ mod tests {
         assert!(dl >= 39.0 && ul_ms >= 39.0, "dl {dl} ms, ul {ul_ms} ms");
 
         let sent = std::time::Instant::now();
-        task.handle_uplink_data(1, 1, b"uplink".to_vec()).await;
+        task.handle_uplink_data(1, 1, None, b"uplink".to_vec())
+            .await;
         let ul = recv_gpdu(&upf, Duration::from_secs(5)).await.unwrap();
         assert_eq!((ul.teid, ul.payload.as_ref()), (0x1000, &b"uplink"[..]));
         assert!(sent.elapsed() >= Duration::from_millis(39));
@@ -2481,7 +2681,7 @@ mod tests {
             .expect("the first QMP is answered");
         let ts = ul.pdu_session_info().unwrap().ul_qmp.unwrap();
         assert_eq!(ts.dl_sending_time_stamp_repeated, 1);
-        task.handle_uplink_data(1, 1, b"up".to_vec()).await;
+        task.handle_uplink_data(1, 1, None, b"up".to_vec()).await;
         let ul = recv_gpdu(&upf, std::time::Duration::from_secs(2))
             .await
             .unwrap();
@@ -2533,10 +2733,11 @@ mod tests {
         let mut task = GtpTask::with_loopback(task_base, false);
         task.ue_contexts.insert(1, GtpUeContext::new(1));
         let upf: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        let resource = |qos_flows: Vec<(u8, Option<u16>)>, released: Vec<u8>| PduSessionResource {
+        let resource = |qos_flows: Vec<QosFlow>, released: Vec<u8>| PduSessionResource {
             psi: 1,
             qfi: Some(1),
             qos_flows,
+            session_ambr: None,
             qos_monitoring: Vec::new(),
             qos_flows_to_release: released,
             uplink_teid: 0x1000,
@@ -2544,7 +2745,13 @@ mod tests {
             upf_address: upf,
         };
         // QFI 1 on 5QI 9 (non-GBR), QFI 2 on 5QI 1 (GBR).
-        task.handle_session_create(1, resource(vec![(1, Some(9)), (2, Some(1))], Vec::new()));
+        task.handle_session_create(
+            1,
+            resource(
+                vec![QosFlow::new(1, Some(9)), QosFlow::new(2, Some(1))],
+                Vec::new(),
+            ),
+        );
         let state = task.sdap_sessions.get(&(1, 1)).expect("SDAP entity");
         assert_eq!(state.qfi_drb.drb_for(2), DrbChoice::Gbr, "precondition");
         assert_eq!(state.qfi_drb.flow_count(), 2);
@@ -2595,6 +2802,7 @@ mod tests {
                 psi: 1,
                 qfi: Some(9),
                 qos_flows: Vec::new(),
+                session_ambr: None,
                 qos_monitoring: Vec::new(),
                 qos_flows_to_release: Vec::new(),
                 uplink_teid: 0x1000,
@@ -2622,7 +2830,7 @@ mod tests {
                 .is_none(),
             "no dummy UL G-PDU for an unmonitored flow"
         );
-        task.handle_uplink_data(1, 1, b"up".to_vec()).await;
+        task.handle_uplink_data(1, 1, None, b"up".to_vec()).await;
         let ul = recv_gpdu(&upf, std::time::Duration::from_secs(2))
             .await
             .unwrap();
@@ -2646,7 +2854,7 @@ mod tests {
             ),
             "the T-PDU is delivered as before"
         );
-        task.handle_uplink_data(1, 1, b"up".to_vec()).await;
+        task.handle_uplink_data(1, 1, None, b"up".to_vec()).await;
         let mut buf = [0u8; 512];
         let (n, _) =
             tokio::time::timeout(std::time::Duration::from_secs(2), upf.recv_from(&mut buf))
@@ -2709,7 +2917,7 @@ mod tests {
         ipv6.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         ipv6.extend_from_slice(&[8, 0, 0, 0, 0, 1, 0, 1]);
         ipv6.extend_from_slice(&[0u8; 30]);
-        task.handle_uplink_data(0, 1, ipv6.clone()).await;
+        task.handle_uplink_data(0, 1, None, ipv6.clone()).await;
         let echo = tokio::time::timeout(std::time::Duration::from_secs(2), rls_rx.recv())
             .await
             .expect("a loopback echo");
@@ -2730,7 +2938,8 @@ mod tests {
         let resource = PduSessionResource {
             psi: 1,
             qfi: Some(1),
-            qos_flows: vec![(1, None)],
+            qos_flows: vec![QosFlow::new(1, None)],
+            session_ambr: None,
             qos_monitoring: Vec::new(),
             qos_flows_to_release: Vec::new(),
             uplink_teid: 0x1000,
@@ -2752,6 +2961,7 @@ mod tests {
         let update = GtpUeContextUpdate {
             ue_id: 1,
             amf_ue_ngap_id: None,
+            ue_ambr: None,
         };
         task.handle_ue_context_update(1, update);
 
@@ -2759,7 +2969,8 @@ mod tests {
         let resource = PduSessionResource {
             psi: 1,
             qfi: Some(1),
-            qos_flows: vec![(1, None)],
+            qos_flows: vec![QosFlow::new(1, None)],
+            session_ambr: None,
             qos_monitoring: Vec::new(),
             qos_flows_to_release: Vec::new(),
             uplink_teid: 0x1000,
@@ -2781,13 +2992,15 @@ mod tests {
         let update = GtpUeContextUpdate {
             ue_id: 1,
             amf_ue_ngap_id: None,
+            ue_ambr: None,
         };
         task.handle_ue_context_update(1, update);
 
         let resource = PduSessionResource {
             psi: 1,
             qfi: Some(1),
-            qos_flows: vec![(1, None)],
+            qos_flows: vec![QosFlow::new(1, None)],
+            session_ambr: None,
             qos_monitoring: Vec::new(),
             qos_flows_to_release: Vec::new(),
             uplink_teid: 0x1000,
@@ -2810,6 +3023,7 @@ mod tests {
         let update = GtpUeContextUpdate {
             ue_id: 1,
             amf_ue_ngap_id: None,
+            ue_ambr: None,
         };
         task.handle_ue_context_update(1, update);
 
@@ -2817,7 +3031,8 @@ mod tests {
             let resource = PduSessionResource {
                 psi,
                 qfi: Some(1),
-                qos_flows: vec![(1, None)],
+                qos_flows: vec![QosFlow::new(1, None)],
+                session_ambr: None,
                 qos_monitoring: Vec::new(),
                 qos_flows_to_release: Vec::new(),
                 uplink_teid: 0x1000 + psi as u32,
@@ -2948,6 +3163,7 @@ mod tests {
             GtpUeContextUpdate {
                 ue_id: 1,
                 amf_ue_ngap_id: None,
+                ue_ambr: None,
             },
         );
         task.handle_session_create(
@@ -2955,7 +3171,8 @@ mod tests {
             PduSessionResource {
                 psi: 1,
                 qfi: Some(1),
-                qos_flows: vec![(1, None)],
+                qos_flows: vec![QosFlow::new(1, None)],
+                session_ambr: None,
                 qos_monitoring: Vec::new(),
                 qos_flows_to_release: Vec::new(),
                 uplink_teid: 0x1000,
@@ -3391,20 +3608,28 @@ mod tests {
                 .expect("recv");
         }
         // The transition happens when the NEXT period closes on the last unanswered
-        // request.
+        // request, and releases the session (#889).
+        assert_eq!(task.tunnel_manager.session_count(), 1);
         task.run_echo_supervision_period().await;
-        assert!(
-            !task.path_supervisor.is_alive(&upf_addr),
+        assert_eq!(
+            task.tunnel_manager.session_count(),
+            0,
             "a peer that answered none of {misses} requests must be declared down"
         );
 
-        // Now answer, and the path recovers.
-        let response = GtpHeader::echo_response(0).with_recovery(3);
-        task.handle_udp_receive(&response.encode(), upf_addr).await;
-        assert!(
-            task.path_supervisor.is_alive(&upf_addr),
-            "an answer must bring the path back"
-        );
+        // The same with a peer that answers.
+        live_session_to(&mut task, upf_addr);
+        for _ in 0..=misses {
+            task.run_echo_supervision_period().await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), upf.recv_from(&mut buf))
+                .await
+                .expect("a request per period")
+                .expect("recv");
+            let response = GtpHeader::echo_response(0).with_recovery(3);
+            task.handle_udp_receive(&response.encode(), upf_addr).await;
+        }
+        assert!(task.path_supervisor.is_alive(&upf_addr));
+        assert_eq!(task.tunnel_manager.session_count(), 1, "stays");
     }
 
     impl GtpTask {
@@ -3415,6 +3640,7 @@ mod tests {
                 GtpUeContextUpdate {
                     ue_id,
                     amf_ue_ngap_id: None,
+                    ue_ambr: None,
                 },
             );
             let gnb = SocketAddr::new(self.task_base.config.gtp_ip, GTP_U_PORT);
@@ -3437,6 +3663,8 @@ mod tests {
                 ("SDAP entities", self.sdap_sessions.len()),
                 ("activity clocks", self.last_user_plane_activity.len()),
                 ("monitored flows", self.qos_monitoring.len()),
+                ("QoS state", self.qos.entries()),
+                ("lost sessions to report", self.pending_notifies.len()),
             ]
         }
     }
