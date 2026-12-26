@@ -860,9 +860,10 @@ mod tests {
         let rbc = data.radio_bearer_config.expect("a radioBearerConfig");
         assert_eq!(
             rbc.srb_to_add_mod_list.as_ref().map(|l| l.0.len()),
-            Some(1),
-            "SRB1 is still there"
+            Some(2),
+            "SRB1 and SRB2 are there"
         );
+        assert_eq!(crate::procedures::srb2::read_srb2(&rbc), Some(true));
         let specs = read_drb_specs(&rbc, 5);
         assert_eq!(specs.len(), 1);
         assert_eq!((specs[0].drb_id, specs[0].qfis.clone()), (5, vec![5, 6]));
@@ -871,8 +872,8 @@ mod tests {
         assert_eq!(lcid_for_drb(&cgc, 5), Some(8));
         assert_eq!(
             cgc.rlc_bearer_to_add_mod_list.map(|l| l.0.len()),
-            Some(2),
-            "SRB1's RLC bearer and the DRB's"
+            Some(3),
+            "the RLC bearers of SRB1, SRB2 and the DRB"
         );
 
         let fresh = encode_rrc_resume(&fresh_rrc_resume_params(1, None).unwrap()).unwrap();
@@ -1096,6 +1097,11 @@ pub fn rrc_resume_params_with_bearers(
         crate::procedures::rrc_reconfiguration::session_bearer_lists(sessions)
             .map_err(|e| RrcResumeError::InvalidFieldValue(e.to_string()))?;
     let mut rbc: RadioBearerConfig = decode_rrc(&params.radio_bearer_config)?;
+    // SRB2 is there with the DRBs, on the key of the resume (#937)
+    rbc.srb_to_add_mod_list
+        .get_or_insert_with(|| SRB_ToAddModList(Vec::new()))
+        .0
+        .push(crate::procedures::srb2::srb2_to_add_mod(true));
     rbc.drb_to_add_mod_list = Some(DRB_ToAddModList(drbs));
     let mut cgc: CellGroupConfig = decode_rrc(&params.master_cell_group)?;
     let mut bearers = cgc
@@ -1103,6 +1109,7 @@ pub fn rrc_resume_params_with_bearers(
         .take()
         .map(|l| l.0)
         .unwrap_or_default();
+    bearers.push(crate::procedures::srb2::srb2_rlc_bearer());
     bearers.extend(rlc_bearers);
     cgc.rlc_bearer_to_add_mod_list = Some(CellGroupConfigRlc_BearerToAddModList(bearers));
     params.radio_bearer_config = encode_rrc(&rbc)?;

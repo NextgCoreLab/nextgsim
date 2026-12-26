@@ -311,8 +311,8 @@ a reason for each entry):
 - a tracked `Dockerfile*`;
 - a `nextgsim` image a compose file or k8s manifest references.
 
-The Open5GS exit-gate images (`docker/exit-gate/`) and the `nr-loadtest` tool
-are excluded, with their reasons.
+The Open5GS exit-gate images (`docker/exit-gate/`) are excluded, with their
+reasons.
 
 ## Local pre-push gate (mirror of the fast gate)
 
