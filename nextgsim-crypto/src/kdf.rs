@@ -46,6 +46,14 @@ pub enum FcValue {
     /// FC = 0x72: Derivation of K'AMF from KAMF in mobility (TS 33.501 Annex
     /// A.13).
     KamfPrime = 0x72,
+    /// FC = 0x77: SoR-MAC-I_AUSF (TS 33.501 Annex A.17)
+    SorMacIausf = 0x77,
+    /// FC = 0x78: SoR-MAC-I_UE (TS 33.501 Annex A.18)
+    SorMacIue = 0x78,
+    /// FC = 0x7B: UPU-MAC-I_AUSF (TS 33.501 Annex A.19)
+    UpuMacIausf = 0x7B,
+    /// FC = 0x7C: UPU-MAC-I_UE (TS 33.501 Annex A.20)
+    UpuMacIue = 0x7C,
 }
 
 /// DIRECTION of a K'AMF derivation at idle mode mobility, which takes the
@@ -225,6 +233,60 @@ pub fn derive_kseaf(kausf: &[u8; KEY_256_SIZE], sn_name: &[u8]) -> [u8; KEY_256_
 /// 256-bit KAMF
 pub fn derive_kamf(kseaf: &[u8; KEY_256_SIZE], supi: &[u8], abba: &[u8]) -> [u8; KEY_256_SIZE] {
     calculate_kdf_key(kseaf, FcValue::Kamf as u8, &[supi, abba])
+}
+
+/// The 128 least significant bits of a KDF output.
+fn low_128(output: [u8; KEY_256_SIZE]) -> [u8; 16] {
+    let mut mac = [0; 16];
+    mac.copy_from_slice(&output[16..]);
+    mac
+}
+
+/// SoR-MAC-I_AUSF, with which the home network protects steering of roaming
+/// information (3GPP TS 33.501 Annex A.17). `data` is what follows octet 22 of the
+/// SOR transparent container; it is no input if there is none.
+pub fn sor_mac_iausf(
+    kausf: &[u8; KEY_256_SIZE],
+    header: u8,
+    counter: u16,
+    data: &[u8],
+) -> [u8; 16] {
+    let (header, counter) = ([header], counter.to_be_bytes());
+    let parameters: [&[u8]; 3] = [&header, &counter, data];
+    let used = if data.is_empty() { 2 } else { 3 };
+    low_128(calculate_kdf_key(
+        kausf,
+        FcValue::SorMacIausf as u8,
+        &parameters[..used],
+    ))
+}
+
+/// SoR-MAC-I_UE, the acknowledgement of the UE (3GPP TS 33.501 Annex A.18).
+pub fn sor_mac_iue(kausf: &[u8; KEY_256_SIZE], counter: u16) -> [u8; 16] {
+    low_128(calculate_kdf_key(
+        kausf,
+        FcValue::SorMacIue as u8,
+        &[&[0x01], &counter.to_be_bytes()],
+    ))
+}
+
+/// UPU-MAC-I_AUSF, with which the home network protects a UE parameters update list
+/// (3GPP TS 33.501 Annex A.19).
+pub fn upu_mac_iausf(kausf: &[u8; KEY_256_SIZE], list: &[u8], counter: u16) -> [u8; 16] {
+    low_128(calculate_kdf_key(
+        kausf,
+        FcValue::UpuMacIausf as u8,
+        &[list, &counter.to_be_bytes()],
+    ))
+}
+
+/// UPU-MAC-I_UE, the acknowledgement of the UE (3GPP TS 33.501 Annex A.20).
+pub fn upu_mac_iue(kausf: &[u8; KEY_256_SIZE], counter: u16) -> [u8; 16] {
+    low_128(calculate_kdf_key(
+        kausf,
+        FcValue::UpuMacIue as u8,
+        &[&[0x01], &counter.to_be_bytes()],
+    ))
 }
 
 /// Derive NAS keys (`KNASint` and `KNASenc`) from KAMF (3GPP TS 33.501 Annex A.8)
@@ -516,6 +578,35 @@ mod tests {
 
         let result = hmac_sha256(key, data);
         assert_eq!(result, expected);
+    }
+
+    /// TS 33.501 Annex A.17 to A.20, against HMAC-SHA-256 of the input strings computed
+    /// with another implementation (#867).
+    #[test]
+    fn macs_of_steering_of_roaming_and_parameters_update_867() {
+        let kausf: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let list = [0x99, 0xF9, 0x07, 0x08, 0x00];
+        let update = [0x02, 0x00, 0x02, 0x01, 0x01];
+        let cases = [
+            (
+                sor_mac_iausf(&kausf, 0x0E, 1, &list),
+                "57de0bcd27137776164e1fd85ea6ef2f",
+            ),
+            (
+                sor_mac_iausf(&kausf, 0x08, 1, &[]),
+                "24fc4033c6cec080186ff68a11eb7db4",
+            ),
+            (sor_mac_iue(&kausf, 1), "4a67dd7f904e7c8f668238aa702c4a9f"),
+            (
+                upu_mac_iausf(&kausf, &update, 1),
+                "3fd1ddcfdfd23d160a20fb9d54ba031c",
+            ),
+            (upu_mac_iue(&kausf, 1), "c954bbe60cbf81b3be14051c2b21116c"),
+        ];
+        for (mac, expected) in cases {
+            let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, expected);
+        }
     }
 
     #[test]

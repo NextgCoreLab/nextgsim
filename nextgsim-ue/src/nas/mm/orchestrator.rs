@@ -63,6 +63,7 @@ use crate::timer::{
     TIMER_T3520, TIMER_T3521, TIMER_T3525,
 };
 
+use self::home_network::HomeNetwork;
 use super::config_update::ConfigUpdateResult;
 use super::deregistration::{DeregistrationCause, DeregistrationProcedure};
 use super::persistence::{SecurityContextSnapshot, StoredConfiguredNssai, UeStateSnapshot};
@@ -151,6 +152,20 @@ pub enum MmOutput {
     /// vector means the list was deleted. The caller wires this into the
     /// TS 23.122 PLMN selector so subsequent selection honours it.
     EquivalentPlmnsUpdated(Vec<[u8; 3]>),
+    /// Steering of roaming changed the operator controlled PLMN list: the whole list,
+    /// BCD-encoded, the highest priority first (TS 24.501 §5.4.5.3.3 d), #867)
+    OperatorPlmnsUpdated(Vec<[u8; 3]>),
+    /// Steering of roaming information passed the security check: the PLMN is taken off
+    /// the list of those where it failed (TS 23.122 §C.2)
+    SteeringCheckPassed,
+    /// Steering of roaming information came: the caller decides whether the UE looks
+    /// for another PLMN when it is idle (TS 23.122 §C.2, §C.3)
+    SteeringOfRoaming {
+        /// It failed the security check
+        failed: bool,
+        /// It came in a REGISTRATION ACCEPT
+        in_registration: bool,
+    },
     /// The registration procedure failed terminally with the given cause
     RegistrationFailed(MmCause),
     /// The network rejected authentication; the USIM is considered invalid
@@ -722,6 +737,15 @@ pub const SR_ABORT_RETRY_MAX: u32 = 5;
 /// §5.6.1.7 a): "greater than or equal to 5").
 pub const SR_ATTEMPT_LIMIT: u32 = 5;
 
+/// Whether the UE handles this container with the K_AUSF (#867).
+fn is_home_network_container(container_type: PayloadContainerType) -> bool {
+    matches!(
+        container_type,
+        PayloadContainerType::SorTransparentContainer
+            | PayloadContainerType::UeParametersUpdateTransparentContainer
+    )
+}
+
 /// 5GMM procedure orchestrator (UE side).
 pub struct MmOrchestrator {
     identity: MmUeIdentity,
@@ -1000,6 +1024,8 @@ pub struct MmOrchestrator {
     registered_for_emergency: bool,
     /// The configured NSSAI of each network that sent one, the newest last (§4.6.2.2)
     configured_nssai: Vec<StoredConfiguredNssai>,
+    /// What the home network sent through the AMF (#867)
+    home_network: HomeNetwork,
     tai_list: Option<Vec<u8>>,
     allowed_nssai: Option<Vec<u8>>,
     /// S-NSSAIs the network has rejected (TS 24.501 §9.11.3.46), excluded from
@@ -1234,6 +1260,7 @@ impl MmOrchestrator {
             periodic_update_due: false,
             registered_for_emergency: false,
             configured_nssai: Vec::new(),
+            home_network: HomeNetwork::default(),
             tai_list: None,
             allowed_nssai: None,
             rejected_nssai: Vec::new(),
@@ -1582,6 +1609,7 @@ impl MmOrchestrator {
                 ),
             }
         }
+        self.restore_home_network(snapshot.home_network);
     }
 
     /// Whether a 5G-GUTI may go to the network that the UE registers with (TS 24.501
@@ -1618,6 +1646,7 @@ impl MmOrchestrator {
     /// offers none (TS 24.501 §5.5.1.2.5, #80).
     fn is_for_disaster_roaming(&self, reg_type: RegistrationType) -> bool {
         self.identity.disaster_roaming
+            && !self.disaster_roaming_disabled()
             && self.identity.snpn_nid.is_none()
             && reg_type == RegistrationType::InitialRegistration
     }
@@ -1649,6 +1678,7 @@ impl MmOrchestrator {
             usim_invalid_events: self.usim_invalid_events,
             sqn_ms: self.sqn_ms,
             configured_nssai: self.configured_nssai.clone(),
+            home_network: self.stored_home_network(),
         }
     }
 
@@ -1893,14 +1923,21 @@ impl MmOrchestrator {
     }
 
     /// The configured NSSAI for the current PLMN or SNPN (TS 24.501 §4.6.2.2): the one
-    /// that the network gave, else that of the configuration file.
+    /// that the network gave, else the default configured NSSAI, which is that of the
+    /// home network or of the configuration file.
     pub fn configured_nssai(&self) -> Option<&[u8]> {
+        self.configured_nssai_of_network()
+            .or(self.default_configured_nssai())
+            .or(self.identity.requested_nssai.as_deref())
+    }
+
+    /// The configured NSSAI that the current PLMN or SNPN gave.
+    fn configured_nssai_of_network(&self) -> Option<&[u8]> {
         let plmn = self.selected_plmn_bcd();
         self.configured_nssai
             .iter()
             .find(|stored| stored.plmn == plmn && stored.nid == self.identity.snpn_nid)
             .map(|stored| stored.nssai.as_slice())
-            .or(self.identity.requested_nssai.as_deref())
     }
 
     /// Store a new configured NSSAI for the current PLMN or SNPN (TS 24.501 §4.6.2.2 a),
@@ -3708,7 +3745,13 @@ impl MmOrchestrator {
         // is acknowledged with REGISTRATION COMPLETE too (the AMF runs T3550).
         let racs_signalled =
             acc.ue_radio_capability_id.is_some() || acc.ue_radio_capability_id_deletion.is_some();
+        // The acknowledgement goes in the REGISTRATION COMPLETE.
+        let (sor_ack, sor_outs) = match acc.sor_transparent_container.as_deref() {
+            Some(container) => self.apply_steering_of_roaming(container, true),
+            None => (None, Vec::new()),
+        };
         let needs_ack = acc.guti.is_some()
+            || acc.sor_transparent_container.is_some()
             || acc.pending_nssai.is_some()
             || acc.network_slicing_subscription_change == Some(true)
             || acc.negotiated_drx_parameters.is_some()
@@ -3738,11 +3781,17 @@ impl MmOrchestrator {
         }
         if needs_ack {
             let mut complete = Vec::new();
-            RegistrationComplete::new().encode(&mut complete);
+            sor_ack
+                .map_or_else(
+                    RegistrationComplete::new,
+                    RegistrationComplete::with_sor_container,
+                )
+                .encode(&mut complete);
             let pdu = self.protect_if_active(complete);
             info!("Sending Registration Complete");
             outs.push(MmOutput::SendNasPdu(pdu));
         }
+        outs.extend(sor_outs);
         if racs_reregister && self.racs_store_assigned_id {
             // §5.5.1.2.4 a): "after the completion of the ongoing registration
             // procedure, initiate a registration procedure for mobility and periodic
@@ -4822,6 +4871,7 @@ impl MmOrchestrator {
                 &self.identity.supi,
                 self.sqn_ms,
                 &self.configured_nssai,
+                &self.stored_home_network(),
             );
             if let Err(e) = kept {
                 warn!(
@@ -7168,6 +7218,7 @@ impl MmOrchestrator {
         self.usim_invalid_events = 0;
         self.unprotected_reject_tais.clear();
         self.timers.stop(TIMER_T3247, true);
+        self.forget_home_network();
         self.persist_state();
         self.stored_guti = None;
         self.tai_list = None;
@@ -7940,8 +7991,8 @@ impl MmOrchestrator {
         if std::mem::take(&mut self.mobility_registration_on_release) && self.state.is_registered()
         {
             info!(
-                "NAS signalling connection released after SERVICE REJECT #28: registration \
-                 for mobility and periodic update (TS 24.501 §5.6.1.5)"
+                "NAS signalling connection released: registration for mobility and periodic \
+                 update that waited for it (TS 24.501 §5.4.5.3.3 i), §5.6.1.5)"
             );
             return self
                 .build_and_send_registration(RegistrationType::MobilityRegistrationUpdating);
@@ -8252,6 +8303,20 @@ impl MmOrchestrator {
             {
                 self.handle_multiple_payloads(&plain)
             }
+            MmMessageType::DlNasTransport
+                if DlNasTransport::decode(&mut &plain[3..])
+                    .is_ok_and(|dl| is_home_network_container(dl.payload_container_type)) =>
+            {
+                DlNasTransport::decode(&mut &plain[3..]).map_or_else(
+                    |_| Vec::new(),
+                    |dl| {
+                        self.handle_home_network_container(
+                            dl.payload_container_type,
+                            &dl.payload_container,
+                        )
+                    },
+                )
+            }
             // TS 24.501 §5.5.2.2.6 e), during a normal de-registration: a
             // CONFIGURATION UPDATE COMMAND, and a DL NAS TRANSPORT carrying a
             // Service-level-AA container, are ignored and the de-registration
@@ -8338,6 +8403,13 @@ impl MmOrchestrator {
                 i + 1,
                 single.payload_container_type
             );
+            if is_home_network_container(single.payload_container_type) {
+                outs.extend(self.handle_home_network_container(
+                    single.payload_container_type,
+                    &single.payload_container,
+                ));
+                continue;
+            }
             let mut pdu = Vec::new();
             single.encode(&mut pdu);
             outs.push(MmOutput::NotHandled(pdu));
@@ -8970,6 +9042,8 @@ fn access_category_of_registration(reg_type: RegistrationType) -> AccessCategory
     }
 }
 
+mod home_network;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9004,7 +9078,7 @@ mod tests {
     /// Expected AK* from TS 35.207 Test Set 1 (f5*)
     const TEST_AK_STAR: [u8; 6] = [0x45, 0x1e, 0x8b, 0xec, 0xa4, 0x3b];
 
-    fn test_identity() -> MmUeIdentity {
+    pub(super) fn test_identity() -> MmUeIdentity {
         MmUeIdentity {
             supi: "999700000000001".to_string(),
             suci: SuciConfig::from(&UeConfig {
@@ -9043,7 +9117,7 @@ mod tests {
     /// A UE config pointing at a private state file. PID- and
     /// nanosecond-tagged: these tests run concurrently in one process, and a
     /// shared path would have them read each other's snapshots.
-    fn state_file_config(name: &str) -> (UeConfig, std::path::PathBuf) {
+    pub(super) fn state_file_config(name: &str) -> (UeConfig, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -9562,7 +9636,7 @@ mod tests {
         pdu
     }
 
-    fn first_sent_pdu(outs: &[MmOutput]) -> &[u8] {
+    pub(super) fn first_sent_pdu(outs: &[MmOutput]) -> &[u8] {
         for out in outs {
             if let MmOutput::SendNasPdu(pdu) = out {
                 return pdu;
@@ -9680,7 +9754,7 @@ mod tests {
 
     /// Drive a full successful registration + authentication + SMC sequence;
     /// returns the orchestrator with an active security context.
-    fn establish_security_context() -> MmOrchestrator {
+    pub(super) fn establish_security_context() -> MmOrchestrator {
         establish_security_context_with(MmOrchestrator::new(test_identity()))
     }
 
@@ -9755,7 +9829,7 @@ mod tests {
 
     /// Protect a downlink plain message the way the core does
     /// (cipher, then MAC over SQN || ciphered payload).
-    fn protect_downlink(orch: &MmOrchestrator, plain: &[u8], sqn: u8) -> Vec<u8> {
+    pub(super) fn protect_downlink(orch: &MmOrchestrator, plain: &[u8], sqn: u8) -> Vec<u8> {
         protect_downlink_under(orch.security_context(), plain, sqn)
     }
 
@@ -15297,7 +15371,7 @@ mod tests {
 
     /// The plain 5GMM message inside an uplink PDU the UE sent: as is when it
     /// went out unprotected, deciphered with the uplink COUNT it used otherwise.
-    fn open_uplink(orch: &MmOrchestrator, pdu: &[u8]) -> Vec<u8> {
+    pub(super) fn open_uplink(orch: &MmOrchestrator, pdu: &[u8]) -> Vec<u8> {
         if pdu[1] == 0x00 {
             return pdu.to_vec();
         }
@@ -25016,14 +25090,15 @@ mod tests {
     /// TRANSPORT is decoded, and each entry handed on, in order, as the single
     /// DL NAS TRANSPORT it stands for, with its own optional IEs: N1 SM
     /// information with PDU session ID 5 and a back-off timer, a UE policy
-    /// container, and a SOR transparent container. An entry of a type this UE
+    /// container. The SOR transparent container goes to the check of the home
+    /// network's containers (#867). An entry of a type this UE
     /// has no handling for (CIoT user data) is ignored, and the others are
     /// still handled. Outside a de-registration a Service-level-AA entry is
     /// handed on too. Before, the message was handed on as it was, and the SM
     /// orchestrator, which acts on N1 SM information only, dropped it.
     ///
     /// REVERT-VERIFIED: without the "Multiple payloads" arm, this fails at
-    /// "three entries"; with the entries' optional IEs dropped, at "the N1 SM
+    /// "two entries"; with the entries' optional IEs dropped, at "the N1 SM
     /// entry".
     #[test]
     fn a_multiple_payloads_dl_nas_transport_is_handled_entry_by_entry_688() {
@@ -25049,7 +25124,14 @@ mod tests {
         ]
         .concat();
         let mut orch = establish_security_context();
-        let outs = orch.handle_downlink(&multiple_payloads_688(&orch, container, 1));
+        let mut outs = orch.handle_downlink(&multiple_payloads_688(&orch, container, 1));
+        assert!(
+            matches!(
+                outs.pop(),
+                Some(MmOutput::SteeringOfRoaming { failed: true, .. })
+            ),
+            "the SOR entry is checked, and is too short"
+        );
         let handed: Vec<DlNasTransport> = outs
             .iter()
             .map(|o| match o {
@@ -25060,7 +25142,7 @@ mod tests {
                 other => panic!("only entries handed on: {other:?}"),
             })
             .collect();
-        assert_eq!(handed.len(), 3, "three entries: {handed:?}");
+        assert_eq!(handed.len(), 2, "two entries: {handed:?}");
         let mut sm = DlNasTransport::new(PayloadContainerType::N1SmInformation, status.to_vec());
         sm.pdu_session_id = Some(5);
         sm.back_off_timer_value = Some(0x21);
@@ -25068,10 +25150,6 @@ mod tests {
         assert_eq!(
             handed[1],
             DlNasTransport::new(PayloadContainerType::UePolicyContainer, policy.to_vec())
-        );
-        assert_eq!(
-            handed[2],
-            DlNasTransport::new(PayloadContainerType::SorTransparentContainer, sor.to_vec())
         );
 
         let container = [
@@ -26934,7 +27012,7 @@ mod tests {
     }
 
     /// A REGISTRATION ACCEPT with a T3512 of 30 minutes, changed by `with`.
-    fn accept_with(with: impl FnOnce(&mut RegistrationAccept)) -> Vec<u8> {
+    pub(super) fn accept_with(with: impl FnOnce(&mut RegistrationAccept)) -> Vec<u8> {
         let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
             SmsOverNasAllowed::NotAllowed,
             RegistrationResultValue::ThreeGppAccess,
@@ -26949,7 +27027,9 @@ mod tests {
     }
 
     /// A UE in 5GMM-CONNECTED mode that got the accept of `with`.
-    fn connected_with_accept(with: impl FnOnce(&mut RegistrationAccept)) -> MmOrchestrator {
+    pub(super) fn connected_with_accept(
+        with: impl FnOnce(&mut RegistrationAccept),
+    ) -> MmOrchestrator {
         let mut orch = establish_security_context();
         orch.on_rrc_connection_setup();
         let acc = protect_downlink(&orch, &accept_with(with), 1);

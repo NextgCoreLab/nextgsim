@@ -256,6 +256,28 @@ pub struct UeStateSnapshot {
     /// it was kept.
     #[serde(default)]
     pub configured_nssai: Vec<StoredConfiguredNssai>,
+    /// What the home network sent to the UE through the AMF (#867). Empty in a file
+    /// written before it was kept.
+    #[serde(default)]
+    pub home_network: StoredHomeNetwork,
+}
+
+/// Parameters from the home network: steering of roaming and UE parameters update
+/// (TS 24.501 §5.4.5.3.3 d) and i), Annex C.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredHomeNetwork {
+    /// The highest Counter_SoR accepted with the stored K_AUSF
+    pub sor_counter: u16,
+    /// The highest Counter_UPU accepted with the stored K_AUSF
+    pub upu_counter: u16,
+    /// The operator controlled PLMN list, BCD-encoded, the highest priority first.
+    /// `None` until a container changed it.
+    pub operator_plmns: Option<Vec<[u8; 3]>>,
+    /// The default configured NSSAI (NSSAI IE value)
+    pub default_configured_nssai: Option<Vec<u8>>,
+    /// Whether disaster roaming is enabled in the UE
+    pub disaster_roaming_enabled: Option<bool>,
 }
 
 /// 5GS update status as stored. A separate enum from [`UpdateStatus`] so the
@@ -416,20 +438,31 @@ impl UeStateSnapshot {
 
     /// Delete the parameters of the registration stored at `path`. SQN_MS, which is
     /// the USIM's, and the configured NSSAIs, which are kept until the network sends
-    /// new ones (TS 24.501 §4.6.2.2 a)), stay, with the SUPI.
+    /// new ones (TS 24.501 §4.6.2.2 a)), stay, with the SUPI. So does what the home
+    /// network sent, without the counters, which go with the K_AUSF.
     pub fn delete_registration(
         path: &Path,
         supi: &str,
         sqn_ms: [u8; 6],
         configured_nssai: &[StoredConfiguredNssai],
+        home_network: &StoredHomeNetwork,
     ) -> Result<(), StateFileError> {
-        if sqn_ms == [0; 6] && configured_nssai.is_empty() {
+        let home_network = StoredHomeNetwork {
+            sor_counter: 0,
+            upu_counter: 0,
+            ..home_network.clone()
+        };
+        if sqn_ms == [0; 6]
+            && configured_nssai.is_empty()
+            && home_network == StoredHomeNetwork::default()
+        {
             return Self::remove(path);
         }
         Self {
             supi: Some(supi.to_string()),
             sqn_ms,
             configured_nssai: configured_nssai.to_vec(),
+            home_network,
             ..Self::default()
         }
         .store(path)
@@ -561,6 +594,11 @@ mod tests {
         let mut guti = vec![0xF2, 0x99, 0xF9, 0x07, 0x01, 0x00, 0x40];
         guti.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
         UeStateSnapshot {
+            home_network: StoredHomeNetwork {
+                sor_counter: 3,
+                operator_plmns: Some(vec![[0x99, 0xF9, 0x07]]),
+                ..StoredHomeNetwork::default()
+            },
             guti: Some(guti),
             guti_nid: Some("7AB01234567".to_string()),
             tai_list: Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]),
@@ -764,17 +802,38 @@ mod tests {
         assert_eq!(load(), Some(alone.clone()), "a damaged file");
 
         sample_snapshot().store(&path).unwrap();
-        UeStateSnapshot::delete_registration(&path, &supi, sqn_ms, &[]).unwrap();
+        UeStateSnapshot::delete_registration(
+            &path,
+            &supi,
+            sqn_ms,
+            &[],
+            &StoredHomeNetwork::default(),
+        )
+        .unwrap();
         assert_eq!(load(), Some(alone), "only SQN_MS is kept");
         let configured = sample_snapshot().configured_nssai;
-        UeStateSnapshot::delete_registration(&path, &supi, [0; 6], &configured).unwrap();
+        UeStateSnapshot::delete_registration(
+            &path,
+            &supi,
+            [0; 6],
+            &configured,
+            &StoredHomeNetwork::default(),
+        )
+        .unwrap();
         let expected = UeStateSnapshot {
             supi: Some(supi.clone()),
             configured_nssai: configured,
             ..UeStateSnapshot::default()
         };
         assert_eq!(load(), Some(expected), "the configured NSSAIs are kept");
-        UeStateSnapshot::delete_registration(&path, &supi, [0; 6], &[]).unwrap();
+        UeStateSnapshot::delete_registration(
+            &path,
+            &supi,
+            [0; 6],
+            &[],
+            &StoredHomeNetwork::default(),
+        )
+        .unwrap();
         assert_eq!(load(), None, "nothing to keep");
     }
 

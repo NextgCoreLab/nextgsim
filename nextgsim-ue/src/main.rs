@@ -480,7 +480,9 @@ impl UeApp {
         use nextgsim_nas::ies::RegistrationType;
         use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
         use nextgsim_ue::nas::sm::{SmOrchestrator, SmSessionParams};
-        use nextgsim_ue::rrc::cell_selection::{parse_configured_plmn, Plmn, PlmnSelector};
+        use nextgsim_ue::rrc::cell_selection::{
+            parse_configured_plmn, plmn_from_bcd, plmn_to_bcd, Plmn, PlmnSelector,
+        };
 
         info!("NAS task started");
 
@@ -585,7 +587,14 @@ impl UeApp {
             );
         }
         plmn_selector.set_user_preferred(user_preferred);
-        plmn_selector.set_operator_preferred(operator_preferred);
+        orch.set_configured_operator_plmns(
+            operator_preferred
+                .into_iter()
+                .map(|plmn| plmn_to_bcd(&plmn))
+                .collect(),
+        );
+        plmn_selector
+            .set_operator_preferred(orch.operator_plmns().iter().map(plmn_from_bcd).collect());
         if let Some(secs) = task_base.config.plmn_hp_search_interval_secs {
             plmn_selector.set_hp_search_interval(secs);
             info!("Higher-priority PLMN search interval (timer T) set from config: {secs}s");
@@ -807,7 +816,8 @@ impl UeApp {
                 }
 
                 // Higher-priority PLMN periodic search (TS 23.122 4.4.3.3)
-                if plmn_selector.tick() {
+                // or steering of roaming (TS 23.122 C.2, C.3)
+                if orch.plmn_search_due(&mut plmn_selector) {
                     perform_plmn_selection(
                         &mut orch,
                         &mut plmn_selector,
@@ -1299,6 +1309,7 @@ impl UeApp {
                             )
                             .await;
                             let outs = orch.start_deregistration_for(cause);
+                            orch.end_steering_of_roaming(cause, &mut plmn_selector);
                             process_mm_outputs(
                                 outs,
                                 &mut orch,
@@ -1567,6 +1578,19 @@ async fn process_mm_outputs(
                 plmn_selector.set_equivalent_plmns(plmns);
                 sync_registered_plmns(plmn_selector, task_base).await;
             }
+            MmOutput::OperatorPlmnsUpdated(plmns) => {
+                use nextgsim_ue::rrc::cell_selection::plmn_from_bcd;
+                info!(
+                    "The operator controlled PLMN list has {} PLMN(s) now",
+                    plmns.len()
+                );
+                plmn_selector.set_operator_preferred(plmns.iter().map(plmn_from_bcd).collect());
+            }
+            MmOutput::SteeringCheckPassed => plmn_selector.on_steering_check_passed(),
+            MmOutput::SteeringOfRoaming {
+                failed,
+                in_registration,
+            } => plmn_selector.on_steering_of_roaming(failed, in_registration),
             MmOutput::RegistrationFailed(cause) => {
                 warn!("Registration failed: {:?} (#{})", cause, cause as u8);
                 // Only a reject that leaves the UE de-registered ends its

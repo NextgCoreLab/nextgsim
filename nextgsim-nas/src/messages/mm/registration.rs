@@ -1318,6 +1318,8 @@ pub struct RegistrationAccept {
     pub rejected_nssai: Option<Vec<u8>>,
     /// Configured NSSAI (optional, Type 4, IEI 0x31)
     pub configured_nssai: Option<Vec<u8>>,
+    /// SOR transparent container (optional, Type 6, IEI 0x73)
+    pub sor_transparent_container: Option<Vec<u8>>,
     /// 5GS network feature support (optional, Type 4, IEI 0x21)
     pub network_feature_support: Option<Vec<u8>>,
     /// PDU session status (optional, Type 4, IEI 0x50)
@@ -1605,6 +1607,19 @@ impl RegistrationAccept {
                     buf.copy_to_slice(&mut data);
                     msg.ue_radio_capability_id = Some(decode_ue_radio_capability_id(&data));
                 }
+                registration_accept_iei::SOR_TRANSPARENT_CONTAINER => {
+                    buf.advance(1);
+                    if buf.remaining() < 2 {
+                        break;
+                    }
+                    let len = buf.get_u16() as usize;
+                    if buf.remaining() < len {
+                        break;
+                    }
+                    let mut data = vec![0u8; len];
+                    buf.copy_to_slice(&mut data);
+                    msg.sor_transparent_container.get_or_insert(data);
+                }
                 registration_accept_iei::LADN_INFORMATION => {
                     buf.advance(1);
                     if buf.remaining() < 2 {
@@ -1732,6 +1747,12 @@ impl RegistrationAccept {
 
         if let Some(ref mico) = self.mico_indication {
             buf.put_u8((registration_accept_iei::MICO_INDICATION << 4) | (mico.encode() & 0x0F));
+        }
+
+        if let Some(ref container) = self.sor_transparent_container {
+            buf.put_u8(registration_accept_iei::SOR_TRANSPARENT_CONTAINER);
+            buf.put_u16(container.len() as u16);
+            buf.put_slice(container);
         }
 
         if let Some(ref ladn) = self.ladn_information {
