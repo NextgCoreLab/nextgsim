@@ -640,7 +640,7 @@ async fn register_and_key_a_ue_with(ue_kgnb: [u8; 32], gnb_kgnb: [u8; 32]) -> Su
     );
     send_uplink_rrc(&gnb_rrc_tx, RrcChannel::UlDcch, failure).await;
 
-    SuspendableUe {
+    let mut ue = SuspendableUe {
         ue_rrc,
         gnb_rrc_tx,
         ue_rls_rx,
@@ -648,7 +648,47 @@ async fn register_and_key_a_ue_with(ue_kgnb: [u8; 32], gnb_kgnb: [u8; 32]) -> Su
         sctp_rx,
         wire_ran_ue_ngap_id,
         handles,
-    }
+    };
+    set_up_a_drb(&mut ue).await;
+    ue
+}
+
+/// Sets up DRB 1 of PDU session 5, and SRB2 with it: without them a UE is not suspended
+/// (TS 38.331 §5.3.8.1, #937).
+async fn set_up_a_drb(ue: &mut SuspendableUe) {
+    use nextgsim_rrc::procedures::rrc_reconfiguration::{
+        build_drb_reconfiguration_params, decode_rrc_reconfiguration, encode_rrc_reconfiguration,
+        DrbIntegrityProtection, DrbRlcMode,
+    };
+    let params = build_drb_reconfiguration_params(
+        0,
+        5,
+        1,
+        4,
+        &[9],
+        true,
+        DrbIntegrityProtection::Disabled,
+        DrbRlcMode::Unacknowledged,
+        None,
+    )
+    .expect("build");
+    let pdu = encode_rrc_reconfiguration(&params).expect("encode");
+    ue.gnb_rrc_tx
+        .send(GnbRrcMessage::RrcReconfiguration {
+            ue_id: UE_ID,
+            pdu: OctetString::from_slice(&pdu),
+        })
+        .await
+        .expect("sent");
+    let (channel, setup) =
+        await_gnb_rrc_matching(&mut ue.gnb_rls_rx, Duration::from_secs(5), |_, b| {
+            decode_rrc_reconfiguration(b).is_ok()
+        })
+        .await
+        .expect("the DRB setup reaches the air");
+    ue.ue_rrc.handle_downlink_rrc(CELL_ID, channel, setup).await;
+    let (channel, complete) = next_ue_uplink_rrc(&mut ue.ue_rls_rx);
+    send_uplink_rrc(&ue.gnb_rrc_tx, channel, complete).await;
 }
 
 /// Hands an uplink RRC PDU to the gNB RRC task through its real inbox.

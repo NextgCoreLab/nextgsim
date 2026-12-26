@@ -334,6 +334,27 @@ impl RrcUeContext {
         }
     }
 
+    /// SRB2 and DRB 1 of PDU session 5, as after the first DRB setup (#937).
+    #[cfg(test)]
+    pub(crate) fn give_srb2_and_a_drb(&mut self) {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            DrbIntegrityProtection, DrbRlcMode, DrbSpec, HandoverBearerSession,
+        };
+        self.srb2 = Some(Default::default());
+        self.drb_mirror = super::drb_mirror::DrbMirror::from_sessions(&[HandoverBearerSession {
+            pdu_session_id: 5,
+            specs: vec![DrbSpec {
+                drb_id: 1,
+                lcid: 4,
+                qfis: vec![9],
+                default_drb: true,
+                sdap_header: true,
+                integrity_protection: DrbIntegrityProtection::Disabled,
+            }],
+            rlc_mode: DrbRlcMode::Unacknowledged,
+        }]);
+    }
+
     /// Whether the UE has got past its RRCSetup, so that NGAP may have an N2 connection
     /// for it (#916). A resumed UE has the AS security context it was suspended with.
     pub fn was_connected(&self) -> bool {

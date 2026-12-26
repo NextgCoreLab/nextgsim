@@ -554,6 +554,7 @@ async fn a_new_kgnb_waits_for_a_suspended_ue_994() {
     let (gnb, ue) = shipped();
     let mut s = Box::pin(Stack::start(gnb, ue)).await;
     s.connect(1, &REGISTRATION, 0).await;
+    s.amf_sends(pdu_session_setup(1, 5)).await;
     let suspend = GnbRrcMessage::SuspendUe {
         ue_id: UE_ID,
         t380_minutes: Some(20),

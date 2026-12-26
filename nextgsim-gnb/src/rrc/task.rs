@@ -6898,6 +6898,12 @@ mod tests {
         .expect("legal algorithms")
     }
 
+    /// What a UE needs to be suspended (#937).
+    fn give_srb2_and_a_drb(task: &mut RrcTask, ue_id: i32) {
+        let ctx = task.ue_manager.try_find_ue_mut(ue_id);
+        ctx.expect("ctx").give_srb2_and_a_drb();
+    }
+
     /// The secured context of UE 1 (AS security active), keyed so that
     /// `reestablishment_request_pdu(.., &[0xA1; 16], ..)` verifies.
     fn secured_context(task: &mut RrcTask) {
@@ -7964,6 +7970,7 @@ mod tests {
                 .unwrap();
             let before = ue_side_security().protect(0, 0, 0, &[0x3A, 0x00]);
             while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+            give_srb2_and_a_drb(&mut task, 7);
             task.handle_suspend_ue(7, SuspendParams::default()).await;
             let (_, release) = try_take_downlink_rrc(&mut rls_rx, 7).expect("the release");
             let release = ue_side_security()
@@ -11417,6 +11424,7 @@ mod tests {
         secured_context(&mut task);
         let lost = std::time::Instant::now();
         run_async(async {
+            give_srb2_and_a_drb(&mut task, 1);
             task.handle_suspend_ue(1, SuspendParams::default()).await;
             assert_eq!(task.ue_manager.suspended_count(), 1, "UE 1 is suspended");
             task.handle_signal_lost(1, lost).await;
@@ -11514,6 +11522,7 @@ mod tests {
             task.handle_signal_lost(3, lost).await;
             assert_eq!(not_awaited(&mut rls_rx), [3], "no connection");
             task.handle_signal_lost(1, lost).await;
+            give_srb2_and_a_drb(&mut task, 1);
             task.handle_suspend_ue(1, SuspendParams::default()).await;
             assert_eq!(not_awaited(&mut rls_rx), [1], "suspended");
         });
@@ -11577,6 +11586,7 @@ mod tests {
             let mut task = RrcTask::new(task_base);
             secured_context(&mut task);
             if suspended {
+                give_srb2_and_a_drb(&mut task, 1);
                 task.handle_suspend_ue(1, SuspendParams::default()).await;
                 assert_eq!(task.ue_manager.suspended_count(), 1);
             }
@@ -11782,6 +11792,7 @@ mod tests {
         let mut task = RrcTask::new(task_base);
         task.seed_connected_ue(1);
         secured_context(&mut task);
+        give_srb2_and_a_drb(&mut task, 1);
         task.handle_suspend_ue(1, SuspendParams::default()).await;
         let left: Vec<_> = task
             .per_ue_entries()
@@ -11825,6 +11836,7 @@ mod tests {
             GnbTaskBase::new(test_config(), 32);
         let mut task = RrcTask::new(task_base);
         secured_context(&mut task);
+        give_srb2_and_a_drb(&mut task, 1);
         task.handle_suspend_ue(1, params).await;
         let i_rnti = task.ue_manager.suspended_i_rntis()[0];
         while ngap_rx.try_recv().is_ok() {}
@@ -12256,6 +12268,7 @@ mod tests {
             GnbTaskBase::new(test_config(), 32);
         let mut task = RrcTask::new(task_base);
         secured_context(&mut task);
+        give_srb2_and_a_drb(&mut task, 1);
         task.handle_suspend_ue(1, SuspendParams::default()).await;
         let told: Vec<_> = std::iter::from_fn(|| rls_rx.try_recv().ok()).collect();
         assert!(matches!(
