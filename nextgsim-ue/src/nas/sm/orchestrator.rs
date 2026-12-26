@@ -64,8 +64,10 @@ pub const PSI_MAX: u8 = 15;
 /// timers (TS 24.008 Section 11.2.2.1A applied to 5GS, TS 24.501 6.4.1.4)
 pub const SM_TIMER_BACKOFF: u16 = 3396;
 
-/// Timer code used for the §6.4.1.4.3 back-off timer (#70), which has no
-/// T-number of its own; distinct from T3396 so the two never share an entry
+/// Timer code used for the back-off timer of TS 24.501 §6.4.1.4.3 and
+/// §6.4.2.4.3 (causes that are not congestion, such as #27, #29 or #70), which
+/// has no T-number of its own; distinct from T3396 so the two never share an
+/// entry
 pub const SM_TIMER_GENERIC_BACKOFF: u16 = 0;
 
 /// Timer code of T3584, the [S-NSSAI, DNN] back-off of cause #67
@@ -93,8 +95,8 @@ pub const SM_RETRY_MAX_SECS: u32 = 64;
 /// dropping it is asked at most once per [`SM_RETRY_MAX_SECS`] or so.
 pub const SM_REESTABLISH_STABLE_SECS: u64 = SM_RETRY_MAX_SECS as u64;
 
-/// The SM Retry Timer default (TS 24.501 §6.4.1.4.3, TS 24.368): the back-off
-/// a #70 reject without a Back-off timer value IE starts.
+/// The SM Retry Timer default (TS 24.501 §6.4.1.4.3, §6.4.2.4.3, TS 24.368):
+/// the back-off that some causes start without a Back-off timer value IE.
 pub const SM_RETRY_TIMER_DEFAULT_SECS: u32 = 12 * 60;
 
 /// PDU session states (TS 24.501 Section 6.1.3.2.1)
@@ -438,6 +440,76 @@ enum Scope<T> {
     Is(Option<T>),
 }
 
+/// The requests a back-off timer bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Barred {
+    /// Establishment and modification: T3396, T3584 and T3585 (TS 24.501
+    /// §6.2.7, §6.2.8)
+    Both,
+    /// Establishment only: the back-off timer "for the PDU session
+    /// establishment procedure" (§6.4.1.4.3)
+    Establishment,
+    /// Modification only: the back-off timer "for the PDU session modification
+    /// procedure" (§6.4.2.4.3)
+    Modification,
+}
+
+/// Whether TS 24.501 §6.4.1.4.3 gives a PDU SESSION ESTABLISHMENT REJECT with
+/// `cause` a back-off timer: every cause except the ones the clause lists,
+/// which have their own rules. (#33 for an MA PDU session is on that list too;
+/// this UE sets up none.)
+fn establishment_reject_uses_backoff(cause: SmCause) -> bool {
+    !matches!(
+        cause,
+        SmCause::InsufficientResources
+            | SmCause::UnknownPduSessionType
+            | SmCause::ReactivationRequested
+            | SmCause::OutOfLadnServiceArea
+            | SmCause::PduSessionTypeIpv4OnlyAllowed
+            | SmCause::PduSessionTypeIpv6OnlyAllowed
+            | SmCause::PduSessionDoesNotExist
+            | SmCause::PduSessionTypeIpv4v6OnlyAllowed
+            | SmCause::PduSessionTypeUnstructuredOnlyAllowed
+            | SmCause::PduSessionTypeEthernetOnlyAllowed
+            | SmCause::InsufficientResourcesForSliceAndDnn
+            | SmCause::NotSupportedSscMode
+            | SmCause::InsufficientResourcesForSlice
+    )
+}
+
+/// The same for a PDU SESSION MODIFICATION REJECT (§6.4.2.4.3). #43 is left out
+/// as well: it releases the session (§6.4.2.5 b)).
+fn modification_reject_uses_backoff(cause: SmCause) -> bool {
+    !matches!(
+        cause,
+        SmCause::InsufficientResources
+            | SmCause::InvalidPduSessionIdentity
+            | SmCause::SemanticErrorsInPacketFilters
+            | SmCause::SyntacticalErrorsInPacketFilters
+            | SmCause::OutOfLadnServiceArea
+            | SmCause::Unsupported5qiValue
+            | SmCause::InsufficientResourcesForSliceAndDnn
+            | SmCause::InsufficientResourcesForSlice
+            | SmCause::SemanticErrorInQosOperation
+            | SmCause::SyntacticalErrorInQosOperation
+    )
+}
+
+/// Whether a reject with `cause` and no Back-off timer value IE starts the
+/// back-off timer with the SM Retry Timer: #8, #27, #32, #33 and #70 for an
+/// establishment (§6.4.1.4.3), #32 and #33 for a modification (§6.4.2.4.3).
+fn uses_sm_retry_timer(barred: Barred, cause: SmCause) -> bool {
+    match cause {
+        SmCause::ServiceOptionNotSupported | SmCause::RequestedServiceOptionNotSubscribed => {
+            barred != Barred::Both
+        }
+        SmCause::OperatorDeterminedBarring
+        | SmCause::MissingOrUnknownDnn
+        | SmCause::MissingOrUnknownDnnInSlice => barred == Barred::Establishment,
+        _ => false,
+    }
+}
+
 /// Back-off scope key (TS 24.501 Section 6.4.1.4: the back-off applies per
 /// [S-NSSAI, DNN] combination depending on the reject cause)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -446,6 +518,8 @@ struct BackoffKey {
     /// each runs on its own, so one never replaces or stops another in the
     /// same scope (#380 review)
     timer: u16,
+    /// Which requests it bars
+    barred: Barred,
     s_nssai: Scope<Vec<u8>>,
     dnn: Scope<String>,
 }
@@ -469,11 +543,11 @@ impl BackoffKey {
 #[derive(Debug)]
 struct BackoffEntry {
     /// Which timer this is, for the logs: T3396 (#26), T3584 (#67), T3585
-    /// (#69) or the §6.4.1.4.3 back-off timer (#70)
+    /// (#69) or the back-off timer of §6.4.1.4.3 / §6.4.2.4.3
     name: &'static str,
     /// Whether a PDU SESSION MODIFICATION / RELEASE COMMAND in its scope
     /// stops it: T3396, T3584 and T3585 (§6.3.2.3, §6.3.3.3); the
-    /// §6.4.1.4.3 back-off timer runs to expiry
+    /// back-off timer of §6.4.1.4.3 / §6.4.2.4.3 runs to expiry
     stoppable: bool,
     /// Running timer; `None` for a deactivated back-off timer value, which
     /// blocks retries until the UE is restarted or the network sends a PDU
@@ -683,14 +757,23 @@ impl SmOrchestrator {
         })
     }
 
-    /// Whether a back-off timer currently blocks the given [S-NSSAI, DNN]
+    /// Whether a back-off timer currently bars a PDU SESSION ESTABLISHMENT
+    /// REQUEST for the given [S-NSSAI, DNN]
     pub fn is_backed_off(&self, s_nssai: Option<&[u8]>, dnn: Option<&str>) -> bool {
+        self.is_barred(Barred::Establishment, s_nssai, dnn)
+    }
+
+    /// Whether a back-off timer currently bars `request` (establishment or
+    /// modification) for the given [S-NSSAI, DNN]
+    fn is_barred(&self, request: Barred, s_nssai: Option<&[u8]>, dnn: Option<&str>) -> bool {
         self.backoff.iter().any(|(key, entry)| {
             let blocking = match &entry.timer {
                 Some(t) => t.is_running(),
                 None => true, // deactivated timer value: permanent block
             };
-            key.covers(s_nssai, dnn) && blocking
+            (key.barred == Barred::Both || key.barred == request)
+                && key.covers(s_nssai, dnn)
+                && blocking
         })
     }
 
@@ -832,11 +915,11 @@ impl SmOrchestrator {
     }
 
     /// Remaining seconds of the longest running back-off timer that applies
-    /// to a request for the given [S-NSSAI, DNN], if any
+    /// to an establishment request for the given [S-NSSAI, DNN], if any
     pub fn backoff_remaining(&self, s_nssai: Option<&[u8]>, dnn: Option<&str>) -> Option<u32> {
         self.backoff
             .iter()
-            .filter(|(key, _)| key.covers(s_nssai, dnn))
+            .filter(|(key, _)| key.barred != Barred::Modification && key.covers(s_nssai, dnn))
             .filter_map(|(_, e)| e.timer.as_ref().filter(|t| t.is_running()))
             .map(UeTimer::remaining)
             .max()
@@ -1235,7 +1318,7 @@ impl SmOrchestrator {
             return Vec::new();
         }
         let (s_nssai, dnn) = (session.params.s_nssai.clone(), session.params.dnn.clone());
-        if self.is_backed_off(s_nssai.as_deref(), dnn.as_deref()) {
+        if self.is_barred(Barred::Modification, s_nssai.as_deref(), dnn.as_deref()) {
             warn!("Modification for PSI {psi} blocked by back-off timer");
             return Vec::new();
         }
@@ -1302,13 +1385,28 @@ impl SmOrchestrator {
         self.send_release_request(psi, SmCause::RegularDeactivation)
     }
 
+    /// End every UE-requested procedure for `psi`: its timer stops, its PTI is
+    /// free again and a held retransmission is dropped. Without this an old
+    /// request goes out again, and its last expiry acts on whatever session has
+    /// the PSI by then (#863).
+    fn abort_procedures_of(&mut self, psi: u8, why: &str) {
+        for (pti, request) in self.pt.abort_by_psi(psi) {
+            info!("{request} (PSI={psi}, PTI={pti}) aborted: {why}");
+            self.pending.remove(&pti);
+            self.held_retransmissions.remove(&pti);
+        }
+    }
+
     /// Send a PDU SESSION RELEASE REQUEST for `psi` with `cause` on a fresh PTI, and
-    /// start T3582 (TS 24.501 §6.4.3.2). The session goes to INACTIVE PENDING.
+    /// start T3582 (TS 24.501 §6.4.3.2). The session goes to INACTIVE PENDING. A
+    /// modification the UE has asked for ends here (#863).
     fn send_release_request(&mut self, psi: u8, cause: SmCause) -> Vec<SmOutput> {
         let Some(pti) = self.pt.allocate() else {
             warn!("No free procedure transaction identity");
             return Vec::new();
         };
+        // The new PTI is not pending yet, so it is not one of these
+        self.abort_procedures_of(psi, "the UE releases the PDU session");
 
         // The UE no longer holds a configured session it releases itself, so
         // nothing re-establishes it (#379)
@@ -1390,13 +1488,7 @@ impl SmOrchestrator {
             }
             warn!("{}", status_ie_inactive_line(message, psi, state));
             let session = self.take_session(psi);
-            // Abort any in-flight procedure for this PSI so its PTI is
-            // returned and its timer stopped, rather than left retransmitting
-            // against a session that no longer exists.
-            for (pti, _) in self.pt.abort_by_psi(psi) {
-                self.pending.remove(&pti);
-                self.held_retransmissions.remove(&pti);
-            }
+            self.abort_procedures_of(psi, "the network no longer has the PDU session");
             outs.push(SmOutput::SessionReleased { psi });
             // A configured session is asked for again (#608)
             self.reestablish_after_network_release(session);
@@ -1724,7 +1816,7 @@ impl SmOrchestrator {
                 };
                 if let Some(sm_cause) = congestion {
                     if let Some(p) = session.as_ref().map(|s| s.params.clone()) {
-                        self.arm_backoff(sm_cause, &p, dl.back_off_timer_value);
+                        self.arm_backoff(sm_cause, Barred::Both, &p, dl.back_off_timer_value);
                     }
                     self.retry_failed_establishment(session);
                 } else if cause == 90 {
@@ -1971,14 +2063,13 @@ impl SmOrchestrator {
 
         let mut outs = Vec::new();
         match cause {
-            // #26 / #67 / #69 / #70: back-off timer handling
-            // (TS 24.501 6.4.1.4: scope depends on the cause)
+            // #26 / #67 / #69: back-off timer handling
+            // (TS 24.501 6.4.1.4.2: scope depends on the cause)
             SmCause::InsufficientResources
             | SmCause::InsufficientResourcesForSliceAndDnn
-            | SmCause::InsufficientResourcesForSlice
-            | SmCause::MissingOrUnknownDnnInSlice => {
+            | SmCause::InsufficientResourcesForSlice => {
                 if let Some(ref p) = params {
-                    self.arm_backoff(cause, p, rej.back_off_timer_value);
+                    self.arm_backoff(cause, Barred::Both, p, rej.back_off_timer_value);
                 }
                 // A configured session is asked for again once the back-off
                 // timer expires or is stopped, or after the UE's own wait when
@@ -2018,7 +2109,21 @@ impl SmOrchestrator {
                     }
                 }
             }
-            // #28, #27 and everything else: no automatic retry
+            // §6.4.1.4.3: any other cause with a Back-off timer value, and #8,
+            // #27, #32, #33 and #70 without one (#864). A configured session is
+            // asked for again when the timer ends, or after the UE's own wait
+            // when the value was zero.
+            _ if establishment_reject_uses_backoff(cause)
+                && (rej.back_off_timer_value.is_some()
+                    || uses_sm_retry_timer(Barred::Establishment, cause)) =>
+            {
+                if let Some(ref p) = params {
+                    self.arm_backoff(cause, Barred::Establishment, p, rej.back_off_timer_value);
+                }
+                self.retry_failed_establishment(session);
+            }
+            // #28 and the others with rules of their own, and a cause for which
+            // the network named no time: no automatic retry
             _ => {}
         }
 
@@ -2026,9 +2131,16 @@ impl SmOrchestrator {
         outs
     }
 
-    /// Arm the T3396-class back-off timer for the scope mandated by the
-    /// reject cause (TS 24.501 6.4.1.4).
-    fn arm_backoff(&mut self, cause: SmCause, params: &SmSessionParams, timer_byte: Option<u8>) {
+    /// Arm the back-off timer for the scope mandated by the reject cause
+    /// (TS 24.501 6.4.1.4, 6.4.2.4). `procedure` is what a cause that is not
+    /// congestion bars; #26, #67 and #69 always bar both requests.
+    fn arm_backoff(
+        &mut self,
+        cause: SmCause,
+        procedure: Barred,
+        params: &SmSessionParams,
+        timer_byte: Option<u8>,
+    ) {
         let dnn = Scope::Is(params.dnn.clone());
         let s_nssai = Scope::Is(params.s_nssai.clone());
         let (key, name, code) = match cause {
@@ -2036,6 +2148,7 @@ impl SmOrchestrator {
             SmCause::InsufficientResources => (
                 BackoffKey {
                     timer: SM_TIMER_BACKOFF,
+                    barred: Barred::Both,
                     s_nssai: Scope::Any,
                     dnn,
                 },
@@ -2046,6 +2159,7 @@ impl SmOrchestrator {
             SmCause::InsufficientResourcesForSlice => (
                 BackoffKey {
                     timer: SM_TIMER_T3585,
+                    barred: Barred::Both,
                     s_nssai,
                     dnn: Scope::Any,
                 },
@@ -2056,31 +2170,42 @@ impl SmOrchestrator {
             SmCause::InsufficientResourcesForSliceAndDnn => (
                 BackoffKey {
                     timer: SM_TIMER_T3584,
+                    barred: Barred::Both,
                     s_nssai,
                     dnn,
                 },
                 "T3584",
                 SM_TIMER_T3584,
             ),
-            // #70: the §6.4.1.4.3 back-off timer, for the [S-NSSAI, DNN]
-            // combination
+            // The back-off timer of §6.4.1.4.3 / §6.4.2.4.3, for the [S-NSSAI,
+            // DNN] combination; #27 for an establishment is about the DNN alone
             _ => (
                 BackoffKey {
                     timer: SM_TIMER_GENERIC_BACKOFF,
-                    s_nssai,
+                    barred: procedure,
+                    s_nssai: if cause == SmCause::MissingOrUnknownDnn
+                        && procedure == Barred::Establishment
+                    {
+                        Scope::Any
+                    } else {
+                        s_nssai
+                    },
                     dnn,
                 },
                 "back-off timer",
                 SM_TIMER_GENERIC_BACKOFF,
             ),
         };
-        let stoppable = cause != SmCause::MissingOrUnknownDnnInSlice;
+        let stoppable = key.barred == Barred::Both;
 
         let Some(byte) = timer_byte else {
-            if !stoppable {
-                // §6.4.1.4.3 a): #70 without the IE uses the SM Retry Timer,
-                // 12 minutes when none is configured
-                info!("#70 without a back-off timer value: {name} started for {key:?}: {SM_RETRY_TIMER_DEFAULT_SECS}s");
+            if uses_sm_retry_timer(key.barred, cause) {
+                // The SM Retry Timer, 12 minutes when none is configured
+                info!(
+                    "Reject cause #{} without a back-off timer value: {name} started for \
+                     {key:?}: {SM_RETRY_TIMER_DEFAULT_SECS}s",
+                    cause as u8
+                );
                 let mut timer = UeTimer::new(code, false, SM_RETRY_TIMER_DEFAULT_SECS);
                 timer.start(true);
                 self.backoff.insert(
@@ -2105,9 +2230,9 @@ impl SmOrchestrator {
         let timer3 = GprsTimer3::from_byte(byte);
         if timer3.unit == GprsTimer3Unit::Deactivated {
             // Deactivated: no new request in this scope until the UE is
-            // switched off or the network sends a PDU SESSION MODIFICATION /
-            // RELEASE COMMAND in it (§6.4.1.4.2)
-            warn!("{name} deactivated for {key:?}: establishment blocked");
+            // switched off or, for T3396, T3584 and T3585, the network sends a
+            // PDU SESSION MODIFICATION / RELEASE COMMAND in it (§6.4.1.4.2)
+            warn!("{name} deactivated for {key:?}: requests barred");
             self.backoff.insert(
                 key,
                 BackoffEntry {
@@ -2172,6 +2297,14 @@ impl SmOrchestrator {
             // TS 24.501 6.3.2.5: respond with 5GSM Status cause #43
             return self.send_sm_status(psi, pti, SmCause::InvalidPduSessionIdentity);
         }
+        if self
+            .session(psi)
+            .is_some_and(|s| s.state == PsState::InactivePending)
+        {
+            // §6.4.3.5 b): the UE is releasing this session; its release goes on
+            info!("Modification Command for PSI {psi} ignored: the UE is releasing the session");
+            return Vec::new();
+        }
         let cmd = match PduSessionModificationCommand::decode(&mut &body[..], psi, pti) {
             Ok(cmd) => cmd,
             Err(e) => {
@@ -2195,6 +2328,17 @@ impl SmOrchestrator {
         if answered_ue_procedure {
             self.pt.abort(pti);
             self.pending.remove(&pti);
+        } else if pti == 0
+            && self
+                .session(psi)
+                .is_some_and(|s| s.state == PsState::ModificationPending)
+        {
+            // §6.3.2.6 b): the network's own modification crosses the UE's; the
+            // UE's ends and the session is ACTIVE for the network's
+            self.abort_procedures_of(psi, "the network modifies the PDU session itself");
+            if let Some(s) = self.session_mut(psi) {
+                s.state = PsState::Active;
+            }
         }
 
         // The QoS rules and descriptions first: when they are wrong, nothing of the
@@ -2340,20 +2484,26 @@ impl SmOrchestrator {
                 outs.push(SmOutput::SessionReleased { psi });
                 self.reestablish_after_network_release(session);
             }
-            // #26 / #67 / #69 / #70 with a back-off timer IE
+            // #26 / #67 / #69 with a back-off timer IE
             SmCause::InsufficientResources
             | SmCause::InsufficientResourcesForSliceAndDnn
-            | SmCause::InsufficientResourcesForSlice
-            | SmCause::MissingOrUnknownDnnInSlice => {
+            | SmCause::InsufficientResourcesForSlice => {
                 let params = self.session(psi).map(|s| s.params.clone());
                 if let Some(p) = params {
-                    self.arm_backoff(cause, &p, rej.back_off_timer_value);
+                    self.arm_backoff(cause, Barred::Both, &p, rej.back_off_timer_value);
                 }
                 if let Some(s) = self.session_mut(psi) {
                     s.state = PsState::Active;
                 }
             }
             _ => {
+                // §6.4.2.4.3 (#864)
+                if modification_reject_uses_backoff(cause) {
+                    let params = self.session(psi).map(|s| s.params.clone());
+                    if let Some(p) = params {
+                        self.arm_backoff(cause, Barred::Modification, &p, rej.back_off_timer_value);
+                    }
+                }
                 if let Some(s) = self.session_mut(psi) {
                     s.state = PsState::Active;
                 }
@@ -2370,6 +2520,15 @@ impl SmOrchestrator {
             // TS 24.501 6.3.3.5: 5GSM Status with cause #43
             return self.send_sm_status(psi, pti, SmCause::InvalidPduSessionIdentity);
         }
+        if self
+            .session(psi)
+            .is_some_and(|s| s.state == PsState::ActivePending)
+        {
+            // §6.4.1.6 c) iii): the command is about an older session with this
+            // PSI; the establishment the UE has asked for goes on
+            info!("Release Command for PSI {psi} ignored: the session is being established");
+            return Vec::new();
+        }
         let cmd = match PduSessionReleaseCommand::decode(&mut &body[..], psi, pti) {
             Ok(cmd) => cmd,
             Err(e) => {
@@ -2381,14 +2540,7 @@ impl SmOrchestrator {
                     "Failed to decode Release Command: {e:?}; Release Complete #96 \
                      (TS 24.501 §7.5.3 c)"
                 );
-                if pti != 0
-                    && self
-                        .validate_response_pt(pti, psi, PtMessageType::PduSessionReleaseRequest)
-                        .is_ok()
-                {
-                    self.pt.abort(pti);
-                    self.pending.remove(&pti);
-                }
+                self.abort_procedures_of(psi, "the network releases the PDU session");
                 let _ = self.take_session(psi);
                 let mut complete = PduSessionReleaseComplete::new(psi, pti);
                 complete.sm_cause = Some(ie3_cause(SmCause::InvalidMandatoryInformation));
@@ -2406,15 +2558,10 @@ impl SmOrchestrator {
             cause, cause as u8
         );
 
-        // If this answers our UE-initiated release, stop T3582
-        if pti != 0
-            && self
-                .validate_response_pt(pti, psi, PtMessageType::PduSessionReleaseRequest)
-                .is_ok()
-        {
-            self.pt.abort(pti);
-            self.pending.remove(&pti);
-        }
+        // The session goes, and every request the UE has out for it: the release
+        // this answers (T3582 stops), or a release or modification it crosses
+        // (§6.4.3.5 c), §6.4.2.5 c); #863)
+        self.abort_procedures_of(psi, "the network releases the PDU session");
 
         let session = self.take_session(psi);
         if let Some(ref s) = session {
@@ -2433,7 +2580,12 @@ impl SmOrchestrator {
                     | SmCause::InsufficientResourcesForSlice
                     | SmCause::MissingOrUnknownDnnInSlice
             ) {
-                self.arm_backoff(cause, &s.params, cmd.back_off_timer_value);
+                let barred = if cause == SmCause::MissingOrUnknownDnnInSlice {
+                    Barred::Establishment
+                } else {
+                    Barred::Both
+                };
+                self.arm_backoff(cause, barred, &s.params, cmd.back_off_timer_value);
             }
         }
 
@@ -2585,6 +2737,7 @@ mod tests {
     use nextgsim_nas::enums::MmMessageType;
     use nextgsim_nas::messages::sm::{IePduAddress, IeQosRules};
 
+    mod collisions_and_backoff;
     mod qos_messages;
 
     fn test_params() -> SmSessionParams {
@@ -4544,11 +4697,26 @@ mod tests {
     fn a_zero_back_off_value_stops_a_running_t3396() {
         let mut orch = new_orch();
         let p = test_params();
-        orch.arm_backoff(SmCause::InsufficientResources, &p, Some(two_s(30)));
+        orch.arm_backoff(
+            SmCause::InsufficientResources,
+            Barred::Both,
+            &p,
+            Some(two_s(30)),
+        );
         assert_eq!(orch.backoff_remaining(None, Some("internet")), Some(60));
-        orch.arm_backoff(SmCause::InsufficientResources, &p, Some(two_s(5)));
+        orch.arm_backoff(
+            SmCause::InsufficientResources,
+            Barred::Both,
+            &p,
+            Some(two_s(5)),
+        );
         assert_eq!(orch.backoff_remaining(None, Some("internet")), Some(10));
-        orch.arm_backoff(SmCause::InsufficientResources, &p, Some(BACKOFF_ZERO));
+        orch.arm_backoff(
+            SmCause::InsufficientResources,
+            Barred::Both,
+            &p,
+            Some(BACKOFF_ZERO),
+        );
         assert!(!orch.is_backed_off(Some(&[0x01]), Some("internet")));
     }
 
