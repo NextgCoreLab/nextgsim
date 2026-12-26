@@ -93,6 +93,9 @@ pub const SM_RETRY_MAX_SECS: u32 = 64;
 /// dropping it is asked at most once per [`SM_RETRY_MAX_SECS`] or so.
 pub const SM_REESTABLISH_STABLE_SECS: u64 = SM_RETRY_MAX_SECS as u64;
 
+/// A GPRS timer 3 whose unit says "deactivated" (TS 24.008 §10.5.7.4a).
+const GPRS_TIMER_3_DEACTIVATED: u8 = 0b1110_0000;
+
 /// The SM Retry Timer default (TS 24.501 §6.4.1.4.3, §6.4.2.4.3, TS 24.368):
 /// the back-off that some causes start without a Back-off timer value IE.
 pub const SM_RETRY_TIMER_DEFAULT_SECS: u32 = 12 * 60;
@@ -1782,28 +1785,34 @@ impl SmOrchestrator {
             return Vec::new();
         };
         self.pending.remove(&pti);
+        // TS 24.501 §5.4.5.3.3 g) 1), 4), 5): congestion control, with the Back-off timer
+        // value as T3396 / T3584 / T3585 (§6.4.1.4.2, §6.4.2.4.2)
+        let congestion = match cause {
+            22 => Some(SmCause::InsufficientResources),
+            67 => Some(SmCause::InsufficientResourcesForSliceAndDnn),
+            69 => Some(SmCause::InsufficientResourcesForSlice),
+            _ => None,
+        };
         match msg_type {
             PtMessageType::PduSessionEstablishmentRequest => {
-                // TS 24.501 §5.4.5.3.3 g): the request was not forwarded. A
-                // configured session is asked for again (#379):
-                // - #22 / #67 / #69: congestion control, with the Back-off
-                //   timer value as T3396 / T3584 / T3585 (§6.4.1.4.2);
+                // A configured session is asked for again (#379) after congestion, and:
                 // - #90 (routing failure, e.g. no SMF reachable): per the UE's
                 //   own policy; the Back-off timer value IE is ignored.
+                // - #91 (DNN not supported or not subscribed in the slice): when
+                //   the back-off timer ends (§6.4.1.4.3).
                 // Any other cause is not re-attempted.
                 let session = self.take_session(psi);
-                let congestion = match cause {
-                    22 => Some(SmCause::InsufficientResources),
-                    67 => Some(SmCause::InsufficientResourcesForSliceAndDnn),
-                    69 => Some(SmCause::InsufficientResourcesForSlice),
-                    _ => None,
-                };
-                if let Some(sm_cause) = congestion {
-                    if let Some(p) = session.as_ref().map(|s| s.params.clone()) {
-                        self.arm_backoff(sm_cause, Barred::Both, &p, dl.back_off_timer_value);
-                    }
-                    self.retry_failed_establishment(session);
-                } else if cause == 90 {
+                let params = session.as_ref().map(|s| s.params.clone());
+                if let (Some(sm_cause), Some(p)) = (congestion, &params) {
+                    self.arm_backoff(sm_cause, Barred::Both, p, dl.back_off_timer_value);
+                } else if let (91, Some(p)) = (cause, &params) {
+                    // §6.4.1.4.3 b): without a value the request is barred as
+                    // with a deactivated timer
+                    let value = dl.back_off_timer_value.unwrap_or(GPRS_TIMER_3_DEACTIVATED);
+                    let sm_cause = SmCause::MissingOrUnknownDnnInSlice;
+                    self.arm_backoff(sm_cause, Barred::Establishment, p, Some(value));
+                }
+                if congestion.is_some() || matches!(cause, 90 | 91) {
                     self.retry_failed_establishment(session);
                 }
                 vec![SmOutput::SessionEstablishmentFailed {
@@ -1812,8 +1821,12 @@ impl SmOrchestrator {
                 }]
             }
             PtMessageType::PduSessionModificationRequest => {
-                if let Some(s) = self.session_mut(psi) {
+                let params = self.session_mut(psi).map(|s| {
                     s.state = PsState::Active;
+                    s.params.clone()
+                });
+                if let (Some(sm_cause), Some(p)) = (congestion, &params) {
+                    self.arm_backoff(sm_cause, Barred::Both, p, dl.back_off_timer_value);
                 }
                 vec![SmOutput::SessionModificationFailed {
                     psi,
@@ -2114,7 +2127,9 @@ impl SmOrchestrator {
 
     /// Arm the back-off timer for the scope mandated by the reject cause
     /// (TS 24.501 6.4.1.4, 6.4.2.4). `procedure` is what a cause that is not
-    /// congestion bars; #26, #67 and #69 always bar both requests.
+    /// congestion bars; #26, #67 and #69 always bar both requests. A request for an
+    /// emergency PDU session starts no timer: it names no DNN and no S-NSSAI, and the
+    /// timer would bar the normal requests that name none either.
     fn arm_backoff(
         &mut self,
         cause: SmCause,
@@ -2122,6 +2137,9 @@ impl SmOrchestrator {
         params: &SmSessionParams,
         timer_byte: Option<u8>,
     ) {
+        if params.emergency {
+            return;
+        }
         let dnn = Scope::Is(params.dnn.clone());
         let s_nssai = Scope::Is(params.s_nssai.clone());
         let (key, name, code) = match cause {
@@ -5095,14 +5113,130 @@ mod tests {
         }
     }
 
-    /// Any other not-forwarded cause (#28 restricted service area here) is
-    /// not re-attempted.
+    /// §5.4.5.3.3 g) 7) and §6.4.1.4.3 a) to c): #91 (DNN not supported or not
+    /// subscribed in the slice) bars the same request for the time value, until the UE is
+    /// switched off without one or with a deactivated one, and not at all with zero.
+    /// Another DNN, another slice and a modification are never barred.
+    #[test]
+    fn a_request_not_forwarded_for_its_dnn_waits_the_back_off_1019() {
+        for (value, remaining, barred) in [
+            (Some(two_s(15)), Some(30), true),
+            (None, None, true),
+            (Some(BACKOFF_DEACTIVATED), None, true),
+            (Some(BACKOFF_ZERO), None, false),
+        ] {
+            let (mut orch, ids) = configured(&[test_params()]);
+            let (psi, pti) = ids[0];
+            let outs = not_forwarded(&mut orch, psi, pti, 91, value);
+            let failed = SmOutput::SessionEstablishmentFailed {
+                psi,
+                cause: SmCause::NetworkFailure,
+            };
+            assert_eq!(outs, vec![failed], "{value:?}");
+            let (slice, dnn) = (Some(&[0x01][..]), Some("internet"));
+            assert_eq!(orch.is_backed_off(slice, dnn), barred, "{value:?}");
+            assert_eq!(orch.backoff_remaining(slice, dnn), remaining, "{value:?}");
+            assert!(!orch.is_barred(Barred::Modification, slice, dnn));
+            for (slice, dnn) in [
+                (Some(&[0x01][..]), Some("ims")),
+                (Some(&[0x01][..]), None),
+                (Some(&[0x02][..]), Some("internet")),
+                (None, Some("internet")),
+            ] {
+                assert!(
+                    !orch.is_backed_off(slice, dnn),
+                    "{value:?} {slice:?} {dnn:?}"
+                );
+            }
+            let again = orch.start_establishment(test_params());
+            assert_eq!(sent_establishment_requests(&again).is_empty(), barred);
+        }
+    }
+
+    /// A configured session is asked for again when the timer of a #91 ends, never when the
+    /// network gave no time, and after the UE's own wait when the value was zero.
+    #[test]
+    fn a_configured_session_is_asked_for_again_after_a_91_1019() {
+        for (value, before, after) in [
+            (Some(two_s(1)), false, true),
+            (None, false, false),
+            (Some(BACKOFF_DEACTIVATED), false, false),
+            (Some(BACKOFF_ZERO), true, false),
+        ] {
+            let (mut orch, ids) = configured(&[test_params()]);
+            let (psi, pti) = ids[0];
+            not_forwarded(&mut orch, psi, pti, 91, value);
+            assert!(orch.retry_wanted_sessions().is_empty(), "{value:?}");
+            elapse_retry_waits(&mut orch);
+            let sent = !orch.retry_wanted_sessions().is_empty();
+            assert_eq!(sent, before, "{value:?}: after the UE's own wait");
+            expire_backoffs(&mut orch);
+            let sent = !orch.retry_wanted_sessions().is_empty();
+            assert_eq!(sent, after, "{value:?}: after the back-off");
+        }
+    }
+
+    /// §6.4.2.4.2: a modification that is not forwarded for congestion starts the same
+    /// timers as an establishment. #90, #91 and #92 only end the procedure (§6.4.2.5).
+    #[test]
+    fn a_modification_not_forwarded_for_congestion_starts_the_back_off_1019() {
+        for (cause, code) in [
+            (22, Some(SM_TIMER_BACKOFF)),
+            (67, Some(SM_TIMER_T3584)),
+            (69, Some(SM_TIMER_T3585)),
+            (90, None),
+            (91, None),
+            (92, None),
+        ] {
+            let (mut orch, psi) = established();
+            let (_, sm) = unwrap_ul(first_sent_pdu(&orch.start_modification(psi)));
+            let outs = not_forwarded(&mut orch, psi, sm[2], cause, Some(two_s(15)));
+            let failed = SmOutput::SessionModificationFailed {
+                psi,
+                cause: SmCause::NetworkFailure,
+            };
+            assert_eq!(outs, vec![failed], "#{cause}");
+            assert_eq!(orch.session(psi).unwrap().state, PsState::Active);
+            let timers = orch.backoff.values().filter_map(|e| e.timer.as_ref());
+            let codes: Vec<u16> = timers.map(UeTimer::code).collect();
+            assert_eq!(codes, Vec::from_iter(code), "#{cause}");
+            assert_eq!(orch.start_modification(psi).is_empty(), code.is_some());
+        }
+    }
+
+    /// An emergency PDU session names no DNN and no slice: its failure does not bar the
+    /// normal session that names none either (§6.4.1.4.2).
+    #[test]
+    fn an_emergency_request_starts_no_back_off_1019() {
+        for cause in [22, 67, 69, 91] {
+            let mut orch = new_orch();
+            let emergency = SmSessionParams {
+                dnn: None,
+                s_nssai: None,
+                emergency: true,
+                ..test_params()
+            };
+            orch.start_establishment(emergency);
+            let pti = *orch.pending.keys().next().expect("a request");
+            let psi = orch.pt.get(pti).expect("its procedure").psi();
+            not_forwarded(&mut orch, psi, pti, cause, Some(two_s(15)));
+            assert!(orch.session(psi).is_none(), "#{cause}");
+            assert!(orch.backoff.is_empty(), "#{cause}");
+        }
+    }
+
+    /// Any other not-forwarded cause (#28 restricted service area, #65 maximum number of
+    /// sessions, #92 insufficient user-plane resources) is not re-attempted and starts no
+    /// back-off, whatever the Back-off timer value IE says (§5.4.5.3.3 g), §6.4.1.6).
     #[test]
     fn other_not_forwarded_causes_are_not_re_attempted() {
-        let (mut orch, ids) = configured(&[test_params()]);
-        let (psi, pti) = ids[0];
-        not_forwarded(&mut orch, psi, pti, 28, None);
-        assert!(!orch.has_pending_retry());
+        for cause in [28, 65, 92, 111] {
+            let (mut orch, ids) = configured(&[test_params()]);
+            let (psi, pti) = ids[0];
+            not_forwarded(&mut orch, psi, pti, cause, Some(two_s(15)));
+            assert!(!orch.has_pending_retry(), "#{cause}");
+            assert!(orch.backoff.is_empty(), "#{cause}");
+        }
     }
 
     /// §6.4.1.4.3 a): #70 without a Back-off timer value starts the back-off
