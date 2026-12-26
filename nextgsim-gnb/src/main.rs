@@ -114,11 +114,16 @@ impl GnbApp {
             );
         }
 
+        // DTLS on N2 (#896): files or a kernel that cannot be used stop the start.
+        nextgsim_gnb::sctp::check_n2_dtls(&config)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("Invalid n2_security block in {config_path}"))?;
+
         info!(
             "Configuration loaded: NCI={:#x}, PLMN={}-{}, TAC={}",
             config.nci, config.plmn.mcc, config.plmn.mnc, config.tac
         );
-        for warning in config.unprotected_link_warnings() {
+        for warning in config.link_security_warnings() {
             tracing::warn!("{warning}");
         }
         if !config.as_security_enabled {

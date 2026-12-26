@@ -23,7 +23,6 @@ amf_configs:
 link_ip: 172.23.0.100
 ngap_ip: 172.23.0.100
 gtp_ip: 172.23.0.100
-ignore_stream_ids: false
 upf_addr: 172.23.0.7
 upf_port: 2152
 

@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,10 @@ pub struct AmfConfig {
     /// this set. See [`AmfConfig::secondary_socket_addrs`].
     #[serde(default)]
     pub secondary_addresses: Vec<String>,
+    /// With DTLS on N2: the DNS name in the certificate of this AMF, in place of
+    /// [`N2SecurityConfig::amf_name`]. For a gNB with several AMFs.
+    #[serde(default)]
+    pub certificate_name: Option<String>,
 }
 
 impl AmfConfig {
@@ -74,6 +79,7 @@ impl AmfConfig {
             address: address.to_string(),
             port,
             secondary_addresses: Vec::new(),
+            certificate_name: None,
         }
     }
 
@@ -787,7 +793,7 @@ pub struct GnbConfig {
     pub sctp_backend: SctpBackendKind,
     /// What protects N2 (TS 33.501 §9.2, #896).
     #[serde(default)]
-    pub n2_security: LinkSecurityConfig,
+    pub n2_security: N2SecurityConfig,
     /// What protects N3 (TS 33.501 §9.3, #896).
     #[serde(default)]
     pub n3_security: LinkSecurityConfig,
@@ -1058,6 +1064,45 @@ fn default_isac_anchors() -> Vec<[f64; 3]> {
     vec![[0.0, 0.0, 10.0], [100.0, 0.0, 10.0], [50.0, 87.0, 10.0]]
 }
 
+/// What protects N2. An unknown key is refused, see [`LinkSecurityConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct N2SecurityConfig {
+    /// Whether the gNB uses DTLS over SCTP (RFC 6083).
+    #[serde(default)]
+    pub mode: N2SecurityMode,
+    /// IPsec or a closed network protects N2. It ends the warning at the start and protects
+    /// nothing itself.
+    #[serde(default)]
+    pub external_protection: bool,
+    /// The gNB's certificate with its chain, PEM.
+    #[serde(default)]
+    pub certificate: Option<PathBuf>,
+    /// The key of the certificate, PEM (PKCS#8).
+    #[serde(default)]
+    pub private_key: Option<PathBuf>,
+    /// The CA certificates that the AMF's certificate may come from, PEM.
+    #[serde(default)]
+    pub ca: Option<PathBuf>,
+    /// The DNS name that the certificate of each AMF must have, unless the AMF has its own
+    /// [`AmfConfig::certificate_name`]. Without this check another host with a certificate of
+    /// the CA, such as a gNB, could be the AMF.
+    #[serde(default)]
+    pub amf_name: Option<String>,
+}
+
+/// Whether N2 has DTLS. There is no "if the AMF can": whoever is on the path could then make the
+/// gNB send NGAP without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum N2SecurityMode {
+    /// NGAP over plain SCTP.
+    #[default]
+    Off,
+    /// NGAP over DTLS only. An AMF without it is not used.
+    Required,
+}
+
 /// What protects a link to the core. An unknown key is refused: a setting that promises
 /// protection must not be passed over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1071,21 +1116,42 @@ pub struct LinkSecurityConfig {
 
 impl GnbConfig {
     /// A warning for each link to the core that leaves this host and that nothing is
-    /// known to protect (TS 33.501 §9.2 and §9.3, #896). The gNB has neither DTLS nor IPsec.
-    pub fn unprotected_link_warnings(&self) -> Vec<String> {
-        let open = |ip: IpAddr, security: LinkSecurityConfig| {
-            !security.external_protection && !ip.to_canonical().is_loopback()
+    /// known to protect (TS 33.501 §9.2 and §9.3, #896), and for settings of DTLS that do not
+    /// protect what they should. The gNB itself has no IPsec.
+    pub fn link_security_warnings(&self) -> Vec<String> {
+        let open = |ip: IpAddr, external_protection: bool| {
+            !external_protection && !ip.to_canonical().is_loopback()
         };
         let mut warnings = Vec::new();
-        if open(self.ngap_ip, self.n2_security) {
+        let n2 = &self.n2_security;
+        if n2.mode == N2SecurityMode::Off {
+            if open(self.ngap_ip, n2.external_protection) {
+                warnings.push(format!(
+                    "N2 from {} is not protected by the gNB: NGAP with the K_gNB and the UE \
+                     identities goes over plain SCTP, and the AMF is not authenticated (TS 33.501 \
+                     §9.2). Use DTLS (n2_security.mode: required), or IPsec and then set \
+                     n2_security.external_protection: true",
+                    self.ngap_ip
+                ));
+            }
+            let files = [&n2.certificate, &n2.private_key, &n2.ca];
+            let names = self.amf_configs.iter().map(|amf| &amf.certificate_name);
+            if files.iter().any(|file| file.is_some())
+                || names.chain([&n2.amf_name]).any(Option::is_some)
+            {
+                warnings.push(
+                    "The configuration has settings for DTLS on N2, but n2_security.mode is off: \
+                     they do nothing"
+                        .to_string(),
+                );
+            }
+        } else if let Some(key) = n2.private_key.as_ref().filter(|key| readable_by_all(key)) {
             warnings.push(format!(
-                "N2 from {} is not protected by the gNB: NGAP with the K_gNB and the UE identities \
-                 goes over plain SCTP, and the AMF is not authenticated (TS 33.501 §9.2). Use \
-                 IPsec, then set n2_security.external_protection: true",
-                self.ngap_ip
+                "{}: every user of this host can read the private key of N2",
+                key.display()
             ));
         }
-        if open(self.gtp_ip, self.n3_security) {
+        if open(self.gtp_ip, self.n3_security.external_protection) {
             warnings.push(format!(
                 "N3 from {} is not protected by the gNB: user data goes over plain GTP-U (TS \
                  33.501 §9.3). Use IPsec, then set n3_security.external_protection: true",
@@ -1094,6 +1160,17 @@ impl GnbConfig {
         }
         warnings
     }
+}
+
+#[cfg(unix)]
+fn readable_by_all(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|file| file.permissions().mode() & 0o004 != 0)
+}
+
+#[cfg(not(unix))]
+fn readable_by_all(_: &Path) -> bool {
+    false
 }
 
 impl Default for GnbConfig {
@@ -1164,7 +1241,7 @@ impl Default for GnbConfig {
             federated_learning_enabled: false,
             quic_enabled: false,
             sctp_backend: SctpBackendKind::Userspace,
-            n2_security: LinkSecurityConfig::default(),
+            n2_security: N2SecurityConfig::default(),
             n3_security: LinkSecurityConfig::default(),
             sctp_failure_detection: SctpFailureDetection::default(),
             test_faults: false,
@@ -2663,12 +2740,6 @@ pub struct RouteDescriptor {
     pub ssc_mode: Option<u8>,
 }
 
-// =====================================================================// Rel-18 XR (Extended Reality) Configuration (TS 26.928)
-// =====================================================================
-
-// =====================================================================// Rel-18 Ambient IoT Configuration (TS 22.369)
-// =====================================================================
-
 // =====================================================================// Rel-18 UAV (Unmanned Aerial Vehicle) Configuration (TS 23.256)
 // =====================================================================
 /// UAV UE configuration for aerial vehicle identification and tracking.
@@ -2732,9 +2803,6 @@ impl Default for UavConfig {
         }
     }
 }
-
-// =====================================================================// Rel-16 V2X (Vehicle-to-Everything) Configuration (TS 23.287)
-// =====================================================================
 
 // =====================================================================// Rel-18 Ranging/Sidelink Positioning (TS 23.586)
 // =====================================================================
@@ -3004,9 +3072,6 @@ impl MintConfig {
         self.secondary_supis.get((index - 1) as usize).cloned()
     }
 }
-
-// =====================================================================// Rel-18 Enhanced RedCap Configuration (TS 38.300 v18)
-// =====================================================================
 
 /// PDU session type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -3862,7 +3927,6 @@ impl Default for UeConfig {
 // =====================================================================
 use crate::error::Error;
 use std::fs;
-use std::path::Path;
 
 impl GnbConfig {
     /// Parses a gNB configuration from a YAML string.
@@ -4163,17 +4227,19 @@ mod tests {
     #[test]
     fn a_link_that_nothing_protects_is_warned_about_896() {
         let gnb = |ngap: &str, gtp: &str, n2, n3| {
-            let security = |external_protection| LinkSecurityConfig {
-                external_protection,
-            };
             let config = GnbConfig {
                 ngap_ip: ngap.parse().unwrap(),
                 gtp_ip: gtp.parse().unwrap(),
-                n2_security: security(n2),
-                n3_security: security(n3),
+                n2_security: N2SecurityConfig {
+                    external_protection: n2,
+                    ..Default::default()
+                },
+                n3_security: LinkSecurityConfig {
+                    external_protection: n3,
+                },
                 ..Default::default()
             };
-            let warnings = config.unprotected_link_warnings();
+            let warnings = config.link_security_warnings();
             warnings
                 .iter()
                 .map(|w| w.split(" is ").next().unwrap().to_string())
@@ -4199,6 +4265,56 @@ mod tests {
         assert!(!parse("{}").unwrap().external_protection);
         for bad in ["external_protecton: true", "mode: required"] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+        let parse = serde_yaml::from_str::<N2SecurityConfig>;
+        assert_eq!(parse("{}").unwrap(), N2SecurityConfig::default());
+        assert_eq!(parse("mode: off").unwrap(), N2SecurityConfig::default());
+        let required = parse("mode: required").unwrap();
+        assert_eq!(required.mode, N2SecurityMode::Required);
+        // Only the AMF has `allowed`.
+        for bad in ["external_protecton: true", "mode: allowed", "key: /k.pem"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// #896: DTLS ends the warning for N2 and not the one for N3; settings that do nothing and a
+    /// key for everybody are named.
+    #[test]
+    fn dtls_on_n2_has_its_own_warnings_896() {
+        let gnb = |text: &str| {
+            let config = GnbConfig {
+                ngap_ip: "10.0.0.2".parse().unwrap(),
+                gtp_ip: "10.0.0.3".parse().unwrap(),
+                n2_security: serde_yaml::from_str(text).unwrap(),
+                ..Default::default()
+            };
+            config.link_security_warnings()
+        };
+        let required = gnb("{mode: required, private_key: /nowhere}");
+        assert_eq!(required.len(), 1, "{required:?}");
+        assert!(required[0].starts_with("N3 "), "{required:?}");
+        for unused in ["ca: /ca.pem", "amf_name: amf.example"] {
+            let warnings = gnb(&format!("{{external_protection: true, {unused}}}"));
+            assert!(warnings[0].contains("they do nothing"), "{warnings:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key = std::env::temp_dir().join(format!("n2-key-{}", std::process::id()));
+            std::fs::write(&key, "").unwrap();
+            for (mode, warned) in [(0o600, false), (0o640, false), (0o644, true)] {
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+                let warnings = gnb(&format!(
+                    "{{mode: required, private_key: {}}}",
+                    key.display()
+                ));
+                let is_warned = warnings
+                    .iter()
+                    .any(|w| w.contains("can read the private key"));
+                assert_eq!(is_warned, warned, "{mode:o}");
+            }
+            std::fs::remove_file(&key).unwrap();
         }
     }
 
@@ -4764,7 +4880,6 @@ amf_configs:
 link_ip: 127.0.0.1
 ngap_ip: 127.0.0.1
 gtp_ip: 127.0.0.1
-ignore_stream_ids: false
 "#;
         let config = GnbConfig::from_yaml(yaml).unwrap();
         assert_eq!(config.nci, 16);

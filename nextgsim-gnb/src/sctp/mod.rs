@@ -36,9 +36,13 @@
 //! - `ReceiveNgapPdu` - When an NGAP PDU is received from AMF
 
 mod amf_connection;
+#[cfg(all(test, target_os = "linux", feature = "kernel-sctp"))]
+mod dtls_tests;
+mod n2_dtls;
 mod task;
 
 pub use amf_connection::{
     AmfConnection, AmfConnectionConfig, AmfConnectionEvent, AmfConnectionState,
 };
+pub use n2_dtls::{check_n2_dtls, n2_dtls_settings};
 pub use task::SctpTask;

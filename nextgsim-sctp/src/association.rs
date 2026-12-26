@@ -65,6 +65,9 @@ pub enum SctpError {
     Protocol(String),
     #[error("Invalid state: {0}")]
     InvalidState(String),
+    /// Nothing was sent, and the association goes on.
+    #[error("a message of {octets} octets is too long, at most {limit} can be sent")]
+    MessageTooLong { octets: usize, limit: usize },
 }
 
 /// Result type for SCTP operations

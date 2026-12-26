@@ -37,13 +37,19 @@ amf_configs:
 # NGAP SCTP transport backend: native kernel SCTP (IP proto 132).
 sctp_backend: kernel
 
+# DTLS over SCTP on N2 (TS 33.501 §9.2). The AMF needs amf.ngap.security with mode allowed or
+# required. All settings: docs/configuration.md.
+# n2_security:
+#   mode: required
+#   certificate: /etc/nextgsim/n2/tls.crt
+#   private_key: /etc/nextgsim/n2/tls.key
+#   ca: /etc/nextgsim/n2/ca.crt
+#   amf_name: amf.example   # the DNS name in the AMF's certificate
+
 # IP addresses for gNB interfaces
 link_ip: 172.23.0.100
 ngap_ip: 172.23.0.100
 gtp_ip: 172.23.0.100
-
-# Whether to ignore SCTP stream IDs (for compatibility)
-ignore_stream_ids: false
 
 # UPF Address for GTP-U data plane forwarding
 upf_addr: 172.23.0.7

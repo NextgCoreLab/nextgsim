@@ -191,8 +191,10 @@ with four message types: `Heartbeat`, `HeartbeatAck`, `PduTransmission`,
   (the default, per `nextgsim-common/src/config.rs`) or `SctpBackendKind::Kernel`
   (real IP proto 132, only on Linux builds with the `kernel-sctp` feature).
 - **Association:** `src/sctp/amf_connection.rs` wraps the association in an
-  `AssociationKind` enum — `Single` (userspace) or `Kernel`, which also connects to
-  an AMF's `secondary_addresses`.
+  `AssociationKind` enum — `Single` (userspace), `Kernel`, which also connects to
+  an AMF's `secondary_addresses`, or `Dtls`, the kernel transport with DTLS
+  (`n2_security.mode: required`, RFC 6083). The settings come from
+  `src/sctp/n2_dtls.rs`, the protocol from nextgcore's `nextgcore-sctp`.
 - **What the gNB does with it:** the SCTP task maps `ConnectionRequest` → connect,
   routes inbound peer data up to the NGAP task as
   `NgapMessage::ReceiveNgapPdu`, and surfaces association up/down. A QUIC

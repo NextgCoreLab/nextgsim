@@ -16,15 +16,12 @@ workspace = true
 # kernel and lksctp/libsctp. Only meaningful on Linux; requires libsctp
 # (`libsctp-dev`, providing `-lsctp`) at link time. The userspace
 # sctp-proto-over-UDP backend remains the default regardless of this feature.
-kernel-sctp = ["dep:socket2", "dep:libc"]
+kernel-sctp = ["dep:socket2", "dep:libc", "dep:nextgcore-sctp", "dep:zeroize"]
 
 [dependencies]
 # The SCTP constants and ReceivedMessage are consumed from nextgcore rather than
-# redefined here (#205). Pinned by REV, not tag, to the nextgcore commit the
-# cross-repo E2E validated: run 36409112147 paired nextgcore bf3dbd8 with
-# nextgsim 67a0d79. default-features = false: only the shared core is wanted,
-# not nextgcore's sctp-proto SERVER. Bump procedure: docs/nextgcore-integration.md.
-nextgcore-sctp = { git = "https://github.com/NextgCoreLab/nextgcore", rev = "bf3dbd800376db8ec2aa44a04dbb299b5c5e40a0", default-features = false }
+# redefined here (#205). The rev is in the workspace's Cargo.toml.
+nextgcore-sctp.workspace = true
 tokio.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
@@ -37,3 +34,9 @@ rustls.workspace = true
 # Only used by the `kernel-sctp` feature (Linux kernel SCTP backend).
 socket2 = { workspace = true, optional = true }
 libc = { version = "0.2", optional = true }
+zeroize = { version = "1", optional = true }
+
+# DTLS on N2 (#896) runs on nextgcore's kernel transport. The same crate as above: with the
+# feature `kernel-sctp`, and on Linux only, it gets its `kernel` part too, which needs libsctp.
+[target.'cfg(target_os = "linux")'.dependencies]
+nextgcore-sctp = { workspace = true, features = ["kernel"], optional = true }

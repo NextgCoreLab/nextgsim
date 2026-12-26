@@ -66,6 +66,10 @@ pub enum ConfigValidationError {
     #[error("Invalid AMF configuration: {0}")]
     InvalidAmfConfig(String),
 
+    /// DTLS on N2 that cannot be used
+    #[error("Invalid n2_security: {0}")]
+    InvalidN2Security(String),
+
     /// Invalid IP address configuration
     #[error("Invalid IP configuration: {0}")]
     InvalidIpConfig(String),
@@ -276,6 +280,11 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
             )));
         }
     }
+    // #896: DTLS that was asked for and cannot be used. The files are read later, at the start.
+    for amf in 0..config.amf_configs.len() {
+        crate::sctp::n2_dtls_settings(config, amf)
+            .map_err(ConfigValidationError::InvalidN2Security)?;
+    }
     config
         .sctp_failure_detection
         .validate()
@@ -394,6 +403,27 @@ mod tests {
         assert!(validate_gnb_config(&config).is_ok());
     }
 
+    /// #896: the gNB does not start without the DTLS that its file asks for.
+    #[test]
+    fn dtls_that_cannot_be_used_fails_validation_896() {
+        let mut config = valid_config();
+        config.n2_security = serde_yaml::from_str(
+            "{mode: required, certificate: /c, private_key: /k, ca: /ca, amf_name: amf.example}",
+        )
+        .unwrap();
+        let refused = |config: &GnbConfig| {
+            matches!(
+                validate_gnb_config(config),
+                Err(ConfigValidationError::InvalidN2Security(_))
+            )
+        };
+        assert!(refused(&config), "the userspace transport has no SCTP-AUTH");
+        config.sctp_backend = SctpBackendKind::Kernel;
+        assert!(validate_gnb_config(&config).is_ok());
+        config.n2_security.ca = None;
+        assert!(refused(&config));
+    }
+
     /// nextgsim#480: the gNB FL aggregator is gone, so `federated_learning_enabled:
     /// true` fails startup instead of being silently ignored; `false` (what the
     /// shipped configs used to carry) still loads.
@@ -402,7 +432,7 @@ mod tests {
         let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: true}\n\
                     tac: 1\nnssai: []\namf_configs: [{address: 127.0.0.1, port: 38412}]\n\
                     link_ip: 127.0.0.1\nngap_ip: 127.0.0.1\ngtp_ip: 127.0.0.1\n\
-                    ignore_stream_ids: false\nupf_addr: null\nupf_port: 2152\n";
+                    upf_addr: null\nupf_port: 2152\n";
         for ok in [
             base.to_string(),
             format!("{base}federated_learning_enabled: false\n"),
@@ -427,7 +457,7 @@ mod tests {
         let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: true}\n\
                     tac: 1\nnssai: []\namf_configs: [{address: 127.0.0.1, port: 38412}]\n\
                     link_ip: 127.0.0.1\nngap_ip: 127.0.0.1\ngtp_ip: 127.0.0.1\n\
-                    ignore_stream_ids: false\nupf_addr: null\nupf_port: 2152\n";
+                    upf_addr: null\nupf_port: 2152\n";
         assert!(!load_gnb_config_from_str(base).unwrap().test_faults);
         let shipped = include_str!("../../../config/gnb.yaml");
         assert!(!load_gnb_config_from_str(shipped).unwrap().test_faults);
@@ -440,7 +470,7 @@ mod tests {
         let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: true}\n\
                     tac: 1\nnssai: []\namf_configs: [{address: 127.0.0.1, port: 38412}]\n\
                     link_ip: 127.0.0.1\nngap_ip: 127.0.0.1\ngtp_ip: 127.0.0.1\n\
-                    ignore_stream_ids: false\nupf_addr: null\nupf_port: 2152\n";
+                    upf_addr: null\nupf_port: 2152\n";
         let plain = load_gnb_config_from_str(base).unwrap();
         assert!(!plain.shadowing.is_enabled(), "no block is off");
         assert!(validate_gnb_config(&plain).is_ok());
@@ -640,7 +670,6 @@ amf_configs:
 link_ip: 127.0.0.1
 ngap_ip: 127.0.0.1
 gtp_ip: 127.0.0.1
-ignore_stream_ids: false
 upf_addr: null
 upf_port: 2152
 "#;
@@ -670,7 +699,6 @@ amf_configs:
 link_ip: 127.0.0.1
 ngap_ip: 127.0.0.1
 gtp_ip: 127.0.0.1
-ignore_stream_ids: false
 upf_addr: null
 upf_port: 2152
 "#;

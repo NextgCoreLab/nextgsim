@@ -615,7 +615,6 @@ link_ip: 127.0.0.1
 ngap_ip: 127.0.0.1
 gtp_ip: 127.0.0.1
 gtp_advertise_ip: null
-ignore_stream_ids: false
 reselection:
   broadcast: true
   q_hyst_db: 10
@@ -803,7 +802,6 @@ link_ip: 127.0.0.1
 ngap_ip: 127.0.0.1
 gtp_ip: 127.0.0.1
 gtp_advertise_ip: null
-ignore_stream_ids: false
 ntn_config:
   satellite_type: MEO
   satellite_id: 42

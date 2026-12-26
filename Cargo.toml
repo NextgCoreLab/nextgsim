@@ -73,6 +73,11 @@ zuc = "0.1"
 # Networking
 socket2 = "0.5"
 sctp-proto = "0.6"
+# The SCTP core both repos share, and DTLS over the kernel's SCTP for N2 (#205, #896). Pinned by
+# rev to a commit on nextgcore's main, the same as the patched sctp-proto below: 8a0db1d has the
+# DTLS transport with nextgcore #3556. default-features = false: only the shared core is wanted,
+# not nextgcore's sctp-proto SERVER. Bump procedure: docs/nextgcore-integration.md.
+nextgcore-sctp = { git = "https://github.com/NextgCoreLab/nextgcore", rev = "8a0db1d3c9d94d09d0effe7f2b9aca3ad5132b25", default-features = false }
 tun-rs = { version = "1", features = ["async_tokio"] }
 quinn = "0.11"
 rcgen = "0.13"
@@ -208,12 +213,8 @@ asn1-compiler = { git = "https://github.com/NextgCoreLab/asn1-codegen.git", rev 
 # which is what #205 exists to prevent. Cargo finds the crate inside the nextgcore
 # checkout by name even though it is excluded from nextgcore's workspace.
 #
-# The rev differs from nextgcore-sctp's on purpose: nextgcore-sctp stays pinned to
-# the E2E-validated pair (bf3dbd8, see nextgsim-sctp/Cargo.toml and
-# docs/nextgcore-integration.md), which predates #468 and so has no
-# src/vendor/sctp-proto. This rev only has to contain #468; bump it whenever the
-# patch changes in nextgcore. When nextgcore-sctp is next bumped to a validated
-# pair at or after f428e6c, the two revs can be unified.
+# The rev is that of nextgcore-sctp in [workspace.dependencies]: one nextgcore commit gives
+# both. Bump them together (docs/nextgcore-integration.md).
 #
 # b168041 (nextgcore #813 / #870) adds RFC 9260 §5.1.1 stream negotiation: the
 # outbound stream count is bounded by the peer's MIS, not its OS, and
@@ -232,4 +233,4 @@ asn1-compiler = { git = "https://github.com/NextgCoreLab/asn1-codegen.git", rev 
 # COOKIE ECHO (RFC 9260 §5.1.3), limits what it stores for the receiver, and keeps data
 # reported in a gap block until the cumulative TSN covers it, so that data a peer takes
 # back is sent again (§6.2.1).
-sctp-proto = { git = "https://github.com/NextgCoreLab/nextgcore", rev = "f82b0bc4f36f6c4d45289e4bc58f44d4b51f99d4" }
+sctp-proto = { git = "https://github.com/NextgCoreLab/nextgcore", rev = "8a0db1d3c9d94d09d0effe7f2b9aca3ad5132b25" }
