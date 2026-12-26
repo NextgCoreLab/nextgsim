@@ -1185,6 +1185,11 @@ pub fn plmn_from_bcd(bcd: &[u8; 3]) -> Plmn {
     }
 }
 
+/// The PLMN ID in the coding of TS 24.501 §9.11.3.4, the reverse of [`plmn_from_bcd`].
+pub fn plmn_to_bcd(plmn: &Plmn) -> [u8; 3] {
+    crate::nas::mm::encode_plmn_bcd(plmn.mcc, plmn.mnc, plmn.long_mnc)
+}
+
 /// PLMN selector implementing the TS 23.122 Section 4.4.3 network
 /// selection procedures.
 ///
@@ -1237,6 +1242,14 @@ pub struct PlmnSelector {
     hp_search_interval_secs: u32,
     /// Seconds elapsed since the last higher-priority search
     hp_search_elapsed_secs: u32,
+    /// Steering of roaming asks for a search when the UE is idle (TS 23.122 §C.2,
+    /// §C.3, #867)
+    steering_search: bool,
+    /// The PLMN that counts as the one of lowest priority in the next selection: the
+    /// one whose steering information failed the security check
+    lowest_priority: Option<Plmn>,
+    /// "PLMNs where registration was aborted due to SOR" (TS 23.122 §C.2 step 8)
+    sor_failed: Vec<Plmn>,
 }
 
 impl PlmnSelector {
@@ -1257,6 +1270,73 @@ impl PlmnSelector {
             manual_selection: None,
             hp_search_interval_secs: DEFAULT_HP_PLMN_SEARCH_INTERVAL_SECS,
             hp_search_elapsed_secs: 0,
+            steering_search: false,
+            lowest_priority: None,
+            sor_failed: Vec::new(),
+        }
+    }
+
+    /// Steering of roaming information came while the UE is registered (TS 23.122
+    /// §C.2 steps 7, 8 and 11, §C.3): with a list, the UE looks for a PLMN of higher
+    /// priority; with information that `failed` the security check, for any other
+    /// PLMN, once per PLMN for information of a registration. Only in automatic mode
+    /// on a VPLMN that the user has not listed. [`Self::take_steering_search`] says
+    /// when to do it.
+    pub fn on_steering_of_roaming(&mut self, failed: bool, in_registration: bool) {
+        let Some(rplmn) = self.registered_plmn.or(self.serving_plmn) else {
+            return;
+        };
+        if self.mode != PlmnSelectionMode::Automatic
+            || self.is_home_plmn(rplmn)
+            || self.user_preferred.contains(&rplmn)
+        {
+            return;
+        }
+        if failed {
+            if in_registration {
+                if self.sor_failed.contains(&rplmn) {
+                    return;
+                }
+                self.sor_failed.push(rplmn);
+            }
+            self.lowest_priority = Some(rplmn);
+        }
+        self.steering_search = true;
+    }
+
+    /// Whether to select a PLMN now because of steering of roaming: a search is
+    /// asked for, the UE is `idle`, and the radio has reported a PLMN that is better
+    /// than the registered one.
+    pub fn take_steering_search(&mut self, idle: bool) -> bool {
+        if !idle || !std::mem::take(&mut self.steering_search) {
+            return false;
+        }
+        let Some(rplmn) = self.registered_plmn else {
+            self.lowest_priority = None;
+            return false;
+        };
+        let better = self.available.iter().any(|plmn| {
+            *plmn != rplmn
+                && !self.is_forbidden(*plmn)
+                && (self.lowest_priority == Some(rplmn)
+                    || self.priority(*plmn) < self.priority(rplmn))
+        });
+        if !better {
+            self.lowest_priority = None;
+        }
+        better
+    }
+
+    /// The place of `plmn` in the order of TS 23.122 §4.4.3.1.1: smaller is higher.
+    fn priority(&self, plmn: Plmn) -> (u8, usize) {
+        if self.is_home_plmn(plmn) {
+            return (0, self.ehplmn.iter().position(|p| *p == plmn).unwrap_or(0));
+        }
+        let place = |list: &[Plmn]| list.iter().position(|p| *p == plmn);
+        match (place(&self.user_preferred), place(&self.operator_preferred)) {
+            (Some(at), _) => (1, at),
+            (None, Some(at)) => (2, at),
+            (None, None) => (3, 0),
         }
     }
 
@@ -1310,6 +1390,9 @@ impl PlmnSelector {
     /// Record a successful registration on the given PLMN
     pub fn set_registered_plmn(&mut self, plmn: Option<Plmn>) {
         self.registered_plmn = plmn;
+        if plmn.is_some() {
+            self.lowest_priority = None;
+        }
         if plmn.is_none() || self.is_home_plmn(plmn.unwrap_or_default()) {
             self.hp_search_elapsed_secs = 0;
         }
@@ -1395,6 +1478,12 @@ impl PlmnSelector {
             .copied()
             .filter(|p| !self.is_forbidden(*p))
             .collect();
+        let others: Vec<Plmn> = allowed
+            .iter()
+            .copied()
+            .filter(|p| self.lowest_priority != Some(*p))
+            .collect();
+        let allowed = if others.is_empty() { allowed } else { others };
 
         // 1) RPLMN or an equivalent PLMN
         if let Some(rplmn) = self.registered_plmn {
@@ -2061,6 +2150,84 @@ mod tests {
         assert!(selector.tick(), "search must be due after the interval");
         // ... and the timer restarts
         assert!(!selector.tick());
+    }
+
+    /// Registered on a VPLMN, with a better and a worse one in reach (#867).
+    fn roaming_selector() -> (PlmnSelector, [Plmn; 3]) {
+        let plmns = [20, 30, 40].map(|mnc| Plmn::new(1, mnc, false));
+        let mut sel = PlmnSelector::new(Plmn::new(999, 70, false));
+        sel.set_available_plmns(plmns.to_vec());
+        sel.set_operator_preferred(vec![plmns[1], plmns[0]]);
+        sel.set_registered_plmn(Some(plmns[0]));
+        (sel, plmns)
+    }
+
+    /// #867, TS 23.122 §C.2, §C.3: after a steering list the UE, once it is idle, goes to
+    /// a PLMN of higher priority if there is one.
+    #[test]
+    fn steering_of_roaming_moves_an_idle_ue_867() {
+        let (mut sel, plmns) = roaming_selector();
+        assert!(!sel.take_steering_search(true), "nothing asked for");
+        sel.on_steering_of_roaming(false, false);
+        assert!(!sel.take_steering_search(false), "connected");
+        assert!(sel.take_steering_search(true));
+        assert!(!sel.take_steering_search(true), "once");
+        sel.set_registered_plmn(None);
+        assert_eq!(sel.select(&plmns), Some(plmns[1]));
+
+        sel.set_registered_plmn(Some(plmns[1]));
+        sel.on_steering_of_roaming(false, false);
+        assert!(!sel.take_steering_search(true), "on the best one");
+        sel.set_registered_plmn(Some(plmns[0]));
+        sel.set_forbidden(vec![plmns[1]]);
+        sel.on_steering_of_roaming(false, false);
+        assert!(
+            !sel.take_steering_search(true),
+            "the better one is forbidden"
+        );
+    }
+
+    /// #867: after a failed check the PLMN counts as the lowest one, for a registration
+    /// only the first time.
+    #[test]
+    fn failed_steering_information_leaves_the_plmn_867() {
+        let (mut sel, plmns) = roaming_selector();
+        sel.set_operator_preferred(vec![plmns[0]]);
+        sel.on_steering_of_roaming(true, true);
+        assert!(sel.take_steering_search(true));
+        sel.set_registered_plmn(None);
+        assert_eq!(sel.select(&plmns), Some(plmns[1]));
+        assert_eq!(sel.select(&plmns[..1]), Some(plmns[0]), "the only one");
+
+        sel.set_registered_plmn(Some(plmns[0]));
+        sel.on_steering_of_roaming(true, true);
+        assert!(!sel.take_steering_search(true), "second time");
+        sel.on_steering_of_roaming(true, false);
+        assert!(sel.take_steering_search(true), "outside a registration");
+    }
+
+    /// #867: no search at home, in manual mode or on a PLMN that the user prefers.
+    #[test]
+    fn steering_of_roaming_does_not_move_every_ue_867() {
+        let (mut sel, plmns) = roaming_selector();
+        sel.set_user_preferred(vec![plmns[0]]);
+        sel.on_steering_of_roaming(true, false);
+        assert!(!sel.take_steering_search(true));
+        let (mut sel, plmns) = roaming_selector();
+        sel.select_manual(plmns[0]);
+        sel.on_steering_of_roaming(true, false);
+        assert!(!sel.take_steering_search(true));
+        let (mut sel, plmns) = roaming_selector();
+        sel.set_ehplmn_list(vec![plmns[0]]);
+        sel.on_steering_of_roaming(true, false);
+        assert!(!sel.take_steering_search(true));
+    }
+
+    #[test]
+    fn plmn_to_bcd_reverses_plmn_from_bcd_867() {
+        for bcd in [[0x99, 0xF9, 0x07], [0x13, 0x00, 0x14]] {
+            assert_eq!(plmn_to_bcd(&plmn_from_bcd(&bcd)), bcd);
+        }
     }
 
     #[test]
