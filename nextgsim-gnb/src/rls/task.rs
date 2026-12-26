@@ -16,7 +16,8 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::queues::{Outbox, UserDataSender};
 use crate::tasks::{
-    AgentMessage, GnbTaskBase, GtpMessage, NwdafMessage, RlsMessage, RrcMessage, Task, TaskMessage,
+    AgentMessage, GnbTaskBase, GtpMessage, NwdafMessage, RlsMessage, RrcMessage, Task, TaskFailure,
+    TaskId, TaskMessage,
 };
 use nextgsim_common::config::GnbConfig;
 use nextgsim_common::OctetString;
@@ -2027,7 +2028,10 @@ impl Task for RlsTask {
 
         // Initialize UDP socket
         if let Err(e) = self.init_socket().await {
-            error!("Failed to initialize RLS socket: {}", e);
+            self.task_base.task_failures.report(TaskFailure::NotStarted(
+                TaskId::Rls,
+                format!("cannot bind the RLS socket to {}: {e}", self.bind_address),
+            ));
             return;
         }
 

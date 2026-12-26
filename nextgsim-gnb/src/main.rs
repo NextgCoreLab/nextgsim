@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use nextgsim_gnb::{
-    load_and_validate_gnb_config, GnbWiring, SctpMessage, TaskId, TaskManager,
+    load_and_validate_gnb_config, GnbWiring, SctpMessage, TaskFailure, TaskManager,
     DEFAULT_CHANNEL_CAPACITY, NGAP_PPID,
 };
 
@@ -48,8 +48,8 @@ struct GnbApp {
     task_manager: TaskManager,
     /// Shutdown signal receiver
     shutdown_rx: watch::Receiver<bool>,
-    /// The first core task that panicked, if any
-    task_panic_rx: watch::Receiver<Option<TaskId>>,
+    /// The first core task that panicked or could not start, if any
+    task_failure_rx: watch::Receiver<Option<TaskFailure>>,
 }
 
 impl GnbApp {
@@ -141,13 +141,13 @@ impl GnbApp {
         // must be in place before any task clones the task base (#452).
         let wiring = GnbWiring::new(config, DEFAULT_CHANNEL_CAPACITY);
         let shutdown_rx = wiring.task_manager.shutdown_receiver();
-        let task_panic_rx = wiring.task_manager.task_panic_receiver();
+        let task_failure_rx = wiring.task_manager.task_failure_receiver();
         let task_manager = wiring.spawn(disable_cmd);
 
         Ok(Self {
             task_manager,
             shutdown_rx,
-            task_panic_rx,
+            task_failure_rx,
         })
     }
 
@@ -187,8 +187,9 @@ impl GnbApp {
     ///
     /// # Errors
     ///
-    /// Returns an error if a core task panicked: the gNB cannot work without it,
-    /// so the process ends and whatever supervises it can start it again.
+    /// Returns an error if a core task panicked or could not start, for example
+    /// because its socket did not bind (#946): the gNB cannot work without it, so
+    /// the process ends and whatever supervises it can start it again.
     async fn run(&mut self) -> Result<()> {
         // SIGINT (Ctrl+C) or SIGTERM: `docker stop` and a pod termination send
         // SIGTERM, and take the same path (#652). Before, only Ctrl+C was
@@ -210,9 +211,9 @@ impl GnbApp {
             } => {
                 info!("Received shutdown signal from task manager");
             }
-            Ok(task) = self.task_panic_rx.wait_for(Option::is_some) => {
-                if let Some(task) = *task {
-                    bail!("the {task} task panicked");
+            Ok(failure) = self.task_failure_rx.wait_for(Option::is_some) => {
+                if let Some(failure) = failure.as_ref() {
+                    bail!("{failure}");
                 }
             }
         }
@@ -294,7 +295,7 @@ async fn run_gnb(args: Args) -> Result<()> {
     // Run the main event loop
     let ended = app.run().await;
 
-    // Perform graceful shutdown, also when a core task panicked
+    // Perform graceful shutdown, also when a core task failed
     app.shutdown().await?;
 
     ended
@@ -304,6 +305,7 @@ async fn run_gnb(args: Args) -> Result<()> {
 mod tests {
     use super::*;
     use nextgsim_common::config::GnbConfig;
+    use nextgsim_gnb::TaskId;
 
     /// A panic in a core task ends the main loop with an error naming the task,
     /// and the shutdown that follows still completes.
@@ -312,7 +314,7 @@ mod tests {
         let (task_manager, ..) = TaskManager::new(GnbConfig::default(), DEFAULT_CHANNEL_CAPACITY);
         let mut app = GnbApp {
             shutdown_rx: task_manager.shutdown_receiver(),
-            task_panic_rx: task_manager.task_panic_receiver(),
+            task_failure_rx: task_manager.task_failure_receiver(),
             task_manager,
         };
         app.task_manager

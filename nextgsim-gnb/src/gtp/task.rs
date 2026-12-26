@@ -37,7 +37,7 @@ use crate::tasks::QosFlow;
 use crate::tasks::UeReleaseRequestCause;
 use crate::tasks::{
     GnbTaskBase, GtpMessage, GtpUeContextUpdate, NgapMessage, PduSessionResource, RlsMessage, Task,
-    TaskMessage,
+    TaskFailure, TaskId, TaskMessage,
 };
 
 /// GTP-U UE context
@@ -1809,7 +1809,13 @@ impl Task for GtpTask {
         // Initialize UDP socket, unless the task was given one
         if self.udp_socket.is_none() {
             if let Err(e) = self.init_udp_socket().await {
-                error!("Failed to initialize GTP-U socket: {}", e);
+                self.task_base.task_failures.report(TaskFailure::NotStarted(
+                    TaskId::Gtp,
+                    format!(
+                        "cannot bind the GTP-U socket to {}: {e}",
+                        self.n3_bind_addr()
+                    ),
+                ));
                 return;
             }
         }

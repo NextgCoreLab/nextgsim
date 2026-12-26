@@ -160,7 +160,10 @@ pub use tasks::{
 };
 
 // Re-export lifecycle management types
-pub use tasks::{TaskError, TaskId, TaskInfo, TaskManager, TaskState, DEFAULT_SHUTDOWN_TIMEOUT_MS};
+pub use tasks::{
+    TaskError, TaskFailure, TaskFailures, TaskId, TaskInfo, TaskManager, TaskState,
+    DEFAULT_SHUTDOWN_TIMEOUT_MS,
+};
 
 // Re-export the task wiring the binary and the integration tests share (#452)
 pub use wiring::{GnbCoreReceivers, GnbWiring};

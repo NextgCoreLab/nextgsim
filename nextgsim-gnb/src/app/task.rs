@@ -722,6 +722,7 @@ mod tests {
             ue_distances: crate::tasks::UeDistances::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
             signalling_backlogs: crate::queues::SignallingBacklogs::default(),
+            task_failures: crate::tasks::TaskFailures::default(),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             sensing_hints: crate::sensing_hints::SensingHints::default(),
         }
