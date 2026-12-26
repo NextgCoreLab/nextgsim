@@ -112,7 +112,7 @@ impl GnbWiring {
     /// Spawns every task and returns the manager that shuts them down.
     ///
     /// The six core tasks are supervised: a panic in one reaches
-    /// [`TaskManager::task_panic_receiver`]. The optional ones are not.
+    /// [`TaskManager::task_failure_receiver`]. The optional ones are not.
     ///
     /// `disable_cmd` skips the CLI server, as `nr-gnb -l` does. Must be called
     /// from inside a Tokio runtime.

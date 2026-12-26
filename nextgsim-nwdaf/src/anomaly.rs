@@ -382,6 +382,12 @@ impl AnomalyDetector {
             .collect()
     }
 
+    /// Drops the windows of `entity_id`, for all its metrics. Anomalies already found
+    /// stay in the bounded list of recent ones.
+    pub fn forget_entity(&mut self, entity_id: &str) {
+        self.stats.retain(|(_, entity), _| entity != entity_id);
+    }
+
     /// Clears all stored statistics and anomalies
     pub fn reset(&mut self) {
         self.stats.clear();

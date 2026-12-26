@@ -16,7 +16,8 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::queues::{Outbox, UserDataSender};
 use crate::tasks::{
-    AgentMessage, GnbTaskBase, GtpMessage, NwdafMessage, RlsMessage, RrcMessage, Task, TaskMessage,
+    AgentMessage, GnbTaskBase, GtpMessage, NwdafMessage, RlsMessage, RrcMessage, Task, TaskFailure,
+    TaskId, TaskMessage,
 };
 use nextgsim_common::config::GnbConfig;
 use nextgsim_common::OctetString;
@@ -132,6 +133,9 @@ pub struct RlsTask {
     /// Reports to NWDAF dropped because its inbox was full (see
     /// [`RlsTask::offer_to_nwdaf`]).
     nwdaf_dropped: u64,
+    /// UE ids NWDAF has not been told yet that they are gone (see
+    /// [`RlsTask::forget_in_nwdaf`]).
+    nwdaf_lost_ues: Vec<i32>,
     /// When a full-inbox drop was last logged, for rate limiting.
     nwdaf_drop_logged_at: Option<Instant>,
     /// Agent observations dropped because its inbox was full (#459).
@@ -284,6 +288,7 @@ impl RlsTask {
             load_window_octets: 0,
             load_window_start: Instant::now(),
             nwdaf_dropped: 0,
+            nwdaf_lost_ues: Vec::new(),
             nwdaf_drop_logged_at: None,
             agent_dropped: 0,
             off_air: false,
@@ -337,6 +342,7 @@ impl RlsTask {
             load_window_octets: 0,
             load_window_start: Instant::now(),
             nwdaf_dropped: 0,
+            nwdaf_lost_ues: Vec::new(),
             nwdaf_drop_logged_at: None,
             agent_dropped: 0,
             off_air: false,
@@ -1101,6 +1107,27 @@ impl RlsTask {
         }
     }
 
+    /// Tells NWDAF that `ue_id` is gone, so that it drops the state it keeps for it
+    /// (#905). A report can be dropped when the inbox is full, this cannot: it goes
+    /// with the next report then.
+    fn forget_in_nwdaf(&mut self, ue_id: i32) {
+        self.nwdaf_lost_ues.push(ue_id);
+        self.tell_nwdaf_lost_ues();
+    }
+
+    fn tell_nwdaf_lost_ues(&mut self) {
+        let Some(sixg) = &self.task_base.sixg else {
+            self.nwdaf_lost_ues.clear();
+            return;
+        };
+        self.nwdaf_lost_ues.retain(|&ue_id| {
+            matches!(
+                sixg.nwdaf_tx.try_send(NwdafMessage::UeLost { ue_id }),
+                Err(mpsc::error::TrySendError::Full(_))
+            )
+        });
+    }
+
     /// Hands `msg` to the NWDAF task without waiting.
     ///
     /// This task relays the user plane and answers heartbeats, so it must never
@@ -1110,6 +1137,9 @@ impl RlsTask {
     /// without it, or it is not compiled in), which is not a drop and is not
     /// logged.
     fn offer_to_nwdaf(&mut self, msg: NwdafMessage) {
+        // First, so that a measurement of a UE that is back is not dropped with the
+        // state of before
+        self.tell_nwdaf_lost_ues();
         let result = match &self.task_base.sixg {
             Some(sixg) => sixg.nwdaf_tx.try_send(msg),
             None => return,
@@ -1958,6 +1988,7 @@ impl RlsTask {
         }
         self.drb_to_psi.retain(|(u, _), _| *u != from);
         self.released_drbs.retain(|(u, _)| *u != from);
+        self.forget_in_nwdaf(from);
         info!("UE[{from}] is the handover arrival UE[{to}]: rebound");
     }
 
@@ -1988,6 +2019,7 @@ impl RlsTask {
         self.pending_acks.remove(&ue_id_i32);
         self.forget_srb_link(ue_id_i32);
         self.task_base.ue_distances.remove(ue_id_i32);
+        self.forget_in_nwdaf(ue_id_i32);
         // Find and remove STI mapping
         let sti_to_remove: Vec<u64> = self
             .sti_to_ue_id
@@ -2052,7 +2084,10 @@ impl Task for RlsTask {
 
         // Initialize UDP socket
         if let Err(e) = self.init_socket().await {
-            error!("Failed to initialize RLS socket: {}", e);
+            self.task_base.task_failures.report(TaskFailure::NotStarted(
+                TaskId::Rls,
+                format!("cannot bind the RLS socket to {}: {e}", self.bind_address),
+            ));
             return;
         }
 
@@ -4791,6 +4826,51 @@ mod tests {
         let _ = nwdaf_rx.recv().await;
         task.report_cell_load_to_nwdaf().await;
         assert_eq!(task.nwdaf_dropped, 2);
+    }
+
+    /// #905: NWDAF learns that a UE is gone or has another id. With a full inbox it
+    /// learns it before the next report. Without NWDAF nothing is kept for it.
+    #[tokio::test]
+    async fn nwdaf_learns_which_ue_ids_are_gone_905() {
+        fn lost(rx: &mut mpsc::Receiver<TaskMessage<NwdafMessage>>) -> Vec<i32> {
+            let mut ids = Vec::new();
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    TaskMessage::Message(NwdafMessage::UeLost { ue_id }) => ids.push(ue_id),
+                    TaskMessage::Message(NwdafMessage::CellLoad { .. }) => ids.push(-1),
+                    other => panic!("not expected: {other:?}"),
+                }
+            }
+            ids
+        }
+        let (mut task, mut nwdaf_rx) = rls_task_with_nwdaf();
+        task.handle_tracker_ue_lost(3);
+        task.rebind_ue(4, 40);
+        task.rebind_ue(5, 5);
+        assert_eq!(lost(&mut nwdaf_rx), [3, 4]);
+        // The tracker still knows the rebound UE as 4
+        task.handle_tracker_ue_lost(4);
+        assert_eq!(lost(&mut nwdaf_rx), [40]);
+
+        // Capacity 16
+        for _ in 0..16 {
+            task.report_cell_load_to_nwdaf().await;
+        }
+        task.handle_tracker_ue_lost(6);
+        task.handle_tracker_ue_lost(7);
+        assert_eq!(task.nwdaf_lost_ues, [6, 7]);
+        assert_eq!(lost(&mut nwdaf_rx), [-1; 16]);
+        task.report_cell_load_to_nwdaf().await;
+        assert_eq!(lost(&mut nwdaf_rx), [6, 7, -1]);
+        assert!(task.nwdaf_lost_ues.is_empty());
+
+        drop(nwdaf_rx);
+        task.handle_tracker_ue_lost(8);
+        assert!(task.nwdaf_lost_ues.is_empty());
+        let (task_base, ..) = GnbTaskBase::new(test_config(), 16);
+        let mut without = RlsTask::new(task_base);
+        without.handle_tracker_ue_lost(9);
+        assert!(without.nwdaf_lost_ues.is_empty());
     }
 
     /// Another 6G task can be enabled without NWDAF, or NWDAF can be enabled
