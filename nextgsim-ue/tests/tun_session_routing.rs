@@ -500,6 +500,14 @@ async fn a_session_with_ipv6_configures_itself_and_carries_packets_866() {
     }
 }
 
+/// The interface `name` of this network namespace, with its counters. Not from `/sys`, which
+/// shows the namespace that it was mounted in.
+fn link(name: &str) -> Option<serde_json::Value> {
+    let links = ip(&["-s", "-j", "link", "show"]);
+    let links: Vec<serde_json::Value> = serde_json::from_str(&links).expect("JSON of `ip`");
+    links.into_iter().find(|link| link["ifname"] == name)
+}
+
 /// The Ethernet session `psi` of one UE.
 struct Tap {
     tun_tx: mpsc::Sender<TunMessage>,
@@ -537,15 +545,15 @@ impl Tap {
         }
     }
 
-    fn of_kernel(&self, file: &str) -> String {
-        let path = format!("/sys/class/net/{}/{file}", self.name);
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-        text.trim().to_string()
+    fn link(&self) -> serde_json::Value {
+        link(&self.name).unwrap_or_else(|| panic!("no interface {}", self.name))
     }
 
     fn mac(&self) -> [u8; 6] {
-        let text = self.of_kernel("address");
-        let octets: Vec<u8> = text
+        let link = self.link();
+        let octets: Vec<u8> = link["address"]
+            .as_str()
+            .expect("an address")
             .split(':')
             .map(|o| u8::from_str_radix(o, 16).expect("a MAC address"))
             .collect();
@@ -580,14 +588,14 @@ impl Tap {
 
     /// Waits until the kernel has got `n` frames from the interface.
     async fn received(&self, n: usize) {
-        let count = || self.of_kernel("statistics/rx_packets");
+        let count = || self.link()["stats64"]["rx"]["packets"].clone();
         for _ in 0..100 {
-            if count() == n.to_string() {
+            if count() == n {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(count(), n.to_string(), "{}", self.name);
+        assert_eq!(count(), n, "{}", self.name);
     }
 }
 
@@ -601,10 +609,9 @@ async fn an_ethernet_session_carries_frames_both_ways_1024() {
     let mut tap = Tap::establish(PSI, Some(1300)).await;
     let other = Tap::establish(PSI, None).await;
     assert_ne!(tap.name, other.name);
-    let mtus = (tap.of_kernel("mtu"), other.of_kernel("mtu"));
-    assert_eq!(mtus, ("1300".to_string(), "1378".to_string()));
-    // ARPHRD_ETHER
-    assert_eq!(tap.of_kernel("type"), "1");
+    assert_eq!(tap.link()["mtu"], 1300);
+    assert_eq!(other.link()["mtu"], 1378);
+    assert_eq!(tap.link()["link_type"], "ether");
     let addresses = ip(&["-4", "-o", "addr", "show", "dev", &tap.name]);
     assert_eq!(addresses, "", "the network gives no address");
 
@@ -660,12 +667,11 @@ async fn an_ethernet_session_carries_frames_both_ways_1024() {
 
     let destroy = TunMessage::DestroyInterface { psi: PSI };
     tap.tun_tx.send(destroy).await.expect("TUN task");
-    let gone = |name: &str| !std::path::Path::new(&format!("/sys/class/net/{name}")).exists();
     for _ in 0..200 {
-        if gone(&tap.name) {
+        if link(&tap.name).is_none() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(gone(&tap.name) && !gone(&other.name));
+    assert!(link(&tap.name).is_none() && link(&other.name).is_some());
 }
