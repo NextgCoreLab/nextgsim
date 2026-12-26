@@ -60,7 +60,7 @@ use nextgsim_rrc::procedures::handover_preparation::{
 use nextgsim_rrc::procedures::rrc_reconfiguration::{
     build_drb_release_reconfiguration_params, build_multi_drb_reconfiguration_params,
     build_session_drb_change_params, encode_rrc_reconfiguration, DrbIntegrityProtection,
-    DrbMappingUpdate, DrbSpec, RrcReconfigurationParams,
+    DrbMappingUpdate, DrbSpec, MasterKeyUpdateParams, RrcReconfigurationParams,
 };
 use nextgsim_rrc::procedures::rrc_reestablishment::{phys_cell_id_from_nci, SIMULATED_C_RNTI};
 use nextgsim_rrc::procedures::security_mode::{
@@ -6535,8 +6535,13 @@ impl NgapTask {
         // the key update for the KgNB* derived above. It used to echo the
         // Source-to-Target container back -- a HandoverPreparationInformation -- so the
         // UE was never told where to go (#324).
-        let target_to_source_container = match self.build_target_to_source_container(ue_id, ho_ncc)
-        {
+        let key_update = MasterKeyUpdateParams {
+            key_set_change_indicator: ho_req.new_security_context,
+            next_hop_chaining_count: ho_ncc,
+            nas_container: ho_req.nasc.clone(),
+        };
+        let container = self.build_target_to_source_container(ue_id, key_update);
+        let target_to_source_container = match container {
             Some(c) => c,
             None => {
                 error!("UE[{ue_id}]: cannot build the handover command for the source; HANDOVER FAILURE");
@@ -7059,8 +7064,10 @@ impl NgapTask {
     /// RRC HandoverCommand wrapping the RRCReconfiguration with
     /// reconfigurationWithSync for this cell.
     ///
-    /// The masterKeyUpdate carries the NCC of the AMF's {NH, NCC}, from which
-    /// `adopt_handover_security_context` derived this side's KgNB*.
+    /// `key_update` carries the NCC of the AMF's {NH, NCC}, from which
+    /// `adopt_handover_security_context` derived this side's KgNB*. The UE advances its own NH
+    /// chain to it (TS 33.501 §6.9.2.3.3; TS 38.331 §5.3.5.7): that of its KgNB, or with
+    /// keySetChangeIndicator a new one from the K_AMF of the latest NAS security mode procedure.
     ///
     /// The `radioBearerConfig` states the DRBs of every session this target
     /// admitted, with their RLC bearers in the `masterCellGroup` (#626). With
@@ -7068,10 +7075,14 @@ impl NgapTask {
     /// §5.3.5.11), so it runs the target's bearer layout. Before, the command
     /// carried none and the DRB setup was sent to the RRC task before the UE
     /// arrived, where it could not reach it.
-    fn build_target_to_source_container(&self, ue_id: i32, ncc: u8) -> Option<Vec<u8>> {
+    fn build_target_to_source_container(
+        &self,
+        ue_id: i32,
+        key_update: MasterKeyUpdateParams,
+    ) -> Option<Vec<u8>> {
         use nextgsim_rrc::procedures::handover_preparation::encode_rrc_handover_command;
         use nextgsim_rrc::procedures::rrc_reconfiguration::{
-            encode_handover_command_with_bearers, HandoverCommandParams, MasterKeyUpdateParams,
+            encode_handover_command_with_bearers, HandoverCommandParams,
         };
         let sessions = self.handover_bearer_sessions(ue_id);
         let reconfiguration = encode_handover_command_with_bearers(
@@ -7083,15 +7094,7 @@ impl NgapTask {
                 new_ue_identity: handover_c_rnti(ue_id),
                 t304_ms: 1000,
                 full_config: true,
-                // keySetChangeIndicator is false: "the new K_(gNB) key is obtained
-                // from the current K_(gNB) key or from the NH" (TS 38.331 §6.2.2), here
-                // the AMF's NH. nextHopChainingCount is that NH's NCC, which the UE
-                // advances its own NH chain to (TS 33.501 §6.9.2.3.3; TS 38.331 §5.3.5.7).
-                master_key_update: Some(MasterKeyUpdateParams {
-                    key_set_change_indicator: false,
-                    next_hop_chaining_count: ncc,
-                    nas_container: None,
-                }),
+                master_key_update: Some(key_update),
             },
             &sessions,
         )
@@ -11983,6 +11986,8 @@ pub(crate) mod tests {
             })
             .collect();
         HandoverRequestParams {
+            new_security_context: false,
+            nasc: None,
             mobility_restrictions: None,
             ue_aggregate_max_bit_rate: None,
             amf_ue_ngap_id: 7777,
@@ -12226,6 +12231,62 @@ pub(crate) mod tests {
             !update.key_set_change_indicator,
             "KgNB* comes from the NH, not a new K_AMF"
         );
+        assert_eq!(update.nas_container, None);
+    }
+
+    /// #1001, TS 33.501 §6.9.2.3.3: with the New Security Context Indicator the command has
+    /// keySetChangeIndicator true, and it passes the NASC on. The target's key is the one that
+    /// the UE derives then: from the KgNB of the new K_AMF, NCC 0.
+    #[tokio::test]
+    async fn a_new_security_context_reaches_the_handover_command_1001() {
+        use nextgsim_crypto::kdf::derive_kgnb_star;
+        use nextgsim_ngap::procedures::handover as ho;
+        use nextgsim_rrc::procedures::handover_preparation::decode_rrc_handover_command;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_handover_command;
+
+        for nasc in [None, Some(vec![0x5A; 8])] {
+            let (mut task, mut rrc_rx, _gtp_rx, mut sctp_rx) = task_with_sctp(1).await;
+            let kgnb = [0xA5; 32];
+            let mut params = handover_request_params(
+                &[5],
+                Some(HandoverSecurityContext {
+                    next_hop_chaining_count: 0,
+                    next_hop_nh: kgnb,
+                }),
+            );
+            params.new_security_context = true;
+            params.nasc.clone_from(&nasc);
+            let pdu = ho::build_handover_request(&params).unwrap();
+            let request = ho::parse_handover_request(&pdu).unwrap();
+            task.handle_handover_request(1, 8, request).await;
+
+            let ack = drain_sctp(&mut sctp_rx)
+                .iter()
+                .find_map(|bytes| ho::decode_handover_request_acknowledge(bytes).ok())
+                .expect("a Handover Request Acknowledge");
+            let container =
+                ho::decode_target_to_source_container(&ack.target_to_source_transparent_container)
+                    .unwrap();
+            let command = decode_rrc_handover_command(&container).unwrap().unwrap();
+            let update = decode_handover_command(&command)
+                .unwrap()
+                .master_key_update
+                .expect("a masterKeyUpdate");
+            assert!(update.key_set_change_indicator);
+            assert_eq!(update.next_hop_chaining_count, 0);
+            assert_eq!(update.nas_container, nasc);
+
+            let config = &task.task_base.config;
+            let pci = phys_cell_id_from_nci(config.nci);
+            let expected = derive_kgnb_star(&kgnb, pci, config.dl_arfcn);
+            let armed = std::iter::from_fn(|| rrc_rx.try_recv().ok()).find_map(|m| match m {
+                TaskMessage::Message(RrcMessage::ExpectHandoverArrival { security, .. }) => {
+                    security
+                }
+                _ => None,
+            });
+            assert_eq!(armed.expect("the arrival has keys").kgnb, expected);
+        }
     }
 
     /// #626, TS 38.331 §5.3.5.11 / §5.3.5.6.5: the handover command the target
