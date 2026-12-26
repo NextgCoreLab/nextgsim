@@ -669,6 +669,8 @@ pub(super) mod tests {
             encode_ue_context_modification_request, UeContextModificationRequestData,
         };
         encode_ue_context_modification_request(&UeContextModificationRequestData {
+            new_amf_ue_ngap_id: None,
+            new_guami: None,
             amf_ue_ngap_id: amf,
             ran_ue_ngap_id: ran,
             ue_aggregate_max_bit_rate: None,
