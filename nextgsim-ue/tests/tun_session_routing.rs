@@ -23,11 +23,12 @@
 //! ```
 #![cfg(target_os = "linux")]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::Command;
 use std::time::Duration;
 
 use nextgsim_common::OctetString;
+use nextgsim_ue::tun::ipv6::{prefix_option, router_advertisement};
 use nextgsim_ue::tun::routing::RULE_PRIORITY;
 use nextgsim_ue::tun::{TunAppMessage, TunMessage, TunTask, TunTaskConfig};
 use tokio::net::UdpSocket;
@@ -162,6 +163,14 @@ struct Session {
 
 impl Session {
     async fn establish(configure_routing: bool) -> Self {
+        Self::establish_with(configure_routing, Some(UE), None).await
+    }
+
+    async fn establish_with(
+        configure_routing: bool,
+        address: Option<Ipv4Addr>,
+        interface_id: Option<[u8; 8]>,
+    ) -> Self {
         let (tun_tx, tun_rx) = mpsc::channel(16);
         let (app_tx, mut app_rx) = mpsc::channel(64);
         let config = TunTaskConfig {
@@ -174,8 +183,9 @@ impl Session {
         tun_tx
             .send(TunMessage::CreateInterface {
                 psi: PSI,
-                address: UE,
+                address,
                 netmask: NETMASK,
+                interface_id,
             })
             .await
             .expect("TUN task");
@@ -333,4 +343,159 @@ async fn a_session_answer_from_off_link_is_delivered_under_the_reverse_path_filt
     assert_eq!(reverse_path_drops(), drops, "nothing dropped");
     session.release().await;
     assert_eq!(session_rule(), None);
+}
+
+const INTERFACE_ID: [u8; 8] = [0x02, 0, 0, 0, 0, 0, 0, 0x2A];
+const LINK_LOCAL: &str = "fe80::200:0:0:2a";
+const GLOBAL: &str = "2001:db8:1:2:200::2a";
+/// A server outside every prefix of this namespace
+const SERVER: Ipv6Addr = Ipv6Addr::new(0x2001, 0xDB8, 0xFFFF, 0, 0, 0, 0, 0x11);
+
+fn global() -> Ipv6Addr {
+    GLOBAL.parse().expect("an address")
+}
+
+/// IPv6/UDP from the server to the UE's global address.
+fn answer_packet_v6(ue_port: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let mut udp = EAS_PORT.to_be_bytes().to_vec();
+    udp.extend(ue_port.to_be_bytes());
+    udp.extend(udp_len.to_be_bytes());
+    udp.extend([0, 0]);
+    udp.extend(payload);
+    let mut pseudo = [SERVER.octets(), global().octets()].concat();
+    pseudo.extend(u32::from(udp_len).to_be_bytes());
+    pseudo.extend([0, 0, 0, 17]);
+    pseudo.extend(&udp);
+    let checksum = ipv4_checksum(&pseudo);
+    udp[6..8].copy_from_slice(&checksum.to_be_bytes());
+    let mut p = vec![0x60, 0, 0, 0];
+    p.extend(udp_len.to_be_bytes());
+    p.extend([17, 64]);
+    p.extend(SERVER.octets());
+    p.extend(global().octets());
+    p.extend(udp);
+    p
+}
+
+impl Session {
+    /// The next uplink packet that `wanted` takes.
+    async fn uplink(&mut self, wanted: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(6), self.app_rx.recv()).await {
+                Ok(Some(TunAppMessage::UplinkData { psi: PSI, data })) if wanted(data.as_ref()) => {
+                    return data.as_ref().to_vec();
+                }
+                Ok(Some(_)) => {}
+                other => panic!("no such uplink packet: {other:?}"),
+            }
+        }
+    }
+
+    async fn downlink(&self, packet: Vec<u8>) {
+        self.tun_tx
+            .send(TunMessage::WriteData {
+                psi: PSI,
+                data: OctetString::from(packet),
+            })
+            .await
+            .expect("TUN task");
+    }
+
+    /// The IPv6 addresses of the interface, as `ip` prints them.
+    fn ipv6_addresses(&self) -> Vec<String> {
+        ip(&["-6", "-o", "addr", "show", "dev", &self.name])
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(3).map(str::to_string))
+            .collect()
+    }
+}
+
+/// #866: a session with IPv6 gets the link-local address of the network's identifier and,
+/// from the Router Advertisement, its global address and default route. A packet goes both
+/// ways, for an IPv6 and an IPv4v6 session. The release removes the rules.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "needs CAP_NET_ADMIN, /dev/net/tun and a network namespace of its own (module doc)"]
+async fn a_session_with_ipv6_configures_itself_and_carries_packets_866() {
+    let present = routes();
+    assert!(
+        present.is_empty(),
+        "not a namespace of its own: {present:?}"
+    );
+    for address in [None, Some(UE)] {
+        let mut session = Session::establish_with(true, address, Some(INTERFACE_ID)).await;
+        let solicitation = session.uplink(|p| p[0] >> 4 == 6 && p[40] == 133).await;
+        let source = LINK_LOCAL.parse::<Ipv6Addr>().expect("an address");
+        assert_eq!(solicitation[8..24], source.octets());
+        assert_eq!(
+            session.ipv6_addresses(),
+            [format!("{LINK_LOCAL}/64")],
+            "none of the kernel's choice"
+        );
+
+        let prefix = Ipv6Addr::new(0x2001, 0xDB8, 1, 2, 0, 0, 0, 0);
+        let option = prefix_option(64, 0x40, 7200, 3600, prefix);
+        session.downlink(router_advertisement(1800, &option)).await;
+        let mut addresses = Vec::new();
+        for _ in 0..50 {
+            addresses = session.ipv6_addresses();
+            let rules = ip(&["-6", "rule", "show"]);
+            if addresses.len() == 2 && rules.contains(&format!("oif {}", session.name)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        addresses.sort();
+        assert_eq!(
+            addresses,
+            [format!("{GLOBAL}/128"), format!("{LINK_LOCAL}/64")]
+        );
+        let detail = ip(&["-6", "addr", "show", "dev", &session.name]);
+        assert!(!detail.contains("tentative"), "{detail}");
+        let priority = format!("{RULE_PRIORITY}:");
+        let rules = |text: String| text.lines().filter(|l| l.starts_with(&priority)).count();
+        assert_eq!(
+            rules(ip(&["-6", "rule", "show"])),
+            2,
+            "source and interface"
+        );
+
+        // Bound to the interface only: the kernel chooses the source address.
+        let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+            .await
+            .expect("bind");
+        socket
+            .bind_device(Some(session.name.as_bytes()))
+            .expect("SO_BINDTODEVICE");
+        socket
+            .connect(SocketAddr::from((SERVER, EAS_PORT)))
+            .await
+            .expect("connect: the interface has a default route");
+        socket.send(b"job").await.expect("send");
+        let job = session
+            .uplink(|p| p[0] >> 4 == 6 && p[6] == 17 && p[24..40] == SERVER.octets())
+            .await;
+        assert_eq!(job[8..24], global().octets());
+        assert_eq!(job[48..], *b"job");
+        let ue_port = u16::from_be_bytes([job[40], job[41]]);
+        session.downlink(answer_packet_v6(ue_port, b"done")).await;
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buf))
+            .await
+            .expect("the answer arrives")
+            .expect("receive");
+        assert_eq!(&buf[..n], b"done");
+        if address.is_some() {
+            assert!(session_rule().is_some(), "IPv4 beside it");
+            assert!(session.job_is_answered().await);
+        }
+
+        session.release().await;
+        assert_eq!(
+            rules(ip(&["-6", "rule", "show"])),
+            0,
+            "removed with the session"
+        );
+        assert_eq!(session_rule(), None);
+    }
 }

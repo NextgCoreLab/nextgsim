@@ -1808,7 +1808,11 @@ async fn process_sm_outputs(
                     })
                     .await;
             }
-            SmOutput::SessionEstablished { psi, ipv4 } => {
+            SmOutput::SessionEstablished {
+                psi,
+                ipv4,
+                interface_id,
+            } => {
                 // "PDU Session" capitalised to match the 3GPP term used
                 // everywhere else in these logs (and in the E2E assertions).
                 info!("PDU Session {psi} is now ACTIVE (IPv4: {ipv4:?})");
@@ -1822,15 +1826,22 @@ async fn process_sm_outputs(
                         },
                     ))
                     .await;
-                if let Some(ip) = ipv4 {
-                    let address = Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]);
+                let address = ipv4.map(Ipv4Addr::from);
+                if let Some(address) = address {
                     info!("PDU Session {psi} established with IP {address}");
                     info!("Creating TUN interface for PDU session {psi} with IP {address}");
+                }
+                if let Some(id) = interface_id {
+                    let address = nextgsim_ue::tun::ipv6::link_local(id);
+                    info!("PDU Session {psi} established with IPv6, link-local address {address}");
+                }
+                if address.is_some() || interface_id.is_some() {
                     let _ = tun_tx
                         .send(TunMessage::CreateInterface {
                             psi: i32::from(psi),
                             address,
                             netmask: Ipv4Addr::new(255, 255, 255, 0),
+                            interface_id,
                         })
                         .await;
                 }
