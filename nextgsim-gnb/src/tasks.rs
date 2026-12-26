@@ -560,6 +560,13 @@ pub enum NgapMessage {
         /// UE that arrived
         ue_id: i32,
     },
+    /// The DRBs of a UE that goes to another gNB have stopped (from RRC, #901).
+    DrbsFrozen {
+        /// UE ID
+        ue_id: i32,
+        /// The status of each
+        drbs: Vec<nextgsim_ngap::procedures::ran_status_transfer::DrbStatus>,
+    },
     /// Ask the 5GC to switch the downlink GTP-U tunnels to this node
     /// (PATH SWITCH REQUEST, TS 38.413 §8.4.4; issue #39).
     ///
@@ -754,6 +761,14 @@ pub enum RrcMessage {
         ue_id: i32,
         /// The DRBs that have a PDCP entity
         counts: Vec<nextgsim_rrc::procedures::counter_check::CountInfo>,
+    },
+    /// The DRBs of a UE that goes to another gNB have stopped (from RLS), as
+    /// [`RlsMessage::FreezeDrbs`] asked
+    DrbsFrozen {
+        /// UE ID
+        ue_id: i32,
+        /// The status of each
+        drbs: Vec<nextgsim_ngap::procedures::ran_status_transfer::DrbStatus>,
     },
     /// User data waits for a UE in RRC_INACTIVE (from RLS), once for all that waits.
     DownlinkDataWaiting {
@@ -1082,6 +1097,38 @@ pub enum GtpMessage {
         /// PDU session ID
         psi: i32,
     },
+    /// An N2 handover brings a UE here (from NGAP, #901): the source may forward the
+    /// downlink packets of a PDU session into the tunnel `teid`. Comes after the
+    /// [`GtpMessage::SessionCreate`].
+    AcceptForwarding {
+        /// UE ID
+        ue_id: i32,
+        /// PDU session ID
+        psi: u8,
+        /// The TEID of the forwarding tunnel
+        teid: u32,
+    },
+    /// The UE of an N2 handover is in this cell (from NGAP).
+    HandoverArrived {
+        /// UE ID
+        ue_id: i32,
+    },
+    /// An N2 handover takes a UE away (from NGAP, #901): its downlink packets are
+    /// forwarded to the target from now on. `started` is answered when that is so, and
+    /// the UE gets the handover command after that.
+    StartForwarding {
+        /// UE ID
+        ue_id: i32,
+        /// The PDU sessions with data forwarding
+        sessions: Vec<(u8, nextgsim_ngap::procedures::transfer::DlForwarding)>,
+        /// The answer
+        started: tokio::sync::oneshot::Sender<()>,
+    },
+    /// The UE is served here after all (from NGAP).
+    StopForwarding {
+        /// UE ID
+        ue_id: i32,
+    },
     /// Data PDU delivery from UE (from RLS)
     DataPduDelivery {
         /// UE ID
@@ -1272,6 +1319,13 @@ pub enum RlsMessage {
     /// Asks for the COUNTs of a UE's DRBs (from RRC, #938). Answered with
     /// [`RrcMessage::DrbCounts`].
     ReadDrbCounts {
+        /// UE ID
+        ue_id: i32,
+    },
+    /// The UE has the command of an N2 handover (from RRC, #901): its DRBs in RLC AM give
+    /// no PDCP SN to a downlink packet any more. Answered with
+    /// [`RrcMessage::DrbsFrozen`] if there is one with a PDCP entity.
+    FreezeDrbs {
         /// UE ID
         ue_id: i32,
     },
@@ -1977,6 +2031,13 @@ impl<T> TaskHandle<T> {
     /// Returns an error if the channel is full or the task has been dropped.
     pub fn try_send(&self, msg: T) -> Result<(), mpsc::error::TrySendError<TaskMessage<T>>> {
         self.tx.try_send(TaskMessage::Message(msg))
+    }
+
+    /// Room for one message, if there is some now.
+    pub(crate) fn try_reserve(
+        &self,
+    ) -> Result<mpsc::Permit<'_, TaskMessage<T>>, mpsc::error::TrySendError<()>> {
+        self.tx.try_reserve()
     }
 
     /// Sends a shutdown signal to the task.

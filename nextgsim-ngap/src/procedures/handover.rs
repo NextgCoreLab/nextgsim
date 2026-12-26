@@ -842,6 +842,9 @@ pub struct SourceToTargetContainerParams {
     /// clamped, because §9.3.1.20 caps it and a UE that has been camped for longer is
     /// reported as "at least this long" rather than refused.
     pub time_in_source_cell_s: u16,
+    /// The PDU sessions, each with the QFIs whose downlink data the source proposes to
+    /// forward.
+    pub dl_forwarding_proposed: Vec<(u8, Vec<u8>)>,
 }
 
 /// What the target reads out of one.
@@ -853,6 +856,9 @@ pub struct SourceToTargetContainerData {
     pub target_cell: NrCgiValue,
     /// The cells the UE has visited, most recent first, when the source reported any.
     pub visited_cells: Vec<NrCgiValue>,
+    /// The PDU sessions, each with the QFIs whose downlink data the source proposes to
+    /// forward. A session or flow without the proposal is not here.
+    pub dl_forwarding_proposed: Vec<(u8, Vec<u8>)>,
 }
 
 /// The largest `timeUEStayedInCell` the IE can carry (TS 38.413 §9.3.1.20).
@@ -890,12 +896,31 @@ fn nr_cgi_from_asn(cgi: &NR_CGI) -> NrCgiValue {
 pub fn encode_source_to_target_container(
     params: &SourceToTargetContainerParams,
 ) -> Result<Vec<u8>, HandoverError> {
+    let sessions: Vec<_> = params
+        .dl_forwarding_proposed
+        .iter()
+        .filter(|(_, qfis)| !qfis.is_empty())
+        .map(|(psi, qfis)| PDUSessionResourceInformationItem {
+            pdu_session_id: PDUSessionID(*psi),
+            qos_flow_information_list: QosFlowInformationList(
+                qfis.iter()
+                    .map(|&qfi| QosFlowInformationItem {
+                        qos_flow_identifier: QosFlowIdentifier(qfi),
+                        dl_forwarding: Some(DLForwarding(DLForwarding::DL_FORWARDING_PROPOSED)),
+                        ie_extensions: None,
+                    })
+                    .collect(),
+            ),
+            dr_bs_to_qos_flows_mapping_list: None,
+            ie_extensions: None,
+        })
+        .collect();
     let container = SourceNGRANNode_ToTargetNGRANNode_TransparentContainer {
         rrc_container: RRCContainer(params.rrc_container.clone()),
-        // Per-session information is already in the `PDUSessionResourceListHORqd` of the
-        // HANDOVER REQUIRED itself; repeating it here would give a target two lists to
-        // reconcile, and §9.3.1.20 makes this one optional for that reason.
-        pdu_session_resource_information_list: None,
+        // Only for the forwarding proposal. The sessions to set up are those of the
+        // HANDOVER REQUEST.
+        pdu_session_resource_information_list: (!sessions.is_empty())
+            .then_some(PDUSessionResourceInformationList(sessions)),
         e_rab_information_list: None,
         target_cell_id: NGRAN_CGI::NR_CGI(nr_cgi_to_asn(&params.target_cell)),
         index_to_rfsp: None,
@@ -976,7 +1001,24 @@ pub fn decode_source_to_target_container(
             _ => None,
         })
         .collect();
+    let dl_forwarding_proposed = container
+        .pdu_session_resource_information_list
+        .iter()
+        .flat_map(|list| &list.0)
+        .map(|session| {
+            let qfis = session
+                .qos_flow_information_list
+                .0
+                .iter()
+                .filter(|flow| flow.dl_forwarding.is_some())
+                .map(|flow| flow.qos_flow_identifier.0)
+                .collect::<Vec<_>>();
+            (session.pdu_session_id.0, qfis)
+        })
+        .filter(|(_, qfis)| !qfis.is_empty())
+        .collect();
     Ok(SourceToTargetContainerData {
+        dl_forwarding_proposed,
         rrc_container: container.rrc_container.0,
         target_cell,
         visited_cells,
@@ -2473,6 +2515,7 @@ mod tests {
                 }],
                 security_indication: None,
                 mbs_sessions_to_join: Vec::new(),
+                data_forwarding_not_possible: false,
             })
             .expect("encode the inner setup transfer")
         };

@@ -98,6 +98,7 @@ fn session_setup(amf_id: u8, ran_id: u8, psis: &[u8]) -> Vec<u8> {
         }],
         security_indication: None,
         mbs_sessions_to_join: Vec::new(),
+        data_forwarding_not_possible: false,
     })
     .expect("transfer");
     let mut list = vec![psis.len() as u8 - 1];

@@ -2073,6 +2073,11 @@ impl RrcTask {
             pdu.len()
         );
         self.send_rrc_message(ue_id, RrcChannel::DlDcch, pdu).await;
+        // After the command, in the same queue (TS 38.413 §8.4.6.2)
+        let freeze = RlsMessage::FreezeDrbs { ue_id };
+        if let Err(e) = self.task_base.rls_tx.send(freeze).await {
+            error!("RLS not told that UE[{ue_id}] leaves: {e}");
+        }
         self.handover_manager.mark_executing(ue_id);
         // D441D: executing until the UE Context Release removes the context.
         #[cfg(feature = "demo-d441d-predictive-ho")]
@@ -5509,6 +5514,12 @@ impl Task for RrcTask {
                             }
                             RrcMessage::DrbCounts { ue_id, counts } => {
                                 self.handle_drb_counts(ue_id, counts).await;
+                            }
+                            RrcMessage::DrbsFrozen { ue_id, drbs } => {
+                                let msg = NgapMessage::DrbsFrozen { ue_id, drbs };
+                                if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+                                    error!("NGAP not told the DRB status of UE[{ue_id}]: {e}");
+                                }
                             }
                             RrcMessage::Paging { ue_paging_tmsi, tai_list_for_paging, drx_cycle_frames } => {
                                 self.handle_paging(ue_paging_tmsi, tai_list_for_paging, drx_cycle_frames)
@@ -12966,5 +12977,46 @@ mod tests {
                 }),
             ]
         ));
+    }
+
+    /// #901: RLS hears that the UE leaves after the handover command, and what it says of
+    /// the DRBs goes on to NGAP.
+    #[tokio::test]
+    async fn rls_hears_of_a_leaving_ue_after_the_handover_command_901() {
+        use nextgsim_ngap::procedures::ran_status_transfer::{DrbStatus, PdcpCount};
+        let (task_base, _app_rx, mut ngap_rx, rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let to_rrc = task_base.rrc_tx.clone();
+        let mut task = RrcTask::new(task_base);
+        secured_context(&mut task);
+        task.handle_send_handover_command(1, OctetString::from_slice(&[0]))
+            .await;
+        let told: Vec<_> = std::iter::from_fn(|| rls_rx.try_recv().ok()).collect();
+        assert!(matches!(
+            told[..],
+            [
+                ..,
+                TaskMessage::Message(RlsMessage::DownlinkRrc { ue_id: 1, .. }),
+                TaskMessage::Message(RlsMessage::FreezeDrbs { ue_id: 1 }),
+            ]
+        ));
+
+        let status = DrbStatus {
+            drb_id: 1,
+            uplink: PdcpCount::Sn12(2),
+            downlink: PdcpCount::Sn12(3),
+        };
+        let frozen = RrcMessage::DrbsFrozen {
+            ue_id: 1,
+            drbs: vec![status],
+        };
+        to_rrc.send(frozen).await.unwrap();
+        to_rrc.shutdown().await.unwrap();
+        task.run(rrc_rx).await;
+        let passed_on = std::iter::from_fn(|| ngap_rx.try_recv().ok()).any(|m| {
+            matches!(m, TaskMessage::Message(NgapMessage::DrbsFrozen { ue_id: 1, drbs })
+                if drbs == [status])
+        });
+        assert!(passed_on);
     }
 }

@@ -92,6 +92,15 @@ impl NgapPduSession {
     pub fn drb_ids(&self) -> Vec<u8> {
         self.drbs.iter().map(|(drb_id, _)| *drb_id).collect()
     }
+
+    /// The QFIs of the session: the default one if no flow is known.
+    pub fn qfis(&self) -> Vec<u8> {
+        if self.qos_flows.is_empty() {
+            vec![self.qfi.unwrap_or(1)]
+        } else {
+            self.qos_flows.iter().map(|flow| flow.qfi).collect()
+        }
+    }
 }
 
 /// Access-Stratum security context established at Initial Context Setup

@@ -332,22 +332,11 @@ impl TunnelManager {
         let session = self
             .find_by_downlink_teid(header.teid)
             .ok_or(TunnelError::TunnelNotFound(header.teid))?;
-
-        // amfg-09: extract the DL QFI / RQI from the PDU Session Container, if
-        // the UPF included one.
-        let (qfi, rqi, dl_sending_time_stamp) = match header.pdu_session_info() {
-            Some(info) => (Some(info.qfi), info.rqi, info.dl_sending_time_stamp),
-            None => (None, false, None),
-        };
-
-        Ok(DecapsulatedDownlink {
-            ue_id: session.ue_id,
-            psi: session.psi,
-            qfi,
-            rqi,
-            dl_sending_time_stamp,
-            payload: &header.payload,
-        })
+        Ok(DecapsulatedDownlink::new(
+            header,
+            session.ue_id,
+            session.psi,
+        ))
     }
 }
 
@@ -371,6 +360,27 @@ pub struct DecapsulatedDownlink<'a> {
     pub dl_sending_time_stamp: Option<u64>,
     /// Decapsulated user-plane payload.
     pub payload: &'a Bytes,
+}
+
+impl<'a> DecapsulatedDownlink<'a> {
+    /// The G-PDU `header`, which belongs to PDU session `psi` of UE `ue_id`.
+    pub fn new(header: &'a GtpHeader, ue_id: u32, psi: u8) -> Self {
+        // amfg-09: extract the DL QFI / RQI from the PDU Session Container, if
+        // the UPF included one.
+        let (qfi, rqi, dl_sending_time_stamp) = match header.pdu_session_info() {
+            Some(info) => (Some(info.qfi), info.rqi, info.dl_sending_time_stamp),
+            None => (None, false, None),
+        };
+
+        Self {
+            ue_id,
+            psi,
+            qfi,
+            rqi,
+            dl_sending_time_stamp,
+            payload: &header.payload,
+        }
+    }
 }
 
 #[cfg(test)]

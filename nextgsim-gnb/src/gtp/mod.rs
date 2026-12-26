@@ -19,6 +19,7 @@
 //!
 //! Based on UERANSIM's `GtpTask` from `src/gnb/gtp/task.cpp`
 
+mod forwarding;
 mod qos;
 mod task;
 

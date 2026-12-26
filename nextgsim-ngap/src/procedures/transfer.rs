@@ -656,6 +656,9 @@ pub struct SetupRequestTransferData {
     /// `CRITICALITY ignore`, so an empty list and an absent IE mean the same
     /// thing to the RAN and need not be distinguished.
     pub mbs_sessions_to_join: Vec<MbsSessionJoinRequest>,
+    /// Data Forwarding Not Possible (TS 38.413 §9.3.1.63): the session is not subject
+    /// to data forwarding in this handover.
+    pub data_forwarding_not_possible: bool,
 }
 
 /// Decode a PDU Session Resource Setup Request Transfer.
@@ -676,9 +679,13 @@ pub fn decode_setup_request_transfer(
     let mut qos_flows: Option<Vec<QosFlowSetupInfo>> = None;
     let mut security_indication = None;
     let mut mbs_sessions_to_join = Vec::new();
+    let mut data_forwarding_not_possible = false;
 
     for entry in &container.0 {
         match &entry.value {
+            PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue::Id_DataForwardingNotPossible(_) => {
+                data_forwarding_not_possible = true;
+            }
             PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue::Id_PDUSessionAggregateMaximumBitRate(ambr) => {
                 ambr_dl = Some(ambr.pdu_session_aggregate_maximum_bit_rate_dl.0);
                 ambr_ul = Some(ambr.pdu_session_aggregate_maximum_bit_rate_ul.0);
@@ -742,6 +749,7 @@ pub fn decode_setup_request_transfer(
         qos_flows,
         security_indication,
         mbs_sessions_to_join,
+        data_forwarding_not_possible,
     })
 }
 
@@ -781,6 +789,16 @@ pub fn encode_setup_request_transfer(
             PDUSessionType(data.pdu_session_type),
         ),
     });
+
+    if data.data_forwarding_not_possible {
+        entries.push(PDUSessionResourceSetupRequestTransferProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_DATA_FORWARDING_NOT_POSSIBLE),
+            criticality: Criticality(Criticality::REJECT),
+            value: PDUSessionResourceSetupRequestTransferProtocolIEs_EntryValue::Id_DataForwardingNotPossible(
+                DataForwardingNotPossible(DataForwardingNotPossible::DATA_FORWARDING_NOT_POSSIBLE),
+            ),
+        });
+    }
 
     let items: Vec<QosFlowSetupRequestItem> = data
         .qos_flows
@@ -1113,10 +1131,9 @@ pub fn decode_setup_unsuccessful_transfer(
 
 /// Encode a `PDUSessionResourceInformationItem`'s `HandoverRequiredTransfer`.
 ///
-/// Its only member is `directForwardingPathAvailability`, so an all-absent transfer is
-/// the truthful encoding for a node that forwards nothing during a handover — which is
-/// this one. `vec![0x00]`, which this replaces, is not a decodable transfer at all
-/// (issue #39).
+/// Its only member is `directForwardingPathAvailability`. Absent, it says that there is no
+/// direct path to the target; data forwarding then goes through the UPF, if the SMF can
+/// arrange that (TS 23.502 §4.9.1.3.2).
 pub fn encode_handover_required_transfer(
     direct_forwarding_available: bool,
 ) -> Result<Vec<u8>, TransferError> {
@@ -1156,6 +1173,16 @@ pub struct UpSecurityResult {
     pub confidentiality_performed: bool,
 }
 
+/// The downlink data forwarding of one PDU session in a handover: the tunnel that takes
+/// the packets, and the QoS flows whose packets go into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DlForwarding {
+    /// DL Forwarding UP TNL Information
+    pub tunnel: GtpTunnelInfo,
+    /// The QFIs
+    pub qfis: Vec<u8>,
+}
+
 /// Parameters for a per-session Handover Request Acknowledge Transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoverAckTransferParams {
@@ -1163,8 +1190,11 @@ pub struct HandoverAckTransferParams {
     /// the UPF will switch downlink traffic to, and it is the whole reason the AMF
     /// asked.
     pub dl_tunnel: GtpTunnelInfo,
-    /// QFIs the target admitted, with data forwarding accepted for each.
+    /// QFIs the target admitted.
     pub admitted_qfis: Vec<u8>,
+    /// The data forwarding that the target accepts. A flow is "data forwarding accepted"
+    /// only with a tunnel for it, so the two are given together.
+    pub dl_forwarding: Option<DlForwarding>,
     /// QoS flows the target could not admit, with causes.
     pub failed_qos_flows: Vec<FailedQosFlow>,
     /// What user-plane security the target applied, when it applied any.
@@ -1182,6 +1212,9 @@ pub struct HandoverAckTransferData {
     pub dl_tunnel: GtpTunnelInfo,
     /// QFIs the target admitted.
     pub admitted_qfis: Vec<u8>,
+    /// The data forwarding that the target accepts; `None` too if it names flows but no
+    /// tunnel, or a tunnel but no flows.
+    pub dl_forwarding: Option<DlForwarding>,
     /// What user-plane security the target applied, if it said.
     pub security_result: Option<UpSecurityResult>,
 }
@@ -1207,12 +1240,13 @@ pub fn encode_handover_ack_transfer(
         .iter()
         .map(|&qfi| QosFlowItemWithDataForwarding {
             qos_flow_identifier: QosFlowIdentifier(qfi),
-            // The flow is admitted, so forwarding of its data to this target is
-            // accepted. Omitting the IE would leave the source unable to tell whether
-            // in-flight downlink data should be forwarded, and it would hold it.
-            data_forwarding_accepted: Some(DataForwardingAccepted(
-                DataForwardingAccepted::DATA_FORWARDING_ACCEPTED,
-            )),
+            data_forwarding_accepted: params
+                .dl_forwarding
+                .as_ref()
+                .is_some_and(|f| f.qfis.contains(&qfi))
+                .then_some(DataForwardingAccepted(
+                    DataForwardingAccepted::DATA_FORWARDING_ACCEPTED,
+                )),
             ie_extensions: None,
         })
         .collect();
@@ -1235,10 +1269,7 @@ pub fn encode_handover_ack_transfer(
 
     let transfer = HandoverRequestAcknowledgeTransfer {
         dl_ngu_up_tnl_information: params.dl_tunnel.to_asn(),
-        // No separate data-forwarding tunnel: this simulator forwards nothing during a
-        // handover, and advertising an endpoint it would not read from is worse than
-        // advertising none.
-        dl_forwarding_up_tnl_information: None,
+        dl_forwarding_up_tnl_information: params.dl_forwarding.as_ref().map(|f| f.tunnel.to_asn()),
         security_result: params.security_result.map(|r| SecurityResult {
             integrity_protection_result: IntegrityProtectionResult(if r.integrity_performed {
                 IntegrityProtectionResult::PERFORMED
@@ -1267,7 +1298,15 @@ pub fn decode_handover_ack_transfer(
     bytes: &[u8],
 ) -> Result<HandoverAckTransferData, TransferError> {
     let transfer: HandoverRequestAcknowledgeTransfer = decode_aper(bytes)?;
+    let accepted = transfer
+        .qos_flow_setup_response_list
+        .0
+        .iter()
+        .filter(|item| item.data_forwarding_accepted.is_some())
+        .map(|item| item.qos_flow_identifier.0)
+        .collect();
     Ok(HandoverAckTransferData {
+        dl_forwarding: dl_forwarding(transfer.dl_forwarding_up_tnl_information.as_ref(), accepted)?,
         dl_tunnel: GtpTunnelInfo::from_asn(&transfer.dl_ngu_up_tnl_information)?,
         admitted_qfis: transfer
             .qos_flow_setup_response_list
@@ -1282,6 +1321,62 @@ pub fn decode_handover_ack_transfer(
                 == ConfidentialityProtectionResult::PERFORMED,
         }),
     })
+}
+
+/// `None` without a tunnel or without flows.
+fn dl_forwarding(
+    tunnel: Option<&UPTransportLayerInformation>,
+    qfis: Vec<u8>,
+) -> Result<Option<DlForwarding>, TransferError> {
+    Ok(match tunnel {
+        Some(tunnel) if !qfis.is_empty() => Some(DlForwarding {
+            tunnel: GtpTunnelInfo::from_asn(tunnel)?,
+            qfis,
+        }),
+        _ => None,
+    })
+}
+
+// ============================================================================
+// Handover Command Transfer (TS 38.413 §9.3.4.10)
+// ============================================================================
+
+/// Encode a Handover Command Transfer (the SMF side, for peers in tests).
+pub fn encode_handover_command_transfer(
+    forwarding: Option<&DlForwarding>,
+) -> Result<Vec<u8>, TransferError> {
+    Ok(encode_aper(&HandoverCommandTransfer {
+        dl_forwarding_up_tnl_information: forwarding.map(|f| f.tunnel.to_asn()),
+        qos_flow_to_be_forwarded_list: forwarding.map(|f| {
+            QosFlowToBeForwardedList(
+                f.qfis
+                    .iter()
+                    .map(|&qfi| QosFlowToBeForwardedItem {
+                        qos_flow_identifier: QosFlowIdentifier(qfi),
+                        ie_extensions: None,
+                    })
+                    .collect(),
+            )
+        }),
+        data_forwarding_response_drb_list: None,
+        ie_extensions: None,
+    })?)
+}
+
+/// The downlink data forwarding that a Handover Command Transfer asks the source for,
+/// with one tunnel for the PDU session. A tunnel per DRB (Data Forwarding Response DRB
+/// List) is not supported.
+pub fn decode_handover_command_transfer(
+    bytes: &[u8],
+) -> Result<Option<DlForwarding>, TransferError> {
+    let transfer: HandoverCommandTransfer = decode_aper(bytes)?;
+    let qfis = transfer
+        .qos_flow_to_be_forwarded_list
+        .iter()
+        .flat_map(|list| &list.0)
+        .map(|item| item.qos_flow_identifier.0)
+        .collect();
+    dl_forwarding(transfer.dl_forwarding_up_tnl_information.as_ref(), qfis)
 }
 
 // ============================================================================
@@ -1725,6 +1820,7 @@ mod tests {
             }],
             security_indication: None,
             mbs_sessions_to_join: Vec::new(),
+            data_forwarding_not_possible: false,
         }
     }
 
@@ -1738,6 +1834,7 @@ mod tests {
                 teid: 0xDEAD_BEEF,
             },
             admitted_qfis: vec![1, 9],
+            dl_forwarding: None,
             failed_qos_flows: vec![],
             security_result: Some(UpSecurityResult {
                 integrity_performed: true,
@@ -1766,6 +1863,87 @@ mod tests {
         );
     }
 
+    /// #901: a flow is accepted for data forwarding only with a tunnel for it.
+    #[test]
+    fn data_forwarding_is_accepted_only_with_a_tunnel_901() {
+        let forwarding = DlForwarding {
+            tunnel: GtpTunnelInfo {
+                address: "10.45.0.7".parse().unwrap(),
+                teid: 0xF0F0,
+            },
+            qfis: vec![9],
+        };
+        let mut params = HandoverAckTransferParams {
+            dl_tunnel: sample_tunnel(),
+            admitted_qfis: vec![1, 9],
+            dl_forwarding: Some(forwarding.clone()),
+            failed_qos_flows: vec![],
+            security_result: None,
+        };
+        let transfer = |params: &_| encode_handover_ack_transfer(params).unwrap();
+        let accepted = |bytes: &[u8]| {
+            let t: HandoverRequestAcknowledgeTransfer = decode_aper(bytes).unwrap();
+            (
+                t.dl_forwarding_up_tnl_information.is_some(),
+                t.qos_flow_setup_response_list
+                    .0
+                    .iter()
+                    .map(|f| f.data_forwarding_accepted.is_some())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let bytes = transfer(&params);
+        assert_eq!(accepted(&bytes), (true, vec![false, true]));
+        assert_eq!(
+            decode_handover_ack_transfer(&bytes).unwrap().dl_forwarding,
+            Some(forwarding)
+        );
+        params.dl_forwarding = None;
+        let bytes = transfer(&params);
+        assert_eq!(accepted(&bytes), (false, vec![false, false]));
+        assert_eq!(
+            decode_handover_ack_transfer(&bytes).unwrap().dl_forwarding,
+            None
+        );
+    }
+
+    /// #901: the source forwards only with a tunnel and flows for it.
+    #[test]
+    fn a_handover_command_transfer_gives_the_forwarding_901() {
+        let forwarding = DlForwarding {
+            tunnel: sample_tunnel(),
+            qfis: vec![1, 63],
+        };
+        let decode = |f| {
+            decode_handover_command_transfer(&encode_handover_command_transfer(f).unwrap()).unwrap()
+        };
+        assert_eq!(decode(Some(&forwarding)), Some(forwarding.clone()));
+        assert_eq!(decode(None), None);
+        let without_flows = encode_aper(&HandoverCommandTransfer {
+            dl_forwarding_up_tnl_information: Some(sample_tunnel().to_asn()),
+            qos_flow_to_be_forwarded_list: None,
+            data_forwarding_response_drb_list: None,
+            ie_extensions: None,
+        })
+        .unwrap();
+        assert_eq!(
+            decode_handover_command_transfer(&without_flows).unwrap(),
+            None
+        );
+        assert!(decode_handover_command_transfer(&[]).is_err());
+    }
+
+    /// #901: the SMF says that a session is not subject to data forwarding.
+    #[test]
+    fn data_forwarding_not_possible_is_read_901() {
+        let mut data = sample_request();
+        for not_possible in [false, true] {
+            data.data_forwarding_not_possible = not_possible;
+            let bytes = encode_setup_request_transfer(&data).unwrap();
+            assert_eq!(decode_setup_request_transfer(&bytes).unwrap(), data);
+        }
+    }
+
     /// The old placeholder is refused by the decoder, so "it decodes" is a real check.
     #[test]
     fn the_old_placeholder_ack_transfer_does_not_decode() {
@@ -1786,6 +1964,7 @@ mod tests {
                 teid: 1,
             },
             admitted_qfis: vec![1],
+            dl_forwarding: None,
             failed_qos_flows: vec![],
             security_result: None,
         };
