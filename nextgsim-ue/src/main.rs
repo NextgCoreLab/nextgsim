@@ -1459,6 +1459,7 @@ async fn process_mm_outputs(
                 info!("Registered PLMN recorded as {rplmn}");
                 plmn_selector.set_registered_plmn(Some(rplmn));
                 sync_registered_plmns(plmn_selector, task_base).await;
+                sm_orch.on_registered(rplmn);
 
                 // Establish the configured default PDU sessions via the SM
                 // orchestrator (PSI/PTI allocation, T3580, UL NAS Transport
@@ -1499,6 +1500,7 @@ async fn process_mm_outputs(
                             .join(", ")
                     );
                 }
+                sm_orch.set_equivalent_plmns(plmns.clone());
                 plmn_selector.set_equivalent_plmns(plmns);
                 sync_registered_plmns(plmn_selector, task_base).await;
             }
@@ -2818,6 +2820,54 @@ mod tests {
                 .flatten()
                 .all(|c| c.state_file.is_none()),
             "no state file: none made up"
+        );
+    }
+
+    /// #1023: the SM orchestrator hears of the registered PLMN and of the equivalent ones,
+    /// so that a limit of the PDU session type ends on a new PLMN only.
+    #[tokio::test]
+    async fn the_registered_plmns_reach_the_sm_orchestrator_1023() {
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmOutput, MmUeIdentity};
+        use nextgsim_ue::nas::sm::SmOrchestrator;
+        use nextgsim_ue::rrc::cell_selection::{plmn_from_bcd, PlmnSelector};
+        use nextgsim_ue::TaskManager;
+
+        let config = UeConfig::default();
+        let (task_manager, _app_rx, _nas_rx, _rrc_rx, _rls_rx) =
+            TaskManager::new(config.clone(), 16);
+        let task_base = task_manager.task_base();
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
+        let mut sm_orch = SmOrchestrator::new();
+        let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+        let mut pdu_counter = 0;
+        let equivalent = [0x99, 0xf9, 0x17];
+        let home = config.hplmn;
+        let mut plmn_selector = PlmnSelector::new(nextgsim_ue::rrc::cell_selection::Plmn::new(
+            home.mcc,
+            home.mnc,
+            home.long_mnc,
+        ));
+        process_mm_outputs(
+            vec![
+                MmOutput::EquivalentPlmnsUpdated(vec![equivalent]),
+                MmOutput::RegistrationSucceeded,
+            ],
+            &mut orch,
+            &mut sm_orch,
+            &[],
+            &mut plmn_selector,
+            &task_base,
+            &tun_tx,
+            &mut pdu_counter,
+        )
+        .await;
+        assert!(plmn_selector.registered_plmn().is_some());
+        assert_eq!(
+            sm_orch.plmns(),
+            (
+                plmn_selector.registered_plmn(),
+                &[plmn_from_bcd(&equivalent)][..]
+            )
         );
     }
 

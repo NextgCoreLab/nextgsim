@@ -13,7 +13,7 @@
 //! - Full 5GSM cause handling (Section 9.11.4.2) including the per-DNN /
 //!   per-S-NSSAI back-off timers (T3396 class) signalled in the back-off
 //!   timer value IE for causes #26, #67, #69 and #70, and the PDU session
-//!   type fallbacks for causes #50, #51 and #57.
+//!   type limits of causes #50, #51, #57, #58 and #61.
 //! - PSI allocation (1-15) and PTI allocation (1-254) per procedure.
 //!
 //! All 5GSM messages are exchanged wrapped in UL/DL NAS Transport
@@ -45,6 +45,7 @@ use nextgsim_nas::messages::sm::{
     PduSessionTypeValue, SmCause, SscModeValue,
 };
 
+use crate::rrc::cell_selection::Plmn;
 use crate::timer::{
     GprsTimer3, GprsTimer3Unit, UeTimer, MAX_T3580_RETRIES, MAX_T3581_RETRIES, MAX_T3582_RETRIES,
 };
@@ -526,6 +527,39 @@ impl BackoffKey {
     }
 }
 
+/// The DNN and the S-NSSAI of a request, `None` where it named none.
+type TypeScope = (Option<String>, Option<Vec<u8>>);
+
+/// A PDU session type that the network has named as the only one it allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AllowedType {
+    session_type: PduSessionTypeValue,
+    /// The PLMNs where this holds. It ends with a registration on another one.
+    plmns: Vec<Plmn>,
+}
+
+/// The type that a 5GSM cause names as the only one allowed.
+fn only_allowed_type(cause: SmCause) -> Option<PduSessionTypeValue> {
+    Some(match cause {
+        SmCause::PduSessionTypeIpv4OnlyAllowed => PduSessionTypeValue::Ipv4,
+        SmCause::PduSessionTypeIpv6OnlyAllowed => PduSessionTypeValue::Ipv6,
+        SmCause::PduSessionTypeIpv4v6OnlyAllowed => PduSessionTypeValue::Ipv4v6,
+        SmCause::PduSessionTypeUnstructuredOnlyAllowed => PduSessionTypeValue::Unstructured,
+        SmCause::PduSessionTypeEthernetOnlyAllowed => PduSessionTypeValue::Ethernet,
+        _ => return None,
+    })
+}
+
+/// Whether sessions of this type carry IP packets.
+fn is_ip(session_type: PduSessionTypeValue) -> bool {
+    use PduSessionTypeValue::{Ipv4, Ipv4v6, Ipv6};
+    matches!(session_type, Ipv4 | Ipv6 | Ipv4v6)
+}
+
+/// EPLMNC in the Re-attempt indicator (TS 24.501 §9.11.4.17): no re-attempt in an
+/// equivalent PLMN.
+const NO_REATTEMPT_IN_EQUIVALENT_PLMN: u8 = 0x02;
+
 /// A running (or permanently blocking) back-off entry
 #[derive(Debug)]
 struct BackoffEntry {
@@ -615,9 +649,13 @@ pub struct SmOrchestrator {
     pending: HashMap<u8, PendingProcedure>,
     /// T3396-class back-off timers per [S-NSSAI, DNN]
     backoff: HashMap<BackoffKey, BackoffEntry>,
-    /// PDU session type override per DNN after cause #50/#51/#57
-    /// (TS 24.501 Section 6.4.1.4.2)
-    type_override: HashMap<Option<String>, PduSessionTypeValue>,
+    /// The only PDU session type the network allows, per DNN and S-NSSAI
+    /// (TS 24.501 §6.4.1.3, §6.4.1.4.3)
+    allowed_types: HashMap<TypeScope, AllowedType>,
+    /// The PLMN the UE is registered on
+    registered_plmn: Option<Plmn>,
+    /// Its equivalent PLMNs
+    equivalent_plmns: Vec<Plmn>,
     /// The configured sessions the UE holds (#379): the last set given to
     /// [`SmOrchestrator::establish_default_sessions`], less any the UE released
     /// itself.
@@ -660,7 +698,9 @@ impl SmOrchestrator {
             ursp: super::ursp::UrspPolicy::default(),
             pending: HashMap::new(),
             backoff: HashMap::new(),
-            type_override: HashMap::new(),
+            allowed_types: HashMap::new(),
+            registered_plmn: None,
+            equivalent_plmns: Vec::new(),
             wanted: Vec::new(),
             retries: Vec::new(),
             reestablish_released: true,
@@ -1201,15 +1241,27 @@ impl SmOrchestrator {
             return Vec::new();
         }
 
-        // Apply the PDU session type restriction learned from a previous
-        // cause #50/#51/#57 reject for this DNN (TS 24.501 6.4.1.4.2)
-        if let Some(forced) = self.type_override.get(&params.dnn) {
-            if params.session_type != *forced {
-                info!(
-                    "PDU session type {:?} overridden to {:?} (network restriction for DNN {:?})",
-                    params.session_type, forced, params.dnn
+        // The network allows one PDU session type only for this DNN and S-NSSAI
+        // (TS 24.501 §6.4.1.3, §6.4.1.4.3). One IP version can stand in for another;
+        // for anything else there is no request to send.
+        let scope = (params.dnn.clone(), params.s_nssai.clone());
+        if let Some(only) = self.allowed_types.get(&scope).map(|a| a.session_type) {
+            let asked = params.session_type;
+            if asked != only && !(is_ip(asked) && is_ip(only)) {
+                warn!(
+                    "PDU session of type {asked:?} not requested: the network allows only \
+                     {only:?} for DNN {:?}",
+                    params.dnn
                 );
-                params.session_type = *forced;
+                return Vec::new();
+            }
+            if asked != only {
+                info!(
+                    "PDU session type {asked:?} overridden to {only:?} (network restriction for \
+                     DNN {:?})",
+                    params.dnn
+                );
+                params.session_type = only;
             }
         }
 
@@ -1987,6 +2039,22 @@ impl SmOrchestrator {
             warn!("PDU session {psi} of type {session_type:?}: the Accept lacks an address");
         }
 
+        // TS 24.501 §6.4.1.3: IPv4v6 was asked for, and the cause says that the other IP
+        // version is not to be asked for either.
+        if let Some(params) = self
+            .session(psi)
+            .map(|s| s.params.clone())
+            .filter(|p| p.session_type == PduSessionTypeValue::Ipv4v6)
+        {
+            let named = acc
+                .sm_cause
+                .as_ref()
+                .and_then(|c| only_allowed_type(c.value));
+            if named == Some(session_type) && session_type != PduSessionTypeValue::Ipv4v6 {
+                self.allow_only(&params, session_type, false);
+            }
+        }
+
         if let Some(s) = self.session_mut(psi) {
             s.state = PsState::Active;
             s.established_at = Some(std::time::Instant::now());
@@ -2071,19 +2139,20 @@ impl SmOrchestrator {
                 // deactivated value bars it until a command in its scope.
                 self.retry_failed_establishment(session);
             }
-            // #50 / #51 / #57: PDU session type restriction; retry once
-            // with the network-allowed type (TS 24.501 6.4.1.4.2)
+            // #50 / #51 / #57 / #58 / #61: PDU session type restriction; an IP
+            // session is asked for once more with the allowed IP version
+            // (TS 24.501 §6.4.1.4.3)
             SmCause::PduSessionTypeIpv4OnlyAllowed
             | SmCause::PduSessionTypeIpv6OnlyAllowed
-            | SmCause::PduSessionTypeIpv4v6OnlyAllowed => {
-                let allowed = match cause {
-                    SmCause::PduSessionTypeIpv4OnlyAllowed => PduSessionTypeValue::Ipv4,
-                    SmCause::PduSessionTypeIpv6OnlyAllowed => PduSessionTypeValue::Ipv6,
-                    _ => PduSessionTypeValue::Ipv4v6,
-                };
-                if let Some(mut p) = params.clone() {
-                    self.type_override.insert(p.dnn.clone(), allowed);
-                    if p.session_type != allowed {
+            | SmCause::PduSessionTypeIpv4v6OnlyAllowed
+            | SmCause::PduSessionTypeUnstructuredOnlyAllowed
+            | SmCause::PduSessionTypeEthernetOnlyAllowed => {
+                if let (Some(mut p), Some(allowed)) = (params.clone(), only_allowed_type(cause)) {
+                    let in_equivalent_plmns = rej
+                        .re_attempt_indicator
+                        .is_some_and(|i| i & NO_REATTEMPT_IN_EQUIVALENT_PLMN != 0);
+                    self.allow_only(&p, allowed, in_equivalent_plmns);
+                    if p.session_type != allowed && is_ip(p.session_type) && is_ip(allowed) {
                         info!("Retrying establishment with allowed PDU session type {allowed:?}");
                         p.session_type = allowed;
                         outs.extend(self.start_establishment_inner(p, wanted, failures));
@@ -2123,6 +2192,44 @@ impl SmOrchestrator {
 
         outs.push(SmOutput::SessionEstablishmentFailed { psi, cause });
         outs
+    }
+
+    /// Remembers `session_type` as the only one for the DNN and the S-NSSAI of `params`,
+    /// on the registered PLMN and, if `in_equivalent_plmns`, on those equivalent to it.
+    fn allow_only(
+        &mut self,
+        params: &SmSessionParams,
+        session_type: PduSessionTypeValue,
+        in_equivalent_plmns: bool,
+    ) {
+        let mut plmns: Vec<Plmn> = self.registered_plmn.into_iter().collect();
+        if in_equivalent_plmns {
+            plmns.extend(&self.equivalent_plmns);
+        }
+        let scope = (params.dnn.clone(), params.s_nssai.clone());
+        let allowed = AllowedType {
+            session_type,
+            plmns,
+        };
+        self.allowed_types.insert(scope, allowed);
+    }
+
+    /// The UE has registered on `plmn`. What another PLMN said about the PDU session types
+    /// ends (TS 24.501 §6.4.1.3, §6.4.1.4.3).
+    pub fn on_registered(&mut self, plmn: Plmn) {
+        self.registered_plmn = Some(plmn);
+        self.allowed_types
+            .retain(|_, allowed| allowed.plmns.contains(&plmn));
+    }
+
+    /// The registered PLMN and those equivalent to it.
+    pub fn plmns(&self) -> (Option<Plmn>, &[Plmn]) {
+        (self.registered_plmn, &self.equivalent_plmns)
+    }
+
+    /// The network has sent its list of equivalent PLMNs.
+    pub fn set_equivalent_plmns(&mut self, plmns: Vec<Plmn>) {
+        self.equivalent_plmns = plmns;
     }
 
     /// Arm the back-off timer for the scope mandated by the reject cause
@@ -2752,6 +2859,7 @@ mod tests {
     use nextgsim_nas::enums::MmMessageType;
     use nextgsim_nas::messages::sm::{IePduAddress, IeQosRules};
 
+    mod allowed_types;
     mod collisions_and_backoff;
     mod qos_messages;
 
@@ -3155,11 +3263,6 @@ mod tests {
         assert_eq!(
             req.pdu_session_type.unwrap().value,
             PduSessionTypeValue::Ipv4
-        );
-        // And the restriction is remembered for the DNN
-        assert_eq!(
-            orch.type_override.get(&Some("internet".to_string())),
-            Some(&PduSessionTypeValue::Ipv4)
         );
     }
 
