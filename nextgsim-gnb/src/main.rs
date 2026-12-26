@@ -118,6 +118,9 @@ impl GnbApp {
             "Configuration loaded: NCI={:#x}, PLMN={}-{}, TAC={}",
             config.nci, config.plmn.mcc, config.plmn.mnc, config.tac
         );
+        for warning in config.unprotected_link_warnings() {
+            tracing::warn!("{warning}");
+        }
         if !config.as_security_enabled {
             tracing::warn!("{}", nextgsim_common::config::AS_SECURITY_OFF_WARNING);
         } else if config.si_broadcast_period_ms == 0 {

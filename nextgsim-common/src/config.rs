@@ -805,6 +805,12 @@ pub struct GnbConfig {
     ///   feature; otherwise the connection fails loud at runtime.
     #[serde(default)]
     pub sctp_backend: SctpBackendKind,
+    /// What protects N2 (TS 33.501 §9.2, #896).
+    #[serde(default)]
+    pub n2_security: LinkSecurityConfig,
+    /// What protects N3 (TS 33.501 §9.3, #896).
+    #[serde(default)]
+    pub n3_security: LinkSecurityConfig,
     /// When the userspace transport gives up an AMF that does not answer.
     #[serde(default)]
     pub sctp_failure_detection: SctpFailureDetection,
@@ -1072,6 +1078,44 @@ fn default_isac_anchors() -> Vec<[f64; 3]> {
     vec![[0.0, 0.0, 10.0], [100.0, 0.0, 10.0], [50.0, 87.0, 10.0]]
 }
 
+/// What protects a link to the core. An unknown key is refused: a setting that promises
+/// protection must not be passed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LinkSecurityConfig {
+    /// IPsec or a closed network protects the link. It ends the warning at the start and
+    /// protects nothing itself.
+    #[serde(default)]
+    pub external_protection: bool,
+}
+
+impl GnbConfig {
+    /// A warning for each link to the core that leaves this host and that nothing is
+    /// known to protect (TS 33.501 §9.2 and §9.3, #896). The gNB has neither DTLS nor IPsec.
+    pub fn unprotected_link_warnings(&self) -> Vec<String> {
+        let open = |ip: IpAddr, security: LinkSecurityConfig| {
+            !security.external_protection && !ip.to_canonical().is_loopback()
+        };
+        let mut warnings = Vec::new();
+        if open(self.ngap_ip, self.n2_security) {
+            warnings.push(format!(
+                "N2 from {} is not protected by the gNB: NGAP with the K_gNB and the UE identities \
+                 goes over plain SCTP, and the AMF is not authenticated (TS 33.501 §9.2). Use \
+                 IPsec, then set n2_security.external_protection: true",
+                self.ngap_ip
+            ));
+        }
+        if open(self.gtp_ip, self.n3_security) {
+            warnings.push(format!(
+                "N3 from {} is not protected by the gNB: user data goes over plain GTP-U (TS \
+                 33.501 §9.3). Use IPsec, then set n3_security.external_protection: true",
+                self.gtp_ip
+            ));
+        }
+        warnings
+    }
+}
+
 impl Default for GnbConfig {
     fn default() -> Self {
         Self {
@@ -1148,6 +1192,8 @@ impl Default for GnbConfig {
             federated_learning_enabled: false,
             quic_enabled: false,
             sctp_backend: SctpBackendKind::Userspace,
+            n2_security: LinkSecurityConfig::default(),
+            n3_security: LinkSecurityConfig::default(),
             sctp_failure_detection: SctpFailureDetection::default(),
             test_faults: false,
         }
@@ -4421,6 +4467,49 @@ impl UeConfig {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    /// #896: each link that leaves the host and that nothing is known to protect.
+    #[test]
+    fn a_link_that_nothing_protects_is_warned_about_896() {
+        let gnb = |ngap: &str, gtp: &str, n2, n3| {
+            let security = |external_protection| LinkSecurityConfig {
+                external_protection,
+            };
+            let config = GnbConfig {
+                ngap_ip: ngap.parse().unwrap(),
+                gtp_ip: gtp.parse().unwrap(),
+                n2_security: security(n2),
+                n3_security: security(n3),
+                ..Default::default()
+            };
+            let warnings = config.unprotected_link_warnings();
+            warnings
+                .iter()
+                .map(|w| w.split(" is ").next().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let both = ["N2 from 10.0.0.2", "N3 from fd00::3"];
+        assert_eq!(gnb("10.0.0.2", "fd00::3", false, false), both);
+        assert_eq!(gnb("10.0.0.2", "fd00::3", true, false), both[1..]);
+        assert_eq!(gnb("10.0.0.2", "fd00::3", false, true), both[..1]);
+        assert!(gnb("10.0.0.2", "fd00::3", true, true).is_empty());
+        assert!(gnb("127.0.0.1", "::1", false, false).is_empty());
+        assert!(gnb("::ffff:127.0.0.1", "127.0.0.9", false, false).is_empty());
+    }
+
+    #[test]
+    fn a_misspelt_link_security_key_is_refused_896() {
+        let parse = serde_yaml::from_str::<LinkSecurityConfig>;
+        assert!(
+            parse("external_protection: true")
+                .unwrap()
+                .external_protection
+        );
+        assert!(!parse("{}").unwrap().external_protection);
+        for bad in ["external_protecton: true", "mode: required"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn test_amf_config_new() {
