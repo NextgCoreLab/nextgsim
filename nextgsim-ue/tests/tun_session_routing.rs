@@ -499,3 +499,173 @@ async fn a_session_with_ipv6_configures_itself_and_carries_packets_866() {
         assert_eq!(session_rule(), None);
     }
 }
+
+/// The Ethernet session `psi` of one UE.
+struct Tap {
+    tun_tx: mpsc::Sender<TunMessage>,
+    app_rx: mpsc::Receiver<TunAppMessage>,
+    psi: i32,
+    name: String,
+}
+
+const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 9];
+
+impl Tap {
+    async fn establish(psi: i32, payload_mtu: Option<u16>) -> Self {
+        let (tun_tx, tun_rx) = mpsc::channel(16);
+        let (app_tx, mut app_rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            TunTask::new(TunTaskConfig::default(), app_tx)
+                .run(tun_rx)
+                .await;
+        });
+        let create = TunMessage::CreateTap { psi, payload_mtu };
+        tun_tx.send(create).await.expect("TUN task");
+        let name = loop {
+            match tokio::time::timeout(Duration::from_secs(5), app_rx.recv()).await {
+                Ok(Some(TunAppMessage::InterfaceCreated { name, .. })) => break name,
+                Ok(Some(TunAppMessage::Error { message })) => panic!("no TAP: {message}"),
+                Ok(Some(_)) => {}
+                other => panic!("the TUN task did not create the interface: {other:?}"),
+            }
+        };
+        Self {
+            tun_tx,
+            app_rx,
+            psi,
+            name,
+        }
+    }
+
+    fn of_kernel(&self, file: &str) -> String {
+        let path = format!("/sys/class/net/{}/{file}", self.name);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        text.trim().to_string()
+    }
+
+    fn mac(&self) -> [u8; 6] {
+        let text = self.of_kernel("address");
+        let octets: Vec<u8> = text
+            .split(':')
+            .map(|o| u8::from_str_radix(o, 16).expect("a MAC address"))
+            .collect();
+        octets.try_into().expect("six octets")
+    }
+
+    /// The next uplink frame with `header` after the addresses.
+    async fn uplink(&mut self, header: &[u8]) -> Vec<u8> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), self.app_rx.recv()).await {
+                Ok(Some(TunAppMessage::UplinkFrame { psi, data })) => {
+                    assert_eq!(psi, self.psi);
+                    if data.data()[12..].starts_with(header) {
+                        return data.data().to_vec();
+                    }
+                }
+                other => panic!("no frame with {header:02x?}: {other:?}"),
+            }
+        }
+    }
+
+    /// `rest` from the peer to this interface.
+    async fn downlink(&self, rest: &[u8]) {
+        let frame = [&self.mac()[..], &PEER_MAC, rest].concat();
+        let data = OctetString::from(frame);
+        let write = TunMessage::WriteData {
+            psi: self.psi,
+            data,
+        };
+        self.tun_tx.send(write).await.expect("TUN task");
+    }
+
+    /// Waits until the kernel has got `n` frames from the interface.
+    async fn received(&self, n: usize) {
+        let count = || self.of_kernel("statistics/rx_packets");
+        for _ in 0..100 {
+            if count() == n.to_string() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(count(), n.to_string(), "{}", self.name);
+    }
+}
+
+/// #1024: an Ethernet session has a TAP interface with the MTU of the network and no address
+/// of the network's. A host on it resolves a peer and talks to it; VLAN tags stay; what is
+/// too long is dropped; the other UE gets none of it; and the interface goes with the
+/// session.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "needs CAP_NET_ADMIN, /dev/net/tun and a network namespace of its own (module doc)"]
+async fn an_ethernet_session_carries_frames_both_ways_1024() {
+    let mut tap = Tap::establish(PSI, Some(1300)).await;
+    let other = Tap::establish(PSI, None).await;
+    assert_ne!(tap.name, other.name);
+    let mtus = (tap.of_kernel("mtu"), other.of_kernel("mtu"));
+    assert_eq!(mtus, ("1300".to_string(), "1378".to_string()));
+    // ARPHRD_ETHER
+    assert_eq!(tap.of_kernel("type"), "1");
+    let addresses = ip(&["-4", "-o", "addr", "show", "dev", &tap.name]);
+    assert_eq!(addresses, "", "the network gives no address");
+
+    // A host with an address of its own asks for its peer, and sends when it has the answer.
+    ip(&["addr", "add", "192.0.2.1/24", "dev", &tap.name]);
+    let host = UdpSocket::bind("192.0.2.1:7000").await.expect("bind");
+    host.send_to(b"ping", "192.0.2.9:7001").await.expect("send");
+    let ask = tap.uplink(&[0x08, 0x06]).await;
+    assert_eq!((&ask[..6], &ask[6..12]), (&[0xFF; 6][..], &tap.mac()[..]));
+    assert_eq!(ask[38..42], [192, 0, 2, 9], "the peer is asked for");
+    let mut answer = vec![0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 2];
+    answer.extend(PEER_MAC);
+    answer.extend([192, 0, 2, 9]);
+    answer.extend(tap.mac());
+    answer.extend([192, 0, 2, 1]);
+    tap.downlink(&answer).await;
+    let sent = tap.uplink(&[0x08, 0x00]).await;
+    assert_eq!(sent[..6], PEER_MAC);
+    assert!(sent.ends_with(b"ping"), "no frame check sequence");
+
+    let mut packet = vec![0x45, 0, 0, 32, 0, 1, 0, 0, 64, 17, 0, 0];
+    packet.extend([192, 0, 2, 9, 192, 0, 2, 1]);
+    let checksum = ipv4_checksum(&packet);
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    packet.extend([0x1B, 0x59, 0x1B, 0x58, 0, 12, 0, 0]);
+    packet.extend(b"pong");
+    tap.downlink(&[&[0x08, 0x00], &packet[..]].concat()).await;
+    let mut buf = [0u8; 16];
+    let got = tokio::time::timeout(Duration::from_secs(5), host.recv(&mut buf)).await;
+    assert_eq!(&buf[..got.expect("an answer").expect("receive")], b"pong");
+    tap.received(2).await;
+
+    // The longest frame, with two tags, and one octet more.
+    let tagged = |payload: usize| {
+        let tags = [0x88, 0xA8, 0, 9, 0x81, 0x00, 0, 7, 0x88, 0xB5];
+        [&tags[..], &vec![0; payload]].concat()
+    };
+    tap.downlink(&tagged(1301)).await;
+    tap.downlink(&tagged(1300)).await;
+    tap.received(3).await;
+    other.received(0).await;
+
+    // What a VLAN interface sends has its tag.
+    let vlan = format!("{}.7", tap.name);
+    let add = ["link", "add", "link", &tap.name, "name", &vlan];
+    ip(&[&add[..], &["type", "vlan", "id", "7"]].concat());
+    ip(&["addr", "add", "198.51.100.1/24", "dev", &vlan]);
+    ip(&["link", "set", &vlan, "up"]);
+    let host = UdpSocket::bind("198.51.100.1:7000").await.expect("bind");
+    let to = "198.51.100.9:7001";
+    host.send_to(b"ping", to).await.expect("send");
+    tap.uplink(&[0x81, 0x00, 0, 7, 0x08, 0x06]).await;
+
+    let destroy = TunMessage::DestroyInterface { psi: PSI };
+    tap.tun_tx.send(destroy).await.expect("TUN task");
+    let gone = |name: &str| !std::path::Path::new(&format!("/sys/class/net/{name}")).exists();
+    for _ in 0..200 {
+        if gone(&tap.name) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(gone(&tap.name) && !gone(&other.name));
+}

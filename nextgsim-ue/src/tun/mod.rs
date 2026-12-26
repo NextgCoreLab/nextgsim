@@ -12,6 +12,7 @@
 //! - Downlink IP packets from GTP are written to the TUN interface
 //! - `routing`: the default route and source rule the UE programs for each
 //!   session interface, so the kernel has a path back to the data network
+//! - `ethernet`: the frames of an Ethernet PDU session, whose interface is a TAP device
 //! - `ipv6`: router solicitation and address autoconfiguration of a session with IPv6
 //!
 //! # Reference
@@ -19,6 +20,7 @@
 //! Based on UERANSIM's TUN implementation from `src/ue/tun/`
 
 pub mod config;
+pub mod ethernet;
 pub mod interface;
 pub mod ipv6;
 pub mod packet;

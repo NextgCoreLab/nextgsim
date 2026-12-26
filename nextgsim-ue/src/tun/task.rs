@@ -12,6 +12,7 @@ use tracing::{debug, error, info, trace, warn};
 use nextgsim_common::OctetString;
 
 use super::config::TunConfig;
+use super::ethernet;
 use super::interface::{TunError, TunInterface, TunWriter};
 use super::ipv6::{Autoconfiguration, RouterAdvertisement};
 use super::packet::{is_valid_ip_packet, IpPacket};
@@ -86,6 +87,13 @@ pub enum TunMessage {
         /// The interface identifier of the network, for a session with IPv6 (#866)
         interface_id: Option<[u8; 8]>,
     },
+    /// Create the TAP interface of an Ethernet PDU session (TS 23.501 §5.6.10.2)
+    CreateTap {
+        /// PDU session ID
+        psi: i32,
+        /// The Ethernet frame payload MTU of the network, if it sent one
+        payload_mtu: Option<u16>,
+    },
     /// Destroy a TUN interface
     DestroyInterface {
         /// PDU session ID
@@ -95,7 +103,7 @@ pub enum TunMessage {
     WriteData {
         /// PDU session ID
         psi: i32,
-        /// IP packet data
+        /// IP packet, or frame of an Ethernet session
         data: OctetString,
     },
 }
@@ -122,11 +130,59 @@ pub enum TunAppMessage {
         /// IP packet data
         data: OctetString,
     },
+    /// Uplink frame from the TAP interface of an Ethernet session
+    UplinkFrame {
+        /// PDU session ID
+        psi: i32,
+        /// The frame, without preamble and frame check sequence
+        data: OctetString,
+    },
     /// Error occurred
     Error {
         /// Error message
         message: String,
     },
+}
+
+impl TunAppMessage {
+    /// The IP packet in this message. A frame is none: read as one, its destination
+    /// address would be taken for an IP version.
+    #[must_use]
+    pub fn ip_packet(&self) -> Option<&[u8]> {
+        match self {
+            Self::UplinkData { data, .. } => Some(data.data()),
+            _ => None,
+        }
+    }
+}
+
+/// What the interface of a session carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Ip,
+    Ethernet { payload_mtu: u16 },
+}
+
+impl Link {
+    fn accepts(self, data: &[u8]) -> bool {
+        match self {
+            Self::Ip => is_valid_ip_packet(data),
+            Self::Ethernet { payload_mtu } => ethernet::is_frame(data, payload_mtu),
+        }
+    }
+
+    /// The message for what was read from the interface of `psi`, if it can be sent.
+    fn uplink(self, psi: i32, data: Vec<u8>) -> Option<TunAppMessage> {
+        let valid = match self {
+            Self::Ip => IpPacket::parse(&data).is_some(),
+            Self::Ethernet { .. } => self.accepts(&data),
+        };
+        let data = OctetString::from(data);
+        valid.then_some(match self {
+            Self::Ip => TunAppMessage::UplinkData { psi, data },
+            Self::Ethernet { .. } => TunAppMessage::UplinkFrame { psi, data },
+        })
+    }
 }
 
 /// TUN task for managing TUN interfaces and IP packet handling
@@ -147,6 +203,8 @@ pub struct TunTask {
     /// the device outlived the session, and re-creating it for the next session
     /// failed with EBUSY (nextgsim #272).
     readers: HashMap<i32, tokio::task::JoinHandle<()>>,
+    /// What each interface carries.
+    links: HashMap<i32, Link>,
     /// Each interface's index in its `<prefix><N>` name (#419).
     indices: HashMap<i32, u32>,
     /// The routes and rules programmed for each interface (#650), removed with it.
@@ -163,6 +221,7 @@ impl TunTask {
             app_tx,
             interfaces: HashMap::new(),
             readers: HashMap::new(),
+            links: HashMap::new(),
             indices: HashMap::new(),
             routes: HashMap::new(),
             ipv6: HashMap::new(),
@@ -217,6 +276,7 @@ impl TunTask {
                 self.create_interface(psi, address, netmask, interface_id)
                     .await;
             }
+            TunMessage::CreateTap { psi, payload_mtu } => self.create_tap(psi, payload_mtu).await,
             TunMessage::DestroyInterface { psi } => {
                 self.destroy_interface(psi).await;
             }
@@ -234,6 +294,40 @@ impl TunTask {
         netmask: Ipv4Addr,
         interface_id: Option<[u8; 8]>,
     ) {
+        let config = TunConfig {
+            address,
+            netmask: Some(netmask),
+            ipv6: interface_id.is_some(),
+            mtu: self.config.mtu,
+            ..TunConfig::default()
+        };
+        self.open(psi, config, Link::Ip, interface_id).await;
+    }
+
+    /// Create the TAP interface of an Ethernet session. The network gives it no address.
+    async fn create_tap(&mut self, psi: i32, network_mtu: Option<u16>) {
+        let payload_mtu = ethernet::payload_mtu(network_mtu, self.config.mtu);
+        info!(
+            "PSI {}: Ethernet frame payload MTU {} (from the network: {:?})",
+            psi, payload_mtu, network_mtu
+        );
+        let config = TunConfig {
+            tap: true,
+            mtu: payload_mtu,
+            ..TunConfig::default()
+        };
+        self.open(psi, config, Link::Ethernet { payload_mtu }, None)
+            .await;
+    }
+
+    /// Open the interface of `psi` under the next free name, and read from it.
+    async fn open(
+        &mut self,
+        psi: i32,
+        config: TunConfig,
+        link: Link,
+        interface_id: Option<[u8; 8]>,
+    ) {
         // Check if interface already exists
         if self.interfaces.contains_key(&psi) {
             warn!("TUN interface for PSI {} already exists", psi);
@@ -244,13 +338,10 @@ impl TunTask {
         let config = TunConfig {
             name_prefix: self.config.name_prefix.clone(),
             name: Some(interface_name(&self.config.name_prefix, index)),
-            address,
-            netmask: Some(netmask),
-            ipv6: interface_id.is_some(),
-            mtu: self.config.mtu,
             psi: Some(psi as u8),
-            ..TunConfig::default()
+            ..config
         };
+        let address = config.address;
 
         match TunInterface::create_and_configure(&config, psi).await {
             Ok(interface) => {
@@ -261,8 +352,14 @@ impl TunTask {
                 match address {
                     Some(address) => info!(
                         "Created TUN interface {} for PSI {} with address {}/{}",
-                        name, psi, address, netmask
+                        name,
+                        psi,
+                        address,
+                        config.netmask.unwrap_or(Ipv4Addr::UNSPECIFIED)
                     ),
+                    None if config.tap => {
+                        info!("Created TAP interface {} for PSI {}", name, psi);
+                    }
                     None => info!("Created TUN interface {} for PSI {}, IPv6 only", name, psi),
                 }
                 if let (true, Some(address)) = (self.config.configure_routing, address) {
@@ -278,6 +375,7 @@ impl TunTask {
                 // Store the writer for downlink data
                 self.interfaces.insert(psi, writer);
                 self.indices.insert(psi, index);
+                self.links.insert(psi, link);
 
                 // Spawn reader task for uplink data
                 let app_tx = self.app_tx.clone();
@@ -292,25 +390,18 @@ impl TunTask {
                                 break;
                             }
                             Ok(buf) => {
-                                // Validate and parse the packet
-                                if let Some(packet) = IpPacket::parse(&buf) {
-                                    trace!(
-                                        "Read {:?} packet ({} bytes) from TUN interface for PSI {}",
-                                        packet.version(),
-                                        buf.len(),
-                                        psi
+                                trace!("Read {} bytes from {} for PSI {}", buf.len(), name, psi);
+                                let Some(uplink) = link.uplink(psi, buf) else {
+                                    warn!(
+                                        "Not a valid {:?} PDU from {} for PSI {}",
+                                        link, name, psi
                                     );
-
-                                    // Send to App task for GTP encapsulation
-                                    let data = OctetString::from(buf);
-                                    if let Err(e) =
-                                        app_tx.send(TunAppMessage::UplinkData { psi, data }).await
-                                    {
-                                        error!("Failed to send TUN data to App task: {}", e);
-                                        break;
-                                    }
-                                } else {
-                                    warn!("Invalid IP packet from TUN interface for PSI {}", psi);
+                                    continue;
+                                };
+                                // Send to App task for GTP encapsulation
+                                if let Err(e) = app_tx.send(uplink).await {
+                                    error!("Failed to send TUN data to App task: {}", e);
+                                    break;
                                 }
                             }
                             Err(e) => {
@@ -479,6 +570,7 @@ impl TunTask {
             remove_routes(routes, psi).await;
         }
         self.ipv6.remove(&psi);
+        self.links.remove(&psi);
         if let Some(interface) = self.interfaces.remove(&psi) {
             // Stop the reader and wait for it, so its half of the device is
             // dropped and the device is closed before this returns.
@@ -517,10 +609,22 @@ impl TunTask {
             }
         };
 
-        // Validate the IP packet
-        if !is_valid_ip_packet(data) {
-            warn!("Invalid IP packet for PSI {}, dropping", psi);
-            return;
+        match self.links.get(&psi) {
+            Some(link) if link.accepts(data) => {}
+            // The network decides how many there are, so not a warning for each.
+            Some(Link::Ethernet { payload_mtu }) => {
+                debug!(
+                    "PSI {}: {} octets are no frame with a payload of {} at most, dropping",
+                    psi,
+                    data.len(),
+                    payload_mtu
+                );
+                return;
+            }
+            _ => {
+                warn!("Invalid IP packet for PSI {}, dropping", psi);
+                return;
+            }
         }
 
         match writer.send(data).await {
@@ -827,6 +931,62 @@ mod tests {
             data: OctetString::from(vec![0x45, 0x00]),
         };
         assert!(matches!(write, TunMessage::WriteData { psi: 1, .. }));
+    }
+
+    /// Destination and source address, EtherType and `payload` octets.
+    fn frame(destination: u8, payload: usize) -> Vec<u8> {
+        let mut frame = vec![destination; 6];
+        frame.extend([2, 0, 0, 0, 0, 1, 0x08, 0x00]);
+        frame.resize(14 + payload, 0);
+        frame
+    }
+
+    /// A frame is sent as it is and never read as an IP packet, though its first octet can
+    /// look like an IP version; an IP session takes no frame.
+    #[test]
+    fn a_link_takes_what_it_carries_1024() {
+        let ethernet = Link::Ethernet { payload_mtu: 100 };
+        // 0x46: an IPv4 packet with a header of 24 octets
+        let sent = frame(0x46, 100);
+        let message = ethernet.uplink(5, sent.clone()).unwrap();
+        assert_eq!(message.ip_packet(), None);
+        let TunAppMessage::UplinkFrame { psi: 5, data } = message else {
+            panic!("{message:?}");
+        };
+        assert_eq!(data.data(), sent);
+        assert!(ethernet.accepts(&sent));
+        for wrong in [frame(2, 101), vec![2; 13], vec![]] {
+            assert!(!ethernet.accepts(&wrong));
+            assert!(ethernet.uplink(5, wrong).is_none());
+        }
+
+        let mut packet = vec![0u8; 20];
+        (packet[0], packet[3]) = (0x45, 20);
+        let message = Link::Ip.uplink(5, packet.clone()).unwrap();
+        assert!(matches!(message, TunAppMessage::UplinkData { psi: 5, .. }));
+        assert_eq!(message.ip_packet(), Some(&packet[..]));
+        assert!(Link::Ip.uplink(5, frame(2, 100)).is_none());
+    }
+
+    /// Without the right to make a TAP interface the session has none, and the message says
+    /// why. Later frames for it are dropped.
+    #[tokio::test]
+    async fn a_tap_that_cannot_be_made_is_reported_1024() {
+        let (tx, mut rx) = mpsc::channel(10);
+        let config = TunTaskConfig {
+            // Too long for an interface, so that this fails with every right too
+            name_prefix: "a-name-that-is-too-long".to_string(),
+            ..TunTaskConfig::default()
+        };
+        let mut task = TunTask::new(config, tx);
+        task.create_tap(1, Some(1378)).await;
+        let Some(TunAppMessage::Error { message }) = rx.recv().await else {
+            panic!("no error");
+        };
+        assert!(message.contains("TAP interface"), "{message}");
+        assert!(task.links.is_empty() && task.interfaces.is_empty() && task.indices.is_empty());
+        task.write_data(1, &frame(2, 100)).await;
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

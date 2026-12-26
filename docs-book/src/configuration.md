@@ -266,7 +266,7 @@ tun_name: null
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `type` | enum | Yes | - | `Ipv4`, `Ipv6`, `Ipv4v6`, `Unstructured`, `Ethernet` |
+| `type` | enum | Yes | - | `Ipv4`, `Ipv6`, `Ipv4v6`, `Unstructured`, `Ethernet`. An `Ethernet` session gets a TAP interface without an address (Linux only); an `Unstructured` one gets no interface |
 | `s_nssai` | S-NSSAI | No | none | Slice for the session |
 | `apn` | string | No | none | DNN |
 | `is_emergency` | bool | Yes | - | Emergency PDU session |

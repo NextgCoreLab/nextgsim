@@ -365,6 +365,14 @@ pub enum SmOutput {
         /// Interface identifier for the IPv6 link-local address, if any (#866)
         interface_id: Option<[u8; 8]>,
     },
+    /// The established session is of type Ethernet, so it needs an interface for frames
+    /// (TS 23.501 §5.6.10.2). Comes after `SessionEstablished`.
+    EthernetSession {
+        /// PDU session identity
+        psi: u8,
+        /// The Ethernet frame payload MTU of the network, if it sent one
+        payload_mtu: Option<u16>,
+    },
     /// PDU session establishment failed terminally for this attempt
     SessionEstablishmentFailed {
         /// PDU session identity
@@ -1290,6 +1298,9 @@ impl SmOrchestrator {
         req.ssc_mode = Some(IeSelectedSscMode::new(params.ssc_mode));
         // 5GSM capability: no reflective QoS / multi-homed IPv6 support
         req.sm_capability = Some(vec![0x00]);
+        if params.session_type == PduSessionTypeValue::Ethernet {
+            req.extended_protocol_config_options = Some(super::pco::ethernet_mtu_request());
+        }
         let mut sm_pdu = Vec::new();
         req.encode(&mut sm_pdu);
 
@@ -2087,6 +2098,11 @@ impl SmOrchestrator {
                 interface_id,
             },
         ];
+        if session_type == PduSessionTypeValue::Ethernet {
+            let options = acc.extended_protocol_config_options.as_deref();
+            let payload_mtu = options.and_then(super::pco::ethernet_payload_mtu);
+            outs.push(SmOutput::EthernetSession { psi, payload_mtu });
+        }
         if let Some(deletions) = deletions {
             outs.extend(self.send_modification_request(psi, Some(&deletions)));
         }
@@ -2861,6 +2877,7 @@ mod tests {
 
     mod allowed_types;
     mod collisions_and_backoff;
+    mod ethernet;
     mod qos_messages;
 
     fn test_params() -> SmSessionParams {

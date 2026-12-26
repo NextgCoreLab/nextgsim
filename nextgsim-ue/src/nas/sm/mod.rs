@@ -17,6 +17,7 @@
 //! implementation.
 
 mod orchestrator;
+mod pco;
 mod procedure;
 pub mod qos;
 mod ursp;

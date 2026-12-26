@@ -24,6 +24,8 @@ pub struct TunConfig {
     /// Whether the interface has IPv6 addresses, which are set once it is up. It needs no
     /// `address` then.
     pub ipv6: bool,
+    /// Whether this is a TAP interface, for Ethernet frames. It needs no `address` then.
+    pub tap: bool,
     /// MTU (Maximum Transmission Unit)
     pub mtu: u16,
     /// Whether to configure routing for this interface
@@ -40,6 +42,7 @@ impl Default for TunConfig {
             address: None,
             netmask: None,
             ipv6: false,
+            tap: false,
             mtu: DEFAULT_MTU,
             configure_routing: false,
             psi: None,
