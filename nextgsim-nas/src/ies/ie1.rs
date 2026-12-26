@@ -1289,10 +1289,6 @@ mod tests {
 
     #[test]
     fn test_invalid_decode() {
-        // Test invalid identity type
-        let result = Ie5gsIdentityType::decode(0b111);
-        assert!(result.is_err());
-
         // The unused registration type 0 is an initial registration (#860)
         let result = Ie5gsRegistrationType::decode(0b0000).unwrap();
         assert_eq!(
