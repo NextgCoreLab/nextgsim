@@ -60,6 +60,7 @@ use nextgsim_isac::saas::{
     SensingServiceType,
 };
 use nextgsim_isac::Vector3;
+use nextgsim_sbi_client::nrf::NfAddress;
 use nextgsim_sbi_client::{CcaKey, OAuth2Config, SbiClient, SbiClientConfig, SbiError, Scope};
 use serde::Serialize;
 use serde_json::Value;
@@ -118,6 +119,7 @@ pub fn validate_config(c: &Sen2Config) -> Result<(), String> {
     if c.nf_instance_id.trim().is_empty() {
         return Err("sen2.nf_instance_id is empty".into());
     }
+    nf_address(c)?;
     if c.position_enu_m
         .iter()
         .any(|v| !v.is_finite() || v.abs() > 100_000.0)
@@ -148,6 +150,12 @@ pub fn validate_config(c: &Sen2Config) -> Result<(), String> {
     detection_model(c)
         .validate()
         .map_err(|e| format!("sen2: {e}"))
+}
+
+/// The address that the AF's profile gives, or `None` for the local one.
+fn nf_address(c: &Sen2Config) -> Result<Option<NfAddress>, String> {
+    let address = c.nf_address.as_deref().map(str::parse).transpose();
+    address.map_err(|e| format!("sen2.nf_address {e}"))
 }
 
 /// The engine's detection model for a `sen2` block: its noise model, out to
@@ -561,11 +569,15 @@ impl Sen2Client {
             return Ok(());
         }
         let id = self.cfg.nf_instance_id.clone();
-        let hb = nextgsim_sbi_client::nrf::register_af(&self.nrf, &id, self.base.clone()).await?;
+        let address = nf_address(&self.cfg)?;
+        let base = self.base.clone();
+        let hb =
+            nextgsim_sbi_client::nrf::register_af(&self.nrf, &id, address.as_ref(), base).await?;
         info!("SEN2 registered at the NRF as {NF_TYPE} {id}");
         let beat = tokio::spawn(nextgsim_sbi_client::nrf::keep_registered(
             self.nrf.clone(),
             id.clone(),
+            address,
             self.base.clone(),
             nextgsim_sbi_client::nrf::beat_every(hb),
         ));

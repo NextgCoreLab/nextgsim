@@ -37,6 +37,9 @@ pub enum MessageType {
     Result = 3,
     /// Command message (from CLI to instance)
     Command = 4,
+    /// The reply is too long for a datagram and waits on a TCP port of the same address.
+    /// The value is `<port> <length> <result|error>`, the length in octets.
+    Stream = 5,
 }
 
 impl TryFrom<u8> for MessageType {
@@ -49,6 +52,7 @@ impl TryFrom<u8> for MessageType {
             2 => Ok(MessageType::Error),
             3 => Ok(MessageType::Result),
             4 => Ok(MessageType::Command),
+            5 => Ok(MessageType::Stream),
             _ => anyhow::bail!("Invalid message type: {value}"),
         }
     }

@@ -324,7 +324,7 @@ impl Agent {
                 );
             },
             || async {
-                try_register_af(&run.nrf, id, plain.clone())
+                try_register_af(&run.nrf, id, None, plain.clone())
                     .await
                     .map_err(|e| Retry::Again(format!("NRF register: {}", why(&e))))
             },
@@ -345,6 +345,7 @@ impl Agent {
         beats.spawn(keep_registered(
             run.nrf.clone(),
             id.clone(),
+            None,
             plain.clone(),
             beat_every(heartbeat_s),
         ));

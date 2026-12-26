@@ -603,6 +603,9 @@ pub struct RegistrationRequest {
     pub five_gmm_capability: Option<Vec<u8>>,
 }
 
+/// 5GMM capability octet 3, bit 3: "LPP in N1 mode supported" (TS 24.501 §9.11.3.1).
+pub const FIVE_GMM_CAPABILITY_OCTET3_LPP: u8 = 0x04;
+
 /// 5GMM capability octet 4, bit 8: "RACS supported" (TS 24.501 §9.11.3.1).
 pub const FIVE_GMM_CAPABILITY_OCTET4_RACS: u8 = 0x80;
 

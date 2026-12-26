@@ -8,7 +8,8 @@
 //!
 //! Based on UERANSIM's `src/cli.cpp` implementation.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::io::Read;
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -141,6 +142,7 @@ impl CliClient {
                         MessageType::Error => {
                             return Ok((msg.value, true));
                         }
+                        MessageType::Stream => return self.fetch_stream(&msg.value),
                         _ => {
                             // Ignore other message types
                         }
@@ -155,6 +157,39 @@ impl CliClient {
                 }
             }
         }
+    }
+
+    /// Fetches a reply that is too long for a datagram from the TCP port that `offer`
+    /// (`<port> <length> <result|error>`) names. A reply that is not complete is an error.
+    fn fetch_stream(&self, offer: &str) -> Result<(String, bool)> {
+        let fields: Vec<&str> = offer.split(' ').collect();
+        let (port, length, is_error) = match fields[..] {
+            [port, length, "result"] => (port, length, false),
+            [port, length, "error"] => (port, length, true),
+            _ => anyhow::bail!("Malformed offer of a long reply: {offer:?}"),
+        };
+        let port: u16 = port.parse().context("Malformed port of a long reply")?;
+        let length: usize = length.parse().context("Malformed length of a long reply")?;
+
+        let timeout = Duration::from_millis(CMD_RCV_TIMEOUT_MS);
+        let addr = SocketAddr::new(self.target_addr.ip(), port);
+        let mut stream =
+            TcpStream::connect_timeout(&addr, timeout).context("Failed to fetch a long reply")?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .context("Failed to set socket timeout")?;
+        let mut reply = Vec::new();
+        stream
+            .read_to_end(&mut reply)
+            .context("Failed to read a long reply")?;
+        if reply.len() != length {
+            anyhow::bail!(
+                "Incomplete reply from instance: {} of {length} bytes",
+                reply.len()
+            );
+        }
+        let reply = String::from_utf8(reply).context("Invalid UTF-8 in reply")?;
+        Ok((reply, is_error))
     }
 
     /// Returns the node name this client is connected to
@@ -181,5 +216,90 @@ mod tests {
         // Port 0 should fail since there's nothing listening
         // But the socket binding should succeed
         assert!(result.is_ok());
+    }
+
+    /// The real server's answer to one command, as the real client gives it.
+    fn ask(reply: &str, is_error: bool) -> (String, bool) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime
+            .block_on(nextgsim_common::cli_server::CliServer::new())
+            .unwrap();
+        let client = CliClient::connect(server.port(), "node").unwrap();
+        let message = reply.to_string();
+        runtime.spawn(async move {
+            let command = server.receive_command().await.unwrap().unwrap();
+            server
+                .send_response(nextgsim_common::cli_server::CliResponse {
+                    message,
+                    is_error,
+                    client_addr: command.client_addr,
+                })
+                .await
+                .unwrap();
+        });
+        client.execute_command("ue-list").unwrap()
+    }
+
+    /// nextgsim#904: a reply arrives complete whatever its length. A message has 12
+    /// octets around the value, so 8180 octets are the most for one datagram.
+    #[test]
+    fn a_reply_of_any_length_arrives_complete() {
+        for length in [0, 1, 8179, 8180, 8181, 70_000, 5_000_000] {
+            let reply: String = ('a'..='z').cycle().take(length).collect();
+            for is_error in [false, true] {
+                let (got, error) = ask(&reply, is_error);
+                assert!(got == reply, "{length}: got {} octets", got.len());
+                assert_eq!(error, is_error, "{length}");
+            }
+        }
+        // Characters of several octets, at every offset to the datagram limit.
+        for pad in 0..3 {
+            let reply = "x".repeat(pad) + &"\u{20ac}\n".repeat(5000);
+            assert!(ask(&reply, false).0 == reply, "{pad}");
+        }
+    }
+
+    /// Answers one command with `offer`, and one TCP connection with `sent`.
+    fn ask_stub(offer: impl Fn(u16) -> String, sent: &'static [u8]) -> Result<(String, bool)> {
+        use std::io::Write;
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = CliClient::connect(udp.local_addr().unwrap().port(), "node").unwrap();
+        let msg = CliMessage {
+            msg_type: MessageType::Stream,
+            node_name: String::new(),
+            value: offer(tcp.local_addr().unwrap().port()),
+            client_addr: None,
+        };
+        std::thread::spawn(move || {
+            let (_, addr) = udp.recv_from(&mut [0; 100]).unwrap();
+            udp.send_to(&msg.encode(), addr).unwrap();
+            if let Ok((mut stream, _)) = tcp.accept() {
+                let _ = stream.write_all(sent);
+            }
+        });
+        client.execute_command("status")
+    }
+
+    /// A long reply that is cut, too long, not text or badly announced is an error, never
+    /// a shorter reply.
+    #[test]
+    fn an_incomplete_long_reply_is_an_error() {
+        assert_eq!(
+            ask_stub(|p| format!("{p} 3 result"), b"abc").unwrap(),
+            ("abc".to_string(), false)
+        );
+        assert_eq!(
+            ask_stub(|p| format!("{p} 3 error"), b"abc").unwrap(),
+            ("abc".to_string(), true)
+        );
+        for (length, sent) in [("4", &b"abc"[..]), ("2", b"abc"), ("2", b"\xff\xff")] {
+            let got = ask_stub(|p| format!("{p} {length} result"), sent);
+            assert!(got.is_err(), "{length} {sent:?}: {got:?}");
+        }
+        for offer in ["", "1", "1 2", "x 3 result", "1 x result", "1 3 other"] {
+            let got = ask_stub(|_| offer.to_string(), b"abc");
+            assert!(got.is_err(), "{offer:?}: {got:?}");
+        }
     }
 }

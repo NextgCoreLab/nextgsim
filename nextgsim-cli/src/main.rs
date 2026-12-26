@@ -1,18 +1,14 @@
 //! nextgsim CLI tool
 #![allow(missing_docs)]
 
-mod client;
-mod proc_table;
-mod protocol;
-
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 
-use client::CliClient;
-use proc_table::{discover_node, list_nodes, MAX_NODE_NAME, MIN_NODE_NAME};
+use nextgsim_cli::client::CliClient;
+use nextgsim_cli::proc_table::{discover_node, list_nodes, MAX_NODE_NAME, MIN_NODE_NAME};
 
 #[derive(Parser, Debug)]
 #[command(name = "nr-cli")]

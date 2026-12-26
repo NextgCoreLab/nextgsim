@@ -272,7 +272,14 @@ fn retryable_status(s: StatusCode) -> bool {
 
 /// One producer authority's pooled connection. Each authority has its own
 /// lock, so a connect that hangs on one producer never delays calls to another.
-type ConnSlot = Arc<Mutex<Option<SendRequest<Bytes>>>>;
+type ConnSlot = Arc<Mutex<Option<Pooled>>>;
+
+/// A connection and the local address it was made from.
+#[derive(Clone)]
+struct Pooled {
+    send: SendRequest<Bytes>,
+    local: std::net::IpAddr,
+}
 
 /// The h2c SBI client. One HTTP/2 connection per producer authority is reused
 /// across calls and replaced after a transport error.
@@ -586,6 +593,30 @@ impl SbiClient {
         }
     }
 
+    /// The local address of the connection to the authority of `uri`, which is made if
+    /// there is none and used by the next request to it. Attempts are repeated as for an
+    /// idempotent request.
+    pub async fn local_address(&self, uri: &str) -> SbiResult<std::net::IpAddr> {
+        let target = parse_target(uri)?;
+        let mut backoff = self.config.retry_backoff;
+        let mut left = self.config.retries;
+        loop {
+            let error =
+                match tokio::time::timeout(self.config.timeout, self.connection(&target)).await {
+                    Ok(Ok((conn, _))) => return Ok(conn.local),
+                    Ok(Err(e)) if !transient(&e) => return Err(e),
+                    Ok(Err(e)) => e,
+                    Err(_) => SbiError::Timeout(self.config.timeout),
+                };
+            if left == 0 {
+                return Err(error);
+            }
+            left -= 1;
+            tokio::time::sleep(backoff).await;
+            backoff = backoff.saturating_mul(2);
+        }
+    }
+
     fn slot(&self, authority: &str) -> ConnSlot {
         self.conns
             .lock()
@@ -623,7 +654,7 @@ impl SbiClient {
     }
 
     /// The pooled connection to `target`, or a new one; `true` when pooled.
-    async fn connection(&self, target: &Target) -> SbiResult<(SendRequest<Bytes>, bool)> {
+    async fn connection(&self, target: &Target) -> SbiResult<(Pooled, bool)> {
         let slot = self.slot(&target.pool_key());
         let mut pooled = slot.lock().await;
         if let Some(c) = pooled.as_ref() {
@@ -638,6 +669,13 @@ impl SbiClient {
                 source,
             })?;
         let _ = tcp.set_nodelay(true);
+        let local = tcp
+            .local_addr()
+            .map_err(|source| SbiError::Connect {
+                authority: authority.to_string(),
+                source,
+            })?
+            .ip();
         let send = match tls {
             None => {
                 let (send, conn) = h2::client::handshake(tcp).await?;
@@ -670,8 +708,9 @@ impl SbiClient {
                 send
             }
         };
-        *pooled = Some(send.clone());
-        Ok((send, false))
+        let conn = Pooled { send, local };
+        *pooled = Some(conn.clone());
+        Ok((conn, false))
     }
 
     async fn send_once(
@@ -682,8 +721,8 @@ impl SbiClient {
         content_type: Option<HeaderValue>,
         token: Option<&AccessToken>,
     ) -> SbiResult<SbiResponse> {
-        let (send, pooled) = self.connection(target).await?;
-        let mut send = match send.ready().await {
+        let (conn, pooled) = self.connection(target).await?;
+        let mut send = match conn.send.ready().await {
             Ok(s) => s,
             // A pooled connection the peer has since closed: nothing was sent
             // on it, so one fresh connection is safe even for a POST.
@@ -694,7 +733,7 @@ impl SbiClient {
                 );
                 self.evict(&target.pool_key()).await;
                 let (fresh, _) = self.connection(target).await?;
-                fresh.ready().await?
+                fresh.send.ready().await?
             }
             Err(e) => return Err(e.into()),
         };

@@ -10,6 +10,10 @@ description = "CLI tool for nextgsim"
 [lints]
 workspace = true
 
+[lib]
+name = "nextgsim_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "nr-cli"
 path = "src/main.rs"

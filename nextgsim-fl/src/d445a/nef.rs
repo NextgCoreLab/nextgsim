@@ -301,13 +301,15 @@ impl Nef {
                         .map_err(|e| e.to_string())?;
                 }
                 if o.register {
-                    let hb = nrf::register_af(&o.nrf, &o.nf_instance_id, base.clone()).await?;
+                    let hb =
+                        nrf::register_af(&o.nrf, &o.nf_instance_id, None, base.clone()).await?;
                     // The NRF suspends a profile whose heart-beat lapses and then
                     // refuses the AF's next token request (#556): NF Heart-Beat
                     // (TS 29.510 §5.2.2.3.2) at half the heartBeatTimer it answered.
                     keepalive = Some(KeepAlive(tokio::spawn(nrf::keep_registered(
                         o.nrf.clone(),
                         o.nf_instance_id.clone(),
+                        None,
                         base.clone(),
                         nrf::beat_every(hb),
                     ))));

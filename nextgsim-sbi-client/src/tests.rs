@@ -1467,7 +1467,7 @@ mod https {
             .await;
             steady().with_nrf_tls_from_env(&nrf)
         };
-        let hb = crate::nrf::register_af(&nrf, GNB_ID, base.clone())
+        let hb = crate::nrf::register_af(&nrf, GNB_ID, None, base.clone())
             .await
             .unwrap();
         assert_eq!(hb, 30);
@@ -1586,5 +1586,118 @@ mod raw_bearer {
             assert!(get(&c, &uri, RAW).await.is_err());
         }
         assert_eq!(stub.count(TOKEN_PATH), 1);
+    }
+}
+
+// ---- the address of the AF profile (nextgsim#909) -----------------------------
+
+mod nf_address {
+    use super::*;
+    use crate::nrf::{add_address, register_af, try_register_af, NfAddress};
+
+    #[test]
+    fn an_address_is_an_ip_literal_or_an_fqdn() {
+        let ok = |s: &str| s.parse::<NfAddress>().unwrap();
+        assert_eq!(ok("192.0.2.1"), NfAddress::Ip([192, 0, 2, 1].into()));
+        assert_eq!(
+            ok("::1"),
+            NfAddress::Ip(std::net::Ipv6Addr::LOCALHOST.into())
+        );
+        let label = "a".repeat(63);
+        // 253 characters, the most there may be.
+        let name_of = |last: usize| format!("{label}.{label}.{label}.{}.org", "b".repeat(last));
+        let longest = name_of(57);
+        assert_eq!(longest.len(), 253);
+        for name in ["a.de", "gnb-1.ran.example.org", "a.org.", &longest] {
+            assert_eq!(ok(name), NfAddress::Fqdn(name.into()));
+        }
+        for bad in [
+            "",
+            "gnb",
+            "a.b",
+            ".org",
+            "a..org",
+            "-a.org",
+            "a-.org",
+            "a_b.org",
+            "a b.org",
+            "192.0.2.256",
+            "http://a.org",
+            "a.org:80",
+            &format!("a{label}.org"),
+            &name_of(58),
+        ] {
+            assert!(bad.parse::<NfAddress>().is_err(), "{bad:?}");
+        }
+    }
+
+    /// The local address needs one connection, which the PUT then uses.
+    #[tokio::test]
+    async fn the_local_address_is_that_of_the_connection_the_put_uses() {
+        let stub = Stub::start(|_| Reply::new(201, "{}")).await;
+        register_af(&stub.url(""), "x", None, fast()).await.unwrap();
+        stub.closed_at_least(1).await;
+        let seen = stub.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
+        assert_eq!(body["ipv4Addresses"], serde_json::json!(["127.0.0.1"]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stub.closed.0.load(Ordering::SeqCst), 1, "one connection");
+    }
+
+    /// Over IPv6 the profile has `ipv6Addresses`.
+    #[tokio::test]
+    async fn an_ipv6_connection_gives_an_ipv6_address() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return; // a host without IPv6
+        };
+        let nrf = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(sock).await.unwrap();
+            while conn.accept().await.is_some() {}
+        });
+        let mut profile = serde_json::json!({});
+        add_address(&SbiClient::new(fast()), &nrf, None, &mut profile)
+            .await
+            .unwrap();
+        assert_eq!(profile, serde_json::json!({"ipv6Addresses": ["::1"]}));
+    }
+
+    /// An NRF that comes up after the first attempt is still registered at, and one that
+    /// never does is a connection error.
+    #[tokio::test]
+    async fn an_nrf_that_is_not_there_yet_is_tried_again() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let nrf = format!("http://{addr}");
+        let none = SbiClientConfig {
+            retries: 0,
+            ..fast()
+        };
+        assert!(matches!(
+            try_register_af(&nrf, "x", None, none).await,
+            Err(SbiError::Connect { .. })
+        ));
+        let late = SbiClientConfig {
+            retries: 50,
+            retry_backoff: Duration::from_millis(1),
+            ..fast()
+        };
+        let client = SbiClient::new(late);
+        let started = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let listener = TcpListener::bind(addr).await.unwrap();
+            let (sock, _) = listener.accept().await.unwrap();
+            let _conn = h2::server::handshake(sock).await.unwrap();
+        };
+        let both = async { tokio::join!(client.local_address(&nrf), started) };
+        let (local, ()) = tokio::time::timeout(Duration::from_secs(20), both)
+            .await
+            .expect("the client connects once the NRF is there");
+        assert_eq!(local.unwrap(), addr.ip());
     }
 }

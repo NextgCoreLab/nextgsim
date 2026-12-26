@@ -9,6 +9,8 @@
 //!
 //! Registration is tokenless, as nextgcore's NRF management API is.
 
+use std::net::IpAddr;
+use std::str::FromStr;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -84,25 +86,98 @@ pub fn producer_in(result: &Value, service: &str) -> Option<String> {
     None
 }
 
-/// NFRegister `id` as `nfType: AF` (PUT, §5.2.2.2). Returns the heartBeatTimer
+/// Where an NF is reached: the addressing parameter of its NFProfile (TS 29.510
+/// §6.1.6.2.2). NOTE 1 there: "At least one of the addressing parameters (fqdn,
+/// ipv4address or ipv6adress) shall be included in the NF Profile."
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NfAddress {
+    /// An IPv4 or IPv6 address.
+    Ip(IpAddr),
+    /// A name of at least two labels (TS 29.571 `Fqdn`).
+    Fqdn(String),
+}
+
+impl FromStr for NfAddress {
+    type Err = String;
+
+    /// An IP literal, else a TS 29.571 §5.2.2 `Fqdn`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        if let Ok(ip) = s.parse() {
+            return Ok(Self::Ip(ip));
+        }
+        let name = s.strip_suffix('.').unwrap_or(s);
+        let label = |l: &str| {
+            (1..=63).contains(&l.len())
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        };
+        let top = name.rsplit('.').next().unwrap_or_default();
+        if (4..=253).contains(&s.len())
+            && name.contains('.')
+            && name.split('.').all(label)
+            && top.len() >= 2
+            && top.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            Ok(Self::Fqdn(s.to_string()))
+        } else {
+            Err(format!("{s:?} is neither an IP address nor an FQDN"))
+        }
+    }
+}
+
+/// Puts the addressing parameter of the NF into `profile`: `address`, else the local
+/// address of `client`'s connection to the NRF.
+pub async fn add_address(
+    client: &SbiClient,
+    nrf: &str,
+    address: Option<&NfAddress>,
+    profile: &mut Value,
+) -> SbiResult<()> {
+    let address = match address {
+        Some(a) => a.clone(),
+        None => NfAddress::Ip(client.local_address(nrf).await?),
+    };
+    match address {
+        NfAddress::Ip(IpAddr::V4(ip)) => profile["ipv4Addresses"] = serde_json::json!([ip]),
+        NfAddress::Ip(IpAddr::V6(ip)) => profile["ipv6Addresses"] = serde_json::json!([ip]),
+        NfAddress::Fqdn(name) => profile["fqdn"] = name.into(),
+    }
+    Ok(())
+}
+
+/// NFRegister `id` as `nfType: AF` (PUT, §5.2.2.2) at `address`, or without one at the
+/// local address of the connection to the NRF. Returns the heartBeatTimer
 /// the NRF answered (it may change the requested one), or the requested one
 /// if it answered none.
-pub async fn register_af(nrf: &str, id: &str, base: SbiClientConfig) -> Result<u64, String> {
-    try_register_af(nrf, id, base).await.map_err(|e| match e {
+pub async fn register_af(
+    nrf: &str,
+    id: &str,
+    address: Option<&NfAddress>,
+    base: SbiClientConfig,
+) -> Result<u64, String> {
+    let registered = try_register_af(nrf, id, address, base).await;
+    registered.map_err(|e| match e {
         SbiError::Status { status } => format!("NRF register: status {status}"),
         e => format!("NRF register: {e}"),
     })
 }
 
 /// [`register_af`] with the error itself, for a caller that does not log its text.
-pub async fn try_register_af(nrf: &str, id: &str, base: SbiClientConfig) -> SbiResult<u64> {
+pub async fn try_register_af(
+    nrf: &str,
+    id: &str,
+    address: Option<&NfAddress>,
+    base: SbiClientConfig,
+) -> SbiResult<u64> {
     let plain = SbiClient::new(base);
-    let profile = serde_json::json!({
+    let mut profile = serde_json::json!({
         "nfInstanceId": id,
         "nfType": "AF",
         "nfStatus": "REGISTERED",
         "heartBeatTimer": HEARTBEAT_SECS,
     });
+    add_address(&plain, nrf, address, &mut profile).await?;
     let r = plain
         .put_json(&instance_uri(nrf, id), &profile, None)
         .await?;
@@ -151,9 +226,15 @@ pub async fn heartbeat(nrf: &str, id: &str, base: SbiClientConfig) -> Result<Bea
 
 /// Keep `id` registered for the life of the task: every `every` (then at
 /// [`beat_every`] of the heartBeatTimer the NRF last answered), one
-/// heart-beat; a profile the NRF no longer holds is registered again. A failed
-/// round is logged and retried at the same interval.
-pub async fn keep_registered(nrf: String, id: String, base: SbiClientConfig, mut every: Duration) {
+/// heart-beat; a profile the NRF no longer holds is registered again, at `address` as
+/// in [`register_af`]. A failed round is logged and retried at the same interval.
+pub async fn keep_registered(
+    nrf: String,
+    id: String,
+    address: Option<NfAddress>,
+    base: SbiClientConfig,
+    mut every: Duration,
+) {
     loop {
         tokio::time::sleep(every).await;
         match heartbeat(&nrf, &id, base.clone()).await {
@@ -161,7 +242,7 @@ pub async fn keep_registered(nrf: String, id: String, base: SbiClientConfig, mut
             Ok(Beat::Alive(None)) => {}
             Ok(Beat::NotRegistered) => {
                 tracing::info!("NRF no longer holds {id}: registering it again");
-                match register_af(&nrf, &id, base.clone()).await {
+                match register_af(&nrf, &id, address.as_ref(), base.clone()).await {
                     Ok(hb) => every = beat_every(hb),
                     Err(e) => tracing::warn!("NRF re-registration of {id}: {e}"),
                 }

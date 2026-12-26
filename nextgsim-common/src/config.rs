@@ -971,6 +971,10 @@ pub struct Sen2Config {
     /// The AF instance id the gNB registers at the NRF.
     #[serde(default = "default_sen2_nf_instance_id")]
     pub nf_instance_id: String,
+    /// The address in the AF's profile at the NRF (TS 29.510 §6.1.6.2.2 NOTE 1): an IPv4
+    /// or IPv6 address, or an FQDN. Unset: the local address of the connection to the NRF.
+    #[serde(default)]
+    pub nf_address: Option<String>,
     /// This SenE's id on SEN2. It names the gNB, never a UE.
     pub sene_id: String,
     /// Where the sensor stands, local ENU metres `[x, y, z]`.

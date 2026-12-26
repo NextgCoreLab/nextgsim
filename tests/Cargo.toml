@@ -45,6 +45,7 @@ demo-d441d-predictive-ho = ["nextgsim-gnb/demo-d441d-predictive-ho"]
 
 [dependencies]
 # Internal crates
+nextgsim-cli = { path = "../nextgsim-cli" }
 nextgsim-common = { path = "../nextgsim-common" }
 nextgsim-crypto = { path = "../nextgsim-crypto" }
 nextgsim-nas = { path = "../nextgsim-nas" }
