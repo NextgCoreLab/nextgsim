@@ -141,6 +141,7 @@ use nextgsim_ngap::procedures::location_reporting::{
     encode_location_reporting_failure_indication, AreaPresence, LocationReportParams,
     LocationReportingRequest,
 };
+use nextgsim_ngap::procedures::mobility_restriction::MobilityRestrictions;
 use nextgsim_ngap::procedures::nas_non_delivery_indication::{
     encode_nas_non_delivery_indication, NasNonDeliveryIndicationParams,
 };
@@ -450,6 +451,31 @@ fn cell_location(config: &nextgsim_common::config::GnbConfig) -> UserLocationInf
         time_stamp: None,
         nid: snpn_nid(config),
     }
+}
+
+/// The octets of a Tracking Area Code.
+fn tac_octets(tac: u32) -> [u8; 3] {
+    let [_, tac @ ..] = tac.to_be_bytes();
+    tac
+}
+
+/// Why this cell does not support the serving network that `list` states, with the cause.
+fn serving_network_refusal(
+    config: &nextgsim_common::config::GnbConfig,
+    list: &MobilityRestrictions,
+) -> Option<(&'static str, RadioNetworkCause)> {
+    if list.serving_plmn != config.plmn.encode() {
+        return Some((
+            "its serving PLMN is not the one of this cell",
+            RadioNetworkCause::HoTargetNotAllowed,
+        ));
+    }
+    (list.serving_nid.is_some() && list.serving_nid != snpn_nid(config)).then_some((
+        "its serving SNPN is not the one of this cell",
+        RadioNetworkCause::Other(
+            nextgsim_ngap::codec::generated::CauseRadioNetwork::NPN_ACCESS_DENIED,
+        ),
+    ))
 }
 
 /// The C-RNTI a handover-in admission allocates for UE `ue_id`: the UE id reduced
@@ -1533,6 +1559,10 @@ impl NgapTask {
 
         self.use_ue_ambr(ue_id, dl_nas.ue_aggregate_max_bit_rate.clone())
             .await;
+        // §8.6.2.2: a list replaces the stored one, no list leaves it.
+        if let Some(list) = &dl_nas.mobility_restrictions {
+            self.use_mobility_restrictions(ue_id, Some(list.clone()));
+        }
 
         // Republish the (possibly now complete) NGAP ID pair to the CLI registry
         // (issue #199). This is the FIRST message that can carry an AMF UE NGAP ID
@@ -1842,6 +1872,8 @@ impl NgapTask {
 
         self.use_ue_ambr(ue_id, ics_req.ue_aggregate_max_bit_rate.clone())
             .await;
+        // §8.3.1.2: without a list no restriction applies.
+        self.use_mobility_restrictions(ue_id, ics_req.mobility_restrictions.clone());
 
         // Publish the complete NGAP ID pair to the CLI registry (issue #199). This
         // is the point nextgcore #403 depends on: a UE that has reached Initial
@@ -2701,6 +2733,7 @@ impl NgapTask {
                 error!("PDU session {psi} on UE {ue_id}: DRBs not released in RLS: {e}");
             }
         }
+        self.tell_forbidden_neighbours(ue_id);
         session
     }
 
@@ -2949,6 +2982,7 @@ impl NgapTask {
                 drb_specs: Vec::new(),
             });
         }
+        self.tell_forbidden_neighbours(ue_id);
 
         // Send GTP SessionCreate to GTP task
         let resource = PduSessionResource {
@@ -3326,6 +3360,7 @@ impl NgapTask {
                         qfi: flow.qfi,
                         five_qi: p.five_qi,
                         gbr: p.gbr,
+                        arp_priority_level: Some(p.arp_priority_level),
                     },
                     None => existing
                         .qos_flows
@@ -3396,6 +3431,7 @@ impl NgapTask {
                     drb_specs: existing.drb_specs.clone(),
                 });
             }
+            self.tell_forbidden_neighbours(ue_id);
 
             // Send SessionModify to GTP task
             let resource = PduSessionResource {
@@ -6332,6 +6368,29 @@ impl NgapTask {
             return;
         };
 
+        // §8.4.2.4: the cell must support the serving network of the UE. Without a list it
+        // is the PLMN of this cell, which has only one.
+        if let Some((why, cause)) = ho_req
+            .mobility_restrictions
+            .as_ref()
+            .and_then(|list| serving_network_refusal(&self.task_base.config, list))
+        {
+            warn!(
+                "Handover Request for amf_ue_ngap_id={}: {why}; HANDOVER FAILURE \
+                 (TS 38.413 §8.4.2.4)",
+                ho_req.amf_ue_ngap_id
+            );
+            self.send_handover_failure(
+                client_id,
+                stream,
+                ho_req.amf_ue_ngap_id,
+                NgSetupFailureCause::RadioNetwork(cause),
+                None,
+            )
+            .await;
+            return;
+        }
+
         // TS 38.300 §15.5.1.3: the target cell performs admission control for
         // load-balancing handovers. With the D446A demo active the Agent task
         // arbitrates the request against its own intents before anything is
@@ -6389,6 +6448,7 @@ impl NgapTask {
         // TS 38.413 §8.4.2.2: the target stores the UE-AMBR and uses it (#891).
         self.use_ue_ambr(ue_id, ho_req.ue_aggregate_max_bit_rate.clone())
             .await;
+        self.use_mobility_restrictions(ue_id, ho_req.mobility_restrictions.clone());
 
         // TS 33.501 §6.9.2.3.1: derive this target's KgNB* BEFORE admitting any
         // session, because the admitted DRBs are keyed from it. Doing it after would
@@ -6625,6 +6685,7 @@ impl NgapTask {
                 drb_specs: Vec::new(),
             });
         }
+        self.tell_forbidden_neighbours(ue_id);
 
         let resource = PduSessionResource {
             psi: psi as i32,
@@ -7293,11 +7354,22 @@ impl NgapTask {
 
         let config = &self.task_base.config;
         let plmn_bytes = config.plmn.encode();
-        let target_tac_bytes = [
-            ((request.target_tac >> 16) & 0xFF) as u8,
-            ((request.target_tac >> 8) & 0xFF) as u8,
-            (request.target_tac & 0xFF) as u8,
-        ];
+        let target_plmn_bytes = request.target_plmn.unwrap_or(config.plmn).encode();
+        let target_tac_bytes = tac_octets(request.target_tac);
+        // TS 23.501 §5.3.4.1: the node chooses the target cell with regard to the
+        // restrictions. Checked here for every trigger; RRC leaves the forbidden
+        // neighbours out of its choice before.
+        if let Some(why) = ctx.handover_refusal(
+            target_plmn_bytes,
+            target_tac_bytes,
+            config.emergency_arp_priority_level,
+        ) {
+            warn!(
+                "UE[{ue_id}] is not handed over to cell {:#x}: {why} (Mobility Restriction List)",
+                request.target_cell_identity
+            );
+            return false;
+        }
 
         // A real source-to-target transparent container (TS 38.413 §9.3.1.20): the UE's
         // own capabilities in an RRC `HandoverPreparationInformation`, the cell the
@@ -7317,7 +7389,7 @@ impl NgapTask {
             match encode_source_to_target_container(&SourceToTargetContainerParams {
                 rrc_container,
                 target_cell: HandoverNrCgiValue {
-                    plmn_identity: plmn_bytes,
+                    plmn_identity: target_plmn_bytes,
                     nr_cell_identity: request.target_cell_identity,
                 },
                 source_cell: HandoverNrCgiValue {
@@ -7385,7 +7457,7 @@ impl NgapTask {
                 stream,
                 amf_ue_ngap_id,
                 ran_ue_ngap_id,
-                &plmn_bytes,
+                &target_plmn_bytes,
                 request.target_gnb_id,
                 &target_tac_bytes,
                 &source_container,
@@ -8149,6 +8221,41 @@ impl NgapTask {
         }
     }
 
+    /// Stores the Mobility Restriction List of a UE (#1022).
+    fn use_mobility_restrictions(&mut self, ue_id: i32, list: Option<MobilityRestrictions>) {
+        if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
+            ctx.mobility_restrictions = list;
+            self.tell_forbidden_neighbours(ue_id);
+        }
+    }
+
+    /// Tells RRC which configured neighbours it must leave out when it chooses a target
+    /// for `ue_id`, if they have changed: with the list, or with the QoS flows.
+    fn tell_forbidden_neighbours(&mut self, ue_id: i32) {
+        let config = &self.task_base.config;
+        let Some(ctx) = self.ue_contexts.get_mut(&ue_id) else {
+            return;
+        };
+        let cells: Vec<u64> = config
+            .handover_neighbours
+            .iter()
+            .filter(|n| {
+                ctx.handover_refusal(
+                    n.plmn.unwrap_or(config.plmn).encode(),
+                    tac_octets(n.tac),
+                    config.emergency_arp_priority_level,
+                )
+                .is_some()
+            })
+            .map(|n| n.nci)
+            .collect();
+        if cells != ctx.forbidden_neighbours {
+            ctx.forbidden_neighbours.clone_from(&cells);
+            self.to_rrc
+                .send(RrcMessage::ForbiddenNeighbours { ue_id, cells });
+        }
+    }
+
     /// Sends GTP UE context update
     async fn send_gtp_ue_context_update(&self, ue_id: i32, amf_ue_ngap_id: Option<i64>) {
         let update = GtpUeContextUpdate {
@@ -8904,6 +9011,7 @@ fn admitted_flow(flow: &nextgsim_ngap::procedures::transfer::QosFlowSetupInfo) -
         qfi: flow.qfi,
         five_qi: flow.five_qi,
         gbr: flow.gbr,
+        arp_priority_level: Some(flow.arp_priority_level),
     }
 }
 
@@ -11012,6 +11120,7 @@ pub(crate) mod tests {
             ue_id: 10,
             target_gnb_id: 2,
             target_tac: 1,
+            target_plmn: None,
             target_cell_identity: 0x20,
             ue_nr_capability: None,
             time_in_source_cell_s: 1,
@@ -11258,6 +11367,7 @@ pub(crate) mod tests {
         let (mut task, mut sctp_rx, ran) = seed_task_with_ue().await;
         let nas_pdu = vec![0x7e, 0x00, 0x55];
         let dl_nas = DownlinkNasTransportData {
+            mobility_restrictions: None,
             ue_aggregate_max_bit_rate: None,
             amf_ue_ngap_id: 555,
             ran_ue_ngap_id: ran as u32, // matches the seeded UE
@@ -11827,8 +11937,18 @@ pub(crate) mod tests {
     }
 
     fn handover_request(psis: &[u8], security: Option<HandoverSecurityContext>) -> NGAP_PDU {
+        nextgsim_ngap::procedures::handover::build_handover_request(&handover_request_params(
+            psis, security,
+        ))
+        .expect("build the handover request")
+    }
+
+    pub(super) fn handover_request_params(
+        psis: &[u8],
+        security: Option<HandoverSecurityContext>,
+    ) -> nextgsim_ngap::procedures::handover::HandoverRequestParams {
         use nextgsim_ngap::procedures::handover::{
-            build_handover_request, HandoverRequestParams, HandoverRequestSetupItem,
+            HandoverRequestParams, HandoverRequestSetupItem,
         };
         use nextgsim_ngap::procedures::pdu_session_resource::SnssaiValue;
         use nextgsim_ngap::procedures::transfer::{
@@ -11862,7 +11982,8 @@ pub(crate) mod tests {
                 .expect("encode the inner transfer"),
             })
             .collect();
-        build_handover_request(&HandoverRequestParams {
+        HandoverRequestParams {
+            mobility_restrictions: None,
             ue_aggregate_max_bit_rate: None,
             amf_ue_ngap_id: 7777,
             handover_type: HandoverTypeValue::Intra5gs,
@@ -11879,8 +12000,7 @@ pub(crate) mod tests {
                     eutra_integrity_algorithms: Some(0),
                 },
             ),
-        })
-        .expect("build the handover request")
+        }
     }
 
     /// #483: with D446A arbitrating, a refused load-balancing HANDOVER REQUEST is
@@ -12477,6 +12597,7 @@ pub(crate) mod tests {
             ue_id,
             target_gnb_id: 0x2,
             target_tac: 1,
+            target_plmn: None,
             target_cell_identity: 0x20,
             ue_nr_capability: None,
             time_in_source_cell_s: 1,
@@ -12669,6 +12790,7 @@ pub(crate) mod tests {
             ue_id: 3,
             target_gnb_id: 0x2,
             target_tac: 1,
+            target_plmn: None,
             target_cell_identity: 0x20,
             ue_nr_capability: None,
             time_in_source_cell_s: 1,
@@ -13031,6 +13153,7 @@ pub(crate) mod tests {
                 ue_id: 3,
                 target_gnb_id: 0x99,
                 target_tac: 7,
+                target_plmn: None,
                 target_cell_identity: 0x0001_2345_6789,
                 ue_nr_capability: Some(capability.clone()),
                 time_in_source_cell_s: 42,
@@ -13084,6 +13207,7 @@ pub(crate) mod tests {
                 ue_id: 3,
                 target_gnb_id: 0x99,
                 target_tac: 7,
+                target_plmn: None,
                 target_cell_identity: 0x0001_2345_6789,
                 ue_nr_capability: None,
                 time_in_source_cell_s: 0,
@@ -13136,6 +13260,7 @@ pub(crate) mod tests {
                     ue_id: 4,
                     target_gnb_id: 1,
                     target_tac: 1,
+                    target_plmn: None,
                     target_cell_identity: 1,
                     ue_nr_capability: None,
                     time_in_source_cell_s: 0,
@@ -13211,6 +13336,7 @@ pub(crate) mod tests {
                     ue_id: 5,
                     target_gnb_id: 1,
                     target_tac: 1,
+                    target_plmn: None,
                     target_cell_identity: 1,
                     ue_nr_capability: None,
                     time_in_source_cell_s: 0,
@@ -13225,6 +13351,7 @@ pub(crate) mod tests {
                     ue_id: 999,
                     target_gnb_id: 1,
                     target_tac: 1,
+                    target_plmn: None,
                     target_cell_identity: 1,
                     ue_nr_capability: None,
                     time_in_source_cell_s: 0,
@@ -15609,6 +15736,7 @@ pub(crate) mod tests {
                         ue_id: Self::UE,
                         target_gnb_id: 2,
                         target_tac: 1,
+                        target_plmn: None,
                         target_cell_identity: 0x20,
                         ue_nr_capability: Some(vec![0xCA]),
                         time_in_source_cell_s: 1,
@@ -19201,6 +19329,7 @@ pub(crate) mod tests {
         id: Option<Vec<u8>>,
     ) -> InitialContextSetupRequestData {
         InitialContextSetupRequestData {
+            mobility_restrictions: None,
             amf_ue_ngap_id: 7777,
             ran_ue_ngap_id,
             old_amf: None,

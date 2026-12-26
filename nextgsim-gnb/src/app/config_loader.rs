@@ -79,6 +79,9 @@ pub enum ConfigValidationError {
     /// Unusable `emergency_area_ids`
     #[error("Invalid emergency area: {0}")]
     InvalidEmergencyArea(String),
+    /// Unusable `emergency_arp_priority_level`
+    #[error("Invalid emergency ARP: {0}")]
+    InvalidEmergencyArp(String),
     /// Unusable `uac_barring`
     #[error("Invalid uac_barring: {0}")]
     InvalidUacBarring(String),
@@ -325,6 +328,9 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
     config
         .validate_emergency_area_ids()
         .map_err(ConfigValidationError::InvalidEmergencyArea)?;
+    config
+        .validate_emergency_arp()
+        .map_err(ConfigValidationError::InvalidEmergencyArp)?;
     crate::rrc::system_info::check_uac_barring(config)
         .map_err(ConfigValidationError::InvalidUacBarring)?;
 
@@ -861,6 +867,16 @@ upf_port: 2152
         // Minimum valid TAC
         config.tac = 1;
         assert!(validate_gnb_config(&config).is_ok());
+    }
+
+    /// #1022: an ARP priority level is 1 to 15; another one is refused at start.
+    #[test]
+    fn a_wrong_emergency_arp_is_refused() {
+        for (level, ok) in [(15, true), (16, false)] {
+            let mut config = valid_config();
+            config.emergency_arp_priority_level = Some(level);
+            assert_eq!(validate_gnb_config(&config).is_ok(), ok, "{level}");
+        }
     }
 
     /// #942: a NID is 11 hexadecimal digits; another one is refused at start.

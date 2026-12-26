@@ -120,6 +120,9 @@ pub struct InitialContextSetupRequestData {
     pub ue_radio_capability_id: Option<Vec<u8>>,
     /// Location Reporting Request Type (optional, TS 38.413 §9.3.1.65)
     pub location_reporting: Option<LocationReportingRequest>,
+    /// Mobility Restriction List (optional, TS 38.413 §9.3.1.85)
+    pub mobility_restrictions:
+        Option<crate::procedures::mobility_restriction::MobilityRestrictions>,
 }
 
 /// Parameters for building an Initial Context Setup Response
@@ -220,6 +223,7 @@ pub fn parse_initial_context_setup_request(
     let mut ue_radio_capability: Option<Vec<u8>> = None;
     let mut ue_radio_capability_id: Option<Vec<u8>> = None;
     let mut location_reporting: Option<LocationReportingRequest> = None;
+    let mut mobility_restrictions = None;
 
     for ie in &request.protocol_i_es.0 {
         match &ie.value {
@@ -258,6 +262,11 @@ pub fn parse_initial_context_setup_request(
                 // amfg-01: PDU sessions carried in the ICS Request
                 // (TS 38.413 §9.2.2.1 PDUSessionResourceSetupListCxtReq).
                 pdu_session_setup_list = parse_setup_list_cxt_req(list);
+            }
+            InitialContextSetupRequestProtocolIEs_EntryValue::Id_MobilityRestrictionList(list) => {
+                mobility_restrictions = Some(
+                    crate::procedures::mobility_restriction::parse_mobility_restriction_list(list),
+                );
             }
             InitialContextSetupRequestProtocolIEs_EntryValue::Id_UERadioCapability(cap) => {
                 ue_radio_capability = Some(cap.0.clone());
@@ -301,6 +310,7 @@ pub fn parse_initial_context_setup_request(
         ue_radio_capability,
         ue_radio_capability_id,
         location_reporting,
+        mobility_restrictions,
     })
 }
 

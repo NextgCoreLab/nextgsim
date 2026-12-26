@@ -363,6 +363,7 @@ fn neighbour(nci: u64) -> HandoverNeighbourConfig {
     HandoverNeighbourConfig {
         nci,
         tac: 1,
+        plmn: None,
         gnb_id_length: None,
         position: None,
     }

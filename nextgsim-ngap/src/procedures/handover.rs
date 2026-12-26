@@ -696,6 +696,9 @@ pub struct HandoverRequestData {
         Option<crate::procedures::initial_context_setup::UeAggregateMaxBitRate>,
     /// Location Reporting Request Type (optional, TS 38.413 §9.3.1.65)
     pub location_reporting: Option<LocationReportingRequest>,
+    /// Mobility Restriction List (optional, TS 38.413 §9.3.1.85)
+    pub mobility_restrictions:
+        Option<crate::procedures::mobility_restriction::MobilityRestrictions>,
 }
 
 /// Parse a Handover Request from an NGAP PDU
@@ -731,6 +734,7 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
     let mut ue_security_capabilities = None;
     let mut ue_aggregate_max_bit_rate = None;
     let mut location_reporting = None;
+    let mut mobility_restrictions = None;
     for ie in &request.protocol_i_es.0 {
         match &ie.value {
             HandoverRequestProtocolIEs_EntryValue::Id_AMF_UE_NGAP_ID(id) => {
@@ -752,6 +756,11 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
             }
             HandoverRequestProtocolIEs_EntryValue::Id_SecurityContext(ctx) => {
                 security_context = parse_handover_security_context(ctx);
+            }
+            HandoverRequestProtocolIEs_EntryValue::Id_MobilityRestrictionList(list) => {
+                mobility_restrictions = Some(
+                    crate::procedures::mobility_restriction::parse_mobility_restriction_list(list),
+                );
             }
             HandoverRequestProtocolIEs_EntryValue::Id_UERadioCapabilityID(id) => {
                 ue_radio_capability_id = Some(id.0.clone());
@@ -788,6 +797,7 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
         ue_security_capabilities,
         ue_aggregate_max_bit_rate,
         location_reporting,
+        mobility_restrictions,
     })
 }
 
@@ -985,6 +995,9 @@ pub struct HandoverRequestParams {
     /// UE Aggregate Maximum Bit Rate. Mandatory on the wire; `None` leaves it out.
     pub ue_aggregate_max_bit_rate:
         Option<crate::procedures::initial_context_setup::UeAggregateMaxBitRate>,
+    /// Mobility Restriction List (optional)
+    pub mobility_restrictions:
+        Option<crate::procedures::mobility_restriction::MobilityRestrictions>,
 }
 
 /// Build a Handover Request (AMF → target gNB, TS 38.413 §8.4.2.1).
@@ -1052,6 +1065,16 @@ pub fn build_handover_request(params: &HandoverRequestParams) -> Result<NGAP_PDU
             criticality: Criticality(Criticality::REJECT),
             value: HandoverRequestProtocolIEs_EntryValue::Id_UESecurityCapabilities(
                 crate::procedures::initial_context_setup::build_ue_security_capabilities(caps),
+            ),
+        });
+    }
+
+    if let Some(list) = &params.mobility_restrictions {
+        protocol_ies.push(HandoverRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_MOBILITY_RESTRICTION_LIST),
+            criticality: Criticality(Criticality::IGNORE),
+            value: HandoverRequestProtocolIEs_EntryValue::Id_MobilityRestrictionList(
+                crate::procedures::mobility_restriction::build_mobility_restriction_list(list),
             ),
         });
     }
@@ -2416,6 +2439,7 @@ mod tests {
             .expect("encode the inner setup transfer")
         };
         HandoverRequestParams {
+            mobility_restrictions: None,
             ue_aggregate_max_bit_rate: None,
             amf_ue_ngap_id: 4242,
             handover_type: HandoverTypeValue::Intra5gs,

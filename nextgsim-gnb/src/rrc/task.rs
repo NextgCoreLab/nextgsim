@@ -11,6 +11,7 @@ use crate::tasks::{
     RegisteredAmf, RlsMessage, RrcMessage, SheMessage, Task, TaskMessage, UeReleaseRequestCause,
     CAUSE_NOT_AVAILABLE,
 };
+use nextgsim_common::config::HandoverNeighbourConfig;
 use nextgsim_common::frame_clock;
 use nextgsim_common::OctetString;
 use nextgsim_common::Plmn;
@@ -259,6 +260,9 @@ pub struct RrcTask {
     /// held against an A3 handback and until when (nextgsim#483). Empty unless an
     /// arbitrating demo admitted one.
     handback_holds: std::collections::HashMap<i32, (i32, std::time::Instant)>,
+    /// The configured neighbours a UE may not be handed over to (#1022), by NR Cell
+    /// Identity.
+    forbidden_neighbours: std::collections::HashMap<i32, Vec<u64>>,
     /// The connected-UE set last reported to the Agent task
     /// (`AgentMessage::ConnectedUes`, nextgsim#483). `None` until the first
     /// report; never set unless the D446A demo is active.
@@ -410,6 +414,7 @@ impl RrcTask {
         let task_base_config = task_base.config.clone();
         Self {
             handback_holds: std::collections::HashMap::new(),
+            forbidden_neighbours: std::collections::HashMap::new(),
             reported_connected_ues: None,
             #[cfg(feature = "demo-d441d-predictive-ho")]
             d441d_demo: nextgsim_demo::installed(),
@@ -493,7 +498,14 @@ impl RrcTask {
         if !self.task_base.config.conditional_handover {
             return;
         }
-        let neighbours = &self.task_base.config.reselection.intra_freq_neighbours;
+        let neighbours: Vec<_> = self
+            .task_base
+            .config
+            .reselection
+            .intra_freq_neighbours
+            .iter()
+            .filter(|n| !self.is_forbidden_neighbour(ue_id, u32::from(n.phys_cell_id)))
+            .collect();
         // Not the binding guard -- `encode_cho_config` refuses an empty candidate list
         // and is what actually stops the send (pinned by
         // `the_cho_encoder_refuses_an_empty_candidate_list`). This early return exists
@@ -503,8 +515,8 @@ impl RrcTask {
         // branch.
         if neighbours.is_empty() {
             debug!(
-                "Conditional handover is armed but no intra-frequency neighbour is \
-                 configured, so UE[{}] gets no candidates",
+                "Conditional handover is armed but no intra-frequency neighbour that UE[{}] \
+                 may go to is configured, so it gets no candidates",
                 ue_id
             );
             return;
@@ -3921,6 +3933,7 @@ impl RrcTask {
         self.cancel_radio_link_guard(ue_id, "the connection has ended");
         self.ran_paging.take(ue_id);
         self.handback_holds.remove(&ue_id);
+        self.forbidden_neighbours.remove(&ue_id);
         self.pending_reestablishment_binds
             .retain(|rls, (context, _)| *context != ue_id && *rls != ue_id);
     }
@@ -4835,6 +4848,28 @@ impl RrcTask {
         true
     }
 
+    /// Handles `RrcMessage::ForbiddenNeighbours`.
+    fn handle_forbidden_neighbours(&mut self, ue_id: i32, cells: Vec<u64>) {
+        self.forbidden_neighbours.insert(ue_id, cells);
+    }
+
+    /// Whether `pci` is a neighbour that the Mobility Restriction List of the UE forbids.
+    /// A PCI without a configured neighbour is not: nothing tells its tracking area.
+    fn is_forbidden_neighbour(&self, ue_id: i32, pci: u32) -> bool {
+        let config = &self.task_base.config;
+        let forbidden = self.forbidden_neighbours.get(&ue_id).is_some_and(|cells| {
+            config
+                .handover_neighbours
+                .iter()
+                .find(|n| u32::from(n.phys_cell_id()) == pci)
+                .is_some_and(|n| cells.contains(&n.nci))
+        }) && config.scell_phys_cell_id.map(u32::from) != Some(pci);
+        if forbidden {
+            info!("UE[{ue_id}] may not go to PCI {pci} (Mobility Restriction List)");
+        }
+        forbidden
+    }
+
     /// Act on a UE's `MeasurementReport` (TS 38.331 §5.5.5, issue #162).
     ///
     /// This is the production caller `parse_measurement_report` and
@@ -4850,7 +4885,7 @@ impl RrcTask {
     /// the UE, which is the same path the NWDAF recommendation takes. A second decision
     /// site would let the two disagree about what "better" means.
     async fn handle_measurement_report(&mut self, ue_id: i32, data: &MeasurementReportData) {
-        let (_meas_id, report) = measurement_report_from(data);
+        let (_meas_id, mut report) = measurement_report_from(data);
         info!(
             "MeasurementReport from UE[{}]: meas_id={}, serving={} dBm, {} neighbour(s)",
             ue_id,
@@ -4868,6 +4903,10 @@ impl RrcTask {
         // Tee of demo d447f-nkef-knowledge (nextgsim#491): a no-op otherwise.
         #[cfg(feature = "nextgsim-nkef")]
         crate::nkef::live::offer_a3_report(&self.task_base, ue_id, &report);
+        // The best of the neighbours the UE may go to, not the best of all (#1022)
+        report
+            .neighbors
+            .retain(|n| !self.is_forbidden_neighbour(ue_id, n.pci));
 
         match self
             .handover_manager
@@ -4951,7 +4990,7 @@ impl RrcTask {
              cell {:#x}, TAC {}",
             neighbour.nci, neighbour.tac
         );
-        self.start_n2_handover(ue_id, target_gnb_id, neighbour.nci, neighbour.tac)
+        self.start_n2_handover(ue_id, target_gnb_id, &neighbour, HandoverTrigger::default())
             .await;
     }
 
@@ -5007,12 +5046,18 @@ impl RrcTask {
             .copied()
         {
             let gnb_id = neighbour.gnb_id(self.task_base.config.gnb_id_length);
-            self.start_n2_handover_with(ue_id, gnb_id, neighbour.nci, neighbour.tac, trigger)
+            self.start_n2_handover(ue_id, gnb_id, &neighbour, trigger)
                 .await;
             return;
         }
-        let tac = self.task_base.config.tac;
-        self.start_n2_handover_with(ue_id, target_cell as u32, target_cell as u64, tac, trigger)
+        let target = HandoverNeighbourConfig {
+            nci: target_cell as u64,
+            tac: self.task_base.config.tac,
+            plmn: None,
+            gnb_id_length: None,
+            position: None,
+        };
+        self.start_n2_handover(ue_id, target_cell as u32, &target, trigger)
             .await;
     }
 
@@ -5266,32 +5311,14 @@ impl RrcTask {
         }
     }
 
-    /// Ask NGAP to send HANDOVER REQUIRED for `ue_id` toward `target_gnb_id`
-    /// (TS 38.413 §8.4.1).
+    /// Ask NGAP to send HANDOVER REQUIRED for `ue_id` toward the cell `target` of
+    /// `target_gnb_id` (TS 38.413 §8.4.1), with the trigger's cause and intent
+    /// (nextgsim#483).
     async fn start_n2_handover(
         &mut self,
         ue_id: i32,
         target_gnb_id: u32,
-        target_cell_identity: u64,
-        target_tac: u32,
-    ) {
-        self.start_n2_handover_with(
-            ue_id,
-            target_gnb_id,
-            target_cell_identity,
-            target_tac,
-            HandoverTrigger::default(),
-        )
-        .await;
-    }
-
-    /// [`Self::start_n2_handover`] with the trigger's cause and intent (nextgsim#483).
-    async fn start_n2_handover_with(
-        &mut self,
-        ue_id: i32,
-        target_gnb_id: u32,
-        target_cell_identity: u64,
-        target_tac: u32,
+        target: &HandoverNeighbourConfig,
         trigger: HandoverTrigger,
     ) {
         // The UE's capability container comes from this context because the NGAP task
@@ -5303,8 +5330,9 @@ impl RrcTask {
         let msg = NgapMessage::InitiateHandover(Box::new(HandoverInitiation {
             ue_id,
             target_gnb_id,
-            target_tac,
-            target_cell_identity: target_cell_identity & 0xF_FFFF_FFFF,
+            target_tac: target.tac,
+            target_plmn: target.plmn,
+            target_cell_identity: target.nci & 0xF_FFFF_FFFF,
             ue_nr_capability,
             // Time on the source cell is not tracked per UE, so 0 is reported: "no
             // measured dwell time" rather than an invented one.
@@ -5535,6 +5563,9 @@ impl Task for RrcTask {
                                 );
                                 self.handback_holds
                                     .insert(ue_id, (cell, std::time::Instant::now() + hold));
+                            }
+                            RrcMessage::ForbiddenNeighbours { ue_id, cells } => {
+                                self.handle_forbidden_neighbours(ue_id, cells);
                             }
                             RrcMessage::EnergySwitchOff => {
                                 warn!(
@@ -5983,12 +6014,14 @@ mod tests {
             nextgsim_common::config::HandoverNeighbourConfig {
                 nci: 0x20,
                 tac: 1,
+                plmn: None,
                 gnb_id_length: None,
                 position: None,
             },
             nextgsim_common::config::HandoverNeighbourConfig {
                 nci: 0x30,
                 tac: 1,
+                plmn: None,
                 gnb_id_length: None,
                 position: None,
             },
@@ -9284,6 +9317,11 @@ mod tests {
 
     /// A real UPER `MeasurementReport` with one serving cell and one neighbour.
     fn measurement_report_pdu(serving_dbm: i32, neighbour_pci: u16, neighbour_dbm: i32) -> Vec<u8> {
+        measurement_report_of(serving_dbm, &[(neighbour_pci, neighbour_dbm)])
+    }
+
+    /// A report with the neighbours (PCI, dBm).
+    fn measurement_report_of(serving_dbm: i32, neighbours: &[(u16, i32)]) -> Vec<u8> {
         use nextgsim_rrc::procedures::measurement_report::{
             dbm_to_rsrp_range, encode_measurement_report, MeasCellResults, MeasResult2Nr,
             MeasResultCellNr, MeasResultNr, MeasResultServFreqNr, MeasurementReportParams,
@@ -9310,7 +9348,7 @@ mod tests {
             neigh_freq_results: vec![MeasResult2Nr {
                 ssb_frequency_arfcn: None,
                 ref_freq_csi_rs: None,
-                meas_result_list: vec![cell(neighbour_pci, neighbour_dbm)],
+                meas_result_list: neighbours.iter().map(|&(p, dbm)| cell(p, dbm)).collect(),
             }],
             eutra_neigh_results: Vec::new(),
             enhanced_quantities: None,
@@ -9331,6 +9369,7 @@ mod tests {
         config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
             nci: 1050,
             tac: 7,
+            plmn: None,
             gnb_id_length: None,
             position: None,
         }];
@@ -9366,6 +9405,75 @@ mod tests {
         );
         assert_eq!(init.target_gnb_id, 1050 >> 4, "that neighbour's gNB ID");
         assert_eq!(init.target_tac, 7, "and its TAC");
+    }
+
+    /// #1022: the best neighbour that the UE may go to is the target. PCI 42 is NCI 1050,
+    /// PCI 43 is NCI 1051.
+    #[test]
+    fn a_forbidden_neighbour_is_no_target_1022() {
+        for (forbidden, target) in [
+            (vec![], Some(1050)),
+            (vec![1051], Some(1050)),
+            (vec![1050], Some(1051)),
+            (vec![1050, 1051], None),
+        ] {
+            let mut config = neighbour_1050(test_config());
+            let mut second = config.handover_neighbours[0];
+            second.nci = 1051;
+            config.handover_neighbours.push(second);
+            let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(config, 16);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                establish_pending_setup(&mut task, 7).await;
+                if let Some(ctx) = task.ue_manager.try_find_ue_mut(7) {
+                    ctx.on_setup_complete();
+                }
+                // The last message counts, and that of another UE does not
+                task.handle_forbidden_neighbours(7, vec![1050, 1051]);
+                task.handle_forbidden_neighbours(7, forbidden.clone());
+                task.handle_forbidden_neighbours(8, vec![1050, 1051]);
+                let pdu = measurement_report_of(-100, &[(42, -70), (43, -80)]);
+                task.handle_uplink_rrc(7, RrcChannel::UlDcch, OctetString::from_slice(&pdu))
+                    .await;
+            });
+            let asked: Vec<u64> = initiations(&mut ngap_rx)
+                .iter()
+                .map(|i| i.target_cell_identity)
+                .collect();
+            assert_eq!(asked, Vec::from_iter(target), "{forbidden:?}");
+        }
+    }
+
+    /// #1022: the SCell of this gNB is not a neighbour, though one may have its PCI.
+    #[tokio::test]
+    async fn the_scell_is_no_forbidden_neighbour_1022() {
+        for (scell, forbidden) in [(None, true), (Some(42), false), (Some(43), true)] {
+            let mut config = neighbour_1050(test_config());
+            config.scell_phys_cell_id = scell;
+            let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(config, 16);
+            let mut task = RrcTask::new(task_base);
+            task.handle_forbidden_neighbours(7, vec![1050]);
+            assert_eq!(task.is_forbidden_neighbour(7, 42), forbidden, "{scell:?}");
+        }
+    }
+
+    /// #1022: a neighbour's PLMN goes to NGAP with it.
+    #[tokio::test]
+    async fn the_plmn_of_a_neighbour_is_that_of_the_target_1022() {
+        let plmn = Some(Plmn::new(1, 1, false));
+        let mut config = neighbour_1050(test_config());
+        config.handover_neighbours[0].plmn = plmn;
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        task.handover_to_reported_pci(7, 42).await;
+        task.execute_handover(7, 1050, HandoverTrigger::default())
+            .await;
+        let asked = initiations(&mut ngap_rx);
+        assert_eq!(asked.len(), 2);
+        assert!(asked.iter().all(|i| i.target_plmn == plmn));
     }
 
     /// nextgsim#491: the knowledge demo gets a known UE's report, before the
@@ -9423,6 +9531,7 @@ mod tests {
         config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
             nci: 1050,
             tac: 7,
+            plmn: None,
             gnb_id_length: None,
             position: None,
         }];
@@ -9588,6 +9697,7 @@ mod tests {
         config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
             nci: 1050,
             tac: 7,
+            plmn: None,
             gnb_id_length: None,
             position: None,
         }];
@@ -9625,6 +9735,7 @@ mod tests {
             config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
                 nci: 1050,
                 tac: 7,
+                plmn: None,
                 gnb_id_length: None,
                 position: None,
             }];
@@ -9664,6 +9775,7 @@ mod tests {
             config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
                 nci: 1050,
                 tac: 7,
+                plmn: None,
                 gnb_id_length: None,
                 position: None,
             }];
@@ -9766,6 +9878,7 @@ mod tests {
             config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
                 nci: 1050,
                 tac: 7,
+                plmn: None,
                 gnb_id_length: None,
                 position: None,
             }];
@@ -9799,6 +9912,7 @@ mod tests {
             config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
                 nci: 1050,
                 tac: 7,
+                plmn: None,
                 gnb_id_length: None,
                 position: None,
             }];
@@ -9880,6 +9994,7 @@ mod tests {
         config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
             nci: 1050,
             tac: 7,
+            plmn: None,
             gnb_id_length: None,
             position: None,
         }];
@@ -10250,6 +10365,30 @@ mod tests {
                 try_take_downlink_rrc(&mut rls_rx, 7).is_none(),
                 "no neighbours means no candidates, not an empty list"
             );
+        });
+    }
+
+    /// #1022: no candidate that the UE may not go to.
+    #[test]
+    fn a_forbidden_neighbour_is_no_candidate_1022() {
+        let mut config = neighbour_1050(test_config());
+        config.conditional_handover = true;
+        config.reselection.intra_freq_neighbours =
+            vec![nextgsim_common::config::IntraFreqNeighbourConfig {
+                phys_cell_id: 42,
+                q_offset_db: 0,
+            }];
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            establish_pending_setup(&mut task, 7).await;
+            while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+            for (forbidden, sent) in [(vec![1050], false), (vec![], true)] {
+                task.handle_forbidden_neighbours(7, forbidden);
+                task.send_conditional_handover_configuration(7).await;
+                assert_eq!(try_take_downlink_rrc(&mut rls_rx, 7).is_some(), sent);
+            }
         });
     }
 
@@ -11868,6 +12007,7 @@ mod tests {
             ctx.on_setup_complete();
             self.scell_configured_ues.insert(ue_id);
             self.cho_configured_ues.insert(ue_id);
+            self.handle_forbidden_neighbours(ue_id, vec![1050]);
             assert!(self
                 .handover_manager
                 .initiate_handover(ue_id, 1, 2)
@@ -11887,6 +12027,7 @@ mod tests {
                 ("arrival DRBs", self.pending_handover_drbs.len()),
                 ("bindings", self.pending_reestablishment_binds.len()),
                 ("handback holds", self.handback_holds.len()),
+                ("forbidden neighbours", self.forbidden_neighbours.len()),
                 ("relays", self.relay_local_ue_ids.len()),
                 ("RAN paging", self.ran_paging.len()),
             ]
@@ -12334,7 +12475,11 @@ mod tests {
             .into_iter()
             .filter(|(_, n)| *n > 0)
             .collect();
-        assert_eq!(left, [("suspended contexts", 1)]);
+        // The connection to the AMF stays, and with it what the UE may not do (#1022)
+        assert_eq!(
+            left,
+            [("suspended contexts", 1), ("forbidden neighbours", 1)]
+        );
     }
     // ========================================================================
     // RRC_INACTIVE: a refused resume, another RLS id, the end (#927 to #930, #948)

@@ -32,6 +32,14 @@ pub(super) fn setup(psi: u8, flows: &[(u8, u16)]) -> PduSessionResourceSetupItem
     item
 }
 
+/// A non-GBR flow with the ARP that [`setup`] and [`modify`] give.
+fn flow(qfi: u8, five_qi: u16) -> QosFlow {
+    QosFlow {
+        arp_priority_level: Some(8),
+        ..QosFlow::new(qfi, Some(five_qi))
+    }
+}
+
 /// Gives UE [`UE`] the PDU session 3 with `flows`.
 async fn set_up(task: &mut NgapTask, flows: &[(u8, u16)]) {
     let gnb_ip = "10.0.0.1".parse().expect("address");
@@ -158,14 +166,11 @@ async fn a_gbr_flow_that_a_modify_adds_gets_the_gbr_drb_952() {
         assert_eq!(drbs(&sent[0]), vec![(3, vec![1, 2], false)]);
         vec![3]
     };
-    assert_eq!(
-        told_flows(&mut gtp),
-        (Some(1), vec![QosFlow::new(2, Some(1))])
-    );
+    assert_eq!(told_flows(&mut gtp), (Some(1), vec![flow(2, 1)]));
 
     modify(&mut task, &[(2, None)], &[]).await;
     assert!(reconfigurations(&mut rrc).is_empty(), "nothing to change");
-    assert_eq!(told_flows(&mut gtp).1, vec![QosFlow::new(2, Some(1))]);
+    assert_eq!(told_flows(&mut gtp).1, vec![flow(2, 1)]);
 
     let session = &task.find_ue_context(UE).expect("UE").pdu_sessions[&3];
     let ids: Vec<u8> = session.drbs.iter().map(|d| d.0).collect();
@@ -244,6 +249,47 @@ async fn every_drb_of_a_session_gets_its_keys_952() {
     }
 }
 
+/// #1022: a modify gives a flow another ARP, which can be that of emergency services.
+/// [`modify`] states the ARP 8.
+#[tokio::test]
+async fn a_modify_gives_a_flow_another_arp_1022() {
+    let (mut task, mut rrc, _gtp, _rls) = task_with_live_receivers(UE).await;
+    key_ue(&mut task, UE, 2, 2);
+    let config = std::sync::Arc::make_mut(&mut task.task_base.config);
+    config.emergency_arp_priority_level = Some(8);
+    config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
+        nci: 0x20,
+        tac: 1,
+        plmn: None,
+        gnb_id_length: None,
+        position: None,
+    }];
+    let list = MobilityRestrictions {
+        serving_plmn: [0x21, 0x43, 0x65],
+        serving_nid: None,
+        equivalent_plmns: Vec::new(),
+        nr_restricted_plmns: Vec::new(),
+        forbidden_areas: Vec::new(),
+    };
+    let mut item = setup(3, &[(1, 9)]);
+    let mut data = decode_setup_request_transfer(&item.transfer).expect("transfer");
+    data.qos_flows[0].arp_priority_level = 9;
+    item.transfer = encode_setup_request_transfer(&data).expect("transfer");
+    task.use_mobility_restrictions(UE, Some(list));
+    let gnb_ip = "10.0.0.1".parse().expect("address");
+    task.setup_one_pdu_session(UE, &item, gnb_ip)
+        .await
+        .expect("set up");
+    modify(&mut task, &[(1, Some(9))], &[]).await;
+    let mut told = Vec::new();
+    while let Ok(msg) = rrc.try_recv() {
+        if let TaskMessage::Message(RrcMessage::ForbiddenNeighbours { cells, .. }) = msg {
+            told.push(cells);
+        }
+    }
+    assert_eq!(told, [vec![0x20], Vec::new()]);
+}
+
 /// #869: a modify leaves the default flow, whatever flows it names, until it releases
 /// that flow. Then the session's first flow is the default one.
 #[tokio::test]
@@ -259,10 +305,7 @@ async fn a_modify_leaves_the_default_flow_869() {
     assert_eq!(told_flows(&mut gtp).0, Some(2));
     let session = &task.find_ue_context(UE).expect("UE").pdu_sessions[&3];
     assert_eq!(session.qfi, Some(2));
-    assert_eq!(
-        session.qos_flows,
-        vec![QosFlow::new(2, Some(1)), QosFlow::new(4, Some(9))]
-    );
+    assert_eq!(session.qos_flows, vec![flow(2, 1), flow(4, 9)]);
 }
 
 fn with_sctp() -> (
@@ -405,6 +448,7 @@ async fn the_ue_ambr_reaches_the_gtp_task_from_every_message_891() {
     // DOWNLINK NAS TRANSPORT
     for rate in [ambr(1000, 100), None] {
         let nas = DownlinkNasTransportData {
+            mobility_restrictions: None,
             ue_aggregate_max_bit_rate: rate.clone(),
             amf_ue_ngap_id: 4242,
             ran_ue_ngap_id,

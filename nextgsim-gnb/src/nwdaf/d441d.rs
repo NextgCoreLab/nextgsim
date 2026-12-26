@@ -711,6 +711,7 @@ mod tests {
             handover_neighbours: vec![HandoverNeighbourConfig {
                 nci: EAST,
                 tac: 1,
+                plmn: None,
                 gnb_id_length: None,
                 position: Some(pos(120, 0)),
             }],
