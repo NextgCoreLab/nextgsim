@@ -192,6 +192,33 @@ UE(nas/sm)      UE(rrc/rls)      gNB(rls/rrc)      gNB(ngap)      AMF/SMF       
     known gaps*), and spawns a reader task. Logs `TUN interface created … for
     PSI …`. The session is now usable end to end.
 
+    For a session of type `Ethernet`, `SmOutput::EthernetSession` sends
+    `TunMessage::CreateTap` instead; see *Ethernet sessions* below.
+
+### Ethernet sessions
+
+A session with `type: Ethernet` gets a TAP interface, with the same names as a
+TUN interface (`uesimtun<N>`). No other session type makes one.
+
+- **Frames** go as the kernel hands them over: no preamble and no frame check
+  sequence, VLAN tags as they are (TS 23.501 §5.6.10.2). The QoS rules with
+  Ethernet packet filters choose the QoS flow.
+- **Addresses.** The network gives a session of this type neither a MAC nor an IP
+  address. The kernel makes up the MAC address. For IP on the interface, set an
+  address (`ip addr add 192.0.2.1/24 dev uesimtun0`), or put the interface into a
+  bridge with the hosts behind the UE. The UE sets no routes and learns no
+  addresses itself.
+- **MTU.** The UE asks for the Ethernet frame payload MTU (TS 24.008 §10.5.6.3,
+  container 0020H) and gives the interface the answer, 9000 at most. Without an
+  answer it is 1378, which is 1400 less an Ethernet header with two VLAN tags. A
+  frame with more payload is dropped, in both directions.
+- **Rights.** It needs what the TUN interface needs, `/dev/net/tun` and
+  `CAP_NET_ADMIN`, and Linux. If the interface cannot be made, the log says which
+  of them is missing, and the session stays without one.
+- **Several UEs in one namespace** have an interface each, but the kernel answers
+  ARP for all of its addresses on each of them. Give each UE a namespace of its own
+  to test traffic between them.
+
 ## User-plane: the data path
 
 Once the TUN device is up, an application binds to the UE's assigned IP and

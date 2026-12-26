@@ -304,6 +304,11 @@ impl UeApp {
                         continue;
                     }
                 };
+                let app = msg
+                    .ip_packet()
+                    .filter(|_| ursp_classification_enabled)
+                    .and_then(nextgsim_ue::nas::sm::ApplicationDescriptor::from_uplink_packet)
+                    .map(|app| Box::new(app.with_os_identity(ursp_os_id, ursp_os_app_id.clone())));
                 match msg {
                     TunAppMessage::InterfaceCreated { psi, name } => {
                         info!("TUN interface created: {} for PSI {}", name, psi);
@@ -319,9 +324,10 @@ impl UeApp {
                             );
                         }
                     }
-                    TunAppMessage::UplinkData { psi, data } => {
+                    TunAppMessage::UplinkData { psi, data }
+                    | TunAppMessage::UplinkFrame { psi, data } => {
                         trace!("TUN uplink data: PSI={}, len={}", psi, data.len());
-                        // Classify the flow for URSP evaluation (issue #97). Only
+                        // `app` classifies the flow for URSP evaluation (issue #97). Only
                         // when the switch is on: classification is cheap but the
                         // descriptor it produces drives session establishment, and
                         // the default build must not start sessions a URSP rule
@@ -329,16 +335,7 @@ impl UeApp {
                         //
                         // The packet itself still goes out on the tunnel it arrived
                         // on -- see the ceiling note on the handler.
-                        let app = if ursp_classification_enabled {
-                            nextgsim_ue::nas::sm::ApplicationDescriptor::from_uplink_packet(
-                                data.data(),
-                            )
-                            .map(|app| {
-                                Box::new(app.with_os_identity(ursp_os_id, ursp_os_app_id.clone()))
-                            })
-                        } else {
-                            None
-                        };
+                        //
                         // Tell the NAS task uplink data is waiting. It decides
                         // whether that needs a Service Request: none if the
                         // session's user plane is up, none while one is already
@@ -1781,6 +1778,13 @@ async fn process_sm_outputs(
                         .await;
                 }
             }
+            SmOutput::EthernetSession { psi, payload_mtu } => {
+                info!("Creating TAP interface for PDU session {psi} of type Ethernet");
+                let psi = i32::from(psi);
+                let _ = tun_tx
+                    .send(TunMessage::CreateTap { psi, payload_mtu })
+                    .await;
+            }
             SmOutput::SessionEstablishmentFailed { psi, cause } => {
                 warn!(
                     "PDU session {psi} establishment failed: {:?} (#{})",
@@ -2674,6 +2678,47 @@ mod tests {
             classifiers.push(classifier.map(|c| c.qfi_of(&[0x45])));
         }
         assert_eq!(classifiers, [Some(Some(9)), None]);
+    }
+
+    /// #1024: an Ethernet session gets a TAP interface with the MTU of the network, and no
+    /// interface with an address.
+    #[tokio::test]
+    async fn an_ethernet_session_asks_for_a_tap_1024() {
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
+        use nextgsim_ue::nas::sm::SmOutput;
+        use nextgsim_ue::TaskManager;
+
+        let config = UeConfig::default();
+        let (task_manager, _app_rx, _nas_rx, _rrc_rx, _rls_rx) =
+            TaskManager::new(config.clone(), 16);
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
+        let (tun_tx, mut tun_rx) = tokio::sync::mpsc::channel(4);
+        let established = SmOutput::SessionEstablished {
+            psi: 3,
+            ipv4: None,
+            interface_id: None,
+        };
+        let payload_mtu = Some(1378);
+        let ethernet = SmOutput::EthernetSession {
+            psi: 3,
+            payload_mtu,
+        };
+        process_sm_outputs(
+            vec![established, ethernet],
+            &mut orch,
+            &task_manager.task_base(),
+            &tun_tx,
+            &mut 0,
+        )
+        .await;
+        assert!(matches!(
+            tun_rx.try_recv(),
+            Ok(TunMessage::CreateTap {
+                psi: 3,
+                payload_mtu: Some(1378)
+            })
+        ));
+        assert!(tun_rx.try_recv().is_err());
     }
 
     /// #419: a MINT UE runs one instance per subscription. Each has its own

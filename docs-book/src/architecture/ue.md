@@ -324,6 +324,8 @@ sends `TunMessage::DestroyInterface`. `TunTask` (`tun/task.rs`) creates a
 `-r/--no-routing-config`, it then programs the interface's default route and
 source rule (`tun/routing.rs`, nextgsim#650) and removes them with the
 interface; see [PDU session user plane](../concepts/pdu-session-userplane.md).
+An Ethernet session (`SmOutput::EthernetSession`) gets a TAP interface through
+`TunMessage::CreateTap` (`tun/ethernet.rs`, nextgsim#1024).
 
 **Uplink (TUN → gNB):**
 

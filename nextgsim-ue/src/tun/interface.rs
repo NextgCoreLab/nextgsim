@@ -17,6 +17,21 @@ use super::routing::{self, Ipv6Address, SessionRoute};
 /// This should be larger than the MTU to accommodate any overhead.
 const MAX_PACKET_SIZE: usize = 65535;
 
+/// The error of a device that was not made. That of the system does not tell what is missing.
+fn create_failed(config: &TunConfig, error: &str) -> TunError {
+    const DEVICE: &str = "/dev/net/tun";
+    let kind = if config.tap { "a TAP" } else { "a TUN" };
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(DEVICE);
+    TunError::CreateFailed(match opened {
+        _ if cfg!(not(target_os = "linux")) => error.to_string(),
+        Err(e) => format!("{error}: cannot open {DEVICE} for {kind} interface: {e}"),
+        Ok(_) => format!("{error}: {kind} interface needs CAP_NET_ADMIN and a free name"),
+    })
+}
+
 /// Errors that can occur during TUN interface operations.
 #[derive(Debug, Error)]
 pub enum TunError {
@@ -89,6 +104,12 @@ impl TunInterface {
     /// println!("Created interface: {}", tun.name());
     /// ```
     pub async fn create(config: &TunConfig, psi: i32) -> Result<Self, TunError> {
+        if config.tap && cfg!(not(target_os = "linux")) {
+            return Err(TunError::CreateFailed(
+                "an Ethernet PDU session needs a TAP interface, which this UE makes on Linux only"
+                    .to_string(),
+            ));
+        }
         let mut tun_config = Configuration::default();
 
         // Set interface name
@@ -104,17 +125,21 @@ impl TunInterface {
         // Set MTU
         tun_config.mtu(config.mtu);
 
-        // Configure as TUN (not TAP) - layer 3 only
+        // TUN is layer 3, TAP layer 2
         // Note: layer() is only available on Linux, Windows, and FreeBSD
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "freebsd"))]
-        tun_config.layer(tun_rs::Layer::L3);
+        tun_config.layer(if config.tap {
+            tun_rs::Layer::L2
+        } else {
+            tun_rs::Layer::L3
+        });
 
         // Bring up the interface
         tun_config.up();
 
         // Create the device
         let device = tun_rs::create_as_async(&tun_config)
-            .map_err(|e| TunError::CreateFailed(e.to_string()))?;
+            .map_err(|e| create_failed(config, &e.to_string()))?;
 
         // Get the actual allocated name
         let name = device
@@ -170,7 +195,7 @@ impl TunInterface {
                 .map_err(|e| {
                     TunError::ConfigureFailed(format!("failed to set network address: {e}"))
                 })?,
-            None if self.config.ipv6 => {}
+            None if self.config.ipv6 || self.config.tap => {}
             None => return Err(TunError::NotConfigured("IP address not set".to_string())),
         }
 
