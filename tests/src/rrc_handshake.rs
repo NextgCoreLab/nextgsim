@@ -526,6 +526,7 @@ async fn nea2_command_sent(
             c_rnti: SIMULATED_C_RNTI,
             phys_cell_id: phys_cell_id_from_nci(gnb_config().nci),
             next_hop_chaining_count: gnb_ncc,
+            next_hop: None,
             kgnb: gnb_kgnb,
         },
     );
@@ -807,8 +808,8 @@ async fn a_re_establishment_with_a_new_ncc_completes_on_the_vertical_key() {
     use nextgsim_crypto::kdf::{
         derive_kgnb_star, derive_nh, derive_rrc_up_key, AlgorithmTypeDistinguisher,
     };
-    use nextgsim_gnb::rrc::ue_context::ReestablishmentSecurity;
-    use nextgsim_rrc::procedures::rrc_reestablishment::{phys_cell_id_from_nci, SIMULATED_C_RNTI};
+    use nextgsim_gnb::rrc::ue_context::NextHop;
+    use nextgsim_rrc::procedures::rrc_reestablishment::phys_cell_id_from_nci;
     use nextgsim_ue::tasks::RlfCause;
 
     let nh1 = derive_nh(&KAMF, &KGNB);
@@ -816,9 +817,10 @@ async fn a_re_establishment_with_a_new_ncc_completes_on_the_vertical_key() {
         mut ue,
         mut gnb,
         mut ue_rls_rx,
+        mut gnb_ngap_rx,
         mut gnb_rls_rx,
         ..
-    } = Box::pin(nea2_secured(1, None)).await;
+    } = Box::pin(nea2_secured(0, None)).await;
     Box::pin(first_drb(
         &mut ue,
         &mut gnb,
@@ -826,28 +828,19 @@ async fn a_re_establishment_with_a_new_ncc_completes_on_the_vertical_key() {
         &mut gnb_rls_rx,
     ))
     .await;
-    // The gNB now holds {NH(1), NCC 1}, as after a Path Switch or Handover Request
-    gnb.handle_as_security_for_reestablishment(
-        UE_ID,
-        ReestablishmentSecurity {
-            k_rrc_int: derive_rrc_up_key(&KGNB, AlgorithmTypeDistinguisher::RrcInt, 2),
-            k_rrc_enc: derive_rrc_up_key(&KGNB, AlgorithmTypeDistinguisher::RrcEnc, 2),
-            integrity_alg_id: 2,
-            ciphering_alg_id: 2,
-            c_rnti: SIMULATED_C_RNTI,
-            phys_cell_id: phys_cell_id_from_nci(gnb_config().nci),
-            next_hop_chaining_count: 1,
-            kgnb: nh1,
-        },
-    );
+    // The gNB now holds {NH(1), NCC 1} unused, as after a path switch (#897)
+    gnb.store_next_hop(UE_ID, NextHop { nh: nh1, ncc: 1 });
     ue.handle_radio_link_failure(RlfCause::RadioLinkQualityLost)
         .await;
     ue.perform_cycle().await;
     let (ch, reest_req) = next_ue_uplink_rrc(&mut ue_rls_rx);
     gnb.handle_uplink_rrc(UE_ID, ch, reest_req).await;
     let (_, ch, reestablishment) = next_gnb_downlink_rrc(&mut gnb_rls_rx);
+    // A pair that comes now is not for this re-establishment
+    let nh2 = derive_nh(&KAMF, &nh1);
+    gnb.store_next_hop(UE_ID, NextHop { nh: nh2, ncc: 2 });
     ue.handle_downlink_rrc(CELL_ID, ch, reestablishment).await;
-    let (ch, _complete) = next_ue_uplink_rrc(&mut ue_rls_rx);
+    let (ch, complete) = next_ue_uplink_rrc(&mut ue_rls_rx);
     assert_eq!(
         ch,
         RrcChannel::UlDcch,
@@ -863,6 +856,15 @@ async fn a_re_establishment_with_a_new_ncc_completes_on_the_vertical_key() {
         derive_rrc_up_key(&kgnb_star, AlgorithmTypeDistinguisher::RrcInt, 2),
         "KgNB* from NH(1), computed independently of both ends"
     );
+    // The gNB takes the same key into use with the Complete
+    gnb.handle_uplink_rrc(UE_ID, ch, complete).await;
+    let mut refreshed = Vec::new();
+    while let Ok(msg) = gnb_ngap_rx.try_recv() {
+        if let GnbTaskMessage::Message(NgapMessage::AsKeyRefreshed { kgnb, .. }) = msg {
+            refreshed.push(kgnb);
+        }
+    }
+    assert_eq!(refreshed, [kgnb_star]);
 }
 
 /// #325: an N2 handover under AS security, through the real handlers of the
@@ -962,6 +964,7 @@ async fn n2_handover_agrees(new_k_amf: bool) {
             c_rnti: C_RNTI,
             phys_cell_id: target_pci,
             next_hop_chaining_count: ncc,
+            next_hop: None,
             kgnb: kgnb_star,
         }),
     );
@@ -1085,6 +1088,7 @@ async fn a_re_establishment_commits_the_nh_chain_for_the_next_handover() {
             c_rnti: SIMULATED_C_RNTI,
             phys_cell_id: phys_cell_id_from_nci(gnb_config().nci),
             next_hop_chaining_count: 3,
+            next_hop: None,
             kgnb: nh3,
         },
     );

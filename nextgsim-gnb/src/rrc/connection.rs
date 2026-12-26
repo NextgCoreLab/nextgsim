@@ -23,7 +23,7 @@ use nextgsim_rrc::procedures::{
 };
 
 use super::transaction::{RrcProcedure, TidVerification};
-use super::ue_context::{RrcUeContextManager, SuspendedIdentity};
+use super::ue_context::{ReestablishmentSecurity, RrcUeContextManager, SuspendedIdentity};
 use crate::tasks::RegisteredAmf;
 
 /// Result of processing an RRC Setup Request
@@ -567,18 +567,12 @@ impl RrcConnectionManager {
             return Err(ReestablishmentRejection::MacVerificationFailed);
         };
 
-        // The verified context supplies the nextHopChainingCount the reply carries
-        // (TS 33.501 §6.9.4.1) -- not a hardcoded zero.
-        let next_hop_chaining_count = ue_mgr
-            .try_find_ue(ue_id)
-            .and_then(|ctx| ctx.reestablishment_security.as_ref())
-            .map(|s| s.next_hop_chaining_count)
-            .unwrap_or(0);
-
         // A re-establishment of this context already waiting for its Complete
         // keeps its transaction id: a replayed request in the middle must not
-        // turn the genuine Complete's echo stale (#414).
-        let transaction_id = {
+        // turn the genuine Complete's echo stale (#414). It keeps its keys as well, and
+        // with them their nextHopChainingCount. A new one signals the NCC that its keys
+        // are derived with (TS 33.501 §6.11).
+        let (transaction_id, next_hop_chaining_count) = {
             let Some(ctx) = ue_mgr.try_find_ue_mut(ue_id) else {
                 return Err(ReestablishmentRejection::UnknownIdentity);
             };
@@ -587,8 +581,19 @@ impl RrcConnectionManager {
                 .as_ref()
                 .filter(|p| p.since.elapsed() <= crate::rrc::task::REESTABLISHMENT_BIND_TIMEOUT)
             {
-                Some(pending) => pending.transaction_id,
-                None => ctx.transactions.allocate(RrcProcedure::Reestablishment),
+                Some(pending) => (
+                    pending.transaction_id,
+                    pending
+                        .security
+                        .as_ref()
+                        .map_or(0, |s| s.next_hop_chaining_count),
+                ),
+                None => (
+                    ctx.transactions.allocate(RrcProcedure::Reestablishment),
+                    ctx.reestablishment_security
+                        .as_ref()
+                        .map_or(0, ReestablishmentSecurity::next_key_ncc),
+                ),
             }
         };
 
@@ -715,7 +720,9 @@ impl RrcConnectionManager {
                 return None;
             }
         };
-        let ncc = security.next_hop_chaining_count;
+        // Of an unused {NH, NCC} pair, if there is one: the resume runs on a key from it
+        // (TS 33.501 §6.8.2.1.3)
+        let ncc = security.next_key_ncc();
 
         let full_i_rnti = self.allocate_i_rnti();
         // The RAN Notification Area always contains at least the serving cell, so a
@@ -1349,6 +1356,7 @@ mod tests {
             c_rnti: 0x4601,
             phys_cell_id: 7,
             next_hop_chaining_count: 3,
+            next_hop: None,
             kgnb: [0x11; 32],
         }
     }
@@ -2013,6 +2021,7 @@ mod tests {
                 c_rnti: SIMULATED_C_RNTI,
                 phys_cell_id: TEST_PCI,
                 next_hop_chaining_count: ncc,
+                next_hop: None,
                 kgnb: [0x11; 32],
             });
     }
