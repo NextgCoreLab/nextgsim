@@ -22,7 +22,7 @@ use crate::tasks::{
 use nextgsim_common::config::GnbConfig;
 use nextgsim_common::OctetString;
 #[cfg(feature = "drb-pdcp")]
-use nextgsim_pdcp::{Pdcp, PdcpConfig};
+use nextgsim_pdcp::{Pdcp, PdcpConfig, PdcpSnSize};
 use nextgsim_rlc::{RlcEntity, RlcMode};
 use nextgsim_rls::{
     codec, DistanceModel, GnbCellTracker, GnbTrackerEvent, PduType, RlsHeartbeatAck,
@@ -118,6 +118,9 @@ pub struct RlsTask {
     drb_to_psi: HashMap<(i32, i32), i32>,
     /// The released DRBs, as `(ue_id, drb_id)`, until they are set up again (#988)
     released_drbs: std::collections::HashSet<(i32, i32)>,
+    /// The DRBs whose status went to the target of an N2 handover, `(ue_id, drb_id)`
+    /// (#901). They give no PDCP SN to a downlink packet any more.
+    frozen_drbs: std::collections::HashSet<(i32, i32)>,
     /// When this task started, the origin for the PDCP timers.
     #[cfg(feature = "drb-pdcp")]
     started_at: Instant,
@@ -283,6 +286,7 @@ impl RlsTask {
             pdcp_entities: HashMap::new(),
             drb_to_psi: HashMap::new(),
             released_drbs: Default::default(),
+            frozen_drbs: Default::default(),
             #[cfg(feature = "drb-pdcp")]
             started_at: Instant::now(),
             load_window_octets: 0,
@@ -347,6 +351,7 @@ impl RlsTask {
             pdcp_entities: HashMap::new(),
             drb_to_psi: HashMap::new(),
             released_drbs: Default::default(),
+            frozen_drbs: Default::default(),
             #[cfg(feature = "drb-pdcp")]
             started_at: Instant::now(),
             load_window_octets: 0,
@@ -384,6 +389,7 @@ impl RlsTask {
         self.pdcp_entities.retain(|(u, _), _| *u != ue_id);
         self.drb_to_psi.retain(|(u, _), _| *u != ue_id);
         self.released_drbs.retain(|(u, _)| *u != ue_id);
+        self.frozen_drbs.retain(|(u, _)| *u != ue_id);
         self.inactive_ues.remove(&ue_id);
         self.key_changes.remove(&ue_id);
         self.forget_lost_ue(ue_id);
@@ -410,6 +416,7 @@ impl RlsTask {
         for &drb_id in drb_ids {
             self.drop_drb(ue_id, drb_id);
             self.released_drbs.remove(&(ue_id, drb_id));
+            self.frozen_drbs.remove(&(ue_id, drb_id));
             self.drb_to_psi.insert((ue_id, drb_id), psi);
         }
         debug!("UE[{ue_id}]: PDU session {psi} has DRB(s) {drb_ids:?}");
@@ -449,9 +456,50 @@ impl RlsTask {
         }
     }
 
+    /// UE `ue_id` goes to the target of an N2 handover (TS 38.413 §8.4.6.2, #901). SN
+    /// status preservation is for DRBs in RLC AM (TS 38.300 §9.2.3.2.1). Without
+    /// `drb-pdcp` there is no SN to preserve.
+    fn freeze_drbs(&mut self, ue_id: i32) {
+        #[cfg(not(feature = "drb-pdcp"))]
+        debug!("UE[{ue_id}]: its DRBs have no PDCP entity, so no status to transfer");
+        #[cfg(feature = "drb-pdcp")]
+        {
+            use nextgsim_ngap::procedures::ran_status_transfer::{DrbStatus, PdcpCount};
+            let mut drbs = Vec::new();
+            for (&(ue, drb_id), pdcp) in &self.pdcp_entities {
+                let psi = self.psi_for_drb(ue, drb_id);
+                if ue != ue_id
+                    || drb_rlc_mode(&self.task_base.config, psi as u8) != DrbRlcMode::Acknowledged
+                {
+                    continue;
+                }
+                let Ok(id) = u8::try_from(drb_id) else {
+                    continue;
+                };
+                let count = match pdcp.config().sn_size {
+                    PdcpSnSize::Sn12 => PdcpCount::Sn12,
+                    PdcpSnSize::Sn18 => PdcpCount::Sn18,
+                };
+                drbs.push(DrbStatus {
+                    drb_id: id,
+                    uplink: count(pdcp.rx_deliv()),
+                    downlink: count(pdcp.tx_count_for_next_sdu()),
+                });
+            }
+            if drbs.is_empty() {
+                return;
+            }
+            drbs.sort_unstable_by_key(|drb| drb.drb_id);
+            self.frozen_drbs
+                .extend(drbs.iter().map(|drb| (ue_id, i32::from(drb.drb_id))));
+            self.to_rrc.send(RrcMessage::DrbsFrozen { ue_id, drbs });
+        }
+    }
+
     /// Drop the L2 entities of one DRB, with the keys, and its record.
     fn drop_drb(&mut self, ue_id: i32, drb_id: i32) {
         let key = (ue_id, drb_id);
+        self.frozen_drbs.remove(&key);
         self.rlc_entities.remove(&key);
         #[cfg(feature = "drb-pdcp")]
         self.pdcp_entities.remove(&key);
@@ -521,6 +569,7 @@ impl RlsTask {
         let concerned =
             |&(ue, drb): &(i32, i32)| ue == ue_id && only.is_none_or(|only| only == drb);
         self.rlc_entities.retain(|key, _| !concerned(key));
+        self.frozen_drbs.retain(|key| !concerned(key));
         #[cfg(feature = "drb-pdcp")]
         {
             let mut delivered = Vec::new();
@@ -1684,6 +1733,11 @@ impl RlsTask {
         if self.is_released(ue_id, drb_id) {
             return;
         }
+        if self.frozen_drbs.contains(&(ue_id, drb_id)) {
+            debug!("UE[{ue_id}] has gone to another gNB: packet of DRB {drb_id} dropped");
+            self.task_base.user_plane_drops.add_downlink(1);
+            return;
+        }
         let dest = match self.ue_addresses.get(&ue_id) {
             Some(&addr) => addr,
             None => {
@@ -2008,6 +2062,7 @@ impl RlsTask {
         }
         self.drb_to_psi.retain(|(u, _), _| *u != from);
         self.released_drbs.retain(|(u, _)| *u != from);
+        self.frozen_drbs.retain(|(u, _)| *u != from);
         self.forget_in_nwdaf(from);
         info!("UE[{from}] is the handover arrival UE[{to}]: rebound");
     }
@@ -2192,6 +2247,7 @@ impl Task for RlsTask {
                                     let counts = self.drb_counts(ue_id);
                                     self.to_rrc.send(RrcMessage::DrbCounts { ue_id, counts });
                                 }
+                                RlsMessage::FreezeDrbs { ue_id } => self.freeze_drbs(ue_id),
                                 RlsMessage::RegisterSessionDrbs { ue_id, psi, drb_ids } => {
                                     self.register_session_drbs(ue_id, psi, &drb_ids);
                                 }
@@ -4006,6 +4062,76 @@ mod tests {
         assert!(task.drb_counts(3).is_empty());
     }
 
+    /// #901: with the command of an N2 handover the DRBs in RLC AM stop, and their status
+    /// goes to RRC once. The others go on. A re-establishment or a release ends it.
+    #[cfg(feature = "drb-pdcp")]
+    #[tokio::test]
+    async fn the_drbs_of_a_leaving_ue_stop_and_give_their_status_901() {
+        use nextgsim_ngap::procedures::ran_status_transfer::{DrbStatus, PdcpCount};
+        for returned in [true, false] {
+            let config = GnbConfig {
+                rlc_am_psis: vec![1],
+                ..test_config()
+            };
+            let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(config, 16);
+            let drops = task_base.user_plane_drops.clone();
+            let mut task = RlsTask::new(task_base);
+            let address = "127.0.0.1:9".parse().expect("address");
+            task.ue_addresses.insert(1, address);
+            task.freeze_drbs(1);
+            assert!(rrc_rx.try_recv().is_err(), "no DRB, so no status");
+            for ue in [1, 2] {
+                task.register_session_drbs(ue, 1, &[1]);
+                task.register_session_drbs(ue, 2, &[2]);
+            }
+            let packet = || OctetString::from_slice(&[0x45; 20]);
+            let next = |task: &RlsTask, drb| task.pdcp_entities[&(1, drb)].tx_count_for_next_sdu();
+            for drb in [1, 1, 1, 2] {
+                task.handle_downlink_data(1, drb, drb, packet()).await;
+            }
+            let mut ue = Pdcp::new(PdcpConfig::default());
+            for _ in 0..2 {
+                ue.submit_sdu(&[0x45; 20], 0);
+            }
+            for pdu in ue.take_transmittable(0) {
+                let entity = task.pdcp_entity_for(1, 1);
+                entity.receive_pdu(&pdu, 0).expect("a PDU");
+            }
+            task.pdcp_entity_for(2, 1);
+
+            task.freeze_drbs(1);
+            match rrc_rx.try_recv() {
+                Ok(TaskMessage::Message(RrcMessage::DrbsFrozen { ue_id: 1, drbs })) => {
+                    let status = DrbStatus {
+                        drb_id: 1,
+                        uplink: PdcpCount::Sn12(2),
+                        downlink: PdcpCount::Sn12(3),
+                    };
+                    assert_eq!(drbs, [status]);
+                }
+                other => panic!("{other:?}"),
+            }
+            for drb in [1, 2] {
+                task.handle_downlink_data(1, drb, drb, packet()).await;
+            }
+            assert_eq!(drops.downlink(), 1);
+            assert_eq!(next(&task, 1), 3, "no SN after the status");
+            assert_eq!(next(&task, 2), 2, "RLC UM: no status, and it goes on");
+
+            if returned {
+                task.reestablish_drbs(1, None);
+                let before = next(&task, 1);
+                task.handle_downlink_data(1, 1, 1, packet()).await;
+                assert_eq!(next(&task, 1), before + 1);
+                assert_eq!(drops.downlink(), 1);
+            } else {
+                task.release_ue_drbs(1);
+            }
+            assert!(task.frozen_drbs.is_empty());
+        }
+    }
+
     /// #988: a released DRB has no entity any more, and what still comes on it makes
     /// none, until it is set up again. The other DRBs of the UE stay.
     #[tokio::test]
@@ -5147,6 +5273,7 @@ mod tests {
                 #[cfg(feature = "drb-pdcp")]
                 ("PDCP entities", self.pdcp_entities.len()),
                 ("DRB sessions", self.drb_to_psi.len()),
+                ("frozen DRBs", self.frozen_drbs.len()),
                 ("grant ceilings", self.ue_grant_ceiling.len()),
                 ("aliases", self.ue_alias.len()),
                 ("retired trackers", self.retired_trackers.len()),

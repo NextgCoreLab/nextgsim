@@ -24,11 +24,14 @@ use nextgsim_gtp::qos::Dscp;
 #[cfg(feature = "sdap-dataplane")]
 use nextgsim_gtp::qos::QosFlowEnforcer;
 use nextgsim_gtp::restart::RestartCounter;
-use nextgsim_gtp::tunnel::{GtpTunnel, PduSession, TunnelError, TunnelManager, GTP_U_PORT};
+use nextgsim_gtp::tunnel::{
+    DecapsulatedDownlink, GtpTunnel, PduSession, TunnelError, TunnelManager, GTP_U_PORT,
+};
 
 use nextgsim_ngap::procedures::pdu_session_resource_notify::NotifyCause;
-use nextgsim_ngap::procedures::transfer::QosMonitoringRequest;
+use nextgsim_ngap::procedures::transfer::{DlForwarding, QosMonitoringRequest};
 
+use super::forwarding::{Downlink, Forwarding};
 use super::qos::{Direction, QosState};
 use crate::ngap::drb_identities::SessionDrbs;
 use crate::queues::{Outbox, UserDataSender};
@@ -37,7 +40,7 @@ use crate::tasks::QosFlow;
 use crate::tasks::UeReleaseRequestCause;
 use crate::tasks::{
     GnbTaskBase, GtpMessage, GtpUeContextUpdate, NgapMessage, PduSessionResource, RlsMessage, Task,
-    TaskFailure, TaskId, TaskMessage,
+    TaskFailure, TaskHandle, TaskId, TaskMessage,
 };
 
 /// GTP-U UE context
@@ -183,6 +186,8 @@ pub struct GtpTask {
     pending_notifies: VecDeque<(i32, Vec<(u8, NotifyCause)>)>,
     /// How many reports may still go out in this [`NOTIFY_PERIOD`].
     notify_budget: usize,
+    /// The downlink data forwarding of N2 handovers (#901).
+    forwarding: Forwarding,
 }
 
 impl GtpTask {
@@ -270,6 +275,7 @@ impl GtpTask {
             marking_failed: AtomicBool::new(false),
             pending_notifies: VecDeque::new(),
             notify_budget: NOTIFIES_PER_PERIOD,
+            forwarding: Forwarding::default(),
         }
     }
 
@@ -342,6 +348,7 @@ impl GtpTask {
         self.session_drbs.remove(&(ue_id, psi));
         self.qos_monitoring.remove(&(ue_id, psi));
         self.qos.remove_session(ue_id, psi);
+        self.forwarding.forget_session(ue_id, psi);
         // With no PDU session left there is no user plane to be inactive (#352)
         if self
             .tunnel_manager
@@ -443,6 +450,7 @@ impl GtpTask {
         // inherit it.
         self.qos_monitoring.retain(|(id, _), _| *id != ue_id);
         self.qos.remove_ue(ue_id);
+        self.forwarding.forget_ue(ue_id);
         self.pending_notifies.retain(|(id, _)| *id != ue_id);
 
         // Remove UE context
@@ -1228,6 +1236,9 @@ impl GtpTask {
             GtpMessageType::ErrorIndication => {
                 self.handle_error_indication(&header, _source).await;
             }
+            GtpMessageType::EndMarker => {
+                self.handle_end_marker(&header).await;
+            }
             other => {
                 warn!("Unhandled GTP-U message type: {:?}", other);
             }
@@ -1236,16 +1247,38 @@ impl GtpTask {
 
     /// Handle downlink G-PDU (user data from UPF)
     async fn handle_downlink_gpdu(&mut self, header: &GtpHeader, source: SocketAddr) {
-        match self.tunnel_manager.decapsulate_downlink(header) {
+        // Packets that the source of a handover forwards have a tunnel of their own (#901).
+        let forwarded_for = self.forwarding.session_of(header.teid);
+        let forwarded = forwarded_for.is_some();
+        let decapsulated = match forwarded_for {
+            Some((ue_id, psi)) => Ok(DecapsulatedDownlink::new(header, ue_id as u32, psi)),
+            None => self.tunnel_manager.decapsulate_downlink(header),
+        };
+        match decapsulated {
             Ok(dl) => {
                 let ue_id = dl.ue_id as i32;
                 let psi = dl.psi as i32;
+
+                // The packet's QoS flow; without a PDU Session Container the session's
+                // default one.
+                let qfi = dl.qfi.or_else(|| {
+                    self.tunnel_manager
+                        .get_session(dl.ue_id, dl.psi)
+                        .and_then(|s| s.qfi)
+                });
+                if self.forward_downlink(header, &dl, qfi.unwrap_or(0)).await {
+                    return;
+                }
+                // Not a G-PDU to measure with here: the UPF sent it to the source.
+                if forwarded && dl.payload.is_empty() {
+                    return;
+                }
 
                 // A QoS Monitoring Packet (TS 38.415 §5.5.3.8, #509). It is acted on
                 // only for a flow being monitored; a dummy one (no T-PDU) is never
                 // delivered to the UE (TS 29.244 §5.24.4.3 NOTE), whether or not it
                 // was acted on.
-                if let Some(t1) = dl.dl_sending_time_stamp {
+                if let Some(t1) = dl.dl_sending_time_stamp.filter(|_| !forwarded) {
                     self.note_qos_monitoring_packet(ue_id, dl.psi, dl.qfi.unwrap_or(0), t1)
                         .await;
                     if dl.payload.is_empty() {
@@ -1258,13 +1291,6 @@ impl GtpTask {
                     }
                 }
 
-                // The packet's QoS flow; without a PDU Session Container the session's
-                // default one.
-                let qfi = dl.qfi.or_else(|| {
-                    self.tunnel_manager
-                        .get_session(dl.ue_id, dl.psi)
-                        .and_then(|s| s.qfi)
-                });
                 // TS 23.501 §5.7.2.6: the (R)AN enforces the UE-AMBR (#891).
                 if !self.qos.admit(
                     ue_id,
@@ -1315,7 +1341,7 @@ impl GtpTask {
                     pdu: pdu.into(),
                 };
 
-                if self.to_rls.offer(msg) {
+                if self.deliver_in_order(ue_id, dl.psi, forwarded, msg) {
                     trace!(
                         "Forwarded downlink data: ue_id={}, psi={}, drb_id={}, qfi={:?}, rqi={}, \
                          {} bytes",
@@ -1346,6 +1372,136 @@ impl GtpTask {
             Err(e) => {
                 error!("Downlink decapsulation failed: {}", e);
             }
+        }
+    }
+
+    /// Sends a downlink packet of the flow `qfi` to the target of the UE's handover, as it
+    /// came from the UPF (TS 38.300 §9.2.3.2.3). `false` if it is not to be forwarded.
+    async fn forward_downlink(
+        &mut self,
+        received: &GtpHeader,
+        dl: &DecapsulatedDownlink<'_>,
+        qfi: u8,
+    ) -> bool {
+        let ue_id = dl.ue_id as i32;
+        let Some(tunnel) = self.forwarding.tunnel_for(ue_id, dl.psi, qfi) else {
+            return false;
+        };
+        // One without user data measures the path to this gNB.
+        if dl.payload.is_empty() {
+            return true;
+        }
+        // The UPF finds the forwarding rule by the QFI. The time stamp of a QoS
+        // Monitoring Packet stays here.
+        let container = received.pdu_session_info().map_or_else(
+            || PduSessionInfo::downlink(qfi),
+            |info| PduSessionInfo {
+                dl_sending_time_stamp: None,
+                ..info.clone()
+            },
+        );
+        let message =
+            GtpHeader::g_pdu(tunnel.teid, dl.payload.clone()).with_pdu_session_info(container);
+        let dest = self.n3_uplink_dest(tunnel.address);
+        let Some(socket) = self.udp_socket.clone() else {
+            return true;
+        };
+        let dscp = self.qos.dscp(ue_id, dl.psi, qfi);
+        match self.send_n3(&socket, &message.encode(), dest, dscp).await {
+            Ok(_) => self.note_user_plane_activity(ue_id),
+            Err(e) => error!("Failed to forward a downlink packet of UE[{ue_id}]: {e}"),
+        }
+        true
+    }
+
+    /// Handle an End Marker: no more packets come on its tunnel (TS 29.281 §7.3.2). The
+    /// source of a handover passes it on after the packets it forwarded, and the target
+    /// goes on with those of the new path. One for an unknown TEID is discarded.
+    async fn handle_end_marker(&mut self, header: &GtpHeader) {
+        let forwarded_for = self.forwarding.session_of(header.teid);
+        let session = forwarded_for.or_else(|| {
+            let session = self.tunnel_manager.find_by_downlink_teid(header.teid)?;
+            Some((session.ue_id as i32, session.psi))
+        });
+        let Some((ue_id, psi)) = session else {
+            debug!(
+                "End Marker for the unknown TEID {:#x} discarded",
+                header.teid
+            );
+            return;
+        };
+        debug!(
+            "End Marker for UE[{ue_id}] PDU session {psi}, TEID {:#x}",
+            header.teid
+        );
+        if forwarded_for.is_some() {
+            self.forwarding.end_marker(ue_id, psi);
+            self.deliver_held();
+        } else if let (Some((tunnel, qfi)), Some(socket)) = (
+            self.forwarding.tunnel_of_session(ue_id, psi),
+            self.udp_socket.clone(),
+        ) {
+            let mut message = GtpHeader::new(GtpMessageType::EndMarker, tunnel.teid, Bytes::new());
+            if let Some(info) = header.pdu_session_info() {
+                message = message.with_pdu_session_info(info.clone());
+            }
+            let dest = self.n3_uplink_dest(tunnel.address);
+            // Marked as the packets before it, so that it does not overtake them.
+            let dscp = self.qos.dscp(ue_id, psi, qfi);
+            if let Err(e) = self.send_n3(&socket, &message.encode(), dest, dscp).await {
+                error!("Failed to forward the End Marker of UE[{ue_id}]: {e}");
+            }
+        }
+    }
+
+    /// Gives a downlink packet to the RLS task, or keeps it while the UE has to get
+    /// others first (#901). `false` if it was not given to the RLS task now.
+    fn deliver_in_order(
+        &mut self,
+        ue_id: i32,
+        psi: u8,
+        forwarded: bool,
+        packet: RlsMessage,
+    ) -> bool {
+        let now = tokio::time::Instant::now();
+        match self.forwarding.sort(ue_id, psi, forwarded, packet, now) {
+            Downlink::Deliver(packet) => self.to_rls.offer(packet),
+            Downlink::Held => false,
+            Downlink::Dropped => {
+                debug!("UE[{ue_id}] PDU session {psi}: too much waits; packet dropped");
+                self.task_base.user_plane_drops.add_downlink(1);
+                false
+            }
+        }
+    }
+
+    /// Gives the RLS task the held packets that can go now, as many as it has room for.
+    /// The rest follows from [`Self::run`].
+    fn deliver_held(&mut self) {
+        while self.forwarding.has_ready() {
+            let permit = match self.task_base.rls_tx.try_reserve() {
+                Ok(permit) => Some(permit),
+                Err(mpsc::error::TrySendError::Full(())) => return,
+                Err(mpsc::error::TrySendError::Closed(())) => None,
+            };
+            match (permit, self.forwarding.next_ready()) {
+                (Some(permit), Some(packet)) => permit.send(TaskMessage::Message(packet)),
+                _ => self.task_base.user_plane_drops.add_downlink(1),
+            }
+        }
+    }
+
+    /// Forward the downlink of `sessions` to the target of the UE's handover (#901).
+    fn start_forwarding(&mut self, ue_id: i32, sessions: Vec<(u8, DlForwarding)>) {
+        for (psi, DlForwarding { tunnel, qfis }) in sessions {
+            info!(
+                "UE[{ue_id}] PDU session {psi}: downlink of QFIs {qfis:?} forwarded to {} \
+                 TEID {:#x}",
+                tunnel.address, tunnel.teid
+            );
+            let address = SocketAddr::new(tunnel.address, GTP_U_PORT);
+            self.forwarding
+                .start(ue_id, psi, GtpTunnel::new(tunnel.teid, address), qfis);
         }
     }
 
@@ -1525,6 +1681,11 @@ impl GtpTask {
         let peer = header
             .error_indication_peer()
             .unwrap_or_else(|| source.ip());
+
+        if self.forwarding.tunnel_lost(teid, peer) {
+            info!("The forwarding tunnel {teid:#x} at {peer} has ended (TS 29.281 §7.3.1)");
+            return;
+        }
 
         let Some(session) = self.tunnel_manager.find_by_uplink_teid(teid, peer) else {
             debug!(
@@ -1789,6 +1950,13 @@ impl GtpTask {
     }
 }
 
+/// Waits until the queue of the RLS task has room. This task is the only one that offers it
+/// user data, but others may take the room before it is used; then it waits again.
+async fn room_for_one(rls: &TaskHandle<RlsMessage>) {
+    // An error means that the task has ended: the packets are then dropped and counted.
+    drop(rls.clone().reserve_owned().await);
+}
+
 /// Have the packets that `socket` sends carry `dscp`, in the Differentiated Services
 /// field of their IPv4 or IPv6 header (RFC 2474).
 fn mark_socket(socket: &UdpSocket, dscp: Dscp) -> std::io::Result<()> {
@@ -1882,9 +2050,29 @@ impl Task for GtpTask {
 
         info!("GTP task started");
 
+        let rls_tx = self.task_base.rls_tx.clone();
         loop {
             let qmp_deadline = self.next_qmp_deadline();
+            let end_marker_deadline = self.forwarding.next_deadline();
             tokio::select! {
+                // The End Marker of a handover did not come (#901).
+                () = tokio::time::sleep_until(
+                    end_marker_deadline.unwrap_or_else(tokio::time::Instant::now)
+                ), if end_marker_deadline.is_some() => {
+                    for (ue_id, psi) in self.forwarding.expire(tokio::time::Instant::now()) {
+                        warn!(
+                            "UE[{ue_id}] PDU session {psi}: no End Marker on the forwarding \
+                             tunnel; the packets of the new path go on without it"
+                        );
+                    }
+                    self.deliver_held();
+                }
+
+                // Held packets, as the RLS task gets room for them.
+                () = room_for_one(&rls_tx), if self.forwarding.has_ready() => {
+                    self.deliver_held();
+                }
+
                 // A QoS Monitoring Packet's response waited long enough for an
                 // uplink packet to carry it (#509). Never armed with nothing pending.
                 _ = tokio::time::sleep_until(
@@ -1935,6 +2123,21 @@ impl Task for GtpTask {
                                 GtpMessage::SessionRelease { ue_id, psi } => {
                                     self.handle_session_release(ue_id, psi);
                                 }
+                                GtpMessage::AcceptForwarding { ue_id, psi, teid } => {
+                                    self.forwarding.accept(ue_id, psi, teid);
+                                }
+                                GtpMessage::HandoverArrived { ue_id } => {
+                                    self.forwarding
+                                        .ue_arrived(ue_id, tokio::time::Instant::now());
+                                    self.deliver_held();
+                                }
+                                GtpMessage::StartForwarding { ue_id, sessions, started } => {
+                                    self.start_forwarding(ue_id, sessions);
+                                    let _ = started.send(());
+                                }
+                                GtpMessage::StopForwarding { ue_id } => {
+                                    self.forwarding.stop(ue_id);
+                                }
                                 GtpMessage::DataPduDelivery { ue_id, psi, qfi, pdu } => {
                                     self.handle_uplink_data(ue_id, psi, qfi, pdu.into_vec())
                                         .await;
@@ -1968,6 +2171,7 @@ impl Task for GtpTask {
 
 #[cfg(test)]
 mod tests {
+    mod data_forwarding;
     mod user_plane_qos;
 
     use super::*;

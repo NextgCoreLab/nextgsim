@@ -26,6 +26,7 @@ pub mod path_switch;
 pub mod pdu_session_resource;
 pub mod pdu_session_resource_notify;
 pub mod ran_configuration_update;
+pub mod ran_status_transfer;
 pub mod transfer;
 pub mod ue_context_modification;
 pub mod ue_context_release;

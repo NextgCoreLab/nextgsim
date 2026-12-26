@@ -457,7 +457,7 @@
       <div class="workflow-step"><span class="wf-actor">Src gNB</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">RRC Reconfiguration with sync (target PCI, KgNB* refresh)</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">UE</span></div>
       <div class="workflow-step"><span class="wf-actor">UE</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">Sync to target cell &rarr; RRC Reconfiguration Complete</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">Target gNB</span></div>
       <div class="workflow-step"><span class="wf-actor">Tgt gNB</span><span class="wf-arrow">&#8594;</span><span class="wf-msg">NGAP Handover Notify; the AMF switches the user plane and releases the source</span><span class="wf-arrow">&#8594;</span><span class="wf-actor">AMF</span></div>
-      <p class="wf-desc">Inter-gNB handover goes through the AMF: the simulator has no Xn-C (XnAP) interface between gNBs. No data is forwarded during the handover.</p>
+      <p class="wf-desc">Inter-gNB handover goes through the AMF: the simulator has no Xn-C (XnAP) interface between gNBs. Downlink packets that reach the source gNB after the UE has left are forwarded to the target through the UPF, if the SMF offers a tunnel for it.</p>
     </div>
 
     <h3 class="group-heading">6G Task Lifecycle — Runtime Spawn (gNB &amp; UE)</h3>

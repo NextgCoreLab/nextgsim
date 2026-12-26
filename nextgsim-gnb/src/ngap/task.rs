@@ -122,8 +122,9 @@ use nextgsim_ngap::procedures::error_indication::{
 };
 use nextgsim_ngap::procedures::handover::{
     decode_handover_cancel_acknowledge, decode_handover_command,
-    decode_handover_preparation_failure, decode_handover_request, encode_handover_cancel,
-    encode_handover_notify, encode_handover_request_acknowledge, encode_handover_required,
+    decode_handover_preparation_failure, decode_handover_request,
+    decode_source_to_target_container, encode_handover_cancel, encode_handover_notify,
+    encode_handover_request_acknowledge, encode_handover_required,
     encode_source_to_target_container, HandoverCancelParams, HandoverCause, HandoverCommandData,
     HandoverNotifyParams, HandoverPreparationFailureData, HandoverRequestAcknowledgeParams,
     HandoverRequestData, HandoverRequestSetupItem, HandoverRequiredParams, HandoverSecurityContext,
@@ -197,14 +198,19 @@ use nextgsim_ngap::procedures::ran_configuration_update::{
     decode_ran_configuration_update_acknowledge, decode_ran_configuration_update_failure,
     encode_ran_configuration_update, RanConfigurationUpdateParams,
 };
+use nextgsim_ngap::procedures::ran_status_transfer::{
+    decode_downlink_ran_status_transfer, encode_uplink_ran_status_transfer, DrbStatus,
+    RanStatusTransfer,
+};
 use nextgsim_ngap::procedures::transfer::{
-    decode_modify_request_transfer, decode_release_command_transfer, decode_setup_request_transfer,
-    encode_handover_ack_transfer, encode_handover_required_transfer,
-    encode_modify_response_transfer, encode_modify_unsuccessful_transfer,
-    encode_release_response_transfer, encode_setup_response_transfer,
-    encode_setup_unsuccessful_transfer, GtpTunnelInfo, HandoverAckTransferParams,
-    MbsSessionJoinOutcome, MbsSessionJoinRequest, MbsSessionLeaveRequest,
-    ModifyResponseTransferParams, SetupResponseTransferParams, UpSecurityPolicy, UpSecurityResult,
+    decode_handover_command_transfer, decode_modify_request_transfer,
+    decode_release_command_transfer, decode_setup_request_transfer, encode_handover_ack_transfer,
+    encode_handover_required_transfer, encode_modify_response_transfer,
+    encode_modify_unsuccessful_transfer, encode_release_response_transfer,
+    encode_setup_response_transfer, encode_setup_unsuccessful_transfer, DlForwarding,
+    GtpTunnelInfo, HandoverAckTransferParams, MbsSessionJoinOutcome, MbsSessionJoinRequest,
+    MbsSessionLeaveRequest, ModifyResponseTransferParams, SetupResponseTransferParams,
+    UpSecurityPolicy, UpSecurityResult,
 };
 use nextgsim_ngap::procedures::ue_context_modification::{
     decode_ue_context_modification_request, encode_ue_context_modification_failure,
@@ -891,7 +897,9 @@ impl NgapTask {
     /// A message that does not have both IDs is left to its handler: HANDOVER REQUEST,
     /// NG RESET, UE CONTEXT RELEASE COMMAND and the non-UE-associated ones.
     async fn check_ap_ids(&mut self, association: i32, stream: u16, pdu_bytes: &[u8]) -> bool {
-        use nextgsim_ngap::codec::generated::{ID_ERROR_INDICATION, ID_PATH_SWITCH_REQUEST};
+        use nextgsim_ngap::codec::generated::{
+            ID_DOWNLINK_RAN_STATUS_TRANSFER, ID_ERROR_INDICATION, ID_PATH_SWITCH_REQUEST,
+        };
 
         let (Some(amf_ue_ngap_id), Some(ran_ue_ngap_id)) =
             super::unknown_ies::ue_ngap_ids(pdu_bytes)
@@ -901,6 +909,10 @@ impl NgapTask {
         let procedure = pdu_bytes.get(1).copied();
         // Never answered with another one (§8.7.5)
         if procedure == Some(ID_ERROR_INDICATION) {
+            return true;
+        }
+        // Ignored for a UE without a prepared handover, one unknown here too (§8.4.7.3)
+        if procedure == Some(ID_DOWNLINK_RAN_STATUS_TRANSFER) {
             return true;
         }
         if super::unknown_ies::has_old_amf(pdu_bytes) {
@@ -5428,6 +5440,8 @@ impl NgapTask {
                 } else if let Ok(ho_req) = decode_handover_request(pdu_bytes) {
                     self.handle_handover_request(client_id, stream, ho_req)
                         .await;
+                } else if let Ok(transfer) = decode_downlink_ran_status_transfer(pdu_bytes) {
+                    self.handle_downlink_ran_status_transfer(&transfer);
                 } else if let Ok(ho_fail) = decode_handover_preparation_failure(pdu_bytes) {
                     self.handle_handover_preparation_failure(client_id, stream, ho_fail)
                         .await;
@@ -6117,7 +6131,7 @@ impl NgapTask {
     /// timer TNGRELOCoverall, the NG-RAN node shall stop the timer TNGRELOCoverall
     /// and continue to serve the UE" (#538). The return is an RRC re-establishment
     /// committed on this gNB, for example after T304 expired at the target.
-    fn handle_ue_reestablished(&mut self, ue_id: i32) {
+    async fn handle_ue_reestablished(&mut self, ue_id: i32) {
         if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
             ctx.release_if_handover_fails = false;
         }
@@ -6129,6 +6143,7 @@ impl NgapTask {
                 "UE[{ue_id}] returned to the source by RRC re-establishment: \
                  TNGRELOCoverall stopped, the UE is served here"
             );
+            self.stop_forwarding(ue_id).await;
         }
         #[cfg(feature = "nextgsim-nkef")]
         self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCancelled);
@@ -6215,6 +6230,7 @@ impl NgapTask {
             // the HANDOVER CANCEL carries (TS 38.413 §9.3.1.2) and the audit text.
             let refused = match reconfiguration {
                 Some(reconfiguration) => {
+                    let forwards = self.start_forwarding(ue_id, &ho_cmd).await;
                     let msg = RrcMessage::SendHandoverCommand {
                         ue_id,
                         pdu: OctetString::from_slice(&reconfiguration),
@@ -6222,6 +6238,9 @@ impl NgapTask {
                     if self.to_rrc.send(msg) {
                         None
                     } else {
+                        if forwards {
+                            self.stop_forwarding(ue_id).await;
+                        }
                         // A fault inside this gNB, not at the target: what the
                         // target returned was executable (#570).
                         Some((
@@ -6493,9 +6512,18 @@ impl NgapTask {
         let gnb_ip = self.task_base.config.n3_address();
         let mut admitted_list = Vec::new();
         let mut failed_list = Vec::new();
+        // The flows whose data the source can forward (TS 38.413 §9.3.1.20). One that
+        // proposes nothing forwards nothing, as a gNB of before #901.
+        let proposed: HashMap<u8, Vec<u8>> =
+            decode_source_to_target_container(&ho_req.source_to_target_transparent_container)
+                .map(|container| container.dl_forwarding_proposed.into_iter().collect())
+                .unwrap_or_default();
         for session in &ho_req.pdu_sessions {
+            let proposed = proposed
+                .get(&session.pdu_session_id)
+                .map_or(&[][..], Vec::as_slice);
             match self
-                .admit_one_handover_session(ue_id, session, gnb_ip)
+                .admit_one_handover_session(ue_id, session, gnb_ip, proposed)
                 .await
             {
                 Ok(item) => admitted_list.push(item),
@@ -6623,6 +6651,7 @@ impl NgapTask {
         ue_id: i32,
         session: &HandoverRequestSetupItem,
         gnb_ip: std::net::IpAddr,
+        forwarding_proposed: &[u8],
     ) -> Result<PduSessionResourceAdmittedItem, PduSessionResourceFailedToSetupHoAckItem> {
         let psi = session.pdu_session_id;
         let failed =
@@ -6753,12 +6782,33 @@ impl NgapTask {
             session.drb_specs = specs;
         }
 
+        // TS 38.413 §8.4.2.2: no tunnel if the SMF says that there is no forwarding.
+        let forwarded_qfis: Vec<u8> = accepted_qfis
+            .iter()
+            .copied()
+            .filter(|q| !request.data_forwarding_not_possible && forwarding_proposed.contains(q))
+            .collect();
+        let dl_forwarding = if forwarded_qfis.is_empty() {
+            None
+        } else {
+            self.accept_forwarding(ue_id, psi)
+                .await
+                .map(|teid| DlForwarding {
+                    tunnel: GtpTunnelInfo {
+                        address: gnb_ip,
+                        teid,
+                    },
+                    qfis: forwarded_qfis,
+                })
+        };
+
         let transfer = match encode_handover_ack_transfer(&HandoverAckTransferParams {
             dl_tunnel: GtpTunnelInfo {
                 address: gnb_ip,
                 teid: gnb_teid,
             },
             admitted_qfis: accepted_qfis.clone(),
+            dl_forwarding,
             failed_qos_flows: vec![],
             // What this target ACTUALLY applied, not what was asked for -- the AMF has
             // to learn whether the new serving node honoured the policy (issue #32).
@@ -6784,6 +6834,110 @@ impl NgapTask {
             pdu_session_id: psi,
             handover_request_ack_transfer: transfer,
         })
+    }
+
+    /// Opens a tunnel for the downlink packets of PDU session `psi` that the source
+    /// forwards (TS 38.300 §9.2.3.2.3, #901), and gives its TEID.
+    async fn accept_forwarding(&mut self, ue_id: i32, psi: u8) -> Option<u32> {
+        let teid = self.next_downlink_teid();
+        let msg = GtpMessage::AcceptForwarding { ue_id, psi, teid };
+        match self.task_base.gtp_tx.send(msg).await {
+            Ok(()) => Some(teid),
+            Err(e) => {
+                error!("Handover session {psi}: no data forwarding: {e}");
+                None
+            }
+        }
+    }
+
+    /// The HANDOVER COMMAND says to which tunnels the downlink of `ue_id` goes. Returns
+    /// when it goes there, so that the UE is not told to leave before (#901), and whether any
+    /// does.
+    async fn start_forwarding(&self, ue_id: i32, command: &HandoverCommandData) -> bool {
+        let sessions: Vec<_> = command
+            .pdu_session_resource_handover_list
+            .iter()
+            .flatten()
+            .filter_map(|item| {
+                let psi = item.pdu_session_id;
+                match decode_handover_command_transfer(&item.handover_command_transfer) {
+                    Ok(forwarding) => Some((psi, forwarding?)),
+                    Err(e) => {
+                        warn!(
+                            "UE[{ue_id}] PDU session {psi}: no data forwarding, the Handover \
+                             Command Transfer cannot be read: {e}"
+                        );
+                        None
+                    }
+                }
+            })
+            .collect();
+        if sessions.is_empty() {
+            return false;
+        }
+        let (started, answer) = tokio::sync::oneshot::channel();
+        let msg = GtpMessage::StartForwarding {
+            ue_id,
+            sessions,
+            started,
+        };
+        if let Err(e) = self.task_base.gtp_tx.send(msg).await {
+            error!("UE[{ue_id}]: no data forwarding: {e}");
+            return false;
+        }
+        // The GTP task never waits for this one, so the answer comes, or the task has ended.
+        answer.await.is_ok()
+    }
+
+    /// `ue_id` stays on this cell, so its downlink does too.
+    async fn stop_forwarding(&self, ue_id: i32) {
+        let msg = GtpMessage::StopForwarding { ue_id };
+        if let Err(e) = self.task_base.gtp_tx.send(msg).await {
+            error!("GTP not told that UE[{ue_id}] stays: {e}");
+        }
+    }
+
+    /// Sends the UPLINK RAN STATUS TRANSFER (TS 38.413 §8.4.6) of a UE that has the
+    /// command of an N2 handover.
+    async fn handle_drbs_frozen(&self, ue_id: i32, drbs: Vec<DrbStatus>) {
+        let leaving = self
+            .guard_timers
+            .is_pending(GuardTimer::HandoverOverall { ue_id });
+        let Some((ctx, amf_ue_ngap_id)) = self.ue_with_amf_id(ue_id).filter(|_| leaving) else {
+            debug!("UE[{ue_id}] is in no handover any more: no RAN status transfer");
+            return;
+        };
+        let transfer = RanStatusTransfer {
+            amf_ue_ngap_id,
+            ran_ue_ngap_id: ctx.ran_ue_ngap_id as u32,
+            drbs,
+        };
+        match encode_uplink_ran_status_transfer(&transfer) {
+            Ok(data) => {
+                self.send_ngap_ue_associated(ctx.amf_ctx_id, ctx.stream_id, data)
+                    .await;
+                info!(
+                    "UE[{ue_id}]: sent Uplink RAN Status Transfer for {} DRB(s)",
+                    transfer.drbs.len()
+                );
+            }
+            Err(e) => error!("Failed to encode Uplink RAN Status Transfer: {e}"),
+        }
+    }
+
+    /// Takes a DOWNLINK RAN STATUS TRANSFER (TS 38.413 §8.4.7). The handover command of
+    /// this gNB has fullConfig (`build_target_to_source_container`), so the DRBs start at
+    /// COUNT 0, and §8.4.7.2 has the target ignore the status. §8.4.7.3 has it ignore a
+    /// message for a UE without a prepared handover.
+    fn handle_downlink_ran_status_transfer(&self, transfer: &RanStatusTransfer) {
+        let ue_id = self
+            .find_ue_by_ran_id(transfer.ran_ue_ngap_id.into())
+            .map(|ctx| ctx.ue_id);
+        debug!(
+            "Downlink RAN Status Transfer for UE {ue_id:?} with {} DRB(s): not used, full \
+             configuration",
+            transfer.drbs.len()
+        );
     }
 
     /// Demo D442S: how the preparation of `ue_id`'s hinted handover ended, if
@@ -7400,6 +7554,11 @@ impl NgapTask {
                     nr_cell_identity: config.nci & 0xF_FFFF_FFFF,
                 },
                 time_in_source_cell_s: request.time_in_source_cell_s,
+                dl_forwarding_proposed: ctx
+                    .pdu_sessions
+                    .values()
+                    .map(|session| (session.psi, session.qfis()))
+                    .collect(),
             }) {
                 Ok(bytes) => bytes,
                 Err(e) => {
@@ -7420,10 +7579,9 @@ impl NgapTask {
                     .values()
                     .map(|sess| PduSessionResourceHoRequiredItem {
                         pdu_session_id: sess.psi,
-                        // TS 38.413 §9.3.4.12: the transfer's only member is
-                        // `directForwardingPathAvailability`, and this gNB forwards
-                        // nothing during a handover -- so an all-absent transfer is the
-                        // truthful encoding, not a placeholder.
+                        // No direct path: this gNB does not know whether it reaches the
+                        // target's N3 address, but both reach the UPF. The SMF arranges
+                        // the forwarding through it (TS 23.502 §4.9.1.3.2, #901).
                         handover_required_transfer: encode_handover_required_transfer(false)
                             .unwrap_or_default(),
                     })
@@ -7560,6 +7718,11 @@ impl NgapTask {
             });
         match target {
             Some(((amf_ctx_id, stream), Some(amf_ue_ngap_id), ran_ue_ngap_id)) => {
+                // Before the AMF has the path switched (#901)
+                let arrived = GtpMessage::HandoverArrived { ue_id };
+                if let Err(e) = self.task_base.gtp_tx.send(arrived).await {
+                    error!("GTP not told that UE[{ue_id}] has arrived: {e}");
+                }
                 self.send_handover_notify(
                     amf_ctx_id,
                     stream,
@@ -7763,11 +7926,7 @@ impl NgapTask {
                     },
                     // Every flow that this gNB serves (TS 38.413 §9.3.4.8): the SMF
                     // takes the others as released (#953).
-                    accepted_qfis: if sess.qos_flows.is_empty() {
-                        vec![sess.qfi.unwrap_or(1)]
-                    } else {
-                        sess.qos_flows.iter().map(|f| f.qfi).collect()
-                    },
+                    accepted_qfis: sess.qfis(),
                 })
                 .collect();
             // The AMF compares them with its own (TS 33.501 §6.7.3.1, #898)
@@ -9245,7 +9404,7 @@ impl Task for NgapTask {
                         self.send_warning_response(amf_id, response).await;
                     }
                     NgapMessage::UeReestablished { ue_id } => {
-                        self.handle_ue_reestablished(ue_id);
+                        self.handle_ue_reestablished(ue_id).await;
                     }
                     NgapMessage::UeInactivity { ue_id, inactive } => {
                         self.handle_ue_inactivity(ue_id, inactive).await;
@@ -9255,6 +9414,9 @@ impl Task for NgapTask {
                     }
                     NgapMessage::InitiateHandover(request) => {
                         self.handle_initiate_handover(*request).await;
+                    }
+                    NgapMessage::DrbsFrozen { ue_id, drbs } => {
+                        self.handle_drbs_frozen(ue_id, drbs).await;
                     }
                     NgapMessage::HandoverAccessCompleted { ue_id } => {
                         self.handle_handover_access_completed(ue_id).await;
@@ -9354,6 +9516,7 @@ mod ap_id_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod data_forwarding;
     mod drb_identities;
     mod location_reporting;
     mod qos_flows;
@@ -11981,6 +12144,7 @@ pub(crate) mod tests {
                     }],
                     security_indication: None,
                     mbs_sessions_to_join: Vec::new(),
+                    data_forwarding_not_possible: false,
                 })
                 .expect("encode the inner transfer"),
             })
@@ -13496,6 +13660,7 @@ pub(crate) mod tests {
             }],
             security_indication: policy,
             mbs_sessions_to_join,
+            data_forwarding_not_possible: false,
         })
         .expect("encode the setup transfer");
         PduSessionResourceSetupItem {
@@ -15894,7 +16059,7 @@ pub(crate) mod tests {
 
         // The UE comes back.
         let mut h = OnItsWay::new().await;
-        h.task.handle_ue_reestablished(OnItsWay::UE);
+        h.task.handle_ue_reestablished(OnItsWay::UE).await;
         h.boundary(&ended("cancelled")).await;
 
         // TNGRELOCoverall expires, and the AMF releases the UE for it.
@@ -16196,7 +16361,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_ue_returning_by_reestablishment_stops_tngreloc_overall() {
         let (mut task, mut sctp_rx, _, _, _) = handed_over(17).await;
-        task.handle_ue_reestablished(17);
+        task.handle_ue_reestablished(17).await;
         assert!(!task
             .guard_timers
             .is_pending(GuardTimer::HandoverOverall { ue_id: 17 }));
@@ -19866,6 +20031,7 @@ pub(crate) mod tests {
                 nr_cell_identity: 0x20,
             },
             time_in_source_cell_s: 5,
+            dl_forwarding_proposed: Vec::new(),
         })
         .unwrap();
         let pdu = handover_request(
@@ -20382,7 +20548,7 @@ pub(crate) mod tests {
                 "{end}: too early"
             );
             if end == "returned" {
-                task.handle_ue_reestablished(34);
+                task.handle_ue_reestablished(34).await;
             }
             if end == "expiry" {
                 let deadline = task.guard_timers.deadline(prep).expect("still runs");
