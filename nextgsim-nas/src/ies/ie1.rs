@@ -687,12 +687,18 @@ impl InformationElement1 for IeImeiSvRequest {
 pub struct IeMicoIndication {
     /// Registration area allocation indication
     pub raai: RegistrationAreaAllocationIndication,
+    /// Strictly periodic registration timer indication (SPRTI): "strictly periodic
+    /// registration timer supported"
+    pub strictly_periodic: bool,
 }
 
 impl IeMicoIndication {
     /// Create a new MICO Indication IE
     pub fn new(raai: RegistrationAreaAllocationIndication) -> Self {
-        Self { raai }
+        Self {
+            raai,
+            strictly_periodic: false,
+        }
     }
 }
 
@@ -700,11 +706,14 @@ impl InformationElement1 for IeMicoIndication {
     fn decode(val: u8) -> Result<Self, Ie1Error> {
         let raai = RegistrationAreaAllocationIndication::try_from(val & 0x01)
             .map_err(|_| Ie1Error::InvalidValue(val, "RegistrationAreaAllocationIndication"))?;
-        Ok(Self { raai })
+        Ok(Self {
+            raai,
+            strictly_periodic: val & 0x02 != 0,
+        })
     }
 
     fn encode(&self) -> u8 {
-        self.raai.into()
+        u8::from(self.raai) | (u8::from(self.strictly_periodic) << 1)
     }
 }
 
@@ -1155,6 +1164,24 @@ mod tests {
             decoded.raai,
             RegistrationAreaAllocationIndication::Allocated
         );
+        assert!(!decoded.strictly_periodic);
+    }
+
+    /// TS 24.501 §9.11.3.31: SPRTI is bit 2, RAAI bit 1, and bits 3 and 4 are spare.
+    #[test]
+    fn the_mico_indication_carries_the_strictly_periodic_timer_856() {
+        let strict = IeMicoIndication::decode(0b0010).unwrap();
+        assert!(strict.strictly_periodic);
+        assert_eq!(
+            strict.raai,
+            RegistrationAreaAllocationIndication::NotAllocated
+        );
+        assert_eq!(strict.encode(), 0b0010);
+
+        let both = IeMicoIndication::decode(0b1111).unwrap();
+        assert!(both.strictly_periodic);
+        assert_eq!(both.raai, RegistrationAreaAllocationIndication::Allocated);
+        assert_eq!(both.encode(), 0b0011, "the spare bits are not sent");
     }
 
     #[test]
