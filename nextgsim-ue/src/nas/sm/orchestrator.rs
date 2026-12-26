@@ -30,9 +30,7 @@ use std::collections::HashMap;
 
 use tracing::{debug, info, warn};
 
-use nextgsim_common::config::{
-    PduSessionType as ConfigPduSessionType, SessionConfig as ConfigSessionConfig, UeConfig,
-};
+use nextgsim_common::config::{PduSessionType as ConfigPduSessionType, UeConfig};
 use nextgsim_nas::enums::SmMessageType as NasSmMessageType;
 use nextgsim_nas::header::PlainSmHeader;
 use nextgsim_nas::ies::ie1::{PayloadContainerType, RequestType};
