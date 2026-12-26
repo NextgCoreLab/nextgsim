@@ -9449,6 +9449,20 @@ mod tests {
         }
     }
 
+    /// #1022: the SCell of this gNB is not a neighbour, though one may have its PCI.
+    #[tokio::test]
+    async fn the_scell_is_no_forbidden_neighbour_1022() {
+        for (scell, forbidden) in [(None, true), (Some(42), false), (Some(43), true)] {
+            let mut config = neighbour_1050(test_config());
+            config.scell_phys_cell_id = scell;
+            let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(config, 16);
+            let mut task = RrcTask::new(task_base);
+            task.handle_forbidden_neighbours(7, vec![1050]);
+            assert_eq!(task.is_forbidden_neighbour(7, 42), forbidden, "{scell:?}");
+        }
+    }
+
     /// #1022: a neighbour's PLMN goes to NGAP with it.
     #[tokio::test]
     async fn the_plmn_of_a_neighbour_is_that_of_the_target_1022() {

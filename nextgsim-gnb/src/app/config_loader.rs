@@ -869,6 +869,16 @@ upf_port: 2152
         assert!(validate_gnb_config(&config).is_ok());
     }
 
+    /// #1022: an ARP priority level is 1 to 15; another one is refused at start.
+    #[test]
+    fn a_wrong_emergency_arp_is_refused() {
+        for (level, ok) in [(15, true), (16, false)] {
+            let mut config = valid_config();
+            config.emergency_arp_priority_level = Some(level);
+            assert_eq!(validate_gnb_config(&config).is_ok(), ok, "{level}");
+        }
+    }
+
     /// #942: a NID is 11 hexadecimal digits; another one is refused at start.
     #[test]
     fn a_wrong_nid_is_refused() {

@@ -249,6 +249,47 @@ async fn every_drb_of_a_session_gets_its_keys_952() {
     }
 }
 
+/// #1022: a modify gives a flow another ARP, which can be that of emergency services.
+/// [`modify`] states the ARP 8.
+#[tokio::test]
+async fn a_modify_gives_a_flow_another_arp_1022() {
+    let (mut task, mut rrc, _gtp, _rls) = task_with_live_receivers(UE).await;
+    key_ue(&mut task, UE, 2, 2);
+    let config = std::sync::Arc::make_mut(&mut task.task_base.config);
+    config.emergency_arp_priority_level = Some(8);
+    config.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
+        nci: 0x20,
+        tac: 1,
+        plmn: None,
+        gnb_id_length: None,
+        position: None,
+    }];
+    let list = MobilityRestrictions {
+        serving_plmn: [0x21, 0x43, 0x65],
+        serving_nid: None,
+        equivalent_plmns: Vec::new(),
+        nr_restricted_plmns: Vec::new(),
+        forbidden_areas: Vec::new(),
+    };
+    let mut item = setup(3, &[(1, 9)]);
+    let mut data = decode_setup_request_transfer(&item.transfer).expect("transfer");
+    data.qos_flows[0].arp_priority_level = 9;
+    item.transfer = encode_setup_request_transfer(&data).expect("transfer");
+    task.use_mobility_restrictions(UE, Some(list));
+    let gnb_ip = "10.0.0.1".parse().expect("address");
+    task.setup_one_pdu_session(UE, &item, gnb_ip)
+        .await
+        .expect("set up");
+    modify(&mut task, &[(1, Some(9))], &[]).await;
+    let mut told = Vec::new();
+    while let Ok(msg) = rrc.try_recv() {
+        if let TaskMessage::Message(RrcMessage::ForbiddenNeighbours { cells, .. }) = msg {
+            told.push(cells);
+        }
+    }
+    assert_eq!(told, [vec![0x20], Vec::new()]);
+}
+
 /// #869: a modify leaves the default flow, whatever flows it names, until it releases
 /// that flow. Then the session's first flow is the default one.
 #[tokio::test]

@@ -232,18 +232,16 @@ async fn an_equivalent_plmn_is_a_target() {
 fn told_neighbours(gnb: &mut Gnb) -> Vec<Vec<u64>> {
     let mut told = Vec::new();
     while let Ok(msg) = gnb.rrc.try_recv() {
-        if let TaskMessage::Message(RrcMessage::ForbiddenNeighbours { ue_id: 1, cells }) = msg {
+        if let TaskMessage::Message(RrcMessage::ForbiddenNeighbours { cells, .. }) = msg {
             told.push(cells);
         }
     }
     told
 }
 
-/// RRC learns which neighbours it must leave out, whenever they change. While the UE has
-/// a flow with the ARP of emergency services there is none (§8.3.1.2).
-#[tokio::test]
-async fn rrc_is_told_the_forbidden_neighbours() {
-    let (mut gnb, ran) = gnb_with_ue().await;
+/// A neighbour in the tracking areas 1 and 2, one of [`EQUIVALENT`], and the ARP 8 as that
+/// of emergency services.
+fn configure_neighbours(gnb: &mut Gnb) {
     let neighbour = |nci, tac, plmn| HandoverNeighbourConfig {
         nci,
         tac,
@@ -258,6 +256,24 @@ async fn rrc_is_told_the_forbidden_neighbours() {
         neighbour(0x30, 2, None),
         neighbour(0x40, 1, Some(EQUIVALENT)),
     ];
+}
+
+/// The target of a handover admits a flow with the ARP of emergency services.
+#[tokio::test]
+async fn an_emergency_flow_of_a_handover_lifts_the_restrictions() {
+    let mut gnb = Gnb::new(&[(1, 0)]);
+    configure_neighbours(&mut gnb);
+    gnb.receive(1, 1, &handover_request(Some(forbids(1)))).await;
+    let told = told_neighbours(&mut gnb);
+    assert_eq!(told, [vec![0x20, 0x40], Vec::new()]);
+}
+
+/// RRC learns which neighbours it must leave out, whenever they change. While the UE has
+/// a flow with the ARP of emergency services there is none (§8.3.1.2).
+#[tokio::test]
+async fn rrc_is_told_the_forbidden_neighbours() {
+    let (mut gnb, ran) = gnb_with_ue().await;
+    configure_neighbours(&mut gnb);
     let request = with_list(initial_context_setup(7, ran), &forbids(1));
     gnb.receive(1, 1, &request).await;
     assert_eq!(told_neighbours(&mut gnb), [vec![0x20, 0x40]]);
