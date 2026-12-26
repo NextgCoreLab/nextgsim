@@ -63,6 +63,11 @@ impl DrbSessions {
             .fold(0, |bits, &psi| bits | (1 << psi))
     }
 
+    /// The identities of the DRBs, in order.
+    pub fn drb_ids(&self) -> Vec<u8> {
+        self.drbs.keys().copied().collect()
+    }
+
     /// What [`Self::apply`] will change: the DRBs of the current configuration that are
     /// released (§5.3.5.6.4), and those of the `drb-ToAddModList` that are "not part of
     /// the current UE configuration" (§5.3.5.6.5).
@@ -296,6 +301,7 @@ mod tests {
         assert_eq!(drbs.changes(&add(1, 1), false), changes(&[], &[(1, 1)]));
         drbs.apply(&add(1, 1), false);
         drbs.apply(&add(2, 2), false);
+        assert_eq!(drbs.drb_ids(), [1, 2]);
         assert_eq!(drbs.changes(&add(1, 1), false), DrbChanges::default());
         assert_eq!(drbs.changes(&release(&[1, 9]), false), changes(&[1], &[]));
         assert_eq!(

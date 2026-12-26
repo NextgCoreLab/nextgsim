@@ -6,6 +6,7 @@
 pub mod access_barring;
 pub mod ai_ml_config;
 pub mod conditional_handover;
+pub mod counter_check;
 pub mod dcch_dispatch;
 pub mod drb_l2_config;
 pub mod handover_preparation;
@@ -39,6 +40,7 @@ pub mod xr_cdrx;
 pub use access_barring::*;
 pub use ai_ml_config::*;
 pub use conditional_handover::*;
+pub use counter_check::*;
 pub use dcch_dispatch::*;
 pub use drb_l2_config::{
     drb_logical_channel_config, drb_pdcp_config, drb_rlc_config, received_logical_channel_config,

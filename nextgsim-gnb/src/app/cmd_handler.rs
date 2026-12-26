@@ -162,6 +162,9 @@ impl<'a> GnbCmdHandler<'a> {
             GnbCliCommandType::UeList => self.handle_ue_list(response_addr),
             GnbCliCommandType::UeInfo { ue_id } => self.handle_ue_info(*ue_id, response_addr),
             GnbCliCommandType::UeRelease { ue_id } => self.handle_ue_release(*ue_id, response_addr),
+            GnbCliCommandType::CounterCheck { ue_id } => {
+                self.handle_counter_check(*ue_id, response_addr)
+            }
             GnbCliCommandType::UeSuspend {
                 ue_id,
                 t380_minutes,
@@ -296,6 +299,25 @@ impl<'a> GnbCmdHandler<'a> {
         )
     }
 
+    /// Handles the COUNTER-CHECK command (TS 38.331 §5.3.6, #938). The RRC task does the
+    /// check and logs its result.
+    fn handle_counter_check(&self, ue_id: i32, response_addr: Option<SocketAddr>) -> CliResponse {
+        if !cfg!(feature = "drb-pdcp") {
+            return CliResponse::error(
+                "counter-check needs a gNB built with drb-pdcp: the DRBs have no COUNT without it"
+                    .to_string(),
+                response_addr,
+            );
+        }
+        if !self.ue_contexts.contains_key(&ue_id) {
+            return CliResponse::error(format!("UE not found with ID: {ue_id}"), response_addr);
+        }
+        CliResponse::success(
+            format!("Checking the COUNTs of UE {ue_id}; the result is in the gNB log"),
+            response_addr,
+        )
+    }
+
     /// Handles the UE-SUSPEND command (TS 38.331 §5.3.8.3, issue #38).
     ///
     /// Validates the UE and the `t380` before the App task forwards anything: an
@@ -389,6 +411,7 @@ impl<'a> GnbCmdHandler<'a> {
 /// - `ue-list` - List connected UEs
 /// - `ue-info <ue_id>` - Show UE details
 /// - `ue-release <ue_id>` - Release UE context
+/// - `counter-check <ue_id>` - Compare the COUNTs of a UE's DRBs with those of the UE
 /// - `ue-suspend <ue_id> [t380_minutes]` - Suspend a UE to RRC_INACTIVE
 /// - `xn-path-switch <ue_id> <source_amf_ue_ngap_id>` - Report an Xn handover-in
 /// - `ran-config-update [amf_id]` - Send a RAN Configuration Update (all AMFs if omitted)
@@ -429,6 +452,13 @@ pub fn parse_cli_command(input: &str) -> Result<GnbCliCommandType, String> {
                 .parse::<i32>()
                 .map_err(|_| format!("Invalid UE ID: {}", tokens[1]))?;
             Ok(GnbCliCommandType::UeRelease { ue_id })
+        }
+        "counter-check" => {
+            let token = tokens.get(1).ok_or("Usage: counter-check <ue_id>")?;
+            let ue_id = token
+                .parse::<i32>()
+                .map_err(|_| format!("Invalid UE ID: {token}"))?;
+            Ok(GnbCliCommandType::CounterCheck { ue_id })
         }
         // `xn-path-switch <ue_id> <source_amf_ue_ngap_id>`. Both arguments are required:
         // the source's AMF UE NGAP ID is what an Xn peer would have supplied, and there is
@@ -605,6 +635,29 @@ mod tests {
     fn test_parse_ue_release_command() {
         let cmd = parse_cli_command("ue-release 123").unwrap();
         assert!(matches!(cmd, GnbCliCommandType::UeRelease { ue_id: 123 }));
+    }
+
+    #[test]
+    fn counter_check_parses_a_ue_id_938() {
+        assert!(matches!(
+            parse_cli_command("counter-check 7"),
+            Ok(GnbCliCommandType::CounterCheck { ue_id: 7 })
+        ));
+        assert!(parse_cli_command("counter-check").is_err());
+        assert!(parse_cli_command("counter-check x").is_err());
+    }
+
+    /// Refused for an unknown UE, and in a build whose DRBs have no COUNT.
+    #[test]
+    fn counter_check_needs_a_ue_and_drb_pdcp_938() {
+        let task_base = create_task_base(test_config());
+        let status_info = GnbStatusInfo::new();
+        let ue_contexts = HashMap::from([(42, UeContext::new(42, 4200))]);
+        let amf_contexts = HashMap::new();
+        let handler = GnbCmdHandler::new(&task_base, &status_info, &ue_contexts, &amf_contexts);
+        let ask = |ue_id| handler.handle_command(&GnbCliCommandType::CounterCheck { ue_id }, None);
+        assert!(ask(999).is_error);
+        assert_eq!(ask(42).is_error, !cfg!(feature = "drb-pdcp"));
     }
 
     #[test]

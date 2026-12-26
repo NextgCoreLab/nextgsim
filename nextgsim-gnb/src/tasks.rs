@@ -275,6 +275,9 @@ pub enum GnbCliCommandType {
     UeInfo { ue_id: i32 },
     /// Release UE context
     UeRelease { ue_id: i32 },
+    /// Check the COUNTs of a UE's DRBs (TS 38.331 §5.3.6, #938). By command only: when a
+    /// gNB does it is left to the operator (TS 33.501 §6.13).
+    CounterCheck { ue_id: i32 },
     /// Suspend a UE to RRC_INACTIVE (TS 38.331 §5.3.8.3, issue #38).
     ///
     /// Operator-triggered for the same reason `RanConfigUpdate` is: nothing in a
@@ -730,6 +733,19 @@ pub enum RrcMessage {
     SignalRestored {
         /// UE ID
         ue_id: i32,
+    },
+    /// Check the COUNTs of a UE's DRBs against those of the UE (from the CLI,
+    /// TS 38.331 §5.3.6, #938)
+    CounterCheck {
+        /// UE ID
+        ue_id: i32,
+    },
+    /// The COUNTs of a UE's DRBs (from RLS), as [`RlsMessage::ReadDrbCounts`] asked
+    DrbCounts {
+        /// UE ID
+        ue_id: i32,
+        /// The DRBs that have a PDCP entity
+        counts: Vec<nextgsim_rrc::procedures::counter_check::CountInfo>,
     },
     /// User data waits for a UE in RRC_INACTIVE (from RLS), once for all that waits.
     DownlinkDataWaiting {
@@ -1225,6 +1241,12 @@ pub enum RlsMessage {
         psi: i32,
         /// The DRB identities the session's bearers were set up with
         drb_ids: Vec<i32>,
+    },
+    /// Asks for the COUNTs of a UE's DRBs (from RRC, #938). Answered with
+    /// [`RrcMessage::DrbCounts`].
+    ReadDrbCounts {
+        /// UE ID
+        ue_id: i32,
     },
     /// DRBs of a UE are released (from NGAP, #988): their entities go, and what still
     /// comes on them is discarded until one is set up again.

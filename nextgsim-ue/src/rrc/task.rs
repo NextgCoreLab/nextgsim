@@ -89,6 +89,9 @@ use nextgsim_pdcp::srb_security::{MAC_I_LEN, SRB_HEADER_LEN};
 use nextgsim_rls::RrcChannel;
 use nextgsim_rrc::codec::{decode_rrc, BCCH_DL_SCH_Message, CellGroupConfig, RadioBearerConfig};
 use nextgsim_rrc::procedures::conditional_handover::decode_cho_config;
+use nextgsim_rrc::procedures::counter_check::{
+    encode_counter_check_response, CountInfo, CounterCheckData,
+};
 use nextgsim_rrc::procedures::dcch_dispatch::{
     dispatch_dl_ccch, dispatch_dl_dcch, DlCcchMessage, DlDcchMessage, SIM_RECONFIGURATION_WITH_CHO,
     SIM_RECONFIGURATION_WITH_SCELL,
@@ -3670,9 +3673,10 @@ impl RrcTask {
                 info!("Received UECapabilityEnquiry from cell {}", cell_id);
                 self.handle_ue_capability_enquiry(&enquiry).await;
             }
+            Ok(DlDcchMessage::CounterCheck(check)) => self.handle_counter_check(check).await,
             Ok(DlDcchMessage::Unsupported) => {
                 debug!(
-                    "Unhandled DL-DCCH message from cell {}: counterCheck, \
+                    "Unhandled DL-DCCH message from cell {}: \
                      mobilityFromNRCommand, a spare or messageClassExtension",
                     cell_id
                 );
@@ -3691,6 +3695,47 @@ impl RrcTask {
                     );
                 }
             }
+        }
+    }
+
+    /// CounterCheck (TS 38.331 §5.3.6.3, #938): the COUNTs are in the RLS task, which
+    /// answers with [`RrcMessage::DrbCounts`].
+    async fn handle_counter_check(&mut self, check: CounterCheckData) {
+        // It is always integrity protected (TS 33.501 §6.13), and the answer tells how
+        // much the UE has sent.
+        if self.srb1_pdcp.is_none() {
+            warn!("Ignoring a CounterCheck: AS security is not active");
+            return;
+        }
+        let established = self.drb_sessions.drb_ids();
+        self.send_rls(RlsMessage::ReadDrbCounts { check, established })
+            .await;
+    }
+
+    /// Answers a CounterCheck with the COUNTs of the DRBs, unless the connection it came
+    /// on has ended.
+    async fn answer_counter_check(
+        &mut self,
+        check: &CounterCheckData,
+        established: &[u8],
+        counts: &[CountInfo],
+    ) {
+        if self.srb1_pdcp.is_none() {
+            debug!("A CounterCheck is not answered: the connection has ended");
+            return;
+        }
+        let answer = check.answer(established, counts);
+        info!(
+            "CounterCheck: {} DRBs asked for, {} differ",
+            check.drbs.len(),
+            answer.drbs.len()
+        );
+        match encode_counter_check_response(&answer) {
+            Ok(pdu) => {
+                self.send_uplink_rrc(RrcChannel::UlDcch, OctetString::from_slice(&pdu))
+                    .await;
+            }
+            Err(e) => error!("Failed to encode CounterCheckResponse: {e}"),
         }
     }
 
@@ -7364,6 +7409,14 @@ impl Task for RrcTask {
                             }
                             RrcMessage::RegisteredIdentity { identity } => {
                                 self.registered_identity = identity;
+                            }
+                            RrcMessage::DrbCounts {
+                                check,
+                                established,
+                                counts,
+                            } => {
+                                self.answer_counter_check(&check, &established, &counts)
+                                    .await;
                             }
                             RrcMessage::DownlinkRrcDelivery { cell_id, channel, pdu } => {
                                 self.handle_downlink_rrc(cell_id, channel, pdu).await;
@@ -13642,6 +13695,67 @@ mod tests {
                 }
             }
             assert_eq!(got, [nas], "the deciphered NAS reaches NAS once");
+        });
+    }
+
+    /// #938, TS 38.331 §5.3.6.3: the UE answers a protected CounterCheck, with the DRBs
+    /// whose COUNTs differ, and ignores one without AS security.
+    #[test]
+    fn a_counter_check_is_answered_with_the_counts_that_differ_938() {
+        use nextgsim_rrc::procedures::counter_check::{
+            decode_counter_check_response, encode_counter_check,
+        };
+        let count = |drb_id, uplink, downlink| CountInfo {
+            drb_id,
+            uplink,
+            downlink,
+        };
+        let check = CounterCheckData {
+            rrc_transaction_id: 2,
+            drbs: vec![count(1, 1000, 1000).msb(), count(2, 0, 0).msb()],
+        };
+        let plain = encode_counter_check(&check).expect("encode");
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(as_security_on_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            task.serving_cell_id = Some(1);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&plain))
+                .await;
+            assert!(rls_rx.try_recv().is_err(), "no AS security");
+
+            task.set_pending_kgnb(TEST_KGNB);
+            deliver_gnb_smc(&mut task, 0).await;
+            let _ = next_uplink_rrc(&mut rls_rx); // the Complete
+            let gnb = gnb_srb_security();
+            let protected = gnb.protect(1, SRB1_BEARER, DIRECTION_DOWNLINK, &plain);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&protected))
+                .await;
+            let asked = std::iter::from_fn(|| rls_rx.try_recv().ok()).find_map(|msg| match msg {
+                TaskMessage::Message(RlsMessage::ReadDrbCounts { check, established }) => {
+                    Some((check, established))
+                }
+                _ => None,
+            });
+            assert_eq!(asked, Some((check.clone(), vec![])), "RLS has the COUNTs");
+
+            for (ul_count, own, listed) in [
+                (1, count(1, 1001, 1000), vec![]),
+                (2, count(1, 1001, 5), vec![count(1, 1001, 5)]),
+            ] {
+                task.answer_counter_check(&check, &[1, 2], &[own]).await;
+                let (channel, sent) = next_uplink_rrc(&mut rls_rx);
+                assert_eq!(channel, RrcChannel::UlDcch);
+                let opened = gnb
+                    .unprotect(ul_count, SRB1_BEARER, DIRECTION_UPLINK, sent.data())
+                    .expect("protected");
+                let answer = decode_counter_check_response(&opened).expect("a response");
+                assert_eq!((answer.rrc_transaction_id, answer.drbs), (2, listed));
+            }
+
+            task.srb1_pdcp = None;
+            task.answer_counter_check(&check, &[1, 2], &[]).await;
+            assert!(rls_rx.try_recv().is_err(), "the connection has ended");
         });
     }
 

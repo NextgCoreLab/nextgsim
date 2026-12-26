@@ -43,7 +43,7 @@
 /// Number of RRC procedures tracked independently per UE. Must equal the number
 /// of `RrcProcedure` variants; `RrcProcedure::index` indexes into an array of
 /// this length.
-const PROC_COUNT: usize = 5;
+const PROC_COUNT: usize = 6;
 
 /// Wave-6 C4-final wire-safety gate — **satisfied** by issue #151.
 ///
@@ -75,6 +75,8 @@ pub enum RrcProcedure {
     /// RRCReestablishment ↔ RRCReestablishmentComplete (TS 38.331 §5.3.7,
     /// DL-DCCH / SRB1).
     Reestablishment,
+    /// CounterCheck ↔ CounterCheckResponse (TS 38.331 §5.3.6).
+    CounterCheck,
 }
 
 impl RrcProcedure {
@@ -86,6 +88,7 @@ impl RrcProcedure {
             RrcProcedure::Reconfiguration => 2,
             RrcProcedure::UeCapability => 3,
             RrcProcedure::Reestablishment => 4,
+            RrcProcedure::CounterCheck => 5,
         }
     }
 }
