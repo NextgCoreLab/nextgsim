@@ -1528,6 +1528,7 @@ async fn d442s_rig(senf: SenF, demo: Option<&'static nextgsim_demo::DemoRuntime>
     cfg.handover_neighbours = vec![nextgsim_common::config::HandoverNeighbourConfig {
         nci: 0x20,
         tac: 1,
+        plmn: None,
         gnb_id_length: None,
         position: None,
     }];

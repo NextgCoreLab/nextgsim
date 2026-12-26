@@ -548,6 +548,8 @@ pub struct QosFlowParameters {
     pub five_qi: Option<u16>,
     /// Whether the flow carries a GBR QoS Flow Information.
     pub gbr: bool,
+    /// ARP priority level (1..15)
+    pub arp_priority_level: u8,
 }
 
 impl QosFlowParameters {
@@ -559,6 +561,10 @@ impl QosFlowParameters {
                 QosCharacteristics::Choice_Extensions(_) => None,
             },
             gbr: params.gbr_qos_information.is_some(),
+            arp_priority_level: params
+                .allocation_and_retention_priority
+                .priority_level_arp
+                .0,
         }
     }
 }
@@ -689,16 +695,16 @@ pub fn decode_setup_request_transfer(
                         .iter()
                         .map(|item| {
                             let params = &item.qos_flow_level_qos_parameters;
-                            let QosFlowParameters { five_qi, gbr } =
-                                QosFlowParameters::from_asn(params);
+                            let QosFlowParameters {
+                                five_qi,
+                                gbr,
+                                arp_priority_level,
+                            } = QosFlowParameters::from_asn(params);
                             QosFlowSetupInfo {
                                 qfi: item.qos_flow_identifier.0,
                                 five_qi,
                                 gbr,
-                                arp_priority_level: params
-                                    .allocation_and_retention_priority
-                                    .priority_level_arp
-                                    .0,
+                                arp_priority_level,
                                 qos_monitoring_request: qos_monitoring_request_of(params),
                             }
                         })
@@ -1948,6 +1954,7 @@ mod tests {
                     parameters: Some(QosFlowParameters {
                         five_qi: Some(9),
                         gbr: false,
+                        arp_priority_level: 8,
                     }),
                 },
                 QosFlowAddOrModify {

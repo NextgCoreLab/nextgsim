@@ -478,6 +478,11 @@ pub struct GnbConfig {
     /// identity, its tracking area, or a warning without an area.
     #[serde(default)]
     pub emergency_area_ids: Vec<u32>,
+    /// The ARP priority level (1 to 15) that the core gives the QoS flows of emergency
+    /// services. While a UE has such a flow, no roaming and no access restriction applies
+    /// to it (TS 38.413 §8.3.1.2, TS 23.501 §5.16.4.3). `None`: no flow lifts them.
+    #[serde(default)]
+    pub emergency_arp_priority_level: Option<u8>,
     /// `a3-Offset` in dB for the CHO execution condition (TS 38.331 §5.5.4.4).
     ///
     /// The neighbour must beat the serving cell by this much. Defaults to 3 dB, the
@@ -1124,6 +1129,7 @@ impl Default for GnbConfig {
             scell_phys_cell_id: None,
             ims_voice_over_nr: false,
             emergency_area_ids: Vec::new(),
+            emergency_arp_priority_level: None,
             conditional_handover: false,
             cho_a3_offset_db: default_cho_a3_offset_db(),
             cho_hysteresis_db: default_cho_hysteresis_db(),
@@ -1248,6 +1254,16 @@ impl GnbConfig {
         match self.emergency_area_ids.iter().find(|id| **id > 0xFF_FFFF) {
             Some(id) => Err(format!("emergency_area_ids: {id:#x} is wider than 24 bits")),
             None => Ok(()),
+        }
+    }
+
+    /// Why [`Self::emergency_arp_priority_level`] is unusable, if it is.
+    pub fn validate_emergency_arp(&self) -> Result<(), String> {
+        match self.emergency_arp_priority_level {
+            Some(level) if !(1..=15).contains(&level) => Err(format!(
+                "emergency_arp_priority_level: {level} is not 1 to 15"
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -2010,6 +2026,9 @@ pub struct HandoverNeighbourConfig {
     pub nci: u64,
     /// The neighbour cell's Tracking Area Code.
     pub tac: u32,
+    /// The neighbour cell's PLMN. Absent: this gNB's own.
+    #[serde(default)]
+    pub plmn: Option<Plmn>,
     /// The neighbour's gNB ID length in bits (22..32). Absent: this gNB's own.
     #[serde(default)]
     pub gnb_id_length: Option<u8>,
@@ -4539,6 +4558,7 @@ mod tests {
         let n = HandoverNeighbourConfig {
             nci: 0x000000020,
             tac: 1,
+            plmn: None,
             gnb_id_length: None,
             position: None,
         };
@@ -4547,6 +4567,7 @@ mod tests {
         let n = HandoverNeighbourConfig {
             nci: 0x123456789,
             tac: 1,
+            plmn: None,
             gnb_id_length: Some(24),
             position: None,
         };
@@ -4570,6 +4591,17 @@ mod tests {
         assert_eq!(m.start_after_secs, 0.0);
         let n: HandoverNeighbourConfig = serde_yaml::from_str("{nci: 0x20, tac: 1}").unwrap();
         assert_eq!(n.gnb_id_length, None);
+    }
+
+    /// #1022: no emergency ARP by default, else a level of 1 to 15.
+    #[test]
+    fn the_emergency_arp_is_checked_1022() {
+        let mut config = GnbConfig::default();
+        assert_eq!(config.emergency_arp_priority_level, None);
+        for (level, ok) in [(0, false), (1, true), (15, true), (16, false)] {
+            config.emergency_arp_priority_level = Some(level);
+            assert_eq!(config.validate_emergency_arp().is_ok(), ok, "{level}");
+        }
     }
 
     /// #900: no emergency areas by default, at most 256 of 24 bits each.

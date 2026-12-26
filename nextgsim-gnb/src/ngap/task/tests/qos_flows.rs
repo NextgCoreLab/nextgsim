@@ -32,6 +32,14 @@ pub(super) fn setup(psi: u8, flows: &[(u8, u16)]) -> PduSessionResourceSetupItem
     item
 }
 
+/// A non-GBR flow with the ARP that [`setup`] and [`modify`] give.
+fn flow(qfi: u8, five_qi: u16) -> QosFlow {
+    QosFlow {
+        arp_priority_level: Some(8),
+        ..QosFlow::new(qfi, Some(five_qi))
+    }
+}
+
 /// Gives UE [`UE`] the PDU session 3 with `flows`.
 async fn set_up(task: &mut NgapTask, flows: &[(u8, u16)]) {
     let gnb_ip = "10.0.0.1".parse().expect("address");
@@ -158,14 +166,11 @@ async fn a_gbr_flow_that_a_modify_adds_gets_the_gbr_drb_952() {
         assert_eq!(drbs(&sent[0]), vec![(3, vec![1, 2], false)]);
         vec![3]
     };
-    assert_eq!(
-        told_flows(&mut gtp),
-        (Some(1), vec![QosFlow::new(2, Some(1))])
-    );
+    assert_eq!(told_flows(&mut gtp), (Some(1), vec![flow(2, 1)]));
 
     modify(&mut task, &[(2, None)], &[]).await;
     assert!(reconfigurations(&mut rrc).is_empty(), "nothing to change");
-    assert_eq!(told_flows(&mut gtp).1, vec![QosFlow::new(2, Some(1))]);
+    assert_eq!(told_flows(&mut gtp).1, vec![flow(2, 1)]);
 
     let session = &task.find_ue_context(UE).expect("UE").pdu_sessions[&3];
     let ids: Vec<u8> = session.drbs.iter().map(|d| d.0).collect();
@@ -259,10 +264,7 @@ async fn a_modify_leaves_the_default_flow_869() {
     assert_eq!(told_flows(&mut gtp).0, Some(2));
     let session = &task.find_ue_context(UE).expect("UE").pdu_sessions[&3];
     assert_eq!(session.qfi, Some(2));
-    assert_eq!(
-        session.qos_flows,
-        vec![QosFlow::new(2, Some(1)), QosFlow::new(4, Some(9))]
-    );
+    assert_eq!(session.qos_flows, vec![flow(2, 1), flow(4, 9)]);
 }
 
 fn with_sctp() -> (
@@ -405,6 +407,7 @@ async fn the_ue_ambr_reaches_the_gtp_task_from_every_message_891() {
     // DOWNLINK NAS TRANSPORT
     for rate in [ambr(1000, 100), None] {
         let nas = DownlinkNasTransportData {
+            mobility_restrictions: None,
             ue_aggregate_max_bit_rate: rate.clone(),
             amf_ue_ngap_id: 4242,
             ran_ue_ngap_id,

@@ -79,6 +79,9 @@ pub enum ConfigValidationError {
     /// Unusable `emergency_area_ids`
     #[error("Invalid emergency area: {0}")]
     InvalidEmergencyArea(String),
+    /// Unusable `emergency_arp_priority_level`
+    #[error("Invalid emergency ARP: {0}")]
+    InvalidEmergencyArp(String),
     /// Unusable `uac_barring`
     #[error("Invalid uac_barring: {0}")]
     InvalidUacBarring(String),
@@ -325,6 +328,9 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
     config
         .validate_emergency_area_ids()
         .map_err(ConfigValidationError::InvalidEmergencyArea)?;
+    config
+        .validate_emergency_arp()
+        .map_err(ConfigValidationError::InvalidEmergencyArp)?;
     crate::rrc::system_info::check_uac_barring(config)
         .map_err(ConfigValidationError::InvalidUacBarring)?;
 

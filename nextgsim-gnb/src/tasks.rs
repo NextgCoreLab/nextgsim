@@ -337,6 +337,8 @@ pub struct HandoverInitiation {
     pub target_gnb_id: u32,
     /// Tracking Area Code of the target
     pub target_tac: u32,
+    /// PLMN of the target. `None`: this gNB's own.
+    pub target_plmn: Option<nextgsim_common::Plmn>,
     /// 36-bit NR Cell Identity of the target cell.
     ///
     /// Distinct from `target_gnb_id`: the AMF routes on the gNB ID and the **target**
@@ -1017,6 +1019,14 @@ pub enum RrcMessage {
         /// For how long.
         hold: std::time::Duration,
     },
+    /// The configured neighbours a UE may not be handed over to, by NR Cell Identity (from
+    /// NGAP, #1022). Replaces the ones told before.
+    ForbiddenNeighbours {
+        /// The UE.
+        ue_id: i32,
+        /// The NCIs of its forbidden neighbours.
+        cells: Vec<u64>,
+    },
     /// An energy-saving agent switched this cell off: bar it until restart
     /// (from the Agent task, nextgsim#483).
     EnergySwitchOff,
@@ -1105,6 +1115,8 @@ pub struct QosFlow {
     pub five_qi: Option<u16>,
     /// Whether the core gave it GBR parameters
     pub gbr: bool,
+    /// Its ARP priority level, if the core stated one
+    pub arp_priority_level: Option<u8>,
 }
 
 impl QosFlow {
@@ -1114,6 +1126,7 @@ impl QosFlow {
             qfi,
             five_qi,
             gbr: false,
+            arp_priority_level: None,
         }
     }
 

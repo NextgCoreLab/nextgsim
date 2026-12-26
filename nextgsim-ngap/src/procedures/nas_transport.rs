@@ -118,6 +118,9 @@ pub struct DownlinkNasTransportData {
     /// §8.6.2.2 the NG-RAN node triggers UE Radio Capability Info Indication once
     /// it has retrieved the capability from the UE.
     pub ue_capability_info_requested: bool,
+    /// Mobility Restriction List (optional, TS 38.413 §9.3.1.85)
+    pub mobility_restrictions:
+        Option<crate::procedures::mobility_restriction::MobilityRestrictions>,
 }
 
 /// Build a Downlink NAS Transport PDU
@@ -316,6 +319,7 @@ pub fn parse_downlink_nas_transport(
     let mut ue_radio_capability_id: Option<Vec<u8>> = None;
     let mut ue_capability_info_requested = false;
     let mut ue_aggregate_max_bit_rate = None;
+    let mut mobility_restrictions = None;
 
     for ie in &downlink_nas_transport.protocol_i_es.0 {
         match &ie.value {
@@ -345,6 +349,11 @@ pub fn parse_downlink_nas_transport(
                     crate::procedures::initial_context_setup::parse_ue_aggregate_max_bit_rate(rate),
                 );
             }
+            DownlinkNASTransportProtocolIEs_EntryValue::Id_MobilityRestrictionList(list) => {
+                mobility_restrictions = Some(
+                    crate::procedures::mobility_restriction::parse_mobility_restriction_list(list),
+                );
+            }
             DownlinkNASTransportProtocolIEs_EntryValue::Id_UERadioCapability(cap) => {
                 ue_radio_capability = Some(cap.0.clone());
             }
@@ -361,6 +370,7 @@ pub fn parse_downlink_nas_transport(
     }
 
     Ok(DownlinkNasTransportData {
+        mobility_restrictions,
         amf_ue_ngap_id: amf_ue_ngap_id
             .ok_or_else(|| NasTransportError::MissingMandatoryIe("AMF-UE-NGAP-ID".to_string()))?,
         ran_ue_ngap_id: ran_ue_ngap_id

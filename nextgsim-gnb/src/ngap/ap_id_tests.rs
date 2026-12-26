@@ -18,6 +18,9 @@ use nextgsim_ngap::procedures::transfer::{
 };
 use tokio::sync::mpsc::Receiver;
 
+#[path = "mobility_restriction_tests.rs"]
+mod mobility_restriction_tests;
+
 const INITIATING: u8 = 0x00;
 const SUCCESSFUL: u8 = 0x20;
 
@@ -313,6 +316,7 @@ impl Gnb {
                 target_gnb_id: 2,
                 target_cell_identity: 0x20,
                 target_tac: 1,
+                target_plmn: None,
                 time_in_source_cell_s: 10,
                 ue_nr_capability: None,
                 trigger: HandoverTrigger::default(),

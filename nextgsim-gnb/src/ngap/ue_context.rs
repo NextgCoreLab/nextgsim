@@ -208,6 +208,12 @@ pub struct NgapUeContext {
     /// The GUAMI of the UE's AMF, as last provided by the AMF (at Initial Context Setup
     /// and replaced by UE Context Modification, TS 38.413 §8.3.4.2).
     pub guami: Option<super::amf_context::AmfIdentity>,
+    /// The Mobility Restriction List, as last provided by the AMF (at Initial Context
+    /// Setup or handover, and replaced by a DOWNLINK NAS TRANSPORT that has one; #1022).
+    /// `None`: no restriction applies.
+    pub mobility_restrictions: Option<nextgsim_ngap::procedures::MobilityRestrictions>,
+    /// The forbidden neighbours RRC was last told, by NR Cell Identity.
+    pub forbidden_neighbours: Vec<u64>,
     /// Per-UE RRC transaction-identifier allocator (TS 38.331 §6.3.2, Wave-6
     /// C4-final) for the DL-DCCH procedures the NGAP task drives:
     /// SecurityModeCommand and RRCReconfiguration. Independent per UE — never a
@@ -255,6 +261,8 @@ impl NgapUeContext {
             ue_ambr: None,
             ue_security_capabilities: None,
             guami: None,
+            mobility_restrictions: None,
+            forbidden_neighbours: Vec::new(),
             transactions: RrcTransactionAllocator::new(),
             ue_radio_capability: None,
             ue_radio_capability_id: None,
@@ -312,6 +320,27 @@ impl NgapUeContext {
     pub fn set_as_security(&mut self, security: AsSecurityContext) {
         self.as_security = Some(security);
         self.drb_identities.key_changed(std::time::Instant::now());
+    }
+
+    /// Why this UE may not be handed over to a cell of `plmn` in the tracking area `tac`.
+    /// `None` when it may: also without a list, and while one of its QoS flows has the ARP
+    /// of emergency services (TS 38.413 §8.3.1.2, §8.4.2.2).
+    pub fn handover_refusal(
+        &self,
+        plmn: [u8; 3],
+        tac: [u8; 3],
+        emergency_arp: Option<u8>,
+    ) -> Option<&'static str> {
+        let emergency = emergency_arp.is_some()
+            && self
+                .pdu_sessions
+                .values()
+                .flat_map(|session| &session.qos_flows)
+                .any(|flow| flow.arp_priority_level == emergency_arp);
+        self.mobility_restrictions
+            .as_ref()
+            .filter(|_| !emergency)?
+            .refusal(plmn, tac)
     }
 
     /// Returns the number of active PDU sessions
