@@ -3,7 +3,7 @@
 //! This module provides the main TUN interface implementation using the `tun-rs` crate.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -11,6 +11,7 @@ use tracing::{debug, info};
 use tun_rs::{AbstractDevice, AsyncDevice, Configuration};
 
 use super::config::TunConfig;
+use super::routing::{self, Ipv6Address, SessionRoute};
 
 /// Maximum buffer size for reading from TUN interface.
 /// This should be larger than the MTU to accommodate any overhead.
@@ -156,22 +157,22 @@ impl TunInterface {
     /// - No address is configured
     /// - The configuration fails (e.g., invalid address)
     pub async fn configure(&mut self) -> Result<(), TunError> {
-        let address = self
-            .config
-            .address
-            .ok_or_else(|| TunError::NotConfigured("IP address not set".to_string()))?;
-
         let netmask = self
             .config
             .netmask
             .unwrap_or(Ipv4Addr::new(255, 255, 255, 0));
 
         // Configure IP address using the tun-rs API
-        self.device
-            .set_network_address(address, netmask, None::<Ipv4Addr>)
-            .map_err(|e| {
-                TunError::ConfigureFailed(format!("failed to set network address: {e}"))
-            })?;
+        match self.config.address {
+            Some(address) => self
+                .device
+                .set_network_address(address, netmask, None::<Ipv4Addr>)
+                .map_err(|e| {
+                    TunError::ConfigureFailed(format!("failed to set network address: {e}"))
+                })?,
+            None if self.config.ipv6 => {}
+            None => return Err(TunError::NotConfigured("IP address not set".to_string())),
+        }
 
         // Enable the interface
         self.device
@@ -181,7 +182,7 @@ impl TunInterface {
         self.configured = true;
         info!(
             name = %self.name,
-            address = %address,
+            address = ?self.config.address,
             netmask = %netmask,
             "TUN interface configured"
         );
@@ -396,6 +397,35 @@ impl TunWriter {
     #[must_use]
     pub fn psi(&self) -> i32 {
         self.psi
+    }
+
+    /// Sets an IPv6 address, or its new lifetimes. Where that needs rtnetlink and there is
+    /// none (not Linux), the address has no lifetime.
+    ///
+    /// # Errors
+    ///
+    /// The error of the kernel.
+    pub async fn set_ipv6_address(&self, address: Ipv6Address) -> Result<(), TunError> {
+        let if_index = self.device.if_index()?;
+        match routing::set_ipv6_address_off_runtime(if_index, address).await {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(self
+                .device
+                .add_address_v6(address.address.into(), address.prefix_len)?),
+            other => Ok(other?),
+        }
+    }
+
+    /// The route and rules for `address` through this interface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel does not know the interface.
+    pub fn session_route(&self, address: IpAddr) -> Result<SessionRoute, TunError> {
+        Ok(SessionRoute {
+            if_index: self.device.if_index()?,
+            if_name: self.name.clone(),
+            address,
+        })
     }
 }
 

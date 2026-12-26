@@ -30,17 +30,15 @@ use std::collections::HashMap;
 
 use tracing::{debug, info, warn};
 
-use nextgsim_common::config::{
-    PduSessionType as ConfigPduSessionType, SessionConfig as ConfigSessionConfig, UeConfig,
-};
+use nextgsim_common::config::{PduSessionType as ConfigPduSessionType, UeConfig};
 use nextgsim_nas::enums::SmMessageType as NasSmMessageType;
 use nextgsim_nas::header::PlainSmHeader;
 use nextgsim_nas::ies::ie1::{PayloadContainerType, RequestType};
 use nextgsim_nas::messages::mm::{DlNasTransport, UlNasTransport};
 use nextgsim_nas::messages::sm::{
-    IeDnn, IeIntegrityProtectionMaxDataRate, IeSelectedPduSessionType, IeSelectedSscMode,
-    IeSessionAmbr, PduAddressType, PduSessionEstablishmentAccept, PduSessionEstablishmentReject,
-    PduSessionEstablishmentRequest, PduSessionModificationCommand,
+    IeDnn, IeIntegrityProtectionMaxDataRate, IePduAddress, IeSelectedPduSessionType,
+    IeSelectedSscMode, IeSessionAmbr, PduAddressType, PduSessionEstablishmentAccept,
+    PduSessionEstablishmentReject, PduSessionEstablishmentRequest, PduSessionModificationCommand,
     PduSessionModificationCommandReject, PduSessionModificationComplete,
     PduSessionModificationReject, PduSessionModificationRequest, PduSessionReleaseCommand,
     PduSessionReleaseComplete, PduSessionReleaseReject, PduSessionReleaseRequest,
@@ -198,10 +196,6 @@ pub struct SmSessionParams {
     pub s_nssai: Option<Vec<u8>>,
     /// Whether this is an emergency PDU session
     pub emergency: bool,
-    /// Requested 5QI (TS 23.501 §5.7). When this is an XR delay-critical GBR
-    /// 5QI (82-85, Rel-18), the UE requests an XR PDU session; the DNN selects
-    /// the XR service so the SMF maps and installs the XR QoS flow.
-    pub requested_5qi: Option<u8>,
     /// MINT subscription index that serves this session (Rel-18, TS 23.761).
     /// 0 = primary SUPI; >0 selects a secondary SUPI's subscription. The DNN
     /// drives the mapping (see [`SmSessionParams::from_config`]); the session
@@ -230,7 +224,6 @@ impl SmSessionParams {
                 dnn: Some("internet".to_string()),
                 s_nssai: default_snssai,
                 emergency: false,
-                requested_5qi: None,
                 subscription_index: 0,
             }];
         }
@@ -257,20 +250,7 @@ impl SmSessionParams {
                         v
                     })
                     .or_else(|| default_snssai.clone());
-                // For an XR session with no explicit APN, select the XR DNN so
-                // the SMF derives the XR 5QI and installs the XR QoS flow
-                // (TS 23.501 §5.7.4, Rel-18).
-                let dnn = match (s.apn.clone(), s.requested_5qi) {
-                    (Some(apn), _) => Some(apn),
-                    (None, Some(five_qi)) if s.is_xr() => {
-                        let xr_dnn = ConfigSessionConfig::xr_dnn_for_5qi(five_qi);
-                        info!(
-                            "XR PDU session requested (5QI={five_qi}) — selecting XR DNN {xr_dnn:?}"
-                        );
-                        Some(xr_dnn.to_string())
-                    }
-                    (None, _) => None,
-                };
+                let dnn = s.apn.clone();
                 // MINT (Rel-18, TS 23.761): pick which subscription's SUPI
                 // serves this session from the DNN→subscription map; absent a
                 // MINT config or matching DNN the primary subscription (0) is
@@ -285,7 +265,6 @@ impl SmSessionParams {
                     dnn,
                     s_nssai,
                     emergency: s.is_emergency,
-                    requested_5qi: s.requested_5qi,
                     subscription_index,
                 }
             })
@@ -308,6 +287,8 @@ pub struct PduSession {
     pub selected_ssc_mode: Option<SscModeValue>,
     /// Assigned IPv4 address, if any
     pub ipv4: Option<[u8; 4]>,
+    /// The interface identifier for the IPv6 link-local address, if assigned
+    pub interface_id: Option<[u8; 8]>,
     /// The authorized QoS rules and QoS flow descriptions
     pub qos: SessionQos,
     /// Authorized session AMBR from the network
@@ -334,6 +315,7 @@ impl PduSession {
             selected_type: None,
             selected_ssc_mode: None,
             ipv4: None,
+            interface_id: None,
             qos: SessionQos::default(),
             session_ambr: None,
             wanted: None,
@@ -376,6 +358,8 @@ pub enum SmOutput {
         psi: u8,
         /// Assigned IPv4 address, if any
         ipv4: Option<[u8; 4]>,
+        /// Interface identifier for the IPv6 link-local address, if any (#866)
+        interface_id: Option<[u8; 8]>,
     },
     /// PDU session establishment failed terminally for this attempt
     SessionEstablishmentFailed {
@@ -1979,24 +1963,16 @@ impl SmOrchestrator {
             }
         };
 
-        let ipv4 = acc
-            .pdu_address
-            .as_ref()
-            .and_then(|addr| match addr.address_type {
-                PduAddressType::Ipv4 if addr.address.len() >= 4 => Some([
-                    addr.address[0],
-                    addr.address[1],
-                    addr.address[2],
-                    addr.address[3],
-                ]),
-                PduAddressType::Ipv4v6 if addr.address.len() >= 12 => Some([
-                    addr.address[8],
-                    addr.address[9],
-                    addr.address[10],
-                    addr.address[11],
-                ]),
-                _ => None,
-            });
+        let (ipv4, interface_id) = session_addresses(acc.pdu_address.as_ref());
+        let wanted = |v4, v6| (v4 && ipv4.is_none()) || (v6 && interface_id.is_none());
+        if match session_type {
+            PduSessionTypeValue::Ipv4 => wanted(true, false),
+            PduSessionTypeValue::Ipv6 => wanted(false, true),
+            PduSessionTypeValue::Ipv4v6 => wanted(true, true),
+            _ => false,
+        } {
+            warn!("PDU session {psi} of type {session_type:?}: the Accept lacks an address");
+        }
 
         if let Some(s) = self.session_mut(psi) {
             s.state = PsState::Active;
@@ -2004,6 +1980,7 @@ impl SmOrchestrator {
             s.selected_type = Some(acc.selected_pdu_session_type.value);
             s.selected_ssc_mode = Some(acc.selected_ssc_mode.value);
             s.ipv4 = ipv4;
+            s.interface_id = interface_id;
             s.qos = qos.clone();
             s.session_ambr = Some(acc.session_ambr.clone());
         }
@@ -2023,7 +2000,11 @@ impl SmOrchestrator {
                 session_type,
                 qos,
             },
-            SmOutput::SessionEstablished { psi, ipv4 },
+            SmOutput::SessionEstablished {
+                psi,
+                ipv4,
+                interface_id,
+            },
         ];
         if let Some(deletions) = deletions {
             outs.extend(self.send_modification_request(psi, Some(&deletions)));
@@ -2731,6 +2712,22 @@ fn ie3_cause(cause: SmCause) -> nextgsim_nas::ies::ie3::Ie5gSmCause {
     ie3::Ie5gSmCause::new(value)
 }
 
+/// The IPv4 address and the interface identifier of a PDU address IE
+/// (TS 24.501 §9.11.4.10).
+fn session_addresses(address: Option<&IePduAddress>) -> (Option<[u8; 4]>, Option<[u8; 8]>) {
+    let Some(address) = address else {
+        return (None, None);
+    };
+    let octets = &address.address;
+    let interface_id = || octets.first_chunk::<8>().copied();
+    let ipv4 = |at: usize| octets.get(at..).and_then(|o| o.first_chunk::<4>()).copied();
+    match address.address_type {
+        PduAddressType::Ipv4 => (ipv4(0), None),
+        PduAddressType::Ipv6 => (None, interface_id()),
+        PduAddressType::Ipv4v6 => (ipv4(8), interface_id()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2747,7 +2744,6 @@ mod tests {
             dnn: Some("internet".to_string()),
             s_nssai: Some(vec![0x01]),
             emergency: false,
-            requested_5qi: None,
             subscription_index: 0,
         }
     }
@@ -2802,6 +2798,70 @@ mod tests {
         let mut buf = Vec::new();
         acc.encode(&mut buf);
         buf
+    }
+
+    /// #866, TS 24.501 §9.11.4.10: the interface identifier of an IPv6 and an IPv4v6 session
+    /// goes with the IPv4 address to the interface, and an Accept without what its type
+    /// needs still gives the session.
+    #[test]
+    fn an_accept_gives_the_interface_identifier_866() {
+        const ID: [u8; 8] = [2, 0, 0, 0, 0, 0, 0, 0x2A];
+        let both = [&ID[..], &[10, 45, 0, 2]].concat();
+        let v4 = Some([10, 45, 0, 2]);
+        let cases = [
+            (
+                PduSessionTypeValue::Ipv6,
+                IePduAddress::ipv6(ID),
+                None,
+                Some(ID),
+            ),
+            (
+                PduSessionTypeValue::Ipv4v6,
+                IePduAddress::new(PduAddressType::Ipv4v6, both.clone()),
+                v4,
+                Some(ID),
+            ),
+            // Too short for the IPv4 address, and for the identifier
+            (
+                PduSessionTypeValue::Ipv4v6,
+                IePduAddress::new(PduAddressType::Ipv4v6, both[..11].to_vec()),
+                None,
+                Some(ID),
+            ),
+            (
+                PduSessionTypeValue::Ipv6,
+                IePduAddress::new(PduAddressType::Ipv6, ID[..7].to_vec()),
+                None,
+                None,
+            ),
+        ];
+        for (session_type, address, ipv4, interface_id) in cases {
+            let mut orch = new_orch();
+            let outs = orch.start_establishment(SmSessionParams {
+                session_type,
+                ..test_params()
+            });
+            let (t, inner) = unwrap_ul(first_sent_pdu(&outs));
+            let (psi, pti) = (t.pdu_session_id.unwrap(), inner[2]);
+            let bytes = conformant_accept_bytes(psi, pti);
+            let mut acc = PduSessionEstablishmentAccept::decode(&mut &bytes[4..], psi, pti)
+                .expect("the accept decodes");
+            acc.selected_pdu_session_type = IeSelectedPduSessionType::new(session_type);
+            acc.pdu_address = Some(address);
+            let mut bytes = Vec::new();
+            acc.encode(&mut bytes);
+            let outs = deliver(&mut orch, bytes, psi);
+            assert!(
+                outs.contains(&SmOutput::SessionEstablished {
+                    psi,
+                    ipv4,
+                    interface_id
+                }),
+                "{session_type:?}: {outs:?}"
+            );
+            let session = orch.session(psi).unwrap();
+            assert_eq!((session.ipv4, session.interface_id), (ipv4, interface_id));
+        }
     }
 
     fn dl_with_container(container: Vec<u8>, psi: u8) -> DlNasTransport {
@@ -2875,7 +2935,8 @@ mod tests {
             outs[1],
             SmOutput::SessionEstablished {
                 psi,
-                ipv4: Some([10, 45, 0, 2])
+                ipv4: Some([10, 45, 0, 2]),
+                interface_id: None,
             }
         );
         let s = orch.session(psi).unwrap();
@@ -4232,7 +4293,8 @@ mod tests {
             outs[1..],
             [SmOutput::SessionEstablished {
                 psi,
-                ipv4: Some([10, 45, 0, 2])
+                ipv4: Some([10, 45, 0, 2]),
+                interface_id: None,
             }],
             "the accept completes the establishment, with no 5GSM STATUS"
         );
@@ -4442,44 +4504,6 @@ mod tests {
         assert_eq!(params.len(), 1);
         assert_eq!(params[0].session_type, PduSessionTypeValue::Ipv4);
         assert_eq!(params[0].dnn.as_deref(), Some("internet"));
-        assert_eq!(params[0].requested_5qi, None);
-    }
-
-    #[test]
-    fn test_xr_session_selects_xr_dnn() {
-        use nextgsim_common::config::SessionConfig as ConfigSessionConfig;
-        // XR session with requested_5qi but no explicit APN: the UE must
-        // select the XR DNN so the SMF derives the XR 5QI.
-        let mut config = UeConfig {
-            sessions: vec![ConfigSessionConfig {
-                requested_5qi: Some(82),
-                apn: None,
-                ..ConfigSessionConfig::default()
-            }],
-            ..UeConfig::default()
-        };
-        let params = SmSessionParams::from_config(&config);
-        assert_eq!(params.len(), 1);
-        assert_eq!(params[0].requested_5qi, Some(82));
-        assert_eq!(params[0].dnn.as_deref(), Some("xr"));
-
-        // 5QI 84 maps to the split-rendering XR DNN.
-        config.sessions = vec![ConfigSessionConfig {
-            requested_5qi: Some(84),
-            apn: None,
-            ..ConfigSessionConfig::default()
-        }];
-        let params = SmSessionParams::from_config(&config);
-        assert_eq!(params[0].dnn.as_deref(), Some("xr-split"));
-
-        // An explicit APN always wins over the XR-derived DNN.
-        config.sessions = vec![ConfigSessionConfig {
-            requested_5qi: Some(82),
-            apn: Some("custom-xr".to_string()),
-            ..ConfigSessionConfig::default()
-        }];
-        let params = SmSessionParams::from_config(&config);
-        assert_eq!(params[0].dnn.as_deref(), Some("custom-xr"));
     }
 
     // ========================================================================
@@ -4636,7 +4660,8 @@ mod tests {
         let outs = deliver(&mut orch, conformant_accept_bytes(*psi, *pti), *psi);
         assert!(outs.contains(&SmOutput::SessionEstablished {
             psi: *psi,
-            ipv4: Some([10, 45, 0, 2])
+            ipv4: Some([10, 45, 0, 2]),
+            interface_id: None,
         }));
         assert!(orch.retry_wanted_sessions().is_empty());
     }
@@ -5338,7 +5363,8 @@ mod tests {
         assert!(
             outs.contains(&SmOutput::SessionEstablished {
                 psi,
-                ipv4: Some([10, 45, 0, 2])
+                ipv4: Some([10, 45, 0, 2]),
+                interface_id: None,
             }),
             "{outs:?}"
         );
@@ -5396,7 +5422,8 @@ mod tests {
         let outs = deliver(&mut orch, conformant_accept_bytes(psi, pti), psi);
         assert!(outs.contains(&SmOutput::SessionEstablished {
             psi,
-            ipv4: Some([10, 45, 0, 2])
+            ipv4: Some([10, 45, 0, 2]),
+            interface_id: None,
         }));
         assert!(!orch.has_pending_retry());
     }
@@ -5564,7 +5591,8 @@ mod tests {
         assert!(
             outs.contains(&SmOutput::SessionEstablished {
                 psi,
-                ipv4: Some([10, 45, 0, 2])
+                ipv4: Some([10, 45, 0, 2]),
+                interface_id: None,
             }),
             "{outs:?}"
         );

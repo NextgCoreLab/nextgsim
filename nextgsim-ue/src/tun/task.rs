@@ -3,7 +3,8 @@
 //! Manages TUN interface lifecycle and IP packet handling for PDU sessions.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Instant;
 
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
@@ -11,9 +12,10 @@ use tracing::{debug, error, info, trace, warn};
 use nextgsim_common::OctetString;
 
 use super::config::TunConfig;
-use super::interface::{TunInterface, TunWriter};
+use super::interface::{TunError, TunInterface, TunWriter};
+use super::ipv6::{Autoconfiguration, RouterAdvertisement};
 use super::packet::{is_valid_ip_packet, IpPacket};
-use super::routing::{self, SessionRoute};
+use super::routing::{self, Ipv6Address, SessionRoute};
 
 /// The `<prefix><N>` interface indices in use in this process, across every UE
 /// instance's TUN task (#419): a MINT subscription, like each `--num-ue` UE,
@@ -77,10 +79,12 @@ pub enum TunMessage {
     CreateInterface {
         /// PDU session ID
         psi: i32,
-        /// IPv4 address assigned to the session
-        address: Ipv4Addr,
+        /// IPv4 address assigned to the session, if it has one
+        address: Option<Ipv4Addr>,
         /// Network mask
         netmask: Ipv4Addr,
+        /// The interface identifier of the network, for a session with IPv6 (#866)
+        interface_id: Option<[u8; 8]>,
     },
     /// Destroy a TUN interface
     DestroyInterface {
@@ -145,8 +149,10 @@ pub struct TunTask {
     readers: HashMap<i32, tokio::task::JoinHandle<()>>,
     /// Each interface's index in its `<prefix><N>` name (#419).
     indices: HashMap<i32, u32>,
-    /// The route and rule programmed for each interface (#650), removed with it.
-    routes: HashMap<i32, SessionRoute>,
+    /// The routes and rules programmed for each interface (#650), removed with it.
+    routes: HashMap<i32, Vec<SessionRoute>>,
+    /// The address autoconfiguration of each session with IPv6 (#866).
+    ipv6: HashMap<i32, Autoconfiguration>,
 }
 
 impl TunTask {
@@ -159,6 +165,7 @@ impl TunTask {
             readers: HashMap::new(),
             indices: HashMap::new(),
             routes: HashMap::new(),
+            ipv6: HashMap::new(),
         }
     }
 
@@ -169,8 +176,15 @@ impl TunTask {
         info!("TUN task started");
 
         loop {
+            let due = self.ipv6.values().filter_map(Autoconfiguration::due).min();
             // Use tokio::select! to handle both messages and TUN reads
             tokio::select! {
+                () = async {
+                    match due {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.solicit_routers().await,
                 // Handle incoming messages
                 msg = rx.recv() => {
                     match msg {
@@ -198,8 +212,10 @@ impl TunTask {
                 psi,
                 address,
                 netmask,
+                interface_id,
             } => {
-                self.create_interface(psi, address, netmask).await;
+                self.create_interface(psi, address, netmask, interface_id)
+                    .await;
             }
             TunMessage::DestroyInterface { psi } => {
                 self.destroy_interface(psi).await;
@@ -211,7 +227,13 @@ impl TunTask {
     }
 
     /// Create a TUN interface for a PDU session
-    async fn create_interface(&mut self, psi: i32, address: Ipv4Addr, netmask: Ipv4Addr) {
+    async fn create_interface(
+        &mut self,
+        psi: i32,
+        address: Option<Ipv4Addr>,
+        netmask: Ipv4Addr,
+        interface_id: Option<[u8; 8]>,
+    ) {
         // Check if interface already exists
         if self.interfaces.contains_key(&psi) {
             warn!("TUN interface for PSI {} already exists", psi);
@@ -219,14 +241,16 @@ impl TunTask {
         }
 
         let index = allocate_tun_index();
-        let config = TunConfig::builder()
-            .name_prefix(&self.config.name_prefix)
-            .name(interface_name(&self.config.name_prefix, index))
-            .address(address)
-            .netmask(netmask)
-            .mtu(self.config.mtu)
-            .psi(psi as u8)
-            .build();
+        let config = TunConfig {
+            name_prefix: self.config.name_prefix.clone(),
+            name: Some(interface_name(&self.config.name_prefix, index)),
+            address,
+            netmask: Some(netmask),
+            ipv6: interface_id.is_some(),
+            mtu: self.config.mtu,
+            psi: Some(psi as u8),
+            ..TunConfig::default()
+        };
 
         match TunInterface::create_and_configure(&config, psi).await {
             Ok(interface) => {
@@ -234,14 +258,17 @@ impl TunTask {
                 // The allocated name, not the prefix (#432): the app logs it as
                 // the interface to use.
                 let created_name = name.clone();
-                info!(
-                    "Created TUN interface {} for PSI {} with address {}/{}",
-                    name, psi, address, netmask
-                );
-                if self.config.configure_routing {
+                match address {
+                    Some(address) => info!(
+                        "Created TUN interface {} for PSI {} with address {}/{}",
+                        name, psi, address, netmask
+                    ),
+                    None => info!("Created TUN interface {} for PSI {}, IPv6 only", name, psi),
+                }
+                if let (true, Some(address)) = (self.config.configure_routing, address) {
                     let what = format!("PSI {psi}");
                     if let Some(route) = program_session_route(&interface, &what, address).await {
-                        self.routes.insert(psi, route);
+                        self.routes.entry(psi).or_default().push(route);
                     }
                 }
 
@@ -301,6 +328,9 @@ impl TunTask {
                     info!("TUN reader stopped for interface {} (PSI {})", name, psi);
                 });
                 self.readers.insert(psi, reader_task);
+                if let Some(interface_id) = interface_id {
+                    self.start_ipv6(psi, &created_name, interface_id).await;
+                }
 
                 // Notify App task of session establishment
                 let _ = self
@@ -324,6 +354,120 @@ impl TunTask {
         }
     }
 
+    /// Sets the link-local address of a session with IPv6. The first Router Solicitation is
+    /// due at once.
+    async fn start_ipv6(&mut self, psi: i32, name: &str, interface_id: [u8; 8]) {
+        if self.config.mtu < 1280 {
+            warn!(
+                "PSI {}: an MTU of {} is below the 1280 octets that IPv6 needs",
+                psi, self.config.mtu
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(e) = routing::take_ipv6_from_kernel(name) {
+            // The kernel may then have a link-local address of its own beside ours.
+            warn!("PSI {}: IPv6 settings of {} not changed: {}", psi, name, e);
+        }
+        let session = Autoconfiguration::new(interface_id, Instant::now());
+        let address = Ipv6Address {
+            address: session.link_local(),
+            prefix_len: 64,
+            valid: u32::MAX,
+            preferred: u32::MAX,
+        };
+        self.set_ipv6_address(psi, name, address).await;
+        self.ipv6.insert(psi, session);
+    }
+
+    async fn set_ipv6_address(&self, psi: i32, name: &str, address: Ipv6Address) -> bool {
+        let Some(writer) = self.interfaces.get(&psi) else {
+            return false;
+        };
+        match writer.set_ipv6_address(address).await {
+            Ok(()) => {
+                info!("PSI {}: {} has the address {}", psi, name, address.address);
+                true
+            }
+            Err(e) => {
+                warn!(
+                    "PSI {}: cannot set the address {} of {}: {}",
+                    psi, address.address, name, e
+                );
+                false
+            }
+        }
+    }
+
+    /// Sends the Router Solicitations that are due, over their sessions.
+    async fn solicit_routers(&mut self) {
+        let now = Instant::now();
+        for (psi, session) in &mut self.ipv6 {
+            if let Some(packet) = session.solicitation(now) {
+                if session.sent == 4 {
+                    warn!(
+                        "PSI {}: no Router Advertisement yet, so no global address",
+                        psi
+                    );
+                }
+                debug!("PSI {}: Router Solicitation {}", psi, session.sent);
+                let data = OctetString::from(packet);
+                let _ = self
+                    .app_tx
+                    .send(TunAppMessage::UplinkData { psi: *psi, data })
+                    .await;
+            }
+        }
+    }
+
+    /// Uses a Router Advertisement: an address in each prefix, and the default route.
+    async fn on_router_advertisement(&mut self, psi: i32, packet: &[u8]) {
+        let Some(advertisement) = RouterAdvertisement::parse(packet) else {
+            warn!("PSI {}: Router Advertisement discarded: not valid", psi);
+            return;
+        };
+        let Some(session) = self.ipv6.get_mut(&psi) else {
+            return;
+        };
+        session.on_advertisement(&advertisement);
+        let addresses: Vec<Ipv6Address> = advertisement
+            .prefixes
+            .iter()
+            .map(|prefix| Ipv6Address {
+                address: session.address(prefix),
+                prefix_len: 128,
+                valid: prefix.valid,
+                preferred: prefix.preferred,
+            })
+            .collect();
+        let Some(name) = self.interfaces.get(&psi).map(|w| w.name().to_string()) else {
+            return;
+        };
+        for address in addresses {
+            let set = self.set_ipv6_address(psi, &name, address).await;
+            if !set || !advertisement.default_router || !self.config.configure_routing {
+                continue;
+            }
+            let ip = IpAddr::from(address.address);
+            let routes = self.routes.entry(psi).or_default();
+            if routes.iter().any(|route| route.address == ip) {
+                continue;
+            }
+            let route = self.interfaces.get(&psi).map(|w| w.session_route(ip));
+            if let Some(route) = program_route(route, &format!("PSI {psi}"), &name, ip).await {
+                routes.push(route);
+            }
+        }
+        if !advertisement.default_router {
+            // Its lifetime is 0: no default router any more (RFC 4861 §6.3.4).
+            let routes = self.routes.entry(psi).or_default();
+            let (ipv6, rest) = std::mem::take(routes)
+                .into_iter()
+                .partition(|route| route.address.is_ipv6());
+            *routes = rest;
+            remove_routes(ipv6, psi).await;
+        }
+    }
+
     /// Destroy a TUN interface
     async fn destroy_interface(&mut self, psi: i32) {
         if let Some(index) = self.indices.remove(&psi) {
@@ -331,9 +475,10 @@ impl TunTask {
         }
         // The rule first, while the interface still exists: the kernel drops the
         // route with the interface, but a rule stays until it is removed.
-        if let Some(route) = self.routes.remove(&psi) {
-            remove_session_route(route, &format!("PSI {psi}")).await;
+        if let Some(routes) = self.routes.remove(&psi) {
+            remove_routes(routes, psi).await;
         }
+        self.ipv6.remove(&psi);
         if let Some(interface) = self.interfaces.remove(&psi) {
             // Stop the reader and wait for it, so its half of the device is
             // dropped and the device is closed before this returns.
@@ -359,6 +504,11 @@ impl TunTask {
 
     /// Write data to a TUN interface (downlink)
     async fn write_data(&mut self, psi: i32, data: &[u8]) {
+        // For the UE's own autoconfiguration, not for the kernel (#866)
+        if self.ipv6.contains_key(&psi) && RouterAdvertisement::is_one(data) {
+            self.on_router_advertisement(psi, data).await;
+            return;
+        }
         let writer = match self.interfaces.get(&psi) {
             Some(w) => w,
             None => {
@@ -398,6 +548,12 @@ impl TunTask {
     }
 }
 
+async fn remove_routes(routes: Vec<SessionRoute>, psi: i32) {
+    for route in routes {
+        remove_session_route(route, &format!("PSI {psi}")).await;
+    }
+}
+
 /// Programs the session interface's default route and source rule
 /// ([`routing`], #650) and returns what was programmed. `what` names the
 /// session in the log ("PSI 1", "EBI 5"). A failure is logged with its
@@ -414,11 +570,26 @@ pub async fn program_session_route(
     address: Ipv4Addr,
 ) -> Option<SessionRoute> {
     let name = interface.name();
-    let programmed = match interface.if_index() {
-        Ok(if_index) => {
-            let route = SessionRoute { if_index, address };
-            routing::install_off_runtime(route).await.map(|()| route)
-        }
+    let route = interface.if_index().map(|if_index| SessionRoute {
+        if_index,
+        if_name: name.to_string(),
+        address: address.into(),
+    });
+    program_route(Some(route), what, name, address.into()).await
+}
+
+/// As [`program_session_route`], for the route of a session. `None` for `route`: the
+/// interface is gone.
+async fn program_route(
+    route: Option<Result<SessionRoute, TunError>>,
+    what: &str,
+    name: &str,
+    address: IpAddr,
+) -> Option<SessionRoute> {
+    let programmed = match route? {
+        Ok(route) => routing::install_off_runtime(route.clone())
+            .await
+            .map(|()| route),
         Err(e) => Err(std::io::Error::other(e.to_string())),
     };
     match programmed {
@@ -441,6 +612,14 @@ pub async fn program_session_route(
             );
             None
         }
+        Err(e) if address.is_ipv6() => {
+            warn!(
+                "{}: no default route and rules for {} ({}): {}. Its IPv6 packets are not \
+                 routed through the session",
+                what, name, address, e
+            );
+            None
+        }
         Err(e) => {
             warn!(
                 "{}: no default route and source rule for {} ({}): {}. Where reverse-path \
@@ -457,7 +636,7 @@ pub async fn program_session_route(
 /// goes: the kernel drops the route with the interface, but a rule stays until
 /// it is removed. A failure is logged.
 pub async fn remove_session_route(route: SessionRoute, what: &str) {
-    if let Err(e) = routing::remove_off_runtime(route).await {
+    if let Err(e) = routing::remove_off_runtime(route.clone()).await {
         warn!(
             "{}: could not remove the rule from {} to table {}: {}",
             what,
@@ -634,8 +813,9 @@ mod tests {
     fn test_tun_message_variants() {
         let create = TunMessage::CreateInterface {
             psi: 1,
-            address: Ipv4Addr::new(10, 45, 0, 1),
+            address: Some(Ipv4Addr::new(10, 45, 0, 1)),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
+            interface_id: None,
         };
         assert!(matches!(create, TunMessage::CreateInterface { psi: 1, .. }));
 

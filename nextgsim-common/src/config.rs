@@ -3284,6 +3284,7 @@ pub enum PduSessionType {
 ///
 /// Defines the parameters for establishing a PDU session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionConfig {
     /// PDU session type
     #[serde(rename = "type")]
@@ -3294,31 +3295,6 @@ pub struct SessionConfig {
     pub apn: Option<String>,
     /// Whether this is an emergency session
     pub is_emergency: bool,
-    /// Requested 5QI for this session (optional, TS 23.501 §5.7).
-    ///
-    /// When set to an XR delay-critical GBR value (82-85, Rel-18) the UE
-    /// requests an XR PDU session: if no XR APN/DNN is explicitly configured,
-    /// a default XR DNN is selected so the SMF maps the session to the XR 5QI
-    /// and installs the XR QoS flow end to end.
-    #[serde(default)]
-    pub requested_5qi: Option<u8>,
-}
-
-impl SessionConfig {
-    /// Whether this session requests an XR delay-critical GBR 5QI (82-85).
-    pub fn is_xr(&self) -> bool {
-        matches!(self.requested_5qi, Some(q) if (82..=85).contains(&q))
-    }
-
-    /// DNN the SMF uses to derive the XR 5QI when no explicit APN is set.
-    /// Mirrors the SMF-side `xr_5qi_for_dnn` mapping.
-    pub fn xr_dnn_for_5qi(five_qi: u8) -> &'static str {
-        match five_qi {
-            84 => "xr-split",
-            85 => "xr-haptic",
-            _ => "xr",
-        }
-    }
 }
 
 impl Default for SessionConfig {
@@ -3328,7 +3304,6 @@ impl Default for SessionConfig {
             s_nssai: None,
             apn: None,
             is_emergency: false,
-            requested_5qi: None,
         }
     }
 }
