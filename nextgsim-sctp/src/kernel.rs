@@ -233,6 +233,152 @@ fn start_connect(socket: &Socket, remotes: &[SocketAddr]) -> io::Result<()> {
     Ok(())
 }
 
+/// Sets up a fresh SCTP `socket`, binds it and connects it. Waits for the end of the 4-way
+/// handshake, for at most `config.connect_timeout`. Returns the socket's registration with tokio
+/// and its address.
+pub(crate) async fn establish(
+    socket: &Socket,
+    local: SocketAddr,
+    remote: SocketAddr,
+    secondary: &[SocketAddr],
+    config: &SctpConfig,
+) -> Result<(AsyncFd<RawFd>, SocketAddr)> {
+    let fd = socket.as_raw_fd();
+
+    // 1a. SCTP_INITMSG: request the configured number of out/in streams.
+    let initmsg = libc::sctp_initmsg {
+        sinit_num_ostreams: config.max_outbound_streams,
+        sinit_max_instreams: config.max_inbound_streams,
+        sinit_max_attempts: 0,   // 0 = kernel default
+        sinit_max_init_timeo: 0, // 0 = kernel default
+    };
+    // SAFETY: `fd` is a valid open socket; `&initmsg` points to a properly
+    // sized `sctp_initmsg`; we pass its exact byte length.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_SCTP,
+            SCTP_INITMSG,
+            std::ptr::addr_of!(initmsg).cast::<c_void>(),
+            std::mem::size_of::<libc::sctp_initmsg>() as socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(SctpError::ConnectionFailed(format!(
+            "setsockopt(SCTP_INITMSG): {}",
+            io::Error::last_os_error()
+        )));
+    }
+
+    // 1b. SCTP_EVENTS: enable the legacy SCTP_SNDRCV ancillary data
+    //     (sctp_data_io_event) so lksctp's sctp_recvmsg fills sinfo —
+    //     including sinfo_ppid and sinfo_stream — and subscribe to the
+    //     association + shutdown notifications we act on. Mirrors Open5GS's
+    //     ogs_sctp_socket. (The newer SCTP_RECVRCVINFO delivers a cmsg that
+    //     sctp_recvmsg ignores, which made the received PPID read as 0.)
+    let events = SctpEventSubscribe {
+        sctp_data_io_event: 1,
+        sctp_association_event: 1,
+        sctp_shutdown_event: 1,
+        ..Default::default()
+    };
+    // SAFETY: `fd` is a valid open socket; `&events` points to a properly
+    // sized `sctp_event_subscribe`; we pass its exact byte length.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_SCTP,
+            SCTP_EVENTS,
+            std::ptr::addr_of!(events).cast::<c_void>(),
+            std::mem::size_of::<SctpEventSubscribe>() as socklen_t,
+        )
+    };
+    if rc != 0 {
+        // The PPID/stream would be unreadable without the SCTP_SNDRCV cmsg.
+        // Surface a clear error so the operator can diagnose kernel/libsctp.
+        return Err(SctpError::ConnectionFailed(format!(
+            "setsockopt(SCTP_EVENTS): {}",
+            io::Error::last_os_error()
+        )));
+    }
+
+    // 2. Bind, then connect WITHOUT blocking (#311). A blocking connect held
+    //    the tokio worker thread that called it for the whole kernel INIT
+    //    retransmission sequence (tens of seconds toward a black-holed peer),
+    //    starving every other task on that worker. The socket goes
+    //    non-blocking first; the 4-way handshake completes when it turns
+    //    writable, and SO_ERROR says how it ended (connect(2), EINPROGRESS).
+    let bind_addr = SockAddr::from(local);
+    socket
+        .bind(&bind_addr)
+        .map_err(|e| SctpError::ConnectionFailed(format!("bind({local}): {e}")))?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| SctpError::ConnectionFailed(format!("set_nonblocking: {e}")))?;
+
+    let async_fd =
+        AsyncFd::new(fd).map_err(|e| SctpError::ConnectionFailed(format!("AsyncFd::new: {e}")))?;
+
+    let mut remotes = vec![remote];
+    for address in secondary {
+        if !remotes.contains(address) {
+            remotes.push(*address);
+        }
+    }
+    match start_connect(socket, &remotes) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {
+            let handshake = async {
+                loop {
+                    let mut guard = async_fd.writable().await.map_err(|e| {
+                        SctpError::ConnectionFailed(format!("connect({remote}): {e}"))
+                    })?;
+                    match socket.take_error() {
+                        Ok(None) => {}
+                        Ok(Some(e)) | Err(e) => {
+                            return Err(SctpError::ConnectionFailed(format!(
+                                "connect({remote}): {e}"
+                            )))
+                        }
+                    }
+                    // Writable with no error: established once the peer
+                    // address is set; otherwise a spurious wake-up.
+                    if socket.peer_addr().is_ok() {
+                        return Ok(());
+                    }
+                    guard.clear_ready();
+                }
+            };
+            tokio::time::timeout(config.connect_timeout, handshake)
+                .await
+                .map_err(|_| {
+                    SctpError::ConnectionFailed(format!(
+                        "connect({remote}): no association within {:?}",
+                        config.connect_timeout
+                    ))
+                })??;
+        }
+        Err(e) => {
+            return Err(SctpError::ConnectionFailed(format!(
+                "connect({remote}): {e}"
+            )))
+        }
+    }
+
+    // Read back the OS-assigned local address (port).
+    let local_addr = socket
+        .local_addr()
+        .ok()
+        .and_then(|sa| sa.as_socket())
+        .unwrap_or(local);
+
+    info!(
+        "Kernel SCTP association established: {} -> {}",
+        local_addr, remote
+    );
+    Ok((async_fd, local_addr))
+}
+
 /// What one `sctp_recvmsg` produced (see `recv_step`).
 enum RecvStep {
     /// A whole user message.
@@ -454,139 +600,8 @@ impl KernelSctpAssociation {
         )
         .map_err(|e| SctpError::ConnectionFailed(format!("socket(SCTP): {e}")))?;
 
+        let (async_fd, local_addr) = establish(&socket, local, remote, secondary, config).await?;
         let fd = socket.as_raw_fd();
-
-        // 2a. SCTP_INITMSG: request the configured number of out/in streams.
-        let initmsg = libc::sctp_initmsg {
-            sinit_num_ostreams: config.max_outbound_streams,
-            sinit_max_instreams: config.max_inbound_streams,
-            sinit_max_attempts: 0,   // 0 = kernel default
-            sinit_max_init_timeo: 0, // 0 = kernel default
-        };
-        // SAFETY: `fd` is a valid open socket; `&initmsg` points to a properly
-        // sized `sctp_initmsg`; we pass its exact byte length.
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                SOL_SCTP,
-                SCTP_INITMSG,
-                std::ptr::addr_of!(initmsg).cast::<c_void>(),
-                std::mem::size_of::<libc::sctp_initmsg>() as socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(SctpError::ConnectionFailed(format!(
-                "setsockopt(SCTP_INITMSG): {}",
-                io::Error::last_os_error()
-            )));
-        }
-
-        // 2b. SCTP_EVENTS: enable the legacy SCTP_SNDRCV ancillary data
-        //     (sctp_data_io_event) so lksctp's sctp_recvmsg fills sinfo —
-        //     including sinfo_ppid and sinfo_stream — and subscribe to the
-        //     association + shutdown notifications we act on. Mirrors Open5GS's
-        //     ogs_sctp_socket. (The newer SCTP_RECVRCVINFO delivers a cmsg that
-        //     sctp_recvmsg ignores, which made the received PPID read as 0.)
-        let events = SctpEventSubscribe {
-            sctp_data_io_event: 1,
-            sctp_association_event: 1,
-            sctp_shutdown_event: 1,
-            ..Default::default()
-        };
-        // SAFETY: `fd` is a valid open socket; `&events` points to a properly
-        // sized `sctp_event_subscribe`; we pass its exact byte length.
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                SOL_SCTP,
-                SCTP_EVENTS,
-                std::ptr::addr_of!(events).cast::<c_void>(),
-                std::mem::size_of::<SctpEventSubscribe>() as socklen_t,
-            )
-        };
-        if rc != 0 {
-            // The PPID/stream would be unreadable without the SCTP_SNDRCV cmsg.
-            // Surface a clear error so the operator can diagnose kernel/libsctp.
-            return Err(SctpError::ConnectionFailed(format!(
-                "setsockopt(SCTP_EVENTS): {}",
-                io::Error::last_os_error()
-            )));
-        }
-
-        // 3. Bind, then connect WITHOUT blocking (#311). A blocking connect held
-        //    the tokio worker thread that called it for the whole kernel INIT
-        //    retransmission sequence (tens of seconds toward a black-holed peer),
-        //    starving every other task on that worker. The socket goes
-        //    non-blocking first; the 4-way handshake completes when it turns
-        //    writable, and SO_ERROR says how it ended (connect(2), EINPROGRESS).
-        let bind_addr = SockAddr::from(local);
-        socket
-            .bind(&bind_addr)
-            .map_err(|e| SctpError::ConnectionFailed(format!("bind({local}): {e}")))?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|e| SctpError::ConnectionFailed(format!("set_nonblocking: {e}")))?;
-
-        let async_fd = AsyncFd::new(fd)
-            .map_err(|e| SctpError::ConnectionFailed(format!("AsyncFd::new: {e}")))?;
-
-        let mut remotes = vec![remote];
-        for address in secondary {
-            if !remotes.contains(address) {
-                remotes.push(*address);
-            }
-        }
-        match start_connect(&socket, &remotes) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {
-                let handshake = async {
-                    loop {
-                        let mut guard = async_fd.writable().await.map_err(|e| {
-                            SctpError::ConnectionFailed(format!("connect({remote}): {e}"))
-                        })?;
-                        match socket.take_error() {
-                            Ok(None) => {}
-                            Ok(Some(e)) | Err(e) => {
-                                return Err(SctpError::ConnectionFailed(format!(
-                                    "connect({remote}): {e}"
-                                )))
-                            }
-                        }
-                        // Writable with no error: established once the peer
-                        // address is set; otherwise a spurious wake-up.
-                        if socket.peer_addr().is_ok() {
-                            return Ok(());
-                        }
-                        guard.clear_ready();
-                    }
-                };
-                tokio::time::timeout(config.connect_timeout, handshake)
-                    .await
-                    .map_err(|_| {
-                        SctpError::ConnectionFailed(format!(
-                            "connect({remote}): no association within {:?}",
-                            config.connect_timeout
-                        ))
-                    })??;
-            }
-            Err(e) => {
-                return Err(SctpError::ConnectionFailed(format!(
-                    "connect({remote}): {e}"
-                )))
-            }
-        }
-
-        // Read back the OS-assigned local address (port).
-        let local_addr = socket
-            .local_addr()
-            .ok()
-            .and_then(|sa| sa.as_socket())
-            .unwrap_or(local);
-
-        info!(
-            "Kernel SCTP association established: {} -> {}",
-            local_addr, remote
-        );
 
         Ok(Self {
             async_fd,

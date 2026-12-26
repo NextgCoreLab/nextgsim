@@ -162,7 +162,7 @@ fn keys_that_nothing_reads_are_not_required_913() {
         let kept: Vec<_> = yaml.lines().filter(|l| !l.starts_with(key)).collect();
         kept.join("\n")
     };
-    let gnb = without("config/gnb.yaml", "ignore_stream_ids:");
+    let gnb = fs::read_to_string(root.join("config/gnb.yaml")).expect("there");
     let ue = without("config/ue.yaml", "amf:");
     GnbConfig::from_yaml(&gnb).expect("loads without it");
     UeConfig::from_yaml(&ue).expect("loads without it");

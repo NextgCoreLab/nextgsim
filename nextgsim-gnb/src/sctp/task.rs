@@ -29,7 +29,7 @@ use crate::tasks::{GnbTaskBase, NgapMessage, SctpMessage, Task, TaskMessage};
 use nextgsim_common::config::SctpBackendKind;
 use nextgsim_common::peer_addr::PeerAddr;
 use nextgsim_common::OctetString;
-use nextgsim_sctp::{SctpBackend, SctpConfig};
+use nextgsim_sctp::{SctpBackend, SctpConfig, SctpError};
 
 use super::amf_connection::{AmfConnection, AmfConnectionConfig, AmfConnectionEvent};
 
@@ -426,6 +426,12 @@ impl SctpTask {
             })
             .unwrap_or_default();
 
+        // The start has checked it (#896). Without it nothing is sent.
+        let dtls = super::n2_dtls_settings(
+            &self.task_base.config,
+            usize::try_from(client_id).unwrap_or(usize::MAX),
+        );
+
         self.next_attempt += 1;
         let attempt = self.next_attempt;
         self.connecting.insert(client_id, attempt);
@@ -445,6 +451,7 @@ impl SctpTask {
         let remote = target.remote;
         tokio::spawn(async move {
             let work = async {
+                let dtls = dtls?;
                 let remote_addr = match resolver.resolve(&remote).await {
                     Ok(addrs) => addrs[0],
                     Err(e) => return Err(format!("{remote} does not resolve yet: {e}")),
@@ -457,6 +464,7 @@ impl SctpTask {
                     remote_address: remote_addr,
                     secondary_addresses,
                     sctp_config,
+                    dtls,
                 };
                 let mut connection = AmfConnection::new(client_id, conn_config.clone());
                 match connection.connect(&conn_config).await {
@@ -600,7 +608,11 @@ impl SctpTask {
         );
 
         if let Some(connection) = self.connections.get_mut(&client_id) {
-            if let Err(e) = connection.send(stream, buffer.data()).await {
+            let sent = connection.send(stream, buffer.data()).await;
+            if let Err(e @ SctpError::MessageTooLong { .. }) = &sent {
+                // The other UEs of the association are not hurt by one message.
+                error!("A message to the AMF is not sent (client_id: {client_id}): {e}");
+            } else if let Err(e) = sent {
                 error!(
                     "Failed to send message to AMF (client_id: {}): {}",
                     client_id, e

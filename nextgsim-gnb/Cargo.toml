@@ -21,7 +21,8 @@ sbi-client = ["dep:nextgsim-sbi-client"]
 event-bus = ["nextgsim-common/event-bus"]
 # Off by default. Enables the kernel-SCTP transport backend in nextgsim-sctp
 # so the gNB can associate with a real / Open5GS AMF over kernel SCTP (proto
-# 132). Only effective on Linux; requires libsctp (`-lsctp`) at link time.
+# 132), with DTLS if the configuration asks for it (#896). Only effective on Linux;
+# requires libsctp (`-lsctp`) at link time.
 kernel-sctp = ["nextgsim-sctp/kernel-sctp"]
 # Per-DRB PDCP entity on the user plane (issue #33, TS 38.323 §5.2). Off by
 # default: interposing a sublayer reshapes the live data path, so the default
@@ -222,5 +223,7 @@ h2 = "0.4"
 http = "1"
 bytes.workspace = true
 tempfile = "3"
+# The AMF's side in the tests of DTLS on N2 (#896), which need `kernel-sctp`.
+nextgcore-sctp = { workspace = true, features = ["sctp-proto"] }
 # The dev PKI and TLS front of the https NRF tests (nextgcore#1617).
 nextgsim-sbi-client = { workspace = true, features = ["test-support"] }

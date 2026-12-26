@@ -55,6 +55,7 @@
 //! ```
 
 pub mod association;
+pub mod dtls;
 /// Kernel SCTP transport backend (Linux + `kernel-sctp` feature).
 ///
 /// Speaks real SCTP (IP proto 132) via lksctp/libsctp so the gNB can associate
@@ -62,11 +63,18 @@ pub mod association;
 /// cargo feature; compiled out on all other targets.
 #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
 pub mod kernel;
+/// DTLS over it, for N2.
+#[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+pub mod kernel_dtls;
 pub mod quic;
 pub mod server;
 
 #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
 pub use kernel::KernelSctpAssociation;
+#[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+pub use kernel_dtls::KernelDtlsAssociation;
+
+pub use dtls::DtlsSettings;
 
 // Re-export main types
 pub use association::{

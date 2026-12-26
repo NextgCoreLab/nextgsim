@@ -7,10 +7,12 @@ use std::net::SocketAddr;
 use tracing::{debug, info, warn};
 
 use nextgsim_common::OctetString;
-use nextgsim_sctp::{ReceivedMessage, SctpAssociation, SctpBackend, SctpConfig, SctpError};
+use nextgsim_sctp::{
+    DtlsSettings, ReceivedMessage, SctpAssociation, SctpBackend, SctpConfig, SctpError,
+};
 
 #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
-use nextgsim_sctp::KernelSctpAssociation;
+use nextgsim_sctp::{KernelDtlsAssociation, KernelSctpAssociation};
 
 // ---------------------------------------------------------------------------
 // Internal association abstraction
@@ -25,6 +27,9 @@ enum AssociationKind {
     /// `kernel-sctp` feature; selected when `SctpBackend::Kernel` is configured.
     #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
     Kernel(KernelSctpAssociation),
+    /// The same with DTLS (#896).
+    #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+    Dtls(KernelDtlsAssociation),
 }
 
 impl AssociationKind {
@@ -33,6 +38,8 @@ impl AssociationKind {
             Self::Single(a) => a.send(stream_id, data).await,
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(a) => a.send(stream_id, data).await,
+            #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+            Self::Dtls(a) => a.send(stream_id, data).await,
         }
     }
 
@@ -46,6 +53,11 @@ impl AssociationKind {
                 a.close();
                 Ok(())
             }
+            #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+            Self::Dtls(a) => {
+                a.close().await;
+                Ok(())
+            }
         }
     }
 
@@ -55,13 +67,9 @@ impl AssociationKind {
         match self {
             Self::Single(a) => Some(a.outbound_streams()),
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
-            Self::Kernel(a) => match a.outbound_streams() {
-                Ok(n) => Some(n),
-                Err(e) => {
-                    warn!("SCTP_STATUS failed ({e}): using the configured outbound stream count");
-                    None
-                }
-            },
+            Self::Kernel(a) => known(a.outbound_streams()),
+            #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+            Self::Dtls(a) => known(a.outbound_streams()),
         }
     }
 
@@ -71,6 +79,8 @@ impl AssociationKind {
             Self::Single(a) => a.ready().await,
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(a) => a.ready().await,
+            #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+            Self::Dtls(a) => a.ready().await,
         }
     }
 
@@ -80,7 +90,7 @@ impl AssociationKind {
             Self::Single(a) => a.service().await,
             // The kernel does both.
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
-            Self::Kernel(_) => Ok(()),
+            Self::Kernel(_) | Self::Dtls(_) => Ok(()),
         }
     }
 
@@ -89,6 +99,8 @@ impl AssociationKind {
             Self::Single(a) => a.try_recv(),
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(a) => a.try_recv(),
+            #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+            Self::Dtls(a) => a.try_recv(),
         }
     }
 
@@ -99,6 +111,8 @@ impl AssociationKind {
             Self::Single(a) => a.is_closed(),
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(a) => a.is_closed(),
+            #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+            Self::Dtls(a) => a.is_closed(),
         }
     }
 
@@ -107,8 +121,19 @@ impl AssociationKind {
             Self::Single(a) => a.local_addr(),
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             Self::Kernel(a) => a.local_addr(),
+            #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+            Self::Dtls(a) => a.local_addr(),
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
+fn known(outbound_streams: Result<u16, SctpError>) -> Option<u16> {
+    outbound_streams
+        .inspect_err(|e| {
+            warn!("SCTP_STATUS failed ({e}): using the configured outbound stream count");
+        })
+        .ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +198,8 @@ pub struct AmfConnectionConfig {
     pub secondary_addresses: Vec<SocketAddr>,
     /// SCTP configuration
     pub sctp_config: SctpConfig,
+    /// DTLS over it. Kernel transport only.
+    pub dtls: Option<DtlsSettings>,
 }
 
 impl Default for AmfConnectionConfig {
@@ -182,6 +209,7 @@ impl Default for AmfConnectionConfig {
             remote_address: "127.0.0.1:38412".parse().expect("value expected"),
             secondary_addresses: Vec::new(),
             sctp_config: SctpConfig::default(),
+            dtls: None,
         }
     }
 }
@@ -239,18 +267,24 @@ impl AmfConnection {
             // the `kernel-sctp` feature.
             #[cfg(all(target_os = "linux", feature = "kernel-sctp"))]
             {
-                // N2 carries NGAP only (TS 38.412 §7): a received message with
-                // any other PPID is warned about and counted.
-                let association = KernelSctpAssociation::connect_multihomed(
-                    self.local_address,
-                    self.remote_address,
-                    &config.secondary_addresses,
-                    &config.sctp_config,
-                    nextgsim_sctp::NGAP_PPID,
-                )
-                .await?;
-                self.local_address = association.local_addr();
-                AssociationKind::Kernel(association)
+                let (local, remote) = (self.local_address, self.remote_address);
+                let further = &config.secondary_addresses;
+                let sctp = &config.sctp_config;
+                let kind = if let Some(dtls) = &config.dtls {
+                    let connecting =
+                        KernelDtlsAssociation::connect(local, remote, further, sctp, dtls);
+                    AssociationKind::Dtls(connecting.await?)
+                } else {
+                    // N2 carries NGAP only (TS 38.412 §7): a received message with
+                    // any other PPID is warned about and counted.
+                    let ppid = nextgsim_sctp::NGAP_PPID;
+                    let connecting = KernelSctpAssociation::connect_multihomed(
+                        local, remote, further, sctp, ppid,
+                    );
+                    AssociationKind::Kernel(connecting.await?)
+                };
+                self.local_address = kind.local_addr();
+                kind
             }
             // Misconfiguration must fail loud, never silently fall back to the
             // userspace (sim-only) transport.
@@ -261,6 +295,13 @@ impl AmfConnection {
                     "kernel SCTP requires a Linux build with --features kernel-sctp".to_string(),
                 ));
             }
+        } else if config.dtls.is_some() {
+            // The configuration check refuses this too (#896).
+            self.state = AmfConnectionState::Closed;
+            return Err(SctpError::InvalidState(
+                "the userspace SCTP transport has no SCTP-AUTH: DTLS needs the kernel transport"
+                    .to_string(),
+            ));
         } else if !config.secondary_addresses.is_empty() {
             // The configuration check refuses this at start-up (#895).
             self.state = AmfConnectionState::Closed;
@@ -574,6 +615,24 @@ mod tests {
             }
             other => panic!("expected AssociationUp, got {other:?}"),
         }
+    }
+
+    /// #896: NGAP does not go over plain SCTP when DTLS was asked for.
+    #[tokio::test]
+    async fn the_userspace_transport_refuses_dtls_896() {
+        let config = AmfConnectionConfig {
+            dtls: Some(DtlsSettings {
+                certificate: "/c".into(),
+                private_key: "/k".into(),
+                ca: "/ca".into(),
+                amf_name: "amf.example".into(),
+            }),
+            ..AmfConnectionConfig::default()
+        };
+        let mut conn = AmfConnection::new(1, config.clone());
+        let error = conn.connect(&config).await.expect_err("no DTLS there");
+        assert!(error.to_string().contains("SCTP-AUTH"), "{error}");
+        assert_eq!(conn.state(), AmfConnectionState::Closed);
     }
 
     #[test]

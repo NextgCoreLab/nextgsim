@@ -328,10 +328,14 @@ docker cp nextgcore-amf:/tmp/ngap.pcap ./ngap.pcap
 instead of keeping its own copy (#205): `NGAP_PPID`, the three association
 defaults (`DEFAULT_NUM_STREAMS`, `DEFAULT_MAX_MESSAGE_SIZE`,
 `DEFAULT_RECEIVE_BUFFER_SIZE`) and `ReceivedMessage`. It is a git dependency
-**pinned by `rev`**, declared in `nextgsim-sctp/Cargo.toml`. CI needs no extra
+**pinned by `rev`**, declared in the root `Cargo.toml`. CI needs no extra
 checkout step, because cargo fetches the public repository itself. nextgcore
 has no root `Cargo.toml` (its workspace root is `src/Cargo.toml`), and cargo
 finds the member anyway.
+
+With `kernel-sctp` on Linux it also gives the client side of DTLS over SCTP
+(#896): the handshake, the keys of SCTP-AUTH and the records. Both projects run the
+same code there, so nextgcore tests it against OpenSSL as well.
 
 **Only transport is shared.** Each repo keeps the client or server half it
 actually drives: nextgcore is the SCTP server for NGAP, and this repo is the
@@ -348,8 +352,9 @@ two shared would pass the cross-repo E2E (#45 found one that way).
    a manifest from a branch dispatch passes every check while naming a
    feature branch. Don't pin a branch head or an unmerged sha, because a
    rebase or a squash-merge would orphan it.
-2. Replace the `rev` in `nextgsim-sctp/Cargo.toml`, then run
-   `cargo update -p nextgcore-sctp` so `Cargo.lock` follows.
+2. Replace the two `rev`s in the root `Cargo.toml` (`nextgcore-sctp`, and `sctp-proto` under
+   `[patch.crates-io]`), then run `cargo update -p nextgcore-sctp -p sctp-proto` so
+   `Cargo.lock` follows.
 3. Run `cargo test --workspace --no-fail-fast`. A compile error here means
    nextgcore renamed or removed something this repo consumes. Port to the new
    name, or ask nextgcore to keep the item. Don't redefine it locally: that
@@ -360,8 +365,8 @@ two shared would pass the cross-repo E2E (#45 found one that way).
 A nextgcore change does **not** reach this repo until somebody bumps the rev.
 That is deliberate. It also means nextgcore's own E2E, which builds this repo,
 compiles these constants from the pinned rev, not from the nextgcore commit
-under test. That doesn't matter for constants. It would matter if anything
-with behaviour were shared.
+under test. That doesn't matter for constants. It matters for the client side of
+DTLS: a fix there needs a bump here.
 
 ### The patched sctp-proto
 
@@ -377,12 +382,10 @@ is excluded from nextgcore's workspace.
 Unlike the constants above, this **is** shared behaviour: the bytes on the wire
 come from nextgcore's copy. So:
 
-- The `rev` here differs from `nextgcore-sctp`'s on purpose. `nextgcore-sctp`
-  stays on the E2E-validated pair (the procedure above), which predates #468.
-  This `rev` only has to contain #468. Unify the two the next time
-  `nextgcore-sctp` is bumped to a validated pair at or after it.
-- To change the patch, change it in nextgcore, then bump this `rev` (it is
-  `f82b0bc4` now) and run `cargo update -p sctp-proto`. Read
+- The `rev` here is that of `nextgcore-sctp` in `[workspace.dependencies]`. Bump both together, so
+  that one nextgcore commit is in the build.
+- To change the patch, change it in nextgcore, then bump the `rev`s (they are
+  `8a0db1d3` now) and run `cargo update -p sctp-proto -p nextgcore-sctp`. Read
   `git diff <old rev> <new rev> -- src/vendor/sctp-proto` in nextgcore for what
   changes in the gNB, and run `cargo test -p nextgsim-sctp -p nextgsim-gnb`.
   `nextgsim-sctp/tests/userspace_ppid_on_wire.rs`

@@ -101,7 +101,7 @@ nextgsim/
 
 | Crate | Description |
 |-------|-------------|
-| `nextgsim-sctp` | SCTP: a userspace `sctp-proto` backend over UDP (default) and a kernel backend via libsctp (`kernel-sctp` feature). The shared constants come from nextgcore's `nextgcore-sctp` crate |
+| `nextgsim-sctp` | SCTP: a userspace `sctp-proto` backend over UDP (default) and a kernel backend via libsctp (`kernel-sctp` feature), which can use DTLS (RFC 6083). The shared constants and DTLS come from nextgcore's `nextgcore-sctp` crate |
 | `nextgsim-gtp` | GTP-U header encoding/decoding, tunnel management, path supervision |
 | `nextgsim-crypto` | Milenage, TUAK, SNOW3G, ZUC, NEA/NIA algorithms, KDF, ECIES, PQC (`pqc` feature) |
 | `nextgsim-common` | Common types (PLMN, TAI, SUPI), configuration, CLI server, errors |
