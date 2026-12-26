@@ -23,7 +23,7 @@ use nextgsim_rrc::procedures::{
 };
 
 use super::transaction::{RrcProcedure, TidVerification};
-use super::ue_context::{RrcUeContextManager, SuspendedIdentity};
+use super::ue_context::{ReestablishmentSecurity, RrcUeContextManager, SuspendedIdentity};
 use crate::tasks::RegisteredAmf;
 
 /// Result of processing an RRC Setup Request
@@ -592,7 +592,7 @@ impl RrcConnectionManager {
                     ctx.transactions.allocate(RrcProcedure::Reestablishment),
                     ctx.reestablishment_security
                         .as_ref()
-                        .map_or(0, |s| s.next_key_ncc()),
+                        .map_or(0, ReestablishmentSecurity::next_key_ncc),
                 ),
             }
         };
