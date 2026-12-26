@@ -1091,12 +1091,16 @@ impl RlsTask {
     /// Drives `t-Reassembly` on every RLC entity (TS 38.322 §5.2.2.2.4), so a
     /// partially received SDU whose missing segment never arrives is discarded
     /// instead of occupying the reassembly buffer forever.
+    ///
+    /// Also tells RRC when an SDU of an AM bearer reached `maxRetxThreshold` (§5.3.2,
+    /// #921): once, however many SDUs and bearers did.
     async fn poll_rlc_timers(&mut self) {
         let now = Instant::now();
         // `(drb_id, pdu)`: the entity map is keyed by DRB identity since issue #44, and
         // a re-offered PDU has to go back out on the bearer it came from -- a PSI here
         // would put a retransmission on the wrong DRB when a session has two.
         let mut outbound: Vec<(i32, Vec<u8>)> = Vec::new();
+        let mut failed = false;
         for (drb_id, rlc) in &mut self.rlc_entities {
             if rlc.poll_timers(now) {
                 debug!(
@@ -1111,9 +1115,22 @@ impl RlsTask {
             while let Some(retx) = rlc.build_pdu(MAC_GRANT_BYTES) {
                 outbound.push((*drb_id, retx));
             }
+            while let Some(sn) = rlc.take_max_retx_reached() {
+                warn!("DRB {drb_id}: RLC SDU {sn} is not acknowledged after the last repetition");
+                failed = true;
+            }
         }
         for (drb_id, pdu) in outbound {
             self.send_rlc_pdu(drb_id, pdu).await;
+        }
+        if failed {
+            let _ = self
+                .task_base
+                .rrc_tx
+                .send(RrcMessage::RadioLinkFailure {
+                    cause: RlfCause::MaxRetransmissions,
+                })
+                .await;
         }
     }
 
@@ -3514,6 +3531,47 @@ pub(crate) mod tests {
         task.handle_rrc_pdu_delivery(RrcChannel::UlCcch, 1, OctetString::from_slice(&[0]))
             .await;
         assert!(!task.srb_senders[&0].is_waiting());
+    }
+
+    /// #921, TS 38.322 §5.3.2: SDUs that are never acknowledged on an AM bearer are one
+    /// radio link failure to RRC, not one for each SDU or each poll.
+    #[tokio::test]
+    async fn an_am_bearer_without_acknowledgements_is_one_radio_link_failure_921() {
+        use nextgsim_rlc::RlcAmConfig;
+        let config = UeConfig {
+            rlc_am_psis: vec![1, 2],
+            ..test_config()
+        };
+        let (task_base, _app_rx, _nas_rx, mut rrc_rx, _rls_rx) = UeTaskBase::new(config, 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        for drb_id in [1, 2] {
+            let rlc = task.rlc_entity_for(drb_id, drb_id);
+            rlc.apply_am_config(RlcAmConfig {
+                t_poll_retransmit: Some(Duration::from_millis(1)),
+                max_retx_threshold: 2.try_into().unwrap(),
+                ..Default::default()
+            });
+            rlc.submit_sdu(vec![0x45; 20]);
+            while rlc.build_pdu(MAC_GRANT_BYTES).is_some() {}
+        }
+        let mut failures = Vec::new();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            task.poll_rlc_timers().await;
+            let mut now = 0;
+            while let Ok(msg) = rrc_rx.try_recv() {
+                assert!(matches!(
+                    msg,
+                    TaskMessage::Message(RrcMessage::RadioLinkFailure {
+                        cause: RlfCause::MaxRetransmissions
+                    })
+                ));
+                now += 1;
+            }
+            failures.push(now);
+        }
+        // Sent again for the first time with RETX_COUNT 0
+        assert_eq!(failures, [0, 0, 1, 0, 0, 0]);
     }
 
     /// #919: a STATUS report that NACKs an SDU is acted on at once, not at the

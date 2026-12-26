@@ -810,6 +810,15 @@ impl RrcTask {
         );
     }
 
+    /// `RrcMessage::MaxRetransmissions`: a bearer of `ue_id` does not deliver any more
+    /// (#921). The UE has the time of a lost UE to re-establish its connection; then its
+    /// release is requested. One without a connection has nothing to release.
+    async fn handle_max_retransmissions(&mut self, ue_id: i32, now: std::time::Instant) {
+        if self.ue_manager.try_find_ue(ue_id).is_some() {
+            self.handle_signal_lost(ue_id, now).await;
+        }
+    }
+
     /// Tells RLS that lost UE `ue_id` is not awaited any more: heard again, it is a
     /// new UE.
     async fn forget_lost_ue(&self, ue_id: i32) {
@@ -5220,6 +5229,10 @@ impl Task for RrcTask {
                             RrcMessage::SignalDetected { ue_id } => self.handle_signal_detected(ue_id),
                             RrcMessage::SignalLost { ue_id } => {
                                 self.handle_signal_lost(ue_id, std::time::Instant::now()).await;
+                            }
+                            RrcMessage::MaxRetransmissions { ue_id } => {
+                                self.handle_max_retransmissions(ue_id, std::time::Instant::now())
+                                    .await;
                             }
                             RrcMessage::SignalRestored { ue_id } => {
                                 self.cancel_radio_link_guard(ue_id, "the UE is heard again");
@@ -11368,6 +11381,29 @@ mod tests {
             assert_eq!(asked_to_release(&mut ngap_rx), [1]);
             task.expire_radio_link_guards(lost + GUARD * 2).await;
             assert!(asked_to_release(&mut ngap_rx).is_empty(), "asked again");
+        });
+    }
+
+    /// #921: a bearer that does not deliver any more gives the UE the same time, once. A
+    /// UE in RRC_INACTIVE or without a connection keeps what it has.
+    #[test]
+    fn a_ue_that_acknowledges_nothing_is_released_when_the_guard_ends_921() {
+        let (mut task, mut ngap_rx, mut rls_rx) = rrc_task_with_connected_ue(test_config(), 1);
+        let first = std::time::Instant::now();
+        run_async(async {
+            task.handle_max_retransmissions(1, first).await;
+            task.handle_max_retransmissions(1, first + GUARD / 2).await;
+            task.expire_radio_link_guards(first + GUARD - Duration::from_millis(1))
+                .await;
+            assert!(asked_to_release(&mut ngap_rx).is_empty(), "too early");
+            task.expire_radio_link_guards(first + GUARD).await;
+            assert_eq!(asked_to_release(&mut ngap_rx), [1]);
+
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_max_retransmissions(2, first).await;
+            task.expire_radio_link_guards(first + GUARD).await;
+            assert!(asked_to_release(&mut ngap_rx).is_empty());
+            assert!(rls_rx.try_recv().is_err(), "nothing about UE 2");
         });
     }
 
