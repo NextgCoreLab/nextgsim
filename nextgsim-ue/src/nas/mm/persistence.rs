@@ -199,6 +199,19 @@ fn ciphering_from_u8(n: u8) -> Option<CipheringAlgorithm> {
     }
 }
 
+/// The configured NSSAI that a network gave the UE (TS 24.501 §4.6.2.2), with the
+/// PLMN or SNPN that it is for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredConfiguredNssai {
+    /// The PLMN identity, coded as in a TAI
+    pub plmn: [u8; 3],
+    /// The NID of an SNPN. `None` for a PLMN
+    #[serde(default)]
+    pub nid: Option<String>,
+    /// The value of the Configured NSSAI IE, mapped S-NSSAIs included
+    pub nssai: Vec<u8>,
+}
+
 /// The 5GMM parameters TS 24.501 Annex C.1 requires to survive a restart.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UeStateSnapshot {
@@ -238,6 +251,11 @@ pub struct UeStateSnapshot {
     /// 0 in a file written before it was kept.
     #[serde(default)]
     pub sqn_ms: [u8; 6],
+    /// The configured NSSAI of each network that sent one (#858). No part of a
+    /// registration: it stays when the 5G-GUTI goes. Empty in a file written before
+    /// it was kept.
+    #[serde(default)]
+    pub configured_nssai: Vec<StoredConfiguredNssai>,
 }
 
 /// 5GS update status as stored. A separate enum from [`UpdateStatus`] so the
@@ -396,15 +414,22 @@ impl UeStateSnapshot {
         Self { sqn_ms, ..snapshot }.store(path)
     }
 
-    /// Delete the 5GMM parameters stored at `path`. SQN_MS stays, with the SUPI: it
-    /// is the USIM's and no part of the registration.
-    pub fn keep_sqn_ms(path: &Path, supi: &str, sqn_ms: [u8; 6]) -> Result<(), StateFileError> {
-        if sqn_ms == [0; 6] {
+    /// Delete the parameters of the registration stored at `path`. SQN_MS, which is
+    /// the USIM's, and the configured NSSAIs, which are kept until the network sends
+    /// new ones (TS 24.501 §4.6.2.2 a)), stay, with the SUPI.
+    pub fn delete_registration(
+        path: &Path,
+        supi: &str,
+        sqn_ms: [u8; 6],
+        configured_nssai: &[StoredConfiguredNssai],
+    ) -> Result<(), StateFileError> {
+        if sqn_ms == [0; 6] && configured_nssai.is_empty() {
             return Self::remove(path);
         }
         Self {
             supi: Some(supi.to_string()),
             sqn_ms,
+            configured_nssai: configured_nssai.to_vec(),
             ..Self::default()
         }
         .store(path)
@@ -545,6 +570,11 @@ mod tests {
             supi: Some("999700000000001".to_string()),
             usim_invalid_events: 2,
             sqn_ms: [0, 0, 0, 0, 1, 0x20],
+            configured_nssai: vec![StoredConfiguredNssai {
+                plmn: [0x99, 0xF9, 0x07],
+                nid: Some("7AB01234567".to_string()),
+                nssai: vec![0x01, 0x01, 0x04, 0x02, 0x00, 0x00, 0x07],
+            }],
         }
     }
 
@@ -734,9 +764,17 @@ mod tests {
         assert_eq!(load(), Some(alone.clone()), "a damaged file");
 
         sample_snapshot().store(&path).unwrap();
-        UeStateSnapshot::keep_sqn_ms(&path, &supi, sqn_ms).unwrap();
+        UeStateSnapshot::delete_registration(&path, &supi, sqn_ms, &[]).unwrap();
         assert_eq!(load(), Some(alone), "only SQN_MS is kept");
-        UeStateSnapshot::keep_sqn_ms(&path, &supi, [0; 6]).unwrap();
+        let configured = sample_snapshot().configured_nssai;
+        UeStateSnapshot::delete_registration(&path, &supi, [0; 6], &configured).unwrap();
+        let expected = UeStateSnapshot {
+            supi: Some(supi.clone()),
+            configured_nssai: configured,
+            ..UeStateSnapshot::default()
+        };
+        assert_eq!(load(), Some(expected), "the configured NSSAIs are kept");
+        UeStateSnapshot::delete_registration(&path, &supi, [0; 6], &[]).unwrap();
         assert_eq!(load(), None, "nothing to keep");
     }
 
