@@ -8516,9 +8516,9 @@ impl MmOrchestrator {
     /// The UE policy classmark this UE advertises (TS 24.501 D.6.5).
     ///
     /// ANDSP is claimed because the UPDP codec decodes and stores an ANDSP part
-    /// (`UePolicyPartType::Andsp`). The other three are **not**: there is no EPS
-    /// URSP path, no VPS URSP, and nothing reports URSP rule enforcement in this
-    /// tree, and claiming a capability the UE does not have is worse than not
+    /// (`UePolicyPartType::Andsp`). The other four are **not**: there is no EPS
+    /// URSP path, no VPS URSP, no extended 802.1Q traffic descriptor, and nothing
+    /// reports URSP rule enforcement in this tree, and claiming a capability the UE does not have is worse than not
     /// claiming it — a PCF that trusts the bit withholds or mis-targets policy.
     fn ue_policy_classmark(&self) -> UePolicyClassmark {
         UePolicyClassmark {
@@ -8526,6 +8526,7 @@ impl MmOrchestrator {
             ursp_in_eps: false,
             vps_ursp: false,
             report_ursp_rule_enforcement: false,
+            extended_802_1q: false,
         }
     }
 

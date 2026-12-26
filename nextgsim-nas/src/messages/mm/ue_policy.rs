@@ -33,9 +33,10 @@
 //!
 //! # Fail-closed policy
 //!
-//! Decoders reject truncation, length-scope over/under-runs, set spare bits,
-//! reserved part types, PTI outside the PCF-initiated range and unknown
-//! component identifiers. The UE never COMPLETEs a policy section it could not
+//! Decoders reject truncation, length-scope over/under-runs, reserved part
+//! types, PTI outside the PCF-initiated range and unknown component
+//! identifiers. Spare bits are sent as zero and ignored on receipt, as a later
+//! release may give them a meaning (#1018). The UE never COMPLETEs a policy section it could not
 //! store: a decode/instruction failure produces a MANAGE UE POLICY COMMAND
 //! REJECT carrying a per-instruction D.6.3 result (see the nextgsim-ue handler).
 
@@ -469,12 +470,6 @@ impl RouteSelectionDescriptorComponent {
         Ok(match id {
             RSD_ID_SSC_MODE => {
                 let b = r.u8()?;
-                if b & 0xF8 != 0 {
-                    return Err(UePolicyError::InvalidValue {
-                        scope: "RSD SSC mode",
-                        msg: "spare bits 8..4 set".into(),
-                    });
-                }
                 let mode =
                     SscMode::try_from(b & 0x07).map_err(|_| UePolicyError::InvalidValue {
                         scope: "RSD SSC mode",
@@ -509,28 +504,19 @@ impl RouteSelectionDescriptorComponent {
             }
             RSD_ID_PDU_SESSION_TYPE => {
                 let b = r.u8()?;
-                if b & 0xF8 != 0 {
-                    return Err(UePolicyError::InvalidValue {
+                let t = match b & 0x07 {
+                    // "All other values are unused and shall be interpreted as "IPv4v6""
+                    // (TS 24.501 Table 9.11.4.11.1). 7 is in the table, as reserved.
+                    0 | 6 => PduSessionType::Ipv4v6,
+                    v => PduSessionType::try_from(v).map_err(|_| UePolicyError::InvalidValue {
                         scope: "RSD PDU session type",
-                        msg: "spare bits 8..4 set".into(),
-                    });
-                }
-                let t = PduSessionType::try_from(b & 0x07).map_err(|_| {
-                    UePolicyError::InvalidValue {
-                        scope: "RSD PDU session type",
-                        msg: format!("invalid value {}", b & 0x07),
-                    }
-                })?;
+                        msg: format!("invalid value {v}"),
+                    })?,
+                };
                 Self::PduSessionType(t)
             }
             RSD_ID_PREFERRED_ACCESS => {
                 let b = r.u8()?;
-                if b & 0xFC != 0 {
-                    return Err(UePolicyError::InvalidValue {
-                        scope: "RSD preferred access type",
-                        msg: "spare bits 8..3 set".into(),
-                    });
-                }
                 match b & 0x03 {
                     1 => Self::PreferredAccessType(PreferredAccessType::ThreeGpp),
                     2 => Self::PreferredAccessType(PreferredAccessType::NonThreeGpp),
@@ -639,12 +625,6 @@ impl UrspRule {
             0 => None,
             1 => {
                 let b = rule.u8()?;
-                if b & 0xFE != 0 {
-                    return Err(UePolicyError::InvalidValue {
-                        scope: "URSP rule",
-                        msg: "additional indications spare bits 8..2 set (Figure 5.2.4A)".into(),
-                    });
-                }
                 Some(b & 0x01 == 0x01)
             }
             n => {
@@ -753,12 +733,6 @@ impl UePolicyPart {
         }
         let mut part = r.sub(part_len, "UE policy part")?;
         let type_octet = part.u8()?;
-        if type_octet & 0xF0 != 0 {
-            return Err(UePolicyError::InvalidValue {
-                scope: "UE policy part",
-                msg: "spare bits 8..5 of the part-type octet set (Table D.6.2.1)".into(),
-            });
-        }
         let part_type = UePolicyPartType::from_bits(type_octet & 0x0F)?;
         let contents = part.take(part.remaining())?.to_vec();
         part.finish("UE policy part")?;
@@ -1002,7 +976,7 @@ pub struct UpsiSublist {
 
 /// UE policy classmark (TS 24.501 D.6.5 octet 3).
 ///
-/// Only the four defined bits are modelled; bits 5-8 of octet 3 and the whole
+/// Only the five defined bits are modelled; bits 6-8 of octet 3 and the whole
 /// of the optional octets 4-5 are spare and "shall be coded as zero", so they
 /// are not represented — a field that can only ever hold zero is a field that
 /// can disagree with the encoder.
@@ -1016,15 +990,19 @@ pub struct UePolicyClassmark {
     pub vps_ursp: bool,
     /// SupportRURE (bit 4): reporting of URSP rule enforcement supported.
     pub report_ursp_rule_enforcement: bool,
+    /// E802CSTAG (bit 5): extended 802.1Q C-TAG/S-TAG PCP/DEI traffic descriptor
+    /// supported (TS 24.501 V20.0.0; the bit is spare in V19.6.2).
+    pub extended_802_1q: bool,
 }
 
 impl UePolicyClassmark {
-    /// Octet 3 of D.6.5: the four capability bits, spare bits 5-8 zero.
+    /// Octet 3 of D.6.5: the five capability bits, spare bits 6-8 zero.
     pub fn encode(&self) -> u8 {
         u8::from(self.andsp)
             | (u8::from(self.ursp_in_eps) << 1)
             | (u8::from(self.vps_ursp) << 2)
             | (u8::from(self.report_ursp_rule_enforcement) << 3)
+            | (u8::from(self.extended_802_1q) << 4)
     }
 
     /// Decode octet 3 of D.6.5, ignoring the spare bits.
@@ -1034,6 +1012,7 @@ impl UePolicyClassmark {
             ursp_in_eps: octet & 0x02 != 0,
             vps_ursp: octet & 0x04 != 0,
             report_ursp_rule_enforcement: octet & 0x08 != 0,
+            extended_802_1q: octet & 0x10 != 0,
         }
     }
 }
@@ -1406,12 +1385,13 @@ mod tests {
     }
 
     #[test]
-    fn part_rejects_spare_type_bits() {
-        let mut bad = VEC_F_MANAGE_UE_POLICY_COMMAND.to_vec();
+    fn the_spare_bits_of_a_part_type_are_ignored() {
+        let mut command = VEC_F_MANAGE_UE_POLICY_COMMAND.to_vec();
+        let without = ManageUePolicyCommand::decode(&command).unwrap();
         // The part-type octet is at index 15 in VEC_F (after part length 00 20).
-        assert_eq!(bad[15], 0x01);
-        bad[15] = 0x11; // set a spare bit (bits 8..5)
-        assert!(ManageUePolicyCommand::decode(&bad).is_err());
+        assert_eq!(command[15], 0x01);
+        command[15] = 0xF1; // bits 8..5 (Table D.6.2.1)
+        assert_eq!(ManageUePolicyCommand::decode(&command).unwrap(), without);
     }
 
     #[test]
@@ -1421,18 +1401,55 @@ mod tests {
         assert!(ManageUePolicyCommand::decode(&bad).is_err());
     }
 
-    #[test]
-    fn ssc_mode_spare_bits_rejected() {
-        // Isolate the URSP rule and flip the SSC mode value octet's spare bits.
+    /// The SSC mode of VEC_B replaced by component `id` with the one octet `value`.
+    fn with_component(id: u8, value: u8) -> Result<RouteSelectionDescriptorComponent> {
         let mut rule = VEC_B_URSP_RULE_DNN_IMS.to_vec();
-        // SSC mode value octet follows the first "01" id inside RSD contents.
-        // Find the SSC-mode id/value pair (0x01,0x01) after the RSD contents len.
-        // Index walk: rule[0..2]=len, [2]=prec, [3..5]=td len, td(6)=..., etc.
-        // Simplest: mutate the known SSC value octet. In VEC_B it is at index 19.
-        assert_eq!(rule[18], 0x01); // SSC mode id
-        assert_eq!(rule[19], 0x01); // SSC mode value
-        rule[19] = 0x09; // spare bit 4 set
-        assert!(decode_ursp_rules(&rule).is_err());
+        assert_eq!(rule[18..20], [0x01, 0x01]); // the SSC mode and its value
+        rule[18] = id;
+        rule[19] = value;
+        decode_ursp_rules(&rule)
+            .map(|mut r| r[0].route_selection_descriptors[0].components.remove(0))
+    }
+
+    /// TS 24.526 Table 5.2.1: bits 8..4 of an SSC mode and of a PDU session type, and 8..3
+    /// of a preferred access type.
+    #[test]
+    fn the_spare_bits_of_a_route_selection_component_are_ignored() {
+        for (id, value, spare) in [(0x01, 2, 0xF8), (0x08, 3, 0xF8), (0x10, 2, 0xFC)] {
+            let without = with_component(id, value).unwrap();
+            let with = with_component(id, value | spare).unwrap();
+            assert_eq!(with, without, "{id:#04x}");
+        }
+    }
+
+    /// Values that are not assigned (TS 24.501 Tables 9.11.4.16.1, 9.11.4.11.1 and
+    /// 9.11.2.1A.1). An unused PDU session type is IPv4v6 for the UE. The unused SSC modes
+    /// have a meaning for the network alone.
+    #[test]
+    fn the_unassigned_values_of_a_route_selection_component() {
+        for unused in [0, 6] {
+            assert_eq!(
+                with_component(0x08, unused).unwrap(),
+                RouteSelectionDescriptorComponent::PduSessionType(PduSessionType::Ipv4v6)
+            );
+        }
+        for (id, reserved) in [(0x08, &[7][..]), (0x01, &[0, 4, 5, 6, 7]), (0x10, &[0, 3])] {
+            for value in reserved {
+                assert!(with_component(id, *value).is_err(), "{id:#04x} {value}");
+            }
+        }
+    }
+
+    /// Bits 8..2 of the additional indications (TS 24.526 Figure 5.2.4A).
+    #[test]
+    fn the_spare_bits_of_the_additional_indications_are_ignored() {
+        for (octet, ureri) in [(0xFE, false), (0xFF, true)] {
+            let mut rule = VEC_B_URSP_RULE_DNN_IMS.to_vec();
+            rule.push(octet);
+            let length = u16::try_from(rule.len() - 2).unwrap();
+            rule[..2].copy_from_slice(&length.to_be_bytes());
+            assert_eq!(decode_ursp_rules(&rule).unwrap()[0].ureri, Some(ureri));
+        }
     }
 
     #[test]
@@ -1474,6 +1491,7 @@ mod tests {
                 ursp_in_eps: false,
                 vps_ursp: false,
                 report_ursp_rule_enforcement: false,
+                extended_802_1q: false,
             },
         };
 
@@ -1546,18 +1564,26 @@ mod tests {
             }),
             0b0000_1000
         );
-        // Spare bits 5-8 "shall be coded as zero".
+        assert_eq!(
+            bit(UePolicyClassmark {
+                extended_802_1q: true,
+                ..Default::default()
+            }),
+            0b0001_0000
+        );
+        // Spare bits 6-8 "shall be coded as zero".
         assert_eq!(
             bit(UePolicyClassmark {
                 andsp: true,
                 ursp_in_eps: true,
                 vps_ursp: true,
                 report_ursp_rule_enforcement: true,
-            }) & 0xF0,
+                extended_802_1q: true,
+            }) & 0xE0,
             0,
         );
         // And every bit survives a decode.
-        for octet in 0u8..16 {
+        for octet in 0u8..32 {
             assert_eq!(UePolicyClassmark::decode(octet).encode(), octet);
         }
     }
@@ -1590,6 +1616,7 @@ mod tests {
                     ursp_in_eps: true,
                     vps_ursp: true,
                     report_ursp_rule_enforcement: true,
+                    extended_802_1q: true,
                 },
             },
         ] {
