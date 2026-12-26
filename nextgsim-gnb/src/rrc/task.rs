@@ -114,13 +114,14 @@ use super::system_info::{
 use super::transaction::{RrcProcedure, TidVerification, C5_TYPED_DCCH_DISPATCH};
 use super::ue_context::{
     NewKgnb, PendingKeyChange, PendingReestablishment, ReestablishmentSecurity, RrcUeContext,
-    RrcUeContextManager, SuspendedIdentity,
+    RrcUeContextManager, Srb2Counts, SuspendedIdentity,
 };
 use super::warning::{WarningBroadcasts, WarningCell};
 use nextgsim_ngap::procedures::warning::{
     CancelledCell, PwsCancelRequestData, WriteReplaceWarningRequestData,
 };
 use nextgsim_pdcp::srb_security::{SrbSecurity, SrbSecurityError};
+use nextgsim_rrc::procedures::srb2::{add_srb2, encode_bearers_after_reestablishment};
 use nextgsim_rrc::procedures::system_information::Sib19Params;
 
 /// The NTN configuration this cell broadcasts, held at RRC level (issue #56).
@@ -365,6 +366,9 @@ const CHO_SSB_SCS_KHZ: u16 = 30;
 
 /// PDCP BEARER for SRB1 (TS 38.323 §5.9: the SRB identity minus one, so 0).
 pub(super) const SRB1_PDCP_BEARER: u8 = 0;
+
+/// PDCP BEARER for SRB2 (#937).
+pub(super) const SRB2_PDCP_BEARER: u8 = 1;
 
 /// The confidence below which an NWDAF handover recommendation is ignored.
 ///
@@ -1029,6 +1033,7 @@ impl RrcTask {
                 if let Some(plain) = self.complete_reestablishment(ue_id, data.data()).await {
                     self.pending_reestablishment_binds
                         .retain(|_, (context, _)| *context != ue_id);
+                    self.resume_radio_bearers(ue_id).await;
                     self.release_held_downlink(ue_id).await;
                     self.handle_ul_dcch_plain(ue_id, &plain).await;
                     return;
@@ -1047,6 +1052,7 @@ impl RrcTask {
                     None => self.handle_ul_dcch_message(ue_id, &data).await,
                 }
             }
+            RrcChannel::UlDcchSrb2 => self.handle_ul_srb2_message(ue_id, &data).await,
             _ => warn!("Unexpected uplink channel: {:?}", channel),
         }
     }
@@ -1199,6 +1205,68 @@ impl RrcTask {
             return;
         };
         self.handle_ul_dcch_plain(ue_id, &data).await;
+    }
+
+    /// Handles an UL-DCCH PDU on SRB2 (#937). It holds a NAS message: every other message
+    /// that this gNB reads comes on SRB1 (TS 38.331 §6.2.2).
+    async fn handle_ul_srb2_message(&mut self, ue_id: i32, data: &OctetString) {
+        let Some(plain) = self.unprotect_ul_srb2(ue_id, data) else {
+            return;
+        };
+        if matches!(
+            dispatch_ul_dcch(plain.data()),
+            Ok(UlDcchMessage::UlInformationTransfer(_))
+        ) {
+            self.handle_ul_dcch_plain(ue_id, &plain).await;
+        } else {
+            warn!("UE[{ue_id}]: a message on SRB2 that does not belong there; discarded");
+        }
+    }
+
+    /// Resumes SRB2 and the DRBs of a UE that has re-established, with the first
+    /// RRCReconfiguration after it (TS 38.331 §5.3.7.1, #937). It goes before everything
+    /// that was held: the UE keeps SRB2 suspended until it has it.
+    async fn resume_radio_bearers(&mut self, ue_id: i32) {
+        let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
+            return;
+        };
+        if ctx.srb2.is_none() {
+            return;
+        }
+        let transaction_id = ctx.transactions.allocate(RrcProcedure::Reconfiguration);
+        match encode_bearers_after_reestablishment(transaction_id, &ctx.drb_mirror.drb_ids()) {
+            Ok(pdu) => {
+                let pdu = OctetString::from_slice(&pdu);
+                self.send_rrc_now(ue_id, ue_id, RrcChannel::DlDcch, pdu)
+                    .await;
+            }
+            Err(e) => error!("UE[{ue_id}]: its radio bearers are not resumed: {e}"),
+        }
+    }
+
+    /// `pdu` with SRB2 in it when it gives the UE its first DRB (TS 38.331 §5.3.1.1,
+    /// #937): "configured with SRB2 and at least one DRB in the same message". NGAP
+    /// builds the message, but only this task knows what the UE has.
+    fn with_srb2(&mut self, ue_id: i32, pdu: OctetString) -> OctetString {
+        let Some(ctx) = self
+            .ue_manager
+            .try_find_ue_mut(ue_id)
+            .filter(|ctx| ctx.srb2.is_none())
+        else {
+            return pdu;
+        };
+        match add_srb2(pdu.data()) {
+            Ok(Some(with)) => {
+                info!("UE[{ue_id}]: SRB2 is set up with the first DRB");
+                ctx.srb2 = Some(Default::default());
+                OctetString::from_slice(&with)
+            }
+            Ok(None) => pdu,
+            Err(e) => {
+                warn!("UE[{ue_id}]: no SRB2 with this RRCReconfiguration: {e}");
+                pdu
+            }
+        }
     }
 
     /// Dispatches an UL-DCCH PDU that is already PDCP-unprotected.
@@ -2053,6 +2121,7 @@ impl RrcTask {
             error!("Failed to rebind UE[{rls_id}] as UE[{context}]: {e}");
         }
         // After the rebind, so they reach the UE where it is now
+        self.resume_radio_bearers(context).await;
         self.release_held_downlink(context).await;
         Some(Some((context, plain)))
     }
@@ -2414,6 +2483,7 @@ impl RrcTask {
                 .remove(&ue_id)
                 .unwrap_or_default();
             if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
+                ctx.srb2 = (!drb_mirror.is_empty()).then(Default::default);
                 ctx.drb_mirror = drb_mirror;
             }
             if let Err(e) = self
@@ -3001,6 +3071,7 @@ impl RrcTask {
             ue_id,
             pdu.len()
         );
+        let pdu = self.with_srb2(ue_id, pdu);
         // What the UE is told its DRBs are, for a resume to restate (#671).
         let config = &self.task_base.config;
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
@@ -3075,15 +3146,16 @@ impl RrcTask {
             );
             return;
         };
+        // On SRB1 while the UE has no SRB2, see `send_rrc_now`
         self.send_rrc_message(
             ue_id,
-            RrcChannel::DlDcch,
+            RrcChannel::DlDcchSrb2,
             OctetString::from_slice(&dl_info_transfer),
         )
         .await;
     }
 
-    /// Builds the downlink NAS transport PDU delivered to the UE on SRB1: a real
+    /// Builds the downlink NAS transport PDU delivered to the UE: a real
     /// UPER DL-DCCH `DLInformationTransfer` (TS 38.331 §5.7.1 / §6.2.1).
     ///
     /// Returns `None` when the encode fails. The legacy bespoke
@@ -4039,14 +4111,18 @@ impl RrcTask {
         channel: RrcChannel,
         data: OctetString,
     ) -> Option<OctetString> {
-        if !self.task_base.config.as_security_enabled || channel != RrcChannel::DlDcch {
+        if !self.task_base.config.as_security_enabled || !channel.is_dl_dcch() {
             return Some(data);
         }
         let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
             warn!("Dropping DL-DCCH PDU for UE[{ue_id}]: it has no context to protect it with");
             return None;
         };
-        let protected = ctx.protect_dl_dcch(data);
+        let protected = if channel == RrcChannel::DlDcchSrb2 {
+            ctx.protect_dl_srb2(data)
+        } else {
+            ctx.protect_dl_dcch(data)
+        };
         if protected.is_none() {
             error!(
                 "Dropping DL-DCCH PDU for UE[{ue_id}]: AS security is active but the \
@@ -4117,16 +4193,57 @@ impl RrcTask {
         };
         // The COUNT moves on only for a PDU that verifies: a damaged or forged
         // one is "considered as not received" (TS 38.323 §5.2.2.1, #924).
-        match sec.receive(
+        let received = sec.receive(
             ctx.peek_ul_pdcp_count(),
             SRB1_PDCP_BEARER,
             PDCP_DIRECTION_UPLINK,
             data.data(),
-        ) {
-            Ok((count, plain)) => {
-                ctx.ul_pdcp_received(count);
-                Some(OctetString::from_slice(&plain))
-            }
+        );
+        if let Ok((count, _)) = &received {
+            ctx.ul_pdcp_received(*count);
+        }
+        Self::verified_uplink(ctx, received)
+    }
+
+    /// [`Self::unprotect_ul_dcch`] for a PDU on SRB2 (#937). There is no SRB2 before AS
+    /// security is active, so a PDU that comes then is discarded.
+    fn unprotect_ul_srb2(&mut self, ue_id: i32, data: &OctetString) -> Option<OctetString> {
+        let secured = self.task_base.config.as_security_enabled;
+        let ctx = self.ue_manager.try_find_ue_mut(ue_id);
+        let Some((ctx, srb2)) = ctx.and_then(|ctx| ctx.srb2.map(|srb2| (ctx, srb2))) else {
+            warn!("Discarding a PDU on SRB2 from UE[{ue_id}], which has no SRB2");
+            return None;
+        };
+        if !secured {
+            return Some(data.clone());
+        }
+        let Some(sec) = ctx.srb_security().filter(|_| ctx.as_security_active()) else {
+            warn!("Discarding a PDU on SRB2 from UE[{ue_id}]: no AS security is active");
+            return None;
+        };
+        let received = sec.receive(
+            srb2.ul,
+            SRB2_PDCP_BEARER,
+            PDCP_DIRECTION_UPLINK,
+            data.data(),
+        );
+        if let Ok((count, _)) = &received {
+            ctx.srb2 = Some(Srb2Counts {
+                ul: count.wrapping_add(1),
+                ..srb2
+            });
+        }
+        Self::verified_uplink(ctx, received)
+    }
+
+    /// The plaintext of an uplink PDU on an SRB. One that fails integrity is counted.
+    fn verified_uplink(
+        ctx: &mut RrcUeContext,
+        received: Result<(u32, Vec<u8>), SrbSecurityError>,
+    ) -> Option<OctetString> {
+        let ue_id = ctx.ue_id;
+        match received {
+            Ok((_, plain)) => Some(OctetString::from_slice(&plain)),
             Err(e @ SrbSecurityError::AlreadyReceived) => {
                 debug!("Discarding UL-DCCH PDU from UE[{ue_id}]: {e}");
                 None
@@ -4161,8 +4278,8 @@ impl RrcTask {
         // the UE re-establishing runs SRB1 on the re-derived keys, and the
         // context keeps its current ones until the Complete proves the UE, so
         // the DL-DCCH message is held until then (#414 review, below).
-        if channel == RrcChannel::DlDcch {
-            if self.hold_downlink(context, &data) {
+        if channel.is_dl_dcch() {
+            if self.hold_downlink(context, channel, &data) {
                 return;
             }
             // Held messages of a re-establishment that has expired or
@@ -4175,7 +4292,8 @@ impl RrcTask {
         self.send_rrc_now(context, rls_id, channel, data).await;
     }
 
-    /// Protects (DL-DCCH under AS security) and sends, with no hold.
+    /// Protects (DL-DCCH under AS security) and sends, with no hold. A message for SRB2
+    /// goes on SRB1 when the UE has no SRB2 (TS 38.331 §6.2.2, DLInformationTransfer).
     async fn send_rrc_now(
         &mut self,
         context: i32,
@@ -4183,6 +4301,14 @@ impl RrcTask {
         channel: RrcChannel,
         data: OctetString,
     ) {
+        let has_srb2 = self
+            .ue_manager
+            .try_find_ue(context)
+            .is_some_and(|ctx| ctx.srb2.is_some());
+        let channel = match channel {
+            RrcChannel::DlDcchSrb2 if !has_srb2 => RrcChannel::DlDcch,
+            other => other,
+        };
         // SRB PDCP protection on DL-DCCH once AS security is active for this UE
         // (TS 38.323 §5.8/§5.9, issue #31). Applied here because this is the single
         // downlink send point, so nothing can bypass it by calling a sibling.
@@ -4214,7 +4340,7 @@ impl RrcTask {
     /// the Complete, and a UE still on the old keys (a replayed request) gets
     /// it under those once the re-establishment expires, at most
     /// `REESTABLISHMENT_BIND_TIMEOUT` late.
-    fn hold_downlink(&mut self, context: i32, data: &OctetString) -> bool {
+    fn hold_downlink(&mut self, context: i32, channel: RrcChannel, data: &OctetString) -> bool {
         /// More would mean a stuck re-establishment; the expiry flushes them.
         const MAX_HELD: usize = 64;
         if !self.task_base.config.as_security_enabled {
@@ -4235,7 +4361,7 @@ impl RrcTask {
             ctx.held_downlink.remove(0);
         }
         debug!("UE[{context}]: DL-DCCH message held until the UE has the new key");
-        ctx.held_downlink.push((RrcChannel::DlDcch, data.clone()));
+        ctx.held_downlink.push((channel, data.clone()));
         true
     }
 
@@ -4920,6 +5046,12 @@ impl RrcTask {
         }
         if let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) {
             ctx.pending_key_change = pending;
+            // The command states SRB2 with the DRBs, and fullConfig releases it without
+            ctx.srb2 = if ctx.drb_mirror.is_empty() {
+                None
+            } else {
+                Some(ctx.srb2.unwrap_or_default())
+            };
         }
         self.handover_manager.mark_executing(ue_id);
         true
@@ -6766,6 +6898,12 @@ mod tests {
         .expect("legal algorithms")
     }
 
+    /// What a UE needs to be suspended (#937).
+    fn give_srb2_and_a_drb(task: &mut RrcTask, ue_id: i32) {
+        let ctx = task.ue_manager.try_find_ue_mut(ue_id);
+        ctx.expect("ctx").give_srb2_and_a_drb();
+    }
+
     /// The secured context of UE 1 (AS security active), keyed so that
     /// `reestablishment_request_pdu(.., &[0xA1; 16], ..)` verifies.
     fn secured_context(task: &mut RrcTask) {
@@ -7832,6 +7970,7 @@ mod tests {
                 .unwrap();
             let before = ue_side_security().protect(0, 0, 0, &[0x3A, 0x00]);
             while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
+            give_srb2_and_a_drb(&mut task, 7);
             task.handle_suspend_ue(7, SuspendParams::default()).await;
             let (_, release) = try_take_downlink_rrc(&mut rls_rx, 7).expect("the release");
             let release = ue_side_security()
@@ -8512,8 +8651,8 @@ mod tests {
             ue_side_security()
                 .unprotect(1, 0, 1, sent.data())
                 .expect("protected with the new keys"),
-            setup,
-            "the DRB setup itself, at DL COUNT 1 behind the command"
+            add_srb2(&setup).unwrap().unwrap(),
+            "the DRB setup itself, with SRB2 (#937), at DL COUNT 1 behind the command"
         );
         assert!(
             try_take_downlink_rrc(&mut rls_rx, 7).is_none(),
@@ -8562,6 +8701,170 @@ mod tests {
             .unwrap()
             .reconfigurations_before_smc_answer
             .is_empty());
+    }
+
+    /// #937, TS 38.331 §5.3.1.1, §4.2.2: SRB2 goes to the UE with its first DRB and not
+    /// again. From then on NAS messages are on SRB2, at COUNTs of its own, and only they.
+    #[test]
+    fn srb2_comes_with_the_first_drb_and_takes_the_nas_937() {
+        let setup = drb_setup_with_nas_700(&[0x2E, 0x05]);
+        let uplink = |nas: &[u8]| {
+            encode_ul_information_transfer(&UlInformationTransferParams {
+                dedicated_nas_message: Some(nas.to_vec()),
+            })
+            .expect("encode")
+        };
+        let (mut task, mut ngap_rx, mut rls_rx) =
+            rrc_task_with_connected_ue(as_security_config(), 7);
+        let keys = ue_side_security();
+        let mut sent = Vec::new();
+        run_async(async {
+            awaiting_security_mode_answer_700(&mut task, &mut rls_rx, 7).await;
+            let nas = OctetString::from_slice(&[0x7E, 0x00, 0x42]);
+            task.handle_nas_delivery(7, nas.clone()).await;
+            for _ in 0..2 {
+                task.handle_rrc_reconfiguration(7, OctetString::from_slice(&setup))
+                    .await;
+                task.handle_nas_delivery(7, nas.clone()).await;
+            }
+            while let Some(pdu) = try_take_downlink_rrc(&mut rls_rx, 7) {
+                sent.push(pdu);
+            }
+
+            task.handle_ul_dcch_message(7, &OctetString::from_slice(&protected_smc_complete(0)))
+                .await;
+            while ngap_rx.try_recv().is_ok() {}
+            let first = keys.protect(0, SRB2_PDCP_BEARER, PDCP_DIRECTION_UPLINK, &uplink(&[1]));
+            let mut forged =
+                keys.protect(1, SRB2_PDCP_BEARER, PDCP_DIRECTION_UPLINK, &uplink(&[2]));
+            *forged.last_mut().unwrap() ^= 1;
+            let not_nas = keys.protect(
+                1,
+                SRB2_PDCP_BEARER,
+                PDCP_DIRECTION_UPLINK,
+                &reestablishment_complete_pdu(0),
+            );
+            let last = keys.protect(2, SRB2_PDCP_BEARER, PDCP_DIRECTION_UPLINK, &uplink(&[3]));
+            // The second one is a replay
+            for pdu in [&first, &first, &forged, &not_nas, &last] {
+                let pdu = OctetString::from_slice(pdu);
+                task.handle_uplink_rrc(7, RrcChannel::UlDcchSrb2, pdu).await;
+            }
+        });
+        let expected = [
+            (RrcChannel::DlDcch, 1),
+            (RrcChannel::DlDcch, 2),
+            (RrcChannel::DlDcchSrb2, 0),
+            (RrcChannel::DlDcch, 3),
+            (RrcChannel::DlDcchSrb2, 1),
+        ];
+        assert_eq!(sent.len(), expected.len());
+        let plain: Vec<Vec<u8>> = sent
+            .iter()
+            .zip(expected)
+            .map(|((channel, pdu), (on, count))| {
+                assert_eq!(*channel, on);
+                let bearer = u8::from(on == RrcChannel::DlDcchSrb2);
+                keys.unprotect(count, bearer, PDCP_DIRECTION_DOWNLINK, pdu.data())
+                    .expect("at the next COUNT of its bearer")
+            })
+            .collect();
+        assert_eq!(Some(&plain[1]), add_srb2(&setup).unwrap().as_ref());
+        assert_eq!(plain[3], setup, "the UE has SRB2 already");
+        let (nas, _) = ngap_trace(&mut ngap_rx);
+        assert_eq!(nas, [[1], [3]]);
+        let ctx = task.ue_manager.try_find_ue(7).unwrap();
+        assert_eq!(ctx.srb2, Some(Srb2Counts { dl: 2, ul: 3 }));
+        assert_eq!(ctx.ul_integrity_failures, 1);
+    }
+
+    /// #937: a UE that was given no SRB2 has nothing to send on it.
+    #[test]
+    fn a_pdu_on_srb2_from_a_ue_without_it_is_discarded_937() {
+        let transfer = encode_ul_information_transfer(&UlInformationTransferParams {
+            dedicated_nas_message: Some(vec![0x7E, 0x00, 0x43]),
+        })
+        .expect("encode");
+        let config = GnbConfig {
+            as_security_enabled: false,
+            ..test_config()
+        };
+        let (mut task, mut ngap_rx, _rls_rx) = rrc_task_with_connected_ue(config, 7);
+        for srb2 in [None, Some(Srb2Counts::default())] {
+            task.ue_manager.try_find_ue_mut(7).unwrap().srb2 = srb2;
+            let pdu = OctetString::from_slice(&transfer);
+            run_async(task.handle_uplink_rrc(7, RrcChannel::UlDcchSrb2, pdu));
+            assert_eq!(
+                ngap_trace(&mut ngap_rx).0.len(),
+                usize::from(srb2.is_some())
+            );
+        }
+    }
+
+    /// #937, TS 38.331 §5.3.7.1: the first message after a re-establishment resumes SRB2
+    /// and the DRBs, on SRB1. A NAS message that waited goes behind it on SRB2, whose
+    /// COUNTs start again.
+    #[test]
+    fn a_reestablished_ue_gets_its_srb2_and_drbs_back_first_937() {
+        use nextgsim_rrc::procedures::information_transfer::decode_dl_information_transfer;
+        use nextgsim_rrc::procedures::srb2::read_srb2;
+        let config = as_security_config();
+        let nci = config.nci;
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            secured_context(&mut task);
+            let ctx = task.ue_manager.try_find_ue_mut(1).unwrap();
+            ctx.srb2 = Some(Srb2Counts { dl: 4, ul: 9 });
+            ctx.drb_mirror
+                .apply_reconfiguration(&drb_setup_with_nas_700(&[]), |_| {
+                    nextgsim_rrc::procedures::drb_l2_config::DrbRlcMode::Unacknowledged
+                });
+            assert_eq!(ctx.drb_mirror.drb_ids(), [1]);
+            task.handle_uplink_rrc(
+                1,
+                RrcChannel::UlCcch,
+                reestablishment_request_pdu(nci, &[0xA1; 16], false),
+            )
+            .await;
+            let new = pending_srb(&task, 1);
+            let ctx = task.ue_manager.try_find_ue(1).unwrap();
+            let tid = ctx.pending_reestablishment.as_ref().unwrap().transaction_id;
+            let nas = vec![0x7E, 0x00, 0x68];
+            task.handle_nas_delivery(1, OctetString::from_slice(&nas))
+                .await;
+            while try_take_downlink_rrc(&mut rls_rx, 1).is_some() {}
+            let complete = new.protect(
+                0,
+                SRB1_PDCP_BEARER,
+                PDCP_DIRECTION_UPLINK,
+                &reestablishment_complete_pdu(tid),
+            );
+            task.handle_uplink_rrc(1, RrcChannel::UlDcch, OctetString::from_slice(&complete))
+                .await;
+
+            let (channel, pdu) = try_take_downlink_rrc(&mut rls_rx, 1).expect("the bearers");
+            assert_eq!(channel, RrcChannel::DlDcch);
+            let plain = new
+                .unprotect(1, SRB1_PDCP_BEARER, PDCP_DIRECTION_DOWNLINK, pdu.data())
+                .expect("on the new key");
+            let data =
+                nextgsim_rrc::procedures::rrc_reconfiguration::decode_rrc_reconfiguration(&plain)
+                    .expect("an RRCReconfiguration");
+            let rbc: nextgsim_rrc::codec::RadioBearerConfig =
+                nextgsim_rrc::codec::decode_rrc(&data.radio_bearer_config.unwrap()).unwrap();
+            assert_eq!(read_srb2(&rbc), Some(true));
+            assert_eq!(rbc.drb_to_add_mod_list.unwrap().0.len(), 1);
+
+            let (channel, pdu) = try_take_downlink_rrc(&mut rls_rx, 1).expect("the NAS message");
+            assert_eq!(channel, RrcChannel::DlDcchSrb2);
+            let plain = new
+                .unprotect(0, SRB2_PDCP_BEARER, PDCP_DIRECTION_DOWNLINK, pdu.data())
+                .expect("on the new key");
+            let transfer = decode_dl_information_transfer(&plain).unwrap();
+            assert_eq!(transfer.dedicated_nas_message, Some(nas));
+        });
     }
 
     /// #704: the release requests the RRC task handed to NGAP, by cause.
@@ -10422,8 +10725,16 @@ mod tests {
         let nas = OctetString::from_slice(&[0x7e, 0, 0x42]);
         run_async(task.handle_nas_delivery(5, nas));
         assert!(downlink_994(&mut rls_rx).is_none(), "held");
+        // With SRB2 and a DRB, so that only the change of the key is in the way
+        let ctx = task.ue_manager.try_find_ue_mut(5).unwrap();
+        ctx.give_srb2_and_a_drb();
+        assert!(key_changes_994(&mut ngap_rx).is_empty());
         run_async(task.handle_suspend_ue(5, SuspendParams::default()));
         assert!(downlink_994(&mut rls_rx).is_none(), "not suspended");
+        assert!(ngap_rx.try_recv().is_err(), "no release asked for either");
+        let ctx = task.ue_manager.try_find_ue_mut(5).expect("it stays");
+        ctx.srb2 = None;
+        ctx.drb_mirror = Default::default();
         let tid = command.rrc_transaction_id;
         // On the old keys, with another transaction, at another COUNT
         run_async(uplink_994(&mut task, &new, 0, &complete_994((tid + 1) % 4)));
@@ -11121,6 +11432,7 @@ mod tests {
         secured_context(&mut task);
         let lost = std::time::Instant::now();
         run_async(async {
+            give_srb2_and_a_drb(&mut task, 1);
             task.handle_suspend_ue(1, SuspendParams::default()).await;
             assert_eq!(task.ue_manager.suspended_count(), 1, "UE 1 is suspended");
             task.handle_signal_lost(1, lost).await;
@@ -11218,6 +11530,7 @@ mod tests {
             task.handle_signal_lost(3, lost).await;
             assert_eq!(not_awaited(&mut rls_rx), [3], "no connection");
             task.handle_signal_lost(1, lost).await;
+            give_srb2_and_a_drb(&mut task, 1);
             task.handle_suspend_ue(1, SuspendParams::default()).await;
             assert_eq!(not_awaited(&mut rls_rx), [1], "suspended");
         });
@@ -11281,6 +11594,7 @@ mod tests {
             let mut task = RrcTask::new(task_base);
             secured_context(&mut task);
             if suspended {
+                give_srb2_and_a_drb(&mut task, 1);
                 task.handle_suspend_ue(1, SuspendParams::default()).await;
                 assert_eq!(task.ue_manager.suspended_count(), 1);
             }
@@ -11486,6 +11800,7 @@ mod tests {
         let mut task = RrcTask::new(task_base);
         task.seed_connected_ue(1);
         secured_context(&mut task);
+        give_srb2_and_a_drb(&mut task, 1);
         task.handle_suspend_ue(1, SuspendParams::default()).await;
         let left: Vec<_> = task
             .per_ue_entries()
@@ -11529,6 +11844,7 @@ mod tests {
             GnbTaskBase::new(test_config(), 32);
         let mut task = RrcTask::new(task_base);
         secured_context(&mut task);
+        give_srb2_and_a_drb(&mut task, 1);
         task.handle_suspend_ue(1, params).await;
         let i_rnti = task.ue_manager.suspended_i_rntis()[0];
         while ngap_rx.try_recv().is_ok() {}
@@ -11853,12 +12169,16 @@ mod tests {
         };
         task.handle_uplink_rrc(1, RrcChannel::UlDcch, OctetString::from_slice(&complete))
             .await;
-        assert_eq!(paged_and_sent(&mut rls_rx), ["DlDcch to 1"; 3]);
+        assert_eq!(
+            paged_and_sent(&mut rls_rx),
+            ["DlDcchSrb2 to 1", "DlDcch to 1", "DlDcchSrb2 to 1"],
+            "NAS is on SRB2, which came back with the DRB (#937)"
+        );
         assert!(reported(&mut ngap_rx).is_empty());
         assert_eq!(task.ran_paging.len(), 0);
 
         task.handle_ue_signalling(downlink_nas(1, 3)).await;
-        assert_eq!(paged_and_sent(&mut rls_rx), ["DlDcch to 1"]);
+        assert_eq!(paged_and_sent(&mut rls_rx), ["DlDcchSrb2 to 1"]);
     }
 
     /// #929, TS 23.501 §5.3.3.2.5: a UE that does not answer the RAN paging is released, and
@@ -11960,6 +12280,7 @@ mod tests {
             GnbTaskBase::new(test_config(), 32);
         let mut task = RrcTask::new(task_base);
         secured_context(&mut task);
+        give_srb2_and_a_drb(&mut task, 1);
         task.handle_suspend_ue(1, SuspendParams::default()).await;
         let told: Vec<_> = std::iter::from_fn(|| rls_rx.try_recv().ok()).collect();
         assert!(matches!(

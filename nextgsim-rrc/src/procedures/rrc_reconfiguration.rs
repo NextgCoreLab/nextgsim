@@ -33,6 +33,7 @@ use crate::procedures::sidelink_relay_config::{
 use crate::procedures::sidelink_ue_information::{
     build_sl_config_dedicated, read_sl_config_dedicated, SidelinkRrcError, SlConfigDedicatedParams,
 };
+use crate::procedures::srb2::{srb2_rlc_bearer, srb2_to_add_mod};
 use crate::procedures::system_information::{
     build_system_information, parse_system_information, Sib19Data, Sib19Params,
     SystemInformationError, SystemInformationParams,
@@ -4118,6 +4119,10 @@ mod tests {
             decode_rrc(&data.radio_bearer_config.expect("a radioBearerConfig")).expect("rbc");
         let cgc: CellGroupConfig =
             decode_rrc(&data.master_cell_group.expect("a masterCellGroup")).expect("cgc");
+        // #937: SRB2 comes with them, on a new PDCP entity
+        assert_eq!(crate::procedures::srb2::read_srb2(&rbc), Some(true));
+        let rlc_bearers = cgc.rlc_bearer_to_add_mod_list.as_ref().expect("bearers");
+        assert_eq!(rlc_bearers.0[0], srb2_rlc_bearer());
         for session in &sessions {
             let read: Vec<(u8, Vec<u8>, bool)> = read_drb_specs(&rbc, session.pdu_session_id)
                 .into_iter()
@@ -4428,7 +4433,7 @@ pub struct HandoverBearerSession {
 
 /// Builds the `RrcReconfigurationParams` for a handover command that also
 /// states the target's radio bearers (nextgsim #626): a `radioBearerConfig`
-/// with every session's DRBs and, beside the `reconfigurationWithSync` in the
+/// with SRB2 and every session's DRBs and, beside the `reconfigurationWithSync` in the
 /// `masterCellGroup`, their RLC bearers.
 ///
 /// With `fullConfig` the UE releases every DRB and sets up those the message
@@ -4450,10 +4455,12 @@ pub fn build_handover_command_with_bearers_params(
     if sessions.is_empty() {
         return Ok(out);
     }
-    let (drbs, rlc_bearers) = session_bearer_lists(sessions)?;
+    let (drbs, mut rlc_bearers) = session_bearer_lists(sessions)?;
+    // SRB2 is there with the DRBs, on the target's key (#937)
+    rlc_bearers.insert(0, srb2_rlc_bearer());
     let rbc = RadioBearerConfig {
         extensions: Default::default(),
-        srb_to_add_mod_list: None,
+        srb_to_add_mod_list: Some(SRB_ToAddModList(vec![srb2_to_add_mod(true)])),
         srb3_to_release: None,
         drb_to_add_mod_list: Some(DRB_ToAddModList(drbs)),
         drb_to_release_list: None,

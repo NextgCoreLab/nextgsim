@@ -68,6 +68,11 @@ impl DrbMirror {
         self.drbs.is_empty()
     }
 
+    /// The identities of the UE's DRBs.
+    pub fn drb_ids(&self) -> Vec<u8> {
+        self.drbs.keys().copied().collect()
+    }
+
     /// Record an `RRCReconfiguration` this gNB sends the UE. `rlc_mode_of`
     /// gives a PDU session's RLC mode, the gNB's configuration (#616), for a
     /// DRB set up here. A PDU that does not decode changes nothing.
