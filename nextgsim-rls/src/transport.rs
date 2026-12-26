@@ -47,6 +47,11 @@ pub enum RrcChannel {
     UlCcchRedCap = 9,
     /// UL-CCCH1 of a RedCap UE (logical channel ID 36)
     UlCcch1RedCap = 10,
+    /// DL-DCCH on SRB2; [`Self::DlDcch`] is SRB1. On a radio the logical channel tells
+    /// them apart
+    DlDcchSrb2 = 11,
+    /// UL-DCCH on SRB2; [`Self::UlDcch`] is SRB1
+    UlDcchSrb2 = 12,
 }
 
 impl RrcChannel {
@@ -64,6 +69,8 @@ impl RrcChannel {
             8 => Some(Self::ShortMessage),
             9 => Some(Self::UlCcchRedCap),
             10 => Some(Self::UlCcch1RedCap),
+            11 => Some(Self::DlDcchSrb2),
+            12 => Some(Self::UlDcchSrb2),
             _ => None,
         }
     }
@@ -76,6 +83,7 @@ impl RrcChannel {
                 | Self::BcchDlSch
                 | Self::DlCcch
                 | Self::DlDcch
+                | Self::DlDcchSrb2
                 | Self::Pcch
                 | Self::ShortMessage
         )
@@ -83,7 +91,17 @@ impl RrcChannel {
 
     /// Returns true if this is an uplink channel
     pub fn is_uplink(&self) -> bool {
-        self.is_ul_ccch() || *self == Self::UlDcch
+        self.is_ul_ccch() || self.is_ul_dcch()
+    }
+
+    /// Returns true for the downlink dedicated control channel, on SRB1 or SRB2
+    pub fn is_dl_dcch(&self) -> bool {
+        matches!(self, Self::DlDcch | Self::DlDcchSrb2)
+    }
+
+    /// Returns true for the uplink dedicated control channel, on SRB1 or SRB2
+    pub fn is_ul_dcch(&self) -> bool {
+        matches!(self, Self::UlDcch | Self::UlDcchSrb2)
     }
 
     /// Returns true for the uplink common control channels, on which a UE sets up,
@@ -406,11 +424,13 @@ mod tests {
     fn test_rrc_channel_from_u32() {
         assert_eq!(RrcChannel::from_u32(0), Some(RrcChannel::BcchBch));
         assert_eq!(RrcChannel::from_u32(7), Some(RrcChannel::UlDcch));
+        assert_eq!(RrcChannel::from_u32(11), Some(RrcChannel::DlDcchSrb2));
+        assert_eq!(RrcChannel::from_u32(12), Some(RrcChannel::UlDcchSrb2));
         assert_eq!(RrcChannel::from_u32(8), Some(RrcChannel::ShortMessage));
         assert!(RrcChannel::ShortMessage.is_downlink());
         assert_eq!(RrcChannel::from_u32(9), Some(RrcChannel::UlCcchRedCap));
         assert_eq!(RrcChannel::from_u32(10), Some(RrcChannel::UlCcch1RedCap));
-        assert_eq!(RrcChannel::from_u32(11), None);
+        assert_eq!(RrcChannel::from_u32(13), None);
     }
 
     #[test]
@@ -419,6 +439,9 @@ mod tests {
         assert!(!RrcChannel::DlDcch.is_uplink());
         assert!(RrcChannel::UlDcch.is_uplink());
         assert!(!RrcChannel::UlDcch.is_downlink());
+        assert!(RrcChannel::DlDcchSrb2.is_downlink() && !RrcChannel::DlDcchSrb2.is_uplink());
+        assert!(RrcChannel::UlDcchSrb2.is_uplink() && !RrcChannel::UlDcchSrb2.is_downlink());
+        assert!(!RrcChannel::UlDcchSrb2.is_ul_ccch());
     }
 
     #[test]
