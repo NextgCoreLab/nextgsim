@@ -540,9 +540,7 @@ mod tests {
             let mut m = (4 + payload.len() as u16).to_ne_bytes().to_vec();
             m.extend(kind.to_ne_bytes());
             m.extend(payload);
-            while m.len() % 4 != 0 {
-                m.push(0);
-            }
+            m.resize(m.len().next_multiple_of(4), 0);
             m
         }
         fn golden(kind: u16, flags: u16, body: &[Vec<u8>]) -> Vec<u8> {
