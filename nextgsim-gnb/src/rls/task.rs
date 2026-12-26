@@ -1216,7 +1216,7 @@ impl RlsTask {
             PduType::Data => false,
             PduType::Rrc => match RrcChannel::from_u32(pdu.payload) {
                 Some(channel) if channel.is_ul_ccch() => true,
-                Some(RrcChannel::UlDcch) => false,
+                Some(channel) if channel.is_ul_dcch() => false,
                 _ => return,
             },
             PduType::Reserved => return,
@@ -1494,7 +1494,7 @@ impl RlsTask {
         };
         let sender = self.srb_senders.entry(ue_id).or_default();
         match rrc_channel {
-            RrcChannel::DlDcch if pdu_id != 0 => {
+            _ if rrc_channel.is_dl_dcch() && pdu_id != 0 => {
                 sender.send(&mut pdu, Instant::now());
             }
             // The RRCSetup or RRCReject of a new connection

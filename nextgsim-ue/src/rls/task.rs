@@ -1767,7 +1767,8 @@ impl RlsTask {
                 transmission.c_rnti = self.serving_c_rnti;
                 let sender = self.srb_senders.entry(cell_id).or_default();
                 match channel {
-                    RrcChannel::UlDcch if require_ack => {
+                    // One sequence for both SRBs, so their messages stay in order
+                    _ if channel.is_ul_dcch() && require_ack => {
                         sender.send(&mut transmission, Instant::now());
                     }
                     // A new connection starts, or this one is established again:

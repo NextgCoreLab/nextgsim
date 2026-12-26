@@ -55,6 +55,11 @@ impl DrbSessions {
         self.drbs.clear();
     }
 
+    /// Whether the UE has no DRB.
+    pub fn is_empty(&self) -> bool {
+        self.drbs.is_empty()
+    }
+
     /// The PDU sessions with at least one DRB, as a bitmap (bit n = PSI n).
     pub fn sessions(&self) -> u16 {
         self.drbs

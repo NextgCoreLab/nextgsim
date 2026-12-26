@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::redcap::RedCapProcessor;
-use super::task::{PDCP_DIRECTION_DOWNLINK, SRB1_PDCP_BEARER};
+use super::task::{PDCP_DIRECTION_DOWNLINK, SRB1_PDCP_BEARER, SRB2_PDCP_BEARER};
 use super::transaction::RrcTransactionAllocator;
 use nextgsim_common::OctetString;
 use nextgsim_pdcp::srb_security::SrbSecurity;
@@ -225,7 +225,10 @@ pub struct RrcUeContext {
     /// Starts at 0: the UE's first protected uplink PDU is the
     /// SecurityModeComplete.
     ul_pdcp_count: u32,
-    /// Uplink SRB1 PDUs that failed their integrity check (#924).
+    /// SRB2, once the UE was told to set it up with its first DRB (TS 38.331
+    /// §5.3.1.1, #937): from then on NAS messages go on it, at COUNTs of its own.
+    pub(crate) srb2: Option<Srb2Counts>,
+    /// Uplink SRB1 and SRB2 PDUs that failed their integrity check (#924).
     pub(crate) ul_integrity_failures: u64,
     /// An integrity-protected SecurityModeCommand went out and no answer has
     /// arrived: the next UL-DCCH PDU is a SecurityModeComplete integrity
@@ -277,6 +280,14 @@ pub struct RrcUeContext {
     pub drb_mirror: super::drb_mirror::DrbMirror,
 }
 
+/// The PDCP COUNTs of SRB2 next to be used. Its first PDU has COUNT 0: unlike on SRB1,
+/// no SecurityModeCommand goes before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Srb2Counts {
+    pub(crate) dl: u32,
+    pub(crate) ul: u32,
+}
+
 impl RrcUeContext {
     /// Creates a new RRC UE context with the given UE ID
     pub fn new(ue_id: i32) -> Self {
@@ -296,6 +307,7 @@ impl RrcUeContext {
             as_security_active: false,
             dl_pdcp_count: 1,
             ul_pdcp_count: 0,
+            srb2: None,
             ul_integrity_failures: 0,
             smc_awaiting_answer: false,
             dl_protection_active: false,
@@ -313,10 +325,13 @@ impl RrcUeContext {
 
     /// PDCP for SRB1 is (re-)established (TS 38.331 §5.3.7.4, §5.3.13.3,
     /// §5.3.5.8.3): both COUNTs restart at 0 (#285). The UE resets at the same
-    /// points.
+    /// points. So do those of SRB2, which has the same keys (#937).
     pub fn reestablish_srb1_pdcp(&mut self) {
         self.dl_pdcp_count = 0;
         self.ul_pdcp_count = 0;
+        if let Some(srb2) = self.srb2.as_mut() {
+            *srb2 = Srb2Counts::default();
+        }
     }
 
     /// Whether the UE has got past its RRCSetup, so that NGAP may have an N2 connection
@@ -365,6 +380,8 @@ impl RrcUeContext {
         self.smc_awaiting_answer = false;
         self.smc_complete_verified = false;
         self.dl_protection_active = false;
+        // The UE could not read the message that set it up
+        self.srb2 = None;
         Some(std::mem::take(&mut self.reconfigurations_before_smc_answer))
     }
 
@@ -439,6 +456,24 @@ impl RrcUeContext {
                 data.data(),
             )
         };
+        Some(OctetString::from_slice(&pdu))
+    }
+
+    /// [`Self::protect_dl_dcch`] for a message on SRB2 (#937). `None` when the UE has
+    /// no SRB2, too.
+    pub(crate) fn protect_dl_srb2(&mut self, data: OctetString) -> Option<OctetString> {
+        let security = self.srb_security();
+        let srb2 = self.srb2.as_mut()?;
+        if !self.dl_protection_active {
+            return Some(data);
+        }
+        let pdu = security?.protect(
+            srb2.dl,
+            SRB2_PDCP_BEARER,
+            PDCP_DIRECTION_DOWNLINK,
+            data.data(),
+        );
+        srb2.dl = srb2.dl.wrapping_add(1);
         Some(OctetString::from_slice(&pdu))
     }
 

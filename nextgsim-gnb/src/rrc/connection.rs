@@ -872,7 +872,8 @@ impl RrcConnectionManager {
         // connection is keyed on, and dropping it here would leave a CONNECTED UE
         // whose SRB1 could not be protected.
         ctx.reestablishment_security = Some(stored.security);
-        // And the DRBs the resume restated are the UE's again (#671).
+        // And the DRBs the resume restated are the UE's again (#671), with SRB2 (#937).
+        ctx.srb2 = (!stored.drb_mirror.is_empty()).then(Default::default);
         ctx.drb_mirror = stored.drb_mirror;
         // §5.3.13.3/§5.3.13.4: SRB1 comes back re-established -- COUNTs at 0 --
         // and protected (ciphered and integrity protected, RRCResume included) when
