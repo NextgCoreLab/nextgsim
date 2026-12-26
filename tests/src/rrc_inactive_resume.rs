@@ -448,7 +448,7 @@ async fn register_and_key_a_ue() -> SuspendableUe {
     // checks the two ends actually DO produce the same one (issue #203); every test
     // using this entry point is about a downstream property and takes agreement as
     // given.
-    register_and_key_a_ue_with(CAPTURED_KGNB, CAPTURED_KGNB).await
+    Box::pin(register_and_key_a_ue_with(CAPTURED_KGNB, CAPTURED_KGNB)).await
 }
 
 /// As [`register_and_key_a_ue`], with the two ends keyed SEPARATELY: `ue_kgnb` goes to
@@ -541,12 +541,10 @@ async fn register_and_key_a_ue_with(ue_kgnb: [u8; 32], gnb_kgnb: [u8; 32]) -> Su
         "the gNB RRC task must broadcast SIB1 on BCCH-DL-SCH, or the UE can never \
              learn this cell's NCI and no resumeMAC-I could ever match",
     );
-    ue_rrc
-        .handle_downlink_rrc(CELL_ID, RrcChannel::BcchDlSch, sib1)
-        .await;
+    Box::pin(ue_rrc.handle_downlink_rrc(CELL_ID, RrcChannel::BcchDlSch, sib1)).await;
 
     // RRC connection establishment (TS 38.331 §5.3.3).
-    ue_rrc.perform_cycle().await;
+    Box::pin(ue_rrc.perform_cycle()).await;
     ue_rrc
         .handle_uplink_nas_delivery(1, OctetString::from_slice(&registration_nas()))
         .await;
@@ -562,9 +560,7 @@ async fn register_and_key_a_ue_with(ue_kgnb: [u8; 32], gnb_kgnb: [u8; 32]) -> Su
         .expect("the gNB must answer the RRCSetupRequest with an RRCSetup");
     assert_eq!(ch, RrcChannel::DlCcch, "RRCSetup rides DL-CCCH");
 
-    ue_rrc
-        .handle_downlink_rrc(CELL_ID, RrcChannel::DlCcch, rrc_setup)
-        .await;
+    Box::pin(ue_rrc.handle_downlink_rrc(CELL_ID, RrcChannel::DlCcch, rrc_setup)).await;
     let (ch, setup_complete) = next_ue_uplink_rrc(&mut ue_rls_rx);
     assert_eq!(ch, RrcChannel::UlDcch, "RRCSetupComplete rides UL-DCCH");
 
@@ -627,9 +623,7 @@ async fn register_and_key_a_ue_with(ue_kgnb: [u8; 32], gnb_kgnb: [u8; 32]) -> Su
     // The UE sees it. With the wire gate off it REFUSES the command (§5.3.4.2
     // requires integrity protection and this one carries none) -- and records the
     // inactive AS context anyway, which is the change under test.
-    ue_rrc
-        .handle_downlink_rrc(CELL_ID, RrcChannel::DlDcch, smc)
-        .await;
+    Box::pin(ue_rrc.handle_downlink_rrc(CELL_ID, RrcChannel::DlDcch, smc)).await;
     let (ch, failure) = next_ue_uplink_rrc(&mut ue_rls_rx);
     assert_eq!(ch, RrcChannel::UlDcch);
     assert!(
@@ -649,12 +643,15 @@ async fn register_and_key_a_ue_with(ue_kgnb: [u8; 32], gnb_kgnb: [u8; 32]) -> Su
         wire_ran_ue_ngap_id,
         handles,
     };
-    set_up_a_drb(&mut ue).await;
+    Box::pin(set_up_a_drb(&mut ue)).await;
     ue
 }
 
 /// Sets up DRB 1 of PDU session 5, and SRB2 with it: without them a UE is not suspended
 /// (TS 38.331 §5.3.8.1, #937).
+///
+/// The futures that hold the UE's RRC task are boxed here and in the callers: nested in
+/// each other they overflowed a test thread's 2 MiB stack.
 async fn set_up_a_drb(ue: &mut SuspendableUe) {
     use nextgsim_rrc::procedures::rrc_reconfiguration::{
         build_drb_reconfiguration_params, decode_rrc_reconfiguration, encode_rrc_reconfiguration,
@@ -686,7 +683,7 @@ async fn set_up_a_drb(ue: &mut SuspendableUe) {
         })
         .await
         .expect("the DRB setup reaches the air");
-    ue.ue_rrc.handle_downlink_rrc(CELL_ID, channel, setup).await;
+    Box::pin(ue.ue_rrc.handle_downlink_rrc(CELL_ID, channel, setup)).await;
     let (channel, complete) = next_ue_uplink_rrc(&mut ue.ue_rls_rx);
     send_uplink_rrc(&ue.gnb_rrc_tx, channel, complete).await;
 }
@@ -770,9 +767,11 @@ async fn suspend_to_inactive(ue: &mut SuspendableUe) -> u64 {
          resume under test would carry the wrong cause"
     );
 
-    ue.ue_rrc
-        .handle_downlink_rrc(CELL_ID, RrcChannel::DlDcch, release)
-        .await;
+    Box::pin(
+        ue.ue_rrc
+            .handle_downlink_rrc(CELL_ID, RrcChannel::DlDcch, release),
+    )
+    .await;
 
     i_rnti
 }
@@ -803,8 +802,8 @@ async fn suspend_to_inactive(ue: &mut SuspendableUe) -> u64 {
 ///   the resume as a setup request and answers `RRCSetup` on DL-CCCH.
 #[tokio::test]
 async fn a_suspended_ue_resumes_on_the_pre_existing_ngap_context() {
-    let mut ue = register_and_key_a_ue().await;
-    let i_rnti = suspend_to_inactive(&mut ue).await;
+    let mut ue = Box::pin(register_and_key_a_ue()).await;
+    let i_rnti = Box::pin(suspend_to_inactive(&mut ue)).await;
 
     // MO data: the NAS hands RRC a Service Request, which in RRC_INACTIVE is the
     // resume trigger (TS 38.331 §5.3.13.2).
@@ -858,9 +857,11 @@ async fn a_suspended_ue_resumes_on_the_pre_existing_ngap_context() {
 
     // 3. The UE completes, and the NAS that triggered the resume rides the
     //    `RRCResumeComplete` (§5.3.13.4).
-    ue.ue_rrc
-        .handle_downlink_rrc(CELL_ID, RrcChannel::DlDcch, rrc_resume)
-        .await;
+    Box::pin(
+        ue.ue_rrc
+            .handle_downlink_rrc(CELL_ID, RrcChannel::DlDcch, rrc_resume),
+    )
+    .await;
     let (ch, complete) = next_ue_uplink_rrc(&mut ue.ue_rls_rx);
     assert_eq!(ch, RrcChannel::UlDcch, "RRCResumeComplete rides UL-DCCH");
     let complete_decoded = decode_rrc_resume_complete(complete.data())
@@ -942,8 +943,8 @@ async fn a_suspended_ue_resumes_on_the_pre_existing_ngap_context() {
 /// malformed PDU. It has to be the verification.
 #[tokio::test]
 async fn a_resume_with_a_wrong_resume_mac_i_is_rejected() {
-    let mut ue = register_and_key_a_ue().await;
-    let i_rnti = suspend_to_inactive(&mut ue).await;
+    let mut ue = Box::pin(register_and_key_a_ue()).await;
+    let i_rnti = Box::pin(suspend_to_inactive(&mut ue)).await;
 
     // The GENUINE request, so the forgery differs in exactly one field.
     ue.ue_rrc
@@ -1012,8 +1013,8 @@ async fn a_resume_with_a_wrong_resume_mac_i_is_rejected() {
 /// gNB.
 #[tokio::test]
 async fn a_resume_after_the_release_becomes_a_new_connection() {
-    let mut ue = register_and_key_a_ue().await;
-    suspend_to_inactive(&mut ue).await;
+    let mut ue = Box::pin(register_and_key_a_ue()).await;
+    Box::pin(suspend_to_inactive(&mut ue)).await;
     ue.gnb_rrc_tx
         .send(GnbRrcMessage::AnRelease {
             ue_id: UE_ID,
@@ -1036,7 +1037,7 @@ async fn a_resume_after_the_release_becomes_a_new_connection() {
             .expect("the gNB answers at once");
     assert_eq!(ch, RrcChannel::DlCcch);
 
-    ue.ue_rrc.handle_downlink_rrc(CELL_ID, ch, setup).await;
+    Box::pin(ue.ue_rrc.handle_downlink_rrc(CELL_ID, ch, setup)).await;
     // Told of the fallback, the NAS sends its message again (TS 24.501 §5.3.1.2). This test
     // stands in for it.
     ue.ue_rrc
@@ -1062,8 +1063,8 @@ async fn a_resume_after_the_release_becomes_a_new_connection() {
 /// PDU reaches it. The AMF sees none of this.
 #[tokio::test]
 async fn downlink_nas_pages_a_suspended_ue_and_reaches_it() {
-    let mut ue = register_and_key_a_ue().await;
-    let i_rnti = suspend_to_inactive(&mut ue).await;
+    let mut ue = Box::pin(register_and_key_a_ue()).await;
+    let i_rnti = Box::pin(suspend_to_inactive(&mut ue)).await;
     // The gNB does not know this identity, which gives the UE its paging frame.
     ue.ue_rrc
         .set_paging_identity(Some([0x00, 0x41, 0x12, 0x34, 0x56, 0x78]));
@@ -1085,9 +1086,11 @@ async fn downlink_nas_pages_a_suspended_ue_and_reaches_it() {
             )
             .await
             .expect("a page");
-            ue.ue_rrc
-                .handle_downlink_rrc(CELL_ID, RrcChannel::Pcch, page)
-                .await;
+            Box::pin(
+                ue.ue_rrc
+                    .handle_downlink_rrc(CELL_ID, RrcChannel::Pcch, page),
+            )
+            .await;
             while let Ok(nextgsim_ue::TaskMessage::Message(msg)) = ue.ue_rls_rx.try_recv() {
                 if let nextgsim_ue::RlsMessage::RrcPduDelivery { channel, pdu, .. } = msg {
                     assert_eq!(channel, RrcChannel::UlCcch1);
@@ -1109,7 +1112,7 @@ async fn downlink_nas_pages_a_suspended_ue_and_reaches_it() {
         })
         .await
         .expect("an RRCResume");
-    ue.ue_rrc.handle_downlink_rrc(CELL_ID, ch, resume).await;
+    Box::pin(ue.ue_rrc.handle_downlink_rrc(CELL_ID, ch, resume)).await;
     let (ch, complete) = next_ue_uplink_rrc(&mut ue.ue_rls_rx);
     send_uplink_rrc(&ue.gnb_rrc_tx, ch, complete).await;
     let delivered = await_gnb_rrc_matching(&mut ue.gnb_rls_rx, Duration::from_secs(5), |_, b| {
@@ -1143,8 +1146,8 @@ async fn downlink_nas_pages_a_suspended_ue_and_reaches_it() {
 /// replayed resume with an `RRCResume` off the context it should have dropped.
 #[tokio::test]
 async fn a_fallback_to_idle_leaves_no_stale_i_rnti_context() {
-    let mut ue = register_and_key_a_ue().await;
-    let i_rnti = suspend_to_inactive(&mut ue).await;
+    let mut ue = Box::pin(register_and_key_a_ue()).await;
+    let i_rnti = Box::pin(suspend_to_inactive(&mut ue)).await;
 
     // Capture a GENUINE resume for this I-RNTI without sending it. This is the probe
     // the final assertion replays, and taking it here -- while the context is still
@@ -1177,12 +1180,14 @@ async fn a_fallback_to_idle_leaves_no_stale_i_rnti_context() {
     // Suspend again, so there is a fresh context for the fallback to abandon. The
     // gNB allocates a NEW I-RNTI (§5.3.13.3 -- an I-RNTI is single-use), which is
     // exactly why a leak accumulates one entry per attempt.
-    ue.ue_rrc
-        .handle_downlink_rrc(CELL_ID, RrcChannel::DlDcch, answer)
-        .await;
+    Box::pin(
+        ue.ue_rrc
+            .handle_downlink_rrc(CELL_ID, RrcChannel::DlDcch, answer),
+    )
+    .await;
     let (_ch, complete) = next_ue_uplink_rrc(&mut ue.ue_rls_rx);
     send_uplink_rrc(&ue.gnb_rrc_tx, RrcChannel::UlDcch, complete).await;
-    let second_i_rnti = suspend_to_inactive(&mut ue).await;
+    let second_i_rnti = Box::pin(suspend_to_inactive(&mut ue)).await;
     assert_ne!(
         second_i_rnti, i_rnti,
         "an I-RNTI is single-use: the gNB must allocate a fresh one (§5.3.13.3)"
@@ -1204,7 +1209,7 @@ async fn a_fallback_to_idle_leaves_no_stale_i_rnti_context() {
     let mut fallback_rls_rx = fallback_rls_rx;
     let mut fallback_ue = UeRrcTask::new(fallback_base);
     fallback_ue.handle_signal_changed(CELL_ID, -60).await;
-    fallback_ue.perform_cycle().await;
+    Box::pin(fallback_ue.perform_cycle()).await;
     fallback_ue
         .handle_uplink_nas_delivery(1, OctetString::from_slice(&service_request_nas()))
         .await;
@@ -1277,7 +1282,7 @@ async fn a_ue_that_cannot_resume_establishes_instead_of_going_quiet() {
     let mut ue_rls_rx = ue_rls_rx;
     let mut ue_rrc = UeRrcTask::new(ue_base);
     ue_rrc.handle_signal_changed(CELL_ID, -60).await;
-    ue_rrc.perform_cycle().await;
+    Box::pin(ue_rrc.perform_cycle()).await;
 
     // Reach RRC_CONNECTED, which a suspension has to come from. The RRCSetup is
     // built by the gNB's own production encoder rather than by hand.
@@ -1286,9 +1291,7 @@ async fn a_ue_that_cannot_resume_establishes_instead_of_going_quiet() {
         .await;
     let (_ch, _setup_req) = next_ue_uplink_rrc(&mut ue_rls_rx);
     let rrc_setup = build_production_rrc_setup();
-    ue_rrc
-        .handle_downlink_rrc(CELL_ID, RrcChannel::DlCcch, rrc_setup)
-        .await;
+    Box::pin(ue_rrc.handle_downlink_rrc(CELL_ID, RrcChannel::DlCcch, rrc_setup)).await;
     let (ch, _setup_complete) = next_ue_uplink_rrc(&mut ue_rls_rx);
     assert_eq!(
         ch,
@@ -1354,9 +1357,7 @@ async fn a_ue_that_cannot_resume_establishes_instead_of_going_quiet() {
     // `initial_nas_pdu` for an RRCResumeComplete that never came, and on this path it
     // must ride the Complete instead.
     let rrc_setup = build_production_rrc_setup();
-    ue_rrc
-        .handle_downlink_rrc(CELL_ID, RrcChannel::DlCcch, rrc_setup)
-        .await;
+    Box::pin(ue_rrc.handle_downlink_rrc(CELL_ID, RrcChannel::DlCcch, rrc_setup)).await;
     let (ch, complete) = next_ue_uplink_rrc(&mut ue_rls_rx);
     assert_eq!(ch, RrcChannel::UlDcch);
     let decoded = decode_rrc_setup_complete(complete.data()).expect("a decodable RRCSetupComplete");
@@ -1602,8 +1603,8 @@ async fn the_two_ends_derive_the_same_kgnb_and_the_resume_mac_verifies() {
     // The UE's RRC plane is given the UE's own derived key; the gNB is keyed from the
     // AMF's, through the `SecurityKey` IE of a real ICS Request. So the verification
     // below is a genuine cross-derivation check.
-    let mut ue = register_and_key_a_ue_with(ue_kgnb, amf_kgnb).await;
-    let i_rnti = suspend_to_inactive(&mut ue).await;
+    let mut ue = Box::pin(register_and_key_a_ue_with(ue_kgnb, amf_kgnb)).await;
+    let i_rnti = Box::pin(suspend_to_inactive(&mut ue)).await;
 
     let nas = service_request_nas();
     ue.ue_rrc

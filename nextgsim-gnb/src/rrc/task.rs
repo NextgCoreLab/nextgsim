@@ -10725,8 +10725,16 @@ mod tests {
         let nas = OctetString::from_slice(&[0x7e, 0, 0x42]);
         run_async(task.handle_nas_delivery(5, nas));
         assert!(downlink_994(&mut rls_rx).is_none(), "held");
+        // With SRB2 and a DRB, so that only the change of the key is in the way
+        let ctx = task.ue_manager.try_find_ue_mut(5).unwrap();
+        ctx.give_srb2_and_a_drb();
+        assert!(key_changes_994(&mut ngap_rx).is_empty());
         run_async(task.handle_suspend_ue(5, SuspendParams::default()));
         assert!(downlink_994(&mut rls_rx).is_none(), "not suspended");
+        assert!(ngap_rx.try_recv().is_err(), "no release asked for either");
+        let ctx = task.ue_manager.try_find_ue_mut(5).expect("it stays");
+        ctx.srb2 = None;
+        ctx.drb_mirror = Default::default();
         let tid = command.rrc_transaction_id;
         // On the old keys, with another transaction, at another COUNT
         run_async(uplink_994(&mut task, &new, 0, &complete_994((tid + 1) % 4)));
