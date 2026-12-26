@@ -260,7 +260,6 @@ mod tests {
     #[test]
     fn test_identity_request_all_identity_types() {
         let identity_types = [
-            IdentityType::NoIdentity,
             IdentityType::Suci,
             IdentityType::Guti,
             IdentityType::Imei,

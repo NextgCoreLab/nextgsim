@@ -258,7 +258,6 @@ tun_name: null
 | `s_nssai` | S-NSSAI | No | none | Slice for the session |
 | `apn` | string | No | none | DNN |
 | `is_emergency` | bool | Yes | - | Emergency PDU session |
-| `requested_5qi` | u8 | No | none | An XR delay-critical GBR 5QI (82..85, Rel-18) requests an XR session; with no `apn` the UE picks the XR DNN (`xr` / `xr-split` / `xr-haptic`) |
 
 ### NAS, RRC and mobility
 
@@ -322,7 +321,7 @@ nextgcore. Each is inert unless set.
 | `prose_config` | object | default | PC5 parameters (Layer-2 ID, application code) when `prose_enabled` |
 
 > The nextgcore env knobs (`AMF_SNPN_ALLOWED_NIDS`, `AMF_UAV_GEOFENCE`,
-> `REDCAP_SESS_AMBR_DL_BPS`/`_UL_BPS`, the XR DNN to 5QI mapping) and the matching
+> `REDCAP_SESS_AMBR_DL_BPS`/`_UL_BPS`) and the matching
 > example configs are documented in nextgcore's `docker/rust/README.md` and in
 > `config/features/`.
 
