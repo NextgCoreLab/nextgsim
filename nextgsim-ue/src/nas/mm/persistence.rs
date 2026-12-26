@@ -246,6 +246,14 @@ pub struct UeStateSnapshot {
     /// 0 in a file written before it was kept.
     #[serde(default)]
     pub usim_invalid_events: u8,
+    /// The SNPN-specific attempt counter for 3GPP access (TS 24.501 §5.3.20.3, #1034).
+    /// 0 in a file written before it was kept.
+    #[serde(default)]
+    pub snpn_attempts: u8,
+    /// The NID of the SNPN that `usim_invalid_events` and `snpn_attempts` are of. `None`
+    /// for a PLMN, and in a file written before it was kept.
+    #[serde(default)]
+    pub counters_nid: Option<String>,
     /// SQN_MS, the highest SQN that the USIM has accepted (TS 33.102 §6.3.3). The
     /// USIM keeps it over a power-off, so that a challenge is good only once (#861).
     /// 0 in a file written before it was kept.
@@ -345,7 +353,10 @@ impl UeStateSnapshot {
     /// what happens with no file at all — so it is not written. `sqn_ms` alone does
     /// not count: it has its own writes ([`Self::store_sqn_ms`]).
     pub fn is_empty(&self) -> bool {
-        self.guti.is_none() && self.security.is_none() && self.usim_invalid_events == 0
+        self.guti.is_none()
+            && self.security.is_none()
+            && self.usim_invalid_events == 0
+            && self.snpn_attempts == 0
     }
 
     /// Read a snapshot from `path`.
@@ -607,6 +618,8 @@ mod tests {
             security: Some(sample_security()),
             supi: Some("999700000000001".to_string()),
             usim_invalid_events: 2,
+            snpn_attempts: 3,
+            counters_nid: Some("7AB01234567".to_string()),
             sqn_ms: [0, 0, 0, 0, 1, 0x20],
             configured_nssai: vec![StoredConfiguredNssai {
                 plmn: [0x99, 0xF9, 0x07],

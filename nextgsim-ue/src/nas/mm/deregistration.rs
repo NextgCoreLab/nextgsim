@@ -201,7 +201,10 @@ impl DeregistrationProcedure {
                     new_update_status: Some(UpdateStatus::RoamingNotAllowed),
                 }
             }
-            MmCause::PlmnNotAllowed | MmCause::RoamingNotAllowedInTa => CauseProcessingResult {
+            MmCause::PlmnNotAllowed
+            | MmCause::RoamingNotAllowedInTa
+            | MmCause::TemporarilyNotAuthorizedForSnpn
+            | MmCause::PermanentlyNotAuthorizedForSnpn => CauseProcessingResult {
                 new_sub_state: MmSubState::DeregisteredPlmnSearch,
                 clear_guti: true,
                 clear_tai_list: true,
