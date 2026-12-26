@@ -23,10 +23,8 @@ pub enum Ie1Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, IntoPrimitive, TryFromPrimitive)]
 #[repr(u8)]
 pub enum IdentityType {
-    /// No identity
-    #[default]
-    NoIdentity = 0b000,
     /// SUCI (Subscription Concealed Identifier)
+    #[default]
     Suci = 0b001,
     /// 5G-GUTI (5G Globally Unique Temporary Identifier)
     Guti = 0b010,
@@ -36,6 +34,10 @@ pub enum IdentityType {
     Tmsi = 0b100,
     /// IMEISV (IMEI Software Version)
     ImeiSv = 0b101,
+    /// MAC address
+    MacAddress = 0b110,
+    /// EUI-64
+    Eui64 = 0b111,
 }
 
 /// Follow-on Request indicator (3GPP TS 24.501 Section 9.11.3.8)
@@ -405,8 +407,9 @@ impl Ie5gsIdentityType {
 
 impl InformationElement1 for Ie5gsIdentityType {
     fn decode(val: u8) -> Result<Self, Ie1Error> {
-        let value = IdentityType::try_from(val & 0x07)
-            .map_err(|_| Ie1Error::InvalidValue(val, "IdentityType"))?;
+        // "All other values are unused and shall be interpreted as "SUCI", if received
+        // by the UE" (table 9.11.3.3.1): the 0
+        let value = IdentityType::try_from(val & 0x07).unwrap_or(IdentityType::Suci);
         Ok(Self { value })
     }
 
@@ -1011,7 +1014,6 @@ mod tests {
 
     #[test]
     fn test_identity_type_values() {
-        assert_eq!(u8::from(IdentityType::NoIdentity), 0b000);
         assert_eq!(u8::from(IdentityType::Suci), 0b001);
         assert_eq!(u8::from(IdentityType::Guti), 0b010);
         assert_eq!(u8::from(IdentityType::Imei), 0b011);
@@ -1025,8 +1027,14 @@ mod tests {
         let encoded = ie.encode();
         assert_eq!(encoded, 0b001);
 
-        let decoded = Ie5gsIdentityType::decode(encoded).unwrap();
-        assert_eq!(decoded.value, IdentityType::Suci);
+        for (octet, value) in [
+            (0, IdentityType::Suci),
+            (1, IdentityType::Suci),
+            (6, IdentityType::MacAddress),
+            (7, IdentityType::Eui64),
+        ] {
+            assert_eq!(Ie5gsIdentityType::decode(octet).unwrap().value, value);
+        }
     }
 
     #[test]
@@ -1308,10 +1316,6 @@ mod tests {
 
     #[test]
     fn test_invalid_decode() {
-        // Test invalid identity type
-        let result = Ie5gsIdentityType::decode(0b111);
-        assert!(result.is_err());
-
         // The unused registration type 0 is an initial registration (#860)
         let result = Ie5gsRegistrationType::decode(0b0000).unwrap();
         assert_eq!(

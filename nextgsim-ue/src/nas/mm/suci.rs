@@ -17,6 +17,7 @@
 //! (X25519) and Profile B (secp256r1) per TS 33.501 Annex C.
 
 use nextgsim_common::config::UeConfig;
+use nextgsim_common::types::Plmn;
 use nextgsim_crypto::ecies::{
     generate_suci_profile_a, generate_suci_profile_b, parse_p256_public_key, X25519_KEY_SIZE,
 };
@@ -66,6 +67,41 @@ pub enum SuciBuildError {
     Concealment(String),
 }
 
+/// The part of the UE configuration that a SUCI is built from.
+#[derive(Debug, Clone)]
+pub struct SuciConfig {
+    hplmn: Plmn,
+    msin: String,
+    routing_indicator: Option<String>,
+    protection_scheme: u8,
+    home_network_public_key_id: u8,
+    home_network_public_key: Vec<u8>,
+}
+
+impl From<&UeConfig> for SuciConfig {
+    fn from(config: &UeConfig) -> Self {
+        Self {
+            hplmn: config.hplmn,
+            msin: msin_from_config(config),
+            routing_indicator: config.routing_indicator.clone(),
+            protection_scheme: config.protection_scheme,
+            home_network_public_key_id: config.home_network_public_key_id,
+            home_network_public_key: config.home_network_public_key.clone(),
+        }
+    }
+}
+
+impl SuciConfig {
+    /// Builds a SUCI, as [`build_suci`] does. With ECIES each one has a new ephemeral
+    /// key pair.
+    ///
+    /// # Errors
+    /// As [`build_suci`].
+    pub fn build(&self) -> Result<Vec<u8>, SuciBuildError> {
+        build_suci_from(self)
+    }
+}
+
 /// Build the SUCI 5GS mobile identity IE contents from the UE configuration.
 ///
 /// Selects the protection scheme from `config.protection_scheme` and conceals
@@ -77,7 +113,11 @@ pub enum SuciBuildError {
 /// must treat this as fatal for identity signalling; there is no null-scheme
 /// fallback.
 pub fn build_suci(config: &UeConfig) -> Result<Vec<u8>, SuciBuildError> {
-    let msin_tbcd = encode_msin_tbcd(&msin_from_config(config));
+    SuciConfig::from(config).build()
+}
+
+fn build_suci_from(config: &SuciConfig) -> Result<Vec<u8>, SuciBuildError> {
+    let msin_tbcd = encode_msin_tbcd(&config.msin);
 
     let mut data = Vec::with_capacity(8 + msin_tbcd.len());
     // SUPI format IMSI (000), type of identity SUCI (001)
@@ -194,7 +234,7 @@ fn encode_routing_indicator(ri: &str) -> Result<[u8; 2], SuciBuildError> {
 mod tests {
     use super::*;
     use nextgsim_common::config::OpType;
-    use nextgsim_common::types::{Plmn, Supi, SupiType};
+    use nextgsim_common::types::{Supi, SupiType};
     use nextgsim_crypto::ecies::{
         decode_suci_profile_a, decode_suci_profile_b, EciesProfileBKeyPair,
     };
