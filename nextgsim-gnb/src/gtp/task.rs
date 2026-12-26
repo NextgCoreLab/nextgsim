@@ -14,7 +14,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use nextgsim_common::config::N3RelayConfig;
 use nextgsim_gtp::codec::{
-    ntp_timestamp, GtpHeader, GtpMessageType, PduSessionInfo, QmpTimestamps,
+    ntp_timestamp, GtpError, GtpHeader, GtpMessageType, PduSessionInfo, QmpTimestamps,
 };
 use nextgsim_gtp::path::{EchoOutcome, PathSupervisor};
 use nextgsim_gtp::qfi_drb::allocate_drbs;
@@ -101,6 +101,10 @@ struct PendingQmp {
 /// per this many drops (#293).
 const UPLINK_WITHOUT_SESSION_LOG_EVERY: u64 = 1000;
 
+/// The shortest time between two notifications of an extension header that this gNB does
+/// not know, and between their log lines (#892).
+const UNKNOWN_EXT_HEADER_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How many UEs' lost sessions are reported to the AMF per [`NOTIFY_PERIOD`]
 /// (#889). A UPF that goes takes the sessions of all its UEs at once, and one PDU
 /// SESSION RESOURCE NOTIFY per UE would otherwise go to the AMF in one burst.
@@ -133,6 +137,10 @@ pub struct GtpTask {
     uplink_without_session_drops: u64,
     /// Uplink PDUs dropped because their session has no such QoS flow (#870).
     uplink_without_flow_drops: u64,
+    /// Packets dropped for an extension header that this gNB has to know (#892).
+    unknown_ext_header_drops: u64,
+    /// When the last of them was answered; see [`UNKNOWN_EXT_HEADER_PERIOD`].
+    unknown_ext_header_answered: Option<tokio::time::Instant>,
     /// This node's GTP-U restart counter, advertised in every Echo Response
     /// Recovery IE (TS 29.281 §8.2, TS 23.007).
     restart_counter: RestartCounter,
@@ -247,6 +255,8 @@ impl GtpTask {
             loopback_mode,
             uplink_without_session_drops: 0,
             uplink_without_flow_drops: 0,
+            unknown_ext_header_drops: 0,
+            unknown_ext_header_answered: None,
             restart_counter,
             path_supervisor,
             #[cfg(feature = "sdap-dataplane")]
@@ -1191,6 +1201,14 @@ impl GtpTask {
         // Decode GTP-U header
         let header = match GtpHeader::decode(data) {
             Ok(h) => h,
+            Err(GtpError::UnknownExtHeader {
+                ext_type,
+                message_type,
+            }) => {
+                self.drop_unknown_ext_header(ext_type, message_type, _source)
+                    .await;
+                return;
+            }
             Err(e) => {
                 error!("Failed to decode GTP-U: {}", e);
                 return;
@@ -1446,6 +1464,46 @@ impl GtpTask {
                 "Sent Error Indication for unknown TEID {teid:#x} to {dest} \
                  (TS 29.281 §7.3.1)"
             );
+        }
+    }
+
+    /// Counts a message dropped for an extension header of unknown type that this gNB has
+    /// to know. Logs an error and, for a G-PDU or a request, tells the sender the types it
+    /// knows (TS 29.281 §5.2.1), both once per [`UNKNOWN_EXT_HEADER_PERIOD`].
+    async fn drop_unknown_ext_header(
+        &mut self,
+        ext_type: u8,
+        message_type: GtpMessageType,
+        source: SocketAddr,
+    ) {
+        self.unknown_ext_header_drops = self.unknown_ext_header_drops.saturating_add(1);
+        let now = tokio::time::Instant::now();
+        if self
+            .unknown_ext_header_answered
+            .is_some_and(|last| now.duration_since(last) < UNKNOWN_EXT_HEADER_PERIOD)
+        {
+            return;
+        }
+        self.unknown_ext_header_answered = Some(now);
+        error!(
+            "{message_type:?} from {source} dropped: it has an extension header of the unknown \
+             type {ext_type:#x}, which must be understood; {} such message(s) so far",
+            self.unknown_ext_header_drops
+        );
+        if !matches!(
+            message_type,
+            GtpMessageType::GPdu | GtpMessageType::EchoRequest
+        ) {
+            return;
+        }
+        let Some(socket) = &self.udp_socket else {
+            return;
+        };
+        // To the user plane port, whatever port the message came from (§4.4.2.5)
+        let dest = SocketAddr::new(source.ip(), self.task_base.config.upf_port);
+        let encoded = GtpHeader::supported_extension_headers_notification().encode();
+        if let Err(e) = self.send_n3(socket, &encoded, dest, 0).await {
+            error!("Failed to send Supported Extension Headers Notification to {dest}: {e}");
         }
     }
 
@@ -3248,6 +3306,64 @@ mod tests {
             "the GTP-U Peer Address must be the G-PDU's destination, this gNB (#826)"
         );
         assert_eq!(decoded.teid, 0, "TS 29.281 §5.1: header TEID all zeros");
+    }
+
+    /// #892, TS 29.281 §5.2.1: a G-PDU with an extension header that the gNB has to know
+    /// and does not is answered with the types it knows, on the user plane port, but not
+    /// once per packet. A header that may be skipped changes nothing.
+    #[tokio::test]
+    async fn an_unknown_extension_header_is_answered_at_a_limited_rate_892() {
+        let (mut task, upf, upf_addr) = task_with_sockets().await;
+        Arc::make_mut(&mut task.task_base.config).upf_port = upf_addr.port();
+        let from = SocketAddr::new(upf_addr.ip(), 40_000);
+        let packet = |message_type, ext_type| {
+            [
+                0x34,
+                message_type,
+                0,
+                8,
+                0,
+                0,
+                0x43,
+                0x21,
+                0,
+                0,
+                0,
+                ext_type,
+                1,
+                0,
+                0,
+                0,
+            ]
+        };
+        let mut buf = [0u8; 256];
+        for answer in 0..2 {
+            for _ in 0..3 {
+                task.handle_udp_receive(&packet(255, 0x83), from).await;
+            }
+            let (len, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), upf.recv_from(&mut buf))
+                    .await
+                    .expect("a notification")
+                    .expect("recv");
+            let expected = GtpHeader::supported_extension_headers_notification().encode();
+            assert_eq!(buf[..len], expected[..]);
+            assert_eq!(task.unknown_ext_header_drops, 3 * (answer + 1));
+            let earlier = tokio::time::Instant::now().checked_sub(UNKNOWN_EXT_HEADER_PERIOD);
+            task.unknown_ext_header_answered = earlier;
+        }
+        // End Marker: neither a G-PDU nor a request
+        task.handle_udp_receive(&packet(254, 0x83), from).await;
+        assert_eq!(task.unknown_ext_header_drops, 7);
+        // Skipped, so its unknown TEID is what is answered, and to the sender
+        task.handle_udp_receive(&packet(255, 0x04), upf_addr).await;
+        let (len, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), upf.recv_from(&mut buf))
+                .await
+                .expect("an Error Indication")
+                .expect("recv");
+        let decoded = GtpHeader::decode(&buf[..len]).expect("decode");
+        assert_eq!(decoded.error_indication_teid(), Some(0x4321));
     }
 
     /// nextgsim#826: the GTP-U Peer Address is the N3 address the gNB announced over
