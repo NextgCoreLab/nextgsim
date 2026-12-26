@@ -39,5 +39,3 @@ as_security_enabled: true
 # --- Feature under test: broadcast SNPN NID ---
 snpn_config:
   nid: "7AB01234567"
-  cag_ids: []
-  onboarding_enabled: false

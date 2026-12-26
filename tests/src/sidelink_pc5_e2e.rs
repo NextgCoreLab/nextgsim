@@ -114,7 +114,6 @@ fn prose_config(local_l2_id: u32, app_code: u32, relay_service_code: Option<u32>
             // UE-to-UE by default; `u2n_relay_config` overrides it (issue #190).
             ue_to_network_relay: false,
             rx_interested_freqs: vec![1],
-            peer_timeout_ms: 5_000,
         }),
         ..UeConfig::default()
     }

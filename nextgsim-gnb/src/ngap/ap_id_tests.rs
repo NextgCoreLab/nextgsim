@@ -707,8 +707,6 @@ async fn an_snpn_cell_gives_the_amf_its_nid() {
         std::sync::Arc::make_mut(&mut task.task_base.config).snpn_config =
             snpn.then(|| nextgsim_common::config::SnpnConfig {
                 nid: "7ab01234567".to_string(),
-                cag_ids: Vec::new(),
-                onboarding_enabled: false,
             });
         task.handle_initial_nas_delivery(2, nas(), false, 3, None, Vec::new())
             .await;
