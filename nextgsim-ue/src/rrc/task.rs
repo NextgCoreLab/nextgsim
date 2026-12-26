@@ -8898,7 +8898,7 @@ mod tests {
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
             give_srb2_and_a_drb(&mut task);
-            let pdu = handover_command_pdu(NEIGHBOUR_CELL as u16, 500);
+            let pdu = bearer_handover_command_626(NEIGHBOUR_CELL as u16);
             task.handle_handover_command(1, parse_handover_command(&pdu).expect("parse"))
                 .await;
             assert!(task.handover_manager.is_in_progress(), "not heard yet");
@@ -16643,6 +16643,7 @@ mod tests {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
             task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
                 .await;
+            task.srb2 = Some(Srb2::ESTABLISHED);
             while nas_rx.try_recv().is_ok() {}
 
             let command = bearer_handover_command_626(UNACQUIRABLE_PCI);
@@ -17184,6 +17185,7 @@ mod tests {
         let mut task = RrcTask::new(task_base);
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
             let source = task.as_security.clone().expect("keyed").kgnb;
             task.handle_handover_command(1, keyed_handover_command(0))
                 .await;
