@@ -1579,6 +1579,12 @@ pub enum NwdafMessage {
         /// derived from a placeholder.
         throughput_mbps: Option<f32>,
     },
+    /// RLS no longer hears this UE, or knows it by another id now: what NWDAF
+    /// keeps under this id is dropped (#905).
+    UeLost {
+        /// UE identifier
+        ue_id: i32,
+    },
     /// Trajectory prediction request
     PredictTrajectory {
         /// UE identifier

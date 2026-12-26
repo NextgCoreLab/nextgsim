@@ -83,6 +83,11 @@ impl std::fmt::Display for MeasurementCapability {
     }
 }
 
+/// The most UEs a [`DataCollector`] keeps a history of. A UE that is lost is
+/// forgotten by [`DataCollector::forget_ue`]; this bounds the memory when that does
+/// not happen.
+pub const MAX_TRACKED_UES: usize = 4096;
+
 /// Central data collector that manages data sources and measurement storage
 ///
 /// Serves as the ingestion point for all measurement data flowing into NWDAF.
@@ -121,6 +126,8 @@ impl std::fmt::Display for MeasurementCapability {
 /// };
 /// collector.report_ue_measurement(meas);
 /// ```
+///
+/// It keeps the histories of at most [`MAX_TRACKED_UES`] UEs.
 #[derive(Debug)]
 pub struct DataCollector {
     /// Registered data sources
@@ -206,9 +213,22 @@ impl DataCollector {
     /// Reports a UE measurement
     ///
     /// Stores the measurement in the per-UE history, creating a new
-    /// history entry if this is the first measurement for the UE.
-    pub fn report_ue_measurement(&mut self, measurement: UeMeasurement) {
+    /// history entry if this is the first measurement for the UE. With
+    /// [`MAX_TRACKED_UES`] histories kept already, a new UE takes the place of the
+    /// one heard least recently, whose id is returned.
+    pub fn report_ue_measurement(&mut self, measurement: UeMeasurement) -> Option<i32> {
         let ue_id = measurement.ue_id;
+        let mut evicted = None;
+        if self.ue_histories.len() >= MAX_TRACKED_UES && !self.ue_histories.contains_key(&ue_id) {
+            evicted = self
+                .ue_histories
+                .iter()
+                .min_by_key(|(_, history)| history.latest().map(|m| m.timestamp_ms))
+                .map(|(&id, _)| id);
+            if let Some(oldest) = evicted {
+                self.forget_ue(oldest);
+            }
+        }
         let history = self
             .ue_histories
             .entry(ue_id)
@@ -216,6 +236,12 @@ impl DataCollector {
         history.add(measurement);
         self.total_measurements += 1;
         debug!("Recorded UE measurement for ue_id={}", ue_id);
+        evicted
+    }
+
+    /// Drops the history of a UE. Returns whether there was one.
+    pub fn forget_ue(&mut self, ue_id: i32) -> bool {
+        self.ue_histories.remove(&ue_id).is_some()
     }
 
     /// Reports a cell load measurement
@@ -323,6 +349,42 @@ mod tests {
             reporting_interval_ms: 100,
             active: true,
         }
+    }
+
+    fn measurement(ue_id: i32, timestamp_ms: u64) -> UeMeasurement {
+        UeMeasurement {
+            ue_id,
+            rsrp: -80.0,
+            rsrq: None,
+            sinr: None,
+            position: Vector3::new(0.0, 0.0, 0.0),
+            velocity: None,
+            serving_cell_id: 1,
+            timestamp_ms,
+        }
+    }
+
+    /// #905: at the limit a new UE takes the place of the one heard least recently,
+    /// and a UE already known takes nobody's.
+    #[test]
+    fn the_ue_heard_least_recently_makes_room_905() {
+        let limit = i32::try_from(MAX_TRACKED_UES).unwrap();
+        let mut collector = DataCollector::new(1);
+        for ue in 0..limit {
+            assert_eq!(collector.report_ue_measurement(measurement(ue, 10)), None);
+        }
+        for ue in (0..limit).filter(|ue| *ue != 7) {
+            assert_eq!(collector.report_ue_measurement(measurement(ue, 20)), None);
+        }
+        assert_eq!(
+            collector.report_ue_measurement(measurement(limit, 21)),
+            Some(7)
+        );
+        assert_eq!(collector.tracked_ue_count(), MAX_TRACKED_UES);
+        assert!(collector.get_ue_history(7).is_none());
+        assert!(collector.get_ue_history(limit).is_some());
+        assert!(collector.forget_ue(limit));
+        assert!(!collector.forget_ue(limit));
     }
 
     #[test]

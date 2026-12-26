@@ -841,6 +841,7 @@ impl Task for NwdafTask {
                     } => {
                         self.handle_cell_load(cell_id, prb_usage, connected_ues, throughput_mbps);
                     }
+                    NwdafMessage::UeLost { ue_id } => self.nwdaf.forget_ue(ue_id),
                     NwdafMessage::PredictTrajectory { ue_id, horizon_ms } => {
                         self.handle_predict_trajectory(ue_id, horizon_ms, None);
                     }

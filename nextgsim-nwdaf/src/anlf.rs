@@ -346,6 +346,11 @@ impl CellEnergyModel {
     }
 }
 
+/// The name of a UE in the anomaly detector
+fn ue_entity(ue_id: i32) -> String {
+    format!("ue-{ue_id}")
+}
+
 /// Analytics Logical Function
 ///
 /// Consumes ML models from MTLF and data from `DataCollector` to produce
@@ -420,6 +425,11 @@ impl Anlf {
         &mut self.anomaly_detector
     }
 
+    /// Drops the anomaly windows of a UE
+    pub fn forget_ue(&mut self, ue_id: i32) {
+        self.anomaly_detector.forget_entity(&ue_entity(ue_id));
+    }
+
     /// Sets the handover confidence threshold
     pub fn set_handover_confidence_threshold(&mut self, threshold: f32) {
         self.handover_confidence_threshold = threshold;
@@ -430,7 +440,7 @@ impl Anlf {
     /// Feeds the measurement values into the anomaly detector and
     /// returns any detected anomalies.
     pub fn process_measurement(&mut self, measurement: &UeMeasurement) -> Vec<Anomaly> {
-        let entity_id = format!("ue-{}", measurement.ue_id);
+        let entity_id = ue_entity(measurement.ue_id);
         let ts = measurement.timestamp_ms;
         let mut anomalies = Vec::new();
 
@@ -505,7 +515,7 @@ impl Anlf {
             data_collector
                 .get_ue_history(ue_id)
                 .ok_or(AnalyticsError::TargetNotFound {
-                    target: format!("ue-{ue_id}"),
+                    target: ue_entity(ue_id),
                 })?;
 
         if history.len() < 2 {
@@ -574,7 +584,7 @@ impl Anlf {
             data_collector
                 .get_ue_history(ue_id)
                 .ok_or(AnalyticsError::TargetNotFound {
-                    target: format!("ue-{ue_id}"),
+                    target: ue_entity(ue_id),
                 })?;
 
         let latest = history.latest().ok_or(AnalyticsError::InsufficientData {
@@ -725,7 +735,7 @@ impl Anlf {
     ) -> Result<AnalyticsResult, NwdafError> {
         let anomalies = match target {
             AnalyticsTarget::Ue { ue_id } => {
-                let entity_id = format!("ue-{ue_id}");
+                let entity_id = ue_entity(*ue_id);
                 self.anomaly_detector
                     .anomalies_for_entity(&entity_id)
                     .into_iter()
@@ -822,7 +832,7 @@ impl Anlf {
             AnalyticsTarget::Ue { ue_id } => {
                 let history = data_collector.get_ue_history(*ue_id).ok_or(
                     AnalyticsError::TargetNotFound {
-                        target: format!("ue-{ue_id}"),
+                        target: ue_entity(*ue_id),
                     },
                 )?;
 
@@ -1175,7 +1185,7 @@ impl Anlf {
             AnalyticsTarget::Ue { ue_id } => {
                 let history = data_collector.get_ue_history(*ue_id).ok_or(
                     AnalyticsError::TargetNotFound {
-                        target: format!("ue-{ue_id}"),
+                        target: ue_entity(*ue_id),
                     },
                 )?;
 
