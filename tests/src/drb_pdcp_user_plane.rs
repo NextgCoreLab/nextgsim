@@ -50,7 +50,6 @@ use nextgsim_ue::{
     NasMessage, RlsMessage as UeRlsMessage, Task as UeTask, TaskMessage as UeTaskMessage,
     UeTaskBase,
 };
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 const PSI: i32 = 1;
@@ -76,13 +75,6 @@ fn gnb_config() -> GnbConfig {
         tac: 1,
         ..Default::default()
     }
-}
-
-async fn free_loopback_addr() -> SocketAddr {
-    let probe = UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("probe socket for a free port");
-    probe.local_addr().expect("probe local address")
 }
 
 /// The downlink SDU the gNB's GTP task hands RLS for `payload`, which is what
@@ -141,12 +133,12 @@ struct Harness {
 }
 
 async fn start_harness() -> Harness {
-    let gnb_addr = free_loopback_addr().await;
-
     let (gnb_base, _gnb_app_rx, _gnb_ngap_rx, gnb_rrc_rx, gnb_gtp_rx, gnb_rls_rx, _gnb_sctp_rx) =
         GnbTaskBase::new(gnb_config(), 64);
     let gnb_rls_tx = gnb_base.rls_tx.clone();
-    let mut gnb_rls = GnbRlsTask::with_bind_address(gnb_base, gnb_addr);
+    let mut gnb_rls =
+        GnbRlsTask::with_bind_address(gnb_base, SocketAddr::from(([127, 0, 0, 1], 0)));
+    let gnb_addr = gnb_rls.bind().await.expect("a free port");
     tokio::spawn(async move { gnb_rls.run(gnb_rls_rx).await });
 
     let (ue_base, _ue_app_rx, ue_nas_rx, ue_rrc_rx, ue_rls_rx) =

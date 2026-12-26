@@ -130,14 +130,11 @@ pub fn load_gnb_config<P: AsRef<Path>>(path: P) -> Result<GnbConfig, ConfigError
     // Read the file
     let contents = std::fs::read_to_string(path)?;
 
-    // Parse YAML
-    let config: GnbConfig =
-        serde_yaml::from_str(&contents).map_err(|e| ConfigError::ParseError(e.to_string()))?;
-
-    Ok(config)
+    load_gnb_config_from_str(&contents)
 }
 
-/// Loads a gNB configuration from a YAML string.
+/// Loads a gNB configuration from a YAML string, and logs a warning for each key
+/// that has no effect (#912, #913).
 ///
 /// # Arguments
 ///
@@ -148,8 +145,11 @@ pub fn load_gnb_config<P: AsRef<Path>>(path: P) -> Result<GnbConfig, ConfigError
 /// * `Ok(GnbConfig)` - Successfully parsed configuration
 /// * `Err(ConfigError)` - Parsing failed
 pub fn load_gnb_config_from_str(yaml: &str) -> Result<GnbConfig, ConfigError> {
-    let config: GnbConfig =
-        serde_yaml::from_str(yaml).map_err(|e| ConfigError::ParseError(e.to_string()))?;
+    let (config, warnings) = GnbConfig::from_yaml_with_warnings(yaml)
+        .map_err(|e| ConfigError::ParseError(e.to_string()))?;
+    for warning in warnings {
+        tracing::warn!("gNB configuration: {warning}");
+    }
     Ok(config)
 }
 
@@ -174,7 +174,7 @@ pub fn load_gnb_config_from_str(yaml: &str) -> Result<GnbConfig, ConfigError> {
 /// - gNB ID length must be between 22 and 32 bits
 /// - TAC must be a valid 24-bit value (1 to 0xFFFFFF, 0 is reserved)
 /// - PLMN MCC must be 3 digits (001-999)
-/// - PLMN MNC must be 2-3 digits (00-999)
+/// - PLMN MNC must be 2-3 digits (00-999), and above 99 only with `long_mnc`
 /// - At least one AMF must be configured
 /// - AMF port must be non-zero
 ///
@@ -219,7 +219,10 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
     }
 
     // Validate PLMN
-    validate_plmn(&config.plmn)?;
+    config
+        .plmn
+        .check()
+        .map_err(ConfigValidationError::InvalidPlmn)?;
     if let Some(snpn) = &config.snpn_config {
         if snpn.nid_value().is_none() {
             return Err(ConfigValidationError::InvalidNid(snpn.nid.clone()));
@@ -328,27 +331,6 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
     Ok(())
 }
 
-/// Validates a PLMN configuration.
-fn validate_plmn(plmn: &nextgsim_common::Plmn) -> Result<(), ConfigValidationError> {
-    // MCC must be 3 digits (001-999)
-    if plmn.mcc == 0 || plmn.mcc > 999 {
-        return Err(ConfigValidationError::InvalidPlmn(format!(
-            "MCC {} must be between 001 and 999",
-            plmn.mcc
-        )));
-    }
-
-    // MNC must be 2-3 digits (00-999)
-    if plmn.mnc > 999 {
-        return Err(ConfigValidationError::InvalidPlmn(format!(
-            "MNC {} must be between 00 and 999",
-            plmn.mnc
-        )));
-    }
-
-    Ok(())
-}
-
 /// Loads and validates a gNB configuration in one step.
 ///
 /// This is a convenience function that combines `load_gnb_config` and
@@ -380,7 +362,7 @@ mod tests {
         GnbConfig {
             nci: 0x000000010,
             gnb_id_length: 24,
-            plmn: Plmn::new(310, 410, false),
+            plmn: Plmn::new(310, 410, true),
             tac: 1,
             nssai: vec![],
             amf_configs: vec![AmfConfig::new(
@@ -391,14 +373,10 @@ mod tests {
             ngap_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             gtp_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             gtp_advertise_ip: None,
-            ignore_stream_ids: false,
             upf_addr: None,
             upf_port: 2152,
             pqc_config: nextgsim_common::config::PqcConfig::default(),
             ntn_config: None,
-            mbs_enabled: false,
-            prose_enabled: false,
-            lcs_enabled: false,
             snpn_config: None,
             ..Default::default()
         }
@@ -415,7 +393,7 @@ mod tests {
     /// shipped configs used to carry) still loads.
     #[test]
     fn a_gnb_config_that_enables_fl_fails_validation() {
-        let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: false}\n\
+        let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: true}\n\
                     tac: 1\nnssai: []\namf_configs: [{address: 127.0.0.1, port: 38412}]\n\
                     link_ip: 127.0.0.1\nngap_ip: 127.0.0.1\ngtp_ip: 127.0.0.1\n\
                     ignore_stream_ids: false\nupf_addr: null\nupf_port: 2152\n";
@@ -440,7 +418,7 @@ mod tests {
     /// `test_faults: true` turns it on.
     #[test]
     fn test_faults_is_off_unless_the_config_sets_it_609() {
-        let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: false}\n\
+        let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: true}\n\
                     tac: 1\nnssai: []\namf_configs: [{address: 127.0.0.1, port: 38412}]\n\
                     link_ip: 127.0.0.1\nngap_ip: 127.0.0.1\ngtp_ip: 127.0.0.1\n\
                     ignore_stream_ids: false\nupf_addr: null\nupf_port: 2152\n";
@@ -453,7 +431,7 @@ mod tests {
 
     #[test]
     fn test_shadowing_block_loads_and_an_invalid_one_fails_validation() {
-        let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: false}\n\
+        let base = "nci: 16\ngnb_id_length: 24\nplmn: {mcc: 310, mnc: 410, long_mnc: true}\n\
                     tac: 1\nnssai: []\namf_configs: [{address: 127.0.0.1, port: 38412}]\n\
                     link_ip: 127.0.0.1\nngap_ip: 127.0.0.1\ngtp_ip: 127.0.0.1\n\
                     ignore_stream_ids: false\nupf_addr: null\nupf_port: 2152\n";
@@ -647,7 +625,7 @@ gnb_id_length: 24
 plmn:
   mcc: 310
   mnc: 410
-  long_mnc: false
+  long_mnc: true
 tac: 1
 nssai: []
 amf_configs:
@@ -677,7 +655,7 @@ gnb_id_length: 24
 plmn:
   mcc: 310
   mnc: 410
-  long_mnc: false
+  long_mnc: true
 tac: 1
 nssai: []
 amf_configs:
@@ -901,8 +879,6 @@ upf_port: 2152
             let mut config = valid_config();
             let snpn = nextgsim_common::config::SnpnConfig {
                 nid: nid.to_string(),
-                cag_ids: Vec::new(),
-                onboarding_enabled: false,
             };
             assert_eq!(snpn.nid_value(), value, "{nid}");
             config.snpn_config = Some(snpn);

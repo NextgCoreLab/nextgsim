@@ -32,6 +32,31 @@ impl Plmn {
         Self { mcc, mnc, long_mnc }
     }
 
+    /// Whether the PLMN can exist (TS 23.003 §2.2): an MCC from 001, and an MNC that
+    /// has as many digits as `long_mnc` says (#911).
+    ///
+    /// # Errors
+    /// What is wrong with it.
+    pub fn check(&self) -> Result<(), String> {
+        let Self { mcc, mnc, long_mnc } = *self;
+        if mcc == 0 || mcc > 999 {
+            return Err(format!("MCC {mcc} must be between 001 and 999"));
+        }
+        if mnc > 999 {
+            return Err(format!("MNC {mnc} must be between 00 and 999"));
+        }
+        if mnc > 99 && !long_mnc {
+            return Err(format!("MNC {mnc} has three digits: set long_mnc to true"));
+        }
+        Ok(())
+    }
+
+    /// The digits of the MCC and the MNC, as an IMSI begins with them.
+    pub fn digits(&self) -> String {
+        let width = if self.long_mnc { 3 } else { 2 };
+        format!("{:03}{:0width$}", self.mcc, self.mnc)
+    }
+
     /// Returns true if this PLMN has valid values set.
     pub fn has_value(&self) -> bool {
         self.mcc > 0 || self.mnc > 0
@@ -1068,12 +1093,41 @@ impl<T> TaskMessage<T> {
 mod tests {
     use super::*;
 
+    /// #911: 310-410 has a three-digit MNC, so the flag must say so.
+    #[test]
+    fn an_mnc_has_as_many_digits_as_long_mnc_says_911() {
+        let refused = Plmn::new(310, 410, false)
+            .check()
+            .expect_err("three digits");
+        assert!(refused.contains("long_mnc"), "{refused}");
+        let long = Plmn::new(310, 410, true);
+        assert_eq!(long.check(), Ok(()));
+        assert_eq!(
+            (long.encode(), long.digits()),
+            ([0x13, 0x00, 0x14], "310410".into())
+        );
+
+        // The limits, and two networks that differ in the flag only.
+        assert!(Plmn::new(1, 99, false).check().is_ok());
+        assert!(Plmn::new(1, 100, false).check().is_err());
+        assert!(Plmn::new(1, 999, true).check().is_ok());
+        for (mcc, mnc) in [(0, 1), (1000, 1), (1, 1000)] {
+            assert!(Plmn::new(mcc, mnc, true).check().is_err(), "{mcc}-{mnc}");
+        }
+        let (two, three) = (Plmn::new(1, 1, false), Plmn::new(1, 1, true));
+        assert_ne!(two.encode(), three.encode());
+        assert_eq!(
+            (two.digits(), three.digits()),
+            ("00101".into(), "001001".into())
+        );
+    }
+
     #[test]
     fn test_plmn_new() {
-        let plmn = Plmn::new(310, 410, false);
+        let plmn = Plmn::new(310, 410, true);
         assert_eq!(plmn.mcc, 310);
         assert_eq!(plmn.mnc, 410);
-        assert!(!plmn.long_mnc);
+        assert!(plmn.long_mnc);
     }
 
     #[test]
@@ -1176,7 +1230,7 @@ mod tests {
     fn test_plmn_equality() {
         let plmn1 = Plmn::new(310, 410, true);
         let plmn2 = Plmn::new(310, 410, true);
-        let plmn3 = Plmn::new(310, 410, false);
+        let plmn3 = Plmn::new(310, 411, true);
         assert_eq!(plmn1, plmn2);
         assert_ne!(plmn1, plmn3);
     }

@@ -557,7 +557,7 @@ mod tests {
         GnbConfig {
             nci: 0x000000010,
             gnb_id_length: 32,
-            plmn: Plmn::new(310, 410, false),
+            plmn: Plmn::new(310, 410, true),
             tac: 1,
             nssai: vec![],
             amf_configs: vec![],
@@ -565,14 +565,10 @@ mod tests {
             ngap_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             gtp_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             gtp_advertise_ip: None,
-            ignore_stream_ids: false,
             upf_addr: None,
             upf_port: 2152,
             pqc_config: nextgsim_common::config::PqcConfig::default(),
             ntn_config: None,
-            mbs_enabled: false,
-            prose_enabled: false,
-            lcs_enabled: false,
             snpn_config: None,
             ..Default::default()
         }

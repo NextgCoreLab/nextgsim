@@ -8,6 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config_keys::{self, WithoutEffect};
 use crate::types::{NetworkSlice, Plmn, SNssai, Supi};
 
 /// AMF (Access and Mobility Management Function) configuration.
@@ -327,8 +328,6 @@ pub struct GnbConfig {
     pub gtp_ip: IpAddr,
     /// Advertised GTP IP address (for NAT scenarios)
     pub gtp_advertise_ip: Option<IpAddr>,
-    /// Whether to ignore SCTP stream IDs
-    pub ignore_stream_ids: bool,
     /// TNGRELOCoverall in seconds. Two guards use it:
     /// - at the source of an N2 handover, from the HANDOVER COMMAND being forwarded
     ///   to the UE until the AMF's UE Context Release Command (TS 38.413 §8.4.1.2,
@@ -640,33 +639,9 @@ pub struct GnbConfig {
     /// the UEs (TS 38.331 §5.3.14, `uac-BarringInfo`). Absent (the default): no access is barred.
     #[serde(default)]
     pub uac_barring: Option<UacBarringConfig>,
-    /// MBS (Multicast/Broadcast) support enabled (Rel-17, TS 23.247)
-    #[serde(default)]
-    pub mbs_enabled: bool,
-    /// ProSe/Sidelink support enabled (Rel-17)
-    #[serde(default)]
-    pub prose_enabled: bool,
-    /// LCS/Positioning support enabled (Rel-17)
-    #[serde(default)]
-    pub lcs_enabled: bool,
     /// SNPN (Standalone Non-Public Network) configuration
     #[serde(default)]
     pub snpn_config: Option<SnpnConfig>,
-    /// XR `QoS` support enabled (Rel-18 5QI 82-85)
-    #[serde(default)]
-    pub xr_qos_enabled: bool,
-    /// AI/ML for NR support enabled (Rel-18, TS 38.843)
-    #[serde(default)]
-    pub ai_ml_nr_enabled: bool,
-    /// Ambient `IoT` reader support enabled (Rel-18, TS 22.369)
-    #[serde(default)]
-    pub ambient_iot_enabled: bool,
-    /// UAV tracking and identification enabled (Rel-18, TS 23.256)
-    #[serde(default)]
-    pub uav_enabled: bool,
-    /// Ranging/sidelink positioning enabled (Rel-18, TS 23.586)
-    #[serde(default)]
-    pub ranging_enabled: bool,
     /// Energy saving features enabled (Rel-18)
     #[serde(default)]
     pub energy_saving_enabled: bool,
@@ -1085,7 +1060,6 @@ impl Default for GnbConfig {
             ngap_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             gtp_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             gtp_advertise_ip: None,
-            ignore_stream_ids: false,
             ngap_tngreloc_overall_secs: default_tngreloc_overall_secs(),
             ngap_tngreloc_prep_secs: default_tngreloc_prep_secs(),
             radio_link_loss_guard_secs: default_radio_link_loss_guard_secs(),
@@ -1119,15 +1093,7 @@ impl Default for GnbConfig {
             nrppa_serving_rsrp_dbm: default_nrppa_serving_rsrp_dbm(),
             nrppa_trp_ids: default_nrppa_trp_ids(),
             reselection: CellReselectionBroadcastConfig::default(),
-            mbs_enabled: false,
-            prose_enabled: false,
-            lcs_enabled: false,
             snpn_config: None,
-            xr_qos_enabled: false,
-            ai_ml_nr_enabled: false,
-            ambient_iot_enabled: false,
-            uav_enabled: false,
-            ranging_enabled: false,
             energy_saving_enabled: false,
             she_enabled: false,
             nwdaf_enabled: false,
@@ -2215,29 +2181,12 @@ impl PqcConfig {
 pub struct NtnConfig {
     /// Satellite type (LEO, MEO, GEO, HAPS)
     pub satellite_type: String,
-    /// Satellite ID
-    pub satellite_id: u32,
     /// One-way propagation delay in microseconds
     pub propagation_delay_us: u64,
     /// Common timing advance in microseconds
     pub common_ta_us: u64,
     /// K-offset for HARQ timing (slots)
     pub k_offset: u16,
-    /// Cell center latitude in degrees
-    pub cell_center_lat: f64,
-    /// Cell center longitude in degrees
-    pub cell_center_lon: f64,
-    /// Cell radius in km
-    pub cell_radius_km: f64,
-    /// Whether the cell footprint is earth-fixed
-    #[serde(default = "default_true")]
-    pub earth_fixed: bool,
-    /// Enable autonomous TA calculation by UE
-    #[serde(default)]
-    pub autonomous_ta: bool,
-    /// Maximum Doppler shift in Hz
-    #[serde(default)]
-    pub max_doppler_hz: f64,
     /// The satellite's ECEF position and velocity, broadcast as SIB19's
     /// `ephemerisInfo` (issue #56).
     ///
@@ -2312,6 +2261,44 @@ pub const NO_SIB1_WITH_AS_SECURITY_WARNING: &str = "This gNB broadcasts no SIB1 
      (si_broadcast_period_ms: 0): a UE with as_security_enabled does not use the cell, because \
      its keys and MACs are computed over the cell identity in SIB1";
 
+/// Keys of a gNB file that nothing read when they were removed (#913).
+const GNB_KEYS_WITHOUT_EFFECT: &[WithoutEffect] = &[
+    WithoutEffect::new("ignore_stream_ids"),
+    WithoutEffect::new("mbs_enabled"),
+    WithoutEffect::new("prose_enabled"),
+    WithoutEffect::new("lcs_enabled"),
+    WithoutEffect::new("xr_qos_enabled"),
+    WithoutEffect::new("ai_ml_nr_enabled"),
+    WithoutEffect::new("ambient_iot_enabled"),
+    WithoutEffect::new("uav_enabled"),
+    WithoutEffect::new("ranging_enabled"),
+    WithoutEffect::new("ntn_config.satellite_id"),
+    WithoutEffect::new("ntn_config.cell_center_lat"),
+    WithoutEffect::new("ntn_config.cell_center_lon"),
+    WithoutEffect::new("ntn_config.cell_radius_km"),
+    WithoutEffect::unless("ntn_config.earth_fixed", "true"),
+    WithoutEffect::new("ntn_config.autonomous_ta"),
+    WithoutEffect::unless("ntn_config.max_doppler_hz", "0.0"),
+    WithoutEffect::new("snpn_config.cag_ids"),
+    WithoutEffect::new("snpn_config.onboarding_enabled"),
+];
+
+/// Keys of a UE file that nothing read when they were removed (#913).
+const UE_KEYS_WITHOUT_EFFECT: &[WithoutEffect] = &[
+    WithoutEffect::unless("amf", "[128, 0]"),
+    WithoutEffect::new("pin_role"),
+    WithoutEffect::new("xr_config"),
+    WithoutEffect::new("ambient_iot_config"),
+    WithoutEffect::new("redcap_r18"),
+    WithoutEffect::new("v2x_config"),
+    WithoutEffect::new("uav_config.uss_address"),
+    WithoutEffect::new("uav_config.c2_link_required"),
+    WithoutEffect::new("prose_config.peer_timeout_ms"),
+    WithoutEffect::new("ranging_config.target_accuracy_meters"),
+    WithoutEffect::new("snpn_config.cag_ids"),
+    WithoutEffect::new("snpn_config.onboarding_enabled"),
+];
+
 fn default_true() -> bool {
     true
 }
@@ -2321,12 +2308,6 @@ fn default_true() -> bool {
 pub struct SnpnConfig {
     /// Network Identifier (NID) for the SNPN
     pub nid: String,
-    /// Closed Access Group (CAG) ID list
-    #[serde(default)]
-    pub cag_ids: Vec<u32>,
-    /// Whether onboarding is allowed for non-subscribed UEs
-    #[serde(default)]
-    pub onboarding_enabled: bool,
 }
 
 impl SnpnConfig {
@@ -2617,132 +2598,11 @@ pub struct RouteDescriptor {
     pub ssc_mode: Option<u8>,
 }
 
-/// PIN (Personal `IoT` Network) role (Rel-18, TS 23.542).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PinRole {
-    /// PIN element (`IoT` device)
-    PinElement,
-    /// PIN gateway (relay to network)
-    PinGateway,
-    /// PIN management entity
-    PinManagement,
-}
-
 // =====================================================================// Rel-18 XR (Extended Reality) Configuration (TS 26.928)
 // =====================================================================
-/// XR traffic type for `QoS` differentiation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum XrTrafficType {
-    /// Cloud/split rendering video (downlink heavy)
-    CloudRendering,
-    /// Pose/control data (uplink, low latency)
-    PoseControl,
-    /// Haptic feedback (bidirectional, ultra-low latency)
-    Haptic,
-    /// Audio stream
-    Audio,
-    /// Scene description updates
-    SceneUpdate,
-}
-
-/// XR application profile configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct XrConfig {
-    /// Whether XR optimizations are enabled
-    #[serde(default)]
-    pub enabled: bool,
-    /// XR traffic type
-    pub traffic_type: XrTrafficType,
-    /// Target frame rate (fps)
-    #[serde(default = "default_xr_fps")]
-    pub target_fps: u32,
-    /// Motion-to-photon latency budget (ms)
-    #[serde(default = "default_xr_mtp_latency")]
-    pub mtp_latency_ms: u32,
-    /// PDU Set awareness enabled (groups related PDUs)
-    #[serde(default)]
-    pub pdu_set_enabled: bool,
-    /// C-DRX cycle for XR power saving (ms, 0 = disabled)
-    #[serde(default)]
-    pub cdrx_cycle_ms: u32,
-    /// Jitter tolerance (ms)
-    #[serde(default = "default_xr_jitter")]
-    pub jitter_tolerance_ms: u32,
-}
-
-fn default_xr_fps() -> u32 {
-    90
-}
-fn default_xr_mtp_latency() -> u32 {
-    20
-}
-fn default_xr_jitter() -> u32 {
-    5
-}
-
-impl Default for XrConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            traffic_type: XrTrafficType::CloudRendering,
-            target_fps: 90,
-            mtp_latency_ms: 20,
-            pdu_set_enabled: false,
-            cdrx_cycle_ms: 0,
-            jitter_tolerance_ms: 5,
-        }
-    }
-}
 
 // =====================================================================// Rel-18 Ambient IoT Configuration (TS 22.369)
 // =====================================================================
-/// Ambient `IoT` device type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AmbientIotDeviceType {
-    /// Type A: Energy harvesting, no battery (backscatter only)
-    TypeA,
-    /// Type B: Assisted energy harvesting with small capacitor
-    TypeB,
-    /// Type C: Battery-assisted with active Tx
-    TypeC,
-}
-
-/// Ambient `IoT` configuration for a UE acting as reader/writer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AmbientIotConfig {
-    /// Device type
-    pub device_type: AmbientIotDeviceType,
-    /// Maximum read range (meters)
-    #[serde(default = "default_aiot_range")]
-    pub max_range_meters: f64,
-    /// Inventory round interval (ms)
-    #[serde(default = "default_aiot_interval")]
-    pub inventory_interval_ms: u32,
-    /// Command data size (bytes, max for backscatter response)
-    #[serde(default = "default_aiot_payload")]
-    pub max_payload_bytes: u32,
-}
-
-fn default_aiot_range() -> f64 {
-    10.0
-}
-fn default_aiot_interval() -> u32 {
-    1000
-}
-fn default_aiot_payload() -> u32 {
-    96
-}
-
-impl Default for AmbientIotConfig {
-    fn default() -> Self {
-        Self {
-            device_type: AmbientIotDeviceType::TypeA,
-            max_range_meters: 10.0,
-            inventory_interval_ms: 1000,
-            max_payload_bytes: 96,
-        }
-    }
-}
 
 // =====================================================================// Rel-18 UAV (Unmanned Aerial Vehicle) Configuration (TS 23.256)
 // =====================================================================
@@ -2754,8 +2614,6 @@ pub struct UavConfig {
     pub is_aerial_ue: bool,
     /// UAV ID (Civil Aviation Authority assigned)
     pub uav_id: Option<String>,
-    /// USS (UAV Traffic Management) address
-    pub uss_address: Option<String>,
     /// Maximum flight altitude (meters)
     #[serde(default = "default_uav_alt")]
     pub max_altitude_meters: f64,
@@ -2764,9 +2622,6 @@ pub struct UavConfig {
     /// broadcast (ASTM F3411 over PC5) is not implemented.
     #[serde(default)]
     pub remote_id_enabled: bool,
-    /// C2 (Command and Control) link `QoS` required
-    #[serde(default)]
-    pub c2_link_required: bool,
     /// Opaque UUAA payload the UE sends when the network asks for the
     /// service-level authentication and authorization procedure
     /// (TS 24.501 §9.11.2.13, carried in a Service-level-AA container over
@@ -2806,10 +2661,8 @@ impl Default for UavConfig {
         Self {
             is_aerial_ue: false,
             uav_id: None,
-            uss_address: None,
             max_altitude_meters: 120.0,
             remote_id_enabled: false,
-            c2_link_required: false,
             uuaa_payload_hex: None,
         }
     }
@@ -2817,143 +2670,6 @@ impl Default for UavConfig {
 
 // =====================================================================// Rel-16 V2X (Vehicle-to-Everything) Configuration (TS 23.287)
 // =====================================================================
-/// V2X service type for differentiated QoS handling.
-///
-/// Reference: 3GPP TS 23.287 Section 5.2
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum V2xServiceType {
-    /// V2V (Vehicle-to-Vehicle) communication
-    V2V,
-    /// V2I (Vehicle-to-Infrastructure) communication
-    V2I,
-    /// V2P (Vehicle-to-Pedestrian) communication
-    V2P,
-    /// V2N (Vehicle-to-Network) communication
-    V2N,
-}
-
-/// V2X QoS requirements per service type.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct V2xQosRequirements {
-    /// Maximum end-to-end latency (ms)
-    pub max_latency_ms: u32,
-    /// Required reliability (probability 0.0-1.0)
-    pub reliability: f64,
-    /// Communication range (meters)
-    pub range_meters: f64,
-    /// Message priority (0-7, 7 = highest)
-    pub priority: u8,
-}
-
-/// V2X UE configuration.
-///
-/// Configures UE for V2X operation with network slicing (SST=3).
-/// Reference: 3GPP TS 23.287
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct V2xConfig {
-    /// Whether V2X is enabled
-    #[serde(default)]
-    pub enabled: bool,
-    /// V2X service types this UE supports
-    pub service_types: Vec<V2xServiceType>,
-    /// S-NSSAI for V2X slice (typically SST=3)
-    #[serde(default = "default_v2x_snssai")]
-    pub s_nssai: SNssai,
-    /// QoS requirements per service type
-    pub qos_requirements: Vec<(V2xServiceType, V2xQosRequirements)>,
-    /// Geographical area of operation (optional)
-    pub geo_area: Option<V2xGeoArea>,
-    /// Preferred communication mode (PC5 sidelink or Uu network)
-    #[serde(default)]
-    pub preferred_mode: V2xCommMode,
-}
-
-fn default_v2x_snssai() -> SNssai {
-    SNssai {
-        sst: 3, // V2X slice type
-        sd: None,
-    }
-}
-
-/// V2X geographical area of operation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct V2xGeoArea {
-    /// Center latitude (degrees)
-    pub center_lat: f64,
-    /// Center longitude (degrees)
-    pub center_lon: f64,
-    /// Radius (meters)
-    pub radius_meters: f64,
-}
-
-/// V2X communication mode preference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum V2xCommMode {
-    /// Prefer Uu (network) communication
-    #[default]
-    Uu,
-    /// Prefer PC5 (sidelink) communication
-    Pc5,
-    /// Use both Uu and PC5 (hybrid)
-    Hybrid,
-}
-
-impl Default for V2xConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            service_types: vec![V2xServiceType::V2V, V2xServiceType::V2I],
-            s_nssai: SNssai {
-                sst: 3, // V2X slice
-                sd: None,
-            },
-            qos_requirements: vec![
-                // Default V2V requirements (critical safety messages)
-                (
-                    V2xServiceType::V2V,
-                    V2xQosRequirements {
-                        max_latency_ms: 20,
-                        reliability: 0.99,
-                        range_meters: 300.0,
-                        priority: 7,
-                    },
-                ),
-                // Default V2I requirements
-                (
-                    V2xServiceType::V2I,
-                    V2xQosRequirements {
-                        max_latency_ms: 50,
-                        reliability: 0.95,
-                        range_meters: 500.0,
-                        priority: 5,
-                    },
-                ),
-                // Default V2P requirements
-                (
-                    V2xServiceType::V2P,
-                    V2xQosRequirements {
-                        max_latency_ms: 100,
-                        reliability: 0.95,
-                        range_meters: 200.0,
-                        priority: 6,
-                    },
-                ),
-                // Default V2N requirements
-                (
-                    V2xServiceType::V2N,
-                    V2xQosRequirements {
-                        max_latency_ms: 100,
-                        reliability: 0.90,
-                        range_meters: 1000.0,
-                        priority: 4,
-                    },
-                ),
-            ],
-            geo_area: None,
-            preferred_mode: V2xCommMode::Uu,
-        }
-    }
-}
 
 // =====================================================================// Rel-18 Ranging/Sidelink Positioning (TS 23.586)
 // =====================================================================
@@ -3054,9 +2770,6 @@ pub struct ProseConfig {
     /// carrier the cell refuses would leave every UE ungranted.
     #[serde(default = "default_prose_rx_freqs")]
     pub rx_interested_freqs: Vec<u8>,
-    /// How long a discovered peer is remembered without being heard from again, in ms.
-    #[serde(default = "default_prose_peer_timeout_ms")]
-    pub peer_timeout_ms: u64,
 }
 
 /// Layer-2 ID 1, the lowest non-zero value. Zero is avoided because it is also what an
@@ -3077,13 +2790,6 @@ fn default_discovery_model() -> String {
 fn default_prose_rx_freqs() -> Vec<u8> {
     vec![1]
 }
-/// Five seconds. Long enough that a periodic announcer is not expired between
-/// announcements at any plausible interval, short enough that a UE that has gone away
-/// stops being offered as a relay.
-fn default_prose_peer_timeout_ms() -> u64 {
-    5_000
-}
-
 impl Default for ProseConfig {
     fn default() -> Self {
         Self {
@@ -3095,7 +2801,6 @@ impl Default for ProseConfig {
             // (issue #190).
             ue_to_network_relay: false,
             rx_interested_freqs: default_prose_rx_freqs(),
-            peer_timeout_ms: default_prose_peer_timeout_ms(),
         }
     }
 }
@@ -3114,9 +2819,6 @@ pub struct RangingConfig {
     /// Ranging interval (ms)
     #[serde(default = "default_ranging_interval")]
     pub interval_ms: u32,
-    /// Target accuracy (meters)
-    #[serde(default = "default_ranging_accuracy")]
-    pub target_accuracy_meters: f64,
     /// This UE's own position in metres, local east/north/up (issue #136).
     ///
     /// Together with each [`RangingAnchor`]'s position this is what an SL-PRS
@@ -3147,9 +2849,6 @@ fn default_ranging_distance() -> f64 {
 fn default_ranging_interval() -> u32 {
     100
 }
-fn default_ranging_accuracy() -> f64 {
-    0.3
-}
 /// Two n78 carriers 100 MHz apart. The gap sets the widelane wavelength
 /// (`c / Δf` = 3 m here), which bounds how far the RTT estimate may be off
 /// before the integer ambiguity resolves to the wrong cycle.
@@ -3164,7 +2863,6 @@ impl Default for RangingConfig {
             method: RangingMethod::Rtt,
             max_distance_meters: 200.0,
             interval_ms: 100,
-            target_accuracy_meters: 0.3,
             own_position: [0.0, 0.0, 0.0],
             anchors: Vec::new(),
             carrier_frequencies_mhz: default_ranging_carrier_frequencies_mhz(),
@@ -3244,25 +2942,6 @@ impl MintConfig {
 
 // =====================================================================// Rel-18 Enhanced RedCap Configuration (TS 38.300 v18)
 // =====================================================================
-/// Enhanced `RedCap` configuration (Rel-18 extends Rel-17 `RedCap`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RedCapR18Config {
-    /// 5 MHz bandwidth support (Rel-18 extends Rel-17's 20 MHz minimum)
-    #[serde(default)]
-    pub bw_5mhz: bool,
-    /// Enhanced Power Saving Mode (ePSM)
-    #[serde(default)]
-    pub enhanced_psm: bool,
-    /// Extended eDRX cycle (seconds, 0 = default)
-    #[serde(default)]
-    pub edrx_cycle_seconds: u32,
-    /// Relaxed measurement criteria enabled
-    #[serde(default)]
-    pub relaxed_measurements: bool,
-    /// Reduced PDCCH monitoring
-    #[serde(default)]
-    pub reduced_pdcch_monitoring: bool,
-}
 
 /// PDU session type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -3331,8 +3010,6 @@ pub struct UeConfig {
     pub op: [u8; 16],
     /// Type of operator key (OP or `OPc`)
     pub op_type: OpType,
-    /// Authentication Management Field (16-bit)
-    pub amf: [u8; 2],
     /// International Mobile Equipment Identity (optional)
     pub imei: Option<String>,
     /// IMEI Software Version (optional)
@@ -3676,15 +3353,6 @@ pub struct UeConfig {
     /// UE Route Selection Policy rules
     #[serde(default)]
     pub ursp_rules: Vec<UrspRule>,
-    /// PIN (Personal `IoT` Network) role
-    #[serde(default)]
-    pub pin_role: Option<PinRole>,
-    /// XR (Extended Reality) configuration (Rel-18, TS 26.928)
-    #[serde(default)]
-    pub xr_config: Option<XrConfig>,
-    /// Ambient `IoT` reader/writer configuration (Rel-18, TS 22.369)
-    #[serde(default)]
-    pub ambient_iot_config: Option<AmbientIotConfig>,
     /// UAV (aerial UE) configuration (Rel-18, TS 23.256)
     #[serde(default)]
     pub uav_config: Option<UavConfig>,
@@ -3694,12 +3362,6 @@ pub struct UeConfig {
     /// MINT (Multi-IMSI) configuration (Rel-18, TS 23.761)
     #[serde(default)]
     pub mint_config: Option<MintConfig>,
-    /// Enhanced `RedCap` configuration (Rel-18 extensions)
-    #[serde(default)]
-    pub redcap_r18: Option<RedCapR18Config>,
-    /// V2X (Vehicle-to-Everything) configuration (Rel-16, TS 23.287)
-    #[serde(default)]
-    pub v2x_config: Option<V2xConfig>,
     // =================================================================    // Rel-20 6G feature flags
     //
     // NOTE: "Rel-20" here is a research label, not a conformance claim — 3GPP
@@ -4072,7 +3734,6 @@ impl Default for UeConfig {
             key: [0u8; 16],
             op: [0u8; 16],
             op_type: OpType::default(),
-            amf: [0x80, 0x00], // Default AMF value per 3GPP
             imei: None,
             imei_sv: None,
             supported_algs: SupportedAlgs::default(),
@@ -4117,14 +3778,9 @@ impl Default for UeConfig {
             // `prose_enabled: false` above means it is not (issue #141).
             prose_config: None,
             ursp_rules: Vec::new(),
-            pin_role: None,
-            xr_config: None,
-            ambient_iot_config: None,
             uav_config: None,
             ranging_config: None,
             mint_config: None,
-            redcap_r18: None,
-            v2x_config: None,
             she_enabled: false,
             ai_ml_enabled: false,
             isac_enabled: false,
@@ -4163,14 +3819,13 @@ impl GnbConfig {
     /// plmn:
     ///   mcc: 310
     ///   mnc: 410
-    ///   long_mnc: false
+    ///   long_mnc: true
     /// tac: 1
     /// nssai: []
     /// amf_configs: []
     /// link_ip: 127.0.0.1
     /// ngap_ip: 127.0.0.1
     /// gtp_ip: 127.0.0.1
-    /// ignore_stream_ids: false
     /// "#;
     ///
     /// let config = GnbConfig::from_yaml(yaml).expect("value expected");
@@ -4178,6 +3833,15 @@ impl GnbConfig {
     /// ```
     pub fn from_yaml(yaml: &str) -> Result<Self, Error> {
         Ok(serde_yaml::from_str(yaml)?)
+    }
+
+    /// As [`Self::from_yaml`], with a warning for each key of the file that has no
+    /// effect: it is unknown (#912) or no code reads it (#913).
+    ///
+    /// # Errors
+    /// The YAML does not parse as this configuration.
+    pub fn from_yaml_with_warnings(yaml: &str) -> Result<(Self, Vec<String>), serde_yaml::Error> {
+        config_keys::parse_with_warnings(yaml, GNB_KEYS_WITHOUT_EFFECT)
     }
 
     /// Loads a gNB configuration from a YAML file.
@@ -4362,11 +4026,10 @@ impl UeConfig {
     /// hplmn:
     ///   mcc: 310
     ///   mnc: 410
-    ///   long_mnc: false
+    ///   long_mnc: true
     /// key: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
     /// op: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
     /// op_type: Opc
-    /// amf: [128, 0]
     /// supported_algs:
     ///   nia1: true
     ///   nia2: true
@@ -4385,6 +4048,15 @@ impl UeConfig {
     /// ```
     pub fn from_yaml(yaml: &str) -> Result<Self, Error> {
         Ok(serde_yaml::from_str(yaml)?)
+    }
+
+    /// As [`Self::from_yaml`], with a warning for each key of the file that has no
+    /// effect: it is unknown (#912) or no code reads it (#913).
+    ///
+    /// # Errors
+    /// The YAML does not parse as this configuration.
+    pub fn from_yaml_with_warnings(yaml: &str) -> Result<(Self, Vec<String>), serde_yaml::Error> {
+        config_keys::parse_with_warnings(yaml, UE_KEYS_WITHOUT_EFFECT)
     }
 
     /// Loads a UE configuration from a YAML file.
@@ -4859,14 +4531,10 @@ mod tests {
             ngap_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             gtp_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             gtp_advertise_ip: None,
-            ignore_stream_ids: false,
             upf_addr: None,
             upf_port: 2152,
             pqc_config: PqcConfig::default(),
             ntn_config: None,
-            mbs_enabled: false,
-            prose_enabled: false,
-            lcs_enabled: false,
             snpn_config: None,
             ..Default::default()
         };
@@ -4889,14 +4557,10 @@ mod tests {
             ngap_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             gtp_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             gtp_advertise_ip: None,
-            ignore_stream_ids: false,
             upf_addr: None,
             upf_port: 2152,
             pqc_config: PqcConfig::default(),
             ntn_config: None,
-            mbs_enabled: false,
-            prose_enabled: false,
-            lcs_enabled: false,
             snpn_config: None,
             ..Default::default()
         };
@@ -4950,7 +4614,6 @@ mod tests {
         assert_eq!(config.key, [0u8; 16]);
         assert_eq!(config.op, [0u8; 16]);
         assert_eq!(config.op_type, OpType::Opc);
-        assert_eq!(config.amf, [0x80, 0x00]);
         assert!(config.imei.is_none());
         assert!(config.imei_sv.is_none());
         assert!(config.gnb_search_list.is_empty());
@@ -4969,7 +4632,7 @@ gnb_id_length: 24
 plmn:
   mcc: 310
   mnc: 410
-  long_mnc: false
+  long_mnc: true
 tac: 1
 nssai:
   - sst: 1
@@ -4991,7 +4654,6 @@ ignore_stream_ids: false
         assert_eq!(config.nssai.len(), 1);
         assert_eq!(config.amf_configs.len(), 1);
         assert_eq!(config.amf_configs[0].port, 38412);
-        assert!(!config.ignore_stream_ids);
     }
 
     #[test]
@@ -4999,7 +4661,7 @@ ignore_stream_ids: false
         let config = GnbConfig {
             nci: 16,
             gnb_id_length: 24,
-            plmn: Plmn::new(310, 410, false),
+            plmn: Plmn::new(310, 410, true),
             tac: 1,
             nssai: vec![],
             amf_configs: vec![AmfConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 38412)],
@@ -5007,14 +4669,10 @@ ignore_stream_ids: false
             ngap_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             gtp_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             gtp_advertise_ip: None,
-            ignore_stream_ids: false,
             upf_addr: None,
             upf_port: 2152,
             pqc_config: PqcConfig::default(),
             ntn_config: None,
-            mbs_enabled: false,
-            prose_enabled: false,
-            lcs_enabled: false,
             snpn_config: None,
             ..Default::default()
         };
@@ -5040,14 +4698,10 @@ ignore_stream_ids: false
             ngap_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             gtp_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
             gtp_advertise_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
-            ignore_stream_ids: true,
             upf_addr: None,
             upf_port: 2152,
             pqc_config: PqcConfig::default(),
             ntn_config: None,
-            mbs_enabled: false,
-            prose_enabled: false,
-            lcs_enabled: false,
             snpn_config: None,
             ..Default::default()
         };
@@ -5056,7 +4710,6 @@ ignore_stream_ids: false
         assert_eq!(original.nci, parsed.nci);
         assert_eq!(original.gnb_id_length, parsed.gnb_id_length);
         assert_eq!(original.tac, parsed.tac);
-        assert_eq!(original.ignore_stream_ids, parsed.ignore_stream_ids);
     }
 
     #[test]
@@ -5068,7 +4721,7 @@ home_network_public_key: [1, 2, 3, 4]
 hplmn:
   mcc: 310
   mnc: 410
-  long_mnc: false
+  long_mnc: true
 key: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 op: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
 op_type: Opc
@@ -5147,7 +4800,6 @@ configured_nssai:
             key: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             op: [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
             op_type: OpType::Op,
-            amf: [0x90, 0x01],
             imei: Some("123456789012345".to_string()),
             imei_sv: Some("1234567890123456".to_string()),
             supported_algs: SupportedAlgs::default(),
@@ -5174,9 +4826,7 @@ configured_nssai:
             pqc_config: PqcConfig::default(),
             redcap: false,
             snpn_config: None,
-            prose_enabled: false,
             ursp_rules: vec![],
-            pin_role: None,
             ..Default::default()
         };
         let yaml = original.to_yaml().unwrap();
@@ -5402,7 +5052,7 @@ configured_nssai:
         let config = GnbConfig {
             nci: 16,
             gnb_id_length: 24,
-            plmn: Plmn::new(310, 410, false),
+            plmn: Plmn::new(310, 410, true),
             tac: 1,
             nssai: vec![],
             amf_configs: vec![],
@@ -5410,7 +5060,6 @@ configured_nssai:
             ngap_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             gtp_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             gtp_advertise_ip: None,
-            ignore_stream_ids: false,
             upf_addr: None,
             upf_port: 2152,
             pqc_config: PqcConfig::new(
@@ -5419,9 +5068,6 @@ configured_nssai:
                 HybridMode::HybridParallel,
             ),
             ntn_config: None,
-            mbs_enabled: false,
-            prose_enabled: false,
-            lcs_enabled: false,
             snpn_config: None,
             ..Default::default()
         };
@@ -5441,7 +5087,6 @@ configured_nssai:
             key: [0u8; 16],
             op: [0u8; 16],
             op_type: OpType::default(),
-            amf: [0x80, 0x00],
             imei: None,
             imei_sv: None,
             supported_algs: SupportedAlgs::default(),
@@ -5478,7 +5123,6 @@ configured_nssai:
             snpn_config: None,
             prose_enabled: false,
             ursp_rules: vec![],
-            pin_role: None,
             ..Default::default()
         };
         assert!(config.pqc_config.enabled);
@@ -5508,10 +5152,8 @@ configured_nssai:
             uav_config: Some(UavConfig {
                 is_aerial_ue: true,
                 uav_id: Some("uav-1".to_string()),
-                uss_address: None,
                 max_altitude_meters: 120.0,
                 remote_id_enabled: true,
-                c2_link_required: false,
                 uuaa_payload_hex: None,
             }),
             ..UeConfig::default()

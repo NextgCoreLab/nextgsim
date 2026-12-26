@@ -131,7 +131,7 @@ fn test_config() -> GnbConfig {
     GnbConfig {
         nci: 0x0000_0000_0010,
         gnb_id_length: 32,
-        plmn: Plmn::new(310, 410, false),
+        plmn: Plmn::new(310, 410, true),
         tac: 1,
         ..Default::default()
     }

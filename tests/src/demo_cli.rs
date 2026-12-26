@@ -101,7 +101,7 @@ async fn nr_cli_demo_show_set_and_a_bogus_mode_on_a_gnb_and_a_ue() {
     let gnb_cfg = GnbConfig {
         nci: 0x10,
         gnb_id_length: 32,
-        plmn: Plmn::new(310, 410, false),
+        plmn: Plmn::new(310, 410, true),
         tac: 1,
         ..Default::default()
     };

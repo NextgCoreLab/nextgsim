@@ -29,17 +29,30 @@ Format rules that are easy to get wrong:
 
 - **`nci` is an integer.** Write it unquoted, in hex or decimal
   (`nci: 0x000000010`). A quoted `'0x000000010'` is a string and is refused.
-- **Keys are byte arrays.** `key` and `op` are 16 bytes and `amf` is 2 bytes,
-  written as YAML sequences (`amf: [0x80, 0x00]`), not hex strings.
+- **Keys are byte arrays.** `key` and `op` are 16 bytes, written as YAML
+  sequences (`[0x46, 0x5B, ...]`), not hex strings.
 - **`supi` is a mapping**, `{ supi_type: Imsi, value: "999700000000001" }`, not an
   `imsi-...` string. (The `-i/--imsi` command-line override does take the
   `imsi-` form.)
 - **Enum spellings are the Rust variant names**: `op_type: Opc` or `Op`;
   session `type: Ipv4`, `Ipv6`, `Ipv4v6`, `Unstructured` or `Ethernet`.
-- **`plmn` / `hplmn` need all three keys**: `mcc`, `mnc` and `long_mnc`.
+- **`plmn` / `hplmn` need all three keys**: `mcc`, `mnc` and `long_mnc`. An MNC
+  above 99 needs `long_mnc: true`; without it the file is refused.
 - **An S-NSSAI** is `{ sst: 1, sd: null }` or `{ sst: 1, sd: [0, 0, 1] }`.
-- A key not listed here is ignored silently (no struct sets
-  `deny_unknown_fields`), so a misspelt optional key has no effect.
+- **A key that is not known is ignored with a warning** at the start that names it
+  with its path, for example `` unknown key `snpn_config.cag_id` is ignored ``. A few
+  blocks refuse unknown keys; their entry below says so. `demo` is read by the demo
+  builds, which refuse unknown keys in it.
+- **Keys that no code read are removed** (#913). A file that still has one loads,
+  with a warning if its value asks for something. gNB: `ignore_stream_ids`,
+  `mbs_enabled`, `prose_enabled`, `lcs_enabled`, `xr_qos_enabled`,
+  `ai_ml_nr_enabled`, `ambient_iot_enabled`, `uav_enabled`, `ranging_enabled`; in
+  `ntn_config` `satellite_id`, `cell_center_lat`, `cell_center_lon`,
+  `cell_radius_km`, `earth_fixed`, `autonomous_ta`, `max_doppler_hz`. UE: `amf`,
+  `pin_role`, `xr_config`, `ambient_iot_config`, `redcap_r18`, `v2x_config`,
+  `uav_config.uss_address`, `uav_config.c2_link_required`,
+  `prose_config.peer_timeout_ms`, `ranging_config.target_accuracy_meters`. Both:
+  `snpn_config.cag_ids`, `snpn_config.onboarding_enabled`.
 
 "Required" below means the file is refused without the key. A key marked
 optional takes the default shown when absent.
@@ -81,7 +94,6 @@ sctp_backend: userspace     # or kernel
 link_ip: 172.23.0.100       # RLS (radio) socket
 ngap_ip: 172.23.0.100       # N2
 gtp_ip: 172.23.0.100        # N3
-ignore_stream_ids: false
 upf_addr: 172.23.0.7
 upf_port: 2152
 si_broadcast_period_ms: 80
@@ -104,7 +116,6 @@ si_broadcast_period_ms: 80
 | `ngap_ip` | IP | Yes | - | Local address for N2 |
 | `gtp_ip` | IP | Yes | - | Local address for N3 GTP-U (port 2152) |
 | `gtp_advertise_ip` | IP | No | none | GTP-U address advertised to the core instead of `gtp_ip` (NAT) |
-| `ignore_stream_ids` | bool | Yes | - | Ignore SCTP stream-id mismatches |
 | `sctp_backend` | `userspace` \| `kernel` | No | `userspace` | `userspace` is the in-process `sctp-proto` over UDP, which only nextgcore's matching backend speaks. `kernel` is real SCTP (IP protocol 132) via libsctp; it needs a Linux build with `--features kernel-sctp` and fails loudly at run time otherwise. Use it for a real AMF |
 | `sctp_failure_detection` | object | No | see right | When the `userspace` transport gives up an AMF that does not answer (RFC 9260 §8.1, §8.3). It repeats its data, and with nothing to send it sends a HEARTBEAT; with more than `max_retransmissions` (5) of them in a row without an answer the association is lost, the UEs are released and the gNB connects again. `heartbeat_interval_ms` (5000) is added to the retransmission time-out, which starts at `rto_initial_ms` (3000) and stays between `rto_min_ms` (1000) and `rto_max_ms` (5000). With these values a silent AMF is found in about 60 s when idle (at most 82 s) and in 22 s to 28 s with data outstanding. The `kernel` transport uses the host's `net.sctp` settings |
 | `test_faults` | bool | No | `false` | Allow the test-fault `nr-cli` commands (`up-setup-fail`). Leave off outside tests: with it on, the CLI can make the gNB fail sessions it could set up |
@@ -153,9 +164,9 @@ si_broadcast_period_ms: 80
 | `ntn_config` | object | none | Makes the cell an **NTN cell**: the gNB broadcasts `SIB19` (ephemeris, `common_ta_us`, `k_offset`, `ul_sync_validity_s`; TS 38.300 §16.4) and also sends it in an RRCReconfiguration's `dedicatedSystemInformationDelivery`. A UE with `gnss_position_ecef_m` set then applies an uplink timing advance and Doppler pre-compensation (§16.14.2.2). Absent is a terrestrial cell |
 | `ntn_config.ephemeris` | object | 600 km LEO over 0°N 0°E | The satellite's ECEF `position_m` and `velocity_m_s`, broadcast as SIB19's `ephemerisInfo`. A value outside `EphemerisInfo-r17`'s range is refused and no SIB19 is broadcast |
 | `ntn_config.ul_sync_validity_s` | u16 | 30 | `ntn-UlSyncValidityDuration` in seconds: one of 5..60 in steps of 5, 120, 180, 240, 900 |
-| `ntn_config` (other keys) | | | `satellite_type`, `satellite_id`, `propagation_delay_us`, `common_ta_us`, `k_offset`, `cell_center_lat`, `cell_center_lon` and `cell_radius_km` are required inside the block; `earth_fixed`, `autonomous_ta` and `max_doppler_hz` are optional |
-| `snpn_config` | object | none | SNPN cell: `nid` (required inside the block, 11 hexadecimal digits), `cag_ids`, `onboarding_enabled`. The gNB sends the NID to the AMF in NG SETUP REQUEST, RAN CONFIGURATION UPDATE and every user location (TS 38.413) |
-| `mbs_enabled`, `prose_enabled`, `lcs_enabled`, `xr_qos_enabled`, `ai_ml_nr_enabled`, `ambient_iot_enabled`, `uav_enabled`, `ranging_enabled`, `energy_saving_enabled` | bool | false | Rel-17/18 feature flags. `energy_saving_enabled` spawns the energy-saving task |
+| `ntn_config` (other keys) | | | `satellite_type`, `propagation_delay_us`, `common_ta_us` and `k_offset` are required inside the block |
+| `snpn_config` | object | none | SNPN cell: `nid` (required inside the block, 11 hexadecimal digits). The gNB sends the NID to the AMF in NG SETUP REQUEST, RAN CONFIGURATION UPDATE and every user location (TS 38.413) |
+| `energy_saving_enabled` | bool | false | Spawns the energy-saving task |
 
 ### 6G research flags (gNB)
 
@@ -199,7 +210,6 @@ hplmn:
 key: [0x46, 0x5B, 0x5C, 0xE8, 0xB1, 0x99, 0xB4, 0x9F, 0xAA, 0x5F, 0x0A, 0x2E, 0xE2, 0x38, 0xA6, 0xBC]
 op: [0xE8, 0xED, 0x28, 0x9D, 0xEB, 0xA9, 0x52, 0xE4, 0x28, 0x3B, 0x54, 0xE8, 0x8E, 0x6D, 0x83, 0x4D]
 op_type: Opc
-amf: [0x80, 0x00]
 imei: "356938035643803"
 imei_sv: null
 supported_algs:
@@ -229,7 +239,7 @@ tun_name: null
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `supi` | `{supi_type, value}` | No | none | Subscription Permanent Identifier. `supi_type` is `Imsi` or `Nai` |
+| `supi` | `{supi_type, value}` | Yes | - | Subscription Permanent Identifier: `supi_type: Imsi` and an IMSI of at most 15 digits that begins with the MCC and MNC of `hplmn`. `-i/--imsi` sets it too. The UE refuses to start without one |
 | `protection_scheme` | u8 | Yes | - | SUCI scheme: 0 null, 1 Profile A (ECIES X25519), 2 Profile B (ECIES secp256r1). Validated 0..2 |
 | `home_network_public_key_id` | u8 | Yes | - | Home-network public key identifier |
 | `home_network_public_key` | list of u8 | Yes | - | Home-network public key; `[]` for the null scheme. `config/ue.yaml` carries the TS 33.501 Annex C.4.3/C.4.4 test keys, commented out |
@@ -238,7 +248,6 @@ tun_name: null
 | `key` | 16 bytes | Yes | - | Subscriber key K. All zeros is refused |
 | `op` | 16 bytes | Yes | - | OP or OPc, per `op_type` |
 | `op_type` | `Op` \| `Opc` | Yes | - | `Op` is converted to OPc at start-up |
-| `amf` | 2 bytes | Yes | - | Authentication Management Field, normally `[0x80, 0x00]` |
 | `imei`, `imei_sv` | string | No | none | Device identities |
 | `supported_algs` | object | Yes | - | `nia1`, `nia2`, `nia3`, `nea1`, `nea2`, `nea3` (all six required) |
 | `gnb_search_list` | list of string | Yes | - | gNB RLS addresses: IPs or hostnames, optionally `:port` (default 4997). Hostnames are re-resolved periodically and on losing the cell. Must be non-empty (validated) |
@@ -287,11 +296,8 @@ nextgcore. Each is inert unless set.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `redcap` | bool | false | **RedCap** (Rel-17). The UE sets up its connection as a RedCap UE, which the gNB passes to the AMF in INITIAL UE MESSAGE, and signals reduced capability in the Registration Request; the AMF caps UE-AMBR and the SMF reduces session-AMBR (nextgcore knobs `REDCAP_SESS_AMBR_DL_BPS` / `REDCAP_SESS_AMBR_UL_BPS`) |
-| `redcap_r18` | object | none | Rel-18 RedCap extensions |
 | `snpn_config` | object | none | **SNPN** (TS 23.501 §5.30). The UE includes the NID in the Registration Request and only selects a cell broadcasting a matching NID |
 | `snpn_config.nid` | string | - | Network Identifier (required inside the block), for example `"7AB01234567"`. The AMF accepts it only if it is in `AMF_SNPN_ALLOWED_NIDS` (or that variable is unset), otherwise rejects with 5GMM cause #75 |
-| `snpn_config.cag_ids` | list of u32 | `[]` | Closed Access Group IDs |
-| `snpn_config.onboarding_enabled` | bool | false | Request SNPN onboarding |
 | `mint_config` | object | none | **MINT** / disaster roaming (TS 23.761). After the primary registers, the UE registers each secondary SUPI |
 | `mint_config.enabled` | bool | false | Enable the secondary-subscription driver |
 | `mint_config.secondary_supis` | list of string | `[]` | Secondary SUPIs; each must be provisioned in the core |
@@ -301,12 +307,11 @@ nextgcore. Each is inert unless set.
 | `mint_config.dnn_subscription_map` | list of `{dnn, subscription_index}` | `[]` | Establish a DNN's PDU session under a secondary SUPI |
 | `uav_config` | object | none | **UAV** (TS 23.256). Registers an aerial UE and periodically sends a tracking report the AMF checks against its geofence |
 | `uav_config.is_aerial_ue` | bool | false | Register as an aerial UE |
-| `uav_config.uav_id`, `uav_config.uss_address` | string | none | CAA-level UAV ID; USS address |
+| `uav_config.uav_id` | string | none | CAA-level UAV ID |
 | `uav_config.max_altitude_meters` | f64 | see struct | Reported altitude. Above the AMF ceiling (`AMF_UAV_GEOFENCE`, default 120 m) the AMF revokes authorization |
 | `uav_config.remote_id_enabled` | bool | false | Put the UAV's Remote ID (its `uav_id`) in the tracking report. Off, the report carries the position alone and the AMF geofence still runs. Direct Remote ID broadcast (ASTM F3411 over PC5) is not implemented |
-| `uav_config.c2_link_required` | bool | false | Request a C2 link |
 | `uav_config.uuaa_payload_hex` | string | none | Opaque UUAA payload for the service-level authentication procedure. UUAA-MM over NAS transport needs a UE built with `--features uuaa-mm` |
-| `xr_config`, `ambient_iot_config`, `ranging_config`, `v2x_config`, `pin_role` | object | none | Rel-16/18 prototypes (XR, ambient IoT, ranging, V2X, PIN). Ranging also needs `--features sidelink` |
+| `ranging_config` | object | none | Rel-18 ranging prototype. Needs `--features sidelink` |
 | `prose_enabled` | bool | false | Run PC5 at all (needs `--features sidelink`) |
 | `prose_config` | object | default | PC5 parameters (Layer-2 ID, application code) when `prose_enabled` |
 

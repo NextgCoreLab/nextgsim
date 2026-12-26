@@ -176,7 +176,9 @@ async fn a_hundred_losses_leave_nothing_behind() {
         asked
     });
 
-    let _silent = ues_on_the_cell(gnb).await;
+    let _silent = timeout(STOPPED, ues_on_the_cell(gnb))
+        .await
+        .expect("the cell answers every UE");
     // From here on no UE sends anything.
     let with_context = (0..UES).filter(|id| id % 4 != 3).count();
     for n in 0..with_context {
