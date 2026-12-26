@@ -112,7 +112,7 @@ fn build_unavailable_guami_list(items: &[UnavailableGuamiItem]) -> UnavailableGU
     UnavailableGUAMIList(list)
 }
 
-fn build_guami(guami: &GuamiValue) -> GUAMI {
+pub(crate) fn build_guami(guami: &GuamiValue) -> GUAMI {
     // Build AMF Region ID (8 bits)
     let mut amf_region_id_bv: BitVec<u8, Msb0> = BitVec::with_capacity(8);
     for i in (0..8).rev() {

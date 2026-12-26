@@ -693,6 +693,15 @@ async fn an_snpn_cell_gives_the_amf_its_nid() {
         let mut gnb = Gnb::new(&[(1, 0)]);
         gnb.ue(1, 1, Some(7)).await;
         gnb.add_session(1, 5);
+        let ctx = gnb.task.find_ue_context_mut(1).expect("UE");
+        ctx.ue_security_capabilities = Some(
+            nextgsim_ngap::procedures::initial_context_setup::UeSecurityCapabilitiesValue {
+                nr_encryption_algorithms: 0xC000,
+                nr_integrity_algorithms: 0xC000,
+                eutra_encryption_algorithms: None,
+                eutra_integrity_algorithms: None,
+            },
+        );
         let nas = || OctetString::from_slice(&[0x7e, 0, 0x41]);
         let task = &mut gnb.task;
         std::sync::Arc::make_mut(&mut task.task_base.config).snpn_config =

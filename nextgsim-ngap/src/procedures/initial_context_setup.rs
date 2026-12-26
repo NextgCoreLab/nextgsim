@@ -339,7 +339,7 @@ pub(crate) fn parse_ue_aggregate_max_bit_rate(
     }
 }
 
-fn parse_guami(guami: &GUAMI) -> GuamiValue {
+pub(crate) fn parse_guami(guami: &GUAMI) -> GuamiValue {
     let plmn_identity: [u8; 3] = guami
         .plmn_identity
         .0
