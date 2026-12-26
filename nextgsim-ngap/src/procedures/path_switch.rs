@@ -189,26 +189,14 @@ fn tunnel_from_asn(info: &UPTransportLayerInformation) -> Result<GtpTunnelInfo, 
 /// UE security capabilities advertised in the PathSwitchRequest
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UeSecurityCapabilityBits {
-    /// NR encryption algorithms bitmap (bit 0 = NEA1, bit 1 = NEA2, bit 2 = NEA3)
+    /// NR encryption algorithms bitmap, first bit NEA1 (0x8000)
     pub nr_encryption: u16,
-    /// NR integrity algorithms bitmap (bit 0 = NIA1, bit 1 = NIA2, bit 2 = NIA3)
+    /// NR integrity algorithms bitmap, first bit NIA1 (0x8000)
     pub nr_integrity: u16,
     /// E-UTRA encryption algorithms bitmap
     pub eutra_encryption: u16,
     /// E-UTRA integrity algorithms bitmap
     pub eutra_integrity: u16,
-}
-
-impl Default for UeSecurityCapabilityBits {
-    fn default() -> Self {
-        // NEA1/NEA2 and NIA1/NIA2 supported (bits are MSB-first per TS 38.413)
-        Self {
-            nr_encryption: 0xC000,
-            nr_integrity: 0xC000,
-            eutra_encryption: 0,
-            eutra_integrity: 0,
-        }
-    }
 }
 
 fn bits16(value: u16) -> BitVec<u8, Msb0> {
@@ -832,7 +820,12 @@ mod tests {
                 time_stamp: None,
                 nid: None,
             },
-            ue_security_capabilities: UeSecurityCapabilityBits::default(),
+            ue_security_capabilities: UeSecurityCapabilityBits {
+                nr_encryption: 0x2000,
+                nr_integrity: 0xC000,
+                eutra_encryption: 0x8000,
+                eutra_integrity: 0x4000,
+            },
             sessions: vec![sample_session()],
         }
     }
