@@ -1745,10 +1745,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        ue_mgr
-            .try_find_ue_mut(1)
-            .unwrap()
-            .drb_mirror
+        let ctx = ue_mgr.try_find_ue_mut(1).unwrap();
+        // In place of the DRB the helper gives the UE
+        ctx.drb_mirror = Default::default();
+        ctx.drb_mirror
             .apply_reconfiguration(&setup, |_| DrbRlcMode::Acknowledged);
         let i_rnti = suspend(&mut conn_mgr, &mut ue_mgr, 1, resuming_cell);
         let sec = test_as_security();

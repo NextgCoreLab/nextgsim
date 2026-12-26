@@ -12161,12 +12161,16 @@ mod tests {
         };
         task.handle_uplink_rrc(1, RrcChannel::UlDcch, OctetString::from_slice(&complete))
             .await;
-        assert_eq!(paged_and_sent(&mut rls_rx), ["DlDcch to 1"; 3]);
+        assert_eq!(
+            paged_and_sent(&mut rls_rx),
+            ["DlDcchSrb2 to 1", "DlDcch to 1", "DlDcchSrb2 to 1"],
+            "NAS is on SRB2, which came back with the DRB (#937)"
+        );
         assert!(reported(&mut ngap_rx).is_empty());
         assert_eq!(task.ran_paging.len(), 0);
 
         task.handle_ue_signalling(downlink_nas(1, 3)).await;
-        assert_eq!(paged_and_sent(&mut rls_rx), ["DlDcch to 1"]);
+        assert_eq!(paged_and_sent(&mut rls_rx), ["DlDcchSrb2 to 1"]);
     }
 
     /// #929, TS 23.501 §5.3.3.2.5: a UE that does not answer the RAN paging is released, and
