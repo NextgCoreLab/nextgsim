@@ -310,6 +310,19 @@ impl RlsTask {
         }
     }
 
+    /// A task on a free port of the loopback address, and that address. The socket is
+    /// bound already, so that no other test can take the port.
+    #[cfg(test)]
+    pub(crate) async fn on_free_port(task_base: GnbTaskBase) -> (Self, SocketAddr) {
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut task = Self::with_bind_address(task_base, any);
+        task.init_socket().await.expect("a free port");
+        let socket = task.socket.as_ref().expect("bound");
+        task.bind_address = socket.local_addr().expect("its address");
+        let address = task.bind_address;
+        (task, address)
+    }
+
     /// Creates a new RLS task with custom bind address
     pub fn with_bind_address(task_base: GnbTaskBase, bind_address: SocketAddr) -> Self {
         let sti = task_base.config.nci;
@@ -813,6 +826,11 @@ impl RlsTask {
 
     /// Initializes the UDP socket
     async fn init_socket(&mut self) -> Result<(), std::io::Error> {
+        // A test may have bound it.
+        #[cfg(test)]
+        if self.socket.is_some() {
+            return Ok(());
+        }
         let socket = UdpSocket::bind(self.bind_address).await?;
         info!("RLS task bound to {}", self.bind_address);
         self.socket = Some(Arc::new(socket));
@@ -2955,11 +2973,7 @@ mod tests {
             rls_rx: mpsc::Receiver<TaskMessage<RlsMessage>>,
             rrc_rx: &mut mpsc::Receiver<TaskMessage<RrcMessage>>,
         ) -> (Self, i32) {
-            let gnb = {
-                let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-                probe.local_addr().unwrap()
-            };
-            let mut task = RlsTask::with_bind_address(task_base.clone(), gnb);
+            let (mut task, gnb) = RlsTask::on_free_port(task_base.clone()).await;
             tokio::spawn(async move { task.run(rls_rx).await });
             let socket = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
             let mut ue = Self {
@@ -3428,14 +3442,10 @@ mod tests {
     #[tokio::test]
     async fn a_heartbeat_records_the_ue_distance() {
         let ue = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
-        let gnb_addr = {
-            let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-            probe.local_addr().unwrap()
-        };
         let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), 32);
         let distances = task_base.ue_distances.clone();
-        let mut task = RlsTask::with_bind_address(task_base, gnb_addr);
+        let (mut task, gnb_addr) = RlsTask::on_free_port(task_base).await;
         tokio::spawn(async move { task.run(rls_rx).await });
 
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
@@ -3686,14 +3696,9 @@ mod tests {
     #[tokio::test]
     async fn a_late_segment_cannot_complete_an_sdu_t_reassembly_abandoned() {
         let ue = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
-        let gnb_addr = {
-            let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-            probe.local_addr().unwrap()
-        };
-
         let (task_base, _app_rx, _ngap_rx, _rrc_rx, mut gtp_rx, rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), 32);
-        let mut task = RlsTask::with_bind_address(task_base, gnb_addr);
+        let (mut task, gnb_addr) = RlsTask::on_free_port(task_base).await;
         tokio::spawn(async move { task.run(rls_rx).await });
 
         // A heartbeat makes the cell tracker discover this "UE".
@@ -4086,14 +4091,9 @@ mod tests {
     #[tokio::test]
     async fn a_poll_is_answered_without_waiting_for_the_timer_tick() {
         let ue = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
-        let gnb_addr = {
-            let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-            probe.local_addr().unwrap()
-        };
-
         let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
             GnbTaskBase::new(am_config(), 32);
-        let mut task = RlsTask::with_bind_address(task_base, gnb_addr);
+        let (mut task, gnb_addr) = RlsTask::on_free_port(task_base).await;
         tokio::spawn(async move { task.run(rls_rx).await });
 
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
@@ -4195,14 +4195,9 @@ mod tests {
     #[tokio::test]
     async fn an_am_bearer_recovers_a_dropped_pdu_through_the_task() {
         let ue = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
-        let gnb_addr = {
-            let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-            probe.local_addr().unwrap()
-        };
-
         let (task_base, _app_rx, _ngap_rx, _rrc_rx, mut gtp_rx, rls_rx, _sctp_rx) =
             GnbTaskBase::new(am_config(), 32);
-        let mut task = RlsTask::with_bind_address(task_base, gnb_addr);
+        let (mut task, gnb_addr) = RlsTask::on_free_port(task_base).await;
         tokio::spawn(async move { task.run(rls_rx).await });
 
         // Discovery, so the gNB knows where to send the STATUS report back.
@@ -4368,14 +4363,9 @@ mod tests {
     #[tokio::test]
     async fn a_trailing_reordering_gap_is_released_by_the_periodic_tick() {
         let ue = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
-        let gnb_addr = {
-            let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-            probe.local_addr().unwrap()
-        };
-
         let (task_base, _app_rx, _ngap_rx, _rrc_rx, mut gtp_rx, rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), 32);
-        let mut task = RlsTask::with_bind_address(task_base, gnb_addr);
+        let (mut task, gnb_addr) = RlsTask::on_free_port(task_base).await;
         tokio::spawn(async move { task.run(rls_rx).await });
 
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
@@ -4436,14 +4426,9 @@ mod tests {
     #[tokio::test]
     async fn an_sn_gap_report_releases_the_sdu_behind_a_ue_discard_at_once_614() {
         let ue = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
-        let gnb_addr = {
-            let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-            probe.local_addr().unwrap()
-        };
-
         let (task_base, _app_rx, _ngap_rx, _rrc_rx, mut gtp_rx, rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), 32);
-        let mut task = RlsTask::with_bind_address(task_base, gnb_addr);
+        let (mut task, gnb_addr) = RlsTask::on_free_port(task_base).await;
         tokio::spawn(async move { task.run(rls_rx).await });
 
         let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(nextgsim_rls::RlsHeartbeat {
