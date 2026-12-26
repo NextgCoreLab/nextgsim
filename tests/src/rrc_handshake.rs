@@ -359,6 +359,51 @@ struct Nea2Pair {
     gnb_rls_rx: mpsc::Receiver<GnbTaskMessage<GnbRlsMessage>>,
 }
 
+/// The gNB gives the UE the DRB of PDU session 5, and with it SRB2 (#937): without them
+/// the UE does not re-establish (TS 38.331 §5.3.7.1).
+async fn first_drb(
+    ue: &mut UeRrcTask,
+    gnb: &mut GnbRrcTask,
+    ue_rls_rx: &mut mpsc::Receiver<UeTaskMessage<UeRlsMessage>>,
+    gnb_rls_rx: &mut mpsc::Receiver<GnbTaskMessage<GnbRlsMessage>>,
+) {
+    use nextgsim_rrc::procedures::rrc_reconfiguration::{
+        build_drb_reconfiguration_params, encode_rrc_reconfiguration, DrbIntegrityProtection,
+        DrbRlcMode,
+    };
+    let params = build_drb_reconfiguration_params(
+        0,
+        5,
+        1,
+        4,
+        &[9],
+        true,
+        DrbIntegrityProtection::Disabled,
+        DrbRlcMode::Unacknowledged,
+        None,
+    )
+    .expect("build");
+    let setup = encode_rrc_reconfiguration(&params).expect("encode");
+    gnb.handle_rrc_reconfiguration(UE_ID, OctetString::from_slice(&setup))
+        .await;
+    reconfigure(ue, gnb, ue_rls_rx, gnb_rls_rx).await;
+}
+
+/// Carries the gNB's next RRCReconfiguration to the UE and the Complete back.
+async fn reconfigure(
+    ue: &mut UeRrcTask,
+    gnb: &mut GnbRrcTask,
+    ue_rls_rx: &mut mpsc::Receiver<UeTaskMessage<UeRlsMessage>>,
+    gnb_rls_rx: &mut mpsc::Receiver<GnbTaskMessage<GnbRlsMessage>>,
+) {
+    let (_, ch, pdu) = next_gnb_downlink_rrc(gnb_rls_rx);
+    assert_eq!(ch, RrcChannel::DlDcch);
+    ue.handle_downlink_rrc(CELL_ID, ch, pdu).await;
+    let (ch, complete) = next_ue_uplink_rrc(ue_rls_rx);
+    assert_eq!(ch, RrcChannel::UlDcch);
+    gnb.handle_uplink_rrc(UE_ID, ch, complete).await;
+}
+
 /// AS security with NEA2/NIA2 through the real handlers of both ends, then an RLF
 /// and a re-establishment, up to the UE receiving the gNB's RRCReestablishment.
 /// The gNB's AS context holds NCC `gnb_ncc`.
@@ -376,6 +421,14 @@ async fn nea2_up_to_the_reestablishment(gnb_ncc: u8) -> Nea2Pair {
         gnb_ngap_rx,
         mut gnb_rls_rx,
     } = Box::pin(nea2_secured(gnb_ncc, None)).await;
+
+    Box::pin(first_drb(
+        &mut ue,
+        &mut gnb,
+        &mut ue_rls_rx,
+        &mut gnb_rls_rx,
+    ))
+    .await;
 
     // Radio link failure, then re-establishment on the same cell.
     ue.handle_radio_link_failure(RlfCause::RadioLinkQualityLost)
@@ -612,13 +665,23 @@ async fn nea2_security_and_re_establishment_agree_end_to_end() {
         "the UE's K_RRCint after re-establishment is the one from KgNB*"
     );
 
+    // The gNB resumes SRB2 and the DRB first (TS 38.331 §5.3.7.1, #937)
+    Box::pin(reconfigure(
+        &mut ue,
+        &mut gnb,
+        &mut ue_rls_rx,
+        &mut gnb_rls_rx,
+    ))
+    .await;
+
     // After re-establishment both directions run on the re-derived keys: a
-    // downlink NAS PDU at DL COUNT 1 reaches the UE NAS, and an uplink one at UL
-    // COUNT 1 reaches the NGAP task.
+    // downlink NAS PDU reaches the UE NAS, and an uplink one reaches the NGAP
+    // task, both on SRB2.
     while ue_nas_rx.try_recv().is_ok() {}
     gnb.handle_nas_delivery(UE_ID, OctetString::from_slice(&accept))
         .await;
     let (_, ch, dl) = next_gnb_downlink_rrc(&mut gnb_rls_rx);
+    assert_eq!(ch, RrcChannel::DlDcchSrb2);
     ue.handle_downlink_rrc(CELL_ID, ch, dl).await;
     assert!(
         ue_received_nas_delivery(&mut ue_nas_rx),
@@ -629,6 +692,7 @@ async fn nea2_security_and_re_establishment_agree_end_to_end() {
     ue.handle_uplink_nas_delivery(2, OctetString::from_slice(&uplink))
         .await;
     let (ch, ul) = next_ue_uplink_rrc(&mut ue_rls_rx);
+    assert_eq!(ch, RrcChannel::UlDcchSrb2);
     gnb.handle_uplink_rrc(UE_ID, ch, ul).await;
     let mut delivered = None;
     while let Ok(msg) = gnb_ngap_rx.try_recv() {
@@ -757,6 +821,13 @@ async fn a_re_establishment_with_a_new_ncc_completes_on_the_vertical_key() {
         mut gnb_rls_rx,
         ..
     } = Box::pin(nea2_secured(0, None)).await;
+    Box::pin(first_drb(
+        &mut ue,
+        &mut gnb,
+        &mut ue_rls_rx,
+        &mut gnb_rls_rx,
+    ))
+    .await;
     // The gNB now holds {NH(1), NCC 1} unused, as after a path switch (#897)
     gnb.store_next_hop(UE_ID, NextHop { nh: nh1, ncc: 1 });
     ue.handle_radio_link_failure(RlfCause::RadioLinkQualityLost)
@@ -1000,6 +1071,13 @@ async fn a_re_establishment_commits_the_nh_chain_for_the_next_handover() {
         mut gnb_rls_rx,
         ..
     } = Box::pin(nea2_secured(3, None)).await;
+    Box::pin(first_drb(
+        &mut ue,
+        &mut gnb,
+        &mut ue_rls_rx,
+        &mut gnb_rls_rx,
+    ))
+    .await;
     gnb.handle_as_security_for_reestablishment(
         UE_ID,
         ReestablishmentSecurity {

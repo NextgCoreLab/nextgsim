@@ -702,6 +702,11 @@ impl RrcConnectionManager {
             debug!("UE[{ue_id}] not connected, cannot suspend to RRC_INACTIVE");
             return None;
         }
+        // TS 38.331 §5.3.8.1 (#937): a UE without them has nothing to resume.
+        if ctx.srb2.is_none() || ctx.drb_mirror.is_empty() {
+            warn!("Refusing to suspend UE[{ue_id}]: it does not have SRB2 and a DRB");
+            return None;
+        }
         // No AS security context means no `K_RRCint`, and therefore no way to verify
         // the `resumeMAC-I` the UE will present. Suspending anyway is precisely the
         // unauthenticated-resume exposure issue #38 reports, so this refuses and the
@@ -879,7 +884,8 @@ impl RrcConnectionManager {
         // connection is keyed on, and dropping it here would leave a CONNECTED UE
         // whose SRB1 could not be protected.
         ctx.reestablishment_security = Some(stored.security);
-        // And the DRBs the resume restated are the UE's again (#671).
+        // And the DRBs the resume restated are the UE's again (#671), with SRB2 (#937).
+        ctx.srb2 = (!stored.drb_mirror.is_empty()).then(Default::default);
         ctx.drb_mirror = stored.drb_mirror;
         // §5.3.13.3/§5.3.13.4: SRB1 comes back re-established -- COUNTs at 0 --
         // and protected (ciphered and integrity protected, RRCResume included) when
@@ -1367,6 +1373,7 @@ mod tests {
         ctx.on_setup_sent();
         ctx.on_setup_complete();
         ctx.reestablishment_security = Some(test_as_security());
+        ctx.give_srb2_and_a_drb();
         assert!(
             ue_mgr
                 .try_find_ue(ue_id)
@@ -1474,6 +1481,28 @@ mod tests {
         );
     }
 
+    /// #937, TS 38.331 §5.3.8.1: only a UE with SRB2 and a DRB is suspended.
+    #[test]
+    fn a_ue_without_srb2_and_a_drb_is_refused_suspension_937() {
+        for (srb2, drb) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut conn_mgr = RrcConnectionManager::new();
+            let mut ue_mgr = RrcUeContextManager::new();
+            connected_keyed_ue(&mut conn_mgr, &mut ue_mgr, 1);
+            let ctx = ue_mgr.try_find_ue_mut(1).expect("ctx");
+            if !srb2 {
+                ctx.srb2 = None;
+            }
+            if !drb {
+                ctx.drb_mirror = Default::default();
+            }
+            let params = SuspendParams::default();
+            let suspended = conn_mgr.initiate_rrc_suspend(&mut ue_mgr, 1, 0x10, params);
+            assert_eq!(suspended.is_some(), srb2 && drb, "SRB2 {srb2} DRB {drb}");
+            assert_eq!(ue_mgr.suspended_count(), usize::from(srb2 && drb));
+            assert_eq!(ue_mgr.try_find_ue(1).is_none(), srb2 && drb, "it stays");
+        }
+    }
+
     /// A UE with no AS security context is **not** suspended: without `K_RRCint` the
     /// gNB could never verify a `resumeMAC-I`, which is the unauthenticated-resume
     /// exposure this issue reports.
@@ -1486,6 +1515,7 @@ mod tests {
         ctx.on_setup_request();
         ctx.on_setup_sent();
         ctx.on_setup_complete();
+        ctx.give_srb2_and_a_drb();
         // No `reestablishment_security`.
         assert!(
             conn_mgr
@@ -1723,10 +1753,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        ue_mgr
-            .try_find_ue_mut(1)
-            .unwrap()
-            .drb_mirror
+        let ctx = ue_mgr.try_find_ue_mut(1).unwrap();
+        // In place of the DRB the helper gives the UE
+        ctx.drb_mirror = Default::default();
+        ctx.drb_mirror
             .apply_reconfiguration(&setup, |_| DrbRlcMode::Acknowledged);
         let i_rnti = suspend(&mut conn_mgr, &mut ue_mgr, 1, resuming_cell);
         let sec = test_as_security();

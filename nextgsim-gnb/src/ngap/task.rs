@@ -1815,6 +1815,7 @@ impl NgapTask {
                 // Store the AMF-provided UE Security Capabilities as the baseline; UE
                 // Context Modification may later replace them.
                 ctx.ue_security_capabilities = Some(ics_req.ue_security_capabilities.clone());
+                ctx.guami = Some(AmfIdentity::from(&ics_req.guami));
                 // Transition UE state
                 ctx.on_initial_context_setup();
                 #[cfg(feature = "nextgsim-nkef")]
@@ -2072,6 +2073,19 @@ impl NgapTask {
             if let Some(caps) = ucm_req.ue_security_capabilities.clone() {
                 ctx.ue_security_capabilities = Some(caps);
             }
+            // §8.3.4.2: for the signalling from now on, the answer included (#886)
+            if let Some(id) = ucm_req.new_amf_ue_ngap_id {
+                info!("UE[{ue_id}]: the AMF changed its AMF UE NGAP ID to {id}");
+                ctx.amf_ue_ngap_id = Some(id as i64);
+            }
+            if let Some(guami) = &ucm_req.new_guami {
+                ctx.guami = Some(AmfIdentity::from(guami));
+            }
+        }
+
+        if let Some(id) = ucm_req.new_amf_ue_ngap_id {
+            self.send_gtp_ue_context_update(ue_id, Some(id as i64))
+                .await;
         }
 
         self.use_ue_ambr(ue_id, ucm_req.ue_aggregate_max_bit_rate.clone())
@@ -2134,8 +2148,13 @@ impl NgapTask {
         request: &UeContextModificationRequestData,
         outcome: Result<Option<u32>, UeContextModificationFailureCause>,
     ) {
-        let ids = (request.amf_ue_ngap_id, request.ran_ue_ngap_id);
         let refused = outcome.is_err();
+        // A request that is refused at once has changed nothing (§8.3.4.3 allows both)
+        let amf_ue_ngap_id = match request.new_amf_ue_ngap_id {
+            Some(new) if !refused => new,
+            _ => request.amf_ue_ngap_id,
+        };
+        let ids = (amf_ue_ngap_id, request.ran_ue_ngap_id);
         let (waits_for, cause) = match outcome {
             Ok(change) => (
                 change,
@@ -7650,7 +7669,7 @@ impl NgapTask {
     async fn send_path_switch_request(&mut self, ue_id: i32, source_amf_ue_ngap_id: u64) {
         let gnb_ip = self.task_base.config.n3_address();
 
-        let (amf_ctx_id, ran_ue_ngap_id, stream, sessions) = {
+        let (amf_ctx_id, ran_ue_ngap_id, stream, sessions, ue_security_capabilities) = {
             let ctx = match self.ue_contexts.get(&ue_id) {
                 Some(c) => c,
                 None => {
@@ -7676,7 +7695,27 @@ impl NgapTask {
                     },
                 })
                 .collect();
-            (ctx.amf_ctx_id, ctx.ran_ue_ngap_id, ctx.stream_id, sessions)
+            // The AMF compares them with its own (TS 33.501 §6.7.3.1, #898)
+            let Some(caps) = ctx.ue_security_capabilities.as_ref() else {
+                error!(
+                    "Cannot send Path Switch Request for UE[{ue_id}]: its security \
+                     capabilities are not known"
+                );
+                return;
+            };
+            let caps = UeSecurityCapabilityBits {
+                nr_encryption: caps.nr_encryption_algorithms,
+                nr_integrity: caps.nr_integrity_algorithms,
+                eutra_encryption: caps.eutra_encryption_algorithms.unwrap_or(0),
+                eutra_integrity: caps.eutra_integrity_algorithms.unwrap_or(0),
+            };
+            (
+                ctx.amf_ctx_id,
+                ctx.ran_ue_ngap_id,
+                ctx.stream_id,
+                sessions,
+                caps,
+            )
         };
 
         if sessions.is_empty() {
@@ -7691,7 +7730,7 @@ impl NgapTask {
             ran_ue_ngap_id: ran_ue_ngap_id as u32,
             source_amf_ue_ngap_id,
             user_location_info: cell_location(&self.task_base.config),
-            ue_security_capabilities: UeSecurityCapabilityBits::default(),
+            ue_security_capabilities,
             sessions,
         };
 
@@ -10776,6 +10815,8 @@ pub(crate) mod tests {
 
         // Inbound request with a *new* KgNB and updated capabilities.
         let data = UeContextModificationRequestData {
+            new_amf_ue_ngap_id: None,
+            new_guami: None,
             amf_ue_ngap_id: 555,
             ran_ue_ngap_id: ran as u32,
             ue_aggregate_max_bit_rate: None,
@@ -10819,6 +10860,53 @@ pub(crate) mod tests {
         assert_eq!(now.unwrap().kgnb, [0x33; 32]);
     }
 
+    /// #886, TS 38.413 §8.3.4.2: the AMF UE NGAP ID and the GUAMI of a UE CONTEXT
+    /// MODIFICATION REQUEST replace the ones before, for the answer and all after it. A
+    /// request that is refused changes neither.
+    #[tokio::test]
+    async fn a_new_amf_ue_ngap_id_is_used_from_the_answer_on_886() {
+        use nextgsim_ngap::procedures::initial_context_setup::GuamiValue;
+        let (mut task, mut sctp_rx, ran) = seed_task_with_ue().await;
+        let guami = GuamiValue {
+            plmn_identity: [0x99, 0xF9, 0x07],
+            amf_region_id: 2,
+            amf_set_id: 1,
+            amf_pointer: 4,
+        };
+        let request = |security_key| {
+            OctetString::from_slice(&encode_ucm_request(&UeContextModificationRequestData {
+                amf_ue_ngap_id: 555,
+                ran_ue_ngap_id: ran as u32,
+                ue_aggregate_max_bit_rate: None,
+                ue_security_capabilities: None,
+                security_key,
+                ue_radio_capability_id: None,
+                new_amf_ue_ngap_id: Some(777),
+                new_guami: Some(guami.clone()),
+            }))
+        };
+        // A key without security capabilities
+        task.handle_ngap_pdu(1, 2, request(Some([0x22; 32]))).await;
+        assert_eq!(modification_answers(&mut sctp_rx), [false]);
+        let ctx = task.find_ue_context(10).unwrap();
+        assert_eq!((ctx.amf_ue_ngap_id, ctx.guami), (None, None));
+
+        task.handle_ngap_pdu(1, 2, request(None)).await;
+        let sent = drain_sctp(&mut sctp_rx);
+        assert_eq!(response_ids(&sent[0]), (777, ran as u32));
+        let ctx = task.find_ue_context(10).unwrap();
+        assert_eq!(ctx.amf_ue_ngap_id, Some(777));
+        assert_eq!(ctx.guami, Some(AmfIdentity::from(&guami)));
+
+        let nas = OctetString::from_slice(&[0x7e, 0, 0x41]);
+        task.handle_uplink_nas_delivery(10, nas).await;
+        let sent = drain_sctp(&mut sctp_rx);
+        let ids = crate::ngap::unknown_ies::ue_ngap_ids(&sent[0]);
+        assert_eq!(ids, (Some(777), Some(ran as u32)));
+        assert!(task.ue_of_ap_ids(1, 777, ran as u32).is_ok());
+        assert!(task.ue_of_ap_ids(1, 555, ran as u32).is_err());
+    }
+
     /// #994, TS 33.501 §6.9.4.4: a new K_gNB for a UE with AS security goes to RRC, and
     /// no second SecurityModeCommand is sent.
     #[tokio::test]
@@ -10829,6 +10917,8 @@ pub(crate) mod tests {
             .await;
         while rrc_rx.try_recv().is_ok() {}
         let request = encode_ucm_request(&UeContextModificationRequestData {
+            new_amf_ue_ngap_id: None,
+            new_guami: None,
             amf_ue_ngap_id: 4242,
             ran_ue_ngap_id: ran as u32,
             ue_aggregate_max_bit_rate: None,
@@ -10884,6 +10974,8 @@ pub(crate) mod tests {
             .await;
         let request = |security_key| {
             OctetString::from_slice(&encode_ucm_request(&UeContextModificationRequestData {
+                new_amf_ue_ngap_id: None,
+                new_guami: None,
                 amf_ue_ngap_id: 555,
                 ran_ue_ngap_id: ran as u32,
                 ue_aggregate_max_bit_rate: None,
@@ -10966,6 +11058,8 @@ pub(crate) mod tests {
             .unwrap();
 
         let data = UeContextModificationRequestData {
+            new_amf_ue_ngap_id: None,
+            new_guami: None,
             amf_ue_ngap_id: 555,
             ran_ue_ngap_id: ran as u32,
             ue_aggregate_max_bit_rate: Some(
@@ -11016,6 +11110,8 @@ pub(crate) mod tests {
             .is_none());
 
         let data = UeContextModificationRequestData {
+            new_amf_ue_ngap_id: None,
+            new_guami: None,
             amf_ue_ngap_id: 555,
             ran_ue_ngap_id: ran as u32,
             // Co-carried UE-AMBR must NOT be committed when the procedure fails.
@@ -11066,6 +11162,8 @@ pub(crate) mod tests {
         let (mut task, mut sctp_rx, ran) = seed_task_with_ue().await;
 
         let data = UeContextModificationRequestData {
+            new_amf_ue_ngap_id: None,
+            new_guami: None,
             amf_ue_ngap_id: 555,
             ran_ue_ngap_id: ran as u32,
             ue_aggregate_max_bit_rate: None,
@@ -19529,6 +19627,8 @@ pub(crate) mod tests {
         drain_sctp(&mut sctp_rx);
 
         let mut data = UeContextModificationRequestData {
+            new_amf_ue_ngap_id: None,
+            new_guami: None,
             amf_ue_ngap_id: 7777,
             ran_ue_ngap_id: ran,
             ue_aggregate_max_bit_rate: None,

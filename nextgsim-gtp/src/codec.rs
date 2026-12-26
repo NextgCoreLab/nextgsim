@@ -55,6 +55,10 @@ pub const IE_TEID_DATA_I: u8 = 16;
 /// GTP-U Peer Address IE type — TLV, 4 or 16 octets (TS 29.281 §8.4)
 pub const IE_GTPU_PEER_ADDRESS: u8 = 133;
 
+/// Extension Header Type List IE type (TS 29.281 §8.5). Its length is one octet, the
+/// number of types in it, unlike that of the other TLV IEs.
+pub const IE_EXT_HEADER_TYPE_LIST: u8 = 141;
+
 /// Walk the (type, value) IEs in a GTP-U signalling message payload.
 ///
 /// GTP-U inherits GTP v1's two IE encodings (TS 29.060 §11.1, referenced by
@@ -167,6 +171,24 @@ pub enum ExtHeaderType {
 }
 
 impl ExtHeaderType {
+    /// The types that [`GtpHeader::decode`] reads
+    pub const SUPPORTED: [Self; 7] = [
+        Self::UdpPort,
+        Self::LongPdcpPduNumber,
+        Self::NrRanContainer,
+        Self::PduSessionContainer,
+        Self::PdcpPduNumber,
+        Self::TsnMarker,
+        Self::InNetworkCompute,
+    ];
+
+    /// Whether a receiver that does not know the type `value` has to discard the message
+    /// (TS 29.281 §5.2.1): bit 8 is 1. Without it the header is skipped.
+    #[must_use]
+    pub const fn comprehension_required(value: u8) -> bool {
+        value & 0x80 != 0
+    }
+
     /// Convert from u8 to `ExtHeaderType`
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -817,6 +839,15 @@ pub enum GtpError {
     /// Invalid extension header type
     #[error("invalid extension header type: {0:#x}")]
     InvalidExtHeaderType(u8),
+    /// An extension header of unknown type that the receiver has to understand
+    /// (TS 29.281 §5.2.1)
+    #[error("unknown extension header {ext_type:#x} in {message_type:?}, comprehension required")]
+    UnknownExtHeader {
+        /// The type
+        ext_type: u8,
+        /// The message it came in
+        message_type: GtpMessageType,
+    },
     /// Invalid extension header length
     #[error("invalid extension header length: {0}")]
     InvalidExtHeaderLength(u8),
@@ -935,6 +966,25 @@ impl GtpHeader {
             }
         }
         Self::new(GtpMessageType::ErrorIndication, 0, payload.freeze()).with_sequence_number(0)
+    }
+
+    /// Create a Supported Extension Headers Notification (TS 29.281 §7.2.3), the answer to
+    /// a G-PDU or a request with [`GtpError::UnknownExtHeader`]. The header TEID is all
+    /// zeros and the S flag is set, as in an Error Indication (§5.1).
+    pub fn supported_extension_headers_notification() -> Self {
+        let types = ExtHeaderType::SUPPORTED;
+        let mut payload = BytesMut::with_capacity(2 + types.len());
+        payload.put_u8(IE_EXT_HEADER_TYPE_LIST);
+        payload.put_u8(types.len() as u8);
+        for ext_type in types {
+            payload.put_u8(ext_type as u8);
+        }
+        Self::new(
+            GtpMessageType::SupportedExtHeadersNotification,
+            0,
+            payload.freeze(),
+        )
+        .with_sequence_number(0)
     }
 
     /// Append a Recovery IE carrying `restart_counter` (TS 29.281 §8.2).
@@ -1256,13 +1306,28 @@ impl GtpHeader {
                 n_pdu_number = Some(n_pdu);
             }
 
+            // TS 29.281 §5.1: without the E flag the octet "shall not be interpreted"
+            if !has_ext {
+                next_ext_type = ExtHeaderType::NoMore as u8;
+            }
+
             // Parse extension header chain
+            let mut chain_len = 0;
             while next_ext_type != ExtHeaderType::NoMore as u8 {
-                if extension_headers.len() >= Self::MAX_EXT_HEADER_CHAIN {
-                    return Err(GtpError::ExtHeaderChainTooLong(extension_headers.len()));
+                if chain_len >= Self::MAX_EXT_HEADER_CHAIN {
+                    return Err(GtpError::ExtHeaderChainTooLong(chain_len));
+                }
+                chain_len += 1;
+                if ExtHeaderType::from_u8(next_ext_type).is_none()
+                    && ExtHeaderType::comprehension_required(next_ext_type)
+                {
+                    return Err(GtpError::UnknownExtHeader {
+                        ext_type: next_ext_type,
+                        message_type,
+                    });
                 }
                 let (ext, bytes_consumed, next_type) = GtpExtHeader::decode(next_ext_type, buf)?;
-                extension_headers.push(ext);
+                extension_headers.extend(ext);
                 buf.advance(bytes_consumed);
                 next_ext_type = next_type;
             }
@@ -1428,8 +1493,9 @@ impl GtpExtHeader {
     /// the optional fields area.
     ///
     /// Returns (header, `bytes_consumed`, `next_ext_type`) where `next_ext_type`
-    /// is the type of the next header in the chain (0x00 = end of chain).
-    fn decode(ext_type: u8, data: &[u8]) -> Result<(Self, usize, u8), GtpError> {
+    /// is the type of the next header in the chain (0x00 = end of chain). The header is
+    /// `None` when its type is unknown: only its length is read then.
+    fn decode(ext_type: u8, data: &[u8]) -> Result<(Option<Self>, usize, u8), GtpError> {
         if data.is_empty() {
             return Err(GtpError::BufferTooShort {
                 needed: 1,
@@ -1512,10 +1578,10 @@ impl GtpExtHeader {
                 let marker = InNetworkComputeMarker::decode(content)?;
                 Self::InNetworkCompute { marker }
             }
-            _ => return Err(GtpError::InvalidExtHeaderType(ext_type)),
+            _ => return Ok((None, total_len, next_ext_type)),
         };
 
-        Ok((ext, total_len, next_ext_type))
+        Ok((Some(ext), total_len, next_ext_type))
     }
 }
 
@@ -2621,6 +2687,100 @@ mod tests {
         let gpdu = GtpHeader::g_pdu(0x1000, payload);
         assert_eq!(gpdu.error_indication_teid(), None);
         assert_eq!(gpdu.error_indication_peer(), None);
+    }
+
+    /// A G-PDU with the extension headers `chain`, each of the content `content`, and the
+    /// payload "data".
+    fn g_pdu_with(chain: &[(u8, [u8; 2])]) -> Vec<u8> {
+        let mut rest = vec![0, 0, 0];
+        for (ext_type, content) in chain {
+            rest.extend([*ext_type, 1, content[0], content[1]]);
+        }
+        rest.push(0);
+        rest.extend(b"data");
+        let mut packet = vec![0x34, 255, 0, rest.len() as u8, 0, 0, 0x10, 0];
+        packet.extend(rest);
+        packet
+    }
+
+    /// #892, TS 29.281 §5.2.1: bits 7 and 8 of an unknown type say whether the header is
+    /// skipped or the message is discarded.
+    #[test]
+    fn an_unknown_extension_header_is_skipped_or_refused_by_its_type_892() {
+        let container = (0x85, [0x00, 0x09]);
+        for (ext_type, skipped) in [(0x04, true), (0x60, true), (0x83, false), (0xC5, false)] {
+            for chain in [
+                vec![(ext_type, [0xFF, 0xFF])],
+                vec![(ext_type, [0xFF, 0xFF]), container],
+                vec![container, (ext_type, [0xFF, 0xFF])],
+            ] {
+                let decoded = GtpHeader::decode(&g_pdu_with(&chain));
+                if !skipped {
+                    let Err(GtpError::UnknownExtHeader {
+                        ext_type: refused,
+                        message_type: GtpMessageType::GPdu,
+                    }) = decoded
+                    else {
+                        panic!("{ext_type:#x}: {decoded:?}");
+                    };
+                    assert_eq!(refused, ext_type);
+                    continue;
+                }
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded.payload.as_ref(), b"data");
+                assert_eq!(decoded.extension_header_count(), chain.len() - 1);
+                let qfi = decoded.pdu_session_info().map(|info| info.qfi);
+                assert_eq!(qfi, (chain.len() > 1).then_some(9), "{ext_type:#x}");
+            }
+        }
+        for ext_type in ExtHeaderType::SUPPORTED {
+            assert_eq!(ExtHeaderType::from_u8(ext_type as u8), Some(ext_type));
+        }
+    }
+
+    /// #892: the headers that are skipped count for the longest chain, and their length
+    /// is checked.
+    #[test]
+    fn skipped_extension_headers_have_the_limits_of_the_others_892() {
+        let chain = |n| vec![(0x04, [0, 0]); n];
+        let longest = GtpHeader::MAX_EXT_HEADER_CHAIN;
+        assert!(GtpHeader::decode(&g_pdu_with(&chain(longest))).is_ok());
+        assert!(matches!(
+            GtpHeader::decode(&g_pdu_with(&chain(longest + 1))),
+            Err(GtpError::ExtHeaderChainTooLong(_))
+        ));
+        for length in [0, 3] {
+            let mut packet = g_pdu_with(&chain(1));
+            packet[12] = length;
+            assert!(GtpHeader::decode(&packet).is_err(), "length {length}");
+        }
+    }
+
+    /// #893, TS 29.281 §5.1: without the E flag the Next Extension Header Type octet
+    /// "shall not be interpreted".
+    #[test]
+    fn the_next_type_is_not_read_without_the_e_flag_893() {
+        let mut packet = vec![0x32, 255, 0, 8, 0, 0, 0x10, 0, 0, 7, 0, 0x85];
+        packet.extend(b"data");
+        let decoded = GtpHeader::decode(&packet).unwrap();
+        assert_eq!(decoded.sequence_number, Some(7));
+        assert_eq!(decoded.payload.as_ref(), b"data");
+        assert_eq!(decoded.extension_header_count(), 0);
+        packet[0] |= 0x04;
+        assert!(GtpHeader::decode(&packet).is_err(), "with the E flag it is");
+    }
+
+    /// #892, TS 29.281 §7.2.3, §8.5
+    #[test]
+    fn the_supported_headers_are_a_type_list_892() {
+        let encoded = GtpHeader::supported_extension_headers_notification().encode();
+        assert_eq!(
+            encoded.as_ref(),
+            [
+                0x32, 31, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 141, 7, 0x40, 0x82, 0x84, 0x85, 0xC0,
+                0xE1, 0xE2
+            ]
+        );
     }
 
     #[test]

@@ -205,6 +205,9 @@ pub struct NgapUeContext {
     /// UE Security Capabilities, as last provided by the AMF (at Initial Context
     /// Setup and updated by UE Context Modification, TS 38.413 §8.3.4).
     pub ue_security_capabilities: Option<UeSecurityCapabilitiesValue>,
+    /// The GUAMI of the UE's AMF, as last provided by the AMF (at Initial Context Setup
+    /// and replaced by UE Context Modification, TS 38.413 §8.3.4.2).
+    pub guami: Option<super::amf_context::AmfIdentity>,
     /// Per-UE RRC transaction-identifier allocator (TS 38.331 §6.3.2, Wave-6
     /// C4-final) for the DL-DCCH procedures the NGAP task drives:
     /// SecurityModeCommand and RRCReconfiguration. Independent per UE — never a
@@ -251,6 +254,7 @@ impl NgapUeContext {
             as_security: None,
             ue_ambr: None,
             ue_security_capabilities: None,
+            guami: None,
             transactions: RrcTransactionAllocator::new(),
             ue_radio_capability: None,
             ue_radio_capability_id: None,
