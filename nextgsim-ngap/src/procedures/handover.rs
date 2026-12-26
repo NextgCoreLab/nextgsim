@@ -699,6 +699,11 @@ pub struct HandoverRequestData {
     /// Mobility Restriction List (optional, TS 38.413 §9.3.1.85)
     pub mobility_restrictions:
         Option<crate::procedures::mobility_restriction::MobilityRestrictions>,
+    /// New Security Context Indicator (optional, id 41): the NH comes from a new K_AMF, not from
+    /// the chain of the UE's present KgNB (TS 33.501 §6.9.2.3.3).
+    pub new_security_context: bool,
+    /// The Intra N1 mode NAS transparent container (NASC, optional), for the UE.
+    pub nasc: Option<Vec<u8>>,
 }
 
 /// Parse a Handover Request from an NGAP PDU
@@ -735,6 +740,8 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
     let mut ue_aggregate_max_bit_rate = None;
     let mut location_reporting = None;
     let mut mobility_restrictions = None;
+    let mut new_security_context = false;
+    let mut nasc = None;
     for ie in &request.protocol_i_es.0 {
         match &ie.value {
             HandoverRequestProtocolIEs_EntryValue::Id_AMF_UE_NGAP_ID(id) => {
@@ -778,6 +785,12 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
             HandoverRequestProtocolIEs_EntryValue::Id_LocationReportingRequestType(ie) => {
                 location_reporting = Some(parse_location_reporting_request(ie));
             }
+            HandoverRequestProtocolIEs_EntryValue::Id_NewSecurityContextInd(ind) => {
+                new_security_context = ind.0 == NewSecurityContextInd::TRUE;
+            }
+            HandoverRequestProtocolIEs_EntryValue::Id_NASC(container) => {
+                nasc = Some(container.0.clone());
+            }
             _ => {}
         }
     }
@@ -798,6 +811,8 @@ pub fn parse_handover_request(pdu: &NGAP_PDU) -> Result<HandoverRequestData, Han
         ue_aggregate_max_bit_rate,
         location_reporting,
         mobility_restrictions,
+        new_security_context,
+        nasc,
     })
 }
 
@@ -998,6 +1013,11 @@ pub struct HandoverRequestParams {
     /// Mobility Restriction List (optional)
     pub mobility_restrictions:
         Option<crate::procedures::mobility_restriction::MobilityRestrictions>,
+    /// New Security Context Indicator (optional, id 41): the NH comes from a new K_AMF, not from
+    /// the chain of the UE's present KgNB (TS 33.501 §6.9.2.3.3).
+    pub new_security_context: bool,
+    /// The Intra N1 mode NAS transparent container (NASC, optional), for the UE.
+    pub nasc: Option<Vec<u8>>,
 }
 
 /// Build a Handover Request (AMF → target gNB, TS 38.413 §8.4.2.1).
@@ -1109,6 +1129,24 @@ pub fn build_handover_request(params: &HandoverRequestParams) -> Result<NGAP_PDU
                 next_hop_nh: SecurityKey(nh_bits),
                 ie_extensions: None,
             }),
+        });
+    }
+
+    if params.new_security_context {
+        protocol_ies.push(HandoverRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_NEW_SECURITY_CONTEXT_IND),
+            criticality: Criticality(Criticality::REJECT),
+            value: HandoverRequestProtocolIEs_EntryValue::Id_NewSecurityContextInd(
+                NewSecurityContextInd(NewSecurityContextInd::TRUE),
+            ),
+        });
+    }
+
+    if let Some(container) = &params.nasc {
+        protocol_ies.push(HandoverRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_NASC),
+            criticality: Criticality(Criticality::REJECT),
+            value: HandoverRequestProtocolIEs_EntryValue::Id_NASC(NAS_PDU(container.clone())),
         });
     }
 
@@ -2439,6 +2477,8 @@ mod tests {
             .expect("encode the inner setup transfer")
         };
         HandoverRequestParams {
+            new_security_context: false,
+            nasc: None,
             mobility_restrictions: None,
             ue_aggregate_max_bit_rate: None,
             amf_ue_ngap_id: 4242,
@@ -2574,6 +2614,21 @@ mod tests {
             data.security_context, None,
             "no context must be None, not a zero NH the target would derive from"
         );
+    }
+
+    /// #1001: the New Security Context Indicator and the NASC, and their absence, over the wire.
+    #[test]
+    fn a_new_security_context_reaches_the_parsed_handover_request_1001() {
+        let mut params = ho_request_params();
+        for (new_security_context, nasc) in [(false, None), (true, None), (true, Some(vec![7; 8]))]
+        {
+            params.new_security_context = new_security_context;
+            params.nasc.clone_from(&nasc);
+            let bytes = encode_ngap_pdu(&build_handover_request(&params).unwrap()).unwrap();
+            let data = decode_handover_request(&bytes).unwrap();
+            assert_eq!(data.new_security_context, new_security_context);
+            assert_eq!(data.nasc, nasc);
+        }
     }
 
     /// A HANDOVER REQUIRED with an **empty** PDU session list is **refused by the
