@@ -1061,8 +1061,8 @@ pub struct MmOrchestrator {
     forbidden_plmns: Vec<[u8; 3]>,
     forbidden_tais_roaming: Vec<[u8; 6]>,
     forbidden_tais_service: Vec<[u8; 6]>,
-    snpn_temporarily_forbidden: bool,
-    snpn_permanently_forbidden: bool,
+    /// What the rejects of the SNPN left
+    snpn: snpn::SnpnAccess,
 
     /// Set when the network signalled the USIM must be considered invalid
     usim_invalid: bool,
@@ -1279,8 +1279,7 @@ impl MmOrchestrator {
             forbidden_plmns: Vec::new(),
             forbidden_tais_roaming: Vec::new(),
             forbidden_tais_service: Vec::new(),
-            snpn_temporarily_forbidden: false,
-            snpn_permanently_forbidden: false,
+            snpn: snpn::SnpnAccess::default(),
             usim_invalid: false,
             usim_invalid_events: 0,
             unprotected_reject_tais: Vec::new(),
@@ -1584,7 +1583,12 @@ impl MmOrchestrator {
     /// one, and the network then runs a fresh authentication -- which is the
     /// pre-existing behaviour, not a regression.
     pub fn restore_stored_state(&mut self, snapshot: UeStateSnapshot) {
-        self.usim_invalid_events = snapshot.usim_invalid_events.min(USIM_INVALID_EVENTS_MAX);
+        // The counters are of one network: a PLMN, or an entry of the "list of
+        // subscriber data" (TS 24.501 §5.3.20.3).
+        if snapshot.counters_nid == self.identity.snpn_nid {
+            self.usim_invalid_events = snapshot.usim_invalid_events.min(USIM_INVALID_EVENTS_MAX);
+            self.snpn.attempts = snapshot.snpn_attempts.min(snpn::SNPN_ATTEMPTS_MAX);
+        }
         self.sqn_ms = snapshot.sqn_ms;
         self.configured_nssai.clone_from(&snapshot.configured_nssai);
         // §5.5.1.2.2 b) to d): a 5G-GUTI of a PLMN is for a PLMN, one of an SNPN for
@@ -1698,6 +1702,8 @@ impl MmOrchestrator {
             security: SecurityContextSnapshot::capture(&self.sec),
             supi: Some(self.identity.supi.clone()),
             usim_invalid_events: self.usim_invalid_events,
+            snpn_attempts: self.snpn.attempts,
+            counters_nid: self.identity.snpn_nid.clone(),
             sqn_ms: self.sqn_ms,
             configured_nssai: self.configured_nssai.clone(),
             home_network: self.stored_home_network(),
@@ -2649,6 +2655,7 @@ impl MmOrchestrator {
             outs.extend(self.handle_timer_expiry(ev));
         }
         outs.extend(self.start_due_periodic_update());
+        outs.extend(self.end_snpn_temporarily_forbidden(std::time::Instant::now()));
         // The end of the local Service Reject backoff (#313) is noticed here,
         // once: the deadline is cleared (the reject count, which sets the next
         // backoff, is not) and held uplink asks again.
@@ -3189,6 +3196,7 @@ impl MmOrchestrator {
     fn may_retry_registration(&self) -> bool {
         !self.usim_invalid
             && !self.n1_mode_disabled
+            && !self.snpn.forbidden()
             // A failed mobility/periodic update is retried from 5GMM-REGISTERED
             // (TS 24.501 §5.5.1.3.7, nextgsim #277).
             && (!self.state.is_registered() || self.pending_is_registration_update())
@@ -3232,6 +3240,12 @@ impl MmOrchestrator {
         }
         if self.n1_mode_disabled {
             warn!("Registration not started: N1 mode disabled by the network");
+            return Vec::new();
+        }
+        // TS 23.122 §4.9.3.0: only for emergency services in a forbidden SNPN.
+        // Before, the UE registered again at once, and without end (#1034).
+        if self.snpn.forbidden() && reg_type != RegistrationType::EmergencyRegistration {
+            warn!("Registration ({reg_type:?}) not started: the SNPN is forbidden");
             return Vec::new();
         }
         if self.timers.t3346.is_running() && reg_type != RegistrationType::EmergencyRegistration {
@@ -3658,6 +3672,19 @@ impl MmOrchestrator {
         self.timers.stop(TIMER_T3516, true);
         self.res_star = None;
         self.registration_attempt_counter = 0;
+        // §5.5.1.2.4, §5.5.1.3.4: the network is genuine, so the counters of
+        // §5.3.20 start again (#1034). Not for emergency services, which a UE
+        // with an invalid USIM or in a forbidden SNPN gets too, nor for disaster
+        // roaming, for which the clause has the counter of another PLMN only.
+        if matches!(
+            self.pending_reg_type,
+            RegistrationType::InitialRegistration
+                | RegistrationType::MobilityRegistrationUpdating
+                | RegistrationType::PeriodicRegistrationUpdating
+        ) {
+            self.usim_invalid_events = 0;
+            self.snpn.attempts = 0;
+        }
 
         self.state
             .switch_mm_state(MmSubState::RegisteredNormalService);
@@ -3930,41 +3957,34 @@ impl MmOrchestrator {
 
     /// Registration Reject handling with the full cause table of
     /// TS 24.501 Sections 5.5.1.2.5 and 5.5.1.3.5.
-    /// TS 24.501 §5.3.20.2: the 5GMM causes whose REGISTRATION REJECT or
-    /// SERVICE REJECT, received without integrity protection, starts T3247.
-    fn is_t3247_cause(raw_cause: u8) -> bool {
-        matches!(
-            raw_cause,
-            3 | 6 | 7 | 11 | 12 | 13 | 15 | 27 | 31 | 36 | 62 | 72 | 73 | 80
-        )
-    }
-
-    /// Whether a reject with `cause` is for the kind of network that the UE is in (TS 24.501
-    /// §5.5.1.2.5, §5.5.1.3.5, §5.6.1.5): #11 and #73 are not for an SNPN, #74 is for an SNPN
-    /// only, and #75 for one with a globally unique identity. A cause that does not fit is an
-    /// abnormal case. The one table for the REGISTRATION REJECT and the SERVICE REJECT.
-    fn cause_fits_network(&self, cause: MmCause) -> bool {
-        let nid = self.identity.snpn_nid.as_deref();
-        match cause {
-            MmCause::PlmnNotAllowed | MmCause::ServingNetworkNotAuthorized => nid.is_none(),
-            MmCause::TemporarilyNotAuthorizedForSnpn => nid.is_some(),
-            MmCause::PermanentlyNotAuthorizedForSnpn => nid.is_some_and(is_globally_unique),
-            _ => true,
+    /// The 5GMM causes whose REGISTRATION REJECT or SERVICE REJECT, received
+    /// without integrity protection, starts T3247: TS 24.501 §5.3.20.2 for a
+    /// PLMN, §5.3.20.3 for an SNPN.
+    fn is_t3247_cause(&self, raw_cause: u8) -> bool {
+        match raw_cause {
+            3 | 6 | 7 | 12 | 13 | 15 | 27 | 36 | 72 => true,
+            11 | 31 | 62 | 73 | 80 => self.identity.snpn_nid.is_none(),
+            74 | 75 => self.identity.snpn_nid.is_some(),
+            _ => false,
         }
     }
 
-    /// Start T3247 with a value drawn uniformly from 30 to 60 minutes, unless
-    /// it is running (TS 24.501 §5.3.20.2, §5.4.1.3.5 2)).
-    fn start_t3247(&mut self) {
+    /// Start T3247 with a value drawn uniformly from 30 to 60 minutes, or, in an
+    /// SNPN for #36 and #74, from 15 to 30 minutes, unless it is running (TS
+    /// 24.501 §5.3.20.2, §5.3.20.3, §5.4.1.3.5 2)).
+    fn start_t3247(&mut self, raw_cause: u8) {
         if self.timers.t3247.is_running() {
             return;
         }
         use rand::Rng;
-        let secs = rand::thread_rng().gen_range(30 * 60..=60 * 60);
+        let minutes = if self.identity.snpn_nid.is_some() && matches!(raw_cause, 36 | 74) {
+            15..=30
+        } else {
+            30..=60
+        };
+        let secs = rand::thread_rng().gen_range(minutes.start() * 60..=minutes.end() * 60);
         self.timers.t3247.start_with_interval(secs, true);
-        warn!(
-            "T3247 started: {secs}s (a reject without integrity protection, TS 24.501 §5.3.20.2)"
-        );
+        warn!("T3247 started: {secs}s (a reject without integrity protection, TS 24.501 §5.3.20)");
     }
 
     /// Whether the serving PLMN is the HPLMN. EHPLMNs are not modelled; an
@@ -4142,6 +4162,10 @@ impl MmOrchestrator {
     ///   expires, in LIMITED-SERVICE (DEREGISTERED for an initial
     ///   registration, REGISTERED for an update).
     ///
+    /// In an SNPN §5.3.20.3 applies, with causes and T3247 values of its own. #3,
+    /// #6 and #7 have the same effect there; #27, #36, #74 and #75 count against
+    /// the SNPN.
+    ///
     /// Returns the outputs then, and `None` when the cause's own handling
     /// applies: the other causes, the counter at its maximum, and #11, #36 or
     /// #73 outside the HPLMN.
@@ -4151,12 +4175,13 @@ impl MmOrchestrator {
         cause: MmCause,
         service: bool,
     ) -> Option<Vec<MmOutput>> {
-        if !Self::is_t3247_cause(raw_cause) || !self.cause_fits_network(cause) {
+        if !self.is_t3247_cause(raw_cause) {
             return None;
         }
         self.timers.stop(TIMER_T3510, true);
         self.timers.stop(TIMER_T3517, true);
-        self.start_t3247();
+        self.start_t3247(raw_cause);
+        let snpn = self.identity.snpn_nid.is_some();
         let mut outs = match raw_cause {
             3 | 6 | 7 if self.usim_invalid_events < USIM_INVALID_EVENTS_MAX => {
                 self.usim_invalid_events += 1;
@@ -4167,6 +4192,10 @@ impl MmOrchestrator {
                 );
                 self.reset_attempt_counter_for(service);
                 self.bar_ta_until_t3247(raw_cause != 7)
+            }
+            27 | 36 | 74 | 75 if snpn => {
+                self.count_unprotected_snpn_reject();
+                return None;
             }
             11 | 36 | 73 if self.in_home_plmn() => {
                 warn!(
@@ -4206,7 +4235,8 @@ impl MmOrchestrator {
     ///   allowed again;
     /// - the USIM is valid again while the event counter is below its
     ///   maximum;
-    /// - N1 mode is re-enabled for 3GPP access;
+    /// - N1 mode is re-enabled for 3GPP access, and the SNPN allowed again (§5.3.20.3),
+    ///   in an SNPN while its attempt counter is below the maximum;
     /// - a registration starts "if still needed". From
     ///   5GMM-DEREGISTERED.LIMITED-SERVICE or NO-SUPI that is an initial
     ///   registration, and from 5GMM-REGISTERED.LIMITED-SERVICE a mobility
@@ -4227,8 +4257,16 @@ impl MmOrchestrator {
             info!("T3247 expired: the USIM is valid for 5GS services again");
             self.usim_invalid = false;
         }
-        self.n1_mode_disabled = false;
-        if self.usim_invalid || self.serving_tai_forbidden() || self.timers.t3346.is_running() {
+        if self.identity.snpn_nid.is_none() || self.snpn.ends_with_t3247() {
+            self.n1_mode_disabled = false;
+        }
+        outs.extend(self.end_snpn_forbidden_by_t3247());
+        if self.usim_invalid
+            || self.n1_mode_disabled
+            || self.snpn.forbidden()
+            || self.serving_tai_forbidden()
+            || self.timers.t3346.is_running()
+        {
             return outs;
         }
         let reg_type = match self.state.mm_substate() {
@@ -4563,6 +4601,7 @@ impl MmOrchestrator {
                     self.delete_registration_area_context();
                     MmSubState::DeregisteredLimitedService
                 };
+                self.end_snpn_reject(protected);
                 self.state.switch_mm_state(substate);
                 vec![MmOutput::RegistrationFailed(cause)]
             }
@@ -4670,7 +4709,7 @@ impl MmOrchestrator {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 self.delete_registration_area_context();
-                self.snpn_temporarily_forbidden = true;
+                self.forbid_snpn(false, protected);
                 self.registration_attempt_counter = 0;
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
@@ -4699,7 +4738,7 @@ impl MmOrchestrator {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 self.delete_registration_area_context();
-                self.snpn_permanently_forbidden = true;
+                self.forbid_snpn(true, protected);
                 self.registration_attempt_counter = 0;
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
@@ -5457,7 +5496,7 @@ impl MmOrchestrator {
         } else {
             // §5.4.1.3.5 2) and a): T3247, and while the event counter is below
             // its maximum, §5.3.20.2 1) a) for #3 in place of the USIM invalid.
-            self.start_t3247();
+            self.start_t3247(3);
             if self.usim_invalid_events < USIM_INVALID_EVENTS_MAX {
                 self.usim_invalid_events += 1;
                 warn!(
@@ -6852,6 +6891,7 @@ impl MmOrchestrator {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 self.n1_mode_disabled = true;
+                self.end_snpn_reject(protected);
                 self.state
                     .switch_mm_state(MmSubState::RegisteredLimitedService);
             }
@@ -6861,11 +6901,7 @@ impl MmOrchestrator {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 self.delete_registration_area_context();
-                if cause == MmCause::TemporarilyNotAuthorizedForSnpn {
-                    self.snpn_temporarily_forbidden = true;
-                } else {
-                    self.snpn_permanently_forbidden = true;
-                }
+                self.forbid_snpn(cause == MmCause::PermanentlyNotAuthorizedForSnpn, protected);
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
                 outs.push(MmOutput::ReleasePduSessionsLocally);
@@ -7245,6 +7281,7 @@ impl MmOrchestrator {
         // cannot make the missing USIM "valid" again. Its TAIs are cleared
         // with the forbidden lists below.
         self.usim_invalid_events = 0;
+        self.snpn = snpn::SnpnAccess::default();
         self.unprotected_reject_tais.clear();
         self.timers.stop(TIMER_T3247, true);
         self.forget_home_network();
@@ -7295,7 +7332,7 @@ impl MmOrchestrator {
     /// by the TS 24.501 §4.4.4.2 allow-list, plain or integrity protected (#633).
     fn handle_network_deregistration(&mut self, plain: &[u8]) -> Vec<MmOutput> {
         let mut body = &plain[3..];
-        let msg = match DeregistrationRequestUeTerminated::decode(&mut body) {
+        let mut msg = match DeregistrationRequestUeTerminated::decode(&mut body) {
             Ok(m) => m,
             Err(e) => {
                 warn!("Malformed network DEREGISTRATION REQUEST: {e}");
@@ -7310,6 +7347,10 @@ impl MmOrchestrator {
         // where the procedure below does not process it, #624.)
         let colliding = self.deregistration_in_progress();
 
+        // §5.5.2.3.4 b): a cause that is not for this kind of network is handled
+        // as no cause.
+        msg.mm_cause = msg.mm_cause.filter(|ie| self.cause_fits_network(ie.value));
+
         // Drive the TS 24.501 §5.5.2.3.2 receive-side procedure with the current
         // registration state.
         let rm_state = self.state.rm_state();
@@ -7321,6 +7362,29 @@ impl MmOrchestrator {
                 return Vec::new();
             }
         };
+
+        // #11, #74, #75: the UE leaves the PLMN or the SNPN. The PLMN is that of
+        // the current TAI, which goes below.
+        let leaves = result.accept.is_some()
+            && !result.re_registration_required
+            && match msg.mm_cause.as_ref().map(|ie| ie.value) {
+                Some(MmCause::PlmnNotAllowed) => {
+                    self.forbid_serving_plmn();
+                    true
+                }
+                Some(MmCause::TemporarilyNotAuthorizedForSnpn) => {
+                    self.forbid_snpn(false, true);
+                    true
+                }
+                Some(MmCause::PermanentlyNotAuthorizedForSnpn) => {
+                    self.forbid_snpn(true, true);
+                    true
+                }
+                _ => false,
+            };
+        if leaves {
+            self.registration_attempt_counter = 0;
+        }
 
         // Apply the network-signalled context clearing.
         if result.clear_guti {
@@ -7376,6 +7440,9 @@ impl MmOrchestrator {
                 }
             }
             self.dereg_pdu = None;
+            if leaves && !colliding {
+                outs.push(MmOutput::PlmnSearchNeeded);
+            }
         }
         // A request this UE does not act on (for non-3GPP access only) leaves
         // its own 3GPP de-registration running: T3521 and the DEREGISTRATION
@@ -9073,6 +9140,7 @@ fn access_category_of_registration(reg_type: RegistrationType) -> AccessCategory
 }
 
 mod home_network;
+mod snpn;
 
 #[cfg(test)]
 mod tests {
@@ -9893,7 +9961,7 @@ mod tests {
         out
     }
 
-    fn build_registration_accept_pdu(with_guti: bool) -> Vec<u8> {
+    pub(super) fn build_registration_accept_pdu(with_guti: bool) -> Vec<u8> {
         let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
             SmsOverNasAllowed::NotAllowed,
             RegistrationResultValue::ThreeGppAccess,
@@ -9919,7 +9987,7 @@ mod tests {
         pdu
     }
 
-    fn build_registration_reject_pdu(cause: MmCause, t3346: Option<u8>) -> Vec<u8> {
+    pub(super) fn build_registration_reject_pdu(cause: MmCause, t3346: Option<u8>) -> Vec<u8> {
         let mut rej = RegistrationReject::new(Ie5gMmCause::new(cause));
         rej.t3346_value = t3346;
         let mut pdu = Vec::new();
@@ -11181,8 +11249,8 @@ mod tests {
                     assert_eq!(orch.stored_guti().is_none(), fits, "{what}");
                     let forbidden = [
                         !orch.forbidden_plmns().is_empty(),
-                        orch.snpn_temporarily_forbidden,
-                        orch.snpn_permanently_forbidden,
+                        orch.snpn.temporarily_forbidden,
+                        orch.snpn.permanently_forbidden,
                     ];
                     let want = [
                         fits && nid.is_none(),
@@ -12115,7 +12183,7 @@ mod tests {
 
     // ---- TS 24.501 §5.3.20.2: rejects without integrity protection, T3247 ----
 
-    fn plain_service_reject(cause: MmCause) -> Vec<u8> {
+    pub(super) fn plain_service_reject(cause: MmCause) -> Vec<u8> {
         let mut pdu = Vec::new();
         ServiceReject::new(cause).encode(&mut pdu);
         pdu
@@ -12275,7 +12343,7 @@ mod tests {
         assert!(!outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))));
 
         let mut orch = establish_security_context();
-        orch.start_t3247();
+        orch.start_t3247(3);
         let rej = build_registration_reject_pdu(MmCause::IllegalUe, None);
         orch.handle_downlink(&protect_downlink(&orch, &rej, 1));
         assert_eq!(
@@ -12286,7 +12354,7 @@ mod tests {
         assert!(orch.is_usim_invalid(), "protected #3: still invalid");
 
         let mut orch = establish_security_context();
-        orch.start_t3247();
+        orch.start_t3247(3);
         orch.timers.t3520.start(true);
         let rej = protect_downlink(&orch, &plain_authentication_reject(), 1);
         orch.handle_downlink(&rej);
@@ -16789,7 +16857,7 @@ mod tests {
 
     /// A registered UE that lost its connection and is CM-CONNECTED again with no
     /// user plane, with a data Service Request for PSI 1 in flight (#313).
-    fn connected_without_user_plane_with_sr_in_flight() -> MmOrchestrator {
+    pub(super) fn connected_without_user_plane_with_sr_in_flight() -> MmOrchestrator {
         let mut orch = establish_security_context();
         let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
         orch.handle_downlink(&acc);
@@ -16804,7 +16872,7 @@ mod tests {
     }
 
     /// Deliver a protected SERVICE REJECT with `cause` and an optional T3346 value.
-    fn reject_service_request(
+    pub(super) fn reject_service_request(
         orch: &mut MmOrchestrator,
         cause: MmCause,
         t3346: Option<u8>,
@@ -18354,8 +18422,8 @@ mod tests {
             );
             assert_eq!(
                 (
-                    orch.snpn_temporarily_forbidden,
-                    orch.snpn_permanently_forbidden
+                    orch.snpn.temporarily_forbidden,
+                    orch.snpn.permanently_forbidden
                 ),
                 (
                     cause == MmCause::TemporarilyNotAuthorizedForSnpn,
@@ -20441,7 +20509,7 @@ mod tests {
     const IDENTITY_REQUEST_610: [u8; 4] = [0x7E, 0x00, 0x5B, 0x01];
 
     /// A network-initiated DEREGISTRATION REQUEST, not "switch off" (#610).
-    fn network_deregistration_610(
+    pub(super) fn network_deregistration_610(
         access: nextgsim_nas::ies::ie1::DeRegistrationAccessType,
         rereg: nextgsim_nas::ies::ie1::ReRegistrationRequired,
     ) -> Vec<u8> {
