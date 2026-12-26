@@ -21,7 +21,7 @@
 use crate::codec::generated::*;
 use crate::codec::{decode_ngap_pdu, encode_ngap_pdu, NgapCodecError};
 use crate::procedures::initial_context_setup::{
-    UeAggregateMaxBitRate, UeSecurityCapabilitiesValue,
+    GuamiValue, UeAggregateMaxBitRate, UeSecurityCapabilitiesValue,
 };
 use crate::procedures::ng_setup::NgSetupFailureCause;
 use crate::procedures::ue_context_release::build_cause;
@@ -72,6 +72,11 @@ pub struct UeContextModificationRequestData {
     /// UE Radio Capability ID (optional, IE 264, criticality reject) -- RACS.
     /// TS 38.413 §8.3.4.2: the NG-RAN node uses it as TS 23.501 / 23.502 specify.
     pub ue_radio_capability_id: Option<Vec<u8>>,
+    /// New AMF UE NGAP ID (optional): the ID for the signalling after this message
+    /// (TS 38.413 §8.3.4.2).
+    pub new_amf_ue_ngap_id: Option<u64>,
+    /// New GUAMI (optional): replaces the stored one (TS 38.413 §8.3.4.2).
+    pub new_guami: Option<GuamiValue>,
 }
 
 /// Parse a UE Context Modification Request from an already-decoded NGAP PDU.
@@ -104,6 +109,8 @@ pub fn parse_ue_context_modification_request(
     let mut ue_security_capabilities: Option<UeSecurityCapabilitiesValue> = None;
     let mut security_key: Option<[u8; 32]> = None;
     let mut ue_radio_capability_id: Option<Vec<u8>> = None;
+    let mut new_amf_ue_ngap_id: Option<u64> = None;
+    let mut new_guami: Option<GuamiValue> = None;
 
     for ie in &request.protocol_i_es.0 {
         match &ie.value {
@@ -127,8 +134,14 @@ pub fn parse_ue_context_modification_request(
             UEContextModificationRequestProtocolIEs_EntryValue::Id_UERadioCapabilityID(id) => {
                 ue_radio_capability_id = Some(id.0.clone());
             }
-            // Other IEs (New AMF-UE-NGAP-ID, New GUAMI, IndexToRFSP,
-            // EmergencyFallbackIndicator, ...) are not modelled here.
+            UEContextModificationRequestProtocolIEs_EntryValue::Id_NewAMF_UE_NGAP_ID(id) => {
+                new_amf_ue_ngap_id = Some(id.0);
+            }
+            UEContextModificationRequestProtocolIEs_EntryValue::Id_NewGUAMI(guami) => {
+                new_guami = Some(super::initial_context_setup::parse_guami(guami));
+            }
+            // Other IEs (IndexToRFSP, EmergencyFallbackIndicator, ...) are not
+            // modelled here.
             _ => {}
         }
     }
@@ -144,6 +157,8 @@ pub fn parse_ue_context_modification_request(
         ue_security_capabilities,
         security_key,
         ue_radio_capability_id,
+        new_amf_ue_ngap_id,
+        new_guami,
     })
 }
 
@@ -283,6 +298,26 @@ pub fn build_ue_context_modification_request(
             value: UEContextModificationRequestProtocolIEs_EntryValue::Id_SecurityKey(SecurityKey(
                 BitVec::<u8, Msb0>::from_slice(key),
             )),
+        });
+    }
+
+    if let Some(id) = data.new_amf_ue_ngap_id {
+        protocol_ies.push(UEContextModificationRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_NEW_AMF_UE_NGAP_ID),
+            criticality: Criticality(Criticality::REJECT),
+            value: UEContextModificationRequestProtocolIEs_EntryValue::Id_NewAMF_UE_NGAP_ID(
+                AMF_UE_NGAP_ID(id),
+            ),
+        });
+    }
+
+    if let Some(guami) = &data.new_guami {
+        protocol_ies.push(UEContextModificationRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_NEW_GUAMI),
+            criticality: Criticality(Criticality::REJECT),
+            value: UEContextModificationRequestProtocolIEs_EntryValue::Id_NewGUAMI(
+                super::amf_status_indication::build_guami(guami),
+            ),
         });
     }
 
@@ -469,6 +504,8 @@ mod tests {
         ambr: Option<(u64, u64)>,
     ) -> NGAP_PDU {
         let data = UeContextModificationRequestData {
+            new_amf_ue_ngap_id: None,
+            new_guami: None,
             amf_ue_ngap_id,
             ran_ue_ngap_id,
             ue_aggregate_max_bit_rate: ambr.map(|(dl, ul)| UeAggregateMaxBitRate { dl, ul }),
@@ -508,6 +545,28 @@ mod tests {
         let ambr = parsed.ue_aggregate_max_bit_rate.expect("ambr present");
         assert_eq!(ambr.dl, 1000);
         assert_eq!(ambr.ul, 2000);
+    }
+
+    /// #886
+    #[test]
+    fn the_new_ids_of_the_amf_are_read_886() {
+        let mut data = decode_ue_context_modification_request(
+            &encode_ngap_pdu(&build_test_request_pdu(1, 2, None, None, None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((data.new_amf_ue_ngap_id, &data.new_guami), (None, &None));
+        data.new_amf_ue_ngap_id = Some((1 << 40) - 1);
+        data.new_guami = Some(GuamiValue {
+            plmn_identity: [0x99, 0xF9, 0x07],
+            amf_region_id: 2,
+            amf_set_id: 0x3FE,
+            amf_pointer: 0x3E,
+        });
+        let encoded = encode_ue_context_modification_request(&data).unwrap();
+        let decoded = decode_ue_context_modification_request(&encoded).unwrap();
+        assert_eq!(decoded.amf_ue_ngap_id, 1);
+        assert_eq!(decoded.new_amf_ue_ngap_id, data.new_amf_ue_ngap_id);
+        assert_eq!(decoded.new_guami, data.new_guami);
     }
 
     #[test]
