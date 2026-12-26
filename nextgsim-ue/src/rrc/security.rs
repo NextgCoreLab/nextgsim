@@ -212,6 +212,9 @@ pub const SMC_COMPLETE_PDCP_COUNT: u32 = 0;
 /// bearer identity minus one (TS 33.501 §6.5 referencing TS 33.401 §7); SRB1
 /// (SRB-Identity 1) → 0.
 pub const SRB1_BEARER: u8 = 0;
+
+/// PDCP BEARER for SRB2 (nextgsim #937)
+pub const SRB2_BEARER: u8 = 1;
 /// DIRECTION bit for uplink (UE→gNB) PDCP security inputs (TS 33.501 §6.5).
 pub const DIRECTION_UPLINK: u8 = 0;
 /// DIRECTION bit for downlink (gNB→UE) PDCP security inputs (TS 33.501 §6.5).

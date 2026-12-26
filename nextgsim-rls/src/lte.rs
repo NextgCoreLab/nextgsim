@@ -36,8 +36,10 @@ pub fn split_rrc_payload(payload: u32) -> Option<(RrcChannel, u8)> {
     if payload >> 16 != 0 {
         return None;
     }
-    // The RedCap channels are of NR only.
-    let channel = RrcChannel::from_u32(payload & 0xFF).filter(|c| !c.is_redcap())?;
+    // The RedCap channels and those of SRB2 are of NR only.
+    let channel = RrcChannel::from_u32(payload & 0xFF).filter(|c| {
+        !c.is_redcap() && !matches!(c, RrcChannel::DlDcchSrb2 | RrcChannel::UlDcchSrb2)
+    })?;
     let lcid = (payload >> 8) as u8;
     let dcch = matches!(channel, RrcChannel::DlDcch | RrcChannel::UlDcch);
     match (dcch, lcid) {
@@ -71,6 +73,7 @@ mod tests {
     fn malformed_payloads_are_refused() {
         // DCCH without an SRB, CCCH with one, an SRB3, high bits.
         assert_eq!(split_rrc_payload(RrcChannel::DlDcch as u32), None);
+        assert_eq!(split_rrc_payload(RrcChannel::DlDcchSrb2 as u32), None);
         assert_eq!(split_rrc_payload(0x0102), None);
         assert_eq!(split_rrc_payload(0x0303), None);
         assert_eq!(split_rrc_payload(0x1_0107), None);

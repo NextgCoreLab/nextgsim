@@ -3,14 +3,13 @@
 **NextGSim** is a 5G UE and gNB simulator, with an LTE eNB and LTE UE beside them, written in pure Rust — the default build has no C dependencies from SCTP to ASN.1 PER (the optional `kernel-sctp` feature links libsctp). It implements a 3GPP Rel-15 baseline with selected Rel-16/17/18 features, plus a set of 6G exploration prototypes (AI-native crates for sensing, learning, and autonomous agents) that are disabled by default.
 
 The workspace has **26 crates** (plus the integration-test crate; count the
-`members` list in `Cargo.toml`) producing **6 binaries**:
+`members` list in `Cargo.toml`) producing **5 binaries**:
 
 | Binary | Role |
 |--------|------|
 | `nr-gnb` | gNodeB simulator — NGAP, RRC, GTP-U, cell management, UE contexts, paging, handover |
 | `nr-ue` | UE simulator — NAS procedures, RRC state machine, PDU sessions, Service Request, multi-UE (`-n/--num-of-UE`) |
 | `nr-cli` | CLI — runtime control and status queries of running gNB/UE nodes |
-| `nr-loadtest` | Multi-UE registration load test |
 | `lte-enb` | LTE eNB — S1 Setup, UE-associated S1AP, E-UTRA cell over RLS, S1-U GTP-U |
 | `lte-ue` | LTE UE — cell selection, E-UTRA RRC, EPS NAS attach, AS security, DRBs, TUN |
 

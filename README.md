@@ -45,7 +45,7 @@ docker logs nextgsim-ue 2>&1 | grep -E "Registration Accept: UE is now|is now AC
 # Prerequisites: rustup. rust-toolchain.toml pins the toolchain (1.95.0),
 # so rustup installs it on the first cargo command.
 
-# Build all binaries: nr-gnb, nr-ue, nr-cli, nr-loadtest, lte-enb, lte-ue
+# Build all binaries: nr-gnb, nr-ue, nr-cli, lte-enb, lte-ue
 cargo build --release
 
 # Run gNB on the host against the nextgcore Docker AMF (172.23.0.5:38412).
@@ -163,7 +163,7 @@ nextgsim/
 ├── nextgsim-ue/        # UE binary (nr-ue) - 5G user equipment simulator
 ├── nextgsim-enb/       # eNB binary (lte-enb) - LTE base station: S1-MME, S1-U GTP-U, E-UTRA cell over RLS
 ├── nextgsim-lte-ue/    # LTE UE binary (lte-ue) - cell selection, RRC, EPS NAS, DRBs and TUN
-├── nextgsim-cli/       # nr-cli (control interface) and nr-loadtest (multi-UE load test)
+├── nextgsim-cli/       # nr-cli (control interface)
 ├── nextgsim-common/    # Common types (PLMN, TAI, SUPI), configs, CLI server
 ├── nextgsim-nas/       # 5GS NAS (TS 24.501) encoding/decoding
 ├── nextgsim-eps-nas/   # EPS NAS (TS 24.301 EMM/ESM, UE side)

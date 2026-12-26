@@ -6,14 +6,13 @@ struct; `nr-cli` commands from the gNB and UE command parsers.
 
 ## Binaries and flags
 
-`cargo build --release` produces six binaries:
+`cargo build --release` produces five binaries:
 
 | Binary | Crate | Description |
 |--------|-------|-------------|
 | `nr-gnb` | `nextgsim-gnb` | 5G gNodeB simulator |
 | `nr-ue` | `nextgsim-ue` | 5G UE simulator |
 | `nr-cli` | `nextgsim-cli` | Control interface for running `nr-gnb` / `nr-ue` instances |
-| `nr-loadtest` | `nextgsim-cli` | Multi-UE registration load test against a 5G core |
 | `lte-enb` | `nextgsim-enb` | LTE eNB simulator (needs `--features kernel-sctp` on Linux to do anything) |
 | `lte-ue` | `nextgsim-lte-ue` | LTE UE simulator |
 
@@ -164,7 +163,7 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | `ue-list` | UEs served by this gNB |
 | `ue-info <ue-id>` | One UE's details |
 | `ue-release <ue-id>` | Release one UE's context |
-| `ue-suspend <ue-id> [t380-minutes]` | Move a UE to RRC_INACTIVE, optionally with a periodic RNAU timer |
+| `ue-suspend <ue-id> [t380-minutes]` | Move a UE to RRC_INACTIVE, optionally with a periodic RNAU timer. A UE without SRB2 and a DRB, so without a PDU session, is released instead (TS 38.331 §5.3.8.1) |
 | `xn-path-switch <ue-id> <source-amf-ue-ngap-id>` | Send a Path Switch Request for a UE, as after an Xn handover |
 | `up-setup-fail <psi>` | Test fault: fail the next resource setup of a PDU session with ID `psi` once, as radio resources not available, for whichever UE's setup of that PSI comes first. It names no UE, so it is exact only when one UE is served. Refused unless the config sets `test_faults: true` |
 
@@ -175,27 +174,6 @@ nr-cli ue0 -e "deregister switch-off"
 nr-cli gnb -e ue-list
 nr-cli gnb -e "ue-suspend 1 5"
 ```
-
----
-
-## nr-loadtest
-
-Registers many UEs against a 5G core and reports the success rate; it exits
-non-zero if fewer than 90% register.
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--ues <UES>` | 10 | Number of UEs |
-| `--rate <RATE>` | 5 | Registrations per second (0 = burst) |
-| `--gnb-addr <GNB_ADDR>` | 127.0.0.100 | gNB address |
-| `--amf-addr <AMF_ADDR>` | 127.0.0.5 | AMF address |
-| `--base-imsi <BASE_IMSI>` | 999700000000001 | First IMSI, incremented per UE |
-| `--dnn <DNN>` | internet | DNN for the PDU session |
-| `--sst <SST>` | 1 | S-NSSAI SST |
-| `--duration <DURATION>` | 0 | Time limit in seconds (0 = none) |
-| `--skip-pdu` | off | Skip PDU session establishment |
-| `--ping` | off | Ping after the PDU session is up |
-| `--log-level <LOG_LEVEL>` | info | Log level |
 
 ---
 
