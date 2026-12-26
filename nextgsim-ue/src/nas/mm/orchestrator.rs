@@ -1197,6 +1197,12 @@ pub enum RrcConnectionEvent {
     Fallback,
 }
 
+/// Whether the identity of an SNPN with `nid` is globally unique: not with a self-assigned NID,
+/// which is assignment mode 1 (TS 23.003 §12.7.1).
+fn is_globally_unique(nid: &str) -> bool {
+    !nid.starts_with('1')
+}
+
 impl MmOrchestrator {
     /// Create a new orchestrator for the given UE identity.
     pub fn new(identity: MmUeIdentity) -> Self {
@@ -1634,10 +1640,9 @@ impl MmOrchestrator {
     fn guti_is_usable(&self, guti: Option<&[u8]>, guti_nid: Option<&str>) -> bool {
         match (self.identity.snpn_nid.as_deref(), guti_nid) {
             (None, None) => true,
-            // Another SNPN must have a globally unique identity: a NID that is not
-            // self-assigned, which is assignment mode 1 (TS 23.003 §12.7.1).
+            // Another SNPN must have a globally unique identity.
             (Some(_), Some(nid)) => {
-                !self.assigned_by_another_snpn(guti, guti_nid) || !nid.starts_with('1')
+                !self.assigned_by_another_snpn(guti, guti_nid) || is_globally_unique(nid)
             }
             _ => false,
         }
@@ -3934,6 +3939,20 @@ impl MmOrchestrator {
         )
     }
 
+    /// Whether a reject with `cause` is for the kind of network that the UE is in (TS 24.501
+    /// §5.5.1.2.5, §5.5.1.3.5, §5.6.1.5): #11 and #73 are not for an SNPN, #74 is for an SNPN
+    /// only, and #75 for one with a globally unique identity. A cause that does not fit is an
+    /// abnormal case. The one table for the REGISTRATION REJECT and the SERVICE REJECT.
+    fn cause_fits_network(&self, cause: MmCause) -> bool {
+        let nid = self.identity.snpn_nid.as_deref();
+        match cause {
+            MmCause::PlmnNotAllowed | MmCause::ServingNetworkNotAuthorized => nid.is_none(),
+            MmCause::TemporarilyNotAuthorizedForSnpn => nid.is_some(),
+            MmCause::PermanentlyNotAuthorizedForSnpn => nid.is_some_and(is_globally_unique),
+            _ => true,
+        }
+    }
+
     /// Start T3247 with a value drawn uniformly from 30 to 60 minutes, unless
     /// it is running (TS 24.501 §5.3.20.2, §5.4.1.3.5 2)).
     fn start_t3247(&mut self) {
@@ -4132,7 +4151,7 @@ impl MmOrchestrator {
         cause: MmCause,
         service: bool,
     ) -> Option<Vec<MmOutput>> {
-        if !Self::is_t3247_cause(raw_cause) {
+        if !Self::is_t3247_cause(raw_cause) || !self.cause_fits_network(cause) {
             return None;
         }
         self.timers.stop(TIMER_T3510, true);
@@ -4338,6 +4357,9 @@ impl MmOrchestrator {
         // that failed is the one whose requested NSSAI should not be repeated.
         if let Some(ref nssai) = rej.rejected_nssai {
             self.store_rejected_nssai(nssai);
+        }
+        if !self.cause_fits_network(cause) {
+            return self.abnormal_registration_failure();
         }
 
         match cause {
@@ -6696,9 +6718,9 @@ impl MmOrchestrator {
             service_ie.as_deref(),
             !protected,
         );
-        let snpn = self.identity.snpn_nid.is_some();
 
         match cause {
+            cause if !self.cause_fits_network(cause) => self.abnormal_service_reject(),
             MmCause::IllegalUe | MmCause::IllegalMe | MmCause::FiveGsServicesNotAllowed => {
                 // Same terminal handling as for registration (5.6.1.5)
                 self.clear_user_plane_state();
@@ -6759,8 +6781,8 @@ impl MmOrchestrator {
                 outs.extend(self.reregister_after_identity_loss());
             }
             // #11 PLMN not allowed, #73 serving network not authorized: leave
-            // the PLMN. From an SNPN cell both are abnormal (§5.6.1.7).
-            MmCause::PlmnNotAllowed | MmCause::ServingNetworkNotAuthorized if !snpn => {
+            // the PLMN.
+            MmCause::PlmnNotAllowed | MmCause::ServingNetworkNotAuthorized => {
                 self.clear_user_plane_state();
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
@@ -6833,10 +6855,8 @@ impl MmOrchestrator {
                 self.state
                     .switch_mm_state(MmSubState::RegisteredLimitedService);
             }
-            // #74/#75 apply only from an SNPN cell (otherwise abnormal).
-            MmCause::TemporarilyNotAuthorizedForSnpn | MmCause::PermanentlyNotAuthorizedForSnpn
-                if snpn =>
-            {
+            // #74/#75: leave the SNPN.
+            MmCause::TemporarilyNotAuthorizedForSnpn | MmCause::PermanentlyNotAuthorizedForSnpn => {
                 self.clear_user_plane_state();
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
@@ -6888,23 +6908,24 @@ impl MmOrchestrator {
                 }
             }
             // Every other cause, and those §5.6.1.5 itself calls abnormal here:
-            // #11/#73 from an SNPN cell, #31 (this UE indicates no CIoT
-            // optimization), #36 (not an IAB-node; no MmCause variant, so it
-            // lands here), #72 over 3GPP access, #74/#75 from a non-SNPN cell,
-            // #76 (this UE does not support CAG, so it holds no CAG lists to
-            // update), #77 (not wireline), #78 (not a satellite cell). §5.6.1.7
-            // i): 5GMM-REGISTERED, procedure aborted, resources released. Nothing
-            // says when to retry, so the backoff is this UE's own.
-            _ => {
-                self.start_service_reject_backoff();
-                self.state
-                    .switch_mm_state(MmSubState::RegisteredNormalService);
-            }
+            // #31 (this UE indicates no CIoT optimization), #36 (not an
+            // IAB-node; no MmCause variant, so it lands here), #72 over 3GPP
+            // access, #76 (this UE does not support CAG, so it holds no CAG
+            // lists to update), #77 (not wireline), #78 (not a satellite cell).
+            _ => self.abnormal_service_reject(),
         }
         if tais_changed {
             outs.push(self.forbidden_tais_output());
         }
         outs
+    }
+
+    /// TS 24.501 §5.6.1.7 i): 5GMM-REGISTERED, procedure aborted, resources released.
+    /// Nothing says when to retry, so the backoff is this UE's own.
+    fn abnormal_service_reject(&mut self) {
+        self.start_service_reject_backoff();
+        self.state
+            .switch_mm_state(MmSubState::RegisteredNormalService);
     }
 
     // ========================================================================
@@ -10972,6 +10993,11 @@ mod tests {
                 orch.pending_reg_type = RegistrationType::InitialRegistration;
             }
             orch.equivalent_plmns = vec![EPLMN];
+            let snpn = matches!(
+                cause,
+                MmCause::TemporarilyNotAuthorizedForSnpn | MmCause::PermanentlyNotAuthorizedForSnpn
+            );
+            orch.identity.snpn_nid = snpn.then(|| "000000000001".to_string());
             assert!(orch.current_tai.is_some(), "{what}: precondition");
             let reject = protect_downlink(&orch, &build_registration_reject_pdu(cause, None), 2);
             let outs = orch.handle_downlink(&reject);
@@ -11098,28 +11124,105 @@ mod tests {
         assert_eq!(orch.registration_attempt_counter(), 0);
     }
 
+    /// #1033, TS 24.501 §5.5.1.2.5, §5.5.1.3.5, §5.6.1.5: #11 and #73 end the registration in
+    /// a PLMN only, #74 in an SNPN only, and #75 in an SNPN with a globally unique identity
+    /// only. Elsewhere each is an abnormal case: nothing is deleted or forbidden, and the UE
+    /// tries again. The same for a REGISTRATION REJECT, of either kind of registration, and
+    /// for a SERVICE REJECT.
     #[test]
-    fn test_registration_reject_snpn_causes() {
+    fn a_cause_counts_only_in_its_kind_of_network_1033() {
+        // NIDs of assignment modes 0, 2 (coordinated) and 1 (self-assigned).
+        let networks = [
+            None,
+            Some("00000000001"),
+            Some("20000000001"),
+            Some("10000000001"),
+        ];
+        for (cause, fits) in [
+            (MmCause::PlmnNotAllowed, [true, false, false, false]),
+            (
+                MmCause::ServingNetworkNotAuthorized,
+                [true, false, false, false],
+            ),
+            (
+                MmCause::TemporarilyNotAuthorizedForSnpn,
+                [false, true, true, true],
+            ),
+            (
+                MmCause::PermanentlyNotAuthorizedForSnpn,
+                [false, true, true, false],
+            ),
+        ] {
+            for (nid, fits) in networks.into_iter().zip(fits) {
+                for rejected in ["initial registration", "update", "service request"] {
+                    let what = format!("{cause:?} to the {rejected}, NID {nid:?}");
+                    let service = rejected == "service request";
+                    let mut orch = if service {
+                        connected_without_user_plane_with_sr_in_flight()
+                    } else {
+                        registered_with_update_in_flight(
+                            RegistrationType::MobilityRegistrationUpdating,
+                            TAI_IN_LIST,
+                        )
+                    };
+                    if rejected == "initial registration" {
+                        orch.pending_reg_type = RegistrationType::InitialRegistration;
+                    }
+                    orch.identity.snpn_nid = nid.map(str::to_string);
+                    let outs = if service {
+                        reject_service_request(&mut orch, cause, None, 2)
+                    } else {
+                        let pdu = build_registration_reject_pdu(cause, None);
+                        let pdu = protect_downlink(&orch, &pdu, 2);
+                        orch.handle_downlink(&pdu)
+                    };
+
+                    assert_eq!(outs.contains(&MmOutput::PlmnSearchNeeded), fits, "{what}");
+                    assert_eq!(orch.stored_guti().is_none(), fits, "{what}");
+                    let forbidden = [
+                        !orch.forbidden_plmns().is_empty(),
+                        orch.snpn_temporarily_forbidden,
+                        orch.snpn_permanently_forbidden,
+                    ];
+                    let want = [
+                        fits && nid.is_none(),
+                        fits && cause == MmCause::TemporarilyNotAuthorizedForSnpn,
+                        fits && cause == MmCause::PermanentlyNotAuthorizedForSnpn,
+                    ];
+                    assert_eq!(forbidden, want, "{what}");
+                    let state = match rejected {
+                        _ if fits => MmSubState::DeregisteredPlmnSearch,
+                        "initial registration" => MmSubState::DeregisteredAttemptingRegistration,
+                        // The TAI is in the list, in 5U1 (§5.5.1.3.7).
+                        _ => MmSubState::RegisteredNormalService,
+                    };
+                    assert_eq!(orch.state().mm_substate(), state, "{what}");
+                    if service {
+                        assert_eq!(orch.sr_backoff_until.is_some(), !fits, "{what}");
+                    } else {
+                        assert_eq!(orch.timers().t3511.is_running(), !fits, "{what}");
+                        let attempts = u32::from(!fits);
+                        assert_eq!(orch.registration_attempt_counter(), attempts, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// #11 and #73 without integrity protection are not among the causes of §5.3.20.3, for a
+    /// UE in an SNPN: abnormal cases there too, without T3247 (#1033).
+    #[test]
+    fn an_unprotected_plmn_cause_in_an_snpn_is_abnormal_1033() {
         for cause in [
-            MmCause::TemporarilyNotAuthorizedForSnpn,
-            MmCause::PermanentlyNotAuthorizedForSnpn,
+            MmCause::PlmnNotAllowed,
             MmCause::ServingNetworkNotAuthorized,
         ] {
-            let mut orch = new_orch();
-            // Roaming: #73 outside the HPLMN keeps its own handling without
-            // integrity protection (§5.3.20.2 4)).
-            orch.set_serving_tai(VISITED_TAI);
-            orch.start_registration(RegistrationType::InitialRegistration);
-            let pdu = build_registration_reject_pdu(cause, None);
-            let outs = orch.handle_downlink(&pdu);
-            assert!(
-                outs.contains(&MmOutput::PlmnSearchNeeded),
-                "cause {cause:?} must trigger PLMN search"
-            );
-            assert_eq!(
-                orch.state().mm_substate(),
-                MmSubState::DeregisteredPlmnSearch
-            );
+            let mut orch = registering_from_tai_not_in_list();
+            orch.identity.snpn_nid = Some("00000000001".to_string());
+            orch.handle_downlink(&build_registration_reject_pdu(cause, None));
+            assert!(!t3247_started(&orch), "{cause:?}");
+            assert!(orch.forbidden_tais_roaming().is_empty(), "{cause:?}");
+            assert!(orch.timers().t3511.is_running(), "{cause:?}");
         }
     }
 
@@ -18230,31 +18333,6 @@ mod tests {
             assert!(orch.equivalent_plmns().is_empty(), "{cause:?}");
             assert_eq!(orch.forbidden_plmns(), &[orch.identity.plmn_bcd]);
             assert_eq!(orch.up_down, 0);
-        }
-    }
-
-    /// §5.6.1.5: #11/#73 from an SNPN cell, and #74/#75 from a non-SNPN cell,
-    /// are abnormal (§5.6.1.7 i): the UE stays registered.
-    #[test]
-    fn snpn_mismatched_causes_are_abnormal() {
-        for (cause, snpn) in [
-            (MmCause::PlmnNotAllowed, true),
-            (MmCause::ServingNetworkNotAuthorized, true),
-            (MmCause::TemporarilyNotAuthorizedForSnpn, false),
-            (MmCause::PermanentlyNotAuthorizedForSnpn, false),
-        ] {
-            let mut orch = connected_without_user_plane_with_sr_in_flight();
-            orch.identity.snpn_nid = snpn.then(|| "000000000001".to_string());
-            let outs = reject_service_request(&mut orch, cause, None, 2);
-            assert!(outs.is_empty(), "{cause:?}: {outs:?}");
-            assert_eq!(
-                orch.state().mm_substate(),
-                MmSubState::RegisteredNormalService,
-                "{cause:?}"
-            );
-            assert!(orch.stored_guti().is_some(), "{cause:?}");
-            assert!(orch.forbidden_plmns().is_empty(), "{cause:?}");
-            assert!(orch.sr_backoff_until.is_some(), "{cause:?}");
         }
     }
 
