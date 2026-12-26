@@ -74,6 +74,7 @@
 //! ```
 
 pub mod connection;
+mod counter_check;
 pub mod drb_mirror;
 pub mod energy_saving;
 pub mod handover;

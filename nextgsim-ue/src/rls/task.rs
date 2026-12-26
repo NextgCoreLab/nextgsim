@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 use tokio::time::interval;
 use tracing::{debug, error, info, trace, warn};
 
+use nextgsim_rrc::procedures::counter_check::CountInfo;
+
 use crate::rrc::drb_sessions::DrbChanges;
 use crate::tasks::{NasMessage, RlfCause, RlsMessage, RrcMessage, Task, TaskMessage, UeTaskBase};
 
@@ -1968,6 +1970,28 @@ impl RlsTask {
         }
     }
 
+    /// The COUNTs of the last packet each DRB sent and received (TS 38.331 §5.3.6.3).
+    /// Without `drb-pdcp` a DRB has no PDCP entity, so there are none.
+    fn drb_counts(&self) -> Vec<CountInfo> {
+        #[cfg(feature = "drb-pdcp")]
+        {
+            self.pdcp_entities
+                .iter()
+                .filter_map(|(&drb_id, pdcp)| {
+                    Some(CountInfo {
+                        drb_id: u8::try_from(drb_id).ok()?,
+                        uplink: pdcp.tx_count_for_next_sdu().saturating_sub(1),
+                        downlink: pdcp.rx_next().saturating_sub(1),
+                    })
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "drb-pdcp"))]
+        {
+            Vec::new()
+        }
+    }
+
     async fn handle_rls_message(&mut self, msg: RlsMessage) {
         match msg {
             RlsMessage::AssignCurrentCell { cell_id } => self.handle_assign_current_cell(cell_id),
@@ -2035,6 +2059,16 @@ impl RlsTask {
             }
             RlsMessage::ResumeDrbs => self.resume_drbs().await,
             RlsMessage::ReestablishDrbs => self.reestablish_drbs().await,
+            RlsMessage::ReadDrbCounts { check, established } => {
+                let msg = RrcMessage::DrbCounts {
+                    check,
+                    established,
+                    counts: self.drb_counts(),
+                };
+                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
+                    error!("The COUNTs of the DRBs do not reach RRC: {e}");
+                }
+            }
             RlsMessage::SetUplinkQos { psi, classifier } => {
                 match classifier {
                     Some(classifier) => self.uplink_qos.insert(psi, classifier),
@@ -3147,6 +3181,56 @@ pub(crate) mod tests {
             RlcMode::UnacknowledgedMode,
             "after a release the DRB has no configuration, and PSI 1 is not in rlc_am_psis"
         );
+    }
+
+    /// #938: RRC gets the COUNTs of the last packets with the CounterCheck they are for.
+    /// Without `drb-pdcp` there are none.
+    #[tokio::test]
+    async fn rrc_gets_the_counts_of_the_drbs_938() {
+        use nextgsim_rrc::procedures::counter_check::{CountMsb, CounterCheckData};
+        let (task_base, _app_rx, _nas_rx, mut rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        #[cfg(feature = "drb-pdcp")]
+        {
+            let mut gnb = Pdcp::new(nextgsim_pdcp::PdcpConfig::default());
+            gnb.submit_sdu(&[0x45; 20], 0);
+            gnb.submit_sdu(&[0x45; 20], 0);
+            for pdu in gnb.take_transmittable(0) {
+                task.pdcp_entity_for(3).receive_pdu(&pdu, 0).expect("a PDU");
+            }
+            for _ in 0..4 {
+                task.pdcp_entity_for(3).submit_sdu(&[0x45; 20], 0);
+            }
+        }
+        let asked = CounterCheckData {
+            rrc_transaction_id: 1,
+            drbs: vec![CountMsb {
+                drb_id: 3,
+                uplink: 0,
+                downlink: 0,
+            }],
+        };
+        task.handle_rls_message(RlsMessage::ReadDrbCounts {
+            check: asked.clone(),
+            established: vec![3],
+        })
+        .await;
+        let Ok(TaskMessage::Message(RrcMessage::DrbCounts {
+            check,
+            established,
+            counts,
+        })) = rrc_rx.try_recv()
+        else {
+            panic!("no answer");
+        };
+        assert_eq!((check, established), (asked, vec![3]));
+        let expected = CountInfo {
+            drb_id: 3,
+            uplink: 3,
+            downlink: 1,
+        };
+        let expected = cfg!(feature = "drb-pdcp").then_some(expected);
+        assert_eq!(counts, Vec::from_iter(expected));
     }
 
     /// #988: a released DRB loses its entities and configuration, one that is set up

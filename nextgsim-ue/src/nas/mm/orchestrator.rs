@@ -65,7 +65,7 @@ use crate::timer::{
 
 use super::config_update::ConfigUpdateResult;
 use super::deregistration::{DeregistrationCause, DeregistrationProcedure};
-use super::persistence::{SecurityContextSnapshot, UeStateSnapshot};
+use super::persistence::{SecurityContextSnapshot, StoredConfiguredNssai, UeStateSnapshot};
 use super::state::{CmState, MmStateMachine, MmSubState, UpdateStatus};
 use super::uuaa::{UuaaProcedure, UuaaReaction, UuaaState};
 use crate::nas::lcs::{LcsEndpoint, ServingCell, Situation};
@@ -359,6 +359,14 @@ struct NssaiEntry {
     /// The entry exactly as it appeared, length octet included
     raw: Vec<u8>,
 }
+
+/// S-NSSAIs in a configured NSSAI at most (TS 24.501 §4.6.2.2)
+const MAX_CONFIGURED_S_NSSAIS: usize = 16;
+/// S-NSSAIs in a requested NSSAI at most (TS 24.501 §9.11.3.37)
+const MAX_REQUESTED_S_NSSAIS: usize = 8;
+/// Networks whose configured NSSAI the UE keeps; how many is its own choice (TS 24.501
+/// §4.6.2.2 NOTE 1). The oldest goes first.
+const MAX_CONFIGURED_NSSAI_NETWORKS: usize = 16;
 
 /// Parses a length-prefixed NSSAI IE value into its entries.
 ///
@@ -960,6 +968,18 @@ pub struct MmOrchestrator {
     /// The network asked for a registration with nothing but new slices to go with
     /// it: that registration names no AMF (TS 24.501 §5.3.1.1 a))
     registration_without_identity: bool,
+    /// The T3512 value that the network gave last, in seconds; 0 is deactivated, `None`
+    /// that none came yet (TS 24.501 §5.3.7)
+    t3512_secs: Option<u32>,
+    /// The AMF supports the strictly periodic registration timer: T3512 runs on in
+    /// 5GMM-CONNECTED mode (MICO indication IE, §5.3.7)
+    strictly_periodic_t3512: bool,
+    /// T3512 expired in a state that delays the periodic update (§5.3.7)
+    periodic_update_due: bool,
+    /// The UE is registered for emergency services
+    registered_for_emergency: bool,
+    /// The configured NSSAI of each network that sent one, the newest last (§4.6.2.2)
+    configured_nssai: Vec<StoredConfiguredNssai>,
     tai_list: Option<Vec<u8>>,
     allowed_nssai: Option<Vec<u8>>,
     /// S-NSSAIs the network has rejected (TS 24.501 §9.11.3.46), excluded from
@@ -1189,6 +1209,11 @@ impl MmOrchestrator {
             signalled_paging_identity: None,
             signalled_registered_identity: None,
             registration_without_identity: false,
+            t3512_secs: None,
+            strictly_periodic_t3512: false,
+            periodic_update_due: false,
+            registered_for_emergency: false,
+            configured_nssai: Vec::new(),
             tai_list: None,
             allowed_nssai: None,
             rejected_nssai: Vec::new(),
@@ -1491,6 +1516,7 @@ impl MmOrchestrator {
     pub fn restore_stored_state(&mut self, snapshot: UeStateSnapshot) {
         self.usim_invalid_events = snapshot.usim_invalid_events.min(USIM_INVALID_EVENTS_MAX);
         self.sqn_ms = snapshot.sqn_ms;
+        self.configured_nssai.clone_from(&snapshot.configured_nssai);
         // §5.5.1.2.2 b) to d): a 5G-GUTI of a PLMN is for a PLMN, one of an SNPN for
         // an SNPN. With another one the UE registers with its SUCI.
         let usable = self.guti_is_usable(snapshot.guti.as_deref(), snapshot.guti_nid.as_deref());
@@ -1602,6 +1628,7 @@ impl MmOrchestrator {
             supi: Some(self.identity.supi.clone()),
             usim_invalid_events: self.usim_invalid_events,
             sqn_ms: self.sqn_ms,
+            configured_nssai: self.configured_nssai.clone(),
         }
     }
 
@@ -1772,7 +1799,7 @@ impl MmOrchestrator {
     /// registration area". False when the UE has no S-NSSAI at all.
     fn every_s_nssai_rejected_one_for_the_area(&self) -> bool {
         let mut own = Vec::new();
-        for nssai in [&self.allowed_nssai, &self.identity.requested_nssai]
+        for nssai in [self.allowed_nssai(), self.configured_nssai()]
             .into_iter()
             .flatten()
         {
@@ -1791,19 +1818,65 @@ impl MmOrchestrator {
             })
     }
 
+    /// The configured NSSAI for the current PLMN or SNPN (TS 24.501 §4.6.2.2): the one
+    /// that the network gave, else that of the configuration file.
+    pub fn configured_nssai(&self) -> Option<&[u8]> {
+        let plmn = self.selected_plmn_bcd();
+        self.configured_nssai
+            .iter()
+            .find(|stored| stored.plmn == plmn && stored.nid == self.identity.snpn_nid)
+            .map(|stored| stored.nssai.as_slice())
+            .or(self.identity.requested_nssai.as_deref())
+    }
+
+    /// Store a new configured NSSAI for the current PLMN or SNPN (TS 24.501 §4.6.2.2 a),
+    /// #858). It replaces the one stored for that network, deletes the rejected NSSAI,
+    /// and takes from the pending NSSAI what it does not have. Returns false, with
+    /// nothing changed, for a value without an S-NSSAI.
+    fn store_configured_nssai(&mut self, value: &[u8]) -> bool {
+        let mut entries = parse_nssai_entries(value);
+        if entries.is_empty() {
+            warn!("Configured NSSAI without an S-NSSAI: ignored");
+            return false;
+        }
+        entries.truncate(MAX_CONFIGURED_S_NSSAIS);
+        let plmn = self.selected_plmn_bcd();
+        let nid = self.identity.snpn_nid.clone();
+        self.configured_nssai
+            .retain(|stored| stored.plmn != plmn || stored.nid != nid);
+        if self.configured_nssai.len() >= MAX_CONFIGURED_NSSAI_NETWORKS {
+            self.configured_nssai.remove(0);
+        }
+        info!(
+            "The network configured {} S-NSSAI(s): they replace the configured NSSAI",
+            entries.len()
+        );
+        self.rejected_nssai.clear();
+        if let Some(pending) = self.pending_nssai.take() {
+            let kept: Vec<u8> = parse_nssai_entries(&pending)
+                .into_iter()
+                .filter(|p| entries.iter().any(|e| e.sst == p.sst && e.sd == p.sd))
+                .flat_map(|p| p.raw)
+                .collect();
+            self.pending_nssai = Some(kept).filter(|kept| !kept.is_empty());
+        }
+        self.configured_nssai.push(StoredConfiguredNssai {
+            plmn,
+            nid,
+            nssai: entries.into_iter().flat_map(|e| e.raw).collect(),
+        });
+        true
+    }
+
     /// The Requested NSSAI to send in the next REGISTRATION REQUEST: the
-    /// configured requested NSSAI minus every S-NSSAI in the rejected NSSAI
-    /// (TS 24.501 §4.6.2.2).
+    /// configured NSSAI ([`Self::configured_nssai`]) minus every S-NSSAI in the
+    /// rejected NSSAI (TS 24.501 §4.6.2.2), and at most eight of them (§5.5.1.2.2).
     ///
     /// Returns `None` when every configured S-NSSAI has been rejected — the IE
     /// is then omitted rather than sent empty, since an empty Requested NSSAI
     /// would ask the network for a slice set it just refused.
     fn requested_nssai_for_registration(&self) -> Option<Vec<u8>> {
-        let configured = self.identity.requested_nssai.as_ref()?;
-        if self.rejected_nssai.is_empty() {
-            return Some(configured.clone());
-        }
-        let kept: Vec<u8> = parse_nssai_entries(configured)
+        let kept: Vec<u8> = parse_nssai_entries(self.configured_nssai()?)
             .into_iter()
             .filter(|entry| {
                 !self
@@ -1811,6 +1884,7 @@ impl MmOrchestrator {
                     .iter()
                     .any(|rejected| rejected.sst == entry.sst && rejected.sd == entry.sd)
             })
+            .take(MAX_REQUESTED_S_NSSAIS)
             .flat_map(|entry| entry.raw)
             .collect();
         if kept.is_empty() {
@@ -1875,6 +1949,16 @@ impl MmOrchestrator {
             persist = true;
         }
 
+        if let Some(ref nssai) = result.new_configured_nssai {
+            if self.store_configured_nssai(nssai) {
+                // TS 24.501 §4.6.2.2 a) 3)
+                if result.re_register && result.new_allowed_nssai.is_none() {
+                    self.allowed_nssai = None;
+                }
+                persist = true;
+            }
+        }
+
         if let Some(ref nssai) = result.new_allowed_nssai {
             self.allowed_nssai = Some(nssai.clone());
             self.drop_rejected_now_allowed(nssai);
@@ -1885,13 +1969,9 @@ impl MmOrchestrator {
         }
 
         if let Some(secs) = result.new_t3512_secs {
-            if secs > 0 {
-                self.timers.start_with_interval(TIMER_T3512, secs, true);
-                info!("T3512 (periodic registration) restarted by Configuration Update: {secs}s");
-            } else {
-                self.timers.stop(TIMER_T3512, true);
-                info!("T3512 deactivated by Configuration Update");
-            }
+            info!("Configuration Update: T3512 (periodic registration) is {secs}s, 0 is off");
+            self.t3512_secs = Some(secs);
+            self.apply_t3512();
         }
 
         // RACS (TS 24.501 §5.4.4.2): the deletion indication is applied before
@@ -2425,11 +2505,17 @@ impl MmOrchestrator {
         {
             self.stop_t3525(&format!("entered {substate:?}"));
         }
+        // TS 24.501 §5.3.7: 5GMM-DEREGISTERED stops T3512, however the UE got there.
+        if !self.has_registration() {
+            self.timers.stop(TIMER_T3512, true);
+            self.periodic_update_due = false;
+        }
         let events = self.timers.perform_tick();
         let mut outs = Vec::new();
         for ev in events {
             outs.extend(self.handle_timer_expiry(ev));
         }
+        outs.extend(self.start_due_periodic_update());
         // The end of the local Service Reject backoff (#313) is noticed here,
         // once: the deadline is cleared (the reject count, which sets the next
         // backoff, is not) and held uplink asks again.
@@ -2711,7 +2797,7 @@ impl MmOrchestrator {
                 // retry (nextgsim #275).
                 if self.pending_reg_type != RegistrationType::EmergencyRegistration {
                     info!("T3510 expired: releasing the NAS signalling connection locally");
-                    self.state.switch_cm_state(CmState::Idle);
+                    self.enter_cm_state(CmState::Idle);
                     self.rrc_inactive = false;
                     self.forget_secure_exchange();
                     outs.push(MmOutput::ReleaseConnectionLocally);
@@ -2736,14 +2822,7 @@ impl MmOrchestrator {
                     Vec::new()
                 }
             }
-            TIMER_T3512 => {
-                if self.state.is_registered() {
-                    info!("T3512 expired: starting periodic registration update");
-                    self.build_and_send_registration(RegistrationType::PeriodicRegistrationUpdating)
-                } else {
-                    Vec::new()
-                }
-            }
+            TIMER_T3512 => self.on_t3512_expiry(),
             TIMER_T3247 => self.handle_t3247_expiry(),
             TIMER_T3346 => self.on_t3346_over("T3346 expired"),
             TIMER_T3516 => {
@@ -2854,7 +2933,7 @@ impl MmOrchestrator {
         // "release locally any resources allocated for the service request
         // procedure": the connection the request opened from 5GMM-IDLE
         info!("T3517 expired on a request from 5GMM-IDLE: releasing the NAS signalling connection locally");
-        self.state.switch_cm_state(CmState::Idle);
+        self.enter_cm_state(CmState::Idle);
         self.rrc_inactive = false;
         self.forget_secure_exchange();
         vec![MmOutput::ReleaseConnectionLocally]
@@ -2880,6 +2959,98 @@ impl MmOrchestrator {
     /// Service request attempt counter (TS 24.501 §5.6.1.1)
     pub fn service_request_attempt_counter(&self) -> u32 {
         self.sr_attempt_counter
+    }
+
+    /// Whether the UE has a registration: 5GMM-REGISTERED, or an update of one that is
+    /// under way, for which the state machine says RM-DEREGISTERED.
+    fn has_registration(&self) -> bool {
+        self.state.is_registered()
+            || (self.state.mm_substate() == MmSubState::RegisteredInitiated
+                && self.pending_is_registration_update())
+    }
+
+    /// Enter 5GMM-IDLE or 5GMM-CONNECTED mode, with what that does to T3512 (TS 24.501
+    /// §5.3.7, #856): stopped in 5GMM-CONNECTED mode, RRC inactive indication included,
+    /// and started with its full value on the change to 5GMM-IDLE. With the strictly
+    /// periodic registration timer the mode does not matter to it.
+    fn enter_cm_state(&mut self, new: CmState) {
+        let was_idle = self.state.is_idle();
+        self.state.switch_cm_state(new);
+        if self.strictly_periodic_t3512 || was_idle == self.state.is_idle() {
+            return;
+        }
+        if was_idle {
+            self.timers.stop(TIMER_T3512, true);
+        } else if self.has_registration() {
+            self.start_t3512();
+        }
+    }
+
+    /// Start T3512 with the value of the network, or stop it if that deactivates it.
+    fn start_t3512(&mut self) {
+        match self.t3512_secs {
+            Some(secs) if secs > 0 => {
+                self.timers.start_with_interval(TIMER_T3512, secs, true);
+            }
+            _ => {
+                self.timers.stop(TIMER_T3512, true);
+            }
+        }
+    }
+
+    /// T3512 after a REGISTRATION ACCEPT or a new value (TS 24.501 §5.3.7): it runs in
+    /// 5GMM-IDLE mode, and with the strictly periodic registration timer in both modes.
+    fn apply_t3512(&mut self) {
+        if self.state.is_idle() || self.strictly_periodic_t3512 {
+            self.start_t3512();
+        } else {
+            self.timers.stop(TIMER_T3512, true);
+        }
+    }
+
+    /// T3512 expired (TS 24.501 §5.3.7, #856).
+    fn on_t3512_expiry(&mut self) -> Vec<MmOutput> {
+        if !self.has_registration() {
+            return Vec::new();
+        }
+        if self.state.is_connected() {
+            // a): only the strictly periodic timer runs in this mode.
+            if self.strictly_periodic_t3512 {
+                info!("T3512 expired in 5GMM-CONNECTED mode: restarted");
+                self.start_t3512();
+            }
+            return Vec::new();
+        }
+        if self.registered_for_emergency {
+            info!("T3512 expired in a registration for emergency services: locally de-registered");
+            self.registered_for_emergency = false;
+            self.end_deregistration();
+            return vec![MmOutput::ReleasePduSessionsLocally];
+        }
+        self.periodic_update_due = true;
+        self.start_due_periodic_update()
+    }
+
+    /// Start the periodic update that is due, in 5GMM-REGISTERED.NORMAL-SERVICE or
+    /// NON-ALLOWED-SERVICE: elsewhere it "is delayed until the UE returns to" one of
+    /// them (TS 24.501 §5.3.7).
+    fn start_due_periodic_update(&mut self) -> Vec<MmOutput> {
+        if !self.periodic_update_due {
+            return Vec::new();
+        }
+        if !matches!(
+            self.state.mm_substate(),
+            MmSubState::RegisteredNormalService | MmSubState::RegisteredNonAllowedService
+        ) {
+            debug!(
+                "Periodic registration update delayed in {}",
+                self.state.mm_substate()
+            );
+            return Vec::new();
+        }
+        self.periodic_update_due = false;
+        info!("T3512 expired: starting periodic registration update");
+        self.start_registration(RegistrationType::PeriodicRegistrationUpdating)
     }
 
     fn may_retry_registration(&self) -> bool {
@@ -3393,6 +3564,11 @@ impl MmOrchestrator {
         } else {
             warn!("Registration Accept without TAI list (network not strict)");
         }
+        // Before the rejected NSSAI of the same message: a new configured NSSAI deletes
+        // the stored one.
+        if let Some(ref nssai) = acc.configured_nssai {
+            self.store_configured_nssai(nssai);
+        }
         if let Some(ref nssai) = acc.allowed_nssai {
             self.allowed_nssai = Some(nssai.clone());
             // TS 24.501 §4.6.2.2 a) 3): a slice the network now allows is no
@@ -3432,17 +3608,22 @@ impl MmOrchestrator {
             );
         }
 
-        // Periodic registration timer (T3512, GPRS timer 3)
-        if let Some(t3512_byte) = acc.t3512_value {
-            let timer3 = GprsTimer3::from_byte(t3512_byte);
-            let secs = timer3.to_seconds();
-            if secs > 0 {
-                self.timers.start_with_timer3(TIMER_T3512, timer3, true);
-                info!("T3512 (periodic registration) started: {secs}s");
-            } else {
-                self.timers.stop(TIMER_T3512, true);
-            }
+        // An update keeps what the registration is for.
+        if !self.pending_is_registration_update() {
+            self.registered_for_emergency = self.in_emergency_context();
         }
+        // Periodic registration timer (T3512, GPRS timer 3). Without the IE "the UE
+        // shall use the value currently stored" (§5.5.1.3.4).
+        if let Some(t3512_byte) = acc.t3512_value {
+            let secs = GprsTimer3::from_byte(t3512_byte).to_seconds();
+            info!("T3512 (periodic registration) is {secs}s, 0 is off");
+            self.t3512_secs = Some(secs);
+        }
+        self.strictly_periodic_t3512 = acc
+            .mico_indication
+            .is_some_and(|mico| mico.strictly_periodic);
+        self.periodic_update_due = false;
+        self.apply_t3512();
         // T3502 value for attempt-counter exhaustion handling
         if let Some(t3502_byte) = acc.t3502_value {
             self.t3502_value = Some(GprsTimer3::from_byte(t3502_byte));
@@ -4568,7 +4749,12 @@ impl MmOrchestrator {
         // is worse than not persisting at all, because the UE would look
         // registered to itself and be rejected on every attempt.
         if let Some(ref path) = self.state_file {
-            let kept = UeStateSnapshot::keep_sqn_ms(path, &self.identity.supi, self.sqn_ms);
+            let kept = UeStateSnapshot::delete_registration(
+                path,
+                &self.identity.supi,
+                self.sqn_ms,
+                &self.configured_nssai,
+            );
             if let Err(e) = kept {
                 warn!(
                     "registration context deleted but stored state at {} survives ({e}): a \
@@ -6271,7 +6457,7 @@ impl MmOrchestrator {
         self.res_star = None;
         self.state
             .switch_mm_state(MmSubState::RegisteredNormalService);
-        self.state.switch_cm_state(CmState::Connected);
+        self.enter_cm_state(CmState::Connected);
 
         // TS 24.501 §5.6.1.4.1 a): the UE shall locally release every PDU
         // session that is in neither PDU SESSION INACTIVE nor PDU SESSION
@@ -7427,7 +7613,7 @@ impl MmOrchestrator {
     /// inferred (#643); RRC inactive indication ends too (#726). The pending
     /// procedures are the caller's business.
     fn enter_5gmm_idle(&mut self) {
-        self.state.switch_cm_state(CmState::Idle);
+        self.enter_cm_state(CmState::Idle);
         self.rrc_inactive = false;
         self.rrc_resume_requested = false;
         self.barred = AccessCategories::NONE;
@@ -7492,7 +7678,7 @@ impl MmOrchestrator {
     /// is a connection without a secure exchange, like a setup.
     pub fn on_rrc_connection_resumed(&mut self) {
         let was_inactive = self.is_rrc_inactive();
-        self.state.switch_cm_state(CmState::Connected);
+        self.enter_cm_state(CmState::Connected);
         self.rrc_inactive = false;
         self.rrc_resume_requested = false;
         // A resume RRC made on its own (RAN paging, mt-Access, which T302 does
@@ -7547,7 +7733,7 @@ impl MmOrchestrator {
         // A registration the barring kept from starting still waits for the
         // alleviation (§5.2.3.2.7 d)).
         self.barred = AccessCategories::NONE;
-        self.state.switch_cm_state(CmState::Connected);
+        self.enter_cm_state(CmState::Connected);
     }
 
     /// The lower layers indicated a fallback of the RRC connection (#669, TS
@@ -7673,7 +7859,7 @@ impl MmOrchestrator {
     /// own SERVICE REQUEST ([`Self::on_paging`], #739).
     fn release_nas_signalling_connection(&mut self, retry_held_uplink: bool) -> Vec<MmOutput> {
         let was_inactive = self.is_rrc_inactive();
-        self.state.switch_cm_state(CmState::Idle);
+        self.enter_cm_state(CmState::Idle);
         // TS 24.501 §5.5.2.2.6 a): so does a de-registration (#606).
         self.abort_deregistration("NAS signalling connection released");
         // TS 24.501 §5.6.1.7: a lower-layer release or failure before the
@@ -8735,6 +8921,7 @@ mod tests {
         IeUeSecurityCapability, RegistrationResultValue, SmsOverNasAllowed,
     };
     use nextgsim_nas::security::SecurityContextState;
+    use nextgsim_nas::{IeMicoIndication, RegistrationAreaAllocationIndication};
 
     /// 3GPP TS 35.207 Test Set 1 credentials (real Milenage vectors)
     const TEST_K: [u8; 16] = [
@@ -26544,5 +26731,322 @@ mod tests {
                 "accept {count}"
             );
         }
+    }
+
+    /// A REGISTRATION ACCEPT with a T3512 of 30 minutes, changed by `with`.
+    fn accept_with(with: impl FnOnce(&mut RegistrationAccept)) -> Vec<u8> {
+        let mut acc = RegistrationAccept::new(Ie5gsRegistrationResult::new(
+            SmsOverNasAllowed::NotAllowed,
+            RegistrationResultValue::ThreeGppAccess,
+        ));
+        acc.tai_list = Some(vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x01]);
+        acc.allowed_nssai = Some(vec![0x01, 0x01]);
+        acc.t3512_value = Some(0b000_00011); // unit 000 = 10 minutes, value 3
+        with(&mut acc);
+        let mut pdu = Vec::new();
+        acc.encode(&mut pdu);
+        pdu
+    }
+
+    /// A UE in 5GMM-CONNECTED mode that got the accept of `with`.
+    fn connected_with_accept(with: impl FnOnce(&mut RegistrationAccept)) -> MmOrchestrator {
+        let mut orch = establish_security_context();
+        orch.on_rrc_connection_setup();
+        let acc = protect_downlink(&orch, &accept_with(with), 1);
+        orch.handle_downlink(&acc);
+        assert!(orch.state().is_registered());
+        orch
+    }
+
+    fn t3512_expires(orch: &mut MmOrchestrator) -> Vec<MmOutput> {
+        orch.timers.stop(TIMER_T3512, false);
+        orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3512, true, 1))
+    }
+
+    /// **#856**, TS 24.501 §5.3.7: T3512 does not run in 5GMM-CONNECTED mode, RRC
+    /// inactive indication included, and starts with its full value on the change to
+    /// 5GMM-IDLE.
+    #[test]
+    fn t3512_runs_in_idle_mode_only_856() {
+        let mut orch = connected_with_accept(|_| {});
+        assert!(!orch.timers().t3512.is_running(), "connected");
+
+        orch.on_nas_signalling_connection_released();
+        assert!(orch.timers().t3512.is_running(), "idle");
+        assert_eq!(orch.timers().t3512.interval(), 1800);
+
+        orch.on_rrc_connection_setup();
+        assert!(!orch.timers().t3512.is_running(), "connected again");
+        orch.rrc_inactive = true;
+        assert!(orch.is_rrc_inactive() && !orch.timers().t3512.is_running());
+        orch.enter_5gmm_idle();
+        assert!(orch.timers().t3512.is_running(), "idle from RRC inactive");
+        assert_eq!(orch.timers().t3512.interval(), 1800);
+    }
+
+    /// **#856**: a value of zero, or a deactivated timer, starts nothing; an accept
+    /// without the IE leaves the stored value (§5.5.1.3.4).
+    #[test]
+    fn t3512_uses_the_value_of_the_network_856() {
+        for off in [0b000_00000, 0b111_00000] {
+            let mut orch = connected_with_accept(|acc| acc.t3512_value = Some(off));
+            orch.on_nas_signalling_connection_released();
+            assert!(!orch.timers().t3512.is_running(), "{off:#010b}");
+        }
+
+        let mut orch = connected_with_accept(|_| {});
+        orch.pending_reg_type = RegistrationType::MobilityRegistrationUpdating;
+        let acc = protect_downlink(&orch, &accept_with(|acc| acc.t3512_value = None), 2);
+        orch.handle_downlink(&acc);
+        orch.on_nas_signalling_connection_released();
+        assert!(orch.timers().t3512.is_running());
+        assert_eq!(orch.timers().t3512.interval(), 1800, "the stored value");
+    }
+
+    /// **#856**: a new value of a CONFIGURATION UPDATE COMMAND, which comes in
+    /// 5GMM-CONNECTED mode, counts from the return to 5GMM-IDLE.
+    #[test]
+    fn a_config_update_t3512_waits_for_idle_mode_856() {
+        let mut orch = connected_with_accept(|_| {});
+        let mut cmd = ConfigurationUpdateCommand::new();
+        cmd.t3512_value_secs = Some(600);
+        orch.apply_config_update(&config_update_result(cmd));
+        assert!(!orch.timers().t3512.is_running());
+        orch.on_nas_signalling_connection_released();
+        assert!(orch.timers().t3512.is_running());
+        assert_eq!(orch.timers().t3512.interval(), 600);
+    }
+
+    /// **#856**, TS 24.501 §5.3.7 a): with "strictly periodic registration timer
+    /// supported" T3512 runs from the registration on, over the changes of mode, and
+    /// its expiry in 5GMM-CONNECTED mode only starts it again.
+    #[test]
+    fn the_strictly_periodic_t3512_runs_in_both_modes_856() {
+        let mut orch = connected_with_accept(|acc| {
+            let mut mico =
+                IeMicoIndication::new(RegistrationAreaAllocationIndication::NotAllocated);
+            mico.strictly_periodic = true;
+            acc.mico_indication = Some(mico);
+        });
+        assert!(orch.timers().t3512.is_running(), "from the accept on");
+
+        assert!(t3512_expires(&mut orch).is_empty(), "no update");
+        assert!(orch.timers().t3512.is_running(), "started again");
+
+        // Neither stopped nor reset: a stopped timer would be started by a reset.
+        orch.timers.stop(TIMER_T3512, false);
+        orch.on_nas_signalling_connection_released();
+        assert!(!orch.timers().t3512.is_running(), "not reset");
+        orch.start_t3512();
+        orch.on_rrc_connection_setup();
+        assert!(orch.timers().t3512.is_running(), "not stopped");
+
+        orch.on_nas_signalling_connection_released();
+        assert!(!sent_pdus_856(&t3512_expires(&mut orch)).is_empty());
+        assert_eq!(
+            orch.pending_reg_type,
+            RegistrationType::PeriodicRegistrationUpdating
+        );
+    }
+
+    fn sent_pdus_856(outs: &[MmOutput]) -> Vec<&MmOutput> {
+        outs.iter()
+            .filter(|o| matches!(o, MmOutput::SendNasPdu(_)))
+            .collect()
+    }
+
+    /// **#856**, TS 24.501 §5.3.7: a UE registered for emergency services sends no
+    /// periodic update: it is locally de-registered.
+    #[test]
+    fn t3512_expiry_ends_an_emergency_registration_856() {
+        let mut orch = establish_security_context();
+        orch.on_rrc_connection_setup();
+        orch.pending_reg_type = RegistrationType::EmergencyRegistration;
+        let acc = protect_downlink(&orch, &accept_with(|_| {}), 1);
+        orch.handle_downlink(&acc);
+        assert!(orch.state().is_registered());
+        orch.on_nas_signalling_connection_released();
+        assert!(orch.timers().t3512.is_running());
+
+        let outs = t3512_expires(&mut orch);
+        assert_eq!(outs, vec![MmOutput::ReleasePduSessionsLocally]);
+        assert!(orch.state().is_deregistered());
+        assert!(!orch.timers().t3512.is_running());
+    }
+
+    /// **#856**, TS 24.501 §5.3.7: out of NORMAL-SERVICE and NON-ALLOWED-SERVICE the
+    /// periodic update waits until the UE is back in one of them.
+    #[test]
+    fn the_periodic_update_waits_for_normal_service_856() {
+        for back in [
+            MmSubState::RegisteredNormalService,
+            MmSubState::RegisteredNonAllowedService,
+        ] {
+            let mut orch = connected_with_accept(|_| {});
+            orch.on_nas_signalling_connection_released();
+            orch.state_mut()
+                .switch_mm_state(MmSubState::RegisteredLimitedService);
+            assert!(t3512_expires(&mut orch).is_empty());
+            assert!(sent_pdus_856(&orch.tick()).is_empty(), "still waiting");
+
+            orch.state_mut().switch_mm_state(back);
+            assert_eq!(sent_pdus_856(&orch.tick()).len(), 1, "{back:?}");
+            assert_eq!(
+                orch.pending_reg_type,
+                RegistrationType::PeriodicRegistrationUpdating
+            );
+            assert!(sent_pdus_856(&orch.tick()).is_empty(), "sent once");
+        }
+    }
+
+    /// **#856**: 5GMM-DEREGISTERED stops T3512 and drops an update that waits.
+    #[test]
+    fn t3512_stops_when_the_registration_ends_856() {
+        let mut orch = connected_with_accept(|_| {});
+        orch.on_nas_signalling_connection_released();
+        orch.periodic_update_due = true;
+        orch.state_mut()
+            .switch_mm_state(MmSubState::DeregisteredNormalService);
+        assert!(orch.tick().is_empty());
+        assert!(!orch.timers().t3512.is_running());
+        assert!(!orch.periodic_update_due);
+    }
+
+    /// SST 3 without an SD, and SST 2 with an SD and the mapped S-NSSAI of the home
+    /// network
+    const NETWORK_NSSAI_858: [u8; 11] = [
+        0x01, 0x03, 0x08, 0x02, 0xAA, 0xBB, 0xCC, 0x05, 0x01, 0x02, 0x03,
+    ];
+
+    /// **#858**, TS 24.501 §5.5.1.2.4, §4.6.2.2: the configured NSSAI of a REGISTRATION
+    /// ACCEPT replaces that of the configuration file in the next requested NSSAI. It
+    /// deletes the stored rejected NSSAI, and the one of the same message counts.
+    #[test]
+    fn the_configured_nssai_of_an_accept_is_requested_next_858() {
+        let mut orch = connected_with_accept(|_| {});
+        assert_eq!(orch.configured_nssai(), Some(&[0x01, 0x01][..]), "the file");
+        orch.store_rejected_nssai(&[0x10, 0x03]);
+
+        let acc = accept_with(|acc| {
+            acc.configured_nssai = Some(NETWORK_NSSAI_858.to_vec());
+            acc.rejected_nssai = Some(vec![0x10, 0x09]);
+        });
+        orch.handle_downlink(&protect_downlink(&orch, &acc, 2));
+        assert_eq!(orch.configured_nssai(), Some(&NETWORK_NSSAI_858[..]));
+        let rejected: Vec<u8> = orch.rejected_nssai().iter().map(|r| r.sst).collect();
+        assert_eq!(rejected, [9], "the old one is deleted, the new one kept");
+        assert_eq!(
+            requested_nssai_in_the_next_request(&mut orch),
+            Some(NETWORK_NSSAI_858.to_vec()),
+            "with the mapped S-NSSAI"
+        );
+    }
+
+    /// **#858**, TS 24.501 §5.4.4.3, §4.6.2.2 a) 3) to 5): the same for a CONFIGURATION
+    /// UPDATE COMMAND, which also deletes the allowed NSSAI when it asks for a
+    /// registration and brings no new one.
+    #[test]
+    fn the_configured_nssai_of_a_config_update_is_requested_next_858() {
+        for (registration_requested, new_allowed, expected) in [
+            (true, None, None),
+            (false, None, Some(vec![0x01, 0x01])),
+            (true, Some(vec![0x01, 0x03]), Some(vec![0x01, 0x03])),
+        ] {
+            let mut orch = connected_with_accept(|_| {});
+            orch.store_rejected_nssai(&[0x10, 0x03]);
+            // SST 1 is not in the new configured NSSAI, SST 3 is.
+            orch.pending_nssai = Some(vec![0x01, 0x01, 0x01, 0x03]);
+            let mut result = config_update_result(ConfigurationUpdateCommand::new());
+            result.new_configured_nssai = Some(NETWORK_NSSAI_858.to_vec());
+            result.new_allowed_nssai = new_allowed;
+            result.re_register = registration_requested;
+            orch.apply_config_update(&result);
+
+            assert_eq!(orch.allowed_nssai().map(<[u8]>::to_vec), expected);
+            assert!(orch.rejected_nssai().is_empty());
+            assert_eq!(orch.pending_nssai(), Some(&[0x01, 0x03][..]));
+            assert_eq!(
+                requested_nssai_in_the_next_request(&mut orch),
+                Some(NETWORK_NSSAI_858.to_vec())
+            );
+        }
+    }
+
+    /// **#858**, TS 24.501 §4.6.2.2: a configured NSSAI is for the PLMN or SNPN that
+    /// gave it. Another network gets that of the configuration file.
+    #[test]
+    fn a_configured_nssai_is_of_one_network_858() {
+        let mut orch = new_orch();
+        let home = orch.identity.plmn_bcd;
+        let tai = |plmn: [u8; 3]| Some([plmn[0], plmn[1], plmn[2], 0, 0, 1]);
+        let visited = [0x99, 0xF9, 0x08];
+        assert!(orch.store_configured_nssai(&[0x01, 0x03]));
+
+        orch.serving_tai = tai(visited);
+        assert_eq!(orch.configured_nssai(), Some(&[0x01, 0x01][..]));
+        assert!(orch.store_configured_nssai(&[0x01, 0x04]));
+        assert_eq!(orch.configured_nssai(), Some(&[0x01, 0x04][..]));
+
+        orch.serving_tai = tai(home);
+        assert_eq!(orch.configured_nssai(), Some(&[0x01, 0x03][..]));
+        assert!(orch.store_configured_nssai(&[0x01, 0x05]));
+        assert_eq!(orch.configured_nssai(), Some(&[0x01, 0x05][..]), "replaced");
+        assert_eq!(orch.configured_nssai.len(), 2);
+
+        orch.identity.snpn_nid = Some("7AB01234567".to_string());
+        assert_eq!(orch.configured_nssai(), Some(&[0x01, 0x01][..]), "an SNPN");
+    }
+
+    /// **#858**: the limits. A value without an S-NSSAI changes nothing; at most 16
+    /// S-NSSAIs are stored (§4.6.2.2) and at most 8 requested (§5.5.1.2.2).
+    #[test]
+    fn the_configured_nssai_keeps_to_its_limits_858() {
+        let mut orch = new_orch();
+        orch.store_rejected_nssai(&[0x10, 0x03]);
+        for bad in [&[][..], &[0x00], &[0x04, 0x01]] {
+            assert!(!orch.store_configured_nssai(bad), "{bad:?}");
+        }
+        assert_eq!(orch.configured_nssai(), Some(&[0x01, 0x01][..]));
+        assert_eq!(orch.rejected_nssai().len(), 1);
+
+        let entries = |ssts: std::ops::RangeInclusive<u8>| -> Vec<u8> {
+            ssts.flat_map(|sst| [0x01, sst]).collect()
+        };
+        assert!(orch.store_configured_nssai(&entries(1..=17)));
+        assert_eq!(orch.configured_nssai(), Some(&entries(1..=16)[..]));
+        // The rejected ones do not count.
+        orch.store_rejected_nssai(&[0x10, 0x01]);
+        assert_eq!(
+            requested_nssai_in_the_next_request(&mut orch),
+            Some(entries(2..=9))
+        );
+
+        for tac_plmn in 0..=(MAX_CONFIGURED_NSSAI_NETWORKS as u8) {
+            orch.serving_tai = Some([0x10, 0xF1, tac_plmn, 0, 0, 1]);
+            assert!(orch.store_configured_nssai(&[0x01, 0x07]));
+        }
+        assert_eq!(orch.configured_nssai.len(), MAX_CONFIGURED_NSSAI_NETWORKS);
+        assert_eq!(orch.configured_nssai(), Some(&[0x01, 0x07][..]));
+    }
+
+    /// **#858**, TS 24.501 Annex C: the configured NSSAI is in the state file. It
+    /// survives a restart, and the end of the registration too.
+    #[test]
+    fn the_configured_nssai_survives_a_restart_858() {
+        let (config, path) = state_file_config("configured-nssai");
+        let mut orch = MmOrchestrator::from_config(test_identity(), &config);
+        let mut cmd = command_with_guti(CONFIG_UPDATE_GUTI.to_vec());
+        cmd.configured_nssai = Some(NETWORK_NSSAI_858.to_vec());
+        orch.apply_config_update(&config_update_result(cmd));
+
+        let restarted = MmOrchestrator::from_config(test_identity(), &config);
+        assert!(restarted.stored_guti().is_some());
+        assert_eq!(restarted.configured_nssai(), Some(&NETWORK_NSSAI_858[..]));
+
+        orch.delete_registration_context();
+        let restarted = MmOrchestrator::from_config(test_identity(), &config);
+        assert!(restarted.stored_guti().is_none());
+        assert_eq!(restarted.configured_nssai(), Some(&NETWORK_NSSAI_858[..]));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

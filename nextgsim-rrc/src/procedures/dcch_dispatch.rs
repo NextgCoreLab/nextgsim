@@ -81,6 +81,9 @@ pub const SIM_RECONFIGURATION_WITH_CHO: u8 = 0x8D;
 /// one.
 pub const SIM_RECONFIGURATION_WITH_SCELL: u8 = 0x8E;
 
+use super::counter_check::{
+    read_counter_check, read_counter_check_response, CounterCheckData, CounterCheckResponseData,
+};
 use super::information_transfer::{
     parse_dl_information_transfer, parse_ul_information_transfer, DlInformationTransferData,
     UlInformationTransferData,
@@ -139,6 +142,8 @@ pub enum UlDcchMessage {
         /// The `rrc-TransactionIdentifier` being refused.
         rrc_transaction_id: u8,
     },
+    /// `counterCheckResponse` (c1 index 10, #938).
+    CounterCheckResponse(CounterCheckResponseData),
     /// `sidelinkUEInformationNR` (`messageClassExtension.c2` index 4) — the UE's
     /// sidelink resource request (TS 38.331 §5.8.3, issue #141).
     ///
@@ -208,6 +213,12 @@ pub fn dispatch_ul_dcch(bytes: &[u8]) -> Result<UlDcchMessage, RrcCodecError> {
                 rrc_transaction_id: failure.rrc_transaction_identifier.0,
             }
         }
+        UL_DCCH_MessageType_c1::CounterCheckResponse(response) => {
+            match read_counter_check_response(response) {
+                Some(data) => UlDcchMessage::CounterCheckResponse(data),
+                None => UlDcchMessage::Unsupported,
+            }
+        }
         _ => UlDcchMessage::Unsupported,
     };
 
@@ -237,9 +248,10 @@ pub enum DlDcchMessage {
     DlInformationTransfer(DlInformationTransferData),
     /// `ueCapabilityEnquiry` (c1 index 6).
     UeCapabilityEnquiry(UeCapabilityEnquiryData),
-    /// A well-formed DL-DCCH-Message the UE does not dispatch on: `counterCheck`
-    /// (index 7), `mobilityFromNRCommand` (index 8), a spare, or
-    /// `messageClassExtension`.
+    /// `counterCheck` (c1 index 7, #938).
+    CounterCheck(CounterCheckData),
+    /// A well-formed DL-DCCH-Message the UE does not dispatch on:
+    /// `mobilityFromNRCommand` (index 8), a spare, or `messageClassExtension`.
     Unsupported,
 }
 
@@ -277,6 +289,10 @@ pub fn dispatch_dl_dcch(bytes: &[u8]) -> Result<DlDcchMessage, RrcCodecError> {
         DL_DCCH_MessageType_c1::UeCapabilityEnquiry(_) => {
             DlDcchMessage::UeCapabilityEnquiry(parse_error(parse_ue_capability_enquiry(&msg))?)
         }
+        DL_DCCH_MessageType_c1::CounterCheck(check) => match read_counter_check(check) {
+            Some(data) => DlDcchMessage::CounterCheck(data),
+            None => DlDcchMessage::Unsupported,
+        },
         _ => DlDcchMessage::Unsupported,
     };
 
@@ -799,9 +815,9 @@ mod tests {
         assert_eq!(leading, vec![0x20, 0x22, 0x24, 0x26], "tid moves bits 5-6");
     }
 
-    /// `counterCheck` and `mobilityFromNRCommand` have no UE handler. They must
-    /// be NAMED unsupported rather than fall into a sibling's arm — the same
-    /// property, for the messages we deliberately do not act on.
+    /// `mobilityFromNRCommand` has no UE handler. It must be NAMED unsupported
+    /// rather than fall into a sibling's arm — the same property, for the
+    /// messages we deliberately do not act on.
     #[test]
     fn a_non_dispatched_dl_dcch_message_is_named_unsupported() {
         // Leading bit 1 selects messageClassExtension (an empty SEQUENCE).

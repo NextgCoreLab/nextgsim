@@ -802,6 +802,15 @@ pub enum RrcMessage {
         /// The equivalent PLMNs (TS 24.501 §5.5.1.2.4).
         equivalent: Vec<crate::rrc::cell_selection::Plmn>,
     },
+    /// The COUNTs of the DRBs (from RLS, #938), as [`RlsMessage::ReadDrbCounts`] asked.
+    DrbCounts {
+        /// The CounterCheck to answer
+        check: nextgsim_rrc::procedures::counter_check::CounterCheckData,
+        /// The DRBs established when it came
+        established: Vec<u8>,
+        /// The COUNTs of the DRBs that have a PDCP entity
+        counts: Vec<nextgsim_rrc::procedures::counter_check::CountInfo>,
+    },
     /// Local release connection (from NAS)
     LocalReleaseConnection {
         /// Treat as barred
@@ -1212,6 +1221,14 @@ pub enum RlsMessage {
     /// reconfiguration with sync (handover) moved the UE to a target whose
     /// entities start fresh (TS 38.323 §5.1.2, TS 38.322 §5.1.2).
     ReestablishDrbs,
+    /// Asks for the COUNTs of the DRBs (from RRC, #938): the gNB sent a CounterCheck.
+    /// Answered with [`RrcMessage::DrbCounts`].
+    ReadDrbCounts {
+        /// The CounterCheck
+        check: nextgsim_rrc::procedures::counter_check::CounterCheckData,
+        /// The DRBs established when it came
+        established: Vec<u8>,
+    },
     /// The QoS rules that give each uplink packet of a PDU session its QoS flow (from
     /// NAS, TS 24.501 §6.2.5.1.3); `None` when the session is gone.
     SetUplinkQos {

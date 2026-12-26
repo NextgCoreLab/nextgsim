@@ -20,6 +20,9 @@ use nextgsim_rrc::procedures::conditional_handover::{
     encode_cho_config, A3Offset, ChoCandidateCell, ChoCondition, ChoConfig, ChoTargetCellConfig,
     EventA3Condition, Hysteresis, TimeToTrigger,
 };
+use nextgsim_rrc::procedures::counter_check::{
+    encode_counter_check, CountInfo, CounterCheckData, CounterCheckResponseData,
+};
 use nextgsim_rrc::procedures::dcch_dispatch::{
     dispatch_ul_dcch, UlDcchMessage, SIM_RECONFIGURATION_WITH_CHO, SIM_RECONFIGURATION_WITH_SCELL,
 };
@@ -101,6 +104,7 @@ use super::connection::{
     ReestablishmentRequest, ResumeRejection, ResumeRequestPresented, RrcConnectionManager,
     SuspendParams,
 };
+use super::counter_check::{counts_to_check, judge, CounterCheckState};
 use super::handover::{measurement_report_from, GnbHandoverManager, HandoverDecision};
 use super::meas::a3_meas_config_params;
 use super::sidelink::{
@@ -113,8 +117,8 @@ use super::system_info::{
 };
 use super::transaction::{RrcProcedure, TidVerification, C5_TYPED_DCCH_DISPATCH};
 use super::ue_context::{
-    NewKgnb, PendingKeyChange, PendingReestablishment, ReestablishmentSecurity, RrcUeContext,
-    RrcUeContextManager, Srb2Counts, SuspendedIdentity,
+    NewKgnb, NextHop, PendingKeyChange, PendingReestablishment, ReestablishmentSecurity,
+    RrcUeContext, RrcUeContextManager, Srb2Counts, SuspendedIdentity,
 };
 use super::warning::{WarningBroadcasts, WarningCell};
 use nextgsim_ngap::procedures::warning::{
@@ -194,20 +198,23 @@ fn redcap_mismatch(ue_id: i32, indicated: bool, declared: bool) -> Option<String
     ))
 }
 
-/// `sec` re-keyed horizontally for the cell `pci`: KgNB* = KDF(KgNB, PCI,
-/// ARFCN-DL) (TS 33.501 Annex A.11) and new K_RRCint / K_RRCenc from it with
-/// the same algorithms (§6.11: "derive new RRC keys ... based on the K_(gNB)
-/// and the AS algorithms used in source cell"). This gNB holds no unused
-/// {NH, NCC}, so it signals the current NCC and the derivation is horizontal.
+/// `sec` re-keyed for the cell `pci`: KgNB* = KDF(key, PCI, ARFCN-DL) (TS 33.501
+/// Annex A.11) and new K_RRCint / K_RRCenc from it with the same algorithms (§6.11:
+/// "derive new RRC keys ... based on the K_(gNB) and the AS algorithms used in source
+/// cell"). With an unused {NH, NCC} pair the key is its NH, which is used up then
+/// (vertical); without one it is the KgNB, and the NCC stays (horizontal).
 fn rekeyed_security(
     sec: &ReestablishmentSecurity,
     pci: u16,
     arfcn: u32,
 ) -> ReestablishmentSecurity {
     use nextgsim_crypto::kdf::{derive_kgnb_star, derive_rrc_up_key, AlgorithmTypeDistinguisher};
-    let kgnb_star = derive_kgnb_star(&sec.kgnb, pci, arfcn);
+    let key = sec.next_hop.map_or(sec.kgnb, |pair| pair.nh);
+    let kgnb_star = derive_kgnb_star(&key, pci, arfcn);
     ReestablishmentSecurity {
         kgnb: kgnb_star,
+        next_hop_chaining_count: sec.next_key_ncc(),
+        next_hop: None,
         k_rrc_int: derive_rrc_up_key(
             &kgnb_star,
             AlgorithmTypeDistinguisher::RrcInt,
@@ -1432,6 +1439,10 @@ impl RrcTask {
             }
             Ok(UlDcchMessage::SidelinkUeInformation(request)) => {
                 self.handle_sidelink_ue_information(ue_id, &request).await;
+                true
+            }
+            Ok(UlDcchMessage::CounterCheckResponse(response)) => {
+                self.handle_counter_check_response(ue_id, response).await;
                 true
             }
             Ok(UlDcchMessage::Unsupported) => false,
@@ -3078,6 +3089,10 @@ impl RrcTask {
             ctx.drb_mirror.apply_reconfiguration(pdu.data(), |psi| {
                 crate::rls::task::drb_rlc_mode(config, psi)
             });
+            // It can set up a DRB again, at COUNT 0
+            if ctx.counter_check.take().is_some() {
+                info!("UE[{ue_id}]: the counter check ends, its DRBs are reconfigured");
+            }
         }
         self.send_rrc_message(ue_id, RrcChannel::DlDcch, pdu).await;
         // §5.3.5.5.9: a secondary cell is added by a reconfiguration too, and only
@@ -3355,8 +3370,7 @@ impl RrcTask {
         }
     }
 
-    /// Re-keys SRB1 horizontally to KgNB* = KDF(KgNB, `pci`, ARFCN-DL)
-    /// (TS 33.501 Annex A.11) and tells the NGAP task, which re-keys the AS
+    /// Re-keys SRB1 to KgNB* ([`rekeyed_security`]) and tells the NGAP task, which re-keys the AS
     /// context and the DRBs (#325).
     async fn rekey_srb1(&mut self, ue_id: i32, pci: u16, why: &str) {
         let arfcn = self.task_base.config.dl_arfcn;
@@ -3370,7 +3384,7 @@ impl RrcTask {
         let kgnb_star = sec.kgnb;
         info!(
             "UE[{ue_id}]: {why} re-keyed SRB1 from KgNB* (PCI {pci}, ARFCN-DL {arfcn}, NCC \
-             {}, horizontal)",
+             {})",
             sec.next_hop_chaining_count
         );
         let _ = self
@@ -3411,6 +3425,29 @@ impl RrcTask {
                 "Dropping re-establishment security for UE[{}]: no RRC context",
                 ue_id
             ),
+        }
+    }
+
+    /// Stores the {NH, NCC} pair of a Path Switch Request Acknowledge for the next key
+    /// of the UE (TS 33.501 §6.9.2.3.2, #897).
+    ///
+    /// Not for a UE that was suspended before it came: the UE has the NCC for its resume
+    /// already. The AMF counts on, so its next pair serves as well.
+    ///
+    /// Public because it is a real message-handler entry point the in-process
+    /// cross-end test drives (`tests/src/rrc_handshake.rs`).
+    pub fn store_next_hop(&mut self, ue_id: i32, next_hop: NextHop) {
+        let stored = self
+            .ue_manager
+            .try_find_ue_mut(ue_id)
+            .is_some_and(|ctx| ctx.store_next_hop(next_hop));
+        if stored {
+            info!(
+                "UE[{ue_id}]: the NH of NCC {} is stored for its next key",
+                next_hop.ncc
+            );
+        } else {
+            info!("UE[{ue_id}] has no connection with keys: its new NH is not stored");
         }
     }
 
@@ -5006,6 +5043,8 @@ impl RrcTask {
                 if let Some(new) = new_kgnb {
                     from.kgnb = new.kgnb;
                     from.next_hop_chaining_count = 0;
+                    // An unused pair is of the chain of the key before
+                    from.next_hop = None;
                 }
                 pending = Some(PendingKeyChange {
                     security: rekeyed_security(&from, pci, arfcn),
@@ -5015,7 +5054,7 @@ impl RrcTask {
             }
         }
         command.key_set_change = new_kgnb.is_some();
-        // A horizontal re-key signals the UE's current NCC (#325)
+        // The NCC of the key it is derived from (#325)
         command.next_hop_chaining_count = pending
             .as_ref()
             .map_or(0, |p| p.security.next_hop_chaining_count);
@@ -5055,6 +5094,135 @@ impl RrcTask {
         }
         self.handover_manager.mark_executing(ue_id);
         true
+    }
+
+    /// Starts a counter check (TS 38.331 §5.3.6.2, #938). One whose CounterCheck the UE
+    /// has not answered is replaced.
+    async fn start_counter_check(&mut self, ue_id: i32) {
+        // Only protected messages carry it (TS 33.501 §6.13), and the COUNTs restart in
+        // a key change, a handover, a re-establishment and a resume.
+        let secured = self.task_base.config.as_security_enabled;
+        let moves = self.handover_manager.is_in_progress(ue_id);
+        let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id).filter(|ctx| {
+            secured
+                && !moves
+                && ctx.is_connected()
+                && ctx.as_security_active()
+                && ctx.pending_key_change.is_none()
+                && ctx.pending_reestablishment.is_none()
+                && !ctx.is_resuming()
+        }) else {
+            warn!(
+                "UE[{ue_id}]: no counter check, it has no connection with AS security or \
+                 its keys change"
+            );
+            return;
+        };
+        if !matches!(ctx.counter_check, None | Some(CounterCheckState::Sent(_))) {
+            info!("UE[{ue_id}]: a counter check runs already");
+            return;
+        }
+        ctx.counter_check = Some(CounterCheckState::Reading);
+        self.read_drb_counts(ue_id).await;
+    }
+
+    /// Asks RLS for the COUNTs of the DRBs; [`Self::handle_drb_counts`] gets them.
+    async fn read_drb_counts(&mut self, ue_id: i32) {
+        let msg = RlsMessage::ReadDrbCounts { ue_id };
+        if let Err(e) = self.task_base.rls_tx.send(msg).await {
+            error!("UE[{ue_id}]: RLS not asked for the COUNTs: {e}");
+        }
+    }
+
+    /// The COUNTs of the DRBs of `ue_id` are here: sends them to the UE, or compares its
+    /// answer with them.
+    async fn handle_drb_counts(&mut self, ue_id: i32, counts: Vec<CountInfo>) {
+        let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
+            return;
+        };
+        match ctx.counter_check.take() {
+            Some(CounterCheckState::Reading) => {
+                let sessions = ctx.drb_mirror.sessions();
+                let told = sessions
+                    .iter()
+                    .flat_map(|session| session.specs.iter().map(|spec| spec.drb_id));
+                let counts = counts_to_check(told, &counts);
+                if counts.is_empty() {
+                    info!("UE[{ue_id}]: no counter check, it has no DRB");
+                    return;
+                }
+                let check = CounterCheckData {
+                    rrc_transaction_id: ctx.transactions.allocate(RrcProcedure::CounterCheck),
+                    drbs: counts.iter().map(CountInfo::msb).collect(),
+                };
+                let pdu = match encode_counter_check(&check) {
+                    Ok(pdu) => pdu,
+                    Err(e) => {
+                        error!("UE[{ue_id}]: failed to encode CounterCheck: {e}");
+                        return;
+                    }
+                };
+                info!("UE[{ue_id}]: CounterCheck for {} DRBs", counts.len());
+                ctx.counter_check = Some(CounterCheckState::Sent(counts));
+                self.send_rrc_message(ue_id, RrcChannel::DlDcch, OctetString::from_slice(&pdu))
+                    .await;
+            }
+            Some(CounterCheckState::Comparing { sent, ue }) => {
+                for drb in &ue {
+                    let find = |counts: &[CountInfo]| {
+                        counts.iter().copied().find(|c| c.drb_id == drb.drb_id)
+                    };
+                    let own = find(&counts).or_else(|| find(&sent));
+                    warn!(
+                        "UE[{ue_id}]: the COUNTs of DRB {} differ: UE uplink {} downlink {}, \
+                         gNB uplink {:?} downlink {:?}; {}",
+                        drb.drb_id,
+                        drb.uplink,
+                        drb.downlink,
+                        own.map(|c| c.uplink),
+                        own.map(|c| c.downlink),
+                        judge(&sent, &counts, drb),
+                    );
+                }
+            }
+            // The check it was for has ended
+            other => ctx.counter_check = other,
+        }
+    }
+
+    /// CounterCheckResponse (TS 38.331 §5.3.6.3, #938): an empty list says that all
+    /// COUNTs agree.
+    async fn handle_counter_check_response(
+        &mut self,
+        ue_id: i32,
+        response: CounterCheckResponseData,
+    ) {
+        let Some(ctx) = self.ue_manager.try_find_ue_mut(ue_id) else {
+            return;
+        };
+        let sent = match ctx.counter_check.take() {
+            Some(CounterCheckState::Sent(sent)) => sent,
+            other => {
+                ctx.counter_check = other;
+                warn!("UE[{ue_id}]: CounterCheckResponse ignored, no CounterCheck waits for one");
+                return;
+            }
+        };
+        let tid = response.rrc_transaction_id;
+        if ctx.transactions.verify(RrcProcedure::CounterCheck, tid) != TidVerification::Match {
+            ctx.counter_check = Some(CounterCheckState::Sent(sent));
+            warn!("UE[{ue_id}]: CounterCheckResponse ignored, tid {tid} is of no CounterCheck");
+            return;
+        }
+        if response.drbs.is_empty() {
+            info!("UE[{ue_id}]: counter check done, all COUNTs agree");
+            return;
+        }
+        ctx.counter_check = Some(CounterCheckState::Comparing {
+            sent,
+            ue: response.drbs,
+        });
+        self.read_drb_counts(ue_id).await;
     }
 
     /// Changes the key of each UE for which the AMF sent a new K_gNB: an intra-cell
@@ -5248,6 +5416,9 @@ impl Task for RrcTask {
                             | RrcMessage::ChangeKgnb { .. }) => {
                                 self.handle_ue_signalling(msg).await;
                             }
+                            RrcMessage::StoreNextHop { ue_id, next_hop } => {
+                                self.store_next_hop(ue_id, next_hop);
+                            }
                             RrcMessage::DownlinkDataWaiting { ue_id } => self.page_in_ran(ue_id),
                             RrcMessage::SecurityModeCommand { ue_id, pdu } => {
                                 self.handle_security_mode_command(ue_id, pdu).await;
@@ -5267,6 +5438,7 @@ impl Task for RrcTask {
                                         c_rnti,
                                         phys_cell_id,
                                         next_hop_chaining_count,
+                                        next_hop: None,
                                         kgnb,
                                     },
                                 )
@@ -5303,6 +5475,12 @@ impl Task for RrcTask {
                                     },
                                 )
                                 .await;
+                            }
+                            RrcMessage::CounterCheck { ue_id } => {
+                                self.start_counter_check(ue_id).await;
+                            }
+                            RrcMessage::DrbCounts { ue_id, counts } => {
+                                self.handle_drb_counts(ue_id, counts).await;
                             }
                             RrcMessage::Paging { ue_paging_tmsi, tai_list_for_paging, drx_cycle_frames } => {
                                 self.handle_paging(ue_paging_tmsi, tai_list_for_paging, drx_cycle_frames)
@@ -6710,6 +6888,7 @@ mod tests {
                 c_rnti: SIMULATED_C_RNTI,
                 phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                 next_hop_chaining_count: ncc,
+                next_hop: None,
                 kgnb: [0x11; 32],
             },
         );
@@ -6922,6 +7101,7 @@ mod tests {
             c_rnti: SIMULATED_C_RNTI,
             phys_cell_id: pci,
             next_hop_chaining_count: 0,
+            next_hop: None,
             kgnb: [0x11; 32],
         });
         ctx.on_as_security_activated();
@@ -7825,6 +8005,7 @@ mod tests {
                 c_rnti: SIMULATED_C_RNTI,
                 phys_cell_id: 1,
                 next_hop_chaining_count: 0,
+                next_hop: None,
                 kgnb: [0x11; 32],
             },
         );
@@ -7886,6 +8067,7 @@ mod tests {
                 c_rnti: SIMULATED_C_RNTI,
                 phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                 next_hop_chaining_count: 0,
+                next_hop: None,
                 kgnb: [0x11; 32],
             },
         );
@@ -7946,6 +8128,20 @@ mod tests {
     /// learns that the UE is in RRC_INACTIVE and when it has left it (#899).
     #[test]
     fn a_resume_runs_on_the_keys_of_a_new_kgnb_922() {
+        resume_with_new_keys(None);
+    }
+
+    /// #897, TS 33.501 §6.8.2.1.3: with an unused {NH, NCC} pair the suspend signals its
+    /// NCC, and the resume runs on a key from its NH.
+    #[test]
+    fn a_resume_uses_the_pair_of_a_path_switch_897() {
+        resume_with_new_keys(Some(NextHop {
+            nh: [0x77; 32],
+            ncc: 2,
+        }));
+    }
+
+    fn resume_with_new_keys(pair: Option<NextHop>) {
         use nextgsim_crypto::kdf::derive_kgnb_star;
         use nextgsim_rrc::procedures::dcch_dispatch::{dispatch_dl_dcch, DlDcchMessage};
         use nextgsim_rrc::procedures::rrc_resume::{
@@ -7968,6 +8164,9 @@ mod tests {
                 .reestablishment_security
                 .clone()
                 .unwrap();
+            if let Some(pair) = pair {
+                task.store_next_hop(7, pair);
+            }
             let before = ue_side_security().protect(0, 0, 0, &[0x3A, 0x00]);
             while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
             give_srb2_and_a_drb(&mut task, 7);
@@ -7980,7 +8179,8 @@ mod tests {
                 panic!("an RRCRelease");
             };
             let config = decode_suspend_config(&release.suspend_config.unwrap()).unwrap();
-            assert_eq!(config.next_hop_chaining_count, 0);
+            let ncc = pair.map_or(0, |pair| pair.ncc);
+            assert_eq!(config.next_hop_chaining_count, ncc);
 
             let cell = task.cell_identity();
             let request = encode_rrc_resume_request1(&RrcResumeRequest1Params {
@@ -8001,7 +8201,7 @@ mod tests {
                 .await;
 
             let kgnb = derive_kgnb_star(
-                &old.kgnb,
+                &pair.map_or(old.kgnb, |pair| pair.nh),
                 phys_cell_id_from_nci(cell),
                 task.task_base.config.dl_arfcn,
             );
@@ -8093,6 +8293,7 @@ mod tests {
                     c_rnti: SIMULATED_C_RNTI,
                     phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                     next_hop_chaining_count: 0,
+                    next_hop: None,
                     kgnb: [0x11; 32],
                 },
             );
@@ -8292,6 +8493,7 @@ mod tests {
                         c_rnti: SIMULATED_C_RNTI,
                         phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                         next_hop_chaining_count: 0,
+                        next_hop: None,
                         kgnb: [0x11; 32],
                     },
                 );
@@ -8346,6 +8548,7 @@ mod tests {
                     c_rnti: SIMULATED_C_RNTI,
                     phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                     next_hop_chaining_count: 0,
+                    next_hop: None,
                     kgnb: [0x11; 32],
                 },
             );
@@ -8588,6 +8791,7 @@ mod tests {
                 c_rnti: SIMULATED_C_RNTI,
                 phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                 next_hop_chaining_count: 0,
+                next_hop: None,
                 kgnb: [0x11; 32],
             },
         );
@@ -10418,6 +10622,7 @@ mod tests {
             c_rnti: 0x03E8,
             phys_cell_id: 1,
             next_hop_chaining_count: 1,
+            next_hop: None,
             kgnb: [0x53; 32],
         }
     }
@@ -10652,6 +10857,186 @@ mod tests {
         ends
     }
 
+    fn count_938(drb_id: u8, uplink: u32, downlink: u32) -> CountInfo {
+        CountInfo {
+            drb_id,
+            uplink,
+            downlink,
+        }
+    }
+
+    /// Whether RLS was asked for the COUNTs of UE 5.
+    fn counts_asked_938(rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>) -> bool {
+        matches!(
+            rls_rx.try_recv(),
+            Ok(TaskMessage::Message(RlsMessage::ReadDrbCounts { ue_id: 5 }))
+        )
+    }
+
+    /// The CounterCheck sent to UE 5 at the downlink COUNT `count`.
+    fn counter_check_938(
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+        count: u32,
+    ) -> CounterCheckData {
+        use nextgsim_rrc::procedures::dcch_dispatch::{dispatch_dl_dcch, DlDcchMessage};
+        let data = downlink_994(rls_rx).expect("a CounterCheck");
+        let plain = arrival_srb(&arrival_security())
+            .unprotect(
+                count,
+                SRB1_PDCP_BEARER,
+                PDCP_DIRECTION_DOWNLINK,
+                data.data(),
+            )
+            .expect("protected");
+        match dispatch_dl_dcch(&plain).expect("decodes") {
+            DlDcchMessage::CounterCheck(check) => check,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn counter_check_response_938(rrc_transaction_id: u8, drbs: &[CountInfo]) -> Vec<u8> {
+        use nextgsim_rrc::procedures::counter_check::encode_counter_check_response;
+        encode_counter_check_response(&CounterCheckResponseData {
+            rrc_transaction_id,
+            drbs: drbs.to_vec(),
+        })
+        .expect("encode")
+    }
+
+    /// A gNB with AS security, and UE 5 connected with the keys of `arrival_security`.
+    fn secured_ue_5_938() -> (RrcTask, mpsc::Receiver<TaskMessage<RlsMessage>>) {
+        let config = GnbConfig {
+            as_security_enabled: true,
+            ..test_config()
+        };
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        let ctx = task.ue_manager.find_or_create_ue(5);
+        ctx.on_setup_complete();
+        ctx.set_reestablishment_security(arrival_security());
+        ctx.on_as_security_activated();
+        (task, rls_rx)
+    }
+
+    /// TS 38.331 §5.3.6 (#938): the COUNTs go to the UE protected. An empty answer ends
+    /// the check, one with a DRB has the COUNTs read again. An answer with another
+    /// transaction identifier, or to no CounterCheck, changes nothing.
+    #[test]
+    fn a_counter_check_runs_and_its_answer_is_compared_938() {
+        let (mut task, mut rls_rx) = secured_ue_5_938();
+        let sec = arrival_security();
+        let state = |task: &RrcTask| {
+            let ctx = task.ue_manager.try_find_ue(5).expect("ctx");
+            ctx.counter_check.clone()
+        };
+        let counts = vec![count_938(1, 1000, 2000), count_938(2, 5, 6)];
+
+        run_async(uplink_994(
+            &mut task,
+            &sec,
+            0,
+            &counter_check_response_938(0, &[]),
+        ));
+        assert_eq!(state(&task), None);
+
+        run_async(task.start_counter_check(5));
+        assert!(counts_asked_938(&mut rls_rx));
+        run_async(task.start_counter_check(5));
+        assert!(!counts_asked_938(&mut rls_rx), "one at a time");
+        run_async(task.handle_drb_counts(5, counts.clone()));
+        let check = counter_check_938(&mut rls_rx, 1);
+        let msbs: Vec<_> = counts.iter().map(CountInfo::msb).collect();
+        assert_eq!(check.drbs, msbs);
+        let sent = Some(CounterCheckState::Sent(counts.clone()));
+        assert_eq!(state(&task), sent);
+
+        let tid = check.rrc_transaction_id;
+        let other_tid = counter_check_response_938((tid + 1) % 4, &[]);
+        run_async(uplink_994(&mut task, &sec, 1, &other_tid));
+        assert_eq!(state(&task), sent, "still waits");
+        run_async(uplink_994(
+            &mut task,
+            &sec,
+            2,
+            &counter_check_response_938(tid, &[]),
+        ));
+        assert_eq!(state(&task), None);
+        assert!(!counts_asked_938(&mut rls_rx), "all agree");
+
+        run_async(task.start_counter_check(5));
+        assert!(counts_asked_938(&mut rls_rx));
+        run_async(task.handle_drb_counts(5, counts.clone()));
+        let tid = counter_check_938(&mut rls_rx, 2).rrc_transaction_id;
+        let differs = [count_938(1, 200, 2000)];
+        run_async(uplink_994(
+            &mut task,
+            &sec,
+            3,
+            &counter_check_response_938(tid, &differs),
+        ));
+        assert!(counts_asked_938(&mut rls_rx), "read again");
+        assert_eq!(
+            state(&task),
+            Some(CounterCheckState::Comparing {
+                sent: counts.clone(),
+                ue: differs.to_vec(),
+            })
+        );
+        run_async(task.handle_drb_counts(5, counts));
+        assert_eq!(state(&task), None);
+        assert!(rls_rx.try_recv().is_err(), "the connection stays");
+    }
+
+    /// #938: no check without a DRB, without a connection with AS security, or while the
+    /// keys change. A check ends where the COUNTs restart, and an unanswered one is
+    /// replaced.
+    #[test]
+    fn when_no_counter_check_runs_938() {
+        let (mut task, mut rls_rx) = secured_ue_5_938();
+        run_async(task.start_counter_check(5));
+        assert!(counts_asked_938(&mut rls_rx));
+        run_async(task.handle_drb_counts(5, vec![]));
+        assert!(rls_rx.try_recv().is_err(), "no DRB");
+
+        run_async(task.start_counter_check(6));
+        assert!(rls_rx.try_recv().is_err(), "an unknown UE");
+        task.ue_manager.find_or_create_ue(6).on_setup_complete();
+        run_async(task.start_counter_check(6));
+        assert!(rls_rx.try_recv().is_err(), "no AS security");
+        assert!(task.handover_manager.initiate_handover(5, 1, 2).is_some());
+        run_async(task.start_counter_check(5));
+        assert!(rls_rx.try_recv().is_err(), "a handover runs");
+        task.handover_manager.remove_ue(5);
+        let ctx = task.ue_manager.try_find_ue_mut(5).expect("ctx");
+        ctx.pending_key_change = Some(PendingKeyChange {
+            security: arrival_security(),
+            transaction_id: 0,
+            change: None,
+        });
+        run_async(task.start_counter_check(5));
+        assert!(rls_rx.try_recv().is_err(), "the key changes");
+        let ctx = task.ue_manager.try_find_ue_mut(5).expect("ctx");
+        ctx.pending_key_change = None;
+
+        for count in 1..=2 {
+            run_async(task.start_counter_check(5));
+            assert!(counts_asked_938(&mut rls_rx));
+            run_async(task.handle_drb_counts(5, vec![count_938(1, 1, 1)]));
+            counter_check_938(&mut rls_rx, count);
+        }
+        let ctx = task.ue_manager.try_find_ue_mut(5).expect("ctx");
+        assert!(ctx.counter_check.is_some());
+        ctx.reestablish_srb1_pdcp();
+        assert_eq!(ctx.counter_check, None);
+
+        ctx.counter_check = Some(CounterCheckState::Reading);
+        let setup = drb_setup_with_nas_700(&[0x2E, 0x05]);
+        run_async(task.handle_rrc_reconfiguration(5, OctetString::from_slice(&setup)));
+        let ctx = task.ue_manager.try_find_ue(5).expect("ctx");
+        assert_eq!(ctx.counter_check, None, "a DRB may start again");
+    }
+
     /// #994, TS 33.501 §6.9.4.4: a new K_gNB of the AMF goes to the UE in an intra-cell
     /// handover on the old keys. It waits while AS security is not active or a handover
     /// runs, and is not sent twice.
@@ -10792,6 +11177,152 @@ mod tests {
         }));
         assert!(downlink_994(&mut rls_rx).is_some(), "the command");
         (task, ngap_rx, rls_rx, sec)
+    }
+
+    /// #897, TS 33.501 §6.9.2.3.2: the pair of a path switch leaves the key in use as it
+    /// is. The next handover is keyed from its NH and signals its NCC, the one after that
+    /// from the KgNB again. A handover that the UE does not complete leaves it unused.
+    #[test]
+    fn the_pair_of_a_path_switch_keys_the_next_handover_897() {
+        use nextgsim_crypto::kdf::derive_kgnb_star;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_handover_command;
+        const SCELL_PCI: u16 = 21;
+        let config = GnbConfig {
+            as_security_enabled: true,
+            scell_phys_cell_id: Some(SCELL_PCI),
+            ..test_config()
+        };
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config.clone(), 32);
+        let mut task = RrcTask::new(task_base);
+        let pair = NextHop {
+            nh: [0x77; 32],
+            ncc: 4,
+        };
+        task.store_next_hop(5, pair);
+        assert!(task.ue_manager.try_find_ue(5).is_none(), "an unknown UE");
+
+        let sec = arrival_security();
+        let ctx = task.ue_manager.find_or_create_ue(5);
+        ctx.on_setup_complete();
+        ctx.set_reestablishment_security(sec.clone());
+        ctx.on_as_security_activated();
+        let older = NextHop {
+            nh: [0x66; 32],
+            ncc: 3,
+        };
+        task.store_next_hop(5, older);
+        task.store_next_hop(5, pair);
+        let keys = |task: &RrcTask| {
+            let ctx = task.ue_manager.try_find_ue(5).unwrap();
+            let sec = ctx.reestablishment_security.as_ref().unwrap();
+            (sec.kgnb, sec.next_hop_chaining_count, sec.next_hop)
+        };
+        let in_use = (sec.kgnb, sec.next_hop_chaining_count, Some(pair));
+        assert_eq!(keys(&task), in_use);
+        assert!(!format!("{pair:?}").contains("119"), "no key");
+
+        let mut handover = |task: &mut RrcTask, on: &ReestablishmentSecurity, count| {
+            run_async(task.execute_handover(5, i32::from(SCELL_PCI), HandoverTrigger::default()));
+            let data = downlink_994(&mut rls_rx).expect("a command");
+            let plain = arrival_srb(on)
+                .unprotect(
+                    count,
+                    SRB1_PDCP_BEARER,
+                    PDCP_DIRECTION_DOWNLINK,
+                    data.data(),
+                )
+                .expect("protected with the key in use");
+            let command = decode_handover_command(&plain).expect("a handover command");
+            let update = command.master_key_update.expect("a masterKeyUpdate");
+            assert!(!update.key_set_change_indicator);
+            (command.rrc_transaction_id, update.next_hop_chaining_count)
+        };
+        let (_, ncc) = handover(&mut task, &sec, 1);
+        assert_eq!(ncc, pair.ncc);
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(task.handover_manager.check_timeouts(later), [5]);
+        run_async(task.expire_key_changes());
+        assert_eq!(keys(&task), in_use, "the UE has not completed");
+
+        let (tid, ncc) = handover(&mut task, &sec, 2);
+        assert_eq!(ncc, pair.ncc);
+        let from_nh = derive_kgnb_star(&pair.nh, SCELL_PCI, config.dl_arfcn);
+        let with_pair = task.ue_manager.try_find_ue(5).unwrap();
+        let with_pair = with_pair.reestablishment_security.clone().unwrap();
+        let new = rekeyed_security(&with_pair, SCELL_PCI, config.dl_arfcn);
+        run_async(uplink_994(&mut task, &new, 0, &complete_994(tid)));
+        assert_eq!(keys(&task), (from_nh, pair.ncc, None));
+
+        let (_, ncc) = handover(&mut task, &new, 0);
+        assert_eq!(ncc, pair.ncc, "the same chain");
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        assert_eq!(
+            ctx.pending_key_change.as_ref().unwrap().security.kgnb,
+            derive_kgnb_star(&from_nh, SCELL_PCI, config.dl_arfcn)
+        );
+    }
+
+    /// #897: a pair that comes while a change of key runs is for the one after it, and
+    /// one of before a new K_gNB of the AMF is of another chain and not used with it.
+    #[test]
+    fn a_pair_during_a_change_of_key_is_for_the_next_one_897() {
+        let (mut task, _ngap_rx, _rls_rx, _sec) = changing_key_994();
+        let pair = NextHop {
+            nh: [0x77; 32],
+            ncc: 1,
+        };
+        task.store_next_hop(5, pair);
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        let change = ctx.pending_key_change.clone().unwrap();
+        assert_eq!(change.security.next_hop, Some(pair));
+        let complete = complete_994(change.transaction_id);
+        run_async(uplink_994(&mut task, &change.security, 0, &complete));
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        let now = ctx.reestablishment_security.as_ref().unwrap();
+        assert_eq!((now.kgnb, now.next_hop), (change.security.kgnb, Some(pair)));
+
+        run_async(task.handle_ue_signalling(RrcMessage::ChangeKgnb {
+            ue_id: 5,
+            change: 2,
+            kgnb: [0x79; 32],
+        }));
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        let change = ctx.pending_key_change.as_ref().unwrap();
+        let sec = &change.security;
+        assert_eq!((sec.next_hop_chaining_count, sec.next_hop), (0, None));
+        assert_eq!(
+            sec.kgnb,
+            nextgsim_crypto::kdf::derive_kgnb_star(
+                &[0x79; 32],
+                sec.phys_cell_id,
+                task.task_base.config.dl_arfcn
+            )
+        );
+    }
+
+    /// #897: so is a pair that comes while a re-establishment runs.
+    #[test]
+    fn a_pair_during_a_re_establishment_is_for_the_next_key_897() {
+        let (mut task, _ngap_rx, _rls_rx, sec) = changing_key_994();
+        let new = rekeyed_security(&sec, sec.phys_cell_id, task.task_base.config.dl_arfcn);
+        let ctx = task.ue_manager.try_find_ue_mut(5).unwrap();
+        ctx.pending_reestablishment = Some(PendingReestablishment {
+            security: Some(new.clone()),
+            transaction_id: 0,
+            since: std::time::Instant::now(),
+        });
+        let pair = NextHop {
+            nh: [0x77; 32],
+            ncc: 1,
+        };
+        task.store_next_hop(5, pair);
+        let complete = reestablishment_complete_pdu(0);
+        run_async(uplink_994(&mut task, &new, 0, &complete));
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        assert!(ctx.pending_reestablishment.is_none());
+        let now = ctx.reestablishment_security.as_ref().unwrap();
+        assert_eq!((now.kgnb, now.next_hop), (new.kgnb, Some(pair)));
     }
 
     /// #994, TS 38.331 §5.3.5.8.3: a UE that does not complete goes back to the key of
