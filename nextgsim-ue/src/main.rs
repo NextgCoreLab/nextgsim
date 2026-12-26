@@ -1586,8 +1586,8 @@ async fn process_mm_outputs(
                 warn!("Registration failed: {:?} (#{})", cause, cause as u8);
                 // Only a reject that leaves the UE de-registered ends its
                 // registration on the PLMN. A mobility or periodic update
-                // rejected with #15, #22 or #62 keeps it in 5GMM-REGISTERED
-                // (TS 24.501 §5.5.1.3.5, #277, #667), still registered on the
+                // rejected with #13, #15, #22, #27 or #62 keeps it in 5GMM-REGISTERED
+                // (TS 24.501 §5.5.1.3.5, #277, #667, #854), still registered on the
                 // PLMN (#685). Before, every reject cleared the registered PLMN
                 // and told the MINT task the UE was not registered.
                 if !orch.state().is_registered() {
@@ -2315,7 +2315,7 @@ async fn handle_unmanaged_mm_message(
             // reallocation, registration-area change, allowed-NSSAI update or
             // T3512 change was thrown away and the next Registration Request
             // still carried the old identity.
-            orch.apply_config_update(&result);
+            let t3346_stopped = orch.apply_config_update(&result);
             // The paging identity follows the 5G-GUTI (TS 38.331 §5.3.2.3).
             sync_as_identities(orch, task_base).await;
 
@@ -2342,6 +2342,12 @@ async fn handle_unmanaged_mm_message(
                 orch.state_mut()
                     .switch_mm_state(MmSubState::RegisteredUpdateNeeded);
                 let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+                send_registration(outs, orch, task_base, pdu_counter).await;
+            } else if t3346_stopped {
+                // What waited for T3346 starts now (TS 24.501 §5.4.4.3, §5.6.1.5
+                // #22, #859). A registration asked for above carries the held
+                // uplink itself.
+                let outs = orch.on_t3346_stopped_by_config_update();
                 send_registration(outs, orch, task_base, pdu_counter).await;
             }
         }

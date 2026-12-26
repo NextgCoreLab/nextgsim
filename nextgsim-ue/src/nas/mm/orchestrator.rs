@@ -292,6 +292,10 @@ const USIM_INVALID_EVENTS_MAX: u8 = 5;
 /// The TAIs each forbidden-TA list holds (TS 24.501 §5.3.13: "40 or more").
 const FORBIDDEN_TAIS_MAX: usize = 40;
 
+/// The range T3346 takes a random value from when the reject with #22 is not
+/// integrity protected: 15 to 30 minutes (TS 24.008, default range of T3346).
+const T3346_DEFAULT_RANGE_SECS: std::ops::RangeInclusive<u32> = 15 * 60..=30 * 60;
+
 /// Additional 5G security information, octet 3 bit 1: the horizontal
 /// derivation parameter, "K_AMF derivation is required" (TS 24.501
 /// §9.11.3.12).
@@ -1830,8 +1834,19 @@ impl MmOrchestrator {
     /// The Annex C.1 snapshot is rewritten when the 5G-GUTI or the registration
     /// area changed, because those are exactly the parameters it exists to keep
     /// (a no-op unless a `state_file` is configured).
-    pub fn apply_config_update(&mut self, result: &ConfigUpdateResult) {
+    ///
+    /// Returns whether it stopped T3346: "Upon receiving the CONFIGURATION UPDATE
+    /// COMMAND message, the UE shall stop timer T3346 if running" (§5.4.4.3,
+    /// #859). The caller then starts what waited for the timer, with
+    /// [`Self::on_t3346_stopped_by_config_update`], unless the command asks for a
+    /// registration.
+    pub fn apply_config_update(&mut self, result: &ConfigUpdateResult) -> bool {
         let mut persist = false;
+        let t3346_stopped = self.timers.t3346.is_running();
+        if t3346_stopped {
+            self.timers.stop(TIMER_T3346, true);
+            info!("T3346 (congestion backoff) stopped by Configuration Update");
+        }
         self.registration_without_identity = result.re_register
             && result.new_guti.is_none()
             && result.new_tai_list.is_none()
@@ -1908,6 +1923,7 @@ impl MmOrchestrator {
         if persist {
             self.persist_state();
         }
+        t3346_stopped
     }
 
     /// The 5G-S-TMSI the access stratum must match PCCH paging records against,
@@ -2469,6 +2485,40 @@ impl MmOrchestrator {
         outs
     }
 
+    /// The network ended the congestion state with a CONFIGURATION UPDATE
+    /// COMMAND, for which [`Self::apply_config_update`] stopped T3346: what
+    /// waited for the timer starts, "if still necessary, when timer T3346 expires
+    /// or is stopped" (TS 24.501 §5.5.1.3.5, §5.6.1.5 #22, #859). Called after
+    /// the CONFIGURATION UPDATE COMPLETE, which goes first.
+    pub fn on_t3346_stopped_by_config_update(&mut self) -> Vec<MmOutput> {
+        self.on_t3346_over("Configuration Update stopped T3346")
+    }
+
+    /// T3346 expired or was stopped: the registration or the service request that
+    /// waited for it starts.
+    fn on_t3346_over(&mut self, why: &str) -> Vec<MmOutput> {
+        let update_waiting = self.state.mm_substate()
+            == MmSubState::RegisteredAttemptingRegistrationUpdate
+            && self.pending_is_registration_update();
+        // An initial registration waits for T3346 in
+        // 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION (§5.5.1.2.5 #22, a
+        // deferred start). Anywhere else it is no longer "required"
+        // (Table 10.2.1): a de-registration since then left 5GMM-NULL,
+        // NO-SUPI or NORMAL-SERVICE, from which T3346 expiry registered
+        // the UE again (#695).
+        let registration_waiting =
+            self.state.mm_substate() == MmSubState::DeregisteredAttemptingRegistration;
+        if (registration_waiting || update_waiting) && !self.usim_invalid {
+            info!("{why}: congestion backoff over, retrying registration");
+            self.registration_attempt_counter = 0;
+            self.build_and_send_registration(self.pending_reg_type)
+        } else {
+            // §5.6.1.5 #22, §5.6.1.7 c): "The service request procedure is
+            // started, if still necessary, when timer T3346 expires".
+            self.retry_held_uplink_service_request(why)
+        }
+    }
+
     /// Start the data SERVICE REQUEST for uplink still held after a rejected one,
     /// once nothing bars it (#313 review). Nothing happens when no uplink is
     /// held, the user plane is up, or a request is already in flight.
@@ -2695,28 +2745,7 @@ impl MmOrchestrator {
                 }
             }
             TIMER_T3247 => self.handle_t3247_expiry(),
-            TIMER_T3346 => {
-                let update_waiting = self.state.mm_substate()
-                    == MmSubState::RegisteredAttemptingRegistrationUpdate
-                    && self.pending_is_registration_update();
-                // An initial registration waits for T3346 in
-                // 5GMM-DEREGISTERED.ATTEMPTING-REGISTRATION (§5.5.1.2.5 #22, a
-                // deferred start). Anywhere else it is no longer "required"
-                // (Table 10.2.1): a de-registration since then left 5GMM-NULL,
-                // NO-SUPI or NORMAL-SERVICE, from which T3346 expiry registered
-                // the UE again (#695).
-                let registration_waiting =
-                    self.state.mm_substate() == MmSubState::DeregisteredAttemptingRegistration;
-                if (registration_waiting || update_waiting) && !self.usim_invalid {
-                    info!("T3346 expired: congestion backoff over, retrying registration");
-                    self.registration_attempt_counter = 0;
-                    self.build_and_send_registration(self.pending_reg_type)
-                } else {
-                    // §5.6.1.5 #22, §5.6.1.7 c): "The service request procedure is
-                    // started, if still necessary, when timer T3346 expires".
-                    self.retry_held_uplink_service_request("T3346 expired")
-                }
-            }
+            TIMER_T3346 => self.on_t3346_over("T3346 expired"),
             TIMER_T3516 => {
                 // TS 24.501 5.4.1.3.3: delete the stored RES* on expiry
                 debug!("T3516 expired: deleting stored RAND and RES*");
@@ -4073,6 +4102,28 @@ impl MmOrchestrator {
                     MmOutput::RegistrationFailed(cause),
                 ]
             }
+            // §5.5.1.3.5 #13: a mobility or periodic update rejected so leaves the
+            // UE registered (#854): 5U3, the equivalent PLMNs deleted, the attempt
+            // counter reset, the current TAI forbidden for roaming and out of the
+            // stored TAI list, 5GMM-REGISTERED.PLMN-SEARCH and PLMN selection. The
+            // 5G-GUTI and the security context stay.
+            MmCause::RoamingNotAllowedInTa if self.pending_is_registration_update() => {
+                self.state
+                    .switch_update_status(UpdateStatus::RoamingNotAllowed);
+                let mut outs: Vec<MmOutput> = self.delete_equivalent_plmns().into_iter().collect();
+                if let Some(tai) = self.current_tai_for_reject().filter(|_| !roaming_ie) {
+                    self.forbid_tai(false, tai, !protected);
+                    self.remove_tai_from_tai_list(&tai);
+                }
+                self.registration_attempt_counter = 0;
+                self.state.switch_mm_state(MmSubState::RegisteredPlmnSearch);
+                outs.extend([
+                    self.forbidden_tais_output(),
+                    MmOutput::PlmnSearchNeeded,
+                    MmOutput::RegistrationFailed(cause),
+                ]);
+                outs
+            }
             MmCause::RoamingNotAllowedInTa => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
@@ -4155,26 +4206,36 @@ impl MmOrchestrator {
                 if secs > 0 {
                     self.state.switch_update_status(UpdateStatus::NotUpdated);
                     self.registration_attempt_counter = 0;
-                    self.timers
-                        .start_with_timer2(TIMER_T3346, GprsTimer2::new(secs), true);
+                    self.start_t3346(secs, protected);
                     self.state
                         .switch_mm_state(if self.pending_is_registration_update() {
                             MmSubState::RegisteredAttemptingRegistrationUpdate
                         } else {
                             MmSubState::DeregisteredAttemptingRegistration
                         });
-                    info!("T3346 (congestion backoff) started: {secs}s");
                     vec![MmOutput::RegistrationFailed(cause)]
                 } else {
                     self.abnormal_registration_failure()
                 }
             }
+            // #27: 5U3, the attempt counter reset and N1 mode disabled. For an
+            // update that is all, and the UE stays registered, in
+            // 5GMM-REGISTERED.LIMITED-SERVICE (§5.5.1.3.5, #854). For an initial
+            // registration the 5G-GUTI, the last visited registered TAI, the TAI
+            // list and the ngKSI go too, and the UE enters
+            // 5GMM-DEREGISTERED.LIMITED-SERVICE (§5.5.1.2.5, #857).
             MmCause::N1ModeNotAllowed => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                self.delete_registration_context();
+                self.registration_attempt_counter = 0;
                 self.n1_mode_disabled = true;
-                self.state.switch_mm_state(MmSubState::Deregistered);
+                let substate = if self.pending_is_registration_update() {
+                    MmSubState::RegisteredLimitedService
+                } else {
+                    self.delete_registration_area_context();
+                    MmSubState::DeregisteredLimitedService
+                };
+                self.state.switch_mm_state(substate);
                 vec![MmOutput::RegistrationFailed(cause)]
             }
             // §5.5.1.3.5 #62: the update is aborted, 5U2 NOT UPDATED,
@@ -4258,21 +4319,29 @@ impl MmOrchestrator {
                 // an abnormal case (TS 24.501 5.5.1.2.7)
                 self.abnormal_registration_failure()
             }
+            // #73: as #11, the last visited registered TAI and the equivalent
+            // PLMNs included (§5.5.1.2.5, §5.5.1.3.5, #857).
             MmCause::ServingNetworkNotAuthorized => {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 self.forbid_serving_plmn();
-                self.delete_registration_context();
+                self.delete_registration_area_context();
+                let mut outs: Vec<MmOutput> = self.delete_equivalent_plmns().into_iter().collect();
                 self.registration_attempt_counter = 0;
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
-                vec![
+                outs.extend([
                     MmOutput::PlmnSearchNeeded,
                     MmOutput::RegistrationFailed(cause),
-                ]
+                ]);
+                outs
             }
+            // #74, #75: 5U3, and the last visited registered TAI goes with the
+            // rest (§5.5.1.2.5, §5.5.1.3.5, #857).
             MmCause::TemporarilyNotAuthorizedForSnpn => {
-                self.delete_registration_context();
+                self.state
+                    .switch_update_status(UpdateStatus::RoamingNotAllowed);
+                self.delete_registration_area_context();
                 self.snpn_temporarily_forbidden = true;
                 self.registration_attempt_counter = 0;
                 self.state
@@ -4292,14 +4361,16 @@ impl MmOrchestrator {
                     && self.pending_reg_type != RegistrationType::EmergencyRegistration =>
             {
                 self.state.switch_update_status(UpdateStatus::NotUpdated);
-                self.delete_registration_context();
+                self.delete_registration_area_context();
                 self.registration_attempt_counter = 0;
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredNormalService);
                 self.reregister_after_identity_loss()
             }
             MmCause::PermanentlyNotAuthorizedForSnpn => {
-                self.delete_registration_context();
+                self.state
+                    .switch_update_status(UpdateStatus::RoamingNotAllowed);
+                self.delete_registration_area_context();
                 self.snpn_permanently_forbidden = true;
                 self.registration_attempt_counter = 0;
                 self.state
@@ -4385,6 +4456,23 @@ impl MmOrchestrator {
                 vec![MmOutput::EquivalentPlmnsUpdated(Vec::new())]
             }
         }
+    }
+
+    /// Start T3346 after a reject with #22 (TS 24.501 §5.5.1.2.5, §5.5.1.3.5,
+    /// §5.6.1.5): with the `secs` of the message, or, "if the ... message is not
+    /// integrity protected", with a random value from TS 24.008's default range,
+    /// 15 to 30 minutes. Before, a REGISTRATION REJECT's value was used in both
+    /// cases, so anyone could keep the UE out of service for three hours (#855).
+    fn start_t3346(&mut self, secs: u32, protected: bool) {
+        let secs = if protected {
+            secs
+        } else {
+            use rand::Rng;
+            rand::thread_rng().gen_range(T3346_DEFAULT_RANGE_SECS)
+        };
+        self.timers
+            .start_with_timer2(TIMER_T3346, GprsTimer2::new(secs), true);
+        info!("T3346 (congestion backoff) started: {secs}s");
     }
 
     /// Abnormal failure of a mobility or periodic registration update
@@ -6305,10 +6393,10 @@ impl MmOrchestrator {
                 self.held_uplink_data_status = None;
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                self.delete_registration_context();
+                self.delete_registration_area_context();
                 if cause != MmCause::FiveGsServicesNotAllowed {
                     // #3/#6 also delete the equivalent PLMNs.
-                    self.equivalent_plmns.clear();
+                    outs.extend(self.delete_equivalent_plmns());
                 }
                 self.usim_invalid = true;
                 // As for a REGISTRATION REJECT: integrity checked, the event
@@ -6331,7 +6419,7 @@ impl MmOrchestrator {
                 self.clear_user_plane_state();
                 self.state.switch_update_status(UpdateStatus::NotUpdated);
                 self.held_uplink_data_status = None;
-                self.delete_registration_context();
+                self.delete_registration_area_context();
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredNormalService);
                 outs.extend(self.reregister_after_identity_loss());
@@ -6364,9 +6452,9 @@ impl MmOrchestrator {
                 self.clear_user_plane_state();
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                self.delete_registration_context();
-                self.equivalent_plmns.clear();
                 self.forbid_serving_plmn();
+                self.delete_registration_area_context();
+                outs.extend(self.delete_equivalent_plmns());
                 self.state
                     .switch_mm_state(MmSubState::DeregisteredPlmnSearch);
                 outs.push(MmOutput::ReleasePduSessionsLocally);
@@ -6388,7 +6476,7 @@ impl MmOrchestrator {
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
                 let tai = self.current_tai_for_reject();
-                self.delete_registration_context();
+                self.delete_registration_area_context();
                 if let Some(tai) = tai {
                     tais_changed |= self.forbid_tai(true, tai, !protected);
                 }
@@ -6440,7 +6528,7 @@ impl MmOrchestrator {
                 self.clear_user_plane_state();
                 self.state
                     .switch_update_status(UpdateStatus::RoamingNotAllowed);
-                self.delete_registration_context();
+                self.delete_registration_area_context();
                 if cause == MmCause::TemporarilyNotAuthorizedForSnpn {
                     self.snpn_temporarily_forbidden = true;
                 } else {
@@ -6459,18 +6547,7 @@ impl MmOrchestrator {
                 // backoff applies.
                 let secs = rej.t3346_value.map(gprs_timer2_seconds).unwrap_or(0);
                 if secs > 0 {
-                    // An unprotected reject's value is not trusted: T3346 then
-                    // runs for a random value from TS 24.008's default range,
-                    // 15 to 30 minutes (§5.6.1.5 #22).
-                    let secs = if protected {
-                        secs
-                    } else {
-                        use rand::Rng;
-                        rand::thread_rng().gen_range(15 * 60..=30 * 60)
-                    };
-                    self.timers
-                        .start_with_timer2(TIMER_T3346, GprsTimer2::new(secs), true);
-                    info!("T3346 (congestion backoff) started: {secs}s");
+                    self.start_t3346(secs, protected);
                 } else {
                     // No usable T3346 value: an abnormal case (§5.6.1.7 i):
                     // REGISTERED, procedure aborted. The backoff is this UE's.
@@ -10182,11 +10259,12 @@ mod tests {
     fn test_registration_reject_cause_22_arms_t3346() {
         let mut orch = new_orch();
         orch.start_registration(RegistrationType::InitialRegistration);
-        // T3346 = unit 1 minute, value 2 -> 120s (GPRS timer 2: 0b001_00010)
+        // T3346 = unit 1 minute, value 2 -> 120s (GPRS timer 2: 0b001_00010).
+        // Not integrity protected: a random value instead (#855).
         let pdu = build_registration_reject_pdu(MmCause::Congestion, Some(0x22));
         orch.handle_downlink(&pdu);
         assert!(orch.timers().t3346.is_running());
-        assert_eq!(orch.timers().t3346.interval(), 120);
+        assert!(T3346_DEFAULT_RANGE_SECS.contains(&orch.timers().t3346.interval()));
         assert_eq!(orch.state().update_status(), UpdateStatus::NotUpdated);
         assert_eq!(
             orch.state().mm_substate(),
@@ -10344,6 +10422,229 @@ mod tests {
                     list(&orch),
                     vec![TAI_NOT_IN_LIST],
                     "{what}: the serving cell's TAI forbidden"
+                );
+            }
+        }
+    }
+
+    /// TS 24.501 §5.5.1.3.5 #13 and #27: a mobility or periodic update rejected
+    /// so leaves the UE registered, with its 5G-GUTI and its security context
+    /// (#854). #13 takes the current TAI out of the TAI list and deletes the
+    /// equivalent PLMNs, #27 disables N1 mode.
+    #[test]
+    fn a_cause_13_or_27_reject_of_an_update_keeps_the_ue_registered_854() {
+        for reg_type in [
+            RegistrationType::MobilityRegistrationUpdating,
+            RegistrationType::PeriodicRegistrationUpdating,
+        ] {
+            for (cause, state) in [
+                (
+                    MmCause::RoamingNotAllowedInTa,
+                    MmSubState::RegisteredPlmnSearch,
+                ),
+                (
+                    MmCause::N1ModeNotAllowed,
+                    MmSubState::RegisteredLimitedService,
+                ),
+            ] {
+                for protected in [true, false] {
+                    let what = format!("{reg_type:?}, {cause:?}, protected {protected}");
+                    let roaming = cause == MmCause::RoamingNotAllowedInTa;
+                    let mut orch = registered_with_update_in_flight(reg_type, TAI_IN_LIST);
+                    orch.equivalent_plmns = vec![[0x99, 0xF9, 0x08]];
+                    orch.registration_attempt_counter = 2;
+                    let guti = orch.stored_guti.clone();
+                    assert!(guti.is_some(), "{what}: precondition");
+                    let reject = build_registration_reject_pdu(cause, None);
+                    let outs = if protected {
+                        let pdu = protect_downlink(&orch, &reject, 2);
+                        orch.handle_downlink(&pdu)
+                    } else {
+                        orch.handle_registration_reject(&reject, false)
+                    };
+
+                    assert_eq!(orch.state().mm_substate(), state, "{what}");
+                    assert_eq!(
+                        orch.state().update_status(),
+                        UpdateStatus::RoamingNotAllowed,
+                        "{what}"
+                    );
+                    assert_eq!(orch.registration_attempt_counter(), 0, "{what}");
+                    assert_eq!(orch.stored_guti, guti, "{what}: the 5G-GUTI");
+                    assert!(orch.security_context().is_active(), "{what}: the ngKSI");
+                    assert!(!outs.contains(&MmOutput::ReleasePduSessionsLocally));
+                    assert!(
+                        outs.contains(&MmOutput::RegistrationFailed(cause)),
+                        "{what}"
+                    );
+                    assert_eq!(
+                        outs.contains(&MmOutput::PlmnSearchNeeded),
+                        roaming,
+                        "{what}: {outs:?}"
+                    );
+                    assert_eq!(orch.equivalent_plmns.is_empty(), roaming, "{what}");
+                    assert_eq!(
+                        orch.forbidden_tais_roaming().contains(&TAI_IN_LIST),
+                        roaming,
+                        "{what}"
+                    );
+                    assert_eq!(
+                        orch.tai_list
+                            .as_ref()
+                            .is_some_and(|list| tai_list_contains(list, &TAI_IN_LIST)),
+                        !roaming,
+                        "{what}: the TAI list"
+                    );
+                    assert_eq!(orch.n1_mode_disabled, !roaming, "{what}");
+                }
+            }
+        }
+    }
+
+    /// TS 24.501 §5.5.1.2.5, §5.5.1.3.5 #22: T3346 takes the value of an integrity
+    /// protected reject only; without protection it is a random one of 15 to 30
+    /// minutes, however long or short the value of the message (#855).
+    #[test]
+    fn t3346_takes_the_value_of_a_protected_registration_reject_only_855() {
+        // Unit 6 minutes, value 31 -> 11160 s; unit 2 s, value 1 -> 2 s.
+        for (octet, secs) in [(0b010_11111, 11_160), (0b000_00001, 2)] {
+            for update in [false, true] {
+                let start = || {
+                    if update {
+                        registered_with_update_in_flight(
+                            RegistrationType::MobilityRegistrationUpdating,
+                            TAI_NOT_IN_LIST,
+                        )
+                    } else {
+                        let mut orch = new_orch();
+                        orch.start_registration(RegistrationType::InitialRegistration);
+                        orch
+                    }
+                };
+                let reject = build_registration_reject_pdu(MmCause::Congestion, Some(octet));
+                let mut orch = start();
+                orch.handle_registration_reject(&reject, true);
+                assert!(orch.timers().t3346.is_running());
+                assert_eq!(orch.timers().t3346.interval(), secs, "update {update}");
+
+                let mut orch = start();
+                orch.handle_registration_reject(&reject, false);
+                assert!(orch.timers().t3346.is_running());
+                let random = orch.timers().t3346.interval();
+                assert!(
+                    (900..=1800).contains(&random),
+                    "update {update}: {random} s for a value of {secs} s"
+                );
+            }
+        }
+        // A zero value is the abnormal case, protected or not.
+        for protected in [true, false] {
+            let mut orch = new_orch();
+            orch.start_registration(RegistrationType::InitialRegistration);
+            let reject = build_registration_reject_pdu(MmCause::Congestion, Some(0));
+            orch.handle_registration_reject(&reject, protected);
+            assert!(!orch.timers().t3346.is_running());
+            assert!(orch.timers().t3511.is_running());
+        }
+    }
+
+    /// TS 24.501 §5.5.1.2.5, §5.5.1.3.5, §5.6.1.5: each of these rejects deletes
+    /// the last visited registered TAI with the 5G-GUTI, the TAI list and the
+    /// ngKSI, and #73 (as #11) the equivalent PLMNs, which cell selection is told
+    /// (#857).
+    #[test]
+    fn a_reject_that_ends_the_registration_deletes_the_last_visited_tai_857() {
+        const EPLMN: [u8; 3] = [0x99, 0xF9, 0x08];
+        let check = |orch: &MmOrchestrator, outs: &[MmOutput], what: &str, eplmns_go: bool| {
+            assert_eq!(orch.current_tai, None, "{what}: the last visited TAI");
+            assert!(orch.stored_guti.is_none(), "{what}: the 5G-GUTI");
+            assert!(orch.tai_list.is_none(), "{what}: the TAI list");
+            assert!(!orch.security_context().is_active(), "{what}: the ngKSI");
+            assert_eq!(orch.equivalent_plmns.is_empty(), eplmns_go, "{what}");
+            assert_eq!(
+                outs.contains(&MmOutput::EquivalentPlmnsUpdated(Vec::new())),
+                eplmns_go,
+                "{what}: cell selection told: {outs:?}"
+            );
+        };
+
+        for (cause, eplmns_go, snpn) in [
+            (MmCause::IllegalUe, true, false),
+            (MmCause::IllegalMe, true, false),
+            (MmCause::FiveGsServicesNotAllowed, false, false),
+            (MmCause::UeIdentityCannotBeDerived, false, false),
+            (MmCause::PlmnNotAllowed, true, false),
+            (MmCause::TrackingAreaNotAllowed, false, false),
+            (MmCause::ServingNetworkNotAuthorized, true, false),
+            (MmCause::TemporarilyNotAuthorizedForSnpn, false, true),
+            (MmCause::PermanentlyNotAuthorizedForSnpn, false, true),
+        ] {
+            let what = format!("SERVICE REJECT {cause:?}");
+            let mut orch = connected_without_user_plane_with_sr_in_flight();
+            orch.equivalent_plmns = vec![EPLMN];
+            orch.identity.snpn_nid = snpn.then(|| "000000000001".to_string());
+            assert!(orch.current_tai.is_some(), "{what}: precondition");
+            let outs = reject_service_request(&mut orch, cause, None, 2);
+            check(&orch, &outs, &what, eplmns_go);
+        }
+
+        for (cause, update, eplmns_go, status) in [
+            (
+                MmCause::ServingNetworkNotAuthorized,
+                false,
+                true,
+                UpdateStatus::RoamingNotAllowed,
+            ),
+            (
+                MmCause::ServingNetworkNotAuthorized,
+                true,
+                true,
+                UpdateStatus::RoamingNotAllowed,
+            ),
+            (
+                MmCause::TemporarilyNotAuthorizedForSnpn,
+                true,
+                false,
+                UpdateStatus::RoamingNotAllowed,
+            ),
+            (
+                MmCause::PermanentlyNotAuthorizedForSnpn,
+                true,
+                false,
+                UpdateStatus::RoamingNotAllowed,
+            ),
+            (
+                MmCause::UeIdentityCannotBeDerived,
+                true,
+                false,
+                UpdateStatus::NotUpdated,
+            ),
+            (
+                MmCause::N1ModeNotAllowed,
+                false,
+                false,
+                UpdateStatus::RoamingNotAllowed,
+            ),
+        ] {
+            let what = format!("REGISTRATION REJECT {cause:?}, update {update}");
+            let mut orch = registered_with_update_in_flight(
+                RegistrationType::MobilityRegistrationUpdating,
+                TAI_IN_LIST,
+            );
+            if !update {
+                orch.pending_reg_type = RegistrationType::InitialRegistration;
+            }
+            orch.equivalent_plmns = vec![EPLMN];
+            assert!(orch.current_tai.is_some(), "{what}: precondition");
+            let reject = protect_downlink(&orch, &build_registration_reject_pdu(cause, None), 2);
+            let outs = orch.handle_downlink(&reject);
+            check(&orch, &outs, &what, eplmns_go);
+            assert_eq!(orch.state().update_status(), status, "{what}");
+            if cause == MmCause::N1ModeNotAllowed {
+                assert_eq!(
+                    orch.state().mm_substate(),
+                    MmSubState::DeregisteredLimitedService,
+                    "{what}"
                 );
             }
         }
@@ -16148,6 +16449,45 @@ mod tests {
                 "the PSI the rejected request named"
             );
         }
+    }
+
+    /// TS 24.501 §5.4.4.3: a CONFIGURATION UPDATE COMMAND stops T3346, and the
+    /// service request for held uplink, or the registration update, that waited
+    /// for the timer starts (#859).
+    #[test]
+    fn a_configuration_update_ends_the_congestion_backoff_859() {
+        let mut orch = connected_without_user_plane_with_sr_in_flight();
+        reject_service_request(&mut orch, MmCause::Congestion, Some(0x05), 2);
+        assert!(orch.timers().t3346.is_running(), "precondition");
+        let stopped =
+            orch.apply_config_update(&config_update_result(ConfigurationUpdateCommand::new()));
+        assert!(stopped);
+        assert!(!orch.timers().t3346.is_running());
+        let outs = orch.on_t3346_stopped_by_config_update();
+        assert!(
+            outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+            "a Service Request: {outs:?}"
+        );
+        assert!(orch.timers().t3517.is_running());
+        assert_eq!(orch.pending_service_type, Some(ServiceType::Data));
+
+        // A second command finds no timer to stop.
+        assert!(!orch.apply_config_update(&config_update_result(ConfigurationUpdateCommand::new())));
+
+        let mut orch = registered_with_update_in_flight(
+            RegistrationType::MobilityRegistrationUpdating,
+            TAI_NOT_IN_LIST,
+        );
+        let reject = build_registration_reject_pdu(MmCause::Congestion, Some(0x05));
+        orch.handle_registration_reject(&reject, true);
+        assert!(orch.timers().t3346.is_running(), "precondition");
+        assert!(orch.apply_config_update(&config_update_result(ConfigurationUpdateCommand::new())));
+        let outs = orch.on_t3346_stopped_by_config_update();
+        let (_outer, full) = open_registration_request(&orch, first_sent_pdu(&outs));
+        assert_eq!(
+            full.registration_type.registration_type,
+            RegistrationType::MobilityRegistrationUpdating
+        );
     }
 
     /// A registered UE in 5GMM-IDLE (#323).
