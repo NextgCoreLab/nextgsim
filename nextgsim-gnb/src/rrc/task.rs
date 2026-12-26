@@ -10974,6 +10974,30 @@ mod tests {
         );
     }
 
+    /// #897: so is a pair that comes while a re-establishment runs.
+    #[test]
+    fn a_pair_during_a_re_establishment_is_for_the_next_key_897() {
+        let (mut task, _ngap_rx, _rls_rx, sec) = changing_key_994();
+        let new = rekeyed_security(&sec, sec.phys_cell_id, task.task_base.config.dl_arfcn);
+        let ctx = task.ue_manager.try_find_ue_mut(5).unwrap();
+        ctx.pending_reestablishment = Some(PendingReestablishment {
+            security: Some(new.clone()),
+            transaction_id: 0,
+            since: std::time::Instant::now(),
+        });
+        let pair = NextHop {
+            nh: [0x77; 32],
+            ncc: 1,
+        };
+        task.store_next_hop(5, pair);
+        let complete = reestablishment_complete_pdu(0);
+        run_async(uplink_994(&mut task, &new, 0, &complete));
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        assert!(ctx.pending_reestablishment.is_none());
+        let now = ctx.reestablishment_security.as_ref().unwrap();
+        assert_eq!((now.kgnb, now.next_hop), (new.kgnb, Some(pair)));
+    }
+
     /// #994, TS 38.331 §5.3.5.8.3: a UE that does not complete goes back to the key of
     /// before, and so does this gNB, when T304 has passed.
     #[test]
