@@ -34,7 +34,7 @@ down() {
             fi
         done
     fi
-    docker rm -f "$MONGO" >/dev/null 2>&1 || true
+    docker rm -f -v "$MONGO" >/dev/null 2>&1 || true
     sleep 1 # let the NFs release their ports
 }
 
