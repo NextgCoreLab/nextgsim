@@ -387,7 +387,14 @@ impl Anlf {
             // throughput) are skewed, so the Gaussian z-score over-flags.
             anomaly_detector: AnomalyDetector::new(2.5, 200)
                 .with_min_samples(10)
-                .with_robust_scoring(),
+                .with_robust_scoring()
+                // RSRP comes in steps of 1 dB. A cell is mostly idle, and a
+                // change by 1 % of its capacity or 1 Mbit/s says nothing.
+                .with_min_scale("rsrp", 1.0)
+                .with_min_scale("rsrq", 1.0)
+                .with_min_scale("sinr", 1.0)
+                .with_min_scale("prb_usage", 0.01)
+                .with_min_scale("throughput", 1.0),
             fallback_predictor: fallback,
             supported_analytics: vec![
                 AnalyticsId::UeMobility,
@@ -2280,6 +2287,33 @@ mod tests {
             serving_cell_id: 1,
             timestamp_ms: i * 100,
         }
+    }
+
+    /// #908: a step of 1 dB, and a little traffic in a cell that was idle, are no
+    /// anomaly. A jump of the signal and a loaded cell are.
+    #[test]
+    fn small_steps_after_a_constant_window_are_no_anomaly_908() {
+        let mut anlf = Anlf::new();
+        let cell = |prb_usage, avg_throughput_mbps, timestamp_ms| CellLoad {
+            cell_id: 1,
+            prb_usage,
+            connected_ues: 1,
+            avg_throughput_mbps,
+            timestamp_ms,
+        };
+        for i in 0..30 {
+            assert!(anlf.process_measurement(&rsrp_only(1, -80.0, i)).is_empty());
+            assert!(anlf.process_cell_load(&cell(0.0, 0.0, i)).is_empty());
+        }
+        assert!(anlf
+            .process_measurement(&rsrp_only(1, -81.0, 30))
+            .is_empty());
+        assert!(anlf.process_cell_load(&cell(0.002, 2.0, 30)).is_empty());
+
+        assert_eq!(anlf.process_measurement(&rsrp_only(1, -40.0, 31)).len(), 1);
+        let loaded = anlf.process_cell_load(&cell(0.5, 500.0, 31));
+        let metrics: Vec<_> = loaded.iter().map(|a| a.metric_name.as_str()).collect();
+        assert_eq!(metrics, ["prb_usage", "throughput"]);
     }
 
     /// #453: without RSRQ the anomaly check runs on RSRP alone. An RSRP spike

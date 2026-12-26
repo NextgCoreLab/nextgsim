@@ -377,37 +377,12 @@ pub fn check_golden(engine: &OnnxEngine, manifest: &ModelManifest) -> Result<(),
     Ok(())
 }
 
-/// Load ONNX Runtime without panicking, so a missing or too-old
-/// `libonnxruntime` is a refusal rather than a crash.
-///
-/// `ort` is built `load-dynamic`: its first use `dlopen`s `ORT_DYLIB_PATH` (or
-/// `libonnxruntime.so`) and **panics** if that fails. Calling this first loads it
-/// through the fallible path; once it succeeds, later uses find it loaded.
-///
-/// The first outcome is cached for the life of the process and `ort` is never
-/// asked twice. That is not an optimisation: in `ort` 2.0.0-rc.11 a *failed*
-/// load leaves its library slot marked initialised (its std `OnceLock` runs the
-/// fallible init inside `Once::call_once_force`, which completes even on
-/// `Err`), so any later `ort` call reads an uninitialised library handle. A
-/// process whose runtime failed to load must therefore not touch `ort` again,
-/// and every caller of this function sees the same refusal instead.
+/// [`crate::runtime::ensure_runtime`], as a refusal of the model.
 ///
 /// # Errors
 /// [`RefusalReason::RuntimeUnavailable`] with `ort`'s reason.
 pub fn ensure_runtime() -> Result<(), RefusalReason> {
-    static RUNTIME: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            let path = std::env::var("ORT_DYLIB_PATH")
-                .ok()
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| "libonnxruntime.so".to_string());
-            ort::init_from(&path)
-                .map(|_| ())
-                .map_err(|e| format!("{path}: {e}"))
-        })
-        .clone()
-        .map_err(RefusalReason::RuntimeUnavailable)
+    crate::runtime::ensure_runtime().map_err(RefusalReason::RuntimeUnavailable)
 }
 
 /// A minimal, read-only protobuf reader for the parts of an ONNX `ModelProto`

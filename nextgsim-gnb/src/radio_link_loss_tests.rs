@@ -107,10 +107,6 @@ async fn a_hundred_losses_leave_nothing_behind() {
     };
     let (base, mut app_rx, ngap_rx, rrc_rx, gtp_rx, rls_rx, mut sctp_rx) =
         GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
-    let gnb = {
-        let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-        probe.local_addr().unwrap()
-    };
     // The App task: says when a context is gone.
     let (gone_tx, mut gone) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -122,7 +118,7 @@ async fn a_hundred_losses_leave_nothing_behind() {
     });
 
     let upf: SocketAddr = "127.0.0.1:9".parse().unwrap();
-    let mut rls = RlsTask::with_bind_address(base.clone(), gnb);
+    let (mut rls, gnb) = RlsTask::on_free_port(base.clone()).await;
     let mut rrc = RrcTask::new(base.clone());
     let mut ngap = NgapTask::new(base.clone());
     let (mut gtp, _) = GtpTask::with_test_session(base.clone(), 5000, upf).await;
@@ -254,11 +250,7 @@ async fn returned_ue_is_released(
     };
     let (base, _app_rx, ngap_rx, rrc_rx, _gtp_rx, rls_rx, mut sctp_rx) =
         GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
-    let gnb = {
-        let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-        probe.local_addr().unwrap()
-    };
-    let mut rls = RlsTask::with_bind_address(base.clone(), gnb);
+    let (mut rls, gnb) = RlsTask::on_free_port(base.clone()).await;
     let mut rrc = RrcTask::new(base.clone());
     let mut ngap = NgapTask::new(base.clone());
     ngap.seed_ready_amf();
@@ -339,11 +331,7 @@ async fn a_new_connection_replaces_the_one_the_ue_has_left() {
     };
     let (base, _app_rx, ngap_rx, rrc_rx, _gtp_rx, rls_rx, mut sctp_rx) =
         GnbTaskBase::new(config, DEFAULT_CHANNEL_CAPACITY);
-    let gnb = {
-        let probe = UdpSocket::bind("127.0.0.1:0").await.expect("probe");
-        probe.local_addr().unwrap()
-    };
-    let mut rls = RlsTask::with_bind_address(base.clone(), gnb);
+    let (mut rls, gnb) = RlsTask::on_free_port(base.clone()).await;
     let mut rrc = RrcTask::new(base.clone());
     let mut ngap = NgapTask::new(base.clone());
     ngap.seed_ready_amf();

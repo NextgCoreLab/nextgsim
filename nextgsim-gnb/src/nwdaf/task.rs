@@ -70,6 +70,18 @@ struct D441dState {
     mode: Option<String>,
 }
 
+/// The log line of one anomaly: which UE or cell, which metric and which value.
+fn anomaly_line(anomaly: &nextgsim_nwdaf::Anomaly) -> String {
+    format!(
+        "NWDAF: anomaly of {}: {} is {:.2}, expected about {:.2} (severity {})",
+        anomaly.entity_id,
+        anomaly.metric_name,
+        anomaly.observed_value,
+        anomaly.expected_mean,
+        anomaly.severity
+    )
+}
+
 /// Milliseconds since the Unix epoch, the clock measurements are stamped with.
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -207,6 +219,13 @@ impl NwdafTask {
         self.handle_ue_measurement_at(ue_id, rsrp, rsrq, position, now_ms());
     }
 
+    /// Records a measurement and returns a line for each of its anomalies, and for
+    /// those of no other UE or cell (#907).
+    fn record_ue_measurement(&mut self, measurement: UeMeasurement) -> Vec<String> {
+        let anomalies = self.nwdaf.record_measurement(measurement);
+        anomalies.iter().map(anomaly_line).collect()
+    }
+
     /// [`Self::handle_ue_measurement`], stamped `timestamp_ms`.
     fn handle_ue_measurement_at(
         &mut self,
@@ -241,19 +260,13 @@ impl NwdafTask {
             timestamp_ms,
         };
 
-        self.nwdaf.record_measurement(measurement);
+        let warnings = self.record_ue_measurement(measurement);
 
         #[cfg(feature = "demo-d441d-predictive-ho")]
         self.d441d_measurement(ue_id, rsrp, position, timestamp_ms);
 
-        // Check for anomalies
-        let anomalies = self.nwdaf.recent_anomalies();
-        if !anomalies.is_empty() {
-            warn!(
-                "NWDAF: Detected {} anomalies for UE {}",
-                anomalies.len(),
-                ue_id
-            );
+        for warning in warnings {
+            warn!("{warning}");
         }
 
         #[cfg(feature = "model-registry")]
@@ -427,7 +440,9 @@ impl NwdafTask {
                 .unwrap_or(0),
         };
 
-        self.nwdaf.record_cell_load(load.clone());
+        for anomaly in self.nwdaf.record_cell_load(load.clone()) {
+            warn!("{}", anomaly_line(&anomaly));
+        }
         self.cell_loads.insert(cell_id, load);
     }
 
@@ -1230,6 +1245,49 @@ mod tests {
         // Constructed, and still usable: the predictor keeps its documented
         // linear fallback.
         assert!(task.cell_loads.is_empty());
+    }
+
+    /// #907: an anomaly is reported once, for the UE that has it. Neither that one
+    /// nor one of a cell gives a line for a later normal measurement.
+    #[tokio::test]
+    async fn an_anomaly_is_reported_for_its_own_ue_only_907() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = NwdafTask::new(task_base);
+        let measurement = |ue_id, rsrp, timestamp_ms| UeMeasurement {
+            ue_id,
+            rsrp,
+            rsrq: None,
+            sinr: None,
+            position: Vector3::new(0.0, 0.0, 0.0),
+            velocity: None,
+            serving_cell_id: 1,
+            timestamp_ms,
+        };
+        for i in 0..20 {
+            for ue in [1, 2] {
+                let lines = task.record_ue_measurement(measurement(ue, -80.0, i));
+                assert_eq!(lines, Vec::<String>::new());
+            }
+            task.handle_cell_load(1, None, 2, Some(0.0));
+        }
+        task.handle_cell_load(1, None, 2, Some(500.0));
+        assert!(!task.nwdaf.recent_anomalies().is_empty());
+        assert!(task
+            .record_ue_measurement(measurement(1, -80.0, 20))
+            .is_empty());
+
+        let lines = task.record_ue_measurement(measurement(1, -40.0, 21));
+        assert_eq!(
+            lines,
+            ["NWDAF: anomaly of ue-1: rsrp is -40.00, expected about -80.00 (severity HIGH)"]
+        );
+        assert!(task
+            .record_ue_measurement(measurement(2, -80.0, 21))
+            .is_empty());
+        assert!(task
+            .record_ue_measurement(measurement(1, -80.0, 22))
+            .is_empty());
     }
 
     #[tokio::test]
