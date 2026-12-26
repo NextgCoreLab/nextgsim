@@ -1609,6 +1609,12 @@ pub enum NwdafMessage {
         /// derived from a placeholder.
         throughput_mbps: Option<f32>,
     },
+    /// RLS no longer hears this UE, or knows it by another id now: what NWDAF
+    /// keeps under this id is dropped (#905).
+    UeLost {
+        /// UE identifier
+        ue_id: i32,
+    },
     /// Trajectory prediction request
     PredictTrajectory {
         /// UE identifier
@@ -2016,10 +2022,59 @@ pub struct GnbTaskBase {
     /// How often a task's queue stayed full for signalling (read by the CLI's `status`,
     /// #902).
     pub signalling_backlogs: crate::queues::SignallingBacklogs,
+    /// Where a core task says that it cannot work (read by `nr-gnb`, #946).
+    pub task_failures: TaskFailures,
     /// Demo D442S (nextgsim#451): consent, the linkable UEs, the hold-offs and
     /// the hint ledger, shared by the SEN2 client, RRC, NGAP and the CLI.
     #[cfg(feature = "demo-d442s-sense-to-connect")]
     pub sensing_hints: crate::sensing_hints::SensingHints,
+}
+
+/// Why a core task ended although nobody asked it to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskFailure {
+    /// It panicked
+    Panicked(TaskId),
+    /// It could not start: which task, and what is missing
+    NotStarted(TaskId, String),
+}
+
+impl std::fmt::Display for TaskFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Panicked(task) => write!(f, "the {task} task panicked"),
+            Self::NotStarted(task, why) => write!(f, "the {task} task did not start: {why}"),
+        }
+    }
+}
+
+/// The first failure of a core task, shared by the tasks and the process that runs
+/// them. A gNB does not work without one of its core tasks, so `nr-gnb` ends on it.
+#[derive(Debug, Clone)]
+pub struct TaskFailures(watch::Sender<Option<TaskFailure>>);
+
+impl Default for TaskFailures {
+    fn default() -> Self {
+        Self(watch::Sender::new(None))
+    }
+}
+
+impl TaskFailures {
+    /// Logs and reports `failure`. A later one does not replace the first.
+    pub fn report(&self, failure: TaskFailure) {
+        tracing::error!("{failure}");
+        self.0.send_if_modified(|first| {
+            let is_first = first.is_none();
+            first.get_or_insert(failure);
+            is_first
+        });
+    }
+
+    /// Returns a receiver for the first failure.
+    #[must_use]
+    pub fn receiver(&self) -> watch::Receiver<Option<TaskFailure>> {
+        self.0.subscribe()
+    }
 }
 
 /// The distance in metres between this gNB and each UE the RLS hears, keyed by
@@ -2142,6 +2197,7 @@ impl GnbTaskBase {
             ue_distances: UeDistances::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
             signalling_backlogs: crate::queues::SignallingBacklogs::default(),
+            task_failures: TaskFailures::default(),
             #[cfg(feature = "demo-d442s-sense-to-connect")]
             sensing_hints: crate::sensing_hints::SensingHints::new(consent_default),
         };
@@ -2254,8 +2310,6 @@ pub struct TaskManager {
     shutdown_rx: watch::Receiver<bool>,
     /// Join handles for spawned tasks
     join_handles: HashMap<TaskId, JoinHandle<Result<(), TaskError>>>,
-    /// The first supervised task that panicked, if any
-    task_panic_tx: watch::Sender<Option<TaskId>>,
 }
 
 /// Error type for task operations.
@@ -2333,7 +2387,6 @@ impl TaskManager {
             shutdown_tx,
             shutdown_rx,
             join_handles: HashMap::new(),
-            task_panic_tx: watch::Sender::new(None),
         };
 
         (manager, app_rx, ngap_rx, rrc_rx, gtp_rx, rls_rx, sctp_rx)
@@ -2372,31 +2425,28 @@ impl TaskManager {
     }
 
     /// Spawns `task` as `task_id` and reports a panic in it to every
-    /// [`TaskManager::task_panic_receiver`].
+    /// [`TaskManager::task_failure_receiver`].
     ///
     /// A gNB without one of its core tasks does not work, and Tokio keeps a
     /// panic inside the task it happened in, so nothing else would notice. A
-    /// task that returns is not reported.
+    /// task that returns is not reported here: it says itself, through
+    /// [`GnbTaskBase::task_failures`], when it could not start.
     pub fn spawn_supervised<F>(&self, task_id: TaskId, task: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let running = tokio::spawn(task);
-        let panicked = self.task_panic_tx.clone();
+        let failures = self.task_base.task_failures.clone();
         tokio::spawn(async move {
             if running.await.is_err_and(|e| e.is_panic()) {
-                panicked.send_if_modified(|first| {
-                    let is_first = first.is_none();
-                    first.get_or_insert(task_id);
-                    is_first
-                });
+                failures.report(TaskFailure::Panicked(task_id));
             }
         });
     }
 
-    /// Returns a receiver for the first supervised task that panicked.
-    pub fn task_panic_receiver(&self) -> watch::Receiver<Option<TaskId>> {
-        self.task_panic_tx.subscribe()
+    /// Returns a receiver for the first core task that panicked or could not start.
+    pub fn task_failure_receiver(&self) -> watch::Receiver<Option<TaskFailure>> {
+        self.task_base.task_failures.receiver()
     }
 
     /// Gets the current state of a task.
@@ -2633,11 +2683,11 @@ mod tests {
     #[tokio::test]
     async fn a_panic_in_a_supervised_task_is_reported() {
         let (manager, ..) = TaskManager::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
-        let mut panicked = manager.task_panic_receiver();
+        let mut failed = manager.task_failure_receiver();
         manager.spawn_supervised(TaskId::Rls, async {});
         let quiet = tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            panicked.wait_for(Option::is_some),
+            failed.wait_for(Option::is_some),
         )
         .await
         .is_err();
@@ -2645,14 +2695,15 @@ mod tests {
 
         for task_id in [TaskId::Gtp, TaskId::Ngap] {
             manager.spawn_supervised(task_id, async { panic!("test") });
-            let first = *tokio::time::timeout(
+            let first = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                panicked.wait_for(Option::is_some),
+                failed.wait_for(Option::is_some),
             )
             .await
             .expect("the panic is reported")
-            .unwrap();
-            assert_eq!(first, Some(TaskId::Gtp));
+            .unwrap()
+            .clone();
+            assert_eq!(first, Some(TaskFailure::Panicked(TaskId::Gtp)));
         }
     }
 

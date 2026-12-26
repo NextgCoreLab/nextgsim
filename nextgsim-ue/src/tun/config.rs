@@ -21,6 +21,9 @@ pub struct TunConfig {
     pub address: Option<Ipv4Addr>,
     /// Netmask for the interface
     pub netmask: Option<Ipv4Addr>,
+    /// Whether the interface has IPv6 addresses, which are set once it is up. It needs no
+    /// `address` then.
+    pub ipv6: bool,
     /// MTU (Maximum Transmission Unit)
     pub mtu: u16,
     /// Whether to configure routing for this interface
@@ -36,6 +39,7 @@ impl Default for TunConfig {
             name: None,
             address: None,
             netmask: None,
+            ipv6: false,
             mtu: DEFAULT_MTU,
             configure_routing: false,
             psi: None,

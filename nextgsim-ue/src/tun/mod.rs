@@ -12,6 +12,7 @@
 //! - Downlink IP packets from GTP are written to the TUN interface
 //! - `routing`: the default route and source rule the UE programs for each
 //!   session interface, so the kernel has a path back to the data network
+//! - `ipv6`: router solicitation and address autoconfiguration of a session with IPv6
 //!
 //! # Reference
 //!
@@ -19,6 +20,7 @@
 
 pub mod config;
 pub mod interface;
+pub mod ipv6;
 pub mod packet;
 pub mod routing;
 pub mod task;

@@ -87,7 +87,11 @@ fn the_rules_are_reported_before_the_session() {
             session_type: PduSessionTypeValue::Ipv4,
             qos,
         },
-        SmOutput::SessionEstablished { psi, ipv4: None },
+        SmOutput::SessionEstablished {
+            psi,
+            ipv4: None,
+            interface_id: None,
+        },
     ];
     assert_eq!(outs, expected);
 }
@@ -108,7 +112,11 @@ fn an_accept_without_a_default_rule_releases_the_session_with_83() {
 fn an_accept_with_a_wrong_dedicated_rule_asks_to_delete_it() {
     let wrong = [2, 0, 3, 0x20, 10, 5]; // no packet filter
     let (orch, psi, outs) = accept(&[&DEFAULT_RULE[..], &wrong].concat());
-    assert!(outs.contains(&SmOutput::SessionEstablished { psi, ipv4: None }));
+    assert!(outs.contains(&SmOutput::SessionEstablished {
+        psi,
+        ipv4: None,
+        interface_id: None
+    }));
     let messages = sent(&outs);
     assert_eq!(messages.len(), 1);
     assert_eq!(deletion(&messages[0]), (84, Some(vec![2, 0, 1, 0x40])));

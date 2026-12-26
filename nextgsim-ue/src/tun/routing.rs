@@ -28,12 +28,20 @@
 //! namespace is routed differently: the rule matches only that source address,
 //! and the table holds only that default route.
 //!
+//! A session with IPv6 (#866) gets the same for each of its addresses, and one rule more:
+//!
+//! ```text
+//! ip -6 rule add oif <tun> lookup <T> pref <RULE_PRIORITY>
+//! ```
+//!
+//! because IPv6 needs a route also from a socket that is bound to the interface.
+//!
 //! The messages are rtnetlink (`NETLINK_ROUTE`), built here octet by octet so
 //! the UE needs no `ip` binary in its image. Linux only; elsewhere
 //! [`install`] reports that it is unsupported.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv6Addr};
 
 /// The routing table of the interface with index `i` is `ROUTE_TABLE_BASE + i`.
 /// An interface index is unique in its network namespace, so the table is too.
@@ -48,12 +56,29 @@ pub const ROUTE_TABLE_BASE: u32 = 0x4E47_0000;
 pub const RULE_PRIORITY: u32 = 0x4E47;
 
 /// What the UE programs for one PDU session's interface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRoute {
     /// The interface index of the session's TUN device.
     pub if_index: u32,
-    /// The session's IPv4 address.
-    pub address: Ipv4Addr,
+    /// The name of the session's TUN device.
+    pub if_name: String,
+    /// The session's address.
+    pub address: IpAddr,
+}
+
+/// An IPv6 address of a session's interface, set without duplicate address detection:
+/// the network gives every prefix to one UE only (TS 23.501 §5.8.2.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6Address {
+    /// The address
+    pub address: Ipv6Addr,
+    /// 64 for the link-local address. 128 otherwise, as the prefix is not on the link.
+    pub prefix_len: u8,
+    /// Valid lifetime in seconds, `u32::MAX` for ever. The kernel removes the address
+    /// after it.
+    pub valid: u32,
+    /// Preferred lifetime in seconds
+    pub preferred: u32,
 }
 
 impl SessionRoute {
@@ -70,11 +95,15 @@ impl SessionRoute {
 mod wire {
     use std::io;
 
-    use super::{SessionRoute, RULE_PRIORITY};
+    use std::net::IpAddr;
+
+    use super::{Ipv6Address, SessionRoute, RULE_PRIORITY};
 
     pub(super) const AF_INET: u8 = 2;
+    pub(super) const AF_INET6: u8 = 10;
 
     pub(super) const NLMSG_ERROR: u16 = 2;
+    pub(super) const RTM_NEWADDR: u16 = 20;
     pub(super) const RTM_NEWROUTE: u16 = 24;
     pub(super) const RTM_DELROUTE: u16 = 25;
     pub(super) const RTM_NEWRULE: u16 = 32;
@@ -97,6 +126,12 @@ mod wire {
     pub(super) const FRA_SRC: u16 = 2;
     pub(super) const FRA_PRIORITY: u16 = 6;
     pub(super) const FRA_TABLE: u16 = 15;
+    pub(super) const FRA_OIFNAME: u16 = 17;
+
+    pub(super) const IFA_F_NODAD: u8 = 0x02;
+    pub(super) const IFA_ADDRESS: u16 = 1;
+    pub(super) const IFA_LOCAL: u16 = 2;
+    pub(super) const IFA_CACHEINFO: u16 = 6;
 
     /// `struct nlmsghdr`.
     pub(super) const NLMSG_HDRLEN: usize = 16;
@@ -108,25 +143,32 @@ mod wire {
         Remove,
     }
 
-    /// A netlink header and a 12-octet family header (`struct rtmsg` and
-    /// `struct fib_rule_hdr` have the same size), length not yet set.
-    pub(super) fn header(kind: u16, flags: u16, seq: u32, family_header: [u8; 12]) -> Vec<u8> {
+    /// A netlink header and a family header (`struct rtmsg` and `struct fib_rule_hdr`
+    /// of 12 octets, `struct ifaddrmsg` of 8), length not yet set.
+    pub(super) fn header(kind: u16, flags: u16, seq: u32, family_header: &[u8]) -> Vec<u8> {
         let mut m = Vec::with_capacity(64);
         m.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_len, set by `finish`
         m.extend_from_slice(&kind.to_ne_bytes());
         m.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK | flags).to_ne_bytes());
         m.extend_from_slice(&seq.to_ne_bytes());
         m.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid: the kernel fills it
-        m.extend_from_slice(&family_header);
+        m.extend_from_slice(family_header);
         m
     }
 
-    /// Appends one attribute (`struct rtattr`). Every payload here is four octets,
-    /// so no padding follows.
-    pub(super) fn attribute(m: &mut Vec<u8>, kind: u16, payload: [u8; 4]) {
-        m.extend_from_slice(&8u16.to_ne_bytes());
+    /// Appends one attribute (`struct rtattr`), padded to four octets.
+    pub(super) fn attribute(m: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+        m.extend_from_slice(&(4 + payload.len() as u16).to_ne_bytes());
         m.extend_from_slice(&kind.to_ne_bytes());
-        m.extend_from_slice(&payload);
+        m.extend_from_slice(payload);
+        m.resize(m.len().next_multiple_of(4), 0);
+    }
+
+    fn family(route: &SessionRoute) -> u8 {
+        match route.address {
+            IpAddr::V4(_) => AF_INET,
+            IpAddr::V6(_) => AF_INET6,
+        }
     }
 
     pub(super) fn finish(mut m: Vec<u8>) -> Vec<u8> {
@@ -136,7 +178,7 @@ mod wire {
     }
 
     /// `ip route add|del default dev <if_index> table <table>`: a unicast,
-    /// link-scope IPv4 default route. Adding replaces a route already there.
+    /// link-scope default route. Adding replaces a route already there.
     pub(super) fn route_message(op: Op, seq: u32, route: &SessionRoute) -> Vec<u8> {
         let (kind, flags) = match op {
             Op::Add => (RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE),
@@ -144,7 +186,7 @@ mod wire {
         };
         // family, dst_len, src_len, tos, table, protocol, scope, type, flags (u32)
         let rtmsg = [
-            AF_INET,
+            family(route),
             0,
             0,
             0,
@@ -157,24 +199,46 @@ mod wire {
             0,
             0,
         ];
-        let mut m = header(kind, flags, seq, rtmsg);
-        attribute(&mut m, RTA_OIF, route.if_index.to_ne_bytes());
-        attribute(&mut m, RTA_TABLE, route.table().to_ne_bytes());
+        let mut m = header(kind, flags, seq, &rtmsg);
+        attribute(&mut m, RTA_OIF, &route.if_index.to_ne_bytes());
+        attribute(&mut m, RTA_TABLE, &route.table().to_ne_bytes());
         finish(m)
     }
 
-    /// `ip rule add|del from <address>/32 lookup <table> pref RULE_PRIORITY`.
-    /// Adding is exclusive: the kernel answers `EEXIST` for a rule already there.
+    /// `ip rule add|del from <address> lookup <table> pref RULE_PRIORITY`.
     pub(super) fn rule_message(op: Op, seq: u32, route: &SessionRoute) -> Vec<u8> {
+        match route.address {
+            IpAddr::V4(a) => rule(op, seq, route, 32, FRA_SRC, &a.octets()),
+            IpAddr::V6(a) => rule(op, seq, route, 128, FRA_SRC, &a.octets()),
+        }
+    }
+
+    /// `ip -6 rule add|del oif <tun> lookup <table> pref RULE_PRIORITY`.
+    pub(super) fn interface_rule_message(op: Op, seq: u32, route: &SessionRoute) -> Vec<u8> {
+        let mut name = route.if_name.clone().into_bytes();
+        name.push(0);
+        rule(op, seq, route, 0, FRA_OIFNAME, &name)
+    }
+
+    /// A rule to the session's table, with one selector. Adding is exclusive: the kernel
+    /// answers `EEXIST` for a rule already there.
+    fn rule(
+        op: Op,
+        seq: u32,
+        route: &SessionRoute,
+        src_len: u8,
+        selector: u16,
+        value: &[u8],
+    ) -> Vec<u8> {
         let (kind, flags) = match op {
             Op::Add => (RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL),
             Op::Remove => (RTM_DELRULE, 0),
         };
         // family, dst_len, src_len, tos, table, res1, res2, action, flags (u32)
         let frh = [
-            AF_INET,
+            family(route),
             0,
-            32,
+            src_len,
             0,
             RT_TABLE_UNSPEC,
             0,
@@ -185,10 +249,24 @@ mod wire {
             0,
             0,
         ];
-        let mut m = header(kind, flags, seq, frh);
-        attribute(&mut m, FRA_SRC, route.address.octets());
-        attribute(&mut m, FRA_TABLE, route.table().to_ne_bytes());
-        attribute(&mut m, FRA_PRIORITY, RULE_PRIORITY.to_ne_bytes());
+        let mut m = header(kind, flags, seq, &frh);
+        attribute(&mut m, selector, value);
+        attribute(&mut m, FRA_TABLE, &route.table().to_ne_bytes());
+        attribute(&mut m, FRA_PRIORITY, &RULE_PRIORITY.to_ne_bytes());
+        finish(m)
+    }
+
+    /// `ip -6 addr replace <address>/<len> dev <if_index> valid_lft .. preferred_lft .. nodad`
+    pub(super) fn address_message(seq: u32, if_index: u32, address: &Ipv6Address) -> Vec<u8> {
+        // family, prefixlen, flags, scope (the kernel sets it), index (u32)
+        let mut ifaddrmsg = vec![AF_INET6, address.prefix_len, IFA_F_NODAD, 0];
+        ifaddrmsg.extend_from_slice(&if_index.to_ne_bytes());
+        let mut m = header(RTM_NEWADDR, NLM_F_CREATE | NLM_F_REPLACE, seq, &ifaddrmsg);
+        attribute(&mut m, IFA_LOCAL, &address.address.octets());
+        attribute(&mut m, IFA_ADDRESS, &address.address.octets());
+        // struct ifa_cacheinfo: preferred, valid, and two times that the kernel sets
+        let lifetimes = [address.preferred, address.valid, 0, 0].map(u32::to_ne_bytes);
+        attribute(&mut m, IFA_CACHEINFO, &lifetimes.concat());
         finish(m)
     }
 
@@ -237,14 +315,30 @@ mod wire {
 /// interface is down), or a socket error.
 #[cfg(target_os = "linux")]
 pub fn install(route: &SessionRoute) -> io::Result<()> {
-    use wire::{route_message, rule_message, Op};
+    use wire::{interface_rule_message, route_message, rule_message, Op};
 
-    let mut link = linux::RouteSocket::open()?;
-    link.request(|seq| route_message(Op::Add, seq, route))?;
-    match link.request(|seq| rule_message(Op::Add, seq, route)) {
+    let there_is_ok = |result: io::Result<()>| match result {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         other => other,
+    };
+    let mut link = linux::RouteSocket::open()?;
+    link.request(|seq| route_message(Op::Add, seq, route))?;
+    there_is_ok(link.request(|seq| rule_message(Op::Add, seq, route)))?;
+    if route.address.is_ipv6() {
+        there_is_ok(link.request(|seq| interface_rule_message(Op::Add, seq, route)))?;
     }
+    Ok(())
+}
+
+/// Sets an IPv6 address of the interface, or its new lifetimes.
+///
+/// # Errors
+///
+/// The kernel's error (`EPERM` without `CAP_NET_ADMIN`, `EACCES` where IPv6 is off), or a
+/// socket error.
+#[cfg(target_os = "linux")]
+pub fn set_ipv6_address(if_index: u32, address: &Ipv6Address) -> io::Result<()> {
+    linux::RouteSocket::open()?.request(|seq| wire::address_message(seq, if_index, address))
 }
 
 /// Removes what [`install`] programmed for `route`. A rule or route already
@@ -255,9 +349,12 @@ pub fn install(route: &SessionRoute) -> io::Result<()> {
 /// The kernel's error, or a socket error.
 #[cfg(target_os = "linux")]
 pub fn remove(route: &SessionRoute) -> io::Result<()> {
-    use wire::{route_message, rule_message, Op};
+    use wire::{interface_rule_message, route_message, rule_message, Op};
 
     let mut link = linux::RouteSocket::open()?;
+    if route.address.is_ipv6() {
+        gone_is_ok(link.request(|seq| interface_rule_message(Op::Remove, seq, route)))?;
+    }
     let rule = gone_is_ok(link.request(|seq| rule_message(Op::Remove, seq, route)));
     let default = gone_is_ok(link.request(|seq| route_message(Op::Remove, seq, route)));
     rule.and(default)
@@ -293,6 +390,16 @@ pub fn remove(_route: &SessionRoute) -> io::Result<()> {
     Err(unsupported())
 }
 
+/// Addresses with lifetimes are set over rtnetlink, which only Linux has.
+///
+/// # Errors
+///
+/// Always [`io::ErrorKind::Unsupported`].
+#[cfg(not(target_os = "linux"))]
+pub fn set_ipv6_address(_if_index: u32, _address: &Ipv6Address) -> io::Result<()> {
+    Err(unsupported())
+}
+
 #[cfg(not(target_os = "linux"))]
 fn unsupported() -> io::Error {
     io::Error::new(
@@ -320,6 +427,39 @@ pub async fn install_off_runtime(route: SessionRoute) -> io::Result<()> {
 /// As [`remove`]; a panic of the blocking task is returned as an error.
 pub async fn remove_off_runtime(route: SessionRoute) -> io::Result<()> {
     blocking(move || remove(&route)).await
+}
+
+/// [`set_ipv6_address`], run on tokio's blocking pool, as [`install_off_runtime`].
+///
+/// # Errors
+///
+/// As [`set_ipv6_address`]; a panic of the blocking task is returned as an error.
+pub async fn set_ipv6_address_off_runtime(if_index: u32, address: Ipv6Address) -> io::Result<()> {
+    blocking(move || set_ipv6_address(if_index, &address)).await
+}
+
+/// Lets the UE and not the kernel set the IPv6 addresses of the interface: no link-local
+/// address of the kernel's choice, no Router Solicitations of its own. It also turns IPv6
+/// on where the host has it off for new interfaces. A failure (a read-only `/proc/sys`)
+/// is returned after all of it was tried.
+///
+/// # Errors
+///
+/// The first error of writing one of the settings.
+pub fn take_ipv6_from_kernel(if_name: &str) -> io::Result<()> {
+    // Off first: that removes the address the kernel has made already.
+    let settings = [
+        ("disable_ipv6", "1"),
+        ("addr_gen_mode", "1"),
+        ("accept_ra", "0"),
+        ("disable_ipv6", "0"),
+    ];
+    let mut result = Ok(());
+    for (setting, value) in settings {
+        let path = format!("/proc/sys/net/ipv6/conf/{if_name}/{setting}");
+        result = result.and(std::fs::write(path, value));
+    }
+    result
 }
 
 async fn blocking(f: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {
@@ -387,8 +527,101 @@ mod tests {
 
     const ROUTE: SessionRoute = SessionRoute {
         if_index: 7,
-        address: Ipv4Addr::new(10, 45, 0, 2),
+        if_name: String::new(),
+        address: IpAddr::V4(std::net::Ipv4Addr::new(10, 45, 0, 2)),
     };
+
+    /// #866: the IPv6 messages octet by octet, against numbers from the Linux uapi headers:
+    /// AF_INET6 10, RTM_NEWADDR 20, IFA_ADDRESS 1, IFA_LOCAL 2, IFA_CACHEINFO 6,
+    /// IFA_F_NODAD 2, FRA_OIFNAME 17.
+    #[test]
+    fn the_ipv6_messages_match_the_uapi_numbers_866() {
+        fn attribute(kind: u16, payload: &[u8]) -> Vec<u8> {
+            let mut m = (4 + payload.len() as u16).to_ne_bytes().to_vec();
+            m.extend(kind.to_ne_bytes());
+            m.extend(payload);
+            m.resize(m.len().next_multiple_of(4), 0);
+            m
+        }
+        fn golden(kind: u16, flags: u16, body: &[Vec<u8>]) -> Vec<u8> {
+            let body = body.concat();
+            let mut m = (16 + body.len() as u32).to_ne_bytes().to_vec();
+            m.extend(kind.to_ne_bytes());
+            m.extend(flags.to_ne_bytes());
+            m.extend(9u32.to_ne_bytes());
+            m.extend([0; 4]);
+            m.extend(body);
+            m
+        }
+        let address: Ipv6Addr = "2001:db8::2a".parse().unwrap();
+        let route = SessionRoute {
+            if_name: "uesimtun0".to_string(),
+            address: address.into(),
+            ..ROUTE
+        };
+        let table = attribute(15, &1_313_275_911u32.to_ne_bytes());
+        let priority = attribute(6, &20039u32.to_ne_bytes());
+        assert_eq!(
+            route_message(Op::Add, 9, &route),
+            golden(
+                24,
+                0x505,
+                &[
+                    vec![10, 0, 0, 0, 0, 4, 253, 1, 0, 0, 0, 0],
+                    attribute(4, &7u32.to_ne_bytes()),
+                    table.clone()
+                ]
+            )
+        );
+        assert_eq!(
+            rule_message(Op::Add, 9, &route),
+            golden(
+                32,
+                0x605,
+                &[
+                    vec![10, 0, 128, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+                    attribute(2, &address.octets()),
+                    table.clone(),
+                    priority.clone()
+                ]
+            )
+        );
+        assert_eq!(
+            interface_rule_message(Op::Remove, 9, &route),
+            golden(
+                33,
+                0x5,
+                &[
+                    vec![10, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+                    attribute(17, b"uesimtun0\0"),
+                    table,
+                    priority
+                ]
+            )
+        );
+        let mut ifaddrmsg = vec![10, 128, 2, 0];
+        ifaddrmsg.extend(7u32.to_ne_bytes());
+        let lifetimes = [3600u32, 7200, 0, 0].map(u32::to_ne_bytes).concat();
+        let set = Ipv6Address {
+            address,
+            prefix_len: 128,
+            valid: 7200,
+            preferred: 3600,
+        };
+        assert_eq!(
+            address_message(9, 7, &set),
+            golden(
+                20,
+                0x505,
+                &[
+                    ifaddrmsg,
+                    attribute(2, &address.octets()),
+                    attribute(1, &address.octets()),
+                    attribute(6, &lifetimes)
+                ]
+            )
+        );
+    }
 
     fn u16_at(m: &[u8], at: usize) -> u16 {
         u16::from_ne_bytes([m[at], m[at + 1]])
@@ -596,6 +829,12 @@ mod tests {
         assert_eq!(RTA_OIF, libc::RTA_OIF);
         assert_eq!(RTA_TABLE, libc::RTA_TABLE);
         assert_eq!(i32::from(AF_INET), libc::AF_INET);
+        assert_eq!(i32::from(AF_INET6), libc::AF_INET6);
+        assert_eq!(RTM_NEWADDR, libc::RTM_NEWADDR);
+        assert_eq!(IFA_ADDRESS, libc::IFA_ADDRESS);
+        assert_eq!(IFA_LOCAL, libc::IFA_LOCAL);
+        assert_eq!(IFA_CACHEINFO, libc::IFA_CACHEINFO);
+        assert_eq!(u32::from(IFA_F_NODAD), libc::IFA_F_NODAD);
     }
 
     /// Removal names exactly what was added, with no create flag.

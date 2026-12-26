@@ -482,9 +482,18 @@ impl NwdafManager {
     pub fn record_measurement(&mut self, measurement: UeMeasurement) {
         // Feed into anomaly detector before storing
         let _anomalies = self.anlf.process_measurement(&measurement);
-        self.data_collector.report_ue_measurement(measurement);
+        if let Some(evicted) = self.data_collector.report_ue_measurement(measurement) {
+            self.forget_ue(evicted);
+        }
         #[cfg(feature = "model-registry")]
         self.serving.record_measurement();
+    }
+
+    /// Drops what is kept about a UE: its measurement history and its anomaly
+    /// windows. For a UE that is gone (#905).
+    pub fn forget_ue(&mut self, ue_id: i32) {
+        self.data_collector.forget_ue(ue_id);
+        self.anlf.forget_ue(ue_id);
     }
 
     /// Records cell load
@@ -1026,6 +1035,48 @@ mod tests {
         assert!(manager.data_collector().source_count() == 0);
         assert!(manager.anlf().supports_analytics(AnalyticsId::UeMobility));
         assert_eq!(manager.mtlf().model_count(), 0);
+    }
+
+    /// #905: nothing of a forgotten UE stays, and all of the others does. A UE that
+    /// had to make room loses its anomaly windows too.
+    #[test]
+    fn a_forgotten_ue_leaves_nothing_905() {
+        let measurement = |ue_id, timestamp_ms| UeMeasurement {
+            ue_id,
+            rsrp: -80.0,
+            rsrq: Some(-10.0),
+            sinr: Some(15.0),
+            position: Vector3::new(0.0, 0.0, 0.0),
+            velocity: None,
+            serving_cell_id: 1,
+            timestamp_ms,
+        };
+        let mut manager = NwdafManager::new(2);
+        // UE 10 beside UE 1: the one id starts with the other
+        for ue in [1, 10, 2] {
+            manager.record_measurement(measurement(ue, 1));
+        }
+        assert_eq!(manager.anlf().anomaly_detector().tracked_streams(), 9);
+        manager.forget_ue(1);
+        manager.forget_ue(1);
+        assert_eq!(manager.data_collector().tracked_ue_count(), 2);
+        assert_eq!(manager.anlf().anomaly_detector().tracked_streams(), 6);
+        assert!(manager.get_ue_history(1).is_none());
+        assert!(manager.get_ue_history(10).is_some());
+        manager.forget_ue(2);
+        manager.forget_ue(10);
+        assert_eq!(manager.data_collector().tracked_ue_count(), 0);
+        assert_eq!(manager.anlf().anomaly_detector().tracked_streams(), 0);
+
+        let limit = data_collection::MAX_TRACKED_UES;
+        for n in 0..limit + 5 {
+            manager.record_measurement(measurement(n as i32, n as u64));
+        }
+        assert_eq!(manager.data_collector().tracked_ue_count(), limit);
+        assert_eq!(
+            manager.anlf().anomaly_detector().tracked_streams(),
+            3 * limit
+        );
     }
 
     #[test]
