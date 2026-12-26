@@ -10950,6 +10950,16 @@ mod tests {
         run_async(task.start_counter_check(5));
         assert!(rls_rx.try_recv().is_err(), "a handover runs");
         task.handover_manager.remove_ue(5);
+        let ctx = task.ue_manager.try_find_ue_mut(5).expect("ctx");
+        ctx.pending_key_change = Some(PendingKeyChange {
+            security: arrival_security(),
+            transaction_id: 0,
+            change: None,
+        });
+        run_async(task.start_counter_check(5));
+        assert!(rls_rx.try_recv().is_err(), "the key changes");
+        let ctx = task.ue_manager.try_find_ue_mut(5).expect("ctx");
+        ctx.pending_key_change = None;
 
         for count in 1..=2 {
             run_async(task.start_counter_check(5));
@@ -10961,6 +10971,12 @@ mod tests {
         assert!(ctx.counter_check.is_some());
         ctx.reestablish_srb1_pdcp();
         assert_eq!(ctx.counter_check, None);
+
+        ctx.counter_check = Some(CounterCheckState::Reading);
+        let setup = drb_setup_with_nas_700(&[0x2E, 0x05]);
+        run_async(task.handle_rrc_reconfiguration(5, OctetString::from_slice(&setup)));
+        let ctx = task.ue_manager.try_find_ue(5).expect("ctx");
+        assert_eq!(ctx.counter_check, None, "a DRB may start again");
     }
 
     /// #994, TS 33.501 §6.9.4.4: a new K_gNB of the AMF goes to the UE in an intra-cell
