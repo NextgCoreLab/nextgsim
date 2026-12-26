@@ -111,7 +111,6 @@ asn1-codecs = { git = "https://github.com/NextgCoreLab/asn1-codegen.git", rev = 
 asn1_codecs_derive = { git = "https://github.com/NextgCoreLab/asn1-codegen.git", rev = "6d75c4962d09dcdb75eee7e4b8c03b14def2f123" }
 bitvec = "1"
 log = "0.4"
-env_logger = "0.11"
 # #185: Upstream 0.7.2 silently DROPS an
 # information-object-class field written inline as a base type rather than as a
 # named type reference -- in NGAP, `TYPE OCTET STRING (CONTAINING <Transfer>)`.

@@ -29,7 +29,7 @@
 <section style="padding-top: calc(var(--nav-height) + 2rem);">
   <div class="container">
     <h2 class="section-title">CLI Reference</h2>
-    <p class="section-subtitle">The six binaries a release build produces. Logging is set with <code>RUST_LOG</code>, not a flag. The full reference is the <a href="book/cli-reference.html">nr-cli Reference</a> chapter.</p>
+    <p class="section-subtitle">The five binaries a release build produces. Logging is set with <code>RUST_LOG</code>, not a flag. The full reference is the <a href="book/cli-reference.html">nr-cli Reference</a> chapter.</p>
 
     <!-- nr-gnb -->
     <div class="cli-section">
@@ -135,41 +135,6 @@
 <span class="comment"># gNB commands</span>
 <span class="cmd">info | status | amf-list | ue-list | ue-info &lt;id&gt; | ue-release &lt;id&gt;</span>
 <span class="cmd">ue-suspend &lt;id&gt; [t380-minutes] | xn-path-switch &lt;id&gt; &lt;source-amf-ue-ngap-id&gt;</span></code>
-      </div>
-    </div>
-
-    <!-- nr-loadtest -->
-    <div class="cli-section">
-      <h3 class="group-heading">nr-loadtest — Load Test</h3>
-      <div class="cli-command">
-        <h4>nr-loadtest [OPTIONS]</h4>
-        <p>Register many UEs against a 5G core and report the success rate; exits non-zero below 90%.</p>
-        <div style="margin-top: 0.75rem;">
-          <div class="cli-flag">
-            <code>--ues &lt;UES&gt;</code>
-            <span>Number of UEs (default 10)</span>
-          </div>
-          <div class="cli-flag">
-            <code>--rate &lt;RATE&gt;</code>
-            <span>Registrations per second, 0 = burst (default 5)</span>
-          </div>
-          <div class="cli-flag">
-            <code>--gnb-addr / --amf-addr</code>
-            <span>gNB and AMF addresses (defaults 127.0.0.100 / 127.0.0.5)</span>
-          </div>
-          <div class="cli-flag">
-            <code>--base-imsi &lt;IMSI&gt;</code>
-            <span>First IMSI (default 999700000000001)</span>
-          </div>
-          <div class="cli-flag">
-            <code>--skip-pdu / --ping</code>
-            <span>Skip the PDU session / ping after it</span>
-          </div>
-        </div>
-      </div>
-      <div class="code-block">
-        <button class="copy-btn">Copy</button>
-        <code><span class="cmd">nr-loadtest --ues 100 --rate 20 --amf-addr 10.0.0.5 --ping</span></code>
       </div>
     </div>
 

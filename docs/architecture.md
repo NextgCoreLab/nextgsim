@@ -50,7 +50,7 @@ nextgsim/
 ├── nextgsim-ue/                  # nr-ue
 ├── nextgsim-enb/                 # lte-enb
 ├── nextgsim-lte-ue/              # lte-ue
-├── nextgsim-cli/                 # nr-cli, nr-loadtest
+├── nextgsim-cli/                 # nr-cli
 ├── nextgsim-common/              # Types, configuration, CLI server, errors
 ├── nextgsim-nas/                 # 5GS NAS (TS 24.501)
 ├── nextgsim-eps-nas/             # EPS NAS (TS 24.301, UE side)
@@ -81,7 +81,7 @@ nextgsim/
 | `nextgsim-ue` | `nr-ue` | 5G UE: App, NAS, RRC, RLS and TUN tasks |
 | `nextgsim-enb` | `lte-enb` | LTE eNB: S1 Setup and UE-associated S1AP, E-UTRA cell over RLS, SRB/DRB PDCP, S1-U GTP-U |
 | `nextgsim-lte-ue` | `lte-ue` | LTE UE: cell selection, E-UTRA RRC, EPS NAS attach, AS security, DRBs, TUN |
-| `nextgsim-cli` | `nr-cli`, `nr-loadtest` | Control interface for running instances; multi-UE load test |
+| `nextgsim-cli` | `nr-cli` | Control interface for running instances |
 
 ### Protocol Libraries
 

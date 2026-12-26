@@ -28,7 +28,7 @@ cargo build --workspace            # debug
 cargo build --workspace --release  # release
 
 # Resulting binaries
-ls target/release/{nr,lte}-*       # nr-gnb, nr-ue, nr-cli, nr-loadtest, lte-enb, lte-ue
+ls target/release/{nr,lte}-*       # nr-gnb, nr-ue, nr-cli, lte-enb, lte-ue
 ```
 
 Build a single component:
