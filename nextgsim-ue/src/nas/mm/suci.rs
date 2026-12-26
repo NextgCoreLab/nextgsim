@@ -17,7 +17,7 @@
 //! (X25519) and Profile B (secp256r1) per TS 33.501 Annex C.
 
 use nextgsim_common::config::UeConfig;
-use nextgsim_common::types::Plmn;
+use nextgsim_common::types::{Plmn, SupiType};
 use nextgsim_crypto::ecies::{
     generate_suci_profile_a, generate_suci_profile_b, parse_p256_public_key, X25519_KEY_SIZE,
 };
@@ -62,6 +62,9 @@ pub enum SuciBuildError {
     /// The configured routing indicator is not 1-4 decimal digits
     #[error("invalid routing indicator '{0}' (must be 1-4 decimal digits)")]
     InvalidRoutingIndicator(String),
+    /// The configuration has no IMSI of the home network
+    #[error("the configuration has no IMSI that begins with hplmn")]
+    NoImsi,
     /// The ECIES concealment itself failed
     #[error("ECIES concealment failed: {0}")]
     Concealment(String),
@@ -71,7 +74,8 @@ pub enum SuciBuildError {
 #[derive(Debug, Clone)]
 pub struct SuciConfig {
     hplmn: Plmn,
-    msin: String,
+    /// `None` if the SUPI is not an IMSI of `hplmn` (#910).
+    msin: Option<String>,
     routing_indicator: Option<String>,
     protection_scheme: u8,
     home_network_public_key_id: u8,
@@ -117,7 +121,8 @@ pub fn build_suci(config: &UeConfig) -> Result<Vec<u8>, SuciBuildError> {
 }
 
 fn build_suci_from(config: &SuciConfig) -> Result<Vec<u8>, SuciBuildError> {
-    let msin_tbcd = encode_msin_tbcd(&config.msin);
+    let msin = config.msin.as_deref().ok_or(SuciBuildError::NoImsi)?;
+    let msin_tbcd = encode_msin_tbcd(msin);
 
     let mut data = Vec::with_capacity(8 + msin_tbcd.len());
     // SUPI format IMSI (000), type of identity SUCI (001)
@@ -186,21 +191,13 @@ fn build_suci_from(config: &SuciConfig) -> Result<Vec<u8>, SuciBuildError> {
     Ok(data)
 }
 
-/// Extract the MSIN digits from the configured SUPI (IMSI = MCC | MNC | MSIN).
-fn msin_from_config(config: &UeConfig) -> String {
-    let mcc_len = 3;
-    let mnc_len = if config.hplmn.long_mnc || config.hplmn.mnc > 99 {
-        3
-    } else {
-        2
-    };
-    let plmn_len = mcc_len + mnc_len;
-    if let Some(ref supi) = config.supi {
-        if supi.value.len() > plmn_len {
-            return supi.value[plmn_len..].to_string();
-        }
-    }
-    "0000000001".to_string()
+/// The MSIN of the configured SUPI (IMSI = MCC | MNC | MSIN, TS 23.003 §2.2). There is
+/// no built-in one: it would name a subscriber that is not in the configuration (#910).
+fn msin_from_config(config: &UeConfig) -> Option<String> {
+    let supi = config.supi.as_ref()?;
+    let msin = supi.value.strip_prefix(&config.hplmn.digits())?;
+    let digits = !msin.is_empty() && msin.bytes().all(|b| b.is_ascii_digit());
+    (supi.supi_type == SupiType::Imsi && digits).then(|| msin.to_string())
 }
 
 /// Encode MSIN digits as TBCD (first digit in the low nibble, 0xF filler in

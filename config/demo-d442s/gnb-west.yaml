@@ -240,7 +240,6 @@ handover_neighbours:
 # ntn_config:
 #   # LEO | MEO | GEO | HAPS. Descriptive: the timing comes from the ephemeris below.
 #   satellite_type: LEO
-#   satellite_id: 1
 #   # One-way propagation delay in us. Informational -- the UE derives its own delay
 #   # from the ephemeris, which is the point of SIB19.
 #   propagation_delay_us: 2001
@@ -252,12 +251,6 @@ handover_neighbours:
 #   # cellSpecificKoffset in slots, INTEGER(1..1023). §16.14.2.1 requires it to be at
 #   # least the service link RTT plus the Common TA.
 #   k_offset: 478
-#   cell_center_lat: 0.0
-#   cell_center_lon: 0.0
-#   cell_radius_km: 500.0
-#   earth_fixed: true
-#   autonomous_ta: true
-#   max_doppler_hz: 50000.0
 #   # How long the UE may keep applying this configuration before re-acquiring. Must
 #   # be one of the values ntn-UlSyncValidityDuration enumerates: 5..60 in 5 s steps,
 #   # then 120, 180, 240, 900. Anything else fails the SIB19 build (and is logged).

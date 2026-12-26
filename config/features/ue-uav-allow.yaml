@@ -63,7 +63,5 @@ as_security_enabled: true
 uav_config:
   is_aerial_ue: true
   uav_id: "FAA-N12345"
-  uss_address: null
   max_altitude_meters: 100.0
   remote_id_enabled: true
-  c2_link_required: false

@@ -29,7 +29,7 @@ use tracing::{debug, error, info, trace, warn};
 use std::net::Ipv4Addr;
 
 use nextgsim_common::config::{UavConfig, UeConfig};
-use nextgsim_ue::app::MmStatePublisher;
+use nextgsim_ue::app::{load_ue_config, validate_ue_config, MmStatePublisher};
 use nextgsim_ue::nas::mm::registration_type_for_cell_category;
 use nextgsim_ue::tun::{psi_bit, TunAppMessage, TunMessage, TunTask, TunTaskConfig, UplinkBuffer};
 use nextgsim_ue::wiring::UeWiring;
@@ -160,82 +160,6 @@ fn normalize_imsi(imsi: &str) -> Result<String> {
     }
 
     Ok(normalized)
-}
-
-/// Loads and validates a UE configuration from a YAML file.
-fn load_ue_config(path: &str) -> Result<UeConfig> {
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read configuration file: {path}"))?;
-
-    let config: UeConfig = serde_yaml::from_str(&contents)
-        .with_context(|| format!("Failed to parse configuration file: {path}"))?;
-
-    Ok(config)
-}
-
-/// Validates a UE configuration.
-fn validate_ue_config(config: &UeConfig) -> Result<()> {
-    // Validate HPLMN
-    if config.hplmn.mcc == 0 || config.hplmn.mcc > 999 {
-        bail!(
-            "Invalid HPLMN MCC {}: must be between 001 and 999",
-            config.hplmn.mcc
-        );
-    }
-    if config.hplmn.mnc > 999 {
-        bail!(
-            "Invalid HPLMN MNC {}: must be between 00 and 999",
-            config.hplmn.mnc
-        );
-    }
-
-    // Validate gNB search list. Checking the parsed form matters: the entries
-    // are Vec<String>, and an entry the RLS task cannot use used to be dropped
-    // silently, leaving an empty search space and a UE that never finds a cell.
-    // Hostnames are valid (issue #286) and resolved by the RLS task.
-    if config.gnb_search_list.is_empty() {
-        bail!("At least one gNB address must be specified in gnb_search_list");
-    }
-    for entry in &config.gnb_search_list {
-        if let Err(e) = nextgsim_ue::rls::task::parse_gnb_search_entry(entry) {
-            bail!("Invalid gnb_search_list entry: {e}");
-        }
-    }
-
-    // #462: at most one of sim_route / sim_movement, and a travellable route.
-    if let Err(e) = config.validate_sim_motion() {
-        bail!("Invalid simulated motion: {e}");
-    }
-
-    // nextgsim#469: a truth log needs a path.
-    if config
-        .sim_truth_log
-        .as_deref()
-        .is_some_and(|p| p.trim().is_empty())
-    {
-        bail!("sim_truth_log must be a file path, not empty");
-    }
-
-    // Validate key (must not be all zeros)
-    if config.key.iter().all(|&b| b == 0) {
-        bail!("Subscriber key K cannot be all zeros");
-    }
-
-    // Validate the SUCI protection configuration (scheme, routing indicator,
-    // home network public key id and key material) by performing a trial
-    // build, so misconfiguration fails fast instead of inside the NAS task.
-    if let Err(e) = nextgsim_ue::nas::mm::build_suci(config) {
-        bail!("Invalid SUCI configuration: {e}");
-    }
-
-    Ok(())
-}
-
-/// Loads and validates a UE configuration in one step.
-fn load_and_validate_ue_config(path: &str) -> Result<UeConfig> {
-    let config = load_ue_config(path)?;
-    validate_ue_config(&config)?;
-    Ok(config)
 }
 
 /// The TUN task's configuration. `tun_name` is the interface name prefix:
@@ -2436,7 +2360,8 @@ fn check_sim_truth_log(config: &UeConfig, instances: usize) -> Result<()> {
 async fn run_ue(options: UeOptions) -> Result<()> {
     // Load and validate configuration
     info!("Loading configuration from: {}", options.config_file);
-    let mut base_config = load_and_validate_ue_config(&options.config_file)?;
+    let mut base_config = load_ue_config(&options.config_file)
+        .with_context(|| format!("Cannot load {}", options.config_file))?;
     // The demo toggle (nextgsim#458): an unknown demo key or mode fails startup
     // here. A default build registers no demo, so a config without a `demo:`
     // block installs an empty state and changes nothing. One state per process,
@@ -2451,6 +2376,9 @@ async fn run_ue(options: UeOptions) -> Result<()> {
         info!("Overriding IMSI with: {}", imsi);
         base_config.supi = Some(nextgsim_common::Supi::imsi(imsi.clone()));
     }
+    // After the override, which has to fit the home PLMN too (#910).
+    validate_ue_config(&base_config)
+        .with_context(|| format!("Cannot use {}", options.config_file))?;
 
     // Log configuration summary
     if let Some(ref supi) = base_config.supi {
@@ -2566,6 +2494,10 @@ fn all_ue_instance_configs(base: &UeConfig, num_ue: u32) -> Result<Vec<Vec<UeCon
     let all: Vec<Vec<UeConfig>> = (0..num_ue)
         .map(|i| ue_instance_configs(base, i, num_ue))
         .collect::<Result<_>>()?;
+    // The increments must not have left the home PLMN (#910).
+    for config in all.iter().flatten() {
+        validate_ue_config(config)?;
+    }
     let mut seen = std::collections::BTreeSet::new();
     for supi in all.iter().flatten().filter_map(|c| c.supi.as_ref()) {
         let supi = supi.to_string();
@@ -2622,8 +2554,8 @@ fn increment_imsi(imsi: &str, offset: u64) -> Result<String> {
         .with_context(|| format!("Invalid IMSI format: {imsi}"))?;
     let new_value = value + offset;
 
-    // Format back to 15 digits
-    Ok(format!("{new_value:015}"))
+    // As many digits as before
+    Ok(format!("{new_value:0width$}", width = digits.len()))
 }
 
 #[cfg(test)]
@@ -2751,7 +2683,6 @@ mod tests {
         use nextgsim_common::config::{DnnSubscription, MintConfig};
         use nextgsim_ue::nas::sm::SmSessionParams;
         let mut base = UeConfig {
-            supi: Some(nextgsim_common::Supi::imsi("999700000000001".to_string())),
             mint_config: Some(MintConfig {
                 enabled: true,
                 secondary_supis: vec!["999700000000101".to_string()],
@@ -2764,7 +2695,7 @@ mod tests {
                 disaster_roaming: false,
                 disaster_plmn: None,
             }),
-            ..UeConfig::default()
+            ..startable_config()
         };
         base.sessions = ["internet", "enterprise"]
             .iter()
@@ -2851,9 +2782,8 @@ mod tests {
     #[test]
     fn several_ue_instances_get_a_state_file_each_686() {
         let mut base = UeConfig {
-            supi: Some(nextgsim_common::Supi::imsi("999700000000001".to_string())),
             state_file: Some(std::path::PathBuf::from("/var/lib/nr-ue/state.json")),
-            ..UeConfig::default()
+            ..startable_config()
         };
         let files = |all: Vec<Vec<UeConfig>>| -> Vec<std::path::PathBuf> {
             all.into_iter()
@@ -3231,7 +3161,7 @@ mod tests {
     #[test]
     fn an_xr_session_names_its_dnn_1004() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/features/ue-xr.yaml");
-        let config = load_and_validate_ue_config(path).expect("valid");
+        let config = nextgsim_ue::app::load_and_validate_ue_config(path).expect("valid");
         let dnns: Vec<_> = config.sessions.iter().map(|s| s.apn.as_deref()).collect();
         assert_eq!(dnns, [Some("internet"), Some("xr")]);
 
@@ -3248,15 +3178,15 @@ mod tests {
     fn startup_refuses_conflicting_or_untravellable_sim_motion() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../config");
         for name in ["ue-n2ho.yaml", "ue-d440a-m0.yaml"] {
-            let config = load_and_validate_ue_config(&format!("{dir}/{name}"))
+            let config = nextgsim_ue::app::load_and_validate_ue_config(format!("{dir}/{name}"))
                 .unwrap_or_else(|e| panic!("{name} must validate: {e:#}"));
             if name == "ue-d440a-m0.yaml" {
                 assert!(config.sim_route.is_some() && config.sim_movement.is_none());
             }
         }
-        let routed = load_ue_config(&format!("{dir}/ue-d440a-m0.yaml")).expect("parses");
+        let routed = load_ue_config(format!("{dir}/ue-d440a-m0.yaml")).expect("parses");
         let mut both = routed.clone();
-        both.sim_movement = load_ue_config(&format!("{dir}/ue-n2ho.yaml"))
+        both.sim_movement = load_ue_config(format!("{dir}/ue-n2ho.yaml"))
             .expect("parses")
             .sim_movement;
         let err = validate_ue_config(&both).expect_err("both set must fail");
@@ -3275,7 +3205,8 @@ mod tests {
     #[test]
     fn startup_checks_the_sim_truth_log_for_one_ue_only() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../config");
-        let base = load_and_validate_ue_config(&format!("{dir}/ue-d440a-m0.yaml")).expect("valid");
+        let base = nextgsim_ue::app::load_and_validate_ue_config(format!("{dir}/ue-d440a-m0.yaml"))
+            .expect("valid");
         assert!(base.sim_truth_log.is_none(), "off by default");
         check_sim_truth_log(&base, 1).expect("off is fine");
 
@@ -3339,29 +3270,43 @@ mod tests {
         assert!(validate_ue_config(&config).is_err());
     }
 
+    /// A configuration that the start-up check accepts.
+    fn startable_config() -> UeConfig {
+        UeConfig {
+            hplmn: nextgsim_common::Plmn::new(999, 70, false),
+            supi: Some(nextgsim_common::Supi::imsi("999700000000001")),
+            key: [0x11; 16],
+            gnb_search_list: vec!["127.0.0.1".into()],
+            ..UeConfig::default()
+        }
+    }
+
+    /// #910: without a SUPI there is no SUCI. A built-in MSIN named a subscriber that
+    /// is not in the configuration.
     #[test]
-    fn test_build_suci_from_config_no_supi_fallback() {
-        use nextgsim_common::config::{OpType, UeConfig};
+    fn no_suci_without_a_supi_910() {
         use nextgsim_common::types::Plmn;
 
         let config = UeConfig {
-            hplmn: Plmn {
-                mcc: 999,
-                mnc: 70,
-                long_mnc: false,
-            },
-            supi: None, // no SUPI
+            hplmn: Plmn::new(999, 70, false),
             key: [0x11; 16],
-            op: [0x22; 16],
-            op_type: OpType::Opc,
             ..Default::default()
         };
-        // Without a SUPI the builder falls back to the default MSIN
-        let suci = build_suci_from_config(&config).expect("default-MSIN SUCI");
-        assert_eq!(
-            &suci[8..],
-            &[0x00, 0x00, 0x00, 0x00, 0x10],
-            "default MSIN 0000000001 in TBCD"
-        );
+        let error = build_suci_from_config(&config).expect_err("no SUPI");
+        assert!(error.to_string().contains("no IMSI"), "{error}");
+    }
+
+    /// #910: UEs started with `--num-of-UE` stay in the home PLMN.
+    #[test]
+    fn incremented_imsis_stay_in_the_home_plmn_910() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/ue.yaml");
+        let mut base = load_ue_config(path).expect("loads");
+        let home = base.hplmn.digits();
+        base.supi = Some(nextgsim_common::Supi::imsi(format!("{home}98")));
+        let two = all_ue_instance_configs(&base, 2).expect("98 and 99");
+        let last = two[1][0].supi.as_ref().expect("a SUPI");
+        assert_eq!(last.value, format!("{home}99"));
+        let error = all_ue_instance_configs(&base, 3).expect_err("the MSIN is used up");
+        assert!(error.to_string().contains("begins with"), "{error}");
     }
 }

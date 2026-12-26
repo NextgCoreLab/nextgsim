@@ -472,11 +472,9 @@ impl MmUeIdentity {
 
         let mcc = config.hplmn.mcc;
         let mnc = config.hplmn.mnc;
-        let supi = if let Some(ref supi) = config.supi {
-            supi.value.clone()
-        } else {
-            format!("{mcc:03}{mnc:02}0000000001")
-        };
+        // The start-up check refuses a configuration without one (#910).
+        let supi = config.supi.as_ref().map(|s| s.value.clone());
+        let supi = supi.unwrap_or_default();
 
         // Advertised security capabilities (EA0 always supported; IA0 is
         // null integrity and must not be advertised for normal service).
@@ -9078,17 +9076,19 @@ mod tests {
     /// Expected AK* from TS 35.207 Test Set 1 (f5*)
     const TEST_AK_STAR: [u8; 6] = [0x45, 0x1e, 0x8b, 0xec, 0xa4, 0x3b];
 
+    /// The home PLMN and the SUPI of [`test_identity`].
+    fn subscriber_config() -> UeConfig {
+        UeConfig {
+            hplmn: nextgsim_common::Plmn::new(999, 70, false),
+            supi: Some(nextgsim_common::Supi::imsi("999700000000001")),
+            ..UeConfig::default()
+        }
+    }
+
     pub(super) fn test_identity() -> MmUeIdentity {
         MmUeIdentity {
             supi: "999700000000001".to_string(),
-            suci: SuciConfig::from(&UeConfig {
-                hplmn: nextgsim_common::Plmn {
-                    mcc: 999,
-                    mnc: 70,
-                    long_mnc: false,
-                },
-                ..UeConfig::default()
-            }),
+            suci: SuciConfig::from(&subscriber_config()),
             k: TEST_K,
             opc: compute_opc(&TEST_K, &TEST_OP),
             imei_sv: DEFAULT_IMEISV.to_string(),
@@ -12987,8 +12987,6 @@ mod tests {
         let config = UeConfig {
             snpn_config: Some(nextgsim_common::config::SnpnConfig {
                 nid: "7ab0123456f".to_string(),
-                cag_ids: Vec::new(),
-                onboarding_enabled: false,
             }),
             ..Default::default()
         };
@@ -22154,7 +22152,7 @@ mod tests {
             protection_scheme: 1,
             home_network_public_key_id: 1,
             home_network_public_key: home.public_key().to_vec(),
-            ..UeConfig::default()
+            ..subscriber_config()
         });
         let mut orch = MmOrchestrator::new(identity);
         let msin = |suci: &[u8]| {
@@ -22192,7 +22190,7 @@ mod tests {
         let mut orch = new_orch();
         orch.identity.suci = SuciConfig::from(&UeConfig {
             protection_scheme: 1,
-            ..UeConfig::default()
+            ..subscriber_config()
         });
         assert_eq!(orch.suci_to_send(), Ie5gsMobileIdentity::no_identity());
         assert!(orch.stored_suci.is_none() && !orch.timers.t3519.is_running());

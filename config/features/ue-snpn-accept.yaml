@@ -60,5 +60,3 @@ as_security_enabled: true
 # --- Feature under test: SNPN with served NID ---
 snpn_config:
   nid: "7AB01234567"
-  cag_ids: []
-  onboarding_enabled: false

@@ -316,10 +316,7 @@ impl RlsTask {
     pub(crate) async fn on_free_port(task_base: GnbTaskBase) -> (Self, SocketAddr) {
         let any = SocketAddr::from(([127, 0, 0, 1], 0));
         let mut task = Self::with_bind_address(task_base, any);
-        task.init_socket().await.expect("a free port");
-        let socket = task.socket.as_ref().expect("bound");
-        task.bind_address = socket.local_addr().expect("its address");
-        let address = task.bind_address;
+        let address = task.bind().await.expect("a free port");
         (task, address)
     }
 
@@ -824,17 +821,22 @@ impl RlsTask {
         }
     }
 
-    /// Initializes the UDP socket
+    /// Binds the socket before the task runs, and returns its address: with port 0
+    /// the operating system chooses the port.
+    pub async fn bind(&mut self) -> Result<SocketAddr, std::io::Error> {
+        let socket = UdpSocket::bind(self.bind_address).await?;
+        self.bind_address = socket.local_addr()?;
+        info!("RLS task bound to {}", self.bind_address);
+        self.socket = Some(Arc::new(socket));
+        Ok(self.bind_address)
+    }
+
+    /// Binds the socket, unless [`Self::bind`] has done it.
     async fn init_socket(&mut self) -> Result<(), std::io::Error> {
-        // A test may have bound it.
-        #[cfg(test)]
         if self.socket.is_some() {
             return Ok(());
         }
-        let socket = UdpSocket::bind(self.bind_address).await?;
-        info!("RLS task bound to {}", self.bind_address);
-        self.socket = Some(Arc::new(socket));
-        Ok(())
+        self.bind().await.map(|_| ())
     }
 
     /// Handles a received RLS message from the network
@@ -2292,14 +2294,10 @@ mod tests {
             ngap_ip: "127.0.0.1".parse().unwrap(),
             gtp_ip: "127.0.0.1".parse().unwrap(),
             gtp_advertise_ip: None,
-            ignore_stream_ids: false,
             upf_addr: None,
             upf_port: 2152,
             pqc_config: nextgsim_common::config::PqcConfig::default(),
             ntn_config: None,
-            mbs_enabled: false,
-            prose_enabled: false,
-            lcs_enabled: false,
             snpn_config: None,
             ..Default::default()
         }

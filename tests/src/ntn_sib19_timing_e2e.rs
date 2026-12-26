@@ -146,18 +146,11 @@ fn ntn_gnb_config() -> GnbConfig {
         tac: 1,
         ntn_config: Some(NtnConfig {
             satellite_type: "LEO".to_string(),
-            satellite_id: 1,
             // Not read by the SIB19 path -- the UE derives its own delay from the
             // ephemeris, which is the whole point -- but part of a coherent NTN block.
             propagation_delay_us: (ALTITUDE_M / C_M_S * 1e6) as u64,
             common_ta_us: COMMON_TA_US,
             k_offset: K_OFFSET,
-            cell_center_lat: 0.0,
-            cell_center_lon: 0.0,
-            cell_radius_km: 500.0,
-            earth_fixed: true,
-            autonomous_ta: true,
-            max_doppler_hz: 50_000.0,
             ephemeris: NtnEphemerisConfig {
                 position_m: [EARTH_RADIUS_M + ALTITUDE_M, 0.0, 0.0],
                 velocity_m_s: [RANGE_RATE_M_S, 0.0, 0.0],
@@ -176,14 +169,6 @@ fn ntn_ue_config() -> UeConfig {
         ntn_uplink_carrier_hz: UPLINK_CARRIER_HZ,
         ..Default::default()
     }
-}
-
-/// A loopback address with a port the OS has just confirmed free.
-async fn free_loopback_addr() -> SocketAddr {
-    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("probe socket for a free port");
-    probe.local_addr().expect("probe local address")
 }
 
 /// Takes the next broadcast the gNB's RRC task handed its RLS task, as
@@ -319,14 +304,14 @@ async fn a_terrestrial_cell_broadcasts_no_sib19() {
 /// the RRC task produces it: the install message is queued ahead of the uplink, and
 /// the channel guarantees the order.
 async fn send_one_uplink(ue_config: UeConfig, precompensation: Option<UeRlsMessage>) -> UeRlsTask {
-    let gnb_addr = free_loopback_addr().await;
-
     // A live gNB RLS task, so the UE's cell discovery is real: the UE learns the
     // cell's address from a heartbeat ack, which is what populates the
     // `cell_addresses` map its uplink needs.
     let (gnb_base, _app_rx, _ngap_rx, mut gnb_rrc_rx, _gtp_rx, gnb_rls_rx, _sctp_rx) =
         GnbTaskBase::new(ntn_gnb_config(), 64);
-    let mut gnb_rls = GnbRlsTask::with_bind_address(gnb_base, gnb_addr);
+    let mut gnb_rls =
+        GnbRlsTask::with_bind_address(gnb_base, SocketAddr::from(([127, 0, 0, 1], 0)));
+    let gnb_addr = gnb_rls.bind().await.expect("a free port");
     tokio::spawn(async move { gnb_rls.run(gnb_rls_rx).await });
 
     let (ue_base, _ue_app_rx, _ue_nas_rx, mut ue_rrc_rx, ue_rls_rx) =

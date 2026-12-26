@@ -197,10 +197,8 @@ sessions:
 # uav_config:
 #   is_aerial_ue: true
 #   uav_id: "FAA-N12345"          # UAV CAA-level identifier
-#   uss_address: null             # external USS/UTM (stub; logged only)
 #   max_altitude_meters: 100.0    # reported flight altitude (<= 120 m → allow)
 #   remote_id_enabled: true
-#   c2_link_required: false
 #
 # To demonstrate the deny case, set max_altitude_meters above the AMF geofence
 # ceiling (e.g. 200.0 with the default 120 m ceiling) so the tracking report

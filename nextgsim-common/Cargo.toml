@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_yaml.workspace = true
+serde_ignored.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
 bitflags.workspace = true

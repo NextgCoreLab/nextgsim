@@ -17,6 +17,7 @@
 use std::path::Path;
 
 use nextgsim_common::config::UeConfig;
+use nextgsim_common::types::SupiType;
 use thiserror::Error;
 
 /// Errors that can occur during configuration loading.
@@ -50,10 +51,6 @@ pub enum ConfigValidationError {
     #[error("Invalid subscriber key: {0}")]
     InvalidKey(String),
 
-    /// Invalid operator key
-    #[error("Invalid operator key: {0}")]
-    InvalidOp(String),
-
     /// No gNB configured
     #[error("No gNB configured: at least one gNB address must be specified in gnb_search_list")]
     NoGnbConfigured,
@@ -62,17 +59,25 @@ pub enum ConfigValidationError {
     #[error("Invalid gNB address: {0}")]
     InvalidGnbAddress(String),
 
-    /// Invalid protection scheme
-    #[error("Invalid protection scheme: {0}")]
-    InvalidProtectionScheme(String),
+    /// Invalid PLMN with a disaster condition
+    #[error("Invalid mint_config.disaster_plmn: {0}")]
+    InvalidDisasterPlmn(String),
+
+    /// The simulated motion cannot be run
+    #[error("Invalid simulated motion: {0}")]
+    InvalidSimMotion(String),
+
+    /// The truth log has no path
+    #[error("sim_truth_log must be a file path, not empty")]
+    EmptySimTruthLog,
+
+    /// No SUCI can be built: protection scheme, routing indicator or home network key
+    #[error("Invalid SUCI configuration: {0}")]
+    InvalidSuci(String),
 
     /// An access identity that a USIM does not configure
     #[error("Invalid access identity {0}: must be 1, 2 or 11 to 15")]
     InvalidAccessIdentity(u8),
-
-    /// Invalid session configuration
-    #[error("Invalid session configuration: {0}")]
-    InvalidSessionConfig(String),
 }
 
 /// Loads a UE configuration from a YAML file.
@@ -104,14 +109,11 @@ pub fn load_ue_config<P: AsRef<Path>>(path: P) -> Result<UeConfig, ConfigError> 
     // Read the file
     let contents = std::fs::read_to_string(path)?;
 
-    // Parse YAML
-    let config: UeConfig =
-        serde_yaml::from_str(&contents).map_err(|e| ConfigError::ParseError(e.to_string()))?;
-
-    Ok(config)
+    load_ue_config_from_str(&contents)
 }
 
-/// Loads a UE configuration from a YAML string.
+/// Loads a UE configuration from a YAML string, and logs a warning for each key
+/// that has no effect (#912, #913).
 ///
 /// # Arguments
 ///
@@ -122,8 +124,11 @@ pub fn load_ue_config<P: AsRef<Path>>(path: P) -> Result<UeConfig, ConfigError> 
 /// * `Ok(UeConfig)` - Successfully parsed configuration
 /// * `Err(ConfigError)` - Parsing failed
 pub fn load_ue_config_from_str(yaml: &str) -> Result<UeConfig, ConfigError> {
-    let config: UeConfig =
-        serde_yaml::from_str(yaml).map_err(|e| ConfigError::ParseError(e.to_string()))?;
+    let (config, warnings) = UeConfig::from_yaml_with_warnings(yaml)
+        .map_err(|e| ConfigError::ParseError(e.to_string()))?;
+    for warning in warnings {
+        tracing::warn!("UE configuration: {warning}");
+    }
     Ok(config)
 }
 
@@ -145,10 +150,12 @@ pub fn load_ue_config_from_str(yaml: &str) -> Result<UeConfig, ConfigError> {
 /// # Validation Rules
 ///
 /// - HPLMN MCC must be 3 digits (001-999)
-/// - HPLMN MNC must be 2-3 digits (00-999)
+/// - HPLMN MNC must be 2-3 digits (00-999), and above 99 only with `long_mnc`
 /// - At least one gNB address must be specified
 /// - Subscriber key K must not be all zeros
-/// - Protection scheme must be valid (0, 1, or 2)
+/// - The SUPI must be an IMSI that begins with the HPLMN
+/// - A SUCI can be built with the protection scheme, routing indicator and home network key
+/// - The simulated motion and the truth log are usable
 ///
 /// # Example
 ///
@@ -159,42 +166,37 @@ pub fn load_ue_config_from_str(yaml: &str) -> Result<UeConfig, ConfigError> {
 /// validate_ue_config(&config)?;
 /// ```
 pub fn validate_ue_config(config: &UeConfig) -> Result<(), ConfigValidationError> {
-    // Validate HPLMN
-    validate_hplmn(&config.hplmn)?;
+    use ConfigValidationError as Refused;
 
-    // Validate gNB search list
+    config.hplmn.check().map_err(Refused::InvalidHplmn)?;
+    if let Some(plmn) = config.mint_config.as_ref().and_then(|m| m.disaster_plmn) {
+        plmn.check().map_err(Refused::InvalidDisasterPlmn)?;
+    }
+
+    // An entry that the RLS task cannot use would leave the UE without a cell.
+    // Hostnames are valid (issue #286) and resolved by that task.
     if config.gnb_search_list.is_empty() {
-        return Err(ConfigValidationError::NoGnbConfigured);
+        return Err(Refused::NoGnbConfigured);
+    }
+    for entry in &config.gnb_search_list {
+        crate::rls::task::parse_gnb_search_entry(entry).map_err(Refused::InvalidGnbAddress)?;
     }
 
-    // Validate each gNB address
-    for (i, addr) in config.gnb_search_list.iter().enumerate() {
-        if addr.is_empty() {
-            return Err(ConfigValidationError::InvalidGnbAddress(format!(
-                "gNB address {i} is empty"
-            )));
-        }
-        // Try to parse as IP address or hostname
-        if addr.parse::<std::net::IpAddr>().is_err() && !is_valid_hostname(addr) {
-            return Err(ConfigValidationError::InvalidGnbAddress(format!(
-                "gNB address '{addr}' is not a valid IP address or hostname"
-            )));
-        }
+    // #462: at most one of sim_route / sim_movement, and a travellable route.
+    config
+        .validate_sim_motion()
+        .map_err(Refused::InvalidSimMotion)?;
+
+    // nextgsim#469: a truth log needs a path.
+    let truth_log = config.sim_truth_log.as_deref();
+    if truth_log.is_some_and(|path| path.trim().is_empty()) {
+        return Err(Refused::EmptySimTruthLog);
     }
 
-    // Validate subscriber key (must not be all zeros)
     if config.key.iter().all(|&b| b == 0) {
-        return Err(ConfigValidationError::InvalidKey(
+        return Err(Refused::InvalidKey(
             "Subscriber key K cannot be all zeros".to_string(),
         ));
-    }
-
-    // Validate protection scheme (0: null, 1: Profile A, 2: Profile B)
-    if config.protection_scheme > 2 {
-        return Err(ConfigValidationError::InvalidProtectionScheme(format!(
-            "Protection scheme {} is invalid (must be 0, 1, or 2)",
-            config.protection_scheme
-        )));
     }
 
     // TS 24.501 table 4.5.2.1: 3 is for disaster roaming, 4 to 10 are reserved
@@ -203,82 +205,55 @@ pub fn validate_ue_config(config: &UeConfig) -> Result<(), ConfigValidationError
         .iter()
         .find(|identity| !matches!(identity, 1 | 2 | 11..=15))
     {
-        return Err(ConfigValidationError::InvalidAccessIdentity(*identity));
+        return Err(Refused::InvalidAccessIdentity(*identity));
     }
 
-    // Validate SUPI format if present
-    if let Some(ref supi) = config.supi {
-        let supi_str = supi.to_string();
-        // SUPI should be in format "imsi-XXXXXXXXXXXXXXX" (15 digits)
-        if let Some(digits) = supi_str.strip_prefix("imsi-") {
-            if digits.len() != 15 || !digits.chars().all(|c| c.is_ascii_digit()) {
-                return Err(ConfigValidationError::InvalidSupi(format!(
-                    "IMSI '{digits}' must be exactly 15 digits"
-                )));
-            }
-        }
+    // #910: the SUPI of each subscription, the secondary ones of MINT too.
+    for subscription in config.subscription_configs() {
+        let field = match subscription.subscription_index() {
+            0 => "supi".to_string(),
+            n => format!("mint_config.secondary_supis[{}]", n - 1),
+        };
+        check_supi(&subscription).map_err(|why| Refused::InvalidSupi(format!("{field}: {why}")))?;
     }
+
+    // A trial build checks the scheme, the routing indicator and the home network
+    // public key, so a mistake shows here and not in the NAS task.
+    crate::nas::mm::build_suci(config).map_err(|e| Refused::InvalidSuci(e.to_string()))?;
 
     Ok(())
 }
 
-/// Validates a HPLMN configuration.
-fn validate_hplmn(plmn: &nextgsim_common::Plmn) -> Result<(), ConfigValidationError> {
-    // MCC must be 3 digits (001-999)
-    if plmn.mcc == 0 || plmn.mcc > 999 {
-        return Err(ConfigValidationError::InvalidHplmn(format!(
-            "MCC {} must be between 001 and 999",
-            plmn.mcc
-        )));
+/// Whether the UE can register with its SUPI: an IMSI of at most 15 digits (TS 23.003
+/// §2.2) that begins with the home PLMN. The SUCI takes the PLMN from `hplmn` and the
+/// MSIN from the SUPI, so another PLMN would name another subscriber. The message does
+/// not repeat the IMSI.
+fn check_supi(config: &UeConfig) -> Result<(), String> {
+    let Some(supi) = &config.supi else {
+        return Err("missing; the UE has no identity without it".to_string());
+    };
+    if supi.supi_type != SupiType::Imsi {
+        return Err("supi_type must be Imsi, the UE sends no other type".to_string());
     }
-
-    // MNC must be 2-3 digits (00-999)
-    if plmn.mnc > 999 {
-        return Err(ConfigValidationError::InvalidHplmn(format!(
-            "MNC {} must be between 00 and 999",
-            plmn.mnc
-        )));
+    let imsi = &supi.value;
+    if !imsi.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("an IMSI has digits only, without a prefix".to_string());
     }
-
+    let home = config.hplmn.digits();
+    if imsi.len() > 15 || imsi.len() <= home.len() {
+        return Err(format!(
+            "an IMSI has {} to 15 digits with this hplmn, this one has {}",
+            home.len() + 1,
+            imsi.len()
+        ));
+    }
+    if !imsi.starts_with(&home) {
+        return Err(format!(
+            "it begins with {}, but hplmn is {home}",
+            &imsi[..home.len()]
+        ));
+    }
     Ok(())
-}
-
-/// Checks if a string is a valid hostname.
-fn is_valid_hostname(hostname: &str) -> bool {
-    if hostname.is_empty() || hostname.len() > 253 {
-        return false;
-    }
-
-    // Split by dots and validate each label
-    for label in hostname.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return false;
-        }
-        // Labels must start with alphanumeric
-        if !label
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_alphanumeric())
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        // Labels must end with alphanumeric
-        if !label
-            .chars()
-            .last()
-            .map(|c| c.is_ascii_alphanumeric())
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        // Labels can only contain alphanumeric and hyphens
-        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return false;
-        }
-    }
-
-    true
 }
 
 /// Loads and validates a UE configuration in one step.
@@ -303,22 +278,21 @@ pub fn load_and_validate_ue_config<P: AsRef<Path>>(path: P) -> Result<UeConfig, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nextgsim_common::config::{OpType, SupportedAlgs};
-    use nextgsim_common::types::{NetworkSlice, Plmn};
+    use nextgsim_common::config::{MintConfig, OpType, SupportedAlgs};
+    use nextgsim_common::types::{NetworkSlice, Plmn, Supi};
 
     /// Creates a valid test configuration.
     fn valid_config() -> UeConfig {
         UeConfig {
-            supi: None,
+            supi: Some(Supi::imsi("310410123456789")),
             protection_scheme: 0,
             home_network_public_key_id: 0,
             home_network_public_key: Vec::new(),
             routing_indicator: None,
-            hplmn: Plmn::new(310, 410, false),
+            hplmn: Plmn::new(310, 410, true),
             key: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             op: [0u8; 16],
             op_type: OpType::Opc,
-            amf: [0x80, 0x00],
             imei: None,
             imei_sv: None,
             supported_algs: SupportedAlgs::default(),
@@ -331,7 +305,6 @@ mod tests {
             snpn_config: None,
             prose_enabled: false,
             ursp_rules: vec![],
-            pin_role: None,
             ..Default::default()
         }
     }
@@ -422,25 +395,93 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_invalid_protection_scheme() {
+    fn a_suci_that_cannot_be_built_is_refused() {
         let mut config = valid_config();
-        config.protection_scheme = 3;
-        let result = validate_ue_config(&config);
+        // 3 does not exist; 1 and 2 need a key identifier and a key.
+        for scheme in 1..=3 {
+            config.protection_scheme = scheme;
+            assert!(matches!(
+                validate_ue_config(&config),
+                Err(ConfigValidationError::InvalidSuci(_))
+            ));
+        }
+        config.protection_scheme = 1;
+        config.home_network_public_key_id = 1;
+        config.home_network_public_key = vec![9; 32];
+        assert_eq!(validate_ue_config(&config), Ok(()));
+    }
+
+    fn supi_error(config: &UeConfig) -> String {
+        match validate_ue_config(config) {
+            Err(ConfigValidationError::InvalidSupi(why)) => why,
+            other => panic!("not refused for its SUPI: {other:?}"),
+        }
+    }
+
+    /// #910: the SUCI is made of `hplmn` and the MSIN of the SUPI.
+    #[test]
+    fn a_supi_that_is_not_an_imsi_of_the_home_plmn_is_refused_910() {
+        let mut config = valid_config();
+        for (supi, why) in [
+            (None, "missing"),
+            (Some(Supi::nai("user@example.com")), "supi_type"),
+            (Some(Supi::nai("310410123456789")), "supi_type"),
+            (Some(Supi::imsi("")), "7 to 15 digits"),
+            (Some(Supi::imsi("310410")), "7 to 15 digits"),
+            (Some(Supi::imsi("3104101234567890")), "7 to 15 digits"),
+            (Some(Supi::imsi("31041012345678x")), "digits only"),
+            (Some(Supi::imsi("imsi-310410123456789")), "digits only"),
+            (Some(Supi::imsi("310411123456789")), "begins with 310411"),
+        ] {
+            config.supi = supi;
+            let error = supi_error(&config);
+            assert!(
+                error.starts_with("supi: ") && error.contains(why),
+                "{error}, not {why}"
+            );
+            assert!(!error.contains("123456789"), "the MSIN is not repeated");
+        }
+        for supi in ["3104101", "310410123456789"] {
+            config.supi = Some(Supi::imsi(supi));
+            assert_eq!(validate_ue_config(&config), Ok(()), "{supi}");
+        }
+        // 001-01 and 001-001 are different networks.
+        config.hplmn = Plmn::new(1, 1, true);
+        config.supi = Some(Supi::imsi("001010000000001"));
+        assert!(supi_error(&config).contains("hplmn is 001001"));
+        config.hplmn.long_mnc = false;
+        assert_eq!(validate_ue_config(&config), Ok(()));
+    }
+
+    #[test]
+    fn a_secondary_supi_of_another_plmn_is_refused_910() {
+        let mut config = valid_config();
+        config.mint_config = Some(MintConfig {
+            enabled: true,
+            simultaneous_registration: true,
+            secondary_supis: vec!["310410000000002".into(), "001010000000003".into()],
+            ..Default::default()
+        });
+        assert!(supi_error(&config).starts_with("mint_config.secondary_supis[1]: "));
+        config.mint_config.as_mut().unwrap().secondary_supis.pop();
+        assert_eq!(validate_ue_config(&config), Ok(()));
+
+        // #911: every PLMN of the file.
+        config.mint_config.as_mut().unwrap().disaster_plmn = Some(Plmn::new(310, 410, false));
         assert!(matches!(
-            result,
-            Err(ConfigValidationError::InvalidProtectionScheme(_))
+            validate_ue_config(&config),
+            Err(ConfigValidationError::InvalidDisasterPlmn(_))
         ));
     }
 
     #[test]
-    fn test_validate_valid_protection_schemes() {
+    fn a_three_digit_mnc_needs_long_mnc_911() {
         let mut config = valid_config();
-
-        // Test all valid protection schemes
-        for scheme in 0..=2 {
-            config.protection_scheme = scheme;
-            assert!(validate_ue_config(&config).is_ok());
-        }
+        config.hplmn.long_mnc = false;
+        assert!(matches!(
+            validate_ue_config(&config),
+            Err(ConfigValidationError::InvalidHplmn(_))
+        ));
     }
 
     #[test]
@@ -467,7 +508,7 @@ home_network_public_key: []
 hplmn:
   mcc: 310
   mnc: 410
-  long_mnc: false
+  long_mnc: true
 key: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
 op: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 op_type: Opc
@@ -514,32 +555,16 @@ configured_nssai:
     }
 
     #[test]
-    fn test_is_valid_hostname() {
-        assert!(is_valid_hostname("example.com"));
-        assert!(is_valid_hostname("gnb-1.local"));
-        assert!(is_valid_hostname("a"));
-        assert!(is_valid_hostname("gnb"));
-
-        assert!(!is_valid_hostname(""));
-        assert!(!is_valid_hostname("-invalid.com"));
-        assert!(!is_valid_hostname("invalid-.com"));
-        assert!(!is_valid_hostname(".invalid.com"));
-    }
-
-    #[test]
     fn test_validate_boundary_values() {
         let mut config = valid_config();
-
-        // Minimum valid MCC
-        config.hplmn = Plmn::new(1, 0, false);
-        assert!(validate_ue_config(&config).is_ok());
-
-        // Maximum valid MCC
-        config.hplmn = Plmn::new(999, 0, false);
-        assert!(validate_ue_config(&config).is_ok());
-
-        // Maximum valid MNC
-        config.hplmn = Plmn::new(310, 999, false);
-        assert!(validate_ue_config(&config).is_ok());
+        for (hplmn, supi) in [
+            (Plmn::new(1, 0, false), "001001"),
+            (Plmn::new(999, 0, false), "999001"),
+            (Plmn::new(310, 999, true), "3109991"),
+        ] {
+            config.hplmn = hplmn;
+            config.supi = Some(Supi::imsi(supi));
+            assert_eq!(validate_ue_config(&config), Ok(()), "{supi}");
+        }
     }
 }

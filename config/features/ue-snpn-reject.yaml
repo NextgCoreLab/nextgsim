@@ -61,5 +61,3 @@ as_security_enabled: true
 # --- Feature under test: SNPN with a NID NOT in the AMF allowed list ---
 snpn_config:
   nid: "00000000000"
-  cag_ids: []
-  onboarding_enabled: false

@@ -989,17 +989,10 @@ ntn_config:
     fn ntn_config_with(ephemeris: NtnEphemerisConfig) -> NtnConfig {
         NtnConfig {
             satellite_type: "LEO".to_string(),
-            satellite_id: 1,
             propagation_delay_us: 2001,
             // 4072 us == 1 000 000 steps of 4.072e-3 us.
             common_ta_us: 4072,
             k_offset: 478,
-            cell_center_lat: 0.0,
-            cell_center_lon: 0.0,
-            cell_radius_km: 500.0,
-            earth_fixed: true,
-            autonomous_ta: true,
-            max_doppler_hz: 50_000.0,
             ephemeris,
             ul_sync_validity_s: 30,
         }
