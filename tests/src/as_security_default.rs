@@ -136,7 +136,7 @@ struct Stack {
     /// What the gNB sent the AMF, not taken yet.
     to_amf: Vec<Vec<u8>>,
     /// The DL-DCCH and UL-DCCH PDUs that went over the air.
-    on_air: Vec<Vec<u8>>,
+    on_air: Vec<(RrcChannel, Vec<u8>)>,
     /// NAS PDUs and user plane indications the UE's RRC gave its NAS.
     to_ue_nas: Vec<NasMessage>,
     /// Keeps the other receivers open.
@@ -229,8 +229,8 @@ impl Stack {
                     channel, pdu, ..
                 }) = msg
                 {
-                    if channel == RrcChannel::UlDcch {
-                        self.on_air.push(pdu.data().to_vec());
+                    if channel.is_ul_dcch() {
+                        self.on_air.push((channel, pdu.data().to_vec()));
                     }
                     self.gnb_rrc_tx
                         .send(GnbRrcMessage::UplinkRrc {
@@ -254,8 +254,8 @@ impl Stack {
                     let Some(TaskMessage::Message(GnbRlsMessage::DownlinkRrc {
                         rrc_channel, data, ..
                     })) = msg else { continue };
-                    if rrc_channel == RrcChannel::DlDcch {
-                        self.on_air.push(data.data().to_vec());
+                    if rrc_channel.is_dl_dcch() {
+                        self.on_air.push((rrc_channel, data.data().to_vec()));
                     }
                     Box::pin(self.ue.handle_downlink_rrc(CELL, rrc_channel, data)).await;
                 }
@@ -310,6 +310,11 @@ impl Stack {
         assert!(self.ue.as_security().is_some(), "AS security is active");
     }
 
+    /// The channels of the PDUs that went over the air.
+    fn channels(&self) -> Vec<RrcChannel> {
+        self.on_air.iter().map(|(channel, _)| *channel).collect()
+    }
+
     /// A NAS message each way reaches the other end, and neither is readable on
     /// the air. Each end discards a PDU that fails integrity, so arrival shows
     /// that both have the same keys and COUNTs.
@@ -337,11 +342,15 @@ impl Stack {
         assert_eq!(up[0].ran_ue_ngap_id, u32::from(id));
         assert!(self.on_air.len() >= 2);
         // The NAS message is not octet aligned in UPER, so look at every shift.
-        for pdu in &self.on_air {
+        for (_, pdu) in &self.on_air {
             assert!(!holds(pdu, &nas), "readable on the air: {pdu:02x?}");
         }
     }
 }
+
+/// What a NAS message each way was on (#937).
+const ON_SRB1: [RrcChannel; 2] = [RrcChannel::DlDcch, RrcChannel::UlDcch];
+const ON_SRB2: [RrcChannel; 2] = [RrcChannel::DlDcchSrb2, RrcChannel::UlDcchSrb2];
 
 /// Whether the bits of `needle` are in `hay` at any bit position.
 fn holds(hay: &[u8], needle: &[u8]) -> bool {
@@ -363,6 +372,7 @@ async fn a_registration_a_session_and_a_service_request_run_protected() {
     let mut s = Stack::start(gnb, ue).await;
     s.connect(1, &REGISTRATION, 0).await;
     s.both_ways_protected(1, 0x10).await;
+    assert_eq!(s.channels(), ON_SRB1, "no SRB2 before the first DRB (#937)");
 
     s.to_ue_nas.clear();
     s.amf_sends(pdu_session_setup(1, 5)).await;
@@ -378,6 +388,7 @@ async fn a_registration_a_session_and_a_service_request_run_protected() {
         s.to_ue_nas
     );
     s.both_ways_protected(1, 0x11).await;
+    assert_eq!(s.channels(), ON_SRB2);
 
     // To idle and back with a Service Request: a new KgNB, from COUNT 7
     s.amf_sends(release_command(1)).await;
@@ -385,6 +396,7 @@ async fn a_registration_a_session_and_a_service_request_run_protected() {
     s.to_amf.clear();
     s.connect(2, &SERVICE_REQUEST, 7).await;
     s.both_ways_protected(2, 0x12).await;
+    assert_eq!(s.channels(), ON_SRB1, "a new connection has no SRB2");
 }
 
 #[tokio::test]
@@ -392,6 +404,8 @@ async fn a_suspend_a_resume_and_a_re_establishment_run_protected() {
     let (gnb, ue) = shipped();
     let mut s = Stack::start(gnb, ue).await;
     s.connect(1, &REGISTRATION, 0).await;
+    // SRB2 and a DRB, without which a UE does not re-establish (#937)
+    s.amf_sends(pdu_session_setup(1, 5)).await;
 
     s.to_ue_nas.clear();
     s.gnb_rrc_tx
@@ -424,6 +438,7 @@ async fn a_suspend_a_resume_and_a_re_establishment_run_protected() {
     assert_eq!(up[0].nas_pdu, SERVICE_REQUEST);
     assert_eq!(up[0].ran_ue_ngap_id, 1);
     s.both_ways_protected(1, 0x20).await;
+    assert_eq!(s.channels(), ON_SRB2);
 
     let before = s.ue.as_security().expect("active").k_rrc_int;
     s.ue.handle_radio_link_failure(RlfCause::MaxRetransmissions)
@@ -434,6 +449,7 @@ async fn a_suspend_a_resume_and_a_re_establishment_run_protected() {
     let after = s.ue.as_security().expect("still active").k_rrc_int;
     assert_ne!(before, after, "the re-establishment took new keys");
     s.both_ways_protected(1, 0x21).await;
+    assert_eq!(s.channels(), ON_SRB2);
 }
 
 /// #994: after a new authentication the AMF gives the gNB a K_gNB of the new K_AMF.
@@ -494,6 +510,7 @@ async fn a_new_kgnb_of_the_amf_is_taken_into_use_by_both_ends_994() {
             s.to_ue_nas
         );
         s.both_ways_protected(1, mark).await;
+        assert_eq!(s.channels(), ON_SRB2);
     }
 
     // The NCC and the K_gNB that both ends keep are of the new key
@@ -502,6 +519,7 @@ async fn a_new_kgnb_of_the_amf_is_taken_into_use_by_both_ends_994() {
     s.ue.perform_cycle().await;
     s.settle().await;
     s.both_ways_protected(1, 0x33).await;
+    assert_eq!(s.channels(), ON_SRB2);
 }
 
 /// #994: a UE that cannot take the new key, here because it has none of a NAS security
@@ -512,6 +530,7 @@ async fn a_new_kgnb_that_the_ue_does_not_take_is_refused_to_the_amf_994() {
     let (gnb, ue) = shipped();
     let mut s = Box::pin(Stack::start(gnb, ue)).await;
     s.connect(1, &REGISTRATION, 0).await;
+    s.amf_sends(pdu_session_setup(1, 5)).await;
     s.ue.set_security_mode_kgnb(None);
     s.to_amf.clear();
     s.amf_sends(ue_context_modification(1, &[0x6B; 32])).await;
@@ -535,6 +554,7 @@ async fn a_new_kgnb_waits_for_a_suspended_ue_994() {
     let (gnb, ue) = shipped();
     let mut s = Box::pin(Stack::start(gnb, ue)).await;
     s.connect(1, &REGISTRATION, 0).await;
+    s.amf_sends(pdu_session_setup(1, 5)).await;
     let suspend = GnbRrcMessage::SuspendUe {
         ue_id: UE_ID,
         t380_minutes: Some(20),

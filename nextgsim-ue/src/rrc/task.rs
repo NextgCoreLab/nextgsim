@@ -66,7 +66,7 @@ use crate::rrc::resume::{ResumeCause, ResumeIdentity, ResumeProcedure};
 use crate::rrc::security::{
     as_security_enabled, compute_short_mac_i, AsSecurityContext, AsSecurityError,
     CipheringAlgorithm, IntegrityAlgorithm, DIRECTION_DOWNLINK, DIRECTION_UPLINK,
-    SMC_COMPLETE_PDCP_COUNT, SMC_PDCP_COUNT, SRB1_BEARER,
+    SMC_COMPLETE_PDCP_COUNT, SMC_PDCP_COUNT, SRB1_BEARER, SRB2_BEARER,
 };
 use crate::rrc::state::{RrcState, RrcStateMachine};
 use crate::rrc::warning::WarningReceiver;
@@ -147,6 +147,7 @@ use nextgsim_rrc::procedures::sidelink_ue_information::{
     encode_sidelink_ue_information, SidelinkUeInformationParams, SlCastType, SlTxResourceRequest,
     SlUeType,
 };
+use nextgsim_rrc::procedures::srb2::read_srb2;
 use nextgsim_rrc::procedures::suspend_config::{decode_suspend_config, RanNotificationArea};
 use nextgsim_rrc::procedures::system_information::{
     decode_mib, is_system_information, parse_sib1, parse_system_information, CellBarredStatus,
@@ -509,6 +510,23 @@ impl Srb1Pdcp {
     };
 }
 
+/// SRB2 (TS 38.331 §5.3.5.6.3, #937). Its keys are those of SRB1, its COUNTs are its
+/// own and start at 0. It is protected while SRB1 is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Srb2 {
+    pdcp: Srb1Pdcp,
+    /// Suspended from an RRCReestablishmentRequest (§5.3.7.4) until the first
+    /// RRCReconfiguration after the re-establishment.
+    suspended: bool,
+}
+
+impl Srb2 {
+    const ESTABLISHED: Self = Self {
+        pdcp: Srb1Pdcp::RE_ESTABLISHED,
+        suspended: false,
+    };
+}
+
 /// RRC Task for managing cell selection and RRC connections
 pub struct RrcTask {
     task_base: UeTaskBase,
@@ -625,6 +643,11 @@ pub struct RrcTask {
     /// and ciphering for SRB1"; #285 review). Only an RRCReestablishment is accepted
     /// then, and it is verified integrity-only with the re-derived key (§5.3.7.5).
     srb1_suspended_for_reestablishment: bool,
+    /// SRB2, once the network has set it up (#937).
+    srb2: Option<Srb2>,
+    /// NAS messages (as ULInformationTransfer, with the PDU identifier) that wait while
+    /// SRB2 is suspended or a handover runs, see [`Self::send_uplink_nas`].
+    held_uplink_nas: Vec<(u32, OctetString)>,
     /// The keys from before a resume in progress, to go back to on an RRCReject
     /// (TS 38.331 §5.3.15.2, #922).
     security_before_resume: Option<SecurityBeforeResume>,
@@ -975,6 +998,8 @@ impl RrcTask {
             inactive_as_security: None,
             srb1_pdcp: None,
             srb1_suspended_for_reestablishment: false,
+            srb2: None,
+            held_uplink_nas: Vec::new(),
             security_before_resume: None,
             as_ncc: 0,
             kamf: None,
@@ -2666,6 +2691,7 @@ impl RrcTask {
             RrcChannel::DlDcch => {
                 self.handle_dl_dcch_message(cell_id, &pdu).await;
             }
+            RrcChannel::DlDcchSrb2 => self.handle_dl_srb2_message(cell_id, &pdu).await,
             RrcChannel::Pcch => {
                 self.handle_pcch_message(cell_id, &pdu).await;
             }
@@ -3493,7 +3519,38 @@ impl RrcTask {
         }
     }
 
-    /// Handle DL-DCCH message (DL Information Transfer, RRC Release, etc.)
+    /// Handle a DL-DCCH message on SRB2 (#937): a DLInformationTransfer. The other
+    /// messages this UE reads come on SRB1 (TS 38.331 §6.2.2).
+    async fn handle_dl_srb2_message(&mut self, cell_id: i32, pdu: &OctetString) {
+        if !self.is_active_cell(cell_id) {
+            debug!("Ignoring a message on SRB2 from non-active cell {cell_id}");
+            return;
+        }
+        if self.srb2.is_none_or(|srb2| srb2.suspended) {
+            warn!("Discarding a message on SRB2, which is suspended or not set up");
+            return;
+        }
+        let plain = match self.unprotect_dl_dcch(RrcChannel::DlDcchSrb2, pdu.data()) {
+            Ok(Some(plain)) => plain,
+            Ok(None) => return,
+            Err(SrbIntegrityFailure) => {
+                self.handle_srb1_integrity_failure(cell_id).await;
+                return;
+            }
+        };
+        match dispatch_dl_dcch(&plain) {
+            Ok(DlDcchMessage::DlInformationTransfer(transfer)) => {
+                if let Some(nas) = transfer.dedicated_nas_message {
+                    self.forward_nas_to_nas_task(OctetString::from_slice(&nas))
+                        .await;
+                }
+            }
+            Ok(_) => warn!("A message on SRB2 that belongs on SRB1; discarded"),
+            Err(e) => debug!("Undecodable message on SRB2 from cell {cell_id}: {e}"),
+        }
+    }
+
+    /// Handle DL-DCCH message on SRB1 (DL Information Transfer, RRC Release, etc.)
     async fn handle_dl_dcch_message(&mut self, cell_id: i32, pdu: &OctetString) {
         if !self.is_active_cell(cell_id) {
             debug!("Ignoring DL-DCCH from non-active cell {}", cell_id);
@@ -3525,7 +3582,7 @@ impl RrcTask {
         // SRB1 PDCP (#285): once AS security is active every DL-DCCH PDU is
         // verified and deciphered first, because everything below reads its
         // leading bytes and a ciphered PDU has none worth reading.
-        let plain = match self.unprotect_dl_dcch(pdu.data()) {
+        let plain = match self.unprotect_dl_dcch(RrcChannel::DlDcch, pdu.data()) {
             Ok(Some(plain)) => plain,
             Ok(None) => return,
             Err(SrbIntegrityFailure) => {
@@ -3945,6 +4002,8 @@ impl RrcTask {
         // A new connection: SRB1 is unprotected until this connection's own
         // SecurityModeCommand (§5.3.3.4, #285).
         self.srb1_pdcp = None;
+        self.srb2 = None;
+        self.held_uplink_nas.clear();
         // A suspension for a re-establishment does not outlive the connection it
         // was for: the next connection's SRB1 starts afresh (#348 run).
         self.srb1_suspended_for_reestablishment = false;
@@ -4962,6 +5021,7 @@ impl RrcTask {
         if reconfiguration.radio_bearer_config.is_some() {
             self.resume_drbs().await;
         }
+        self.send_held_uplink_nas().await;
     }
 
     /// End the hold of [`Self::change_drbs`] or of a handover (#988). Not while a handover
@@ -4983,11 +5043,28 @@ impl RrcTask {
         }
     }
 
+    /// Set up, re-establish or resume SRB2 as `rbc` says (TS 38.331 §5.3.5.6.3, #937).
+    /// `fullConfig` releases it when `rbc` does not name it (§5.3.5.11).
+    fn apply_srb2(&mut self, rbc: &RadioBearerConfig, full_config: bool) {
+        match (read_srb2(rbc), self.srb2.as_mut()) {
+            (Some(false), Some(srb2)) if !full_config => srb2.suspended = false,
+            (Some(_), old) => {
+                if old.is_none() {
+                    info!("SRB2 is set up: NAS messages go on it from now on");
+                }
+                self.srb2 = Some(Srb2::ESTABLISHED);
+            }
+            (None, _) if full_config => self.srb2 = None,
+            (None, _) => {}
+        }
+    }
+
     /// Release the DRBs that `rbc` releases, with their entities and keys, and set up
-    /// the new ones (TS 38.331 §5.3.5.6.4, §5.3.5.6.5, #988). User data waits from here:
-    /// the caller ends that with [`Self::resume_drbs`] when the DRBs have their
-    /// configuration and keys.
+    /// the new ones (TS 38.331 §5.3.5.6.4, §5.3.5.6.5, #988). The same for SRB2
+    /// (§5.3.5.6.3, #937). User data waits from here: the caller ends that with
+    /// [`Self::resume_drbs`] when the DRBs have their configuration and keys.
     async fn change_drbs(&mut self, rbc: &RadioBearerConfig, full_config: bool) {
+        self.apply_srb2(rbc, full_config);
         let changes = self.drb_sessions.changes(rbc, full_config);
         if changes == Default::default() {
             return;
@@ -5880,6 +5957,7 @@ impl RrcTask {
             // Send RRC Reconfiguration Complete
             self.send_reconfiguration_complete(transaction_id).await;
             self.resume_drbs().await;
+            self.send_held_uplink_nas().await;
         }
     }
 
@@ -6148,15 +6226,38 @@ impl RrcTask {
                 dedicated_nas_message: Some(pdu.data().to_vec()),
             }) {
                 Ok(bytes) => {
-                    self.send_uplink_rrc_with_id(
-                        RrcChannel::UlDcch,
-                        pdu_id,
-                        OctetString::from_slice(&bytes),
-                    )
-                    .await;
+                    self.send_uplink_nas(pdu_id, OctetString::from_slice(&bytes))
+                        .await;
                 }
                 Err(e) => error!("Failed to encode ULInformationTransfer: {e}"),
             }
+        }
+    }
+
+    /// Send a ULInformationTransfer: on SRB2, or on SRB1 while the UE has no SRB2
+    /// (TS 38.331 §5.7.2.3, §6.2.2, #937).
+    ///
+    /// It waits while SRB2 is suspended, and while a handover runs: the UE has the
+    /// target's key by then, and the COUNTs are still those of the source.
+    async fn send_uplink_nas(&mut self, pdu_id: u32, pdu: OctetString) {
+        if self.srb2.is_some_and(|srb2| srb2.suspended) || self.handover_source.is_some() {
+            debug!("An uplink NAS message waits for the reconfiguration under way");
+            self.held_uplink_nas.push((pdu_id, pdu));
+            return;
+        }
+        let channel = if self.srb2.is_some() {
+            RrcChannel::UlDcchSrb2
+        } else {
+            RrcChannel::UlDcch
+        };
+        self.send_uplink_rrc_with_id(channel, pdu_id, pdu).await;
+    }
+
+    /// Send what [`Self::send_uplink_nas`] has kept, in order. What still has to wait is
+    /// kept again.
+    async fn send_held_uplink_nas(&mut self) {
+        for (pdu_id, pdu) in std::mem::take(&mut self.held_uplink_nas) {
+            self.send_uplink_nas(pdu_id, pdu).await;
         }
     }
 
@@ -6703,6 +6804,15 @@ impl RrcTask {
             );
             return;
         }
+        // TS 38.331 §5.3.10.3 is for a UE in RRC_CONNECTED. An RLC entity goes on
+        // repeating after its indication, so one more can come while the
+        // re-establishment for the first runs, and must not end it (#921).
+        if cause == RlfCause::MaxRetransmissions
+            && self.state_machine.state() != RrcState::Connected
+        {
+            debug!("Radio link failure ({cause:?}) without a connection to lose: ignored");
+            return;
+        }
         warn!("Radio link failure: {:?}", cause);
 
         // Map RLF cause to re-establishment trigger
@@ -6724,10 +6834,13 @@ impl RrcTask {
         // when a handover command replaced it (§5.3.5.8.3, §5.3.7.4); a no-op
         // when none did, or when the T304 path already reverted.
         self.revert_to_source_security().await;
-        // Per TS 38.331 §5.3.7.2 re-establishment is only initiated when AS
-        // security has been activated; otherwise the UE goes to RRC_IDLE.
+        // Per TS 38.331 §5.3.7.1 and §5.3.10.3 re-establishment is only initiated when
+        // AS security has been activated and SRB2 and a DRB are set up (#937); otherwise
+        // the UE goes to RRC_IDLE.
         let security = if self.state_machine.state().has_connection_context()
             && !self.reestablishment_proc.is_in_progress()
+            && self.srb2.is_some()
+            && !self.drb_sessions.is_empty()
         {
             self.as_security.clone()
         } else {
@@ -6780,8 +6893,8 @@ impl RrcTask {
                 }
             }
         } else {
-            // Already idle, re-establishment in progress, or AS security never
-            // activated (TS 38.331 §5.3.7.2: go to RRC_IDLE) — just notify NAS
+            // Already idle, re-establishment in progress, no SRB2 and DRB, or AS
+            // security never activated (TS 38.331 §5.3.7.2: go to RRC_IDLE) — just notify NAS
             self.enter_idle_after_radio_link_failure().await;
         }
     }
@@ -6907,23 +7020,28 @@ impl RrcTask {
         self.send_uplink_rrc_with_id(channel, pdu_id, pdu).await;
     }
 
-    /// PDCP-protect an UL-DCCH PDU when SRB1 protection is on (TS 38.323
+    /// PDCP-protect an UL-DCCH PDU of SRB1 or SRB2 when SRB1 protection is on (TS 38.323
     /// §5.8/§5.9, #285): ciphered and integrity protected at the next UL COUNT.
     /// Returns `None` only when the PDU must be dropped (an unusable security
     /// state); sending it in the clear to a gNB that verifies would be discarded
     /// anyway, and would be a security regression besides.
     fn protect_ul_dcch(&mut self, channel: RrcChannel, pdu: OctetString) -> Option<OctetString> {
-        if channel != RrcChannel::UlDcch {
+        if !channel.is_ul_dcch() {
             return Some(pdu);
         }
-        let Some(counts) = self.srb1_pdcp.as_mut() else {
+        let Some(srb1) = self.srb1_pdcp.as_mut() else {
             return Some(pdu);
+        };
+        let (counts, bearer) = if channel == RrcChannel::UlDcchSrb2 {
+            (&mut self.srb2.as_mut()?.pdcp, SRB2_BEARER)
+        } else {
+            (srb1, SRB1_BEARER)
         };
         let Some(ctx) = self.as_security.as_ref() else {
             error!("Dropping an UL-DCCH PDU: SRB1 protection is on but no AS security context");
             return None;
         };
-        match ctx.protect_srb(counts.tx_count, SRB1_BEARER, DIRECTION_UPLINK, pdu.data()) {
+        match ctx.protect_srb(counts.tx_count, bearer, DIRECTION_UPLINK, pdu.data()) {
             Ok(protected) => {
                 counts.tx_count = counts.tx_count.wrapping_add(1);
                 Some(OctetString::from_slice(&protected))
@@ -6935,18 +7053,27 @@ impl RrcTask {
         }
     }
 
-    /// Verify and decipher a DL-DCCH PDU when SRB1 protection is on (#285).
+    /// Verify and decipher a DL-DCCH PDU of SRB1 or SRB2 when SRB1 protection is on (#285).
     /// `None` means discard. A PDU that fails integrity is never acted on
     /// (TS 33.501 §6.5), and the expected COUNT does not advance for it.
-    fn unprotect_dl_dcch(&mut self, pdu: &[u8]) -> Result<Option<Vec<u8>>, SrbIntegrityFailure> {
-        let Some(counts) = self.srb1_pdcp.as_mut() else {
+    fn unprotect_dl_dcch(
+        &mut self,
+        channel: RrcChannel,
+        pdu: &[u8],
+    ) -> Result<Option<Vec<u8>>, SrbIntegrityFailure> {
+        let Some(srb1) = self.srb1_pdcp.as_mut() else {
             return Ok(Some(pdu.to_vec()));
+        };
+        let (counts, bearer) = match (channel, self.srb2.as_mut()) {
+            (RrcChannel::DlDcchSrb2, Some(srb2)) => (&mut srb2.pdcp, SRB2_BEARER),
+            (RrcChannel::DlDcchSrb2, None) => return Ok(None),
+            _ => (srb1, SRB1_BEARER),
         };
         let Some(ctx) = self.as_security.as_ref() else {
             warn!("Discarding a DL-DCCH PDU: SRB1 protection is on but no AS security context");
             return Ok(None);
         };
-        match ctx.receive_srb(counts.rx_count, SRB1_BEARER, DIRECTION_DOWNLINK, pdu) {
+        match ctx.receive_srb(counts.rx_count, bearer, DIRECTION_DOWNLINK, pdu) {
             Ok((count, plain)) => {
                 counts.rx_count = count.wrapping_add(1);
                 Ok(Some(plain))
@@ -6957,8 +7084,9 @@ impl RrcTask {
             }
             Err(e) => {
                 warn!(
-                    "Discarding a DL-DCCH PDU: SRB1 integrity check failed at COUNT {} ({e}) \
+                    "Discarding a DL-DCCH PDU: SRB{} integrity check failed at COUNT {} ({e}) \
                      -- TS 33.501 §6.5",
+                    bearer + 1,
                     counts.rx_count
                 );
                 Err(SrbIntegrityFailure)
@@ -6966,7 +7094,7 @@ impl RrcTask {
         }
     }
 
-    /// Lower layers indicate an integrity check failure on SRB1 from `cell_id`
+    /// Lower layers indicate an integrity check failure on SRB1 or SRB2 from `cell_id`
     /// (#926). During a resume the UE goes to RRC_IDLE (TS 38.331 §5.3.13.5),
     /// otherwise it re-establishes the connection (§5.3.7.2).
     async fn handle_srb1_integrity_failure(&mut self, cell_id: i32) {
@@ -7005,6 +7133,8 @@ impl RrcTask {
         self.handover_source = None;
         self.srb1_pdcp = None;
         self.srb1_suspended_for_reestablishment = false;
+        self.srb2 = None;
+        self.held_uplink_nas.clear();
         self.reestablishment_awaiting_sib1 = None;
         self.inactive = None;
         self.suspended_in_cell_identity = None;
@@ -7018,8 +7148,11 @@ impl RrcTask {
 
     /// PDCP for SRB1 is (re-)established (§5.3.7.4, §5.3.13.3, §5.3.5.8.3):
     /// both COUNTs restart at 0, and protection stays on when AS security is
-    /// active (#285).
+    /// active (#285). SRB2 runs on the same keys, so its COUNTs restart with them (#937).
     fn reestablish_srb1_pdcp(&mut self) {
+        if let Some(srb2) = self.srb2.as_mut() {
+            srb2.pdcp = Srb1Pdcp::RE_ESTABLISHED;
+        }
         if as_security_enabled(&self.task_base.config) && self.as_security.is_some() {
             self.srb1_pdcp = Some(Srb1Pdcp::RE_ESTABLISHED);
         } else {
@@ -7032,6 +7165,9 @@ impl RrcTask {
     /// (#285 review). Without AS security there is nothing to suspend.
     fn suspend_srb1_for_reestablishment(&mut self) {
         self.reestablish_srb1_pdcp();
+        if let Some(srb2) = self.srb2.as_mut() {
+            srb2.suspended = true;
+        }
         if self.srb1_pdcp.is_some() {
             self.srb1_pdcp = None;
             self.srb1_suspended_for_reestablishment = true;
@@ -8203,6 +8339,7 @@ mod tests {
         let mut task = RrcTask::new(task_base);
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
             task.nh_chain = Some(NhChain {
                 kamf: None,
                 nh: [0x5A; 32],
@@ -8286,6 +8423,7 @@ mod tests {
             let mut task = RrcTask::new(task_base);
             run_async(async {
                 camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                give_srb2_and_a_drb(&mut task);
                 while rls_rx.try_recv().is_ok() {}
                 task.set_security_mode_kgnb(kgnb);
                 let before = task.as_security.as_ref().expect("keyed").kgnb;
@@ -8629,6 +8767,215 @@ mod tests {
             IntegrityAlgorithm::Nia2,
             AS_SECURITY_C_RNTI,
         ));
+    }
+
+    /// SRB2 and DRB 1 of PDU session 5, without which a UE does not re-establish (#937).
+    fn give_srb2_and_a_drb(task: &mut RrcTask) {
+        let rbc: RadioBearerConfig =
+            decode_rrc(&drb_setup_937().radio_bearer_config.expect("bearers")).expect("decode");
+        let _ = task.drb_sessions.apply(&rbc, false);
+        task.srb2 = Some(Srb2::ESTABLISHED);
+    }
+
+    /// The set-up of DRB 1 for PDU session 5.
+    fn drb_setup_937() -> nextgsim_rrc::procedures::rrc_reconfiguration::RrcReconfigurationParams {
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            build_drb_reconfiguration_params, DrbIntegrityProtection, DrbRlcMode,
+        };
+        build_drb_reconfiguration_params(
+            0,
+            5,
+            1,
+            4,
+            &[9],
+            true,
+            DrbIntegrityProtection::Disabled,
+            DrbRlcMode::Unacknowledged,
+            None,
+        )
+        .expect("build")
+    }
+
+    /// `pdu` as the gNB protects it for `task` on the SRB with `bearer`, at `count`.
+    fn from_the_gnb_937(task: &RrcTask, count: u32, bearer: u8, pdu: &[u8]) -> OctetString {
+        let keys = task.as_security().expect("keyed");
+        let pdu = keys.protect_srb(count, bearer, DIRECTION_DOWNLINK, pdu);
+        OctetString::from_slice(&pdu.expect("protect"))
+    }
+
+    /// The NAS message of the next uplink PDU, which is on `channel` at `count`.
+    fn uplink_nas_937(
+        task: &RrcTask,
+        rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
+        channel: RrcChannel,
+        count: u32,
+    ) -> Vec<u8> {
+        use nextgsim_rrc::procedures::information_transfer::decode_ul_information_transfer;
+        let (sent_on, pdu) = next_uplink_rrc(rls_rx);
+        assert_eq!(sent_on, channel);
+        let bearer = if channel == RrcChannel::UlDcchSrb2 {
+            SRB2_BEARER
+        } else {
+            SRB1_BEARER
+        };
+        let keys = task.as_security().expect("keyed");
+        let received = keys.receive_srb(count, bearer, DIRECTION_UPLINK, pdu.data());
+        let (at, plain) = received.expect("the gNB verifies it");
+        assert_eq!(at, count);
+        let transfer = decode_ul_information_transfer(&plain).expect("ULInformationTransfer");
+        transfer.dedicated_nas_message.expect("a NAS message")
+    }
+
+    /// #937, TS 38.331 §5.3.1.1, §4.2.2: SRB2 comes with the first DRB. NAS messages are
+    /// on SRB1 before and on SRB2 after, at COUNTs of its own, both ways. Another message
+    /// on SRB2 is discarded.
+    #[test]
+    fn nas_messages_go_on_srb2_once_it_is_set_up_937() {
+        use nextgsim_rrc::procedures::information_transfer::{
+            encode_dl_information_transfer, DlInformationTransferParams,
+        };
+        use nextgsim_rrc::procedures::rrc_reconfiguration::encode_rrc_reconfiguration;
+        use nextgsim_rrc::procedures::srb2::add_srb2;
+        let setup = encode_rrc_reconfiguration(&drb_setup_937()).expect("encode");
+        let setup = add_srb2(&setup).expect("decodes").expect("a new DRB");
+        let accept = vec![0x7E, 0x02, 0x44];
+        let transfer = encode_dl_information_transfer(&DlInformationTransferParams {
+            rrc_transaction_id: 0,
+            dedicated_nas_message: Some(accept.clone()),
+        })
+        .expect("encode");
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(as_security_on_config(), 64);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            task.reestablish_srb1_pdcp();
+            while rls_rx.try_recv().is_ok() {}
+            let early = from_the_gnb_937(&task, 0, SRB2_BEARER, &transfer);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcchSrb2, early)
+                .await;
+            task.handle_uplink_nas_delivery(2, OctetString::from_slice(&[0x7E, 0, 1]))
+                .await;
+            let nas = uplink_nas_937(&task, &mut rls_rx, RrcChannel::UlDcch, 0);
+            assert_eq!(nas, [0x7E, 0, 1]);
+
+            let pdu = from_the_gnb_937(&task, 0, SRB1_BEARER, &setup);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, pdu).await;
+            assert_eq!(task.srb2, Some(Srb2::ESTABLISHED));
+            let (channel, _complete) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(channel, RrcChannel::UlDcch);
+            for count in 0..2u8 {
+                task.handle_uplink_nas_delivery(3, OctetString::from_slice(&[0x7E, 0, count]))
+                    .await;
+                let nas = uplink_nas_937(&task, &mut rls_rx, RrcChannel::UlDcchSrb2, count.into());
+                assert_eq!(nas, [0x7E, 0, count]);
+            }
+
+            while nas_rx.try_recv().is_ok() {}
+            let pdu = from_the_gnb_937(&task, 0, SRB2_BEARER, &transfer);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcchSrb2, pdu)
+                .await;
+            let release = from_the_gnb_937(&task, 1, SRB2_BEARER, plain_release().data());
+            task.handle_downlink_rrc(1, RrcChannel::DlDcchSrb2, release)
+                .await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            let mut got = Vec::new();
+            while let Ok(msg) = nas_rx.try_recv() {
+                if let TaskMessage::Message(NasMessage::NasDelivery { pdu }) = msg {
+                    got.push(pdu.data().to_vec());
+                }
+            }
+            assert_eq!(got, [accept], "once: there was no SRB2 for the first one");
+        });
+    }
+
+    /// #937, TS 38.331 §5.3.7.1: with AS security but without SRB2 and a DRB the UE goes
+    /// to RRC_IDLE instead of re-establishing.
+    #[test]
+    fn a_ue_without_srb2_and_a_drb_does_not_reestablish_937() {
+        for (srb2, drb) in [(false, false), (true, false), (false, true)] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 64);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                give_srb2_and_a_drb(&mut task);
+                if !srb2 {
+                    task.srb2 = None;
+                }
+                if !drb {
+                    task.drb_sessions.clear();
+                }
+                task.handle_radio_link_failure(RlfCause::RadioLinkQualityLost)
+                    .await;
+                assert!(!task.reestablishment_proc.is_in_progress(), "{srb2} {drb}");
+                assert_eq!(task.state_machine.state(), RrcState::Idle);
+                let told = std::iter::from_fn(|| nas_rx.try_recv().ok())
+                    .any(|m| matches!(m, TaskMessage::Message(NasMessage::RadioLinkFailure)));
+                assert!(told, "the NAS is told");
+            });
+        }
+    }
+
+    /// #937, TS 38.331 §5.3.7.4, §5.3.5.6.3: a NAS message waits while SRB2 is suspended.
+    /// The first RRCReconfiguration after the re-establishment resumes SRB2 at COUNT 0, and
+    /// the message goes behind the Complete.
+    #[test]
+    fn a_nas_message_waits_until_srb2_is_resumed_937() {
+        use nextgsim_rrc::procedures::srb2::encode_bearers_after_reestablishment;
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(as_security_on_config(), 64);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
+            task.srb2.as_mut().expect("SRB2").pdcp.tx_count = 5;
+            task.suspend_srb1_for_reestablishment();
+            // SRB1 is back with the RRCReestablishment, SRB2 is not
+            task.srb1_suspended_for_reestablishment = false;
+            task.reestablish_srb1_pdcp();
+            assert!(task.srb2.expect("SRB2").suspended);
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_uplink_nas_delivery(2, OctetString::from_slice(&[0x7E, 0, 9]))
+                .await;
+            assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "it waits");
+
+            let pdu = encode_bearers_after_reestablishment(2, &[1]).expect("encode");
+            let pdu = from_the_gnb_937(&task, 0, SRB1_BEARER, &pdu);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcch, pdu).await;
+            let (channel, _complete) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(channel, RrcChannel::UlDcch);
+            let nas = uplink_nas_937(&task, &mut rls_rx, RrcChannel::UlDcchSrb2, 0);
+            assert_eq!(nas, [0x7E, 0, 9]);
+            assert_eq!(task.drb_sessions.sessions(), 1 << 5, "the DRB stays");
+        });
+    }
+
+    /// #937: a NAS message during a handover waits too: the UE has the target's key, and
+    /// the COUNTs of the source.
+    #[test]
+    fn a_nas_message_waits_for_the_end_of_a_handover_937() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 64);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
+            let pdu = bearer_handover_command_626(NEIGHBOUR_CELL as u16);
+            task.handle_handover_command(1, parse_handover_command(&pdu).expect("parse"))
+                .await;
+            assert!(task.handover_manager.is_in_progress(), "not heard yet");
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_uplink_nas_delivery(2, OctetString::from_slice(&[0x7E, 0, 7]))
+                .await;
+            assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "it waits");
+
+            task.handle_signal_changed(NEIGHBOUR_CELL, -70).await;
+            task.perform_cycle().await;
+            assert_eq!(task.serving_cell_id, Some(NEIGHBOUR_CELL));
+            let (complete, nas) = (next_uplink_rrc(&mut rls_rx), next_uplink_rrc(&mut rls_rx));
+            assert_eq!(complete.0, RrcChannel::UlDcch);
+            assert_eq!(nas.0, RrcChannel::UlDcchSrb2);
+        });
     }
 
     /// #38, criterion 5: an `RRCRelease` carrying a `suspendConfig` drives the UE into
@@ -12206,6 +12553,8 @@ mod tests {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
             task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
                 .await;
+            // The setup of the vector has none, and without it nothing is re-established
+            task.srb2 = Some(Srb2::ESTABLISHED);
             let before = task.as_security.clone().expect("keyed");
             radio
                 .give(RlsMessage::AssignCurrentCell { cell_id: 1 })
@@ -12328,6 +12677,44 @@ mod tests {
     #[test]
     fn uplink_during_a_resume_is_protected_and_uses_no_count_twice_988() {
         run_async(uplink_at_every_step_988(Change988::Resume));
+    }
+
+    /// #921, TS 38.331 §5.3.10.3 and §5.3.7.2: the maximum number of retransmissions
+    /// starts a re-establishment, or without AS security ends the connection. A second
+    /// indication changes nothing.
+    #[test]
+    fn the_maximum_number_of_retransmissions_is_a_radio_link_failure_921() {
+        for secured in [true, false] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                give_srb2_and_a_drb(&mut task);
+                if !secured {
+                    task.as_security = None;
+                }
+                while nas_rx.try_recv().is_ok() {}
+                let mut told = 0;
+                for _ in 0..2 {
+                    task.handle_radio_link_failure(RlfCause::MaxRetransmissions)
+                        .await;
+                    assert_eq!(task.reestablishment_proc.is_in_progress(), secured);
+                    assert_ne!(task.state_machine.state(), RrcState::Connected);
+                    while let Ok(msg) = nas_rx.try_recv() {
+                        told += i32::from(matches!(
+                            msg,
+                            TaskMessage::Message(NasMessage::RadioLinkFailure)
+                        ));
+                    }
+                }
+                assert_eq!(
+                    told,
+                    i32::from(!secured),
+                    "the NAS hears of a lost connection"
+                );
+            });
+        }
     }
 
     /// #704: what the RRC task told the RLS task's SDAP rules, in order:
@@ -13579,6 +13966,7 @@ mod tests {
         assert!(task.nh_chain.is_none() && task.as_ncc == 0);
         assert!(task.srb1_pdcp.is_none() && !task.srb1_suspended_for_reestablishment);
         assert!(task.inactive.is_none() && task.keyed_drbs.is_empty());
+        assert!(task.srb2.is_none() && task.held_uplink_nas.is_empty());
     }
 
     /// #934, TS 38.331 §5.3.11: every way to RRC_IDLE discards the keys. A radio
@@ -13595,6 +13983,7 @@ mod tests {
                     suspended_922(&mut task, &mut rls_rx).await;
                 } else {
                     camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                    give_srb2_and_a_drb(&mut task);
                 }
                 task.nh_chain = Some(NhChain {
                     kamf: Some(TEST_KAMF),
@@ -15234,6 +15623,7 @@ mod tests {
         let mut task = RrcTask::new(task_base);
         run_async(async {
             handed_over_to_the_neighbour(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
             task.handle_signal_changed(NEIGHBOUR_CELL, -125).await;
             assert_eq!(task.state_machine.state(), RrcState::Connected);
             assert!(!task.rlf_detector.t310_is_running(), "precondition");
@@ -16164,6 +16554,7 @@ mod tests {
 
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
             task.handle_radio_link_failure(RlfCause::SignalLostToConnectedCell)
                 .await;
             assert!(
@@ -16415,6 +16806,7 @@ mod tests {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
             task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
                 .await;
+            task.srb2 = Some(Srb2::ESTABLISHED);
             while nas_rx.try_recv().is_ok() {}
 
             let command = bearer_handover_command_626(UNACQUIRABLE_PCI);
@@ -16737,6 +17129,7 @@ mod tests {
 
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
             let source_pci = task
                 .cell_selector
                 .get_cell(1)
@@ -16821,6 +17214,7 @@ mod tests {
             let mut task = RrcTask::new(task_base);
             run_async(async {
                 camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                give_srb2_and_a_drb(&mut task);
                 task.set_kamf(TEST_KAMF);
                 // The NH chain the AS SecurityModeCommand starts (NCC 0)
                 task.nh_chain = Some(NhChain {
@@ -16894,6 +17288,7 @@ mod tests {
         let mut task = RrcTask::new(task_base);
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
             let source = task.as_security.clone().expect("keyed");
             let source_pci = task
                 .cell_selector
@@ -16953,6 +17348,7 @@ mod tests {
         let mut task = RrcTask::new(task_base);
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
             let source = task.as_security.clone().expect("keyed").kgnb;
             task.handle_handover_command(1, keyed_handover_command(0))
                 .await;
@@ -17190,9 +17586,9 @@ mod tests {
     /// `ue-TimersAndConstants`.
     ///
     /// Keyed via `camped_connected_and_keyed` rather than merely connected, because
-    /// TS 38.331 §5.3.7.2 only initiates re-establishment once AS security is active — an
-    /// unkeyed UE would go to RRC_IDLE instead, and the expiry test would be asserting the
-    /// wrong outcome.
+    /// TS 38.331 §5.3.7.2 only initiates re-establishment once AS security is active and
+    /// SRB2 and a DRB are set up — another UE would go to RRC_IDLE instead, and the expiry
+    /// test would be asserting the wrong outcome.
     async fn connected_with_broadcast_timers(
         task: &mut RrcTask,
         rls_rx: &mut mpsc::Receiver<TaskMessage<RlsMessage>>,
@@ -17201,6 +17597,7 @@ mod tests {
         t310_ms: u16,
     ) {
         camped_connected_and_keyed(task, rls_rx).await;
+        give_srb2_and_a_drb(task);
         task.handle_downlink_rrc(
             1,
             RrcChannel::BcchDlSch,
@@ -17348,6 +17745,7 @@ mod tests {
 
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            give_srb2_and_a_drb(&mut task);
             assert_eq!(
                 task.reestablishment_proc.t301_duration_ms(),
                 T301_DEFAULT_MS,

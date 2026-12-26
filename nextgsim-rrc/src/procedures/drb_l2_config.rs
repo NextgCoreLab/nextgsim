@@ -262,8 +262,7 @@ const DRB_POLL_BYTE: u8 = PollByte::K_B1;
 /// SDU's `RETX_COUNT` reaches it the entity indicates "that max retransmission
 /// has been reached" (TS 38.322 §5.3.2, `RlcEntity::take_max_retx_reached`),
 /// which a UE's RRC treats as a radio link failure (TS 38.331 §5.3.10.3). The
-/// largest threshold leaves ARQ the most room before that. This UE's RRC does
-/// not act on the indication yet.
+/// largest threshold leaves ARQ the most room before that.
 const DRB_MAX_RETX_THRESHOLD: u8 = UL_AM_RLCMaxRetxThreshold::T32;
 
 /// The `rlc-Config` of a new DRB logical channel, stating the RLC entity the gNB

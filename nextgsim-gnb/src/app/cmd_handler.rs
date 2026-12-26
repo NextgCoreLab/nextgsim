@@ -351,7 +351,10 @@ impl<'a> GnbCmdHandler<'a> {
             }
         }
         CliResponse::success(
-            format!("Suspending UE {ue_id} to RRC_INACTIVE (t380={t380_minutes:?} min)"),
+            format!(
+                "Suspending UE {ue_id} to RRC_INACTIVE (t380={t380_minutes:?} min); without \
+                 SRB2 and a DRB it is released instead"
+            ),
             response_addr,
         )
     }

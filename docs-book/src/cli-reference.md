@@ -165,7 +165,7 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | `ue-info <ue-id>` | One UE's details |
 | `ue-release <ue-id>` | Release one UE's context |
 | `counter-check <ue-id>` | Compare the COUNTs of a UE's DRBs with those of the UE (TS 38.331 §5.3.6). The gNB log has the result, with a warning for each DRB that differs. TS 33.501 §6.13 calls the check superfluous for DRBs with integrity protection, and leaves it to the visited network at which COUNT values it runs; here it runs by this command only. Needs a build with `drb-pdcp` and `as_security_enabled: true` |
-| `ue-suspend <ue-id> [t380-minutes]` | Move a UE to RRC_INACTIVE, optionally with a periodic RNAU timer |
+| `ue-suspend <ue-id> [t380-minutes]` | Move a UE to RRC_INACTIVE, optionally with a periodic RNAU timer. A UE without SRB2 and a DRB, so without a PDU session, is released instead (TS 38.331 §5.3.8.1) |
 | `xn-path-switch <ue-id> <source-amf-ue-ngap-id>` | Send a Path Switch Request for a UE, as after an Xn handover |
 | `up-setup-fail <psi>` | Test fault: fail the next resource setup of a PDU session with ID `psi` once, as radio resources not available, for whichever UE's setup of that PSI comes first. It names no UE, so it is exact only when one UE is served. Refused unless the config sets `test_faults: true` |
 

@@ -728,6 +728,12 @@ pub enum RrcMessage {
         /// UE ID
         ue_id: i32,
     },
+    /// A UE does not acknowledge an SDU of an AM bearer after the maximum number of
+    /// retransmissions (from RLS, TS 38.322 §5.3.2, #921).
+    MaxRetransmissions {
+        /// UE ID
+        ue_id: i32,
+    },
     /// A UE reported lost is back and uses its connection (from RLS, #915): it sent
     /// on a dedicated channel under the id it had.
     SignalRestored {

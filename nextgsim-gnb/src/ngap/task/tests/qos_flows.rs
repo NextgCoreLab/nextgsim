@@ -303,9 +303,23 @@ async fn a_path_switch_request_names_every_flow_953() {
     set_up(&mut task, &[(1, 9), (2, 1), (3, 8)]).await;
     modify(&mut task, &[(4, Some(9))], &[2]).await;
     messages(&mut sctp);
+    // Not without the security capabilities of the UE, which the AMF checks (#898)
+    task.send_path_switch_request(UE, 4242).await;
+    assert!(messages(&mut sctp).is_empty());
+    let caps = nextgsim_ngap::procedures::initial_context_setup::UeSecurityCapabilitiesValue {
+        nr_encryption_algorithms: 0x2000,
+        nr_integrity_algorithms: 0x2000,
+        eutra_encryption_algorithms: Some(0x8000),
+        eutra_integrity_algorithms: None,
+    };
+    let ctx = task.find_ue_context_mut(UE).expect("UE");
+    ctx.ue_security_capabilities = Some(caps);
     task.send_path_switch_request(UE, 4242).await;
     let bytes = next_ngap_pdu(&mut sctp);
     let request = decode_path_switch_request(&bytes).expect("a PATH SWITCH REQUEST");
+    let caps = request.ue_security_capabilities;
+    assert_eq!((caps.nr_encryption, caps.nr_integrity), (0x2000, 0x2000));
+    assert_eq!((caps.eutra_encryption, caps.eutra_integrity), (0x8000, 0));
     assert_eq!(request.sessions[0].accepted_qfis, vec![1, 3, 4]);
 }
 
@@ -419,6 +433,8 @@ async fn the_ue_ambr_reaches_the_gtp_task_from_every_message_891() {
     let amf_ue_ngap_id = task.find_ue_context(UE).expect("UE").amf_ue_ngap_id;
     let amf_ue_ngap_id = amf_ue_ngap_id.expect("AMF ID") as u64;
     let request = UeContextModificationRequestData {
+        new_amf_ue_ngap_id: None,
+        new_guami: None,
         amf_ue_ngap_id,
         ran_ue_ngap_id,
         ue_aggregate_max_bit_rate: ambr(2000, 200),
