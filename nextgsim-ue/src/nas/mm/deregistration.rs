@@ -27,6 +27,7 @@ use nextgsim_nas::messages::mm::{
 // to match the types used in DeregistrationRequestUeTerminated
 use nextgsim_nas::MmCause;
 
+use super::orchestrator::gprs_timer2_seconds;
 use super::state::{MmSubState, RmState, UpdateStatus};
 
 // ============================================================================
@@ -120,12 +121,12 @@ impl DeregistrationProcedure {
             return Ok(NetworkDeregistrationResult {
                 accept: None, // Don't send accept, send MM status instead
                 new_sub_state: None,
-                clear_guti: false,
-                clear_tai_list: false,
+                delete_registration: false,
                 clear_equivalent_plmn: false,
                 invalidate_usim: false,
                 new_update_status: None,
                 re_registration_required: false,
+                abnormal: false,
             });
         }
 
@@ -141,120 +142,76 @@ impl DeregistrationProcedure {
         Ok(NetworkDeregistrationResult {
             accept: Some(accept),
             new_sub_state: Some(result.new_sub_state),
-            clear_guti: result.clear_guti,
-            clear_tai_list: result.clear_tai_list,
+            delete_registration: result.delete_registration,
             clear_equivalent_plmn: result.clear_equivalent_plmn,
             invalidate_usim: result.invalidate_usim,
             new_update_status: result.new_update_status,
             re_registration_required,
+            abnormal: result.abnormal,
         })
     }
 
     // ========================================================================
     // Helper Methods
     // ========================================================================
-    /// Processes the network deregistration cause and determines state changes.
+    /// The state changes that the request calls for (TS 24.501 §5.5.2.3.2, §5.5.2.3.4 b)).
     fn process_network_deregistration_cause(
         &self,
         msg: &DeregistrationRequestUeTerminated,
         re_registration_required: bool,
     ) -> CauseProcessingResult {
-        // If re-registration is required, ignore the cause
+        // "If the De-registration type IE indicates "re-registration required", then the
+        // UE shall ignore the 5GMM cause IE": the registration context stays.
         if re_registration_required {
-            return CauseProcessingResult {
-                new_sub_state: MmSubState::DeregisteredNormalService,
-                clear_guti: false,
-                clear_tai_list: false,
-                clear_equivalent_plmn: false,
-                invalidate_usim: false,
-                new_update_status: None,
-            };
+            return CauseProcessingResult::keeping(MmSubState::DeregisteredNormalService, None);
         }
-
-        // Process based on 5GMM cause if present
-        if let Some(ref cause_ie) = msg.mm_cause {
-            return self.process_mm_cause(cause_ie.value);
-        }
-
-        // No cause and no re-registration required - abnormal case
-        // Handle as per 5.5.2.3.4 item b)
-        CauseProcessingResult {
-            new_sub_state: MmSubState::DeregisteredPlmnSearch,
-            clear_guti: true,
-            clear_tai_list: true,
-            clear_equivalent_plmn: true,
-            invalidate_usim: false,
-            new_update_status: Some(UpdateStatus::NotUpdated),
+        let congestion = msg
+            .t3346_value
+            .is_some_and(|value| gprs_timer2_seconds(value) > 0);
+        match msg.mm_cause.as_ref().map(|ie| ie.value) {
+            Some(MmCause::Congestion) if !congestion => CauseProcessingResult::abnormal(),
+            Some(cause) => self.process_mm_cause(cause),
+            None => CauseProcessingResult::abnormal(),
         }
     }
 
     /// Processes a specific 5GMM cause value.
+    ///
+    /// #10, #72 (for 3GPP access) and #76 to #79 and #93 (for services that this UE does
+    /// not have) are abnormal cases, as every cause that §5.5.2.3.2 does not name.
     fn process_mm_cause(&self, cause: MmCause) -> CauseProcessingResult {
         match cause {
-            MmCause::IllegalUe | MmCause::IllegalMe | MmCause::FiveGsServicesNotAllowed => {
-                CauseProcessingResult {
-                    new_sub_state: MmSubState::DeregisteredNormalService,
-                    clear_guti: true,
-                    clear_tai_list: true,
-                    clear_equivalent_plmn: true,
-                    invalidate_usim: true,
-                    new_update_status: Some(UpdateStatus::RoamingNotAllowed),
-                }
-            }
+            MmCause::IllegalUe | MmCause::IllegalMe => CauseProcessingResult {
+                clear_equivalent_plmn: true,
+                invalidate_usim: true,
+                ..CauseProcessingResult::not_allowed(MmSubState::DeregisteredNoSupi)
+            },
+            // The list of equivalent PLMNs is not named here
+            MmCause::FiveGsServicesNotAllowed => CauseProcessingResult {
+                invalidate_usim: true,
+                ..CauseProcessingResult::not_allowed(MmSubState::DeregisteredNoSupi)
+            },
             MmCause::PlmnNotAllowed
             | MmCause::RoamingNotAllowedInTa
             | MmCause::TemporarilyNotAuthorizedForSnpn
             | MmCause::PermanentlyNotAuthorizedForSnpn => CauseProcessingResult {
-                new_sub_state: MmSubState::DeregisteredPlmnSearch,
-                clear_guti: true,
-                clear_tai_list: true,
                 clear_equivalent_plmn: true,
-                invalidate_usim: false,
-                new_update_status: Some(UpdateStatus::RoamingNotAllowed),
+                ..CauseProcessingResult::not_allowed(MmSubState::DeregisteredPlmnSearch)
             },
-            MmCause::TrackingAreaNotAllowed | MmCause::NoSuitableCellsInTa => {
-                CauseProcessingResult {
-                    new_sub_state: MmSubState::DeregisteredLimitedService,
-                    clear_guti: true,
-                    clear_tai_list: true,
-                    clear_equivalent_plmn: false,
-                    invalidate_usim: false,
-                    new_update_status: Some(UpdateStatus::RoamingNotAllowed),
-                }
+            MmCause::TrackingAreaNotAllowed
+            | MmCause::NoSuitableCellsInTa
+            | MmCause::N1ModeNotAllowed => {
+                CauseProcessingResult::not_allowed(MmSubState::DeregisteredLimitedService)
             }
-            MmCause::N1ModeNotAllowed => CauseProcessingResult {
-                new_sub_state: MmSubState::Null,
-                clear_guti: true,
-                clear_tai_list: true,
-                clear_equivalent_plmn: false,
-                invalidate_usim: false,
-                new_update_status: Some(UpdateStatus::RoamingNotAllowed),
-            },
-            MmCause::Congestion => CauseProcessingResult {
-                new_sub_state: MmSubState::DeregisteredAttemptingRegistration,
-                clear_guti: false,
-                clear_tai_list: false,
-                clear_equivalent_plmn: false,
-                invalidate_usim: false,
-                new_update_status: Some(UpdateStatus::NotUpdated),
-            },
-            MmCause::ImplicitlyDeregistered => CauseProcessingResult {
-                new_sub_state: MmSubState::DeregisteredNormalService,
-                clear_guti: false,
-                clear_tai_list: false,
-                clear_equivalent_plmn: false,
-                invalidate_usim: false,
-                new_update_status: None,
-            },
-            // Other causes - handle as abnormal case
-            _ => CauseProcessingResult {
-                new_sub_state: MmSubState::DeregisteredPlmnSearch,
-                clear_guti: true,
-                clear_tai_list: true,
-                clear_equivalent_plmn: true,
-                invalidate_usim: false,
-                new_update_status: Some(UpdateStatus::NotUpdated),
-            },
+            MmCause::Congestion => CauseProcessingResult::keeping(
+                MmSubState::DeregisteredAttemptingRegistration,
+                Some(UpdateStatus::NotUpdated),
+            ),
+            MmCause::NoNetworkSlicesAvailable => CauseProcessingResult::keeping(
+                MmSubState::DeregisteredNormalService,
+                Some(UpdateStatus::NotUpdated),
+            ),
+            _ => CauseProcessingResult::abnormal(),
         }
     }
 }
@@ -270,10 +227,10 @@ pub struct NetworkDeregistrationResult {
     pub accept: Option<DeregistrationAcceptUeTerminated>,
     /// New MM sub-state to transition to
     pub new_sub_state: Option<MmSubState>,
-    /// Whether to clear the stored 5G-GUTI
-    pub clear_guti: bool,
-    /// Whether to clear the TAI list
-    pub clear_tai_list: bool,
+    /// Whether to delete the 5G-GUTI, the last visited registered TAI, the TAI list and
+    /// the ngKSI with its security context. TS 24.501 names them together (§5.5.2.3.2,
+    /// §5.5.2.3.4 b)).
+    pub delete_registration: bool,
     /// Whether to clear the equivalent PLMN list
     pub clear_equivalent_plmn: bool,
     /// Whether to invalidate the USIM
@@ -282,16 +239,54 @@ pub struct NetworkDeregistrationResult {
     pub new_update_status: Option<UpdateStatus>,
     /// Whether re-registration is required
     pub re_registration_required: bool,
+    /// Whether it is the abnormal case of TS 24.501 §5.5.2.3.4 b), which starts T3502
+    pub abnormal: bool,
 }
 
 /// Internal result of processing a 5GMM cause.
 struct CauseProcessingResult {
     new_sub_state: MmSubState,
-    clear_guti: bool,
-    clear_tai_list: bool,
+    delete_registration: bool,
     clear_equivalent_plmn: bool,
     invalidate_usim: bool,
     new_update_status: Option<UpdateStatus>,
+    abnormal: bool,
+}
+
+impl CauseProcessingResult {
+    /// The registration context stays.
+    fn keeping(new_sub_state: MmSubState, new_update_status: Option<UpdateStatus>) -> Self {
+        Self {
+            new_sub_state,
+            delete_registration: false,
+            clear_equivalent_plmn: false,
+            invalidate_usim: false,
+            new_update_status,
+            abnormal: false,
+        }
+    }
+
+    /// 5U3 ROAMING NOT ALLOWED, and the registration context deleted.
+    fn not_allowed(new_sub_state: MmSubState) -> Self {
+        Self {
+            delete_registration: true,
+            ..Self::keeping(new_sub_state, Some(UpdateStatus::RoamingNotAllowed))
+        }
+    }
+
+    /// §5.5.2.3.4 b). The UE waits for T3502 on the cell. PLMN-SEARCH is allowed too, but
+    /// from there nothing registers the UE when the timer expires (§5.2.2.3.4).
+    fn abnormal() -> Self {
+        Self {
+            delete_registration: true,
+            clear_equivalent_plmn: true,
+            abnormal: true,
+            ..Self::keeping(
+                MmSubState::DeregisteredAttemptingRegistration,
+                Some(UpdateStatus::NotUpdated),
+            )
+        }
+    }
 }
 
 // ============================================================================
@@ -318,28 +313,163 @@ mod tests {
         assert_eq!(format!("{}", DeregistrationCause::Disable5g), "disable-5g");
     }
 
+    /// What the UE deletes for each cause (TS 24.501 §5.5.2.3.2, §5.5.2.3.4 b), #1036).
     #[test]
-    fn test_receive_network_deregistration() {
-        let proc = DeregistrationProcedure::new();
-
-        let dereg_type = IeDeRegistrationType::new(
-            DeRegistrationAccessType::ThreeGppAccess,
-            ReRegistrationRequired::NotRequired,
-            SwitchOff::NormalDeRegistration,
-        );
-        let mut msg = DeregistrationRequestUeTerminated::new(dereg_type);
-        msg.mm_cause = Some(Ie5gMmCause::new(MmCause::ImplicitlyDeregistered));
-
-        let result = proc.receive_deregistration_request(&msg, RmState::Registered);
-
-        assert!(result.is_ok());
-        let result = result.unwrap();
-        assert!(result.accept.is_some());
-        assert_eq!(
-            result.new_sub_state,
-            Some(MmSubState::DeregisteredNormalService)
-        );
-        assert!(!result.re_registration_required);
+    fn the_registration_goes_only_with_the_causes_that_name_it_1036() {
+        use MmSubState::{
+            DeregisteredAttemptingRegistration as Attempting,
+            DeregisteredLimitedService as Limited, DeregisteredNoSupi as NoSupi,
+            DeregisteredNormalService as Normal, DeregisteredPlmnSearch as Search,
+        };
+        const T3346_60_S: Option<u8> = Some(0x21);
+        // Cause, T3346 value; substate, registration deleted, equivalent PLMNs deleted, abnormal
+        let cases = [
+            (None, None, Attempting, true, true, true),
+            (Some(MmCause::IllegalUe), None, NoSupi, true, true, false),
+            (Some(MmCause::IllegalMe), None, NoSupi, true, true, false),
+            (
+                Some(MmCause::FiveGsServicesNotAllowed),
+                None,
+                NoSupi,
+                true,
+                false,
+                false,
+            ),
+            (
+                Some(MmCause::ImplicitlyDeregistered),
+                None,
+                Attempting,
+                true,
+                true,
+                true,
+            ),
+            (
+                Some(MmCause::PlmnNotAllowed),
+                None,
+                Search,
+                true,
+                true,
+                false,
+            ),
+            (
+                Some(MmCause::TrackingAreaNotAllowed),
+                None,
+                Limited,
+                true,
+                false,
+                false,
+            ),
+            (
+                Some(MmCause::RoamingNotAllowedInTa),
+                None,
+                Search,
+                true,
+                true,
+                false,
+            ),
+            (
+                Some(MmCause::NoSuitableCellsInTa),
+                None,
+                Limited,
+                true,
+                false,
+                false,
+            ),
+            (
+                Some(MmCause::Congestion),
+                T3346_60_S,
+                Attempting,
+                false,
+                false,
+                false,
+            ),
+            (
+                Some(MmCause::Congestion),
+                None,
+                Attempting,
+                true,
+                true,
+                true,
+            ),
+            // Zero, and deactivated
+            (
+                Some(MmCause::Congestion),
+                Some(0x00),
+                Attempting,
+                true,
+                true,
+                true,
+            ),
+            (
+                Some(MmCause::Congestion),
+                Some(0xE1),
+                Attempting,
+                true,
+                true,
+                true,
+            ),
+            (
+                Some(MmCause::N1ModeNotAllowed),
+                None,
+                Limited,
+                true,
+                false,
+                false,
+            ),
+            (
+                Some(MmCause::NoNetworkSlicesAvailable),
+                None,
+                Normal,
+                false,
+                false,
+                false,
+            ),
+            (
+                Some(MmCause::Non3gppAccessTo5gcnNotAllowed),
+                None,
+                Attempting,
+                true,
+                true,
+                true,
+            ),
+        ];
+        for (cause, t3346, substate, registration, plmns, abnormal) in cases {
+            for rereg in [
+                ReRegistrationRequired::NotRequired,
+                ReRegistrationRequired::Required,
+            ] {
+                let what = format!("{cause:?}, T3346 {t3346:?}, {rereg:?}");
+                let mut msg = DeregistrationRequestUeTerminated::new(IeDeRegistrationType::new(
+                    DeRegistrationAccessType::ThreeGppAccess,
+                    rereg,
+                    SwitchOff::NormalDeRegistration,
+                ));
+                msg.mm_cause = cause.map(Ie5gMmCause::new);
+                msg.t3346_value = t3346;
+                let result = DeregistrationProcedure::new()
+                    .receive_deregistration_request(&msg, RmState::Registered)
+                    .unwrap();
+                assert!(result.accept.is_some(), "{what}");
+                let got = (
+                    result.new_sub_state,
+                    result.delete_registration,
+                    result.clear_equivalent_plmn,
+                    result.abnormal,
+                );
+                if rereg == ReRegistrationRequired::Required {
+                    assert_eq!(got, (Some(Normal), false, false, false), "{what}");
+                    assert_eq!(result.new_update_status, None, "{what}");
+                    assert!(!result.invalidate_usim, "{what}");
+                } else {
+                    assert_eq!(
+                        got,
+                        (Some(substate), registration, plmns, abnormal),
+                        "{what}"
+                    );
+                    assert_eq!(result.invalidate_usim, substate == NoSupi, "{what}");
+                }
+            }
+        }
     }
 
     #[test]

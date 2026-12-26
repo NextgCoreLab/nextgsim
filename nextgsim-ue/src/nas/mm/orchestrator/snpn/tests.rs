@@ -367,11 +367,12 @@ fn a_deregistration_cause_counts_only_in_its_kind_of_network_1034() {
                 UpdateStatus::NotUpdated
             };
             assert_eq!(orch.state().update_status(), status, "{what}");
-            assert_eq!(
-                orch.state().mm_substate(),
-                MmSubState::DeregisteredPlmnSearch,
-                "{what}"
-            );
+            let substate = if fits {
+                MmSubState::DeregisteredPlmnSearch
+            } else {
+                MmSubState::DeregisteredAttemptingRegistration
+            };
+            assert_eq!(orch.state().mm_substate(), substate, "{what}");
             assert!(orch.stored_guti().is_none(), "{what}");
             assert_eq!(outs.contains(&MmOutput::PlmnSearchNeeded), fits, "{what}");
             let attempts = if fits { 0 } else { 2 };
