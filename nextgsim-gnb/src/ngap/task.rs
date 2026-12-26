@@ -1749,7 +1749,7 @@ impl NgapTask {
         // NCC 0 is the spec's own initial value, not a placeholder: TS 33.501
         // §6.8.2.1.1 gives the KgNB established at Initial Context Setup an NCC of 0. A
         // fresh {NH, NCC} pair arrives in a Handover Request or a Path Switch Request
-        // Acknowledge, which issue #39 wired.
+        // Acknowledge.
         let reestablishment_security = RrcMessage::AsSecurityForReestablishment {
             ue_id,
             k_rrc_int: srb_k_int,
@@ -7187,6 +7187,7 @@ impl NgapTask {
             c_rnti: handover_c_rnti(ue_id),
             phys_cell_id: phys_cell_id_from_nci(self.task_base.config.nci),
             next_hop_chaining_count: ncc,
+            next_hop: None,
             kgnb: sec.kgnb,
         }))
     }
@@ -7712,14 +7713,8 @@ impl NgapTask {
     /// Handles Path Switch Request Acknowledge from AMF.
     ///
     /// Switches the UL GTP-U tunnels to the (possibly new) UPF endpoints, re-resolves
-    /// each session's user-plane security policy (issue #32), and **adopts the fresh
-    /// `{NH, NCC}`** by deriving this node's `KgNB*` from it (TS 33.501 §6.9.2.3.1,
-    /// issue #39).
-    ///
-    /// That last clause used to be in this comment and not in the code — the body
-    /// performed no key adoption at all. It does now, through the same
-    /// `adopt_handover_security_context` the HANDOVER REQUEST path uses, so a path switch
-    /// and an N2 handover cannot chain differently.
+    /// each session's user-plane security policy (issue #32), and hands the fresh
+    /// `{NH, NCC}` to RRC, which stores it for the UE's next key (#897).
     async fn handle_path_switch_request_acknowledge(
         &mut self,
         _client_id: i32,
@@ -7774,17 +7769,25 @@ impl NgapTask {
         // old value would report an ID the AMF no longer answers to.
         self.sync_ue_context_to_app(ue_id).await;
 
-        // Adopt the fresh {NH, NCC} the AMF sent and re-key from it (TS 33.501
-        // §6.9.2.3.1, issue #39). The same function the HANDOVER REQUEST path uses, so a
-        // path switch and an N2 handover cannot chain differently -- and this is what the
-        // doc comment above used to claim while the body did nothing.
-        self.adopt_handover_security_context(
-            ue_id,
-            Some(HandoverSecurityContext {
-                next_hop_chaining_count: ack.next_hop_chaining_count,
-                next_hop_nh: ack.next_hop_nh,
-            }),
-        );
+        // The key in use stays: the pair is for the next one (TS 33.501 §6.9.2.3.2,
+        // #897). With the New Security Context Indicator it is a new initial KgNB, and
+        // the UE gets that at once, as after a UE CONTEXT MODIFICATION REQUEST (#994).
+        if !ack.new_security_context {
+            self.to_rrc.send(RrcMessage::StoreNextHop {
+                ue_id,
+                next_hop: crate::rrc::ue_context::NextHop {
+                    nh: ack.next_hop_nh,
+                    ncc: ack.next_hop_chaining_count,
+                },
+            });
+        } else if self.task_base.config.as_security_enabled {
+            self.last_key_change = self.last_key_change.wrapping_add(1);
+            self.to_rrc.send(RrcMessage::ChangeKgnb {
+                ue_id,
+                change: self.last_key_change,
+                kgnb: ack.next_hop_nh,
+            });
+        }
 
         // Update UL tunnels for switched sessions and notify the GTP task
         for session in &ack.switched_sessions {
@@ -13053,55 +13056,49 @@ pub(crate) mod tests {
         );
     }
 
-    /// #39, criterion 7: the Path Switch Request Acknowledge adopts the fresh `{NH, NCC}`
-    /// and re-keys from it — which the doc comment used to claim while the body did
-    /// nothing.
-    ///
-    /// A revert round removing the adoption stayed green against the issue #32 policy
-    /// test, because that one is about the user-plane policy and not about keys.
+    /// #897, TS 33.501 §6.9.2.3.2: the pair of the Path Switch Request Acknowledge goes
+    /// to RRC as the unused one, and the keys that the UE has stay. With the New Security
+    /// Context Indicator it is a new K_gNB, which RRC gives to the UE.
     #[tokio::test]
-    async fn the_path_switch_acknowledge_re_keys_from_the_fresh_next_hop() {
-        use nextgsim_crypto::kdf::derive_kgnb_star;
-        use nextgsim_ngap::procedures::path_switch::SwitchedSessionItem;
-
-        let (mut task, _rrc_rx, _gtp_rx, _sctp_rx) = task_with_sctp(1).await;
-        let ran_ue_ngap_id = task
-            .find_ue_context(1)
-            .map(|c| c.ran_ue_ngap_id as u32)
-            .expect("ran id");
-        let nh = [0x77u8; 32];
-
-        task.handle_path_switch_request_acknowledge(
-            1,
-            8,
-            PathSwitchRequestAcknowledgeData {
+    async fn a_path_switch_acknowledge_keeps_the_key_in_use_897() {
+        for new_security_context in [false, true] {
+            let (mut task, mut rrc_rx, _gtp_rx, _rls_rx) = task_with_live_receivers(25).await;
+            task.activate_as_security(25, [0x11; 32], &caps(0xC000, 0xC000))
+                .await;
+            while rrc_rx.try_recv().is_ok() {}
+            let ran_ue_ngap_id = task.find_ue_context(25).unwrap().ran_ue_ngap_id as u32;
+            let nh = [0x77; 32];
+            let ncc = if new_security_context { 0 } else { 4 };
+            let ack = PathSwitchRequestAcknowledgeData {
                 amf_ue_ngap_id: 4242,
                 ran_ue_ngap_id,
-                next_hop_chaining_count: 4,
+                next_hop_chaining_count: ncc,
                 next_hop_nh: nh,
+                new_security_context,
+                switched_sessions: Vec::new(),
                 ue_radio_capability_id: None,
-                switched_sessions: vec![SwitchedSessionItem {
-                    pdu_session_id: 1,
-                    ul_tunnel: None,
-                    security_indication: None,
-                }],
-            },
-        )
-        .await;
+            };
+            assert!(task.task_base.config.as_security_enabled);
+            task.handle_path_switch_request_acknowledge(1, 8, ack).await;
 
-        let expected = derive_kgnb_star(
-            &nh,
-            phys_cell_id_from_nci(test_config().nci),
-            test_config().dl_arfcn,
-        );
-        assert_eq!(
-            task.find_ue_context(1)
-                .and_then(|c| c.as_security.as_ref())
-                .map(|s| s.kgnb),
-            Some(expected),
-            "a path switch must adopt the AMF's fresh NH and derive KgNB* from it \
-             (TS 33.501 §6.9.2.3.1) -- the same derivation the HANDOVER REQUEST path uses"
-        );
+            let ctx = task.find_ue_context(25).unwrap();
+            assert_eq!(ctx.as_security.as_ref().unwrap().kgnb, [0x11; 32]);
+            let mut told = Vec::new();
+            while let Ok(TaskMessage::Message(msg)) = rrc_rx.try_recv() {
+                match msg {
+                    RrcMessage::StoreNextHop {
+                        ue_id: 25,
+                        next_hop,
+                    } => told.push((Some(next_hop.ncc), next_hop.nh)),
+                    RrcMessage::ChangeKgnb {
+                        ue_id: 25, kgnb, ..
+                    } => told.push((None, kgnb)),
+                    other => panic!("not expected: {other:?}"),
+                }
+            }
+            let expected = (!new_security_context).then_some(ncc);
+            assert_eq!(told, [(expected, nh)]);
+        }
     }
 
     /// A UE with no AMF UE NGAP ID cannot be handed over, and that is reported rather
@@ -14754,6 +14751,7 @@ pub(crate) mod tests {
                 ran_ue_ngap_id,
                 next_hop_chaining_count: 1,
                 next_hop_nh: [0x77; 32],
+                new_security_context: false,
                 switched_sessions: vec![SwitchedSessionItem {
                     pdu_session_id: 6,
                     ul_tunnel: None,
@@ -19818,6 +19816,7 @@ pub(crate) mod tests {
                 ran_ue_ngap_id: ran,
                 next_hop_chaining_count: 1,
                 next_hop_nh: [0x77; 32],
+                new_security_context: false,
                 switched_sessions: vec![SwitchedSessionItem {
                     pdu_session_id: 1,
                     ul_tunnel: None,

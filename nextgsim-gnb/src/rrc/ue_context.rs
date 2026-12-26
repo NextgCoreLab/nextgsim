@@ -92,13 +92,42 @@ pub struct ReestablishmentSecurity {
     /// `nextHopChainingCount` of the current AS security context (0-7).
     ///
     /// TS 33.501 §6.8.2.1.1: the initial `KgNB` established at Initial Context
-    /// Setup has NCC 0, and a fresh {NH, NCC} pair arrives later in a Path Switch
-    /// Request Acknowledge. That path is not wired (issue #39), so this stays 0
-    /// in a live run — which is the spec's own initial value, not a placeholder.
+    /// Setup has NCC 0. It changes with the key: see [`Self::next_hop`].
     pub next_hop_chaining_count: u8,
+    /// The {NH, NCC} pair of the last Path Switch Request Acknowledge while it is
+    /// unused. The next key of the UE is derived from it (TS 33.501 §6.9.2.3.2, #897).
+    pub next_hop: Option<NextHop>,
     /// `KgNB` the RRC keys derive from (#285 review): a re-establishment re-keys
     /// from it (TS 38.331 §5.3.7.5).
     pub kgnb: [u8; 32],
+}
+
+impl ReestablishmentSecurity {
+    /// The NCC to signal with the next key of the UE: of the unused {NH, NCC} pair, or
+    /// of the current key when there is none (TS 33.501 §6.9.2.3.2, §6.11).
+    #[must_use]
+    pub fn next_key_ncc(&self) -> u8 {
+        self.next_hop
+            .map_or(self.next_hop_chaining_count, |pair| pair.ncc)
+    }
+}
+
+/// A {NH, NCC} pair of the AMF (TS 33.501 §6.9.2.1.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NextHop {
+    /// The Next Hop key
+    pub nh: [u8; 32],
+    /// Its `nextHopChainingCount` (0-7)
+    pub ncc: u8,
+}
+
+impl std::fmt::Debug for NextHop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print key material.
+        f.debug_struct("NextHop")
+            .field("ncc", &self.ncc)
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for ReestablishmentSecurity {
@@ -109,6 +138,7 @@ impl std::fmt::Debug for ReestablishmentSecurity {
             .field("c_rnti", &self.c_rnti)
             .field("phys_cell_id", &self.phys_cell_id)
             .field("next_hop_chaining_count", &self.next_hop_chaining_count)
+            .field("next_hop", &self.next_hop)
             .finish_non_exhaustive()
     }
 }
@@ -334,6 +364,27 @@ impl RrcUeContext {
     /// and which SRB PDCP protection uses (issue #31).
     pub fn set_reestablishment_security(&mut self, security: ReestablishmentSecurity) {
         self.reestablishment_security = Some(security);
+    }
+
+    /// Stores a {NH, NCC} pair of the AMF for the next key of the UE, in the place of
+    /// an older one (TS 33.501 §6.9.2.3.2, #897). A change of key that runs was started
+    /// without it, so it is unused after that one too. Returns whether the UE has keys.
+    pub(crate) fn store_next_hop(&mut self, next_hop: NextHop) -> bool {
+        let Some(security) = self.reestablishment_security.as_mut() else {
+            return false;
+        };
+        security.next_hop = Some(next_hop);
+        if let Some(change) = self.pending_key_change.as_mut() {
+            change.security.next_hop = Some(next_hop);
+        }
+        if let Some(security) = self
+            .pending_reestablishment
+            .as_mut()
+            .and_then(|pending| pending.security.as_mut())
+        {
+            security.next_hop = Some(next_hop);
+        }
+        true
     }
 
     /// Marks AS security ACTIVE, on the UE's SecurityModeComplete

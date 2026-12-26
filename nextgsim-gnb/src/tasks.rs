@@ -797,6 +797,14 @@ pub enum RrcMessage {
         /// The K_gNB of the UE CONTEXT MODIFICATION REQUEST
         kgnb: [u8; 32],
     },
+    /// The {NH, NCC} pair of a Path Switch Request Acknowledge (TS 33.501 §6.9.2.3.2,
+    /// #897). RRC stores it for the next key of the UE; the key in use stays.
+    StoreNextHop {
+        /// UE ID
+        ue_id: i32,
+        /// The unused pair
+        next_hop: crate::rrc::ue_context::NextHop,
+    },
     /// The AS security material the RRC task needs to verify an
     /// `RRCReestablishmentRequest` (TS 38.331 §5.3.7.2), sent by NGAP alongside
     /// the SecurityModeCommand at Initial Context Setup.

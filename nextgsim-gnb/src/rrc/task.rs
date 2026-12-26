@@ -113,8 +113,8 @@ use super::system_info::{
 };
 use super::transaction::{RrcProcedure, TidVerification, C5_TYPED_DCCH_DISPATCH};
 use super::ue_context::{
-    NewKgnb, PendingKeyChange, PendingReestablishment, ReestablishmentSecurity, RrcUeContext,
-    RrcUeContextManager, SuspendedIdentity,
+    NewKgnb, NextHop, PendingKeyChange, PendingReestablishment, ReestablishmentSecurity,
+    RrcUeContext, RrcUeContextManager, SuspendedIdentity,
 };
 use super::warning::{WarningBroadcasts, WarningCell};
 use nextgsim_ngap::procedures::warning::{
@@ -193,20 +193,23 @@ fn redcap_mismatch(ue_id: i32, indicated: bool, declared: bool) -> Option<String
     ))
 }
 
-/// `sec` re-keyed horizontally for the cell `pci`: KgNB* = KDF(KgNB, PCI,
-/// ARFCN-DL) (TS 33.501 Annex A.11) and new K_RRCint / K_RRCenc from it with
-/// the same algorithms (§6.11: "derive new RRC keys ... based on the K_(gNB)
-/// and the AS algorithms used in source cell"). This gNB holds no unused
-/// {NH, NCC}, so it signals the current NCC and the derivation is horizontal.
+/// `sec` re-keyed for the cell `pci`: KgNB* = KDF(key, PCI, ARFCN-DL) (TS 33.501
+/// Annex A.11) and new K_RRCint / K_RRCenc from it with the same algorithms (§6.11:
+/// "derive new RRC keys ... based on the K_(gNB) and the AS algorithms used in source
+/// cell"). With an unused {NH, NCC} pair the key is its NH, which is used up then
+/// (vertical); without one it is the KgNB, and the NCC stays (horizontal).
 fn rekeyed_security(
     sec: &ReestablishmentSecurity,
     pci: u16,
     arfcn: u32,
 ) -> ReestablishmentSecurity {
     use nextgsim_crypto::kdf::{derive_kgnb_star, derive_rrc_up_key, AlgorithmTypeDistinguisher};
-    let kgnb_star = derive_kgnb_star(&sec.kgnb, pci, arfcn);
+    let key = sec.next_hop.map_or(sec.kgnb, |pair| pair.nh);
+    let kgnb_star = derive_kgnb_star(&key, pci, arfcn);
     ReestablishmentSecurity {
         kgnb: kgnb_star,
+        next_hop_chaining_count: sec.next_key_ncc(),
+        next_hop: None,
         k_rrc_int: derive_rrc_up_key(
             &kgnb_star,
             AlgorithmTypeDistinguisher::RrcInt,
@@ -3283,8 +3286,7 @@ impl RrcTask {
         }
     }
 
-    /// Re-keys SRB1 horizontally to KgNB* = KDF(KgNB, `pci`, ARFCN-DL)
-    /// (TS 33.501 Annex A.11) and tells the NGAP task, which re-keys the AS
+    /// Re-keys SRB1 to KgNB* ([`rekeyed_security`]) and tells the NGAP task, which re-keys the AS
     /// context and the DRBs (#325).
     async fn rekey_srb1(&mut self, ue_id: i32, pci: u16, why: &str) {
         let arfcn = self.task_base.config.dl_arfcn;
@@ -3298,7 +3300,7 @@ impl RrcTask {
         let kgnb_star = sec.kgnb;
         info!(
             "UE[{ue_id}]: {why} re-keyed SRB1 from KgNB* (PCI {pci}, ARFCN-DL {arfcn}, NCC \
-             {}, horizontal)",
+             {})",
             sec.next_hop_chaining_count
         );
         let _ = self
@@ -3339,6 +3341,29 @@ impl RrcTask {
                 "Dropping re-establishment security for UE[{}]: no RRC context",
                 ue_id
             ),
+        }
+    }
+
+    /// Stores the {NH, NCC} pair of a Path Switch Request Acknowledge for the next key
+    /// of the UE (TS 33.501 §6.9.2.3.2, #897).
+    ///
+    /// Not for a UE that was suspended before it came: the UE has the NCC for its resume
+    /// already. The AMF counts on, so its next pair serves as well.
+    ///
+    /// Public because it is a real message-handler entry point the in-process
+    /// cross-end test drives (`tests/src/rrc_handshake.rs`).
+    pub fn store_next_hop(&mut self, ue_id: i32, next_hop: NextHop) {
+        let stored = self
+            .ue_manager
+            .try_find_ue_mut(ue_id)
+            .is_some_and(|ctx| ctx.store_next_hop(next_hop));
+        if stored {
+            info!(
+                "UE[{ue_id}]: the NH of NCC {} is stored for its next key",
+                next_hop.ncc
+            );
+        } else {
+            info!("UE[{ue_id}] has no connection with keys: its new NH is not stored");
         }
     }
 
@@ -4880,6 +4905,8 @@ impl RrcTask {
                 if let Some(new) = new_kgnb {
                     from.kgnb = new.kgnb;
                     from.next_hop_chaining_count = 0;
+                    // An unused pair is of the chain of the key before
+                    from.next_hop = None;
                 }
                 pending = Some(PendingKeyChange {
                     security: rekeyed_security(&from, pci, arfcn),
@@ -4889,7 +4916,7 @@ impl RrcTask {
             }
         }
         command.key_set_change = new_kgnb.is_some();
-        // A horizontal re-key signals the UE's current NCC (#325)
+        // The NCC of the key it is derived from (#325)
         command.next_hop_chaining_count = pending
             .as_ref()
             .map_or(0, |p| p.security.next_hop_chaining_count);
@@ -5116,6 +5143,9 @@ impl Task for RrcTask {
                             | RrcMessage::ChangeKgnb { .. }) => {
                                 self.handle_ue_signalling(msg).await;
                             }
+                            RrcMessage::StoreNextHop { ue_id, next_hop } => {
+                                self.store_next_hop(ue_id, next_hop);
+                            }
                             RrcMessage::DownlinkDataWaiting { ue_id } => self.page_in_ran(ue_id),
                             RrcMessage::SecurityModeCommand { ue_id, pdu } => {
                                 self.handle_security_mode_command(ue_id, pdu).await;
@@ -5135,6 +5165,7 @@ impl Task for RrcTask {
                                         c_rnti,
                                         phys_cell_id,
                                         next_hop_chaining_count,
+                                        next_hop: None,
                                         kgnb,
                                     },
                                 )
@@ -6578,6 +6609,7 @@ mod tests {
                 c_rnti: SIMULATED_C_RNTI,
                 phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                 next_hop_chaining_count: ncc,
+                next_hop: None,
                 kgnb: [0x11; 32],
             },
         );
@@ -6784,6 +6816,7 @@ mod tests {
             c_rnti: SIMULATED_C_RNTI,
             phys_cell_id: pci,
             next_hop_chaining_count: 0,
+            next_hop: None,
             kgnb: [0x11; 32],
         });
         ctx.on_as_security_activated();
@@ -7687,6 +7720,7 @@ mod tests {
                 c_rnti: SIMULATED_C_RNTI,
                 phys_cell_id: 1,
                 next_hop_chaining_count: 0,
+                next_hop: None,
                 kgnb: [0x11; 32],
             },
         );
@@ -7748,6 +7782,7 @@ mod tests {
                 c_rnti: SIMULATED_C_RNTI,
                 phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                 next_hop_chaining_count: 0,
+                next_hop: None,
                 kgnb: [0x11; 32],
             },
         );
@@ -7808,6 +7843,20 @@ mod tests {
     /// learns that the UE is in RRC_INACTIVE and when it has left it (#899).
     #[test]
     fn a_resume_runs_on_the_keys_of_a_new_kgnb_922() {
+        resume_with_new_keys(None);
+    }
+
+    /// #897, TS 33.501 §6.8.2.1.3: with an unused {NH, NCC} pair the suspend signals its
+    /// NCC, and the resume runs on a key from its NH.
+    #[test]
+    fn a_resume_uses_the_pair_of_a_path_switch_897() {
+        resume_with_new_keys(Some(NextHop {
+            nh: [0x77; 32],
+            ncc: 2,
+        }));
+    }
+
+    fn resume_with_new_keys(pair: Option<NextHop>) {
         use nextgsim_crypto::kdf::derive_kgnb_star;
         use nextgsim_rrc::procedures::dcch_dispatch::{dispatch_dl_dcch, DlDcchMessage};
         use nextgsim_rrc::procedures::rrc_resume::{
@@ -7830,6 +7879,9 @@ mod tests {
                 .reestablishment_security
                 .clone()
                 .unwrap();
+            if let Some(pair) = pair {
+                task.store_next_hop(7, pair);
+            }
             let before = ue_side_security().protect(0, 0, 0, &[0x3A, 0x00]);
             while try_take_downlink_rrc(&mut rls_rx, 7).is_some() {}
             task.handle_suspend_ue(7, SuspendParams::default()).await;
@@ -7841,7 +7893,8 @@ mod tests {
                 panic!("an RRCRelease");
             };
             let config = decode_suspend_config(&release.suspend_config.unwrap()).unwrap();
-            assert_eq!(config.next_hop_chaining_count, 0);
+            let ncc = pair.map_or(0, |pair| pair.ncc);
+            assert_eq!(config.next_hop_chaining_count, ncc);
 
             let cell = task.cell_identity();
             let request = encode_rrc_resume_request1(&RrcResumeRequest1Params {
@@ -7862,7 +7915,7 @@ mod tests {
                 .await;
 
             let kgnb = derive_kgnb_star(
-                &old.kgnb,
+                &pair.map_or(old.kgnb, |pair| pair.nh),
                 phys_cell_id_from_nci(cell),
                 task.task_base.config.dl_arfcn,
             );
@@ -7954,6 +8007,7 @@ mod tests {
                     c_rnti: SIMULATED_C_RNTI,
                     phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                     next_hop_chaining_count: 0,
+                    next_hop: None,
                     kgnb: [0x11; 32],
                 },
             );
@@ -8153,6 +8207,7 @@ mod tests {
                         c_rnti: SIMULATED_C_RNTI,
                         phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                         next_hop_chaining_count: 0,
+                        next_hop: None,
                         kgnb: [0x11; 32],
                     },
                 );
@@ -8207,6 +8262,7 @@ mod tests {
                     c_rnti: SIMULATED_C_RNTI,
                     phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                     next_hop_chaining_count: 0,
+                    next_hop: None,
                     kgnb: [0x11; 32],
                 },
             );
@@ -8449,6 +8505,7 @@ mod tests {
                 c_rnti: SIMULATED_C_RNTI,
                 phys_cell_id: phys_cell_id_from_nci(task.task_base.config.nci),
                 next_hop_chaining_count: 0,
+                next_hop: None,
                 kgnb: [0x11; 32],
             },
         );
@@ -10115,6 +10172,7 @@ mod tests {
             c_rnti: 0x03E8,
             phys_cell_id: 1,
             next_hop_chaining_count: 1,
+            next_hop: None,
             kgnb: [0x53; 32],
         }
     }
@@ -10481,6 +10539,128 @@ mod tests {
         }));
         assert!(downlink_994(&mut rls_rx).is_some(), "the command");
         (task, ngap_rx, rls_rx, sec)
+    }
+
+    /// #897, TS 33.501 §6.9.2.3.2: the pair of a path switch leaves the key in use as it
+    /// is. The next handover is keyed from its NH and signals its NCC, the one after that
+    /// from the KgNB again. A handover that the UE does not complete leaves it unused.
+    #[test]
+    fn the_pair_of_a_path_switch_keys_the_next_handover_897() {
+        use nextgsim_crypto::kdf::derive_kgnb_star;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::decode_handover_command;
+        const SCELL_PCI: u16 = 21;
+        let config = GnbConfig {
+            as_security_enabled: true,
+            scell_phys_cell_id: Some(SCELL_PCI),
+            ..test_config()
+        };
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config.clone(), 32);
+        let mut task = RrcTask::new(task_base);
+        let pair = NextHop {
+            nh: [0x77; 32],
+            ncc: 4,
+        };
+        task.store_next_hop(5, pair);
+        assert!(task.ue_manager.try_find_ue(5).is_none(), "an unknown UE");
+
+        let sec = arrival_security();
+        let ctx = task.ue_manager.find_or_create_ue(5);
+        ctx.on_setup_complete();
+        ctx.set_reestablishment_security(sec.clone());
+        ctx.on_as_security_activated();
+        let older = NextHop {
+            nh: [0x66; 32],
+            ncc: 3,
+        };
+        task.store_next_hop(5, older);
+        task.store_next_hop(5, pair);
+        let keys = |task: &RrcTask| {
+            let ctx = task.ue_manager.try_find_ue(5).unwrap();
+            let sec = ctx.reestablishment_security.as_ref().unwrap();
+            (sec.kgnb, sec.next_hop_chaining_count, sec.next_hop)
+        };
+        let in_use = (sec.kgnb, sec.next_hop_chaining_count, Some(pair));
+        assert_eq!(keys(&task), in_use);
+        assert!(!format!("{pair:?}").contains("119"), "no key");
+
+        let mut handover = |task: &mut RrcTask, on: &ReestablishmentSecurity, count| {
+            run_async(task.execute_handover(5, i32::from(SCELL_PCI), HandoverTrigger::default()));
+            let data = downlink_994(&mut rls_rx).expect("a command");
+            let plain = arrival_srb(on)
+                .unprotect(
+                    count,
+                    SRB1_PDCP_BEARER,
+                    PDCP_DIRECTION_DOWNLINK,
+                    data.data(),
+                )
+                .expect("protected with the key in use");
+            let command = decode_handover_command(&plain).expect("a handover command");
+            let update = command.master_key_update.expect("a masterKeyUpdate");
+            assert!(!update.key_set_change_indicator);
+            (command.rrc_transaction_id, update.next_hop_chaining_count)
+        };
+        let (_, ncc) = handover(&mut task, &sec, 1);
+        assert_eq!(ncc, pair.ncc);
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(task.handover_manager.check_timeouts(later), [5]);
+        run_async(task.expire_key_changes());
+        assert_eq!(keys(&task), in_use, "the UE has not completed");
+
+        let (tid, ncc) = handover(&mut task, &sec, 2);
+        assert_eq!(ncc, pair.ncc);
+        let from_nh = derive_kgnb_star(&pair.nh, SCELL_PCI, config.dl_arfcn);
+        let with_pair = task.ue_manager.try_find_ue(5).unwrap();
+        let with_pair = with_pair.reestablishment_security.clone().unwrap();
+        let new = rekeyed_security(&with_pair, SCELL_PCI, config.dl_arfcn);
+        run_async(uplink_994(&mut task, &new, 0, &complete_994(tid)));
+        assert_eq!(keys(&task), (from_nh, pair.ncc, None));
+
+        let (_, ncc) = handover(&mut task, &new, 0);
+        assert_eq!(ncc, pair.ncc, "the same chain");
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        assert_eq!(
+            ctx.pending_key_change.as_ref().unwrap().security.kgnb,
+            derive_kgnb_star(&from_nh, SCELL_PCI, config.dl_arfcn)
+        );
+    }
+
+    /// #897: a pair that comes while a change of key runs is for the one after it, and
+    /// one of before a new K_gNB of the AMF is of another chain and not used with it.
+    #[test]
+    fn a_pair_during_a_change_of_key_is_for_the_next_one_897() {
+        let (mut task, _ngap_rx, _rls_rx, _sec) = changing_key_994();
+        let pair = NextHop {
+            nh: [0x77; 32],
+            ncc: 1,
+        };
+        task.store_next_hop(5, pair);
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        let change = ctx.pending_key_change.clone().unwrap();
+        assert_eq!(change.security.next_hop, Some(pair));
+        let complete = complete_994(change.transaction_id);
+        run_async(uplink_994(&mut task, &change.security, 0, &complete));
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        let now = ctx.reestablishment_security.as_ref().unwrap();
+        assert_eq!((now.kgnb, now.next_hop), (change.security.kgnb, Some(pair)));
+
+        run_async(task.handle_ue_signalling(RrcMessage::ChangeKgnb {
+            ue_id: 5,
+            change: 2,
+            kgnb: [0x79; 32],
+        }));
+        let ctx = task.ue_manager.try_find_ue(5).unwrap();
+        let change = ctx.pending_key_change.as_ref().unwrap();
+        let sec = &change.security;
+        assert_eq!((sec.next_hop_chaining_count, sec.next_hop), (0, None));
+        assert_eq!(
+            sec.kgnb,
+            nextgsim_crypto::kdf::derive_kgnb_star(
+                &[0x79; 32],
+                sec.phys_cell_id,
+                task.task_base.config.dl_arfcn
+            )
+        );
     }
 
     /// #994, TS 38.331 §5.3.5.8.3: a UE that does not complete goes back to the key of
