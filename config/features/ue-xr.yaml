@@ -1,10 +1,7 @@
-# Rel-17/18 feature test — XR (Extended Reality) 5QI, Rel-18 (TS 23.501 5.7.4 / TS 22.261).
-# Baseline 999-70 UE + a second PDU session requesting XR 5QI 82. The XR session
-# omits `apn` so the UE auto-selects the XR DNN (logs "XR PDU session requested").
-# Exercises:
-#   UE  : "XR PDU session requested (5QI=82) — selecting XR DNN"
-#   SMF : "XR QoS flow bound: 5QI=82" + "PFCP: installing XR QER"
-#   UPF : "Installed XR QER"
+# PDU session on an XR DNN (Extended Reality). Baseline 999-70 UE + a second PDU
+# session on the DNN "xr". The UE asks for no 5QI: the network decides the one of the
+# default QoS flow (TS 23.501 §5.7.2.7). The standardized ones for XR are 87 to 90
+# (Table 5.7.4-1).
 supi:
   supi_type: Imsi
   value: "999700000000001"
@@ -44,13 +41,13 @@ sessions:
       sd: null
     apn: "internet"
     is_emergency: false
-  # --- Feature under test: XR delay-critical GBR session (5QI 82) ---
+  # --- Feature under test: session on an XR DNN ---
   - type: Ipv4
     s_nssai:
       sst: 1
       sd: null
+    apn: "xr"
     is_emergency: false
-    requested_5qi: 82
 
 configured_nssai:
   slices:

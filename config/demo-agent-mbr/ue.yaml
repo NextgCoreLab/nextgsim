@@ -120,18 +120,15 @@ sessions:
       sd: null
     apn: "internet"
     is_emergency: false
-  # Optional XR (Extended Reality) PDU session, Rel-18 (TS 23.501 5.7.4).
-  # Set requested_5qi to an XR delay-critical GBR 5QI (82-85) to request an
-  # XR session. With no explicit apn the UE selects an XR DNN (xr / xr-split /
-  # xr-haptic) so the SMF maps the session to the XR 5QI and installs the XR
-  # QoS flow (dedicated GBR QER, EF/AF41 DSCP) end to end.
+  # Optional PDU session for XR (Extended Reality). The UE names the DNN; the
+  # network decides the 5QI of its default QoS flow (87 to 90 for XR, TS 23.501
+  # Table 5.7.4-1).
   # - type: Ipv4
   #   s_nssai:
   #     sst: 1
   #     sd: null
   #   apn: "xr"
   #   is_emergency: false
-  #   requested_5qi: 82
 
 # MINT (Multi-IMSI / multi-USIM) configuration, Rel-18 (TS 23.761).
 # Models a UE holding more than one subscription (SUPI). After the primary

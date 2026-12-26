@@ -776,7 +776,6 @@ mod tests {
             dnn: Some("internet".to_string()),
             s_nssai: Some(vec![0x01]),
             emergency: false,
-            requested_5qi: None,
             subscription_index: 0,
         }
     }

@@ -218,7 +218,7 @@ If PDU session establishment fails:
 ## Rel-17/18 Feature Testing
 
 Beyond the baseline registration/PDU/ping flow, the integrated Rel-17/18 features
-(RedCap, XR 5QI, SNPN, MINT, UAV) are exercised end-to-end by an automated harness
+(RedCap, XR DNN, SNPN, MINT, UAV) are exercised end-to-end by an automated harness
 that lives in nextgcore and drives nextgsim with per-feature UE/gNB configs from
 `config/features/`:
 
@@ -230,7 +230,7 @@ that lives in nextgcore and drives nextgsim with per-feature UE/gNB configs from
 
 Each scenario swaps the UE (and, for SNPN, the gNB + AMF) config via the
 `docker-compose.features.yml` overlay and asserts the per-NF log signatures. The
-matching UE-side config knobs (`redcap`, `requested_5qi`, `snpn_config`,
+matching UE-side config knobs (`redcap`, `sessions`, `snpn_config`,
 `mint_config`, `uav_config`) are documented in
 [configuration.md](configuration.md#rel-1718-feature-configuration-ue); the
 nextgcore env knobs (`AMF_SNPN_ALLOWED_NIDS`, `AMF_UAV_GEOFENCE`,

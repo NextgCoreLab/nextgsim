@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use nextgsim_common::config::{OpType, UeConfig};
 use nextgsim_crypto::kdf::{
@@ -33,8 +33,8 @@ use nextgsim_crypto::kdf::{
 use nextgsim_crypto::milenage::{compute_opc, Milenage};
 use nextgsim_nas::enums::{MmMessageType, SecurityHeaderType};
 use nextgsim_nas::ies::ie1::{
-    FollowOnRequest, Ie5gsRegistrationType, IeServiceType, PayloadContainerType, RegistrationType,
-    ServiceType,
+    FollowOnRequest, IdentityType, Ie5gsRegistrationType, IeServiceType, PayloadContainerType,
+    RegistrationType, ServiceType,
 };
 use nextgsim_nas::messages::mm::ue_policy::{
     self as ue_policy, ManageUePolicyCommand, ManageUePolicyCommandReject, ManageUePolicyComplete,
@@ -46,10 +46,10 @@ use nextgsim_nas::messages::mm::ue_policy::{
 use nextgsim_nas::messages::mm::{
     AuthenticationFailure, AuthenticationRequest, AuthenticationResponse, AuthenticationResult,
     DeregistrationRequestUeOriginating, DeregistrationRequestUeTerminated, DlNasTransport,
-    FiveGMmStatus, IdentityRequest, Ie5gsMobileIdentity, MmCause, MobileIdentityType,
-    RegistrationAccept, RegistrationComplete, RegistrationReject, RegistrationRequest,
-    SecurityModeCommand, SecurityModeComplete, SecurityModeReject, ServiceAccept, ServiceReject,
-    ServiceRequest,
+    FiveGMmStatus, IdentityRequest, IdentityResponse, Ie5gsMobileIdentity, MmCause,
+    MobileIdentityType, RegistrationAccept, RegistrationComplete, RegistrationReject,
+    RegistrationRequest, SecurityModeCommand, SecurityModeComplete, SecurityModeReject,
+    ServiceAccept, ServiceReject, ServiceRequest,
 };
 use nextgsim_nas::security::{
     compute_nas_mac, nas_cipher, verify_nas_mac, CipheringAlgorithm, IntegrityAlgorithm, NasCount,
@@ -67,6 +67,7 @@ use super::config_update::ConfigUpdateResult;
 use super::deregistration::{DeregistrationCause, DeregistrationProcedure};
 use super::persistence::{SecurityContextSnapshot, UeStateSnapshot};
 use super::state::{CmState, MmStateMachine, MmSubState, UpdateStatus};
+use super::suci::SuciConfig;
 use super::uuaa::{UuaaProcedure, UuaaReaction, UuaaState};
 use crate::nas::lcs::{LcsEndpoint, ServingCell, Situation};
 use crate::nas::lpp::{LppEndpoint, LppUplink, ServingCellMeasurements};
@@ -393,14 +394,16 @@ fn parse_nssai_entries(value: &[u8]) -> Vec<NssaiEntry> {
 pub struct MmUeIdentity {
     /// SUPI value (IMSI digits, no prefix) as signalled to the network
     pub supi: String,
-    /// Pre-built SUCI bytes for the 5GS mobile identity IE
-    pub suci: Vec<u8>,
+    /// What a SUCI is built from
+    pub suci: SuciConfig,
     /// Subscriber key K
     pub k: [u8; 16],
     /// Operator key OPc (already converted from OP if needed)
     pub opc: [u8; 16],
     /// IMEISV digits (16) for the Security Mode Complete
     pub imei_sv: String,
+    /// The TAC and SNR of the IMEI, 14 digits (TS 23.003 §6.2.1)
+    pub imei: String,
     /// Advertised 5G-EA capability octet (bit 7 = EA0 ... bit 0 = EA7)
     pub ea_cap: u8,
     /// Advertised 5G-IA capability octet (bit 7 = IA0 ... bit 0 = IA7)
@@ -433,9 +436,8 @@ pub struct MmUeIdentity {
 }
 
 impl MmUeIdentity {
-    /// Build the MM identity from the UE configuration and a pre-computed
-    /// SUCI (the SUCI scheme output is built by the caller).
-    pub fn from_config(config: &UeConfig, suci: Vec<u8>) -> Self {
+    /// Build the MM identity from the UE configuration.
+    pub fn from_config(config: &UeConfig) -> Self {
         let opc = match config.op_type {
             OpType::Opc => config.op,
             OpType::Op => compute_opc(&config.key, &config.op),
@@ -481,13 +483,17 @@ impl MmUeIdentity {
             .imei_sv
             .clone()
             .unwrap_or_else(|| DEFAULT_IMEISV.to_string());
+        // Without an IMEI, the TAC and SNR of the IMEISV (TS 23.003 §6.2.2)
+        let imei = config.imei.as_ref().unwrap_or(&imei_sv);
+        let imei = imei.chars().take(14).collect();
 
         Self {
             supi,
-            suci,
+            suci: SuciConfig::from(config),
             k: config.key,
             opc,
             imei_sv,
+            imei,
             ea_cap,
             ia_cap,
             requested_nssai,
@@ -569,15 +575,20 @@ pub(crate) fn encode_plmn_bcd(mcc: u16, mnc: u16, long_mnc: bool) -> [u8; 3] {
 
 /// Build an IMEISV 5GS mobile identity (TS 24.501 Section 9.11.3.4).
 fn build_imeisv_identity(imei_sv: &str) -> Ie5gsMobileIdentity {
-    let digits: Vec<u8> = imei_sv
+    build_pei_identity(MobileIdentityType::ImeiSv, imei_sv)
+}
+
+/// Build an IMEI or IMEISV 5GS mobile identity (TS 24.501 §9.11.3.4).
+fn build_pei_identity(identity_type: MobileIdentityType, digits: &str) -> Ie5gsMobileIdentity {
+    let digits: Vec<u8> = digits
         .chars()
         .filter_map(|c| c.to_digit(10).map(|d| d as u8))
         .collect();
     let mut data = Vec::with_capacity(9);
     let first_digit = digits.first().copied().unwrap_or(0);
-    // Even number of digits (16 for IMEISV): odd indicator = 0
+    // 16 digits for the IMEISV, 15 for the IMEI
     let odd = u8::from(digits.len() % 2 == 1);
-    data.push((first_digit << 4) | (odd << 3) | (MobileIdentityType::ImeiSv as u8));
+    data.push((first_digit << 4) | (odd << 3) | (identity_type as u8));
     let mut i = 1;
     while i < digits.len() {
         let low = digits[i];
@@ -585,7 +596,16 @@ fn build_imeisv_identity(imei_sv: &str) -> Ie5gsMobileIdentity {
         data.push((high << 4) | low);
         i += 2;
     }
-    Ie5gsMobileIdentity::new(MobileIdentityType::ImeiSv, data)
+    Ie5gsMobileIdentity::new(identity_type, data)
+}
+
+/// The 5G-S-TMSI in a 5G-GUTI, as a 5GS mobile identity (TS 24.501 §9.11.3.4): the AMF
+/// Set ID, the AMF Pointer and the 5G-TMSI.
+fn s_tmsi_identity(guti: &Ie5gsMobileIdentity) -> Option<Ie5gsMobileIdentity> {
+    let s_tmsi = guti.data.get(5..11)?;
+    let mut data = vec![0xF0 | MobileIdentityType::Tmsi as u8];
+    data.extend_from_slice(s_tmsi);
+    Some(Ie5gsMobileIdentity::new(MobileIdentityType::Tmsi, data))
 }
 
 /// Check whether the algorithm with the given identifier (0-7) is contained
@@ -1638,6 +1658,60 @@ impl MmOrchestrator {
     pub fn store_suci_and_arm_t3519(&mut self, suci: Vec<u8>) {
         self.stored_suci = Some(suci);
         self.timers.start(TIMER_T3519, true);
+    }
+
+    /// The SUCI to send now: the stored one while T3519 runs, else a fresh one, which
+    /// is stored, with T3519 started (TS 24.501 §5.4.3.3 b), §5.5.1.2.2, §5.5.2.2.1).
+    ///
+    /// If none can be built, "No identity": a SUCI sent before would let a listener link
+    /// the messages, and the null scheme would show the SUPI.
+    fn suci_to_send(&mut self) -> Ie5gsMobileIdentity {
+        if let Some(suci) = self.stored_suci_while_t3519_running() {
+            return Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci);
+        }
+        match self.identity.suci.build() {
+            Ok(suci) => {
+                self.store_suci_and_arm_t3519(suci.clone());
+                Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci)
+            }
+            Err(e) => {
+                error!("No SUCI can be built: {e}");
+                Ie5gsMobileIdentity::no_identity()
+            }
+        }
+    }
+
+    /// The IDENTITY RESPONSE to a request for `requested`, protected if a NAS security
+    /// context is in use (TS 24.501 §5.4.3.3). An identity that the UE does not have is
+    /// answered with "No identity" (§5.4.3.5 b)).
+    pub fn identity_response(&mut self, requested: IdentityType) -> Vec<u8> {
+        let identity = match requested {
+            IdentityType::Suci if self.usim_invalid => Ie5gsMobileIdentity::no_identity(),
+            IdentityType::Suci => self.suci_to_send(),
+            IdentityType::Guti => self
+                .stored_guti
+                .clone()
+                .unwrap_or_else(Ie5gsMobileIdentity::no_identity),
+            IdentityType::Tmsi => self
+                .stored_guti
+                .as_ref()
+                .and_then(s_tmsi_identity)
+                .unwrap_or_else(Ie5gsMobileIdentity::no_identity),
+            // The last digit is the spare digit, 0 when sent (TS 23.003 §6.2.1)
+            IdentityType::Imei => build_pei_identity(
+                MobileIdentityType::Imei,
+                &format!("{}0", self.identity.imei),
+            ),
+            IdentityType::ImeiSv => build_imeisv_identity(&self.identity.imei_sv),
+            IdentityType::MacAddress | IdentityType::Eui64 => Ie5gsMobileIdentity::no_identity(),
+        };
+        info!(
+            "Identity Response: {requested:?} requested, {:?} sent",
+            identity.identity_type
+        );
+        let mut pdu = Vec::new();
+        IdentityResponse::new(identity).encode(&mut pdu);
+        self.protect_if_active(pdu)
     }
 
     // ========================================================================
@@ -2975,10 +3049,8 @@ impl MmOrchestrator {
         // is not running, the UE shall start timer T3519 and store the value of
         // the SUCI ... The UE shall include the stored SUCI ... while timer
         // T3519 is running": a REGISTRATION REQUEST sent while T3519 runs
-        // carries the stored SUCI and leaves T3519 alone. Before, every one
-        // stored `identity.suci` over it and restarted T3519 (the sibling of
-        // #687). With neither, the PEI (f)): here the IMEISV, a PEI form (TS
-        // 23.003 §6.4).
+        // carries the stored SUCI and leaves T3519 alone. With neither, the PEI
+        // (f)): here the IMEISV, a PEI form (TS 23.003 §6.4).
         let mobile_identity = if no_usim {
             build_imeisv_identity(&self.identity.imei_sv)
         } else if let Some(guti) = self
@@ -2987,12 +3059,8 @@ impl MmOrchestrator {
             .filter(|g| self.guti_is_usable(Some(&g.data), self.guti_nid.as_deref()))
         {
             guti.clone()
-        } else if let Some(suci) = self.stored_suci_while_t3519_running() {
-            Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci)
         } else {
-            let suci = self.identity.suci.clone();
-            self.store_suci_and_arm_t3519(suci.clone());
-            Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci)
+            self.suci_to_send()
         };
 
         // TS 24.501 §5.5.1.3.2: a registration update sent with uplink user data
@@ -6683,20 +6751,14 @@ impl MmOrchestrator {
     /// and with neither a 5G-GUTI nor a valid SUCI, the PEI (here the
     /// IMEISV, TS 23.003 §6.4): a USIM removal with T3519 not running, or a
     /// UE without a valid USIM, such as one registered for emergency services
-    /// with the PEI (NOTE 2). Before, every cause sent `identity.suci`, stored
-    /// it and restarted T3519, whether or not T3519 ran (and the comment
-    /// cited §5.5.2.2.2).
+    /// with the PEI (NOTE 2).
     fn deregistration_identity(&mut self, cause: DeregistrationCause) -> Ie5gsMobileIdentity {
         if let Some(ref guti) = self.stored_guti {
             return guti.clone();
         }
-        if let Some(suci) = self.stored_suci_while_t3519_running() {
-            return Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci);
-        }
-        if cause != DeregistrationCause::UsimRemoval && !self.usim_invalid {
-            let suci = self.identity.suci.clone();
-            self.store_suci_and_arm_t3519(suci.clone());
-            return Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci);
+        let no_fresh_suci = cause == DeregistrationCause::UsimRemoval || self.usim_invalid;
+        if !no_fresh_suci || self.stored_suci_while_t3519_running().is_some() {
+            return self.suci_to_send();
         }
         build_imeisv_identity(&self.identity.imei_sv)
     }
@@ -8051,7 +8113,8 @@ impl MmOrchestrator {
             // IDENTITY REQUEST is acceptable in the clear only when it requests
             // the SUCI (5GS identity type 0b001); any other requested identity
             // would leak a persistent identifier and must be protected.
-            MmMessageType::IdentityRequest => plain.get(3).is_some_and(|b| b & 0x0F == 0x01),
+            MmMessageType::IdentityRequest => IdentityRequest::decode(&mut &plain[..])
+                .is_ok_and(|req| req.identity_type.value == IdentityType::Suci),
             // A UE-originating DEREGISTRATION ACCEPT (non switch-off) is allowed.
             MmMessageType::DeregistrationAcceptUeOriginating => true,
             // REGISTRATION REJECT is processable in the clear only if its 5GMM
@@ -8680,12 +8743,18 @@ mod tests {
     fn test_identity() -> MmUeIdentity {
         MmUeIdentity {
             supi: "999700000000001".to_string(),
-            suci: vec![
-                0x01, 0x09, 0xF9, 0x07, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
-            ],
+            suci: SuciConfig::from(&UeConfig {
+                hplmn: nextgsim_common::Plmn {
+                    mcc: 999,
+                    mnc: 70,
+                    long_mnc: false,
+                },
+                ..UeConfig::default()
+            }),
             k: TEST_K,
             opc: compute_opc(&TEST_K, &TEST_OP),
             imei_sv: DEFAULT_IMEISV.to_string(),
+            imei: "35693803564380".to_string(),
             ea_cap: 0xF0, // EA0-EA3
             ia_cap: 0x70, // IA1-IA3 (no IA0)
             requested_nssai: Some(vec![0x01, 0x01]),
@@ -8992,7 +9061,7 @@ mod tests {
         orch.equivalent_plmns = vec![[0x99, 0xF9, 0x08]];
         orch.forbidden_tais_roaming.push(TAI_NOT_IN_LIST);
         orch.forbidden_tais_service.push(TAI_NOT_IN_LIST);
-        orch.store_suci_and_arm_t3519(orch.identity.suci.clone());
+        orch.store_suci_and_arm_t3519(orch.identity.suci.build().unwrap());
         let guti = orch
             .stored_guti()
             .cloned()
@@ -9960,12 +10029,8 @@ mod tests {
         config.hplmn.mcc = 999;
         config.hplmn.mnc = 70;
         let subs = config.subscription_configs();
-        let identity = |c: &UeConfig| {
-            let suci = crate::nas::mm::suci::build_suci(c).expect("SUCI");
-            MmUeIdentity::from_config(c, suci)
-        };
-        let primary = identity(&subs[0]);
-        let secondary = identity(&subs[1]);
+        let primary = MmUeIdentity::from_config(&subs[0]);
+        let secondary = MmUeIdentity::from_config(&subs[1]);
         assert!(!primary.disaster_roaming);
         assert!(secondary.disaster_roaming);
         assert_eq!(secondary.supi, "999700000000101");
@@ -12365,7 +12430,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let identity = MmUeIdentity::from_config(&config, Vec::new());
+        let identity = MmUeIdentity::from_config(&config);
         assert_eq!(identity.snpn_nid.as_deref(), Some("7AB0123456F"));
     }
 
@@ -13234,7 +13299,7 @@ mod tests {
             "precondition: the network's next downlink COUNT {first} is at most {target}"
         );
         let mut req = Vec::new();
-        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        IdentityRequest::new(IdentityType::Suci).encode(&mut req);
         for _ in first..target {
             let sqn = next_downlink_count_663(&orch).sqn;
             let outs = orch.handle_downlink(&protect_downlink(&orch, &req, sqn));
@@ -13383,7 +13448,7 @@ mod tests {
     fn an_emergency_null_smc_with_ngksi_0_in_use_restarts_counts_663() {
         let mut orch = registered_ue_in(CmState::Connected);
         let mut req = Vec::new();
-        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        IdentityRequest::new(IdentityType::Suci).encode(&mut req);
         let sqn = next_downlink_count_663(&orch).sqn;
         orch.handle_downlink(&protect_downlink(&orch, &req, sqn));
         assert_eq!(orch.security_context().nas_ksi().ksi, 0, "precondition");
@@ -13773,7 +13838,7 @@ mod tests {
     /// both directions (#637).
     fn identity_exchange_637(orch: &mut MmOrchestrator, sec: &mut NasSecurityContext, sqn: u8) {
         let mut req = Vec::new();
-        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        IdentityRequest::new(IdentityType::Suci).encode(&mut req);
         let outs = orch.handle_downlink(&protected_with_637(sec, &req, sqn));
         assert_eq!(
             outs,
@@ -13918,7 +13983,7 @@ mod tests {
         identity_exchange_637(&mut orch, &mut new, 1);
 
         let mut req = Vec::new();
-        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        IdentityRequest::new(IdentityType::Suci).encode(&mut req);
         let outs = orch.handle_downlink(&protected_with_637(&old, &req, 3));
         assert!(
             outs.is_empty(),
@@ -16456,7 +16521,6 @@ mod tests {
             dnn: Some("internet".to_string()),
             s_nssai: Some(vec![0x01]),
             emergency: false,
-            requested_5qi: None,
             subscription_index: 0,
         }]);
         let Some(SmOutput::SendNasPdu(ul)) = outs.first() else {
@@ -16619,7 +16683,6 @@ mod tests {
             dnn: Some("internet".to_string()),
             s_nssai: Some(vec![0x01]),
             emergency: false,
-            requested_5qi: None,
             subscription_index: 0,
         }]);
         assert_eq!(sm.activate_pending_sessions_for_test(), vec![1]);
@@ -16721,7 +16784,6 @@ mod tests {
                 dnn: Some("internet".to_string()),
                 s_nssai: Some(vec![0x01]),
                 emergency: false,
-                requested_5qi: None,
                 subscription_index: 0,
             };
             let mut sm = SmOrchestrator::new();
@@ -16791,7 +16853,6 @@ mod tests {
             dnn: Some("internet".to_string()),
             s_nssai: None,
             emergency: false,
-            requested_5qi: None,
             subscription_index: 0,
         });
         let Some(SmOutput::SendNasPdu(request)) = outs.first().cloned() else {
@@ -16839,7 +16900,6 @@ mod tests {
             dnn: None,
             s_nssai: None,
             emergency: true,
-            requested_5qi: None,
             subscription_index: 0,
         });
         // A modification of the emergency session (an emergency
@@ -16861,7 +16921,6 @@ mod tests {
             dnn: Some("internet".to_string()),
             s_nssai: None,
             emergency: false,
-            requested_5qi: None,
             subscription_index: 0,
         });
         let Some(SmOutput::SendNasPdu(other_request)) = outs.first().cloned() else {
@@ -16909,7 +16968,6 @@ mod tests {
             dnn: Some("internet".to_string()),
             s_nssai: Some(vec![0x01]),
             emergency: false,
-            requested_5qi: None,
             subscription_index: 0,
         }]);
         let Some(SmOutput::SendNasPdu(request)) = outs.first().cloned() else {
@@ -18863,7 +18921,7 @@ mod tests {
         orch.state_mut().switch_cm_state(CmState::Connected);
         assert!(!orch.secure_exchange, "precondition: a new connection");
         let mut req = Vec::new();
-        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        IdentityRequest::new(IdentityType::Suci).encode(&mut req);
         let sqn = next_downlink_count_663(&orch).sqn;
         let outs = orch.handle_downlink(&integrity_protected_662(&orch, &req, sqn));
         assert_eq!(
@@ -19230,7 +19288,7 @@ mod tests {
 
     /// IDENTITY REQUEST for `identity` (TS 24.501 §8.2.21). It is on the
     /// §4.4.4.2 allow-list for the SUCI only (a)).
-    fn identity_request_633(identity: nextgsim_nas::ies::ie1::IdentityType) -> Vec<u8> {
+    fn identity_request_633(identity: IdentityType) -> Vec<u8> {
         let mut pdu = Vec::new();
         IdentityRequest::new(identity).encode(&mut pdu);
         pdu
@@ -19274,7 +19332,6 @@ mod tests {
     /// this fails at "IDENTITY REQUEST (IMEI): discarded".
     #[test]
     fn an_integrity_protected_message_off_the_allow_list_waits_for_the_secure_exchange_633() {
-        use nextgsim_nas::ies::ie1::IdentityType;
         let cases = [
             (
                 "IDENTITY REQUEST (SUCI)",
@@ -19328,7 +19385,6 @@ mod tests {
     /// like a plain one, this fails at "IDENTITY REQUEST (SUCI), bad MAC".
     #[test]
     fn an_integrity_protected_message_with_a_bad_mac_is_discarded_before_the_secure_exchange_633() {
-        use nextgsim_nas::ies::ie1::IdentityType;
         for (name, plain) in [
             (
                 "IDENTITY REQUEST (SUCI)",
@@ -19491,7 +19547,7 @@ mod tests {
             outs.is_empty(),
             "the DL NAS TRANSPORT after the reject: {outs:?}"
         );
-        let id = identity_request_633(nextgsim_nas::ies::ie1::IdentityType::Suci);
+        let id = identity_request_633(IdentityType::Suci);
         let pdu = integrity_only_downlink_633(&orch, &id, 3, false);
         assert_eq!(
             orch.handle_downlink(&pdu),
@@ -19717,7 +19773,6 @@ mod tests {
     /// - a USIM removal with T3519 not running, or a UE without a valid USIM:
     ///   the PEI, with no SUCI stored and T3519 not started.
     ///
-    /// Before, every case sent `identity.suci`, stored it and restarted T3519.
     ///
     /// REVERT-VERIFIED: with the stored SUCI not reused this fails at
     /// "ExplicitDeregistration, T3519 running: the identity"; reused but with
@@ -19734,7 +19789,7 @@ mod tests {
         ];
         // DEFAULT_IMEISV "4370816125816151": type IMEISV (0b101), even.
         const PEI: [u8; 9] = [0x45, 0x73, 0x80, 0x61, 0x21, 0x85, 0x61, 0x51, 0xF1];
-        let suci = test_identity().suci;
+        let suci = test_identity().suci.build().unwrap();
         // (cause, T3519 running with STORED, USIM valid, identity, stored after)
         type Case<'a> = (
             DeregistrationCause,
@@ -19940,7 +19995,7 @@ mod tests {
         let outs = orch.start_registration(RegistrationType::InitialRegistration);
         let pdu = first_sent_pdu(&outs).to_vec();
         let (_, req) = open_registration_request(&orch, &pdu);
-        let suci = test_identity().suci;
+        let suci = test_identity().suci.build().unwrap();
         assert_eq!(
             req.mobile_identity.data, suci,
             "T3519 not running: a fresh SUCI"
@@ -20677,7 +20732,10 @@ mod tests {
         let req = unprotected_emergency_request_625(&outs, "no 5G-GUTI");
         assert_eq!(
             req.mobile_identity,
-            Ie5gsMobileIdentity::new(MobileIdentityType::Suci, orch.identity.suci.clone()),
+            Ie5gsMobileIdentity::new(
+                MobileIdentityType::Suci,
+                orch.identity.suci.build().unwrap()
+            ),
             "no 5G-GUTI: the SUCI"
         );
         assert!(req.ng_ksi.is_no_key());
@@ -21395,6 +21453,148 @@ mod tests {
         // MCC 001 / MNC 001 (3-digit): 00 11 00
         // (octet 2 = MNC digit 3 << 4 | MCC digit 3 = 1 << 4 | 1)
         assert_eq!(encode_plmn_bcd(1, 1, true), [0x00, 0x11, 0x00]);
+    }
+
+    /// The identity in an IDENTITY RESPONSE of `orch` to a request for `requested`.
+    fn identity_answer_848(
+        orch: &mut MmOrchestrator,
+        requested: IdentityType,
+    ) -> Ie5gsMobileIdentity {
+        let pdu = orch.identity_response(requested);
+        let plain = open_uplink(orch, &pdu);
+        IdentityResponse::decode(&mut plain.as_slice())
+            .expect("an IDENTITY RESPONSE")
+            .mobile_identity
+    }
+
+    /// #848, TS 24.501 §5.4.3.3 a): the IDENTITY RESPONSE has the identity that was
+    /// asked for, and only a SUCI is stored and starts T3519.
+    #[test]
+    fn an_identity_request_is_answered_with_the_identity_asked_for_848() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.timers.stop(TIMER_T3519, true);
+        orch.stored_suci = None;
+        let mut guti = orch.stored_guti.clone().expect("a 5G-GUTI");
+        // AMF Region 1, AMF Set and Pointer 2 3, 5G-TMSI 4 5 6 7
+        guti.data = vec![0xF2, 0x99, 0xF9, 0x07, 1, 2, 3, 4, 5, 6, 7];
+        orch.stored_guti = Some(guti.clone());
+        for (requested, sent, data) in [
+            (IdentityType::Guti, MobileIdentityType::Guti, guti.data),
+            (
+                IdentityType::Tmsi,
+                MobileIdentityType::Tmsi,
+                vec![0xF4, 2, 3, 4, 5, 6, 7],
+            ),
+            // 35693803564380 and the spare digit 0: an odd number of digits
+            (
+                IdentityType::Imei,
+                MobileIdentityType::Imei,
+                vec![0x3B, 0x65, 0x39, 0x08, 0x53, 0x46, 0x83, 0x00],
+            ),
+            (
+                IdentityType::ImeiSv,
+                MobileIdentityType::ImeiSv,
+                vec![0x45, 0x73, 0x80, 0x61, 0x21, 0x85, 0x61, 0x51, 0xF1],
+            ),
+        ] {
+            let answer = identity_answer_848(&mut orch, requested);
+            assert_eq!(answer.identity_type, sent, "{requested:?}");
+            assert_eq!(answer.data, data, "{requested:?}");
+            assert!(!orch.timers.t3519.is_running(), "{requested:?}: no T3519");
+        }
+        let suci = identity_answer_848(&mut orch, IdentityType::Suci);
+        assert_eq!(suci.identity_type, MobileIdentityType::Suci);
+        assert_eq!(orch.stored_suci, Some(suci.data));
+        assert!(orch.timers.t3519.is_running(), "a SUCI starts T3519");
+    }
+
+    /// #848, TS 24.501 §5.4.3.5 b): what the UE does not have is answered with "No
+    /// identity", one octet of zeros.
+    #[test]
+    fn an_identity_that_the_ue_does_not_have_is_answered_with_no_identity_848() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        orch.stored_guti = None;
+        orch.usim_invalid = true;
+        for requested in [
+            IdentityType::Suci,
+            IdentityType::Guti,
+            IdentityType::Tmsi,
+            IdentityType::MacAddress,
+            IdentityType::Eui64,
+        ] {
+            assert_eq!(
+                identity_answer_848(&mut orch, requested),
+                Ie5gsMobileIdentity::no_identity(),
+                "{requested:?}"
+            );
+        }
+    }
+
+    /// #848: without a configured IMEI, its TAC and SNR are those of the IMEISV.
+    #[test]
+    fn the_imei_comes_from_the_configuration_or_the_imeisv_848() {
+        let mut config = UeConfig {
+            imei: Some("356938035643803".to_string()),
+            ..UeConfig::default()
+        };
+        assert_eq!(MmUeIdentity::from_config(&config).imei, "35693803564380");
+        config.imei = None;
+        assert_eq!(MmUeIdentity::from_config(&config).imei, "43708161258161");
+    }
+
+    /// #847, TS 24.501 §5.5.1.2.2, §5.5.2.2.1 a): with T3519 not running, each SUCI is a
+    /// new one, so two messages cannot be linked. While T3519 runs it is the stored one.
+    #[test]
+    fn each_suci_after_t3519_is_a_fresh_one_847() {
+        use nextgsim_crypto::ecies::{decode_suci_profile_a, EciesKeyPair};
+        let home = EciesKeyPair::generate();
+        let mut identity = test_identity();
+        identity.suci = SuciConfig::from(&UeConfig {
+            protection_scheme: 1,
+            home_network_public_key_id: 1,
+            home_network_public_key: home.public_key().to_vec(),
+            ..UeConfig::default()
+        });
+        let mut orch = MmOrchestrator::new(identity);
+        let msin = |suci: &[u8]| {
+            decode_suci_profile_a(&suci[8..], home.private_key())
+                .expect("the home network reads it")
+        };
+
+        let registration = |orch: &mut MmOrchestrator| {
+            let outs = orch.start_registration(RegistrationType::InitialRegistration);
+            let pdu = first_sent_pdu(&outs).to_vec();
+            open_registration_request(orch, &pdu).1.mobile_identity.data
+        };
+        let first = registration(&mut orch);
+        orch.state_mut()
+            .switch_mm_state(MmSubState::DeregisteredNormalService);
+        assert_eq!(registration(&mut orch), first, "T3519 runs");
+        orch.state_mut()
+            .switch_mm_state(MmSubState::DeregisteredNormalService);
+        orch.timers.stop(TIMER_T3519, true);
+        let second = registration(&mut orch);
+        assert_ne!(second[8..], first[8..], "T3519 does not run");
+        assert_eq!(msin(&second), msin(&first));
+
+        orch.timers.stop(TIMER_T3519, true);
+        let third = orch.deregistration_identity(DeregistrationCause::ExplicitDeregistration);
+        assert_ne!(third.data[8..], second[8..], "de-registration");
+        assert_eq!(msin(&third.data), msin(&first));
+        assert_eq!(orch.stored_suci, Some(third.data));
+    }
+
+    /// #847: a SUCI that cannot be built is not replaced by one sent before or by the
+    /// null scheme.
+    #[test]
+    fn without_a_suci_the_ue_sends_no_identity_847() {
+        let mut orch = new_orch();
+        orch.identity.suci = SuciConfig::from(&UeConfig {
+            protection_scheme: 1,
+            ..UeConfig::default()
+        });
+        assert_eq!(orch.suci_to_send(), Ie5gsMobileIdentity::no_identity());
+        assert!(orch.stored_suci.is_none() && !orch.timers.t3519.is_running());
     }
 
     #[test]
@@ -24239,7 +24439,7 @@ mod tests {
             "precondition"
         );
         let mut req = Vec::new();
-        IdentityRequest::new(nextgsim_nas::ies::ie1::IdentityType::Suci).encode(&mut req);
+        IdentityRequest::new(IdentityType::Suci).encode(&mut req);
         let pdu = protect_downlink(&orch, &req, 1);
         let outs = orch.handle_downlink(&pdu);
         assert!(

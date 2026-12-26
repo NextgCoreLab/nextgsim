@@ -1422,16 +1422,7 @@ async fn the_two_ends_derive_the_same_kgnb_and_the_resume_mac_verifies() {
     let config = ue_config();
 
     // ---- the UE's half: its own NAS plane, driven to Security Mode Complete ----
-    //
-    // The SUCI is the one the UE's own SUCI builder produces for this configuration,
-    // so the identity the orchestrator registers with is production's.
-    // The SUCI the shipped configuration registers with, from the UE's OWN builder --
-    // the same call `nextgsim-ue`'s main path makes. Not load-bearing for the key
-    // comparison (TS 33.501 Annex A.7 binds KAMF to the SUPI, not the SUCI), but
-    // building it properly keeps the orchestrator on its production path.
-    let suci = nextgsim_ue::nas::mm::build_suci(&config)
-        .expect("the shipped UeConfig must produce a SUCI");
-    let identity = MmUeIdentity::from_config(&config, suci);
+    let identity = MmUeIdentity::from_config(&config);
     // The SUPI the KAMF binds to (TS 33.501 Annex A.7 `P0`), taken from the identity
     // the UE actually uses rather than re-derived from the config.
     let opc = identity.opc;
