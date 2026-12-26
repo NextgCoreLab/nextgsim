@@ -261,7 +261,7 @@ pub struct RrcTask {
     /// arbitrating demo admitted one.
     handback_holds: std::collections::HashMap<i32, (i32, std::time::Instant)>,
     /// The configured neighbours a UE may not be handed over to (#1022), by NR Cell
-    /// Identity. No entry: none.
+    /// Identity.
     forbidden_neighbours: std::collections::HashMap<i32, Vec<u64>>,
     /// The connected-UE set last reported to the Agent task
     /// (`AgentMessage::ConnectedUes`, nextgsim#483). `None` until the first
@@ -4850,11 +4850,7 @@ impl RrcTask {
 
     /// Handles `RrcMessage::ForbiddenNeighbours`.
     fn handle_forbidden_neighbours(&mut self, ue_id: i32, cells: Vec<u64>) {
-        if cells.is_empty() {
-            self.forbidden_neighbours.remove(&ue_id);
-        } else {
-            self.forbidden_neighbours.insert(ue_id, cells);
-        }
+        self.forbidden_neighbours.insert(ue_id, cells);
     }
 
     /// Whether `pci` is a neighbour that the Mobility Restriction List of the UE forbids.

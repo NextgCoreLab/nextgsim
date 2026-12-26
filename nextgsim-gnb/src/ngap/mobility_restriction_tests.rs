@@ -239,8 +239,8 @@ fn told_neighbours(gnb: &mut Gnb) -> Vec<Vec<u64>> {
     told
 }
 
-/// A neighbour in the tracking areas 1 and 2, one of [`EQUIVALENT`], and the ARP 8 as that
-/// of emergency services.
+/// Neighbours in the tracking areas 1 and 2, one of [`EQUIVALENT`] in 3, and the ARP 8 as
+/// that of emergency services.
 fn configure_neighbours(gnb: &mut Gnb) {
     let neighbour = |nci, tac, plmn| HandoverNeighbourConfig {
         nci,
@@ -254,7 +254,7 @@ fn configure_neighbours(gnb: &mut Gnb) {
     config.handover_neighbours = vec![
         neighbour(0x20, 1, None),
         neighbour(0x30, 2, None),
-        neighbour(0x40, 1, Some(EQUIVALENT)),
+        neighbour(0x40, 3, Some(EQUIVALENT)),
     ];
 }
 
@@ -298,6 +298,10 @@ async fn rrc_is_told_the_forbidden_neighbours() {
 async fn no_flow_lifts_the_restrictions_by_default() {
     let (mut gnb, ran) = gnb_with_ue().await;
     gnb.receive(1, 1, &session_setup(7, ran, &[6])).await;
+    // Nor one without a known ARP
+    let ctx = gnb.task.find_ue_context_mut(1).expect("UE");
+    let session = ctx.pdu_sessions.get_mut(&5).expect("session");
+    session.qos_flows.push(QosFlow::new(1, None));
     gnb.task.use_mobility_restrictions(1, Some(forbids(1)));
     gnb.sent();
     gnb.start_handover(1).await;
