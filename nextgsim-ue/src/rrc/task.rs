@@ -8869,8 +8869,16 @@ mod tests {
     /// the message goes behind the Complete.
     #[test]
     fn a_nas_message_waits_until_srb2_is_resumed_937() {
+        use nextgsim_rrc::procedures::information_transfer::{
+            encode_dl_information_transfer, DlInformationTransferParams,
+        };
         use nextgsim_rrc::procedures::srb2::encode_bearers_after_reestablishment;
-        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+        let transfer = encode_dl_information_transfer(&DlInformationTransferParams {
+            rrc_transaction_id: 0,
+            dedicated_nas_message: Some(vec![0x7E, 0, 8]),
+        })
+        .expect("encode");
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
             UeTaskBase::new(as_security_on_config(), 64);
         let mut task = RrcTask::new(task_base);
         run_async(async {
@@ -8878,10 +8886,18 @@ mod tests {
             give_srb2_and_a_drb(&mut task);
             task.srb2.as_mut().expect("SRB2").pdcp.tx_count = 5;
             task.suspend_srb1_for_reestablishment();
+            // Nothing protects SRB1 now, so nothing may come in on SRB2
+            while nas_rx.try_recv().is_ok() {}
+            let plain = OctetString::from_slice(&transfer);
+            task.handle_downlink_rrc(1, RrcChannel::DlDcchSrb2, plain)
+                .await;
+            assert!(nas_rx.try_recv().is_err(), "SRB2 is suspended");
             // SRB1 is back with the RRCReestablishment, SRB2 is not
             task.srb1_suspended_for_reestablishment = false;
             task.reestablish_srb1_pdcp();
-            assert!(task.srb2.expect("SRB2").suspended);
+            let srb2 = task.srb2.expect("SRB2");
+            assert!(srb2.suspended);
+            assert_eq!(srb2.pdcp, Srb1Pdcp::RE_ESTABLISHED, "with the new key");
             while rls_rx.try_recv().is_ok() {}
             task.handle_uplink_nas_delivery(2, OctetString::from_slice(&[0x7E, 0, 9]))
                 .await;
@@ -8907,6 +8923,11 @@ mod tests {
         run_async(async {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
             give_srb2_and_a_drb(&mut task);
+            let used = Srb1Pdcp {
+                tx_count: 5,
+                rx_count: 6,
+            };
+            task.srb2.as_mut().expect("SRB2").pdcp = used;
             let pdu = bearer_handover_command_626(NEIGHBOUR_CELL as u16);
             task.handle_handover_command(1, parse_handover_command(&pdu).expect("parse"))
                 .await;
@@ -8922,6 +8943,8 @@ mod tests {
             let (complete, nas) = (next_uplink_rrc(&mut rls_rx), next_uplink_rrc(&mut rls_rx));
             assert_eq!(complete.0, RrcChannel::UlDcch);
             assert_eq!(nas.0, RrcChannel::UlDcchSrb2);
+            // The COUNTs restart with the new key; AS security is off, so none is used up
+            assert_eq!(task.srb2, Some(Srb2::ESTABLISHED));
         });
     }
 
