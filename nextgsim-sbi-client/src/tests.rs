@@ -1605,7 +1605,8 @@ mod nf_address {
         );
         let label = "a".repeat(63);
         // 253 characters, the most there may be.
-        let longest = format!("{label}.{label}.{label}.{}.org", "b".repeat(57));
+        let name_of = |last: usize| format!("{label}.{label}.{label}.{}.org", "b".repeat(last));
+        let longest = name_of(57);
         assert_eq!(longest.len(), 253);
         for name in ["a.de", "gnb-1.ran.example.org", "a.org.", &longest] {
             assert_eq!(ok(name), NfAddress::Fqdn(name.into()));
@@ -1624,7 +1625,7 @@ mod nf_address {
             "http://a.org",
             "a.org:80",
             &format!("a{label}.org"),
-            &format!("a{longest}"),
+            &name_of(58),
         ] {
             assert!(bad.parse::<NfAddress>().is_err(), "{bad:?}");
         }
@@ -1693,7 +1694,10 @@ mod nf_address {
             let (sock, _) = listener.accept().await.unwrap();
             let _conn = h2::server::handshake(sock).await.unwrap();
         };
-        let (local, ()) = tokio::join!(client.local_address(&nrf), started);
+        let both = async { tokio::join!(client.local_address(&nrf), started) };
+        let (local, ()) = tokio::time::timeout(Duration::from_secs(20), both)
+            .await
+            .expect("the client connects once the NRF is there");
         assert_eq!(local.unwrap(), addr.ip());
     }
 }
