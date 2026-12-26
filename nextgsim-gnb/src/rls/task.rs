@@ -626,6 +626,9 @@ impl RlsTask {
     /// (TS 38.322 §5.2.2.2.4), an AM `t-Reassembly` expiry triggers a STATUS
     /// report (§5.2.3.2.4), and an AM `t-PollRetransmit` expiry re-offers an
     /// unacknowledged PDU (§5.3.3.4).
+    ///
+    /// Also tells RRC of each UE for which an SDU of an AM bearer reached
+    /// `maxRetxThreshold` (§5.3.2, #921).
     async fn poll_rlc_timers(&mut self) {
         let now = Instant::now();
         // `(ue_id, drb_id, pdu)`: the entity map is keyed by DRB identity since
@@ -633,6 +636,7 @@ impl RlsTask {
         // from -- a PSI here would put a retransmission on the wrong DRB when a
         // session has two.
         let mut outbound: Vec<(i32, i32, Vec<u8>)> = Vec::new();
+        let mut failed = std::collections::BTreeSet::new();
         // Disjoint borrow: the loop holds `rlc_entities` mutably, so the ceilings are
         // read through a separate field reference rather than `self.mac_grant_for`.
         let ceilings = &self.ue_grant_ceiling;
@@ -659,9 +663,19 @@ impl RlsTask {
             while let Some(retx) = rlc.build_pdu(Self::grant_from(ceilings, *ue_id)) {
                 outbound.push((*ue_id, *drb_id, retx));
             }
+            while let Some(sn) = rlc.take_max_retx_reached() {
+                warn!(
+                    "UE[{ue_id}] DRB {drb_id}: RLC SDU {sn} is not acknowledged after the last \
+                     repetition"
+                );
+                failed.insert(*ue_id);
+            }
         }
         for (ue_id, drb_id, pdu) in outbound {
             self.send_rlc_pdu(ue_id, drb_id, pdu).await;
+        }
+        for ue_id in failed {
+            self.to_rrc.send(RrcMessage::MaxRetransmissions { ue_id });
         }
     }
 
@@ -3750,6 +3764,43 @@ mod tests {
             rlc_am_psis: vec![5],
             ..test_config()
         }
+    }
+
+    /// #921, TS 38.322 §5.3.2: RRC hears once of a UE that acknowledges nothing on its AM
+    /// bearers, and nothing of one that is lost: its retransmissions wait.
+    #[tokio::test]
+    async fn a_ue_that_acknowledges_nothing_is_reported_once_921() {
+        use nextgsim_rlc::RlcAmConfig;
+        let config = GnbConfig {
+            rlc_am_psis: vec![1, 2],
+            ..test_config()
+        };
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task =
+            RlsTask::with_bind_address(task_base, "127.0.0.1:0".parse().expect("bind address"));
+        task.ue_addresses.insert(1, "127.0.0.1:9".parse().unwrap());
+        for (ue_id, drb_id) in [(1, 1), (1, 2), (2, 1)] {
+            let rlc = task.rlc_entity_for(ue_id, drb_id, drb_id);
+            rlc.apply_am_config(RlcAmConfig {
+                t_poll_retransmit: Some(Duration::from_millis(1)),
+                max_retx_threshold: 2.try_into().unwrap(),
+                ..Default::default()
+            });
+            rlc.submit_sdu(vec![0x45; 20]);
+            while rlc.build_pdu(MAC_GRANT_BYTES).is_some() {}
+        }
+        let mut reported = Vec::new();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            task.poll_rlc_timers().await;
+            while let Ok(TaskMessage::Message(msg)) = rrc_rx.try_recv() {
+                if let RrcMessage::MaxRetransmissions { ue_id } = msg {
+                    reported.push(ue_id);
+                }
+            }
+        }
+        assert_eq!(reported, [1]);
     }
 
     #[test]
