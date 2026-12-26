@@ -12635,6 +12635,7 @@ mod tests {
             let mut task = RrcTask::new(task_base);
             run_async(async {
                 camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                give_srb2_and_a_drb(&mut task);
                 if !secured {
                     task.as_security = None;
                 }
