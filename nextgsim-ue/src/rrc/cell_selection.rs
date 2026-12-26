@@ -1304,6 +1304,22 @@ impl PlmnSelector {
         self.steering_search = true;
     }
 
+    /// Steering of roaming information passed the security check: "the UE shall remove the
+    /// current selected PLMN from the list of "PLMNs where registration was aborted due
+    /// to SOR"" (TS 23.122 §C.2).
+    pub fn on_steering_check_passed(&mut self) {
+        let current = self.registered_plmn.or(self.serving_plmn);
+        self.sor_failed.retain(|plmn| Some(*plmn) != current);
+    }
+
+    /// Forget the PLMNs where the check failed and a search that is waiting: the UE is
+    /// switched off or the USIM is removed (TS 23.122 §C.2).
+    pub fn forget_steering_of_roaming(&mut self) {
+        self.sor_failed.clear();
+        self.lowest_priority = None;
+        self.steering_search = false;
+    }
+
     /// Whether to select a PLMN now because of steering of roaming: a search is
     /// asked for, the UE is `idle`, and the radio has reported a PLMN that is better
     /// than the registered one.
@@ -2204,6 +2220,33 @@ mod tests {
         assert!(!sel.take_steering_search(true), "second time");
         sel.on_steering_of_roaming(true, false);
         assert!(sel.take_steering_search(true), "outside a registration");
+    }
+
+    /// #867, TS 23.122 §C.2: a PLMN leaves the list of failed ones after a good check on
+    /// it, and all do at switch-off or USIM removal.
+    #[test]
+    fn a_plmn_is_not_kept_as_failed_for_ever_867() {
+        let failed_again = |between: &dyn Fn(&mut PlmnSelector, [Plmn; 3])| {
+            let (mut sel, plmns) = roaming_selector();
+            sel.on_steering_of_roaming(true, true);
+            assert!(sel.take_steering_search(true));
+            between(&mut sel, plmns);
+            sel.set_registered_plmn(Some(plmns[0]));
+            sel.on_steering_of_roaming(true, true);
+            sel.take_steering_search(true)
+        };
+        assert!(!failed_again(&|_, _| ()));
+        assert!(failed_again(&|sel, _| sel.on_steering_check_passed()));
+        assert!(!failed_again(&|sel, plmns| {
+            sel.set_registered_plmn(Some(plmns[2]));
+            sel.on_steering_check_passed();
+        }));
+        assert!(failed_again(&|sel, _| sel.forget_steering_of_roaming()));
+
+        let (mut sel, _) = roaming_selector();
+        sel.on_steering_of_roaming(true, false);
+        sel.forget_steering_of_roaming();
+        assert!(!sel.take_steering_search(true), "no search is left");
     }
 
     /// #867: no search at home, in manual mode or on a PLMN that the user prefers.

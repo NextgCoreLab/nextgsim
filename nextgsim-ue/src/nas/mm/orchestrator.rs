@@ -155,6 +155,9 @@ pub enum MmOutput {
     /// Steering of roaming changed the operator controlled PLMN list: the whole list,
     /// BCD-encoded, the highest priority first (TS 24.501 §5.4.5.3.3 d), #867)
     OperatorPlmnsUpdated(Vec<[u8; 3]>),
+    /// Steering of roaming information passed the security check: the PLMN is taken off
+    /// the list of those where it failed (TS 23.122 §C.2)
+    SteeringCheckPassed,
     /// Steering of roaming information came: the caller decides whether the UE looks
     /// for another PLMN when it is idle (TS 23.122 §C.2, §C.3)
     SteeringOfRoaming {

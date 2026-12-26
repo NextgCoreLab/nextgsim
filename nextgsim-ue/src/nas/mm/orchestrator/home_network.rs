@@ -10,6 +10,8 @@ use super::{
     MAX_CONFIGURED_S_NSSAIS,
 };
 use crate::nas::mm::persistence::StoredHomeNetwork;
+use crate::nas::mm::DeregistrationCause;
+use crate::rrc::cell_selection::{plmn_from_bcd, PlmnSelector};
 
 /// Header, MAC and counter: octets 4 to 22 of both containers
 const PROTECTED_HEADER_LEN: usize = 19;
@@ -198,6 +200,30 @@ impl MmOrchestrator {
             .unwrap_or(&self.home_network.configured_plmns)
     }
 
+    /// Whether to select a PLMN now: the search for one of higher priority is due (TS
+    /// 23.122 §4.4.3.3), or steering of roaming asks for one and the UE is idle (§C.2,
+    /// §C.3). `selector` gets the forbidden PLMNs of this moment first: a steering list
+    /// has taken its PLMNs off that list, and the UE has to see them.
+    pub fn plmn_search_due(&self, selector: &mut PlmnSelector) -> bool {
+        selector.set_forbidden(self.forbidden_plmns.iter().map(plmn_from_bcd).collect());
+        let idle = self.state.is_registered() && self.state.is_idle();
+        selector.tick() || selector.take_steering_search(idle)
+    }
+
+    /// The UE is switched off or its USIM is removed: `selector` forgets what steering of
+    /// roaming left in it (TS 23.122 §C.2). To call after
+    /// [`Self::start_deregistration_for`], for any `cause`.
+    pub fn end_steering_of_roaming(&self, cause: DeregistrationCause, selector: &mut PlmnSelector) {
+        if matches!(
+            cause,
+            DeregistrationCause::SwitchOff | DeregistrationCause::UsimRemoval
+        ) {
+            selector.forget_steering_of_roaming();
+            selector
+                .set_operator_preferred(self.operator_plmns().iter().map(plmn_from_bcd).collect());
+        }
+    }
+
     /// The valid K_AUSF. The counters start at 0 with a new one.
     fn home_network_key(&mut self) -> Option<[u8; 32]> {
         let kausf = self.sec.keys().kausf().copied();
@@ -258,7 +284,7 @@ impl MmOrchestrator {
         }
         self.home_network.stored.sor_counter = sor.counter;
         let steering = Steering::parse(sor.header, sor.data);
-        let mut outs = Vec::new();
+        let mut outs = vec![MmOutput::SteeringCheckPassed];
         // An acknowledgement says that the UE uses what it got.
         let applied = match steering {
             Some(Steering::NoChange) => true,

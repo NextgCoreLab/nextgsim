@@ -817,8 +817,7 @@ impl UeApp {
 
                 // Higher-priority PLMN periodic search (TS 23.122 4.4.3.3)
                 // or steering of roaming (TS 23.122 C.2, C.3)
-                let idle = orch.state().is_registered() && orch.state().is_idle();
-                if plmn_selector.tick() || plmn_selector.take_steering_search(idle) {
+                if orch.plmn_search_due(&mut plmn_selector) {
                     perform_plmn_selection(
                         &mut orch,
                         &mut plmn_selector,
@@ -1310,6 +1309,7 @@ impl UeApp {
                             )
                             .await;
                             let outs = orch.start_deregistration_for(cause);
+                            orch.end_steering_of_roaming(cause, &mut plmn_selector);
                             process_mm_outputs(
                                 outs,
                                 &mut orch,
@@ -1586,6 +1586,7 @@ async fn process_mm_outputs(
                 );
                 plmn_selector.set_operator_preferred(plmns.iter().map(plmn_from_bcd).collect());
             }
+            MmOutput::SteeringCheckPassed => plmn_selector.on_steering_check_passed(),
             MmOutput::SteeringOfRoaming {
                 failed,
                 in_registration,

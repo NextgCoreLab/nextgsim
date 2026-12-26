@@ -2,8 +2,10 @@ use super::super::tests::{
     accept_with, connected_with_accept, establish_security_context, first_sent_pdu, open_uplink,
     protect_downlink, state_file_config, test_identity,
 };
+use super::super::RrcConnectionEvent;
 use super::*;
 use crate::nas::mm::persistence::UeStateSnapshot;
+use crate::rrc::cell_selection::Plmn;
 use nextgsim_nas::messages::mm::{DlNasTransport, RegistrationComplete, UlNasTransport};
 
 const SOR: PayloadContainerType = PayloadContainerType::SorTransparentContainer;
@@ -112,6 +114,92 @@ fn a_steering_list_is_used_and_acknowledged_867() {
     }
 }
 
+/// What the NAS task does with the outputs that are for the selector.
+fn pass_on(outs: &[MmOutput], selector: &mut PlmnSelector) {
+    for out in outs {
+        match out {
+            MmOutput::OperatorPlmnsUpdated(plmns) => {
+                selector.set_operator_preferred(plmns.iter().map(plmn_from_bcd).collect());
+            }
+            MmOutput::SteeringCheckPassed => selector.on_steering_check_passed(),
+            MmOutput::SteeringOfRoaming {
+                failed,
+                in_registration,
+            } => selector.on_steering_of_roaming(*failed, *in_registration),
+            _ => {}
+        }
+    }
+}
+
+/// #867: refused on A before and registered on B, the UE goes to A when a steering list
+/// names it. Both the orchestrator and the selector had A as forbidden.
+#[test]
+fn a_steering_list_moves_the_ue_to_a_plmn_that_was_forbidden_867() {
+    let [a, b] = [PLMN_A, PLMN_B].map(|p| plmn_from_bcd(&p));
+    let mut orch = registered();
+    orch.forbidden_plmns = vec![PLMN_A];
+    let mut selector = PlmnSelector::new(Plmn::new(310, 410, true));
+    selector.set_forbidden(vec![a]);
+    selector.set_available_plmns(vec![a, b]);
+    selector.set_operator_preferred(vec![b]);
+    selector.set_registered_plmn(Some(b));
+
+    let payload = sor(&orch, 0x0E, 1, &list(&[PLMN_A]));
+    let outs = deliver(&mut orch, SOR, &payload);
+    pass_on(&outs, &mut selector);
+    assert!(!orch.plmn_search_due(&mut selector), "connected");
+    orch.on_rrc_connection_event(RrcConnectionEvent::Released);
+    assert!(orch.plmn_search_due(&mut selector));
+    selector.set_registered_plmn(None);
+    assert_eq!(selector.select(&[a, b]), Some(a));
+}
+
+/// #867: a PLMN that no steering list names stays forbidden.
+#[test]
+fn a_steering_list_does_not_free_another_forbidden_plmn_867() {
+    let [a, b] = [PLMN_A, PLMN_B].map(|p| plmn_from_bcd(&p));
+    let mut orch = registered();
+    orch.forbidden_plmns = vec![PLMN_A];
+    let mut selector = PlmnSelector::new(Plmn::new(310, 410, true));
+    selector.set_available_plmns(vec![a, b]);
+    selector.set_operator_preferred(vec![a, b]);
+    selector.set_registered_plmn(Some(b));
+    let payload = sor(&orch, 0x0E, 1, &list(&[PLMN_B]));
+    let outs = deliver(&mut orch, SOR, &payload);
+    pass_on(&outs, &mut selector);
+    selector.set_operator_preferred(vec![a, b]);
+    orch.on_rrc_connection_event(RrcConnectionEvent::Released);
+    assert!(!orch.plmn_search_due(&mut selector));
+}
+
+/// #867: at switch-off and USIM removal the PLMNs of failed checks are forgotten; the
+/// steered list goes with the USIM only.
+#[test]
+fn steering_ends_with_the_usim_867() {
+    let [a, b] = [PLMN_A, PLMN_B].map(|p| plmn_from_bcd(&p));
+    for (cause, forgotten, steered) in [
+        (DeregistrationCause::UsimRemoval, true, false),
+        (DeregistrationCause::SwitchOff, true, true),
+        (DeregistrationCause::Disable5g, false, true),
+    ] {
+        let mut orch = registered();
+        let mut selector = PlmnSelector::new(Plmn::new(310, 410, true));
+        selector.set_available_plmns(vec![a, b]);
+        selector.set_registered_plmn(Some(b));
+        let payload = sor(&orch, 0x0E, 1, &list(&[PLMN_A]));
+        pass_on(&deliver(&mut orch, SOR, &payload), &mut selector);
+        assert!(selector.take_steering_search(true));
+        selector.on_steering_of_roaming(true, true);
+        assert!(selector.take_steering_search(true));
+
+        orch.start_deregistration_for(cause);
+        orch.end_steering_of_roaming(cause, &mut selector);
+        assert_eq!(orch.operator_plmns().contains(&PLMN_A), steered, "{cause}");
+        selector.on_steering_of_roaming(true, true);
+        assert_eq!(selector.take_steering_search(true), forgotten, "{cause}");
+    }
+}
+
 /// #867: "no change" is acknowledged and changes nothing.
 #[test]
 fn no_change_is_acknowledged_867() {
@@ -123,6 +211,7 @@ fn no_change_is_acknowledged_867() {
         let outs = deliver(&mut orch, SOR, &payload);
         assert!(answer(&orch, &outs).is_some());
         assert_eq!(search(&outs), None);
+        assert!(outs.contains(&MmOutput::SteeringCheckPassed));
         assert_eq!(orch.operator_plmns(), before);
     }
 }
@@ -154,6 +243,7 @@ fn a_steering_container_that_fails_the_check_is_discarded_867() {
         let outs = deliver(&mut orch, SOR, &payload);
         assert_eq!(answer(&orch, &outs), None, "{payload:02x?}");
         assert_eq!(search(&outs), Some((true, false)));
+        assert!(!outs.contains(&MmOutput::SteeringCheckPassed));
         assert_eq!(orch.operator_plmns(), before);
     }
     // The failed one with counter 6 has not used it up.
