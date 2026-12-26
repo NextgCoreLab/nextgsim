@@ -278,6 +278,8 @@ pub struct RrcUeContext {
     /// The DRBs this gNB told the UE it has (#671): restated in an RRCResume,
     /// which carries `fullConfig`, so a suspend and resume keeps them.
     pub drb_mirror: super::drb_mirror::DrbMirror,
+    /// The counter check that runs (TS 38.331 §5.3.6, #938)
+    pub(crate) counter_check: Option<super::counter_check::CounterCheckState>,
 }
 
 /// The PDCP COUNTs of SRB2 next to be used. Its first PDU has COUNT 0: unlike on SRB1,
@@ -320,15 +322,18 @@ impl RrcUeContext {
             pending_reestablishment: None,
             held_downlink: Vec::new(),
             drb_mirror: Default::default(),
+            counter_check: None,
         }
     }
 
     /// PDCP for SRB1 is (re-)established (TS 38.331 §5.3.7.4, §5.3.13.3,
     /// §5.3.5.8.3): both COUNTs restart at 0 (#285). The UE resets at the same
-    /// points. So do those of SRB2, which has the same keys (#937).
+    /// points. So do those of SRB2, which has the same keys (#937), and those of the
+    /// DRBs, so a counter check ends (#938).
     pub fn reestablish_srb1_pdcp(&mut self) {
         self.dl_pdcp_count = 0;
         self.ul_pdcp_count = 0;
+        self.counter_check = None;
         if let Some(srb2) = self.srb2.as_mut() {
             *srb2 = Srb2Counts::default();
         }
