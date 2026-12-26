@@ -478,15 +478,17 @@ impl NwdafManager {
     /// Records a UE measurement
     ///
     /// Stores the measurement in the data collector and runs it through
-    /// the `AnLF` anomaly detector.
-    pub fn record_measurement(&mut self, measurement: UeMeasurement) {
+    /// the `AnLF` anomaly detector. Returns the anomalies of this measurement;
+    /// [`Self::recent_anomalies`] has those of all UEs and cells.
+    pub fn record_measurement(&mut self, measurement: UeMeasurement) -> Vec<Anomaly> {
         // Feed into anomaly detector before storing
-        let _anomalies = self.anlf.process_measurement(&measurement);
+        let anomalies = self.anlf.process_measurement(&measurement);
         if let Some(evicted) = self.data_collector.report_ue_measurement(measurement) {
             self.forget_ue(evicted);
         }
         #[cfg(feature = "model-registry")]
         self.serving.record_measurement();
+        anomalies
     }
 
     /// Drops what is kept about a UE: its measurement history and its anomaly
@@ -496,10 +498,11 @@ impl NwdafManager {
         self.anlf.forget_ue(ue_id);
     }
 
-    /// Records cell load
-    pub fn record_cell_load(&mut self, load: CellLoad) {
-        let _anomalies = self.anlf.process_cell_load(&load);
+    /// Records cell load, and returns the anomalies of this report
+    pub fn record_cell_load(&mut self, load: CellLoad) -> Vec<Anomaly> {
+        let anomalies = self.anlf.process_cell_load(&load);
         self.data_collector.report_cell_load(load);
+        anomalies
     }
 
     /// Gets UE measurement history

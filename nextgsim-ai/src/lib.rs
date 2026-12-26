@@ -94,6 +94,7 @@ pub mod nr_models;
 /// its non-neural fallback.
 #[cfg(feature = "model-registry")]
 pub mod registry;
+pub mod runtime;
 pub mod semantic_pipeline;
 pub mod tensor;
 pub mod xr_traffic;

@@ -118,8 +118,10 @@ impl OnnxEngine {
     }
 
     /// A session builder with this engine's threads, optimisation level and
-    /// execution provider applied.
+    /// execution provider applied. Every use of `ort` in this engine needs a
+    /// session, so this is where the runtime library is checked (#906).
     fn session_builder(&self) -> Result<ort::session::builder::SessionBuilder, ModelError> {
+        crate::runtime::ensure_runtime().map_err(ModelError::OnnxError)?;
         let mut builder = Session::builder()?;
 
         // Set thread count

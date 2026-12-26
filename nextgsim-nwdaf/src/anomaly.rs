@@ -29,8 +29,8 @@ pub struct Anomaly {
     /// Expected center at the time of detection (mean in classic mode, median
     /// in robust mode)
     pub expected_mean: f64,
-    /// Spread estimate at the time of detection (standard deviation in classic
-    /// mode, MAD-derived sigma in robust mode)
+    /// Spread the score was computed with (standard deviation in classic mode,
+    /// MAD-derived sigma in robust mode, or the smallest scale of the metric)
     pub std_deviation: f64,
     /// Score of the observed value (Gaussian z-score in classic mode, modified
     /// z-score in robust mode)
@@ -135,6 +135,9 @@ impl MetricStats {
     /// to a standard deviation for normally distributed data (letting the same
     /// threshold apply). Resists skewed distributions and outlier-contaminated
     /// baselines that inflate mean/std. Returns `None` with fewer than 2 values.
+    ///
+    /// The MAD is 0 as soon as more than half of the values are equal, however far
+    /// the others are away. The standard deviation takes its place then (#908).
     fn robust_stats(&self) -> Option<(f64, f64)> {
         if self.values.len() < 2 {
             return None;
@@ -146,7 +149,11 @@ impl MetricStats {
         devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mad = median_of_sorted(&devs);
         // 0.6745 = Phi^-1(0.75); MAD/0.6745 is a consistent estimator of sigma.
-        Some((median, mad / 0.6745))
+        if mad > 0.0 {
+            Some((median, mad / 0.6745))
+        } else {
+            Some((median, self.classic_stats().1))
+        }
     }
 }
 
@@ -208,6 +215,9 @@ pub struct AnomalyDetector {
     /// Gaussian mean/std z-score. Robust scoring avoids false anomalies on
     /// skewed metrics (e.g. latency) and resists outlier-contaminated baselines.
     robust: bool,
+    /// The smallest scale of a metric, by its name (see
+    /// [`AnomalyDetector::with_min_scale`])
+    min_scales: HashMap<String, f64>,
 }
 
 impl AnomalyDetector {
@@ -226,6 +236,7 @@ impl AnomalyDetector {
             recent_anomalies: VecDeque::with_capacity(1000),
             max_anomalies: 1000,
             robust: false,
+            min_scales: HashMap::new(),
         }
     }
 
@@ -243,6 +254,14 @@ impl AnomalyDetector {
     /// `std_deviation` then carry the median and the MAD-derived sigma estimate.
     pub fn with_robust_scoring(mut self) -> Self {
         self.robust = true;
+        self
+    }
+
+    /// Sets the smallest scale used for the scores of `metric`, in its own unit:
+    /// the step in which it is reported, or a change that means nothing. Without
+    /// one, any change after a constant window is an anomaly (#908).
+    pub fn with_min_scale(mut self, metric: &str, min_scale: f64) -> Self {
+        self.min_scales.insert(metric.to_string(), min_scale);
         self
     }
 
@@ -296,6 +315,7 @@ impl AnomalyDetector {
         } else {
             stats.classic_stats()
         };
+        let scale = scale.max(self.min_scales.get(metric_name).copied().unwrap_or(0.0));
 
         // Now push the value (updates running stats / window)
         stats.push(value);
@@ -306,7 +326,8 @@ impl AnomalyDetector {
         }
 
         // Avoid division by zero: if the scale is near zero, the window is
-        // essentially constant, so any deviation is anomalous.
+        // essentially constant and the metric has no smallest scale, so any
+        // deviation is anomalous.
         let z_score = if scale > f64::EPSILON {
             (value - center).abs() / scale
         } else if (value - center).abs() > f64::EPSILON {
@@ -620,6 +641,57 @@ mod tests {
             !hit.is_empty(),
             "robust mode must still catch a large spike"
         );
+    }
+
+    /// #908: the example of the issue. More than half of the window is -80, so its
+    /// MAD is 0, but -81 is in it as well.
+    #[test]
+    fn a_value_that_the_window_holds_is_no_anomaly_908() {
+        let mut detector = AnomalyDetector::new(2.5, 200)
+            .with_min_samples(10)
+            .with_robust_scoring();
+        for i in 0..11 {
+            let value = if i % 2 == 0 { -80.0 } else { -81.0 };
+            assert!(detector.check("rsrp", "ue-1", value, i).is_empty());
+        }
+        assert!(detector.check("rsrp", "ue-1", -81.0, 11).is_empty());
+        let hit = detector.check("rsrp", "ue-1", -40.0, 12);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].expected_mean, -80.5);
+    }
+
+    /// #908: after a constant window the smallest scale decides. It is that of the
+    /// named metric only.
+    #[test]
+    fn a_constant_window_uses_the_smallest_scale_of_its_metric_908() {
+        let mut detector = AnomalyDetector::new(2.5, 200)
+            .with_min_samples(10)
+            .with_robust_scoring()
+            .with_min_scale("rsrp", 1.0);
+        for i in 0..20 {
+            detector.check("rsrp", "ue-1", -80.0, i);
+            detector.check("rsrp", "ue-2", -80.0, i);
+            detector.check("other", "ue-1", -80.0, i);
+        }
+        assert!(detector.check("rsrp", "ue-1", -81.0, 20).is_empty());
+        assert_eq!(detector.check("rsrp", "ue-2", -40.0, 20).len(), 1);
+        assert_eq!(detector.check("other", "ue-1", -81.0, 20).len(), 1);
+    }
+
+    /// #908: at the threshold there is no anomaly yet, above it there is one.
+    #[test]
+    fn the_smallest_scale_is_compared_with_the_threshold_908() {
+        for (value, found) in [(-82.5, false), (-82.6, true), (-77.5, false), (-77.4, true)] {
+            let mut detector = AnomalyDetector::new(2.5, 200)
+                .with_min_samples(10)
+                .with_robust_scoring()
+                .with_min_scale("rsrp", 1.0);
+            for i in 0..20 {
+                detector.check("rsrp", "ue-1", -80.0, i);
+            }
+            let hit = detector.check("rsrp", "ue-1", value, 20);
+            assert_eq!(!hit.is_empty(), found, "{value}: {hit:?}");
+        }
     }
 
     #[test]
