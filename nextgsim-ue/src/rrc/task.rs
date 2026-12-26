@@ -12500,6 +12500,8 @@ mod tests {
             camped_connected_and_keyed(&mut task, &mut rls_rx).await;
             task.handle_downlink_rrc(1, RrcChannel::DlDcch, OctetString::from_slice(&setup))
                 .await;
+            // The setup of the vector has none, and without it nothing is re-established
+            task.srb2 = Some(Srb2::ESTABLISHED);
             let before = task.as_security.clone().expect("keyed");
             radio
                 .give(RlsMessage::AssignCurrentCell { cell_id: 1 })
