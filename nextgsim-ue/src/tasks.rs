@@ -1013,8 +1013,8 @@ pub enum RlfCause {
     PduIdExists,
     /// PDU ID buffer full
     PduIdFull,
-    /// A DCCH message was repeated the maximum number of times without an
-    /// acknowledgement (TS 38.331 §5.3.10.3, #925).
+    /// A DCCH message (#925) or an RLC SDU of an AM DRB (#921) was repeated the
+    /// maximum number of times without an acknowledgement (TS 38.331 §5.3.10.3).
     MaxRetransmissions,
     /// Signal lost to connected cell
     SignalLostToConnectedCell,

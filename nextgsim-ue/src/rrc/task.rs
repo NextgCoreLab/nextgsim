@@ -6658,6 +6658,15 @@ impl RrcTask {
             );
             return;
         }
+        // TS 38.331 §5.3.10.3 is for a UE in RRC_CONNECTED. An RLC entity goes on
+        // repeating after its indication, so one more can come while the
+        // re-establishment for the first runs, and must not end it (#921).
+        if cause == RlfCause::MaxRetransmissions
+            && self.state_machine.state() != RrcState::Connected
+        {
+            debug!("Radio link failure ({cause:?}) without a connection to lose: ignored");
+            return;
+        }
         warn!("Radio link failure: {:?}", cause);
 
         // Map RLF cause to re-establishment trigger
@@ -12275,6 +12284,43 @@ mod tests {
     #[test]
     fn uplink_during_a_resume_is_protected_and_uses_no_count_twice_988() {
         run_async(uplink_at_every_step_988(Change988::Resume));
+    }
+
+    /// #921, TS 38.331 §5.3.10.3 and §5.3.7.2: the maximum number of retransmissions
+    /// starts a re-establishment, or without AS security ends the connection. A second
+    /// indication changes nothing.
+    #[test]
+    fn the_maximum_number_of_retransmissions_is_a_radio_link_failure_921() {
+        for secured in [true, false] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                if !secured {
+                    task.as_security = None;
+                }
+                while nas_rx.try_recv().is_ok() {}
+                let mut told = 0;
+                for _ in 0..2 {
+                    task.handle_radio_link_failure(RlfCause::MaxRetransmissions)
+                        .await;
+                    assert_eq!(task.reestablishment_proc.is_in_progress(), secured);
+                    assert_ne!(task.state_machine.state(), RrcState::Connected);
+                    while let Ok(msg) = nas_rx.try_recv() {
+                        told += i32::from(matches!(
+                            msg,
+                            TaskMessage::Message(NasMessage::RadioLinkFailure)
+                        ));
+                    }
+                }
+                assert_eq!(
+                    told,
+                    i32::from(!secured),
+                    "the NAS hears of a lost connection"
+                );
+            });
+        }
     }
 
     /// #704: what the RRC task told the RLS task's SDAP rules, in order:
