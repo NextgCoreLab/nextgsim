@@ -255,6 +255,7 @@ fn config(nrf: &str, senf: Option<&str>, key_dir: &std::path::Path) -> GnbConfig
             nrf_uri: nrf.to_string(),
             senf_uri: senf.map(str::to_string),
             nf_instance_id: "6b1d7e3c-0000-4000-8000-000000000713".into(),
+            nf_address: None,
             sene_id: "gnb-west".into(),
             position_enu_m: [-60.0, 0.0, 10.0],
             sensing_range_m: 90.0,
@@ -613,7 +614,7 @@ fn every_sen2_field_is_validated() {
     let good = config("http://nrf", None, dir.path()).sen2.unwrap();
     assert!(validate_config(&good).is_ok());
     type Mutate = fn(&mut Sen2Config);
-    let cases: [(&str, Mutate); 16] = [
+    let cases: [(&str, Mutate); 18] = [
         ("sen2.nrf_uri", |c| c.nrf_uri = " ".into()),
         ("sen2.senf_uri", |c| c.senf_uri = Some(String::new())),
         ("sen2.sene_id", |c| c.sene_id = String::new()),
@@ -621,6 +622,8 @@ fn every_sen2_field_is_validated() {
         ("sen2.sene_id", |c| c.sene_id = "gnb west".into()),
         ("sen2.sene_id", |c| c.sene_id = "gnb/west".into()),
         ("sen2.nf_instance_id", |c| c.nf_instance_id = String::new()),
+        ("sen2.nf_address", |c| c.nf_address = Some(String::new())),
+        ("sen2.nf_address", |c| c.nf_address = Some("gnb".into())),
         ("sen2.position_enu_m", |c| c.position_enu_m[1] = f64::NAN),
         ("sen2.position_enu_m", |c| c.position_enu_m[2] = 100_001.0),
         ("sen2.sensing_range_m", |c| c.sensing_range_m = 0.0),
@@ -1200,6 +1203,50 @@ async fn the_run_loop_reports_the_latest_scene_until_withdrawn() {
         .await
         .expect("the loop ends when its control channel closes")
         .unwrap();
+}
+
+/// TS 29.510 §6.1.6.2.2 NOTE 1 (nextgsim#909): the AF's profile has an address in the
+/// first registration and in the one after a heart-beat answered 404. It is the
+/// configured one, else the local one of the connection.
+#[tokio::test]
+async fn the_af_profile_has_an_address_in_each_registration() {
+    for (configured, member, value) in [
+        (None, "ipv4Addresses", json!(["127.0.0.1"])),
+        (Some("192.0.2.7"), "ipv4Addresses", json!(["192.0.2.7"])),
+        (Some("2001:db8::7"), "ipv6Addresses", json!(["2001:db8::7"])),
+        (Some("gnb.example.org"), "fqdn", json!("gnb.example.org")),
+    ] {
+        let inner = SenF::new().handler();
+        let stub = Stub::start(move |s, base| match s.method.as_str() {
+            "PUT" => (201, json!({"heartBeatTimer": 1}).to_string()),
+            "PATCH" => (404, String::new()),
+            _ => inner(s, base),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&stub.base, Some(&stub.base), dir.path());
+        cfg.sen2.as_mut().unwrap().nf_address = configured.map(str::to_string);
+        let mut c = Sen2Client::new(&cfg).unwrap();
+        c.step(&[], 0).await;
+        let puts = || -> Vec<Value> {
+            let seen = stub.seen();
+            let puts = seen.iter().filter(|s| s.method == "PUT");
+            puts.map(|s| serde_json::from_slice(&s.body).unwrap())
+                .collect()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while puts().len() < 2 {
+            assert!(tokio::time::Instant::now() < deadline, "{:?}", puts());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for profile in puts() {
+            assert_eq!(profile[member], value, "{configured:?}: {profile}");
+            let addresses = ["fqdn", "ipv4Addresses", "ipv6Addresses"];
+            let given = addresses.iter().filter(|m| profile.get(**m).is_some());
+            assert_eq!(given.count(), 1, "{profile}");
+        }
+        assert!(deregister(&c.registration()).await);
+    }
 }
 
 /// The AF profile is deregistered (DELETE) once, its heart-beat stopped; a

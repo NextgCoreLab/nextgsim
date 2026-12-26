@@ -1438,6 +1438,25 @@ impl MmOrchestrator {
             .handle_nas_container(container, &self.serving_cell_measurements)
     }
 
+    /// The 5GMM capability IE of a REGISTRATION REQUEST, octet 3 onwards (TS 24.501
+    /// §9.11.3.1).
+    ///
+    /// LPP is always set, because [`Self::handle_lpp_container`] answers LPP in every
+    /// configuration (§5.5.1.2.2, §5.5.1.3.2): an AMF that does not see the bit may tell
+    /// the LMF not to position the UE with LPP. RACS is what entitles the AMF to send a
+    /// UE radio capability ID or its deletion indication (§5.5.1.2.4). No other bit is
+    /// set. An absent octet 4 reads as "not supported".
+    fn five_gmm_capability(&self) -> Vec<u8> {
+        use nextgsim_nas::messages::mm::{
+            FIVE_GMM_CAPABILITY_OCTET3_LPP, FIVE_GMM_CAPABILITY_OCTET4_RACS,
+        };
+        let mut octets = vec![FIVE_GMM_CAPABILITY_OCTET3_LPP];
+        if self.racs_store_assigned_id {
+            octets.push(FIVE_GMM_CAPABILITY_OCTET4_RACS);
+        }
+        octets
+    }
+
     /// Handle an SLPP payload container that arrived in DL NAS TRANSPORT (payload
     /// container type `1100`, TS 24.501 §5.4.5.3.3 c1) and return the UL NAS
     /// TRANSPORT that answers it (nextgcore #557). `additional_info` is the DL
@@ -3420,17 +3439,8 @@ impl MmOrchestrator {
             req.ue_radio_capability_id = Some(racs_id.to_string());
             info!("RACS registration: presenting UE radio capability ID {racs_id}");
         }
-        // The 5GMM capability's RACS bit (TS 24.501 §9.11.3.1 octet 4 bit 8) is
-        // what entitles the AMF to send a UE radio capability ID or its deletion
-        // indication at all (§5.5.1.2.4); without it the network-side half of RACS
-        // can never reach this UE. Every other capability bit is 0: this UE
-        // supports none of them. Non-cleartext (§4.4.6), so `req` only.
-        if self.racs_store_assigned_id {
-            req.five_gmm_capability = Some(vec![
-                0x00,
-                nextgsim_nas::messages::mm::FIVE_GMM_CAPABILITY_OCTET4_RACS,
-            ]);
-        }
+        // Non-cleartext (§4.4.6), so `req` only.
+        req.five_gmm_capability = Some(self.five_gmm_capability());
 
         let mut plain = Vec::new();
         req.encode(&mut plain);
@@ -16164,34 +16174,36 @@ mod tests {
         );
     }
 
-    /// TS 24.501 §9.11.3.1: the full request carries a 5GMM capability IE with
-    /// the RACS bit (octet 4, bit 8) -- `10 02 00 80` -- and the plain cleartext
-    /// request does not (§4.4.6), and a UE with RACS switched off sets no bit.
+    /// TS 24.501 §9.11.3.1, §5.5.1.2.2, §5.5.1.3.2: the full request says that the UE
+    /// supports LPP (octet 3, bit 3) with RACS (octet 4, bit 8) on or off, for an initial
+    /// registration and for an update; an unprotected request has no 5GMM capability IE
+    /// (§4.4.6).
     #[test]
-    fn the_registration_request_advertises_racs_in_the_5gmm_capability() {
-        let mut orch = MmOrchestrator::from_config(test_identity(), &UeConfig::default());
-        let outputs = orch.start_registration(RegistrationType::InitialRegistration);
-        let full = orch
-            .last_registration_request
-            .clone()
-            .expect("full request");
-        let ie = [0x10u8, 0x02, 0x00, 0x80];
-        assert!(full.windows(4).any(|w| w == ie), "got {full:02X?}");
-        let plain = first_sent_pdu(&outputs);
-        assert!(
-            !plain.windows(4).any(|w| w == ie),
-            "non-cleartext IE leaked: {plain:02X?}"
-        );
-
-        let mut off = MmOrchestrator::from_config(test_identity(), &config_with_racs(false));
-        off.start_registration(RegistrationType::InitialRegistration);
-        let full = off.last_registration_request.clone().expect("full request");
-        assert_eq!(
-            RegistrationRequest::decode(&mut &full[3..])
-                .unwrap()
-                .five_gmm_capability,
-            None
-        );
+    fn the_registration_request_advertises_lpp_and_racs_in_the_5gmm_capability() {
+        for (racs, value) in [(true, vec![0x04u8, 0x80]), (false, vec![0x04])] {
+            for reg_type in [
+                RegistrationType::InitialRegistration,
+                RegistrationType::MobilityRegistrationUpdating,
+                RegistrationType::PeriodicRegistrationUpdating,
+            ] {
+                let mut orch =
+                    MmOrchestrator::from_config(test_identity(), &config_with_racs(racs));
+                let outputs = orch.start_registration(reg_type);
+                let full = orch
+                    .last_registration_request
+                    .clone()
+                    .expect("full request");
+                let ie = [&[0x10, value.len() as u8], value.as_slice()].concat();
+                assert!(
+                    full.windows(ie.len()).any(|w| w == ie),
+                    "{reg_type:?}, RACS {racs}: got {full:02X?}"
+                );
+                let sent = first_sent_pdu(&outputs);
+                assert_eq!(sent[1] & 0x0F, 0, "no security context: a plain message");
+                let sent = RegistrationRequest::decode(&mut &sent[3..]).expect("decodes");
+                assert_eq!(sent.five_gmm_capability, None, "{reg_type:?}, RACS {racs}");
+            }
+        }
     }
 
     fn racs_accept(id: Option<&str>, deletion: Option<u8>) -> RegistrationAccept {

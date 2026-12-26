@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nextgsim_common::config::GnbConfig;
 use nextgsim_demo::demo_log;
+use nextgsim_sbi_client::nrf::add_address;
 use nextgsim_sbi_client::{CcaKey, OAuth2Config, SbiClient, SbiClientConfig, SbiError, Scope};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -114,7 +115,7 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-/// The AF profile the exporter registers (TS 29.510 `NFProfile`).
+/// The AF profile the exporter registers (TS 29.510 `NFProfile`), without its address.
 pub fn nf_profile(nf_instance_id: &str) -> Value {
     json!({
         "nfInstanceId": nf_instance_id,
@@ -285,7 +286,12 @@ impl Exporter {
         }
         let id = &self.config.congestion_export.nf_instance_id;
         let uri = format!("{}/nnrf-nfm/v1/nf-instances/{id}", self.nrf);
-        match self.plain.put_json(&uri, &nf_profile(id), None).await {
+        let mut profile = nf_profile(id);
+        let answer = match add_address(&self.plain, &self.nrf, None, &mut profile).await {
+            Ok(()) => self.plain.put_json(&uri, &profile, None).await,
+            Err(e) => Err(e),
+        };
+        match answer {
             Ok(r) if r.status.is_success() => {
                 if self.registered_at.is_none() {
                     demo_log!(

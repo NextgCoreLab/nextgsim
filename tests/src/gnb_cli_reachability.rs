@@ -342,6 +342,57 @@ async fn discovers_gnb_and_executes_ue_suspend() {
     handle.abort();
 }
 
+/// nextgsim#904: `ue-list` of 2000 UEs arrives complete at `nr-cli`'s own client, which
+/// finds the gNB by name. The reply is about ten times a CLI datagram.
+#[tokio::test]
+async fn ue_list_of_2000_ues_arrives_complete() {
+    const UES: i32 = 2000;
+    let node_name = unique_node_name();
+    let (base, app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+        GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+    let app_tx = base.app_tx.clone();
+    let mut task = AppTask::new(base);
+    task.init_cli_server(node_name.clone())
+        .await
+        .expect("the CLI server binds and registers");
+    let handle = tokio::spawn(async move { task.run(app_rx).await });
+    for ue_id in 1..=UES {
+        app_tx
+            .send(AppMessage::UeContextUpdate(UeContextUpdate {
+                ue_id,
+                ran_ue_ngap_id: RAN_UE_NGAP_ID + i64::from(ue_id),
+                amf_ue_ngap_id: Some(AMF_UE_NGAP_ID + i64::from(ue_id)),
+            }))
+            .await
+            .expect("the App task takes the update");
+    }
+
+    let ask = move || {
+        let port = nextgsim_cli::proc_table::discover_node(&node_name)?.port;
+        nextgsim_cli::client::CliClient::connect(port, node_name)?.execute_command("ue-list")
+    };
+    // The task takes a command between two updates, so the first answer may be early.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let ids = loop {
+        let (output, is_error) = tokio::task::spawn_blocking(ask.clone())
+            .await
+            .expect("the client runs")
+            .expect("the gNB's answer is complete");
+        assert!(!is_error, "{output}");
+        let list: serde_yaml::Value = serde_yaml::from_str(&output).expect("YAML");
+        let ues = list["ues"].as_sequence().expect("a list of UEs");
+        let mut ids: Vec<i64> = ues.iter().map(|u| u["ue_id"].as_i64().unwrap()).collect();
+        ids.sort_unstable();
+        if ids.len() >= UES as usize || tokio::time::Instant::now() > deadline {
+            assert!(output.len() > 80_000, "{} octets", output.len());
+            break ids;
+        }
+    };
+    assert_eq!(ids, (1..=i64::from(UES)).collect::<Vec<_>>());
+
+    handle.abort();
+}
+
 /// A command naming a DIFFERENT node is ignored, so two instances sharing the host
 /// do not answer each other's traffic.
 ///

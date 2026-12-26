@@ -15,7 +15,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::net::UdpSocket as TokioUdpSocket;
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, UdpSocket as TokioUdpSocket};
 
 /// Directory where process table entries are stored
 pub const PROC_TABLE_DIR: &str = "/tmp/nextgsim.proc-table/";
@@ -30,8 +33,12 @@ pub const VERSION_MINOR: u8 = 0;
 /// Version information for compatibility checking - patch version
 pub const VERSION_PATCH: u8 = 0;
 
-/// Maximum buffer size for receiving messages
+/// Maximum buffer size for receiving messages, and the longest message sent as one
+/// datagram. A longer reply goes over TCP ([`CliMessageType::Stream`]).
 const CMD_BUFFER_SIZE: usize = 8192;
+
+/// How long a reply over TCP waits for the client and for its reading.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// CLI message types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +54,9 @@ pub enum CliMessageType {
     Result = 3,
     /// Command message (from CLI to instance)
     Command = 4,
+    /// The reply is too long for a datagram and waits on a TCP port of the same address.
+    /// The value is `<port> <length> <result|error>`, the length in octets.
+    Stream = 5,
 }
 
 impl TryFrom<u8> for CliMessageType {
@@ -59,6 +69,7 @@ impl TryFrom<u8> for CliMessageType {
             2 => Ok(CliMessageType::Error),
             3 => Ok(CliMessageType::Result),
             4 => Ok(CliMessageType::Command),
+            5 => Ok(CliMessageType::Stream),
             _ => Err(()),
         }
     }
@@ -616,7 +627,11 @@ impl CliServer {
         }
     }
 
-    /// Sends a response to the CLI tool
+    /// Sends a response to the CLI tool.
+    ///
+    /// A response that does not fit into the client's datagram buffer waits on a TCP port
+    /// for the client, which is told the port and the length. The caller does not wait
+    /// for the transfer.
     pub async fn send_response(&self, response: CliResponse) -> std::io::Result<()> {
         let msg = if response.is_error {
             CliMessage::error(response.client_addr, "", &response.message)
@@ -624,10 +639,41 @@ impl CliServer {
             CliMessage::result(response.client_addr, "", &response.message)
         };
 
-        let data = msg.encode();
+        let mut data = msg.encode();
+        if data.len() > CMD_BUFFER_SIZE {
+            data = Self::offer_stream(response).await?.encode();
+            return self.socket.send_to(&data, msg.client_addr).await.map(drop);
+        }
         self.socket.send_to(&data, response.client_addr).await?;
 
         Ok(())
+    }
+
+    /// Offers `response` on a TCP port to one connection, and returns the message that
+    /// tells the client so.
+    async fn offer_stream(response: CliResponse) -> std::io::Result<CliMessage> {
+        let listener = TcpListener::bind(format!("{CMD_SERVER_IP}:0")).await?;
+        let port = listener.local_addr()?.port();
+        let kind = if response.is_error { "error" } else { "result" };
+        let offer = CliMessage {
+            msg_type: CliMessageType::Stream,
+            node_name: String::new(),
+            value: format!("{port} {} {kind}", response.message.len()),
+            client_addr: response.client_addr,
+        };
+        tokio::spawn(async move {
+            let transfer = async {
+                let (mut stream, _) = listener.accept().await?;
+                stream.write_all(response.message.as_bytes()).await?;
+                stream.shutdown().await
+            };
+            match tokio::time::timeout(STREAM_TIMEOUT, transfer).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("CLI reply over TCP failed: {e}"),
+                Err(_) => tracing::warn!("CLI reply over TCP was not fetched in time"),
+            }
+        });
+        Ok(offer)
     }
 
     /// Sends an error response to the CLI tool
@@ -735,6 +781,7 @@ mod tests {
         assert_eq!(CliMessageType::try_from(2), Ok(CliMessageType::Error));
         assert_eq!(CliMessageType::try_from(3), Ok(CliMessageType::Result));
         assert_eq!(CliMessageType::try_from(4), Ok(CliMessageType::Command));
+        assert_eq!(CliMessageType::try_from(5), Ok(CliMessageType::Stream));
         assert!(CliMessageType::try_from(255).is_err());
     }
 

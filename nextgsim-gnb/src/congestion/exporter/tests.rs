@@ -190,6 +190,8 @@ async fn statistics_mode_posts_the_measured_report_with_a_token() {
         .expect("NRF registration");
     let profile: Value = serde_json::from_slice(&reg.body).unwrap();
     assert_eq!(profile["nfType"], "AF");
+    // TS 29.510 §6.1.6.2.2 NOTE 1 (nextgsim#909).
+    assert_eq!(profile["ipv4Addresses"], json!(["127.0.0.1"]));
     let disc = seen
         .iter()
         .find(|s| s.path.starts_with("/nnrf-disc/"))

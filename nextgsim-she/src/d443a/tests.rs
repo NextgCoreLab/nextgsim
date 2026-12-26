@@ -837,6 +837,7 @@ async fn the_af_profile_is_kept_registered_at_the_nrf_471() {
     let task = tokio::spawn(super::keep_registered(
         nrf.api_root.clone(),
         "3f6d7a8e-0000-4000-8000-000000000471".into(),
+        None,
         SbiClientConfig {
             timeout: Duration::from_secs(1),
             ..SbiClientConfig::default()
@@ -882,6 +883,7 @@ async fn a_profile_the_nrf_lost_is_registered_again_556() {
     let task = tokio::spawn(super::keep_registered(
         nrf.api_root.clone(),
         "3f6d7a8e-0000-4000-8000-000000000556".into(),
+        None,
         SbiClientConfig {
             timeout: Duration::from_secs(1),
             ..SbiClientConfig::default()

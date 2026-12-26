@@ -151,13 +151,14 @@ pub async fn ees_client(
             .map_err(|e| e.to_string())?;
     }
     if o.register {
-        let hb = register_af(&o.nrf, &o.nf_instance_id, base.clone()).await?;
+        let hb = register_af(&o.nrf, &o.nf_instance_id, None, base.clone()).await?;
         // The NRF suspends a profile whose heart-beat lapses, and then refuses
         // this client's next token request: NF Heart-Beat (TS 29.510
         // §5.2.2.3.2) at half the heartBeatTimer the NRF answered.
         tokio::spawn(keep_registered(
             o.nrf.clone(),
             o.nf_instance_id.clone(),
+            None,
             base.clone(),
             beat_every(hb),
         ));
@@ -185,5 +186,5 @@ pub(crate) async fn register_af_for_test(
     id: &str,
     base: SbiClientConfig,
 ) -> Result<u64, String> {
-    register_af(nrf, id, base).await
+    register_af(nrf, id, None, base).await
 }
