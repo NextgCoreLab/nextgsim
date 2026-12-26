@@ -488,16 +488,13 @@ impl UeApp {
 
         // MM procedure orchestrator: owns the MM state machine, the NAS
         // timers and the NAS security context (TS 24.501 Section 5)
-        let suci = match build_suci_from_config(&task_base.config) {
-            Ok(suci) => suci,
-            Err(e) => {
-                // No fallback to the null scheme: a UE configured for ECIES
-                // must not reveal its SUPI (TS 33.501 Section 6.12)
-                error!("Cannot build SUCI from configuration: {e}; NAS task aborting");
-                return;
-            }
-        };
-        let identity = MmUeIdentity::from_config(&task_base.config, suci);
+        if let Err(e) = build_suci_from_config(&task_base.config) {
+            // No fallback to the null scheme: a UE configured for ECIES
+            // must not reveal its SUPI (TS 33.501 Section 6.12)
+            error!("Cannot build SUCI from configuration: {e}; NAS task aborting");
+            return;
+        }
+        let identity = MmUeIdentity::from_config(&task_base.config);
         // TS 24.501 Annex C.1: rehydrate the 5G-GUTI, last visited TAI, update
         // status and native NAS security context when the operator configured a
         // state file, so a restart registers GUTI-first with the stored ngKSI
@@ -1259,17 +1256,6 @@ impl UeApp {
                             let dnn = apn.clone().or_else(|| {
                                 sm_session_params.first().and_then(|p| p.dnn.clone())
                             });
-                            // An XR DNN (xr/xr-split/xr-haptic) implies a
-                            // requested XR 5QI so the SM orchestrator marks the
-                            // session as XR (mirrors the SMF DNN→5QI mapping).
-                            let requested_5qi = dnn.as_deref().and_then(|d| {
-                                match d.to_ascii_lowercase().as_str() {
-                                    "xr" | "xr-cloud" | "xr-gaming" => Some(82),
-                                    "xr-split" => Some(84),
-                                    "xr-haptic" => Some(85),
-                                    _ => None,
-                                }
-                            });
                             // MINT (Rel-18, TS 23.761, #419): a CLI-triggered
                             // session is this instance's, so its subscription's.
                             let subscription_index = task_base.config.subscription_index();
@@ -1281,7 +1267,6 @@ impl UeApp {
                                     .first()
                                     .and_then(|p| p.s_nssai.clone()),
                                 emergency: false,
-                                requested_5qi,
                                 subscription_index,
                             };
                             info!(
@@ -2081,9 +2066,7 @@ async fn handle_unmanaged_mm_message(
 ) {
     use nextgsim_nas::enums::MmMessageType;
     use nextgsim_nas::ies::RegistrationType;
-    use nextgsim_nas::messages::mm::{
-        DlNasTransport, IdentityRequest, IdentityResponse, Ie5gsMobileIdentity, MobileIdentityType,
-    };
+    use nextgsim_nas::messages::mm::{DlNasTransport, IdentityRequest};
     use nextgsim_ue::nas::mm::MmSubState;
 
     let Ok(msg_type) = MmMessageType::try_from(plain[2]) else {
@@ -2096,35 +2079,7 @@ async fn handle_unmanaged_mm_message(
             // Decode Identity Request (decode consumes the full message)
             match IdentityRequest::decode(&mut plain.as_slice()) {
                 Ok(id_req) => {
-                    info!("Identity Request - Type: {:?}", id_req.identity_type.value);
-
-                    // TS 24.501 §5.4.3.3 b): reuse the stored SUCI while T3519 is
-                    // running; otherwise build a fresh one, store it and arm
-                    // T3519 so the frequency limit (TS 33.501 §6.12.4) applies.
-                    let suci_data = if let Some(stored) = orch.stored_suci_while_t3519_running() {
-                        debug!("Reusing stored SUCI for Identity Response (T3519 running)");
-                        stored
-                    } else {
-                        match build_suci_from_config(&task_base.config) {
-                            Ok(fresh) => {
-                                orch.store_suci_and_arm_t3519(fresh.clone());
-                                fresh
-                            }
-                            Err(e) => {
-                                warn!("Cannot answer Identity Request: SUCI build failed: {e}");
-                                return;
-                            }
-                        }
-                    };
-                    let mobile_identity =
-                        Ie5gsMobileIdentity::new(MobileIdentityType::Suci, suci_data);
-
-                    let id_response = IdentityResponse::new(mobile_identity);
-                    let mut nas_pdu = Vec::new();
-                    id_response.encode(&mut nas_pdu);
-                    let nas_pdu = orch.protect_if_active(nas_pdu);
-
-                    info!("Sending Identity Response, PDU len={}", nas_pdu.len());
+                    let nas_pdu = orch.identity_response(id_req.identity_type.value);
                     *pdu_counter += 1;
                     let _ = task_base
                         .rrc_tx
@@ -2698,8 +2653,7 @@ mod tests {
         let (task_manager, mut app_rx, _nas_rx, _rrc_rx, _rls_rx) =
             TaskManager::new(config.clone(), 16);
         let task_base = task_manager.task_base();
-        let suci = build_suci_from_config(&config).unwrap_or_default();
-        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config, suci));
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
         let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
         let mut pdu_counter = 0;
         let ambr = IeSessionAmbr::new(0x06, 300, 0x06, 100);
@@ -2740,8 +2694,7 @@ mod tests {
         let config = UeConfig::default();
         let (task_manager, mut app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
             TaskManager::new(config.clone(), 16);
-        let suci = build_suci_from_config(&config).unwrap_or_default();
-        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config, suci));
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
         let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
         let session_type = PduSessionTypeValue::Ipv4;
         let rules = [1, 0, 6, 0x31, 0x31, 1, 1, 255, 9];
@@ -2808,7 +2761,6 @@ mod tests {
                 s_nssai: None,
                 apn: Some((*d).to_string()),
                 is_emergency: false,
-                requested_5qi: None,
             })
             .collect();
 
@@ -2946,8 +2898,7 @@ mod tests {
         let (task_manager, _app_rx, _nas_rx, _rrc_rx, _rls_rx) =
             TaskManager::new(config.clone(), 16);
         let task_base = task_manager.task_base();
-        let suci = build_suci_from_config(&config).unwrap_or_default();
-        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config, suci));
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
         let mut sm_orch = SmOrchestrator::new();
         let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
         let mut pdu_counter = 0;
@@ -2995,9 +2946,8 @@ mod tests {
         use nextgsim_ue::rrc::cell_selection::CellCategory;
 
         let config = UeConfig::default();
-        let suci = build_suci_from_config(&config).unwrap_or_default();
         let switched_off = || {
-            let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config, suci.clone()));
+            let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
             orch.set_serving_tai([0x99, 0xF9, 0x07, 0, 0, 1]);
             orch.start_deregistration_for(DeregistrationCause::SwitchOff);
             assert_eq!(orch.state().mm_substate(), MmSubState::Null, "precondition");
@@ -3262,6 +3212,22 @@ mod tests {
             suci,
             vec![0x01, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10]
         );
+    }
+
+    /// #1004: a session on an XR DNN names it. The former `requested_5qi`, which never
+    /// reached the network, is refused.
+    #[test]
+    fn an_xr_session_names_its_dnn_1004() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/features/ue-xr.yaml");
+        let config = load_and_validate_ue_config(path).expect("valid");
+        let dnns: Vec<_> = config.sessions.iter().map(|s| s.apn.as_deref()).collect();
+        assert_eq!(dnns, [Some("internet"), Some("xr")]);
+
+        let yaml = "{type: Ipv4, s_nssai: null, apn: xr, is_emergency: false}";
+        let parse = serde_yaml::from_str::<nextgsim_common::config::SessionConfig>;
+        assert!(parse(yaml).is_ok());
+        let err = parse(&yaml.replace('}', ", requested_5qi: 82}")).expect_err("refused");
+        assert!(err.to_string().contains("requested_5qi"), "{err}");
     }
 
     /// #462: the shipped route configs validate; a config that sets both

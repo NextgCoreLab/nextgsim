@@ -227,8 +227,8 @@ builds a `PduSessionEstablishmentRequest` and wraps it in a `UlNasTransport`
 (`PayloadContainerType::N1SmInformation`) per TS 24.501 §5.4.5 (per code comments);
 the plain PDU is then protected by the **MM** security context in
 `process_sm_outputs` (`orch.protect_if_active(plain)`) before transmission —
-5GSM never carries its own security. The XR-DNN→5QI mapping (Rel-18) and the MINT
-subscription routing are applied here too.
+5GSM never carries its own security. The MINT subscription routing is applied here
+too.
 
 ### Driving registration from the UE side
 
