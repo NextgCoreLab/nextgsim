@@ -28,6 +28,7 @@ use nextgsim_rls::{
     RlsMessage as RlsProtocolMessage, RlsPduTransmission, RlsPduTransmissionAck, RrcChannel,
     ShadowedModel, Shadowing, SimCoord, SrbPoll, SrbReceived, SrbReceiver, SrbSender, SrbSequence,
 };
+use nextgsim_rrc::procedures::counter_check::CountInfo;
 use nextgsim_rrc::procedures::drb_l2_config::{DrbRlcMode, DRB_RLC_SN_SIZE};
 
 /// Default RLS port for gNB
@@ -406,6 +407,30 @@ impl RlsTask {
             self.released_drbs.insert((ue_id, drb_id));
         }
         debug!("UE[{ue_id}]: DRB(s) {drb_ids:?} released");
+    }
+
+    /// The COUNTs of the last packet each DRB of `ue_id` sent and received (#938).
+    /// Without `drb-pdcp` a DRB has no PDCP entity, so there are none.
+    #[cfg_attr(not(feature = "drb-pdcp"), allow(unused_variables))]
+    fn drb_counts(&self, ue_id: i32) -> Vec<CountInfo> {
+        #[cfg(feature = "drb-pdcp")]
+        {
+            self.pdcp_entities
+                .iter()
+                .filter(|((ue, _), _)| *ue == ue_id)
+                .filter_map(|((_, drb_id), pdcp)| {
+                    Some(CountInfo {
+                        drb_id: u8::try_from(*drb_id).ok()?,
+                        uplink: pdcp.rx_next().saturating_sub(1),
+                        downlink: pdcp.tx_count_for_next_sdu().saturating_sub(1),
+                    })
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "drb-pdcp"))]
+        {
+            Vec::new()
+        }
     }
 
     /// Drop the L2 entities of one DRB, with the keys, and its record.
@@ -2107,6 +2132,10 @@ impl Task for RlsTask {
                                 }
                                 RlsMessage::ReleaseSessionDrbs { ue_id, drb_ids } => {
                                     self.release_session_drbs(ue_id, &drb_ids);
+                                }
+                                RlsMessage::ReadDrbCounts { ue_id } => {
+                                    let counts = self.drb_counts(ue_id);
+                                    self.to_rrc.send(RrcMessage::DrbCounts { ue_id, counts });
                                 }
                                 RlsMessage::RegisterSessionDrbs { ue_id, psi, drb_ids } => {
                                     self.register_session_drbs(ue_id, psi, &drb_ids);
@@ -3906,6 +3935,37 @@ mod tests {
             }
             other => panic!("expected the SDU at GTP, got {other:?}"),
         }
+    }
+
+    /// #938: the COUNTs of the last packets, seen from the UE: its uplink is what this
+    /// gNB received. Only the DRBs of the UE asked for.
+    #[cfg(feature = "drb-pdcp")]
+    #[tokio::test]
+    async fn the_counts_of_a_ues_drbs_938() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base);
+        let mut ue = Pdcp::new(PdcpConfig::default());
+        for _ in 0..3 {
+            ue.submit_sdu(&[0x45; 20], 0);
+        }
+        for pdu in ue.take_transmittable(0) {
+            task.pdcp_entity_for(1, 1)
+                .receive_pdu(&pdu, 0)
+                .expect("a PDU");
+        }
+        for _ in 0..5 {
+            task.pdcp_entity_for(1, 1).submit_sdu(&[0x45; 20], 0);
+        }
+        task.pdcp_entity_for(2, 4);
+        let count = |drb_id, uplink, downlink| CountInfo {
+            drb_id,
+            uplink,
+            downlink,
+        };
+        assert_eq!(task.drb_counts(1), [count(1, 2, 4)]);
+        assert_eq!(task.drb_counts(2), [count(4, 0, 0)], "nothing carried yet");
+        assert!(task.drb_counts(3).is_empty());
     }
 
     /// #988: a released DRB has no entity any more, and what still comes on it makes

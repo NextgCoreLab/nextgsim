@@ -200,6 +200,15 @@ impl AppTask {
             }
         }
 
+        if let GnbCliCommandType::CounterCheck { ue_id } = command {
+            if !response.is_error {
+                let msg = RrcMessage::CounterCheck { ue_id };
+                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
+                    error!("Failed to send the counter check to RRC: {e}");
+                }
+            }
+        }
+
         // Handle UE release if requested
         if let GnbCliCommandType::UeRelease { ue_id } = command {
             if !response.is_error {

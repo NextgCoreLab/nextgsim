@@ -449,6 +449,9 @@ pub struct PathSwitchRequestAcknowledgeParams {
     pub next_hop_chaining_count: u8,
     /// Next Hop NH key (256 bits)
     pub next_hop_nh: [u8; 32],
+    /// New Security Context Indicator (TS 38.413 §9.2.3.9): the pair is a new initial
+    /// `KgNB` with NCC 0 (TS 33.501 §6.9.2.3.2)
+    pub new_security_context: bool,
     /// Switched PDU sessions
     pub switched_sessions: Vec<SwitchedSessionItem>,
     /// UE Radio Capability ID (optional, TS 38.413 §9.2.3.9 / §9.3.1.142) -- RACS.
@@ -466,6 +469,9 @@ pub struct PathSwitchRequestAcknowledgeData {
     pub next_hop_chaining_count: u8,
     /// Next Hop NH key (256 bits)
     pub next_hop_nh: [u8; 32],
+    /// New Security Context Indicator (TS 38.413 §9.2.3.9): the pair is a new initial
+    /// `KgNB` with NCC 0 (TS 33.501 §6.9.2.3.2)
+    pub new_security_context: bool,
     /// Switched PDU sessions
     pub switched_sessions: Vec<SwitchedSessionItem>,
     /// UE Radio Capability ID (optional) -- RACS. TS 23.502 §4.9.1.2.2 step 7: when
@@ -545,6 +551,17 @@ pub fn build_path_switch_request_acknowledge(
         ),
     });
 
+    // IE: NewSecurityContextInd (optional)
+    if params.new_security_context {
+        protocol_ies.push(PathSwitchRequestAcknowledgeProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_NEW_SECURITY_CONTEXT_IND),
+            criticality: Criticality(Criticality::REJECT),
+            value: PathSwitchRequestAcknowledgeProtocolIEs_EntryValue::Id_NewSecurityContextInd(
+                NewSecurityContextInd(NewSecurityContextInd::TRUE),
+            ),
+        });
+    }
+
     // IE: PDUSessionResourceSwitchedList (optional but expected on success)
     if !params.switched_sessions.is_empty() {
         let mut items = Vec::with_capacity(params.switched_sessions.len());
@@ -615,6 +632,7 @@ pub fn parse_path_switch_request_acknowledge(
     let mut amf_ue_ngap_id = None;
     let mut ran_ue_ngap_id = None;
     let mut security_context: Option<(u8, [u8; 32])> = None;
+    let mut new_security_context = false;
     let mut switched_sessions = Vec::new();
     let mut ue_radio_capability_id = None;
 
@@ -637,6 +655,9 @@ pub fn parse_path_switch_request_acknowledge(
                     }
                 }
                 security_context = Some((ctx.next_hop_chaining_count.0, nh));
+            }
+            PathSwitchRequestAcknowledgeProtocolIEs_EntryValue::Id_NewSecurityContextInd(ind) => {
+                new_security_context = ind.0 == NewSecurityContextInd::TRUE;
             }
             PathSwitchRequestAcknowledgeProtocolIEs_EntryValue::Id_PDUSessionResourceSwitchedList(
                 list,
@@ -665,6 +686,7 @@ pub fn parse_path_switch_request_acknowledge(
             .ok_or(PathSwitchError::MissingMandatoryIe("RAN-UE-NGAP-ID"))?,
         next_hop_chaining_count,
         next_hop_nh,
+        new_security_context,
         switched_sessions,
         ue_radio_capability_id,
     })
@@ -874,6 +896,7 @@ mod tests {
             ran_ue_ngap_id: 7,
             next_hop_chaining_count: 2,
             next_hop_nh: [0x5A; 32],
+            new_security_context: true,
             switched_sessions: vec![SwitchedSessionItem {
                 pdu_session_id: 5,
                 ul_tunnel: Some(GtpTunnelInfo {
@@ -892,6 +915,7 @@ mod tests {
             params.next_hop_chaining_count
         );
         assert_eq!(decoded.next_hop_nh, params.next_hop_nh);
+        assert!(decoded.new_security_context);
         assert_eq!(decoded.switched_sessions, params.switched_sessions);
     }
 
@@ -920,6 +944,7 @@ mod tests {
             ran_ue_ngap_id: 2,
             next_hop_chaining_count: 3,
             next_hop_nh: [0x11; 32],
+            new_security_context: false,
             switched_sessions: vec![
                 SwitchedSessionItem {
                     pdu_session_id: 1,

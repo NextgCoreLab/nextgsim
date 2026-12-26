@@ -370,8 +370,8 @@ All of the following are grounded in the current source, not in spec text:
   interface IPs, `ntn_config`) that feed the `GnbConfig` used throughout this
   chapter.
 - [nr-cli Reference](../cli-reference.md): the `info`/`status`/`amf-list`/
-  `ue-list`/`ue-info`/`ue-release`/`ue-suspend`/`xn-path-switch` commands the
-  App task serves.
+  `ue-list`/`ue-info`/`ue-release`/`counter-check`/`ue-suspend`/`xn-path-switch`
+  commands the App task serves.
 - [Registration flow](../concepts/registration-flow.md): the end-to-end control
   path that threads RLS → RRC → NGAP → SCTP → AMF.
 - [PDU session & user plane](../concepts/pdu-session-userplane.md): the RLC →
