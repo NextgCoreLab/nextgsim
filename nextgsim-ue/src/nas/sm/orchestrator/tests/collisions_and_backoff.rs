@@ -264,6 +264,39 @@ fn a_27_or_29_deactivated_bars_for_good_864() {
     }
 }
 
+/// #1038, §5.5.2.3.2: "re-registration required" stops the running back-off timers, for
+/// congestion control and not. The configured session is asked for again after the
+/// registration. A deactivated timer does not run, and goes on to bar.
+#[test]
+fn a_re_registration_stops_the_running_backoffs_1038() {
+    for cause in [
+        SmCause::InsufficientResources,
+        SmCause::InsufficientResourcesForSliceAndDnn,
+        SmCause::InsufficientResourcesForSlice,
+        SmCause::MissingOrUnknownDnn,
+        SmCause::UserAuthenticationFailed,
+    ] {
+        for (value, runs) in [(two_s(30), true), (BACKOFF_DEACTIVATED, false)] {
+            let (mut orch, ids) = configured(&[test_params()]);
+            let (psi, pti) = ids[0];
+            deliver(&mut orch, reject_bytes(psi, pti, cause, Some(value)), psi);
+            orch.release_all_locally();
+            assert!(orch.is_backed_off(Some(&[0x01]), Some("internet")));
+            assert!(orch.establish_default_sessions(&[test_params()]).is_empty());
+
+            orch.stop_running_backoffs();
+            let barred = orch.is_backed_off(Some(&[0x01]), Some("internet"));
+            assert_eq!(barred, !runs, "{cause:?}");
+            let outs = orch.establish_default_sessions(&[test_params()]);
+            if runs {
+                one_request(&outs);
+            } else {
+                assert!(outs.is_empty(), "{cause:?}");
+            }
+        }
+    }
+}
+
 /// §6.4.1.4.3: without a Back-off timer value #8, #27, #32, #33 and #70 use the
 /// SM Retry Timer. #29 starts nothing, and is not asked for again.
 #[test]

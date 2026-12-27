@@ -1573,6 +1573,7 @@ async fn process_mm_outputs(
                     process_sm_outputs(sm_outs, orch, task_base, tun_tx, pdu_counter).await;
                 }
             }
+            MmOutput::StopSessionBackoffTimers => sm_orch.stop_running_backoffs(),
             MmOutput::RequestRrcResume => {
                 // TS 24.501 §5.3.1.4 b) (#726): uplink user data for a suspended
                 // user plane; RRC resumes the connection (TS 38.331 §5.3.13.2).

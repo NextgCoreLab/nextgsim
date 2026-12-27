@@ -1567,6 +1567,22 @@ impl SmOrchestrator {
         outs
     }
 
+    /// The network de-registered the UE with "re-registration required": the back-off
+    /// timers stop "if running" (TS 24.501 §5.5.2.3.2), those for congestion control and
+    /// the others. A deactivated one does not run. What it bars stays barred.
+    pub fn stop_running_backoffs(&mut self) {
+        self.backoff.retain(|key, entry| {
+            let running = entry.timer.is_some();
+            if running {
+                info!(
+                    "{} for {key:?} stopped: re-registration required",
+                    entry.name
+                );
+            }
+            !running
+        });
+    }
+
     // ========================================================================
     // Timer driving
     // ========================================================================
