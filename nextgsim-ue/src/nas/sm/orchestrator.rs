@@ -36,9 +36,10 @@ use nextgsim_nas::header::PlainSmHeader;
 use nextgsim_nas::ies::ie1::{PayloadContainerType, RequestType};
 use nextgsim_nas::messages::mm::{DlNasTransport, UlNasTransport};
 use nextgsim_nas::messages::sm::{
-    IeDnn, IeIntegrityProtectionMaxDataRate, IePduAddress, IeSelectedPduSessionType,
-    IeSelectedSscMode, IeSessionAmbr, PduAddressType, PduSessionEstablishmentAccept,
-    PduSessionEstablishmentReject, PduSessionEstablishmentRequest, PduSessionModificationCommand,
+    authentication_complete, eap_of_authentication_command, eap_of_authentication_result, IeDnn,
+    IeIntegrityProtectionMaxDataRate, IePduAddress, IeSelectedPduSessionType, IeSelectedSscMode,
+    IeSessionAmbr, PduAddressType, PduSessionEstablishmentAccept, PduSessionEstablishmentReject,
+    PduSessionEstablishmentRequest, PduSessionModificationCommand,
     PduSessionModificationCommandReject, PduSessionModificationComplete,
     PduSessionModificationReject, PduSessionModificationRequest, PduSessionReleaseCommand,
     PduSessionReleaseComplete, PduSessionReleaseReject, PduSessionReleaseRequest,
@@ -55,6 +56,7 @@ use super::procedure::{
     SM_TIMER_T3582,
 };
 use super::qos::{QosDeletions, QosRefusal, SessionQos};
+use super::secondary_auth::{self, DnCredentials};
 
 /// Maximum PDU session identity value (TS 24.501 Section 9.4)
 pub const PSI_MAX: u8 = 15;
@@ -685,6 +687,8 @@ pub struct SmOrchestrator {
     /// taken, so a hold is bounded even when no connection comes (#424
     /// review).
     held_retransmissions: std::collections::BTreeMap<u8, std::time::Instant>,
+    /// The credentials for the secondary authentication, per DNN
+    dn_credentials: Vec<DnCredentials>,
 }
 
 impl Default for SmOrchestrator {
@@ -713,7 +717,13 @@ impl SmOrchestrator {
             retries: Vec::new(),
             reestablish_released: true,
             held_retransmissions: std::collections::BTreeMap::new(),
+            dn_credentials: Vec::new(),
         }
+    }
+
+    /// Sets the credentials for the secondary authentication by a DN-AAA server.
+    pub fn set_dn_credentials(&mut self, credentials: Vec<DnCredentials>) {
+        self.dn_credentials = credentials;
     }
 
     /// Whether a configured PDU session the network released by
@@ -1300,6 +1310,12 @@ impl SmOrchestrator {
         req.sm_capability = Some(vec![0x00]);
         if params.session_type == PduSessionTypeValue::Ethernet {
             req.extended_protocol_config_options = Some(super::pco::ethernet_mtu_request());
+        }
+        // TS 24.501 §6.4.1.2: only a non-emergency session has it
+        if !params.emergency {
+            req.sm_pdu_dn_request_container =
+                DnCredentials::of(&self.dn_credentials, params.dnn.as_deref())
+                    .and_then(DnCredentials::identity_for_request);
         }
         let mut sm_pdu = Vec::new();
         req.encode(&mut sm_pdu);
@@ -1950,6 +1966,12 @@ impl SmOrchestrator {
             NasSmMessageType::PduSessionEstablishmentReject => {
                 self.handle_establishment_reject(body, psi, pti)
             }
+            NasSmMessageType::PduSessionAuthenticationCommand => {
+                self.handle_authentication_command(body, psi, pti)
+            }
+            NasSmMessageType::PduSessionAuthenticationResult => {
+                self.handle_authentication_result(body, psi, pti)
+            }
             NasSmMessageType::PduSessionModificationCommand => {
                 self.handle_modification_command(body, psi, pti)
             }
@@ -1996,6 +2018,65 @@ impl SmOrchestrator {
         Ok(())
     }
 
+    /// The parameters of the PDU session `psi` that a PDU SESSION AUTHENTICATION COMMAND or
+    /// RESULT with `pti` is for; else what the UE sends for a message it does not take.
+    fn session_to_authenticate(&self, psi: u8, pti: u8) -> Result<SmSessionParams, Vec<SmOutput>> {
+        match pti {
+            0 => {}
+            // TS 24.501 §7.3.1 f): a reserved value
+            255 => return Err(Vec::new()),
+            // §7.3.1 d)
+            _ => return Err(self.send_sm_status(psi, pti, SmCause::InvalidPtiValue)),
+        }
+        match self.session(psi) {
+            // §6.3.1.2.4 a), §6.3.1.3.2 a)
+            None => Err(self.send_sm_status(psi, pti, SmCause::InvalidPduSessionIdentity)),
+            // The same b): the release of the UE goes on
+            Some(session) if session.state == PsState::InactivePending => Err(Vec::new()),
+            Some(session) => Ok(session.params.clone()),
+        }
+    }
+
+    /// PDU SESSION AUTHENTICATION COMMAND (TS 24.501 §6.3.1.2)
+    fn handle_authentication_command(&mut self, body: &[u8], psi: u8, pti: u8) -> Vec<SmOutput> {
+        let params = match self.session_to_authenticate(psi, pti) {
+            Ok(params) => params,
+            Err(outs) => return outs,
+        };
+        let Some(eap) = eap_of_authentication_command(body) else {
+            warn!("Authentication Command for PSI {psi} without a usable EAP message");
+            return self.send_sm_status(psi, pti, SmCause::InvalidMandatoryInformation);
+        };
+        self.stop_backoff_for(&params, "PDU SESSION AUTHENTICATION COMMAND");
+        let credentials = DnCredentials::of(&self.dn_credentials, params.dnn.as_deref());
+        if credentials.is_none() {
+            warn!(
+                "The network authenticates PDU session {psi}, and there is no secondary_auth for \
+                 the DNN {:?}",
+                params.dnn
+            );
+        }
+        let Some(complete) = secondary_auth::answer(credentials, eap)
+            .and_then(|answer| authentication_complete(psi, &answer))
+        else {
+            warn!("Authentication Command for PSI {psi}: the EAP message is discarded");
+            return Vec::new();
+        };
+        info!("Sending PDU Session Authentication Complete: PSI={psi}");
+        vec![SmOutput::SendNasPdu(build_ul_transport(
+            complete, psi, None, None, None,
+        ))]
+    }
+
+    /// PDU SESSION AUTHENTICATION RESULT (TS 24.501 §6.3.1.3)
+    fn handle_authentication_result(&mut self, body: &[u8], psi: u8, pti: u8) -> Vec<SmOutput> {
+        if let Err(outs) = self.session_to_authenticate(psi, pti) {
+            return outs;
+        }
+        secondary_auth::log_end(psi, eap_of_authentication_result(body));
+        Vec::new()
+    }
+
     /// PDU Session Establishment Accept (TS 24.501 6.4.1.3)
     fn handle_establishment_accept(&mut self, body: &[u8], psi: u8, pti: u8) -> Vec<SmOutput> {
         if let Err(cause) =
@@ -2035,6 +2116,7 @@ impl SmOrchestrator {
         // Procedure completed: stop T3580, release the PTI
         self.pt.abort(pti);
         self.pending.remove(&pti);
+        secondary_auth::log_end(psi, acc.eap_message.as_deref());
 
         let session_type = acc.selected_pdu_session_type.value;
         let (qos, deletions) = match SessionQos::from_accept(
@@ -2146,6 +2228,7 @@ impl SmOrchestrator {
             "PDU Session Establishment Reject: cause {:?} (#{})",
             cause, cause as u8
         );
+        secondary_auth::log_end(psi, rej.eap_message.as_deref());
 
         // Stop T3580, release the PTI and the allocated PSI
         self.pt.abort(pti);
@@ -2695,6 +2778,7 @@ impl SmOrchestrator {
             "PDU Session Release Command: PSI={psi}, cause {:?} (#{})",
             cause, cause as u8
         );
+        secondary_auth::log_end(psi, cmd.eap_message.as_deref());
 
         // The session goes, and every request the UE has out for it: the release
         // this answers (T3582 stops), or a release or modification it crosses
@@ -2895,6 +2979,7 @@ mod tests {
     mod collisions_and_backoff;
     mod ethernet;
     mod qos_messages;
+    mod secondary_auth;
 
     fn test_params() -> SmSessionParams {
         SmSessionParams {

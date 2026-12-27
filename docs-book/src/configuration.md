@@ -270,6 +270,40 @@ tun_name: null
 | `s_nssai` | S-NSSAI | No | none | Slice for the session |
 | `apn` | string | No | none | DNN |
 | `is_emergency` | bool | Yes | - | Emergency PDU session |
+| `secondary_auth` | object | No | none | The credentials of the UE for a DN-AAA server, see below |
+
+##### Secondary authentication (`sessions[].secondary_auth`)
+
+A network can let a DN-AAA server authenticate the UE before it accepts a PDU session (TS 33.501
+§11.1.2, TS 24.501 §6.3.1). The UE has an EAP peer for it, with EAP-MD5 only. This is for tests of
+the network: EAP-MD5 does not authenticate the server and gives no keys.
+
+```yaml
+sessions:
+  - type: Ipv4
+    s_nssai: null
+    apn: "enterprise"
+    is_emergency: false
+    secondary_auth:
+      identity: "ue1@enterprise.example"
+      password_file: /etc/nextgsim/enterprise-password
+```
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `identity` | string | Yes | - | The DN-specific identity, a network access identifier (RFC 7542) of at most 253 octets |
+| `password_file` | path | Yes | - | The file with the password. A line end after it does not count |
+| `identity_in_request` | bool | No | true | Whether the PDU SESSION ESTABLISHMENT REQUEST has the identity. `false`: the UE gives it when the network asks for it |
+
+- The credentials belong to the DNN: any session of the UE to it uses them, also one that
+  `nr-cli` starts. The session needs an `apn`. An emergency session cannot have them.
+- The UE does not start with a file that is missing or empty, or with two different credentials
+  for one DNN.
+- With `--num-ue` and MINT, each UE instance has the credentials of the same configuration.
+- Without credentials for the DNN the UE still answers, with an empty identity and with a Nak, and
+  logs a warning. The network then refuses the session without waiting for its timers.
+- The log says `EAP-Success` or `EAP-Failure` when the network ends an authentication. The
+  identity and the password are never logged.
 
 ### NAS, RRC and mobility
 

@@ -2440,6 +2440,7 @@ dependencies = [
  "bytes",
  "clap",
  "libc",
+ "md-5",
  "nextgsim-agent",
  "nextgsim-common",
  "nextgsim-crypto",
