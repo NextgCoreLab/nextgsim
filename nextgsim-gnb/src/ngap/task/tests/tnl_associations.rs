@@ -1,8 +1,11 @@
 //! More than one association to an AMF (TS 38.412 §7), #885: the test plays the AMF
-//! and the SCTP task.
+//! and the SCTP task. Also the end of the NG interface with NG Removal, #1042.
 
 use super::*;
 use nextgsim_ngap::codec::generated::{ID_NG_SETUP, ID_RAN_CONFIGURATION_UPDATE};
+use nextgsim_ngap::procedures::ng_removal::{
+    decode_ng_removal_request, encode_ng_removal_failure, encode_ng_removal_response,
+};
 use nextgsim_ngap::procedures::ng_reset::{
     AmfConfigurationUpdateData, AmfTnlAssociationAddress, AmfTnlAssociationToAdd,
 };
@@ -40,6 +43,7 @@ enum Asked {
 struct Gnb {
     task: NgapTask,
     sctp: Receiver<TaskMessage<SctpMessage>>,
+    app: Receiver<TaskMessage<AppMessage>>,
     /// The last message
     last: Vec<u8>,
     _others: Box<dyn std::any::Any>,
@@ -54,7 +58,8 @@ impl Gnb {
             task: NgapTask::new(task_base),
             sctp,
             last: Vec::new(),
-            _others: Box::new((app, ngap, rrc, gtp, rls)),
+            app,
+            _others: Box::new((ngap, rrc, gtp, rls)),
         };
         gnb.up(FIRST).await;
         assert_eq!(gnb.asked(), [Asked::Sent(FIRST, ID_NG_SETUP)]);
@@ -108,6 +113,18 @@ impl Gnb {
         self.task
             .process_expired_guard_timers(Instant::now() + Duration::from_secs(seconds))
             .await;
+    }
+
+    /// The last list of AMFs for the CLI since the call before.
+    fn listed(&mut self) -> Option<Vec<(i32, Option<String>)>> {
+        let mut listed = None;
+        while let Ok(TaskMessage::Message(msg)) = self.app.try_recv() {
+            if let AppMessage::AmfList(amfs) = msg {
+                let amfs = amfs.into_iter().map(|amf| (amf.amf_id, amf.amf_name));
+                listed = Some(amfs.collect());
+            }
+        }
+        listed
     }
 
     fn asked(&mut self) -> Vec<Asked> {
@@ -314,4 +331,122 @@ async fn an_additional_association_takes_over_the_overload() {
     gnb.receive(FIRST, &[0x00, 0x17, 0x00, 0x03, 0x00, 0x00, 0x00])
         .await;
     assert_eq!(gnb.state(SECOND), Some(AmfState::Ready));
+}
+
+const NG_REMOVAL: u8 = 81;
+
+impl Gnb {
+    /// A second association that works, and an NG REMOVAL REQUEST on the first one.
+    async fn asking_for_removal() -> Self {
+        let mut gnb = Self::with_a_second_association().await;
+        gnb.up(SECOND).await;
+        gnb.receive(SECOND, &ACKNOWLEDGE).await;
+        assert_eq!(gnb.state(SECOND), Some(AmfState::Ready));
+        gnb.asked();
+        gnb.task.send_ng_removal_request(FIRST).await;
+        assert_eq!(gnb.asked(), [Asked::Sent(FIRST, NG_REMOVAL)]);
+        gnb
+    }
+}
+
+/// #1042, TS 38.413 §8.7.9.2: after the RESPONSE the gNB closes each association to this AMF,
+/// releases its UEs, and bars its cell without another AMF. A late RESPONSE counts too.
+#[tokio::test]
+async fn ng_removal_ends_the_interface_1042() {
+    for late in [false, true] {
+        let mut gnb = Gnb::asking_for_removal().await;
+        let config = &gnb.task.task_base.config;
+        let node = decode_ng_removal_request(&gnb.last).expect("a request");
+        assert_eq!(node.plmn_identity, config.plmn.encode());
+        assert_eq!(node.gnb_id_value, config.gnb_id());
+        assert_eq!(node.gnb_id_length, config.gnb_id_length);
+        assert!(gnb.task.ue_contexts.contains_key(&UE), "before the answer");
+        let name = Some("nextgcore-amf".to_string());
+        assert_eq!(
+            gnb.listed(),
+            Some(vec![(FIRST, name.clone()), (SECOND, name)])
+        );
+        if late {
+            gnb.later(5).await;
+            assert_eq!(gnb.asked(), []);
+            assert_eq!(gnb.state(FIRST), Some(AmfState::Ready));
+        }
+
+        let response = encode_ng_removal_response("amf").unwrap();
+        gnb.receive(FIRST, &response).await;
+        assert_eq!(gnb.asked(), [Asked::Close(SECOND), Asked::Close(FIRST)]);
+        assert!(gnb.task.ue_contexts.is_empty());
+        assert!(gnb.task.amf_contexts.is_empty());
+        assert!(gnb.task.tnla_client_ids.is_empty());
+        assert!(!gnb.task.is_initialized, "the cell is barred");
+        assert_eq!(gnb.listed(), Some(vec![]));
+        // The SCTP task tells that they are closed
+        gnb.task.handle_association_down(SECOND).await;
+        gnb.task.handle_association_down(FIRST).await;
+        gnb.later(3600).await;
+        assert_eq!(gnb.asked(), []);
+        assert!(gnb.task.amf_contexts.is_empty());
+    }
+}
+
+/// #1042: the other AMFs, their UEs and the cell go on.
+#[tokio::test]
+async fn ng_removal_leaves_the_other_amfs_1042() {
+    const OTHER: i32 = 1;
+    let mut gnb = Gnb::asking_for_removal().await;
+    gnb.up(OTHER).await;
+    gnb.receive(OTHER, &NG_SETUP_RESPONSE).await;
+    gnb.task.create_ue_context(UE + 1, OTHER).await.expect("UE");
+    gnb.asked();
+    let response = encode_ng_removal_response("amf").unwrap();
+    gnb.receive(FIRST, &response).await;
+    assert_eq!(gnb.asked(), [Asked::Close(SECOND), Asked::Close(FIRST)]);
+    assert_eq!(gnb.state(OTHER), Some(AmfState::Ready));
+    let ues: Vec<_> = gnb.task.ue_contexts.keys().copied().collect();
+    assert_eq!(ues, [UE + 1]);
+    assert!(gnb.task.is_initialized);
+}
+
+/// #1042: a FAILURE, no answer, and an answer without a request leave the interface.
+#[tokio::test]
+async fn without_the_consent_of_the_amf_the_interface_stays_1042() {
+    let response = encode_ng_removal_response("amf").unwrap();
+    let cause = NgSetupFailureCause::Misc(nextgsim_ngap::procedures::MiscCause::OmIntervention);
+    let failure = encode_ng_removal_failure(&cause).unwrap();
+    let mut gnb = Gnb::asking_for_removal().await;
+    let is_there = |gnb: &mut Gnb| {
+        assert_eq!(gnb.asked(), []);
+        assert_eq!(gnb.state(FIRST), Some(AmfState::Ready));
+        assert_eq!(gnb.state(SECOND), Some(AmfState::Ready));
+        assert!(gnb.task.ue_contexts.contains_key(&UE));
+    };
+    gnb.later(60).await;
+    is_there(&mut gnb);
+    gnb.receive(FIRST, &failure).await;
+    is_there(&mut gnb);
+    // The request is answered: this belongs to none.
+    gnb.receive(FIRST, &response).await;
+    is_there(&mut gnb);
+    let timer = GuardTimer::NgRemovalResponse { amf_id: FIRST };
+    gnb.task.send_ng_removal_request(FIRST).await;
+    assert!(gnb.task.guard_timers.is_pending(timer));
+    gnb.receive(FIRST, &failure).await;
+    assert!(!gnb.task.guard_timers.is_pending(timer));
+
+    // Nor does a request from before the association was lost count on a new one.
+    gnb.task.send_ng_removal_request(FIRST).await;
+    gnb.task.handle_association_down(FIRST).await;
+    gnb.up(FIRST).await;
+    gnb.receive(FIRST, &ACKNOWLEDGE).await;
+    assert_eq!(gnb.state(FIRST), Some(AmfState::Ready));
+    gnb.asked();
+    gnb.receive(FIRST, &response).await;
+    assert_eq!(gnb.state(FIRST), Some(AmfState::Ready));
+
+    // Without an NG interface there is nothing to remove.
+    gnb.task.handle_association_down(FIRST).await;
+    gnb.asked();
+    gnb.task.send_ng_removal_request(FIRST).await;
+    gnb.task.send_ng_removal_request(77).await;
+    assert_eq!(gnb.asked(), []);
 }

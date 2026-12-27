@@ -985,3 +985,65 @@ async fn a_released_ue_is_no_longer_offered_to_ue_suspend() {
         handle.abort();
     }
 }
+
+/// #1042: `amf-list` has the AMF of a real NG setup, and `ng-removal` with its ID ends the
+/// interface when the AMF agrees. Before, no task told the CLI of an AMF: the list was empty,
+/// and a command with an AMF ID was refused.
+#[tokio::test]
+async fn the_amf_is_listed_and_its_interface_can_be_removed_1042() {
+    use nextgsim_ngap::procedures::ng_removal::{
+        decode_ng_removal_request, encode_ng_removal_response,
+    };
+    use nextgsim_ngap::procedures::ran_configuration_update::decode_ran_configuration_update;
+    let mut reg = register_a_ue().await;
+    let listed = exec_cli(&reg, "amf-list").await;
+    let entry = format!("amfs:\n  - id: {AMF_CLIENT_ID}\n    name: nextgcore-amf");
+    assert_eq!(listed.value, entry);
+    let updating = exec_cli(&reg, &format!("ran-config-update {AMF_CLIENT_ID}")).await;
+    assert_eq!(updating.msg_type, CliMessageType::Result);
+    await_sctp_pdu(&mut reg.sctp_rx, Duration::from_secs(5), |bytes| {
+        decode_ran_configuration_update(bytes).ok()
+    })
+    .await
+    .expect("a RAN CONFIGURATION UPDATE");
+    let refused = exec_cli(&reg, "ng-removal 99").await;
+    assert_eq!(refused.msg_type, CliMessageType::Error);
+    let asked = exec_cli(&reg, &format!("ng-removal {AMF_CLIENT_ID}")).await;
+    assert_eq!(asked.msg_type, CliMessageType::Result, "{}", asked.value);
+    await_sctp_pdu(&mut reg.sctp_rx, Duration::from_secs(5), |bytes| {
+        decode_ng_removal_request(bytes).ok()
+    })
+    .await
+    .expect("an NG REMOVAL REQUEST");
+
+    reg.ngap_tx
+        .send(NgapMessage::ReceiveNgapPdu {
+            client_id: AMF_CLIENT_ID,
+            stream: NGAP_STREAM,
+            pdu: OctetString::from_slice(&encode_ng_removal_response("nextgcore-amf").unwrap()),
+        })
+        .await
+        .expect("the NGAP task accepts the response");
+    let closed = async {
+        while let Some(message) = reg.sctp_rx.recv().await {
+            if let TaskMessage::Message(SctpMessage::ConnectionClose { client_id }) = message {
+                return Some(client_id);
+            }
+        }
+        None
+    };
+    let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+    assert_eq!(closed, Ok(Some(AMF_CLIENT_ID)));
+    // The App task gets the change over a channel.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while exec_cli(&reg, "amf-list").await.value != "amfs: []"
+        || exec_cli(&reg, "ue-list").await.value != "ues: []"
+    {
+        assert!(tokio::time::Instant::now() < deadline, "still listed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for handle in reg.handles {
+        handle.abort();
+    }
+}

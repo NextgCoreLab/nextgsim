@@ -105,6 +105,9 @@ FROM NGAP-CommonDataTypes
 	PWSCancelResponse,
 	PWSFailureIndication,
 	PWSRestartIndication,
+	NGRemovalFailure,
+	NGRemovalRequest,
+	NGRemovalResponse,
 	RANConfigurationUpdate,
 	RANConfigurationUpdateAcknowledge,
 	RANConfigurationUpdateFailure,
@@ -196,6 +199,7 @@ FROM NGAP-PDU-Contents
 	id-PWSCancel,
 	id-PWSFailureIndication,
 	id-PWSRestartIndication,
+	id-NGRemoval,
 	id-RANConfigurationUpdate,
 	id-RANCPRelocationIndication,
 	id-RerouteNASRequest,
@@ -305,6 +309,7 @@ NGAP-ELEMENTARY-PROCEDURES-CLASS-1 NGAP-ELEMENTARY-PROCEDURE ::= {
 	multicastSessionActivation					|
 	multicastSessionDeactivation				|
 	multicastSessionUpdate			|
+	nGRemoval						|
 	nGReset							|
 	nGSetup							|
 	pathSwitchRequest				|
@@ -706,6 +711,15 @@ pWSRestartIndication NGAP-ELEMENTARY-PROCEDURE ::= {
 	INITIATING MESSAGE		PWSRestartIndication
 	PROCEDURE CODE			id-PWSRestartIndication
 	CRITICALITY				ignore
+}
+
+-- NG Removal is from Release 18 (TS 38.413 V18, #1042)
+nGRemoval NGAP-ELEMENTARY-PROCEDURE ::= {
+	INITIATING MESSAGE		NGRemovalRequest
+	SUCCESSFUL OUTCOME		NGRemovalResponse
+	UNSUCCESSFUL OUTCOME	NGRemovalFailure
+	PROCEDURE CODE			id-NGRemoval
+	CRITICALITY				reject
 }
 
 rANConfigurationUpdate NGAP-ELEMENTARY-PROCEDURE ::= {
@@ -2880,6 +2894,39 @@ AMFConfigurationUpdateIEs NGAP-PROTOCOL-IES ::= {
 -- AMF CONFIGURATION UPDATE ACKNOWLEDGE
 --
 -- **************************************************************
+
+NGRemovalRequest ::= SEQUENCE {
+	protocolIEs		ProtocolIE-Container		{ {NGRemovalRequestIEs} },
+	...
+}
+
+NGRemovalRequestIEs NGAP-PROTOCOL-IES ::= {
+	{ ID id-GlobalRANNodeID			CRITICALITY reject	TYPE GlobalRANNodeID			PRESENCE mandatory		},
+	...
+}
+
+NGRemovalResponse ::= SEQUENCE {
+	protocolIEs		ProtocolIE-Container		{ {NGRemovalResponseIEs} },
+	...
+}
+
+NGRemovalResponseIEs NGAP-PROTOCOL-IES ::= {
+	{ ID id-AMFName					CRITICALITY reject	TYPE AMFName					PRESENCE mandatory		}|
+	{ ID id-CriticalityDiagnostics	CRITICALITY ignore	TYPE CriticalityDiagnostics		PRESENCE optional		}|
+	{ ID id-Extended-AMFName		CRITICALITY ignore	TYPE Extended-AMFName			PRESENCE optional		},
+	...
+}
+
+NGRemovalFailure ::= SEQUENCE {
+	protocolIEs		ProtocolIE-Container		{ {NGRemovalFailureIEs} },
+	...
+}
+
+NGRemovalFailureIEs NGAP-PROTOCOL-IES ::= {
+	{ ID id-Cause					CRITICALITY ignore	TYPE Cause						PRESENCE mandatory		}|
+	{ ID id-CriticalityDiagnostics	CRITICALITY ignore	TYPE CriticalityDiagnostics		PRESENCE optional		},
+	...
+}
 
 AMFConfigurationUpdateAcknowledge ::= SEQUENCE {
 	protocolIEs		ProtocolIE-Container		{ {AMFConfigurationUpdateAcknowledgeIEs} },
@@ -11331,6 +11378,7 @@ id-MulticastSessionDeactivation 			ProcedureCode ::= 72
 id-MulticastSessionUpdate 					ProcedureCode ::= 73
 id-MulticastGroupPaging						ProcedureCode ::= 74
 id-BroadcastSessionReleaseRequired			ProcedureCode ::= 75
+id-NGRemoval								ProcedureCode ::= 81
 
 -- **************************************************************
 --

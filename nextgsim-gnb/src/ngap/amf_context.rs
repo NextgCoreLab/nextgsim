@@ -143,6 +143,8 @@ pub struct NgapAmfContext {
     /// For an association that the AMF asked for: the configured association to
     /// the same AMF
     pub added_to: Option<i32>,
+    /// An NG REMOVAL REQUEST went out on this association and is not answered (#1042)
+    pub removal_requested: bool,
 }
 
 impl NgapAmfContext {
@@ -165,6 +167,7 @@ impl NgapAmfContext {
             allocated_streams: HashSet::new(),
             ng_setup_failures: 0,
             added_to: None,
+            removal_requested: false,
         }
     }
 
@@ -181,6 +184,7 @@ impl NgapAmfContext {
     pub fn on_association_down(&mut self) {
         self.association_id = None;
         self.state = AmfState::NotConnected;
+        self.removal_requested = false;
         self.amf_name = None;
         self.served_guami_list.clear();
         self.plmn_support_list.clear();
