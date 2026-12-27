@@ -63,6 +63,7 @@ ctr = "0.9"
 cmac = "0.7"
 sha2 = "0.10"
 hmac = "0.12"
+md-5 = "0.11"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rand = "0.8"
 # ChaCha8 has a value-stable output stream (rand_chacha guarantees it across

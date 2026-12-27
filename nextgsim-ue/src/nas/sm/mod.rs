@@ -20,8 +20,10 @@ mod orchestrator;
 mod pco;
 mod procedure;
 pub mod qos;
+mod secondary_auth;
 mod ursp;
 
 pub use orchestrator::*;
 pub use procedure::*;
+pub use secondary_auth::DnCredentials;
 pub use ursp::*;

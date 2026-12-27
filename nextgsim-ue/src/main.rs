@@ -220,6 +220,10 @@ impl UeApp {
             instance_id, config.hplmn.mcc, config.hplmn.mnc, config.gnb_search_list
         );
 
+        // Read here, so that a wrong password file fails the start
+        let dn_credentials = nextgsim_ue::nas::sm::DnCredentials::from_config(&config)
+            .map_err(anyhow::Error::msg)?;
+
         // Build the task graph in the library (`nextgsim_ue::wiring`), which
         // installs the Rel-18 and 6G handles before anything clones the task
         // base (#452), and spawns the library tasks. The integration tests run
@@ -233,7 +237,7 @@ impl UeApp {
         let (task_manager, nas_rx) = wiring.spawn((!disable_cmd).then_some(node_name));
 
         // The NAS task and the TUN forwarding are binary code.
-        Self::spawn_binary_tasks(task_base, nas_rx, configure_routing);
+        Self::spawn_binary_tasks(task_base, nas_rx, configure_routing, dn_credentials);
 
         Ok(Self {
             instance_id,
@@ -249,6 +253,7 @@ impl UeApp {
         task_base: UeTaskBase,
         nas_rx: tokio::sync::mpsc::Receiver<TaskMessage<NasMessage>>,
         configure_routing: bool,
+        dn_credentials: Vec<nextgsim_ue::nas::sm::DnCredentials>,
     ) {
         // Create TUN task channel
         let (tun_tx, tun_rx) = tokio::sync::mpsc::channel::<TunMessage>(64);
@@ -386,7 +391,7 @@ impl UeApp {
         // Spawn NAS task (handles MM and SM procedures)
         let nas_task_base = task_base.clone();
         tokio::spawn(async move {
-            Self::run_nas_task(nas_task_base, nas_rx, tun_tx, up_ready_tx).await
+            Self::run_nas_task(nas_task_base, nas_rx, tun_tx, up_ready_tx, dn_credentials).await
         });
         info!("NAS task spawned");
     }
@@ -397,6 +402,7 @@ impl UeApp {
         mut rx: tokio::sync::mpsc::Receiver<TaskMessage<NasMessage>>,
         tun_tx: tokio::sync::mpsc::Sender<TunMessage>,
         up_ready_tx: watch::Sender<u16>,
+        dn_credentials: Vec<nextgsim_ue::nas::sm::DnCredentials>,
     ) {
         use nextgsim_nas::ies::RegistrationType;
         use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
@@ -444,6 +450,7 @@ impl UeApp {
         // accepts the spec-conformant PDU Session Establishment Accept wire
         // format (TS 24.501 Table 8.3.2.1.1); there is no legacy compat path.
         let mut sm_orch = SmOrchestrator::new();
+        sm_orch.set_dn_credentials(dn_credentials);
         // URSP evaluation (TS 24.526 §5.2, #47): install the configured rules and
         // the switch. Inert unless `ursp_evaluation` is set, in which case a
         // matching rule's route selection descriptor overrides the static session
@@ -2765,6 +2772,7 @@ mod tests {
                 s_nssai: None,
                 apn: Some((*d).to_string()),
                 is_emergency: false,
+                secondary_auth: None,
             })
             .collect();
 

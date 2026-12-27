@@ -3108,6 +3108,24 @@ pub struct SessionConfig {
     pub apn: Option<String>,
     /// Whether this is an emergency session
     pub is_emergency: bool,
+    /// Who the UE is for the DN-AAA server of the DNN (TS 33.501 §11.1.2). Absent: the UE has
+    /// no credentials for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_auth: Option<SecondaryAuthConfig>,
+}
+
+/// The credentials of the UE for the secondary authentication by a DN-AAA server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecondaryAuthConfig {
+    /// The DN-specific identity, a network access identifier (RFC 7542)
+    pub identity: String,
+    /// The file with the password
+    pub password_file: std::path::PathBuf,
+    /// Whether the PDU SESSION ESTABLISHMENT REQUEST has the identity (TS 24.501 §6.4.1.2).
+    /// `false`: the UE gives it only when the network asks for it.
+    #[serde(default = "default_true")]
+    pub identity_in_request: bool,
 }
 
 impl Default for SessionConfig {
@@ -3117,6 +3135,7 @@ impl Default for SessionConfig {
             s_nssai: None,
             apn: None,
             is_emergency: false,
+            secondary_auth: None,
         }
     }
 }
