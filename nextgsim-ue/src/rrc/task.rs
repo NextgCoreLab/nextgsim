@@ -46,6 +46,7 @@ fn downlink_rrc_level(channel: RrcChannel) -> tracing::Level {
     }
 }
 
+use crate::nas::mm::HandoverKeys;
 use crate::rrc::access_control::AccessControl;
 use crate::rrc::cell_selection::{
     plmn_from_bcd, CellCategory, CellChangeEvent, CellSelector, MibInfo, Plmn as CellPlmn, Sib1Info,
@@ -430,6 +431,15 @@ struct HandoverSourceSecurity {
     /// Whether the handover command re-keyed (a `masterKeyUpdate`), so the
     /// DRBs need the source keys back.
     rekeyed: bool,
+    /// The keys from NAS that those of a NAS container replaced (#1041).
+    from_nas: Option<KeysFromNas>,
+}
+
+/// The K_AMF, and the K_gNB for a key change, of the latest NAS security context.
+#[derive(Clone, Copy)]
+struct KeysFromNas {
+    kamf: Option<[u8; 32]>,
+    security_mode_kgnb: Option<[u8; 32]>,
 }
 
 /// The AS security context a resume replaced (#922).
@@ -680,6 +690,10 @@ pub struct RrcTask {
     /// (TS 38.331 §5.3.5.8.3) before re-establishing, which keys from the source
     /// KgNB (TS 33.501 §6.11). Cleared when the handover completes.
     handover_source: Option<HandoverSourceSecurity>,
+    /// The handover command whose NAS container the NAS checks, with the source cell (#1041).
+    handover_awaiting_nas: Option<(i32, HandoverCommand)>,
+    /// The number of that command, for the answer.
+    handover_attempt: u32,
     /// KgNB handed down from the NAS plane once NAS security is active
     /// (TS 33.501 §6.9.4.1: KgNB = KDF(KAMF, uplink NAS COUNT)). Consumed by the
     /// AS SecurityModeCommand handler to derive K_RRCint/K_RRCenc (Wave-6 I5).
@@ -1007,6 +1021,8 @@ impl RrcTask {
             keyed_drbs: Vec::new(),
             drb_sessions: Default::default(),
             handover_source: None,
+            handover_awaiting_nas: None,
+            handover_attempt: 0,
             pending_kgnb: None,
             security_mode_kgnb: None,
             srb1_config: None,
@@ -1112,16 +1128,13 @@ impl RrcTask {
     ///
     /// - keySetChangeIndicator false: [`Self::kgnb_star_for`].
     /// - keySetChangeIndicator true (#941): from the KgNB of the K_AMF that the latest
-    ///   NAS security mode procedure took into use, associated with NCC 0 (TS 33.501
-    ///   §6.9.4.4). A new NH chain starts there.
+    ///   NAS security mode procedure, or the NAS container of this command (#1041), took
+    ///   into use, associated with NCC 0 (TS 33.501 §6.9.4.4). A new NH chain starts there.
     ///
     /// `Ok(None)` without AS security: there is no key to update. `Err` when the UE
     /// cannot comply with the update.
     fn handover_key(&self, update: KeyUpdate, target_pci: u32) -> Result<Option<NewKgnb>, String> {
         use nextgsim_crypto::kdf::derive_kgnb_star;
-        if update.nas_container {
-            return Err("a nas-Container, which this UE cannot process".to_string());
-        }
         let Some(current) = self.as_security.as_ref() else {
             warn!(
                 "Handover carries a masterKeyUpdate but this UE has no AS security \
@@ -5705,7 +5718,7 @@ impl RrcTask {
         info!(
             "Handover: re-derived KgNB* {} for PCI {}, ARFCN-DL {} (NCC {ncc})",
             if update.key_set_change {
-                "from the K_AMF of the latest NAS security mode procedure"
+                "from the K_AMF of the latest NAS security context"
             } else if chain.is_some() {
                 "VERTICALLY from NH"
             } else {
@@ -5729,8 +5742,92 @@ impl RrcTask {
         }
     }
 
-    /// Handle handover command from RRC Reconfiguration
+    /// Handle handover command from RRC Reconfiguration. One with a NAS container goes on when
+    /// the NAS has checked it ([`Self::handover_container_checked`]).
     async fn handle_handover_command(&mut self, source_cell_id: i32, mut command: HandoverCommand) {
+        // It replaces one that is not complete, and starts from the keys of the source.
+        self.leave_nas_keys_of_target().await;
+        let Some(contents) = command.nas_container.take() else {
+            self.start_handover(source_cell_id, command, None).await;
+            return;
+        };
+        self.handover_attempt = self.handover_attempt.wrapping_add(1);
+        let attempt = self.handover_attempt;
+        self.handover_awaiting_nas = Some((source_cell_id, command));
+        let container = NasMessage::HandoverContainer { attempt, contents };
+        if self.task_base.nas_tx.send(container).await.is_err() {
+            self.handover_container_checked(attempt, None).await;
+        }
+    }
+
+    /// The NAS has checked the container of the handover command `attempt` (#1041): `keys` are
+    /// those of the target, `None` for an invalid container.
+    async fn handover_container_checked(&mut self, attempt: u32, keys: Option<HandoverKeys>) {
+        if attempt != self.handover_attempt {
+            return;
+        }
+        let Some((source_cell_id, command)) = self.handover_awaiting_nas.take() else {
+            return;
+        };
+        let Some(keys) = keys else {
+            self.fail_handover_command("its nas-Container is invalid")
+                .await;
+            return;
+        };
+        let before = KeysFromNas {
+            kamf: self.kamf,
+            security_mode_kgnb: self.security_mode_kgnb,
+        };
+        self.set_kamf(keys.kamf);
+        self.set_security_mode_kgnb(keys.security_mode_kgnb);
+        self.start_handover(source_cell_id, command, Some(before))
+            .await;
+    }
+
+    /// Back to the keys from NAS of before a handover with a NAS container that did not get
+    /// to the target; tells the NAS so.
+    async fn leave_nas_keys_of_target(&mut self) {
+        let is_awaited = self.handover_awaiting_nas.take().is_some();
+        let source = self.handover_source.as_mut();
+        let before = source.and_then(|s| Some((s.from_nas.take()?, s.clone())));
+        let was_taken = before.is_some();
+        if let Some((from_nas, source)) = before {
+            self.kamf = from_nas.kamf;
+            self.security_mode_kgnb = from_nas.security_mode_kgnb;
+            self.as_security = source.as_security;
+            self.as_ncc = source.as_ncc;
+            self.nh_chain = source.nh_chain;
+            self.rekey_drbs().await;
+        }
+        if is_awaited || was_taken {
+            self.tell_nas_of_handover_end(false).await;
+        }
+    }
+
+    async fn tell_nas_of_handover_end(&self, is_complete: bool) {
+        let ended = NasMessage::HandoverEnded { is_complete };
+        if self.task_base.nas_tx.send(ended).await.is_err() {
+            error!("Failed to tell the NAS that the handover has ended");
+        }
+    }
+
+    /// TS 38.331 §5.3.5.8.2: "continue using the configuration used prior to the reception of
+    /// RRCReconfiguration message", and re-establish.
+    async fn fail_handover_command(&mut self, why: &str) {
+        warn!("Cannot comply with the handover command: {why} (TS 38.331 §5.3.5.8.2)");
+        self.handover_manager.reset();
+        self.initiate_reestablishment(ReestablishmentTrigger::ReconfigurationFailure)
+            .await;
+    }
+
+    /// Starts the handover of `command`. `from_nas` are the keys that those of its NAS
+    /// container replaced.
+    async fn start_handover(
+        &mut self,
+        source_cell_id: i32,
+        mut command: HandoverCommand,
+        from_nas: Option<KeysFromNas>,
+    ) {
         // Resolve the target's `physCellId` to a cell this UE can actually hear
         // (issue #107). The command names the target by PCI, which is the 3GPP
         // identity; the simulator's cell index is not on the wire and must not be,
@@ -5749,12 +5846,12 @@ impl RrcTask {
             None => None,
             Some(Ok(key)) => key,
             Some(Err(e)) => {
-                // TS 38.331 §5.3.5.8.2: "continue using the configuration used prior to
-                // the reception of RRCReconfiguration message", and re-establish
-                warn!("Cannot comply with the handover command: {e} (TS 38.331 §5.3.5.8.2)");
-                self.handover_manager.reset();
-                self.initiate_reestablishment(ReestablishmentTrigger::ReconfigurationFailure)
-                    .await;
+                if let Some(before) = from_nas {
+                    self.kamf = before.kamf;
+                    self.security_mode_kgnb = before.security_mode_kgnb;
+                    self.tell_nas_of_handover_end(false).await;
+                }
+                self.fail_handover_command(&e).await;
                 return;
             }
         };
@@ -5788,9 +5885,13 @@ impl RrcTask {
                     as_ncc: self.as_ncc,
                     nh_chain: self.nh_chain,
                     rekeyed: key_update.is_some(),
+                    from_nas,
                 });
             }
-            Some(source) => source.rekeyed |= key_update.is_some(),
+            Some(source) => {
+                source.rekeyed |= key_update.is_some();
+                source.from_nas = from_nas;
+            }
         }
         // §5.3.5.5.2: a reconfigurationWithSync stops T310; while T304 runs the
         // source's radio link is not monitored (§5.3.10.3, #415 review).
@@ -5895,7 +5996,10 @@ impl RrcTask {
         // Complete handover
         if let Some(new_cell_id) = self.handover_manager.complete() {
             // The target's configuration is the UE's now (#399)
-            self.handover_source = None;
+            let source = self.handover_source.take();
+            if source.is_some_and(|source| source.from_nas.is_some()) {
+                self.tell_nas_of_handover_end(true).await;
+            }
             // Update serving cell
             let old_cell_id = self.serving_cell_id;
             self.serving_cell_id = Some(new_cell_id);
@@ -6046,6 +6150,7 @@ impl RrcTask {
     /// the handover command's `masterKeyUpdate` replaced -- and give the DRBs the
     /// source keys back. A no-op when no handover command was applied.
     async fn revert_to_source_security(&mut self) {
+        self.leave_nas_keys_of_target().await;
         let Some(source) = self.handover_source.take() else {
             return;
         };
@@ -7125,6 +7230,7 @@ impl RrcTask {
     /// the configuration of the connection (#934). The KgNB that NAS handed over
     /// stays: it can already be the one for the next connection.
     async fn discard_connection_context(&mut self) {
+        self.leave_nas_keys_of_target().await;
         self.as_security = None;
         self.inactive_as_security = None;
         self.security_before_resume = None;
@@ -7501,6 +7607,9 @@ impl Task for RrcTask {
                                 if let Some(kamf) = kamf {
                                     self.set_kamf(kamf);
                                 }
+                            }
+                            RrcMessage::HandoverContainerChecked { attempt, keys } => {
+                                self.handover_container_checked(attempt, keys).await;
                             }
                             #[cfg(feature = "sidelink")]
                             RrcMessage::SidelinkInterestChanged {
@@ -8407,18 +8516,18 @@ mod tests {
     /// configuration as it was, and the UE re-establishes the connection.
     #[test]
     fn a_key_update_that_the_ue_cannot_apply_is_a_reconfiguration_failure_941() {
-        for (command, kgnb) in [
-            (handover_command_with_key(true, 0, None), None),
-            (
-                handover_command_with_key(true, 0, Some(vec![0x7E; 9])),
-                Some([0x78; 32]),
-            ),
-            (
-                handover_command_with_key(false, 0, Some(vec![0x7E; 9])),
-                Some([0x78; 32]),
-            ),
+        // The answer of the NAS to a container: invalid, or without a K_gNB.
+        let no_kgnb = HandoverKeys {
+            kamf: [0x24; 32],
+            security_mode_kgnb: None,
+        };
+        for (container, kgnb, answer) in [
+            (None, None, None),
+            (Some(vec![0x7E; 7]), Some([0x78; 32]), None),
+            (Some(vec![0x7E; 7]), Some([0x78; 32]), Some(no_kgnb)),
         ] {
-            let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+            let command = handover_command_with_key(true, 0, container.clone());
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
                 UeTaskBase::new(test_config(), 32);
             let mut task = RrcTask::new(task_base);
             run_async(async {
@@ -8428,6 +8537,21 @@ mod tests {
                 task.set_security_mode_kgnb(kgnb);
                 let before = task.as_security.as_ref().expect("keyed").kgnb;
                 task.handle_handover_command(1, command).await;
+                if container.is_some() {
+                    let has_keys = answer.is_some();
+                    task.handover_container_checked(1, answer).await;
+                    // It keeps a context that it did not take for an invalid container.
+                    let told = nas_of_handover_1041(&mut nas_rx);
+                    let ended = has_keys.then_some(Err(false));
+                    assert_eq!(
+                        told,
+                        [Some(Ok(1)), ended]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(task.security_mode_kgnb, kgnb);
+                }
                 assert_eq!(task.as_security.as_ref().expect("keyed").kgnb, before);
                 assert!(!task.handover_manager.is_in_progress());
                 assert_eq!(
@@ -8441,6 +8565,141 @@ mod tests {
                         TaskMessage::Message(RlsMessage::RrcPduDelivery { .. })
                     ));
                 }
+            });
+        }
+    }
+
+    /// What the NAS got of a handover: the number of a container, or whether it is complete.
+    fn nas_of_handover_1041(
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> Vec<Result<u32, bool>> {
+        let mut told = Vec::new();
+        while let Ok(message) = nas_rx.try_recv() {
+            match message {
+                TaskMessage::Message(NasMessage::HandoverContainer { attempt, contents }) => {
+                    assert_eq!(contents, [0x7E; 7]);
+                    told.push(Ok(attempt));
+                }
+                TaskMessage::Message(NasMessage::HandoverEnded { is_complete }) => {
+                    told.push(Err(is_complete));
+                }
+                _ => {}
+            }
+        }
+        told
+    }
+
+    /// #1041, TS 33.501 §6.9.2.3.4: a handover with a NAS container waits for the NAS, and
+    /// goes on with the K_AMF that it gives. Whatever ends it before the target cell brings
+    /// the keys of the source back, here and in the NAS.
+    #[test]
+    fn a_handover_with_a_nas_container_waits_for_the_nas_1041() {
+        use nextgsim_crypto::kdf::{derive_kgnb_star, derive_nh};
+        const OLD: ([u8; 32], [u8; 32]) = ([0x24; 32], [0x25; 32]);
+        const NEW: ([u8; 32], [u8; 32]) = ([0x77; 32], [0x78; 32]);
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Then {
+            Completes,
+            T304Expires,
+            /// With this `nextHopChainingCount`
+            OtherCommand(u8),
+            OtherCommandBeforeTheAnswer,
+            Released,
+        }
+        for then in [
+            Then::Completes,
+            Then::T304Expires,
+            Then::OtherCommand(0),
+            Then::OtherCommand(1),
+            Then::OtherCommandBeforeTheAnswer,
+            Then::Released,
+        ] {
+            let config = test_config();
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(config.clone(), 64);
+            let mut task = RrcTask::new(task_base);
+            let star = |key: &[u8; 32]| derive_kgnb_star(key, 407, config.dl_arfcn);
+            run_async(async {
+                camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+                give_srb2_and_a_drb(&mut task);
+                task.set_kamf(OLD.0);
+                task.set_security_mode_kgnb(Some(OLD.1));
+                let source = NhChain {
+                    kamf: Some(OLD.0),
+                    nh: [0x5A; 32],
+                    ncc: 0,
+                };
+                task.nh_chain = Some(source);
+                nas_of_handover_1041(&mut nas_rx);
+                let with_container = || handover_command_with_key(true, 0, Some(vec![0x7E; 7]));
+                let answer = || {
+                    Some(HandoverKeys {
+                        kamf: NEW.0,
+                        security_mode_kgnb: Some(NEW.1),
+                    })
+                };
+                let kgnb = |task: &RrcTask| task.as_security.as_ref().expect("keyed").kgnb;
+
+                task.handle_handover_command(1, with_container()).await;
+                assert!(
+                    !task.handover_manager.is_in_progress(),
+                    "{then:?}: it waits"
+                );
+                assert_eq!(kgnb(&task), [0x5A; 32]);
+                assert_eq!(nas_of_handover_1041(&mut nas_rx), [Ok(1)]);
+                task.handover_container_checked(7, None).await;
+                assert_eq!(task.reestablishment_proc.trigger(), None, "not its answer");
+                if then == Then::OtherCommandBeforeTheAnswer {
+                    task.handle_handover_command(1, with_container()).await;
+                    assert_eq!(nas_of_handover_1041(&mut nas_rx), [Err(false), Ok(2)]);
+                    task.handover_container_checked(1, answer()).await;
+                    assert!(!task.handover_manager.is_in_progress());
+                    task.handover_container_checked(2, answer()).await;
+                } else {
+                    task.handover_container_checked(1, answer()).await;
+                }
+                assert!(task.handover_manager.is_in_progress());
+                assert_eq!(kgnb(&task), star(&NEW.1));
+                assert_eq!(task.nh_chain.unwrap().kamf, Some(NEW.0));
+                assert!(nas_of_handover_1041(&mut nas_rx).is_empty());
+
+                let (keys, kgnb_then, told) = match then {
+                    Then::Completes | Then::OtherCommandBeforeTheAnswer => {
+                        task.handle_signal_changed(407, -70).await;
+                        task.attempt_target_synchronization().await;
+                        assert!(!task.handover_manager.is_in_progress());
+                        (NEW, Some(star(&NEW.1)), true)
+                    }
+                    Then::T304Expires => {
+                        task.handover_manager.expire_t304_for_test();
+                        task.check_guard_timers().await;
+                        (OLD, Some([0x5A; 32]), false)
+                    }
+                    Then::OtherCommand(ncc) => {
+                        let command = handover_command_with_key(false, ncc, None);
+                        task.handle_handover_command(1, command).await;
+                        let key = match ncc {
+                            0 => [0x5A; 32],
+                            _ => derive_nh(&OLD.0, &[0x5A; 32]),
+                        };
+                        (OLD, Some(star(&key)), false)
+                    }
+                    Then::Released => {
+                        task.discard_connection_context().await;
+                        (OLD, None, false)
+                    }
+                };
+                assert_eq!(
+                    task.as_security.as_ref().map(|s| s.kgnb),
+                    kgnb_then,
+                    "{then:?}"
+                );
+                assert_eq!(
+                    (task.kamf, task.security_mode_kgnb),
+                    (Some(keys.0), Some(keys.1)),
+                    "{then:?}"
+                );
+                assert_eq!(nas_of_handover_1041(&mut nas_rx), [Err(told)], "{then:?}");
             });
         }
     }
@@ -8546,7 +8805,6 @@ mod tests {
             crate::rrc::handover::KeyUpdate {
                 key_set_change: false,
                 next_hop_chaining_count: 0,
-                nas_container: false,
             },
             407,
         );

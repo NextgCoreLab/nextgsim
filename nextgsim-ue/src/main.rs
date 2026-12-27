@@ -825,6 +825,19 @@ impl UeApp {
                                 .await;
                             }
                         }
+                        NasMessage::HandoverContainer { attempt, contents } => {
+                            let keys = orch.take_handover_container(&contents).map_err(|e| {
+                                warn!("The NAS container of the handover command is invalid: {e}");
+                            });
+                            let checked = RrcMessage::HandoverContainerChecked {
+                                attempt,
+                                keys: keys.ok(),
+                            };
+                            let _ = task_base.rrc_tx.send(checked).await;
+                        }
+                        NasMessage::HandoverEnded { is_complete } => {
+                            orch.handover_ended(is_complete);
+                        }
                         NasMessage::UserPlaneIndication { psi, established } => {
                             // TS 24.501 §5.6.1.1 NOTE 1 (#605): the TUN forwarder
                             // learns the change from the ready PSIs published at the

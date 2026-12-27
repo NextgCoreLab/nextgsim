@@ -781,6 +781,8 @@ pub struct MmOrchestrator {
     /// The uplink NAS COUNT of the latest SECURITY MODE COMPLETE, for the K_gNB of a
     /// key change on the fly (TS 33.501 §6.9.4.4, #941).
     security_mode_count: Option<u32>,
+    /// While a handover with a NAS container runs (#1041).
+    before_handover: Option<handover::BeforeHandover>,
     /// Whether a secure exchange of NAS messages has been established FOR THE
     /// CURRENT NAS signalling connection (TS 24.501 §4.4.4.2, nextgsim #286).
     ///
@@ -1220,6 +1222,7 @@ impl MmOrchestrator {
             sec: NasSecurityContext::new_3gpp(),
             partial_native: None,
             security_mode_count: None,
+            before_handover: None,
             secure_exchange: false,
             rrc_inactive: false,
             rrc_resume_requested: false,
@@ -2480,6 +2483,8 @@ impl MmOrchestrator {
     /// - a fallback: [`Self::on_rrc_connection_fallback`], 5GMM-IDLE, then the
     ///   NAS message the RRCSetupComplete carries (§5.3.1.2, #669).
     pub fn on_rrc_connection_event(&mut self, event: RrcConnectionEvent) -> Vec<MmOutput> {
+        // Before a message for the next connection: one that was complete has ended before.
+        self.handover_ended(false);
         match event {
             RrcConnectionEvent::Setup => {
                 info!("RRC connection setup complete");
@@ -9264,8 +9269,11 @@ fn access_category_of_registration(reg_type: RegistrationType) -> AccessCategory
     }
 }
 
+mod handover;
 mod home_network;
 mod snpn;
+
+pub use handover::HandoverKeys;
 
 #[cfg(test)]
 mod tests {

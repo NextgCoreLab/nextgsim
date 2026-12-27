@@ -1148,6 +1148,42 @@ pub fn compute_nas_mac(
     }
 }
 
+/// The COUNT for the MAC of the NAS container of a handover. No NAS message has it: those have
+/// 24 bits (TS 33.501 §6.9.2.3.3).
+const CONTAINER_COUNT: u32 = u32::MAX;
+
+/// The MAC of an Intra N1 mode NAS transparent container over `contents`, its octets from the
+/// algorithms on (TS 24.501 §4.4.3.3 b), §9.11.2.6, TS 33.501 §6.9.2.3.3).
+pub fn compute_container_mac(
+    algorithm: IntegrityAlgorithm,
+    key: &[u8; KEY_SIZE],
+    contents: &[u8],
+) -> [u8; MAC_SIZE] {
+    let direction = NasDirection::Downlink as u8;
+    let mac = match algorithm {
+        IntegrityAlgorithm::Nia0 => return [0; MAC_SIZE],
+        IntegrityAlgorithm::Nia1 => nia1_compute_mac,
+        IntegrityAlgorithm::Nia2 => nia2_compute_mac,
+        IntegrityAlgorithm::Nia3 => nia3_compute_mac,
+    };
+    mac(CONTAINER_COUNT, NAS_BEARER, direction, key, contents)
+}
+
+/// Checks the [`compute_container_mac`] of `contents`. NIA0 has none to check.
+pub fn verify_container_mac(
+    algorithm: IntegrityAlgorithm,
+    key: &[u8; KEY_SIZE],
+    contents: &[u8],
+    received_mac: &[u8; MAC_SIZE],
+) -> Result<(), SecurityError> {
+    let computed_mac = compute_container_mac(algorithm, key, contents);
+    if algorithm == IntegrityAlgorithm::Nia0 || constant_time_compare(&computed_mac, received_mac) {
+        Ok(())
+    } else {
+        Err(SecurityError::MacVerificationFailed)
+    }
+}
+
 /// Verify the Message Authentication Code (MAC) of a received NAS message
 ///
 /// This function verifies the integrity of a received NAS message by computing
