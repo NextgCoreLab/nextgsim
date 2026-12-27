@@ -34,8 +34,8 @@
 //! # Fail-closed policy
 //!
 //! Decoders reject truncation, length-scope over/under-runs, reserved part
-//! types, PTI outside the PCF-initiated range and unknown component
-//! identifiers. Spare bits are sent as zero and ignored on receipt, as a later
+//! types and a PTI outside the PCF-initiated range. An unknown component of a URSP rule
+//! costs its rule or its route selection descriptor only (TS 24.526 §4.2.3). Spare bits are sent as zero and ignored on receipt, as a later
 //! release may give them a meaning (#1018). The UE never COMPLETEs a policy section it could not
 //! store: a decode/instruction failure produces a MANAGE UE POLICY COMMAND
 //! REJECT carrying a per-instruction D.6.3 result (see the nextgsim-ue handler).
@@ -379,9 +379,10 @@ pub enum TrafficDescriptorComponent {
 }
 
 impl TrafficDescriptorComponent {
-    fn decode(r: &mut Reader) -> Result<Self> {
+    /// `None` for a type that this UE does not recognize: its length is not known.
+    fn decode(r: &mut Reader) -> Result<Option<Self>> {
         let id = r.u8()?;
-        Ok(match id {
+        Ok(Some(match id {
             TD_ID_MATCH_ALL => Self::MatchAll,
             TD_ID_OS_ID_OS_APP_ID => {
                 let mut os_id = [0u8; 16];
@@ -432,15 +433,8 @@ impl TrafficDescriptorComponent {
                 let len = usize::from(r.u8()?);
                 Self::DestinationFqdn(decode_labels(r.take(len)?, "TD destination FQDN")?)
             }
-            other => {
-                return Err(UePolicyError::InvalidValue {
-                    scope: "traffic descriptor",
-                    msg: format!(
-                        "unknown component type identifier {other:#04x} (TS 24.526 Table 5.2.1)"
-                    ),
-                });
-            }
-        })
+            _ => return Ok(None),
+        }))
     }
 }
 
@@ -465,9 +459,10 @@ pub enum RouteSelectionDescriptorComponent {
 }
 
 impl RouteSelectionDescriptorComponent {
-    fn decode(r: &mut Reader) -> Result<Self> {
+    /// `None` for a type that this UE does not recognize: its length is not known.
+    fn decode(r: &mut Reader) -> Result<Option<Self>> {
         let id = r.u8()?;
-        Ok(match id {
+        Ok(Some(match id {
             RSD_ID_SSC_MODE => {
                 let b = r.u8()?;
                 let mode =
@@ -528,15 +523,8 @@ impl RouteSelectionDescriptorComponent {
                     }
                 }
             }
-            other => {
-                return Err(UePolicyError::InvalidValue {
-                    scope: "route selection descriptor",
-                    msg: format!(
-                        "unknown component type identifier {other:#04x} (TS 24.526 Table 5.2.1)"
-                    ),
-                });
-            }
-        })
+            _ => return Ok(None),
+        }))
     }
 }
 
@@ -550,7 +538,9 @@ pub struct RouteSelectionDescriptor {
 }
 
 impl RouteSelectionDescriptor {
-    fn decode(r: &mut Reader) -> Result<Self> {
+    /// `None` for a descriptor that the UE skips: it does not recognize a component
+    /// (TS 24.526 §4.2.3).
+    fn decode(r: &mut Reader) -> Result<Option<Self>> {
         let rsd_len = usize::from(r.u16()?);
         let mut rsd = r.sub(rsd_len, "route selection descriptor")?;
         let precedence = rsd.u8()?;
@@ -559,7 +549,10 @@ impl RouteSelectionDescriptor {
         rsd.finish("route selection descriptor")?;
         let mut components = Vec::new();
         while contents.remaining() > 0 {
-            components.push(RouteSelectionDescriptorComponent::decode(&mut contents)?);
+            match RouteSelectionDescriptorComponent::decode(&mut contents)? {
+                Some(component) => components.push(component),
+                None => return Ok(None),
+            }
         }
         contents.finish("route selection descriptor contents")?;
         if components.is_empty() {
@@ -568,10 +561,10 @@ impl RouteSelectionDescriptor {
                 msg: "must contain at least one component".into(),
             });
         }
-        Ok(Self {
+        Ok(Some(Self {
             precedence,
             components,
-        })
+        }))
     }
 }
 
@@ -589,7 +582,9 @@ pub struct UrspRule {
 }
 
 impl UrspRule {
-    fn decode(r: &mut Reader) -> Result<Self> {
+    /// `None` for a rule that the UE skips (TS 24.526 §4.2.3) or ignores (Table 5.2.1
+    /// NOTE 6). Its length tells where the next rule starts.
+    fn decode(r: &mut Reader) -> Result<Option<Self>> {
         let rule_len = usize::from(r.u16()?);
         let mut rule = r.sub(rule_len, "URSP rule")?;
         let precedence = rule.u8()?;
@@ -597,7 +592,10 @@ impl UrspRule {
         let mut td = rule.sub(td_len, "traffic descriptor")?;
         let mut traffic_descriptor = Vec::new();
         while td.remaining() > 0 {
-            traffic_descriptor.push(TrafficDescriptorComponent::decode(&mut td)?);
+            match TrafficDescriptorComponent::decode(&mut td)? {
+                Some(component) => traffic_descriptor.push(component),
+                None => return Ok(None),
+            }
         }
         td.finish("traffic descriptor")?;
         if traffic_descriptor.is_empty() {
@@ -608,17 +606,17 @@ impl UrspRule {
         }
         let rsdl_len = usize::from(rule.u16()?);
         let mut rsdl = rule.sub(rsdl_len, "route selection descriptor list")?;
-        let mut route_selection_descriptors = Vec::new();
-        while rsdl.remaining() > 0 {
-            route_selection_descriptors.push(RouteSelectionDescriptor::decode(&mut rsdl)?);
-        }
-        rsdl.finish("route selection descriptor list")?;
-        if route_selection_descriptors.is_empty() {
+        if rsdl.remaining() == 0 {
             return Err(UePolicyError::InvalidValue {
                 scope: "URSP rule",
                 msg: "must contain at least one route selection descriptor".into(),
             });
         }
+        let mut route_selection_descriptors = Vec::new();
+        while rsdl.remaining() > 0 {
+            route_selection_descriptors.extend(RouteSelectionDescriptor::decode(&mut rsdl)?);
+        }
+        rsdl.finish("route selection descriptor list")?;
         // Figure 5.2.2: at most one optional trailing "Additional indications"
         // octet (Figure 5.2.4A) may remain in the rule scope.
         let ureri = match rule.remaining() {
@@ -635,25 +633,34 @@ impl UrspRule {
             }
         };
         rule.finish("URSP rule")?;
-        Ok(Self {
+        let has = |is: fn(&TrafficDescriptorComponent) -> bool| traffic_descriptor.iter().any(is);
+        let port_twice = has(|c| matches!(c, TrafficDescriptorComponent::SingleRemotePort(_)))
+            && has(|c| matches!(c, TrafficDescriptorComponent::RemotePortRange { .. }));
+        if port_twice || route_selection_descriptors.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             precedence,
             traffic_descriptor,
             route_selection_descriptors,
             ureri,
-        })
+        }))
     }
 }
 
 /// Decodes URSP part contents: one or more concatenated URSP rules
 /// (TS 24.526 Figure 5.2.1).
+///
+/// A component that is not recognized costs its rule or its route selection descriptor only
+/// (§4.2.3), so the result can be empty. Octets that do not fit their length are an error.
 pub fn decode_ursp_rules(bytes: &[u8]) -> Result<Vec<UrspRule>> {
     let mut r = Reader::new(bytes);
     let mut rules = Vec::new();
     while r.remaining() > 0 {
-        rules.push(UrspRule::decode(&mut r)?);
+        rules.extend(UrspRule::decode(&mut r)?);
     }
     r.finish("URSP part contents")?;
-    if rules.is_empty() {
+    if bytes.is_empty() {
         return Err(UePolicyError::InvalidValue {
             scope: "URSP part contents",
             msg: "must contain at least one URSP rule".into(),
@@ -1399,6 +1406,107 @@ mod tests {
         let mut bad = VEC_F_MANAGE_UE_POLICY_COMMAND.to_vec();
         bad[15] = 0x07; // reserved part type 0111
         assert!(ManageUePolicyCommand::decode(&bad).is_err());
+    }
+
+    /// A list of octets after its length.
+    fn scoped(octets: &[u8]) -> Vec<u8> {
+        let length = u16::try_from(octets.len()).unwrap();
+        [&length.to_be_bytes(), octets].concat()
+    }
+
+    /// A URSP rule: its traffic descriptor, and the components of each route selection
+    /// descriptor, whose precedence is its place.
+    fn rule(precedence: u8, traffic: &[u8], routes: &[&[u8]]) -> Vec<u8> {
+        let routes = routes.iter().zip(1u8..);
+        let routes = routes.map(|(c, p)| scoped(&[&[p][..], &scoped(c)].concat()));
+        let routes: Vec<u8> = routes.flatten().collect();
+        scoped(&[&[precedence][..], &scoped(traffic), &scoped(&routes)].concat())
+    }
+
+    const IMS: &[u8] = &[0x88, 4, 3, b'i', b'm', b's'];
+    const SSC_1: &[u8] = &[0x01, 1];
+
+    fn precedences(rules: &[UrspRule]) -> Vec<u8> {
+        rules.iter().map(|r| r.precedence).collect()
+    }
+
+    /// TS 24.526 §4.2.3: connection capabilities, an OS App ID, a spare type, and one after
+    /// a component that is known.
+    #[test]
+    fn an_unknown_traffic_component_costs_its_rule_only_1050() {
+        for unknown in [
+            &[0x90, 1, 1][..],
+            &[0xA0, 2, b'a', b'b'],
+            &[0xFF],
+            &[0x30, 6, 0x90, 1, 1],
+        ] {
+            let ursp = [
+                rule(1, IMS, &[SSC_1]),
+                rule(2, unknown, &[SSC_1]),
+                rule(3, &[0x01], &[SSC_1]),
+            ];
+            let rules = decode_ursp_rules(&ursp.concat()).unwrap();
+            assert_eq!(precedences(&rules), [1, 3], "{unknown:02x?}");
+            assert_eq!(decode_ursp_rules(&ursp[1]).unwrap(), []);
+        }
+    }
+
+    /// TS 24.526 §4.2.3: a time window, a location, and a spare type.
+    #[test]
+    fn an_unknown_route_component_costs_its_descriptor_only_1050() {
+        let window = [&[0x80][..], &[0; 16]].concat();
+        for unknown in [&window[..], &[0x40, 0, 0], &[0xFF], &[0x01, 1, 0x83, 1]] {
+            let rules = decode_ursp_rules(&rule(1, IMS, &[unknown, SSC_1])).unwrap();
+            let routes = &rules[0].route_selection_descriptors;
+            assert_eq!((rules.len(), routes.len()), (1, 1), "{unknown:02x?}");
+            assert_eq!(routes[0].precedence, 2);
+
+            // Without a descriptor that is left the rule cannot be used.
+            let ursp = [rule(1, IMS, &[unknown]), rule(2, IMS, &[SSC_1])].concat();
+            assert_eq!(precedences(&decode_ursp_rules(&ursp).unwrap()), [2]);
+        }
+    }
+
+    /// Octets that do not fit their length are an error, also beside a rule that is skipped.
+    #[test]
+    fn a_wrong_length_is_still_an_error_1050() {
+        let unknown = rule(1, &[0x90, 1, 1], &[SSC_1]);
+        let mut too_long = unknown.clone();
+        too_long[1] += 1;
+        let cut = &unknown[..unknown.len() - 1];
+        let mut inner = unknown.clone();
+        inner[4] = 200; // the traffic descriptor is longer than its rule
+        let no_descriptor = rule(1, IMS, &[]);
+        let no_traffic = rule(1, &[], &[SSC_1]);
+        let no_route = rule(1, IMS, &[&[]]);
+        let cut_component = rule(1, &[0x88, 9, 3], &[SSC_1]);
+        for wrong in [
+            &[][..],
+            &too_long,
+            cut,
+            &inner,
+            &no_descriptor,
+            &no_traffic,
+            &no_route,
+            &cut_component,
+            &[&unknown[..], &[0]].concat(),
+        ] {
+            assert!(decode_ursp_rules(wrong).is_err(), "{wrong:02x?}");
+        }
+    }
+
+    /// TS 24.526 Table 5.2.1 NOTE 6.
+    #[test]
+    fn a_rule_with_a_port_and_a_port_range_is_ignored_1050() {
+        let (port, range) = ([0x50, 0, 80], [0x51, 0, 80, 0, 90]);
+        let both = [&port[..], &range].concat();
+        let ursp = [
+            rule(1, &both, &[SSC_1]),
+            rule(2, &port, &[SSC_1]),
+            rule(3, &range, &[SSC_1]),
+        ];
+        let rules = decode_ursp_rules(&ursp.concat()).unwrap();
+        assert_eq!(precedences(&rules), [2, 3]);
     }
 
     /// The SSC mode of VEC_B replaced by component `id` with the one octet `value`.
