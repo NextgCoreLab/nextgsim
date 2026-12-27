@@ -356,10 +356,7 @@ impl<'a> GnbCmdHandler<'a> {
         )
     }
 
-    /// Handles the RAN-CONFIG-UPDATE command (TS 38.413 §8.7.2, issue #41).
-    ///
-    /// Validates the target before the App task sends anything: an unknown AMF ID
-    /// is an operator typo, and answering "sent" for it would be a lie.
+    /// Answers `ng-removal`. Only an AMF of `amf-list` has an interface to remove.
     fn handle_ng_removal(&self, amf_id: i32, response_addr: Option<SocketAddr>) -> CliResponse {
         if !self.amf_contexts.contains_key(&amf_id) {
             return CliResponse::error(format!("AMF not found with ID: {amf_id}"), response_addr);
@@ -373,6 +370,10 @@ impl<'a> GnbCmdHandler<'a> {
         )
     }
 
+    /// Handles the RAN-CONFIG-UPDATE command (TS 38.413 §8.7.2, issue #41).
+    ///
+    /// Validates the target before the App task sends anything: an unknown AMF ID
+    /// is an operator typo, and answering "sent" for it would be a lie.
     fn handle_ran_config_update(
         &self,
         amf_id: Option<i32>,
