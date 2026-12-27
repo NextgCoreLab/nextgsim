@@ -213,6 +213,10 @@ pub enum MmOutput {
     /// ([`crate::nas::sm::SmOrchestrator::release_all_locally`]) and the TUN
     /// teardown (nextgsim #272).
     ReleasePduSessionsLocally,
+    /// The network de-registered the UE with "re-registration required": the running 5GSM
+    /// back-off timers stop (TS 24.501 §5.5.2.3.2). The SM orchestrator has them
+    /// ([`crate::nas::sm::SmOrchestrator::stop_running_backoffs`]).
+    StopSessionBackoffTimers,
     /// Release the NAS signalling connection locally (TS 24.501 §5.5.1.2.7 c),
     /// §5.5.1.3.7 c)): the caller has RRC drop the connection without
     /// signalling (`RrcMessage::LocalReleaseConnection`). The orchestrator is
@@ -1910,7 +1914,8 @@ impl MmOrchestrator {
 
     /// Drops the registration-area-scoped rejections when the registration area
     /// changes (TS 24.501 §4.6.2.2: those entries are associated with the
-    /// tracking areas where the S-NSSAI is unavailable).
+    /// tracking areas where the S-NSSAI is unavailable) and when the UE is
+    /// de-registered (§4.6.2.2 c), "deregisters over an access type", #1038).
     ///
     /// PLMN-scoped and NSSAA rejections survive, because the PLMN and the
     /// authorization outcome have not changed.
@@ -1920,7 +1925,7 @@ impl MmOrchestrator {
             .retain(|entry| entry.cause != RejectedSNssaiCause::NotAvailableInRegistrationArea);
         if self.rejected_nssai.len() != before {
             info!(
-                "registration area changed: {} registration-area-scoped rejection(s) dropped",
+                "{} registration-area-scoped rejection(s) of S-NSSAIs dropped",
                 before - self.rejected_nssai.len()
             );
         }
@@ -4071,6 +4076,22 @@ impl MmOrchestrator {
         added
     }
 
+    /// Forbid the TAIs of the registration area for roaming, or the current TAI alone when
+    /// it is not one of them (#62). True if the list changed.
+    fn forbid_registration_area(&mut self) -> bool {
+        let area = self.tai_list.as_deref().map(tai_list_entries);
+        let forbid = match (self.current_tai_for_reject(), area) {
+            (Some(current), Some(area)) if area.contains(&current) => area,
+            (Some(current), _) => vec![current],
+            (None, area) => area.unwrap_or_default(),
+        };
+        let mut changed = false;
+        for tai in forbid {
+            changed |= self.forbid_tai(false, tai, false);
+        }
+        changed
+    }
+
     /// The TAIs of a reject's forbidden-TAI IE for the list `which`, when the
     /// IE is there and valid ([`forbidden_tai_ie_entries`]). An invalid one is
     /// logged and treated as not present (TS 24.501 §7.7.1).
@@ -4638,15 +4659,7 @@ impl MmOrchestrator {
                 self.registration_attempt_counter = 0;
                 // 2) i) needs the roaming forbidden-TAI IE absent too (#707).
                 if protected && !roaming_ie && self.every_s_nssai_rejected_one_for_the_area() {
-                    let ra = self.tai_list.as_deref().map(tai_list_entries);
-                    let forbid = match (self.current_tai_for_reject(), ra) {
-                        (Some(current), Some(ra)) if ra.contains(&current) => ra,
-                        (Some(current), _) => vec![current],
-                        (None, ra) => ra.unwrap_or_default(),
-                    };
-                    for tai in forbid {
-                        Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
-                    }
+                    self.forbid_registration_area();
                     self.state
                         .switch_mm_state(MmSubState::RegisteredLimitedService);
                     return vec![
@@ -7221,6 +7234,7 @@ impl MmOrchestrator {
         self.timers.stop(TIMER_T3511, true);
         self.timers.stop(TIMER_T3502, true);
         self.dereg_pdu = None;
+        self.drop_registration_area_rejections();
         // §4.4.2.1.1 g): leaving 5GMM-REGISTERED deletes any partial native
         // context (#637). The context in use stays for the next registration.
         self.partial_native = None;
@@ -7376,7 +7390,7 @@ impl MmOrchestrator {
         // de-registration goes on, T3521 and the DEREGISTRATION ACCEPT still end
         // it. Before #610 it was dropped here, and the UE stayed in
         // 5GMM-DEREGISTERED-INITIATED with nothing to end it.
-        let (Some(accept), Some(sub)) = (result.accept, result.new_sub_state) else {
+        let (Some(accept), Some(mut sub)) = (result.accept, result.new_sub_state) else {
             return Vec::new();
         };
 
@@ -7391,6 +7405,9 @@ impl MmOrchestrator {
             MmOutput::SendNasPdu(self.protect_if_active(pdu)),
             MmOutput::ReleasePduSessionsLocally,
         ];
+        if result.re_registration_required {
+            outs.push(MmOutput::StopSessionBackoffTimers);
+        }
 
         // Nothing of the registration goes on in 5GMM-DEREGISTERED: a retry of
         // an update, the periodic update, a service request, an authentication,
@@ -7430,6 +7447,28 @@ impl MmOrchestrator {
         if cause == Some(MmCause::PlmnNotAllowed) {
             self.forbid_serving_plmn();
         }
+        // "Upon sending a DEREGISTRATION ACCEPT message, the UE shall delete the rejected
+        // NSSAI as specified in clause 4.6.2.2": the one for the registration area. The
+        // one in this message is stored after that, or #62 would have no effect.
+        self.drop_registration_area_rejections();
+        if let Some(nssai) = &msg.rejected_nssai {
+            self.store_rejected_nssai(nssai);
+        }
+        // The lists of forbidden TAIs count whatever the cause is, and with
+        // "re-registration required" too. The equivalent PLMNs are needed for them.
+        let roaming_ie = Self::forbidden_tai_ie(msg.forbidden_tais_roaming.as_deref(), "roaming");
+        let service_ie = Self::forbidden_tai_ie(
+            msg.forbidden_tais_service.as_deref(),
+            "regional provision of service",
+        );
+        let restricts_access_technology = msg.access_tech_utilization_control.is_some();
+        let mut tais_changed = self.store_forbidden_tai_ies(
+            roaming_ie
+                .as_deref()
+                .filter(|_| !restricts_access_technology),
+            service_ie.as_deref(),
+            false,
+        );
         if result.delete_registration {
             self.delete_registration_area_context();
         }
@@ -7450,11 +7489,29 @@ impl MmOrchestrator {
                 | MmCause::RoamingNotAllowedInTa
                 | MmCause::NoSuitableCellsInTa),
             ) => {
-                if let Some(tai) = current_tai {
+                // A list in the message replaces the current TAI, but not in an SNPN.
+                let replaced = match cause {
+                    MmCause::TrackingAreaNotAllowed => service_ie.is_some(),
+                    MmCause::NoSuitableCellsInTa => {
+                        roaming_ie.is_some() || restricts_access_technology
+                    }
+                    _ => roaming_ie.is_some(),
+                };
+                let in_snpn = self.identity.snpn_nid.is_some();
+                if let Some(tai) = current_tai.filter(|_| in_snpn || !replaced) {
                     let regional = cause == MmCause::TrackingAreaNotAllowed;
-                    self.forbid_tai(regional, tai, false);
-                    outs.push(self.forbidden_tais_output());
+                    tais_changed |= self.forbid_tai(regional, tai, false);
                 }
+            }
+            // #62, 2) i) and ii): nothing is left to request in this registration area.
+            Some(MmCause::NoNetworkSlicesAvailable)
+                if (roaming_ie.is_none() || self.identity.snpn_nid.is_some())
+                    && self.allowed_nssai.is_none()
+                    && self.configured_nssai_of_network().is_none()
+                    && self.every_s_nssai_rejected_one_for_the_area() =>
+            {
+                tais_changed |= self.forbid_registration_area();
+                sub = MmSubState::DeregisteredLimitedService;
             }
             Some(MmCause::N1ModeNotAllowed) => {
                 self.n1_mode_disabled = true;
@@ -7463,6 +7520,16 @@ impl MmOrchestrator {
             Some(MmCause::TemporarilyNotAuthorizedForSnpn) => self.forbid_snpn(false, true),
             Some(MmCause::PermanentlyNotAuthorizedForSnpn) => self.forbid_snpn(true, true),
             _ => {}
+        }
+        if tais_changed {
+            outs.push(self.forbidden_tais_output());
+        }
+        // No registration in a tracking area that this message forbids (§5.3.13): the UE
+        // registers when it is on another cell.
+        let re_register = result.re_registration_required && !self.serving_tai_forbidden();
+        if result.re_registration_required && !re_register {
+            info!("Re-registration required, but not in this tracking area: it is forbidden");
+            sub = MmSubState::DeregisteredLimitedService;
         }
         // §4.4.2.1.3: the context that stays is stored on entering
         // 5GMM-DEREGISTERED.
@@ -7529,7 +7596,7 @@ impl MmOrchestrator {
         // No text deletes the 5G-GUTI and the security context: the REGISTRATION
         // REQUEST carries the 5G-GUTI, integrity protected (#1036). Before, it went
         // out with a SUCI and without protection.
-        if result.re_registration_required {
+        if re_register {
             if self.state.is_connected() {
                 info!(
                     "Re-registration required: initial registration deferred until the \
@@ -20918,11 +20985,17 @@ mod tests {
             let outs = orch.handle_downlink(&req);
             assert!(
                 matches!(
-                    outs[..],
+                    outs[..2],
                     [MmOutput::SendNasPdu(_), MmOutput::ReleasePduSessionsLocally]
                 ),
                 "{what}: the Deregistration Accept: {outs:?}"
             );
+            // The session timers stop with "re-registration required" (#1038).
+            let rest: &[MmOutput] = match rereg {
+                ReRegistrationRequired::Required => &[MmOutput::StopSessionBackoffTimers],
+                ReRegistrationRequired::NotRequired => &[],
+            };
+            assert_eq!(&outs[2..], rest, "{what}");
             assert!(orch.state().is_deregistered(), "{what}");
             if let Some(end) = end {
                 assert_eq!(
@@ -22199,7 +22272,8 @@ mod tests {
         // Issue #265: only the DEREGISTRATION ACCEPT goes out on the connection
         // the AMF is about to release; a REGISTRATION REQUEST sent on it was
         // lost and the UE waited out T3510.
-        assert_eq!(outs.len(), 2, "only the accept is sent now: {outs:?}");
+        assert_eq!(outs.len(), 3, "only the accept is sent now: {outs:?}");
+        assert_eq!(outs[2], MmOutput::StopSessionBackoffTimers, "#1038");
         // Issue #272: the sessions are released locally with the de-registration.
         assert_eq!(outs[1], MmOutput::ReleasePduSessionsLocally);
         assert_eq!(
@@ -22266,6 +22340,235 @@ mod tests {
         let req = protect_downlink(&orch, &req, 2);
         let outs = orch.handle_downlink(&req);
         (orch, outs, path)
+    }
+
+    /// A registered UE with SST 1 and SST 2/AABBCC in its default configured NSSAI, both
+    /// rejected before: SST 1 for the registration area, SST 2 for the PLMN. The network
+    /// de-registers it with `cause` and the other IEs that `with` adds.
+    fn deregistered_with_lists_1038(
+        cause: MmCause,
+        rereg: nextgsim_nas::ies::ie1::ReRegistrationRequired,
+        with: impl FnOnce(
+            &mut MmOrchestrator,
+            &mut nextgsim_nas::messages::mm::DeregistrationRequestUeTerminated,
+        ),
+    ) -> (MmOrchestrator, Vec<MmOutput>) {
+        use nextgsim_nas::ies::ie1::{DeRegistrationAccessType, IeDeRegistrationType, SwitchOff};
+        let mut orch = orch_with_two_slices();
+        let accept = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&accept);
+        assert!(orch.state().is_registered());
+        orch.allowed_nssai = None;
+        orch.store_rejected_nssai(&[0x11, 0x01, 0x40, 0x02, 0xAA, 0xBB, 0xCC]);
+        orch.set_serving_tai(TAI_IN_LIST);
+        orch.equivalent_plmns = vec![[0x00, 0xF1, 0x10]];
+        let mut request = nextgsim_nas::messages::mm::DeregistrationRequestUeTerminated::new(
+            IeDeRegistrationType::new(
+                DeRegistrationAccessType::ThreeGppAccess,
+                rereg,
+                SwitchOff::NormalDeRegistration,
+            ),
+        );
+        request.mm_cause = Some(Ie5gMmCause::new(cause));
+        with(&mut orch, &mut request);
+        let mut plain = Vec::new();
+        request.encode(&mut plain);
+        let request = protect_downlink(&orch, &plain, 2);
+        let outs = orch.handle_downlink(&request);
+        assert!(!orch.state().is_registered());
+        (orch, outs)
+    }
+
+    /// #1038, TS 24.501 §5.5.2.3.2, §4.6.2.2 c): a de-registration ends the rejected NSSAI
+    /// for the registration area, and not the one for the PLMN. What the message rejects
+    /// itself counts for the next registration.
+    #[test]
+    fn a_deregistration_ends_the_rejections_for_the_registration_area_1038() {
+        use nextgsim_nas::ies::ie1::ReRegistrationRequired::{NotRequired, Required};
+        const SST_1: [u8; 2] = [0x01, 0x01];
+        for rereg in [Required, NotRequired] {
+            for cause in [MmCause::Congestion, MmCause::NoNetworkSlicesAvailable] {
+                let (mut orch, _) = deregistered_with_lists_1038(cause, rereg, |_, _| {});
+                let causes: Vec<_> = orch.rejected_nssai().iter().map(|r| r.cause).collect();
+                assert_eq!(
+                    causes,
+                    [RejectedSNssaiCause::NotAvailableInPlmn],
+                    "{rereg:?}"
+                );
+                let asked = requested_nssai_in_the_next_request(&mut orch);
+                assert_eq!(asked.as_deref(), Some(&SST_1[..]), "{rereg:?} {cause:?}");
+            }
+            // SST 1 is rejected again, by this message.
+            let cause = MmCause::NoNetworkSlicesAvailable;
+            let (mut orch, _) = deregistered_with_lists_1038(cause, rereg, |_, request| {
+                request.rejected_nssai = Some(vec![0x10, 0x01]);
+            });
+            assert_eq!(orch.rejected_nssai().len(), 2, "{rereg:?}");
+            assert_eq!(requested_nssai_in_the_next_request(&mut orch), None);
+        }
+
+        // One of the UE's own does the same (§4.6.2.2 c) 1)).
+        let mut orch = orch_with_two_slices();
+        let accept = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&accept);
+        orch.store_rejected_nssai(&[0x11, 0x01, 0x10, 0x03]);
+        orch.start_deregistration(false);
+        assert_eq!(orch.rejected_nssai().len(), 2, "not yet");
+        orch.end_deregistration();
+        assert_eq!(orch.rejected_nssai().len(), 1);
+    }
+
+    /// #1038, #62 of TS 24.501 §5.5.2.3.2, 2) i) and ii): with neither an allowed nor a
+    /// configured NSSAI and each default S-NSSAI rejected, one of them for the registration
+    /// area, the UE looks for a cell in another tracking area.
+    #[test]
+    fn a_deregistration_with_62_and_nothing_left_forbids_the_area_1038() {
+        use nextgsim_nas::ies::ie1::ReRegistrationRequired::{NotRequired, Required};
+        const FOR_AREA: [u8; 2] = [0x11, 0x01];
+        const FOR_PLMN: [u8; 2] = [0x10, 0x01];
+        const OTHER_TAI: [u8; 7] = [0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x09];
+        let run = |rejected: &[u8], rereg, roaming: bool, change: fn(&mut MmOrchestrator)| {
+            let cause = MmCause::NoNetworkSlicesAvailable;
+            let (orch, outs) = deregistered_with_lists_1038(cause, rereg, |orch, request| {
+                request.rejected_nssai = Some(rejected.to_vec());
+                request.forbidden_tais_roaming = roaming.then(|| OTHER_TAI.to_vec());
+                change(orch);
+            });
+            let told = outs.contains(&orch.forbidden_tais_output());
+            let forbidden = orch.forbidden_tais_roaming().contains(&TAI_IN_LIST);
+            assert_eq!(told, !orch.forbidden_tais_roaming().is_empty(), "{outs:?}");
+            (forbidden, orch.state().mm_substate())
+        };
+        let limited = (true, MmSubState::DeregisteredLimitedService);
+        let normal = (false, MmSubState::DeregisteredNormalService);
+        let nid = |o: &mut MmOrchestrator| o.identity.snpn_nid = Some("000007ED9D5".to_string());
+        assert_eq!(run(&FOR_AREA, NotRequired, false, |_| {}), limited);
+        assert_eq!(run(&FOR_AREA, NotRequired, true, nid), limited, "an SNPN");
+        assert_eq!(run(&FOR_AREA, NotRequired, true, |_| {}), normal, "a list");
+        assert_eq!(run(&FOR_PLMN, NotRequired, false, |_| {}), normal, "PLMN");
+        // The cause is ignored: the UE registers again, at once in 5GMM-IDLE.
+        let again = (false, MmSubState::RegisteredInitiated);
+        assert_eq!(run(&FOR_AREA, Required, false, |_| {}), again);
+        let allowed = |o: &mut MmOrchestrator| o.allowed_nssai = Some(vec![0x01, 0x01]);
+        assert_eq!(run(&FOR_AREA, NotRequired, false, allowed), normal);
+        let configured = |o: &mut MmOrchestrator| {
+            o.store_configured_nssai(&[0x01, 0x01]);
+        };
+        assert_eq!(run(&FOR_AREA, NotRequired, false, configured), normal);
+    }
+
+    /// #1038, TS 24.501 §5.5.2.3.2: the lists of forbidden TAIs are stored for every cause,
+    /// those of the serving and the equivalent PLMNs. With #12, #13 and #15 a list replaces
+    /// the current TAI, but not in an SNPN.
+    #[test]
+    fn a_deregistration_with_forbidden_tais_stores_them_1038() {
+        use nextgsim_nas::ies::ie1::ReRegistrationRequired::{NotRequired, Required};
+        // Three single TAIs: of the serving PLMN, of an equivalent one, of another one
+        const LISTS: [u8; 21] = [
+            0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, 0x07, //
+            0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x08, //
+            0x00, 0x62, 0xF2, 0x10, 0x00, 0x00, 0x09,
+        ];
+        const STORED: [[u8; 6]; 2] = [
+            [0x99, 0xF9, 0x07, 0x00, 0x00, 0x07],
+            [0x00, 0xF1, 0x10, 0x00, 0x00, 0x08],
+        ];
+        const CURRENT: [[u8; 6]; 1] = [TAI_IN_LIST];
+        #[derive(Clone, Copy, PartialEq)]
+        enum Has {
+            Roaming,
+            Service,
+            RoamingAndControl,
+            Control,
+            Malformed,
+        }
+        let run = |cause, rereg, has: Has, snpn: bool| {
+            let (orch, outs) = deregistered_with_lists_1038(cause, rereg, |orch, request| {
+                let lists = Some(LISTS.to_vec());
+                match has {
+                    Has::Roaming | Has::RoamingAndControl => request.forbidden_tais_roaming = lists,
+                    Has::Service => request.forbidden_tais_service = lists,
+                    Has::Malformed => request.forbidden_tais_roaming = Some(vec![0x00, 0x99]),
+                    Has::Control => {}
+                }
+                if matches!(has, Has::RoamingAndControl | Has::Control) {
+                    request.access_tech_utilization_control = Some(vec![0x01, 0x02]);
+                }
+                orch.identity.snpn_nid = snpn.then(|| "000007ED9D5".to_string());
+            });
+            let lists = (
+                orch.forbidden_tais_roaming().to_vec(),
+                orch.forbidden_tais_service().to_vec(),
+            );
+            let told = outs
+                .iter()
+                .filter(|o| matches!(o, MmOutput::ForbiddenTaisChanged { .. }));
+            let changed = lists != (vec![], vec![]);
+            assert_eq!(told.count(), usize::from(changed), "once: {outs:?}");
+            lists
+        };
+        let none = Vec::<[u8; 6]>::new;
+        let (stored, current) = (|| STORED.to_vec(), || CURRENT.to_vec());
+        // Whatever the cause is
+        for (cause, rereg) in [
+            (MmCause::IllegalUe, NotRequired),
+            (MmCause::NoNetworkSlicesAvailable, NotRequired),
+            (MmCause::NoSuitableCellsInTa, Required),
+        ] {
+            assert_eq!(run(cause, rereg, Has::Roaming, false), (stored(), none()));
+            assert_eq!(run(cause, rereg, Has::Service, false), (none(), stored()));
+            let both = run(cause, rereg, Has::RoamingAndControl, false);
+            assert_eq!(both, (none(), none()), "{cause:?}");
+        }
+        // In place of the current TAI
+        let regional = MmCause::TrackingAreaNotAllowed;
+        let not_here = MmCause::RoamingNotAllowedInTa;
+        let no_cell = MmCause::NoSuitableCellsInTa;
+        let of = |cause, has| run(cause, NotRequired, has, false);
+        assert_eq!(of(regional, Has::Service), (none(), stored()));
+        assert_eq!(of(regional, Has::Roaming), (stored(), current()));
+        for cause in [not_here, no_cell] {
+            assert_eq!(of(cause, Has::Roaming), (stored(), none()), "{cause:?}");
+            assert_eq!(of(cause, Has::Service), (current(), stored()), "{cause:?}");
+            assert_eq!(of(cause, Has::Malformed), (current(), none()), "{cause:?}");
+            let snpn = run(cause, NotRequired, Has::Roaming, true);
+            assert_eq!(snpn, ([stored(), current()].concat(), none()), "{cause:?}");
+        }
+        assert_eq!(of(not_here, Has::Control), (current(), none()));
+        assert_eq!(of(no_cell, Has::Control), (none(), none()));
+    }
+
+    /// #1038: with "re-registration required" and a list that has the current TAI, the UE
+    /// does not register there (TS 24.501 §5.3.13), but on a cell of another tracking area.
+    #[test]
+    fn no_re_registration_in_a_ta_the_deregistration_forbids_1038() {
+        use nextgsim_nas::ies::ie1::ReRegistrationRequired::Required;
+        for cm in [CmState::Idle, CmState::Connected] {
+            for (tac, forbidden) in [(0x01, true), (0x07, false)] {
+                let cause = MmCause::NoSuitableCellsInTa;
+                let (mut orch, outs) = deregistered_with_lists_1038(cause, Required, |o, r| {
+                    r.forbidden_tais_roaming = Some(vec![0, 0x99, 0xF9, 0x07, 0, 0, tac]);
+                    o.state_mut().switch_cm_state(cm);
+                });
+                let sent = |outs: &[MmOutput]| {
+                    let nas = outs.iter().filter(|o| matches!(o, MmOutput::SendNasPdu(_)));
+                    nas.count()
+                };
+                // The DEREGISTRATION ACCEPT, and the REGISTRATION REQUEST, now or later
+                let now = usize::from(!forbidden && cm == CmState::Idle);
+                assert_eq!(sent(&outs), 1 + now, "{cm:?} {tac}");
+                let limited = orch.state().mm_substate() == MmSubState::DeregisteredLimitedService;
+                assert_eq!(limited, forbidden, "{cm:?} {tac}");
+                if cm == CmState::Connected {
+                    let outs = orch.on_nas_signalling_connection_released();
+                    assert_eq!(sent(&outs), usize::from(!forbidden), "{tac}");
+                }
+                if forbidden {
+                    orch.set_serving_tai(TAI_NOT_IN_LIST);
+                    assert!(orch.initial_registration_on_cell_change(), "{cm:?}");
+                }
+            }
+        }
     }
 
     /// #1036, TS 24.501 §5.5.2.3.2, §5.5.2.3.4 b): the causes delete the 5G-GUTI, the TAIs
@@ -22456,6 +22759,8 @@ mod tests {
                 orch.equivalent_plmns.is_empty(),
                 "{what}: the lower layers hear of it"
             );
+            let stops = |outs: &[MmOutput]| outs.contains(&MmOutput::StopSessionBackoffTimers);
+            assert!(!stops(&outs), "{what}: the session timers go on (#1038)");
             assert_eq!(orch.usim_invalid, substate == NoSupi, "{what}");
             assert_eq!(
                 orch.usim_invalid_events == USIM_INVALID_EVENTS_MAX,
@@ -22470,7 +22775,8 @@ mod tests {
             UeStateSnapshot::remove(&path).unwrap();
 
             // The cause is ignored: all stays, and T3346 stops
-            let (orch, _, path) = deregistered_with_1036(&name, cause, value, Required, false);
+            let (orch, outs, path) = deregistered_with_1036(&name, cause, value, Required, false);
+            assert!(stops(&outs), "{what}: they stop (#1038)");
             assert_eq!(orch.state().mm_substate(), Normal, "{what}");
             assert!(
                 orch.stored_guti().is_some() && orch.tai_list.is_some(),

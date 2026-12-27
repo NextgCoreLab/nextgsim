@@ -53,6 +53,18 @@ mod deregistration_ue_terminated_iei {
     pub const MM_CAUSE: u8 = 0x58;
     /// T3346 value (GPRS Timer 2)
     pub const T3346_VALUE: u8 = 0x5F;
+    /// Rejected NSSAI
+    pub const REJECTED_NSSAI: u8 = 0x6D;
+    /// Forbidden TAI(s) for the list of "5GS forbidden tracking areas for roaming". An AMF
+    /// of 17.7.0 or 17.8.0 can send it with the old value (Table 8.2.14.1.1 NOTE).
+    pub const FORBIDDEN_TAIS_ROAMING: u8 = 0x1D;
+    pub const FORBIDDEN_TAIS_ROAMING_OLD: u8 = 0x3B;
+    /// Forbidden TAI(s) for the list of "5GS forbidden tracking areas for regional
+    /// provision of service", with its old value as above
+    pub const FORBIDDEN_TAIS_SERVICE: u8 = 0x1E;
+    pub const FORBIDDEN_TAIS_SERVICE_OLD: u8 = 0x3C;
+    /// Access technology utilization control
+    pub const ACCESS_TECH_UTILIZATION_CONTROL: u8 = 0x63;
 }
 
 // ============================================================================
@@ -195,6 +207,16 @@ pub struct DeregistrationRequestUeTerminated {
     pub mm_cause: Option<Ie5gMmCause>,
     /// T3346 value (optional, Type 4, IEI 0x5F)
     pub t3346_value: Option<u8>,
+    /// Rejected NSSAI value (optional, Type 4, IEI 0x6D, §9.11.3.46)
+    pub rejected_nssai: Option<Vec<u8>>,
+    /// Value of the forbidden TAIs for roaming (optional, Type 4, IEI 0x1D, §9.11.3.9)
+    pub forbidden_tais_roaming: Option<Vec<u8>>,
+    /// Value of the forbidden TAIs for regional provision of service (optional, Type 4,
+    /// IEI 0x1E, §9.11.3.9)
+    pub forbidden_tais_service: Option<Vec<u8>>,
+    /// Access technology utilization control value (optional, Type 4, IEI 0x63,
+    /// §9.11.3.110)
+    pub access_tech_utilization_control: Option<Vec<u8>>,
 }
 
 impl DeregistrationRequestUeTerminated {
@@ -202,8 +224,7 @@ impl DeregistrationRequestUeTerminated {
     pub fn new(deregistration_type: IeDeRegistrationType) -> Self {
         Self {
             deregistration_type,
-            mm_cause: None,
-            t3346_value: None,
+            ..Self::default()
         }
     }
 
@@ -252,14 +273,45 @@ impl DeregistrationRequestUeTerminated {
                     }
                 }
                 _ => {
-                    // Skip unknown IEs
                     buf.advance(1);
-                    if buf.remaining() > 0 {
-                        let len = buf.get_u8() as usize;
-                        if buf.remaining() >= len {
-                            buf.advance(len);
-                        }
+                    // By the format of the IEI (TS 24.501 §11.2.4): one octet, or a
+                    // length of two octets, or of one.
+                    if iei >= 0x80 {
+                        continue;
                     }
+                    let len = if iei & 0xF0 == 0x70 {
+                        if buf.remaining() < 2 {
+                            break;
+                        }
+                        buf.get_u16() as usize
+                    } else {
+                        if buf.remaining() < 1 {
+                            break;
+                        }
+                        buf.get_u8() as usize
+                    };
+                    if buf.remaining() < len {
+                        break;
+                    }
+                    let value = buf.copy_to_bytes(len);
+                    let field = match iei {
+                        deregistration_ue_terminated_iei::REJECTED_NSSAI => &mut msg.rejected_nssai,
+                        deregistration_ue_terminated_iei::FORBIDDEN_TAIS_ROAMING
+                        | deregistration_ue_terminated_iei::FORBIDDEN_TAIS_ROAMING_OLD => {
+                            &mut msg.forbidden_tais_roaming
+                        }
+                        deregistration_ue_terminated_iei::FORBIDDEN_TAIS_SERVICE
+                        | deregistration_ue_terminated_iei::FORBIDDEN_TAIS_SERVICE_OLD => {
+                            &mut msg.forbidden_tais_service
+                        }
+                        deregistration_ue_terminated_iei::ACCESS_TECH_UTILIZATION_CONTROL => {
+                            &mut msg.access_tech_utilization_control
+                        }
+                        // Not known, or not used by this UE
+                        _ => continue,
+                    };
+                    // Of a repeated IE the first counts (§7.6.3)
+                    field.get_or_insert(value.to_vec());
                 }
             }
         }
@@ -287,6 +339,31 @@ impl DeregistrationRequestUeTerminated {
             buf.put_u8(deregistration_ue_terminated_iei::T3346_VALUE);
             buf.put_u8(1); // Length
             buf.put_u8(t3346);
+        }
+
+        for (iei, value) in [
+            (
+                deregistration_ue_terminated_iei::REJECTED_NSSAI,
+                &self.rejected_nssai,
+            ),
+            (
+                deregistration_ue_terminated_iei::FORBIDDEN_TAIS_ROAMING,
+                &self.forbidden_tais_roaming,
+            ),
+            (
+                deregistration_ue_terminated_iei::FORBIDDEN_TAIS_SERVICE,
+                &self.forbidden_tais_service,
+            ),
+            (
+                deregistration_ue_terminated_iei::ACCESS_TECH_UTILIZATION_CONTROL,
+                &self.access_tech_utilization_control,
+            ),
+        ] {
+            if let Some(value) = value {
+                buf.put_u8(iei);
+                buf.put_u8(value.len() as u8);
+                buf.put_slice(value);
+            }
         }
     }
 
@@ -341,6 +418,52 @@ impl DeregistrationAcceptUeTerminated {
 mod tests {
     use super::*;
     use crate::ies::ie1::{DeRegistrationAccessType, ReRegistrationRequired, SwitchOff};
+
+    /// #1038, TS 24.501 Table 8.2.14.1.1: the rejected NSSAI, the forbidden TAIs and the
+    /// access technology utilization control, also behind IEs that this decoder does not keep.
+    #[test]
+    fn the_lists_of_a_network_deregistration_are_read_1038() {
+        type Request = DeregistrationRequestUeTerminated;
+        let tai = |tac: u8| vec![0x00, 0x99, 0xF9, 0x07, 0x00, 0x00, tac];
+        let want = Request {
+            mm_cause: Some(Ie5gMmCause::new(MmCause::NoNetworkSlicesAvailable)),
+            t3346_value: Some(0x21),
+            rejected_nssai: Some(vec![0x11, 0x01]),
+            forbidden_tais_roaming: Some(tai(7)),
+            forbidden_tais_service: Some(tai(8)),
+            access_tech_utilization_control: Some(vec![0x01, 0x02]),
+            ..Request::default()
+        };
+        let mut sent = Vec::new();
+        want.encode(&mut sent);
+        assert_eq!(Request::decode(&mut &sent[3..]).unwrap(), want);
+
+        // Before them: a CAG information list of 0x0102 octets (TLV-E), a type 1 IE and a
+        // disaster return wait range (TLV). After them: a second rejected NSSAI.
+        let mut long = vec![sent[3], 0x75, 0x01, 0x02];
+        long.extend([0x6D; 0x0102]);
+        long.extend([0x91, 0x2C, 2, 0x5F, 0x5F]);
+        long.extend(&sent[4..]);
+        long.extend([0x6D, 2, 0x10, 0x05]);
+        assert_eq!(Request::decode(&mut long.as_slice()).unwrap(), want);
+
+        // The IEIs of 17.7.0 and 17.8.0
+        let mut old = vec![sent[3], 0x3B, 7];
+        old.extend(tai(7));
+        old.extend([0x3C, 7]);
+        old.extend(tai(8));
+        let old = Request::decode(&mut old.as_slice()).unwrap();
+        assert_eq!(old.forbidden_tais_roaming, want.forbidden_tais_roaming);
+        assert_eq!(old.forbidden_tais_service, want.forbidden_tais_service);
+
+        // One that is cut off is not read.
+        for cut in [&[0x6D][..], &[0x6D, 3, 0x11, 0x01], &[0x75, 0x00]] {
+            let mut short = vec![sent[3]];
+            short.extend(cut);
+            let read = Request::decode(&mut short.as_slice()).unwrap();
+            assert_eq!(read, Request::default(), "{cut:02x?}");
+        }
+    }
 
     #[test]
     fn test_deregistration_request_ue_originating_encode_decode() {
