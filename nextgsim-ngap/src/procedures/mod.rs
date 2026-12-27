@@ -16,6 +16,7 @@ pub mod mbs;
 pub mod mobility_restriction;
 pub mod nas_non_delivery_indication;
 pub mod nas_transport;
+pub mod ng_removal;
 pub mod ng_reset;
 pub mod ng_setup;
 pub mod nrppa;

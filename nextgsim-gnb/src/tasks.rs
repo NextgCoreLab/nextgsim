@@ -185,6 +185,8 @@ pub enum AppMessage {
     StatusUpdate(StatusUpdate),
     /// CLI command received
     CliCommand(CliCommand),
+    /// The AMFs with an NG interface, each time that they change (#1042), for the CLI.
+    AmfList(Vec<crate::app::AmfContext>),
     /// A UE-associated logical NG-connection was created, or its NGAP ID pair
     /// changed (issue #199).
     ///
@@ -311,6 +313,12 @@ pub enum GnbCliCommandType {
     RanConfigUpdate {
         /// Which AMF (its SCTP client ID), or `None` for every Ready AMF
         amf_id: Option<i32>,
+    },
+    /// Ask an AMF to remove the NG interface (TS 38.413 §8.7.9, #1042). By command only:
+    /// when a node removes it is left to the operator.
+    NgRemoval {
+        /// The AMF (its SCTP client ID)
+        amf_id: i32,
     },
     /// Test fault (nextgsim#609): fail the next PDU session resource setup of
     /// PDU session `psi`, in an INITIAL CONTEXT SETUP REQUEST or a PDU SESSION
@@ -589,6 +597,11 @@ pub enum NgapMessage {
     SendRanConfigurationUpdate {
         /// Which AMF, or `None` for every Ready AMF
         amf_id: Option<i32>,
+    },
+    /// Send an NG REMOVAL REQUEST (TS 38.413 §8.7.9, #1042), from the CLI.
+    SendNgRemovalRequest {
+        /// The AMF to ask
+        amf_id: i32,
     },
     /// Arm the `up-setup-fail` test fault for PDU session `psi` (nextgsim#609;
     /// see [`GnbCliCommandType::UpSetupFail`]).

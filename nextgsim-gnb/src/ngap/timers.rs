@@ -82,6 +82,12 @@ pub enum GuardTimer {
         /// The AMF the request went to.
         amf_id: i32,
     },
+    /// An NG REMOVAL REQUEST was sent and the AMF has not answered (#1042). On expiry the
+    /// gNB logs that, and the interface stays.
+    NgRemovalResponse {
+        /// The AMF the request went to.
+        amf_id: i32,
+    },
 }
 
 /// Pending guard timers, ordered only by when they are asked for.

@@ -146,6 +146,7 @@ use nextgsim_ngap::procedures::mobility_restriction::MobilityRestrictions;
 use nextgsim_ngap::procedures::nas_non_delivery_indication::{
     encode_nas_non_delivery_indication, NasNonDeliveryIndicationParams,
 };
+use nextgsim_ngap::procedures::ng_removal::decode_ng_removal_answer;
 use nextgsim_ngap::procedures::ng_reset::{
     decode_amf_configuration_update, decode_ng_reset, encode_amf_configuration_update_acknowledge,
     encode_ng_reset_acknowledge, AmfConfigurationUpdateAcknowledgeParams, NgResetAcknowledgeParams,
@@ -304,6 +305,8 @@ pub struct NgapTask {
     downlink_teid_counter: u32,
     /// Whether the NGAP task is initialized (at least one AMF ready)
     is_initialized: bool,
+    /// The AMFs that the App task shows.
+    shown_amfs: Vec<crate::app::AmfContext>,
     /// The gNB's MBS state (Rel-17), keyed by TMGI.
     ///
     /// The single MBS state machine: keyed by TMGI because `id-MBS-SessionID`
@@ -590,6 +593,7 @@ impl NgapTask {
             paging_lines: Vec::new(),
             downlink_teid_counter: 0,
             is_initialized: false,
+            shown_amfs: Vec::new(),
             mbs_ngap_sessions: NgapMbsManager::new(),
             // UE-Measurement-ID is INTEGER (1..256, ...), so ids start at 1.
             next_nrppa_measurement_id: 1,
@@ -1230,7 +1234,14 @@ impl NgapTask {
             ctx.on_association_down();
         }
 
-        // Release all UEs associated with this AMF
+        self.release_ues_of_association(client_id).await;
+
+        // Update initialization status
+        self.update_initialization_status().await;
+    }
+
+    /// Releases all UEs of the association `client_id` without the AMF.
+    async fn release_ues_of_association(&mut self, client_id: i32) {
         let ue_ids: Vec<i32> = self
             .ue_contexts
             .values()
@@ -1246,7 +1257,7 @@ impl NgapTask {
         // its uplink could ride the stale tunnel toward the old UPF TEID (#310).
         if !ue_ids.is_empty() {
             info!(
-                "AMF[{}] association down: releasing {} UE(s) locally",
+                "AMF[{}] association ends: releasing {} UE(s) locally",
                 client_id,
                 ue_ids.len()
             );
@@ -1254,9 +1265,6 @@ impl NgapTask {
         for ue_id in ue_ids {
             self.local_release_ue(ue_id).await;
         }
-
-        // Update initialization status
-        self.update_initialization_status().await;
     }
 
     // ========================================================================
@@ -5089,6 +5097,12 @@ impl NgapTask {
                         }
                     }
                 }
+                GuardTimer::NgRemovalResponse { amf_id } => {
+                    warn!(
+                        "AMF[{amf_id}] does not answer the NG Removal Request: the NG \
+                         interface stays"
+                    );
+                }
                 GuardTimer::NgSetupResponse { amf_id } => {
                     // TS 38.413 defines no NG Setup response timer and says nothing
                     // about an unanswered NG SETUP REQUEST (§8.7.1.4 covers only the
@@ -5474,6 +5488,8 @@ impl NgapTask {
                     self.handle_amf_status_indication(client_id, status).await;
                 } else if decode_ran_configuration_update_acknowledge(pdu_bytes).is_ok() {
                     info!("Received RAN Configuration Update Acknowledge from AMF[{client_id}]");
+                } else if let Ok(answer) = decode_ng_removal_answer(pdu_bytes) {
+                    self.handle_ng_removal_answer(client_id, answer).await;
                 } else if let Ok(fail) = decode_ran_configuration_update_failure(pdu_bytes) {
                     warn!(
                         "Received RAN Configuration Update Failure from AMF[{}]: cause={:?}, time_to_wait={:?}",
@@ -5854,6 +5870,8 @@ impl NgapTask {
                 ctx.plmn_support_list = update.plmn_support_list.clone();
             }
         }
+
+        self.sync_amf_list_to_app();
 
         // TS 38.413 §8.7.3: act on the TNL-association lists, and report the
         // outcome. Before this they were not even parsed, so an AMF that asked the
@@ -8438,8 +8456,27 @@ impl NgapTask {
         }
     }
 
+    /// Gives the App task the AMFs with an NG interface, when they have changed (#1042).
+    fn sync_amf_list_to_app(&mut self) {
+        let mut amfs: Vec<_> = self
+            .amf_contexts
+            .values()
+            .filter(|ctx| ctx.is_selectable())
+            .map(|ctx| crate::app::AmfContext {
+                amf_id: ctx.ctx_id,
+                amf_name: ctx.amf_name.clone(),
+            })
+            .collect();
+        amfs.sort_unstable_by_key(|amf| amf.amf_id);
+        if amfs != self.shown_amfs {
+            self.shown_amfs.clone_from(&amfs);
+            self.to_app.send(AppMessage::AmfList(amfs));
+        }
+    }
+
     /// Updates initialization status and notifies App task
     async fn update_initialization_status(&mut self) {
+        self.sync_amf_list_to_app();
         let any_ready = self
             .amf_contexts
             .values()
@@ -9433,6 +9470,9 @@ impl Task for NgapTask {
                     NgapMessage::ArmUpSetupFault { psi } => {
                         self.arm_up_setup_fault(psi);
                     }
+                    NgapMessage::SendNgRemovalRequest { amf_id } => {
+                        self.send_ng_removal_request(amf_id).await;
+                    }
                     NgapMessage::SendRanConfigurationUpdate { amf_id } => {
                         // Per-association: RAN CONFIGURATION UPDATE is sent on the
                         // NG-C interface instance whose configuration it describes,
@@ -9513,6 +9553,8 @@ impl Task for NgapTask {
 #[cfg(test)]
 #[path = "ap_id_tests.rs"]
 mod ap_id_tests;
+
+mod ng_removal;
 
 #[cfg(test)]
 pub(crate) mod tests {

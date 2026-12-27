@@ -161,6 +161,15 @@ impl AppTask {
             }
         }
 
+        if let GnbCliCommandType::NgRemoval { amf_id } = command {
+            if !response.is_error {
+                let msg = NgapMessage::SendNgRemovalRequest { amf_id };
+                if let Err(e) = self.task_base.ngap_tx.send(msg).await {
+                    error!("Failed to send the NG removal to NGAP: {e}");
+                }
+            }
+        }
+
         // Handle a UE suspend request (issue #38): the production trigger for
         // RRC_INACTIVE. Sent to RRC and not to NGAP, because suspension is RAN-local
         // and the AMF is deliberately not told -- see `RrcMessage::SuspendUe`.
@@ -524,26 +533,6 @@ impl AppTask {
             debug!("UE context removed from the CLI registry: ue_id={ue_id}");
         }
     }
-
-    /// Updates AMF context.
-    pub fn update_amf_context(
-        &mut self,
-        amf_id: i32,
-        amf_name: Option<String>,
-        is_connected: bool,
-    ) {
-        let context = self
-            .amf_contexts
-            .entry(amf_id)
-            .or_insert_with(|| AmfContext::new(amf_id));
-        context.amf_name = amf_name;
-        context.is_connected = is_connected;
-    }
-
-    /// Removes an AMF context.
-    pub fn remove_amf_context(&mut self, amf_id: i32) {
-        self.amf_contexts.remove(&amf_id);
-    }
 }
 
 /// How long the CLI waits for NKEF: a query may first refresh the AMF reports.
@@ -636,6 +625,10 @@ impl Task for AppTask {
                                 }
                                 AppMessage::CliCommand(cmd) => {
                                     self.handle_cli_command(cmd.command, cmd.response_addr).await;
+                                }
+                                AppMessage::AmfList(amfs) => {
+                                    self.amf_contexts =
+                                        amfs.into_iter().map(|amf| (amf.amf_id, amf)).collect();
                                 }
                                 AppMessage::UeContextUpdate(update) => {
                                     self.update_ue_context(update);
@@ -813,30 +806,6 @@ mod tests {
         // Remove UE context
         task.remove_ue_context(1);
         assert!(!task.ue_contexts.contains_key(&1));
-    }
-
-    #[test]
-    fn test_amf_context_management() {
-        let config = test_config();
-        let task_base = create_task_base(config);
-        let mut task = AppTask::new(task_base);
-
-        // Add AMF context
-        task.update_amf_context(1, Some("test-amf".to_string()), true);
-        assert!(task.amf_contexts.contains_key(&1));
-        assert_eq!(
-            task.amf_contexts.get(&1).unwrap().amf_name,
-            Some("test-amf".to_string())
-        );
-        assert!(task.amf_contexts.get(&1).unwrap().is_connected);
-
-        // Update AMF context
-        task.update_amf_context(1, Some("test-amf".to_string()), false);
-        assert!(!task.amf_contexts.get(&1).unwrap().is_connected);
-
-        // Remove AMF context
-        task.remove_amf_context(1);
-        assert!(!task.amf_contexts.contains_key(&1));
     }
 
     #[tokio::test]

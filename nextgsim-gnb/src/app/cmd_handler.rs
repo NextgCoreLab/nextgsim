@@ -99,38 +99,13 @@ impl UeContext {
     }
 }
 
-/// AMF context information for CLI display.
-#[derive(Debug, Clone)]
+/// An AMF with an NG interface, for CLI display.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmfContext {
-    /// AMF ID
+    /// The SCTP client ID of the association
     pub amf_id: i32,
     /// AMF name (if provided)
     pub amf_name: Option<String>,
-    /// Whether the AMF is connected
-    pub is_connected: bool,
-}
-
-impl AmfContext {
-    /// Creates a new AMF context.
-    pub fn new(amf_id: i32) -> Self {
-        Self {
-            amf_id,
-            amf_name: None,
-            is_connected: false,
-        }
-    }
-
-    /// Formats the AMF context as YAML.
-    pub fn to_yaml(&self) -> String {
-        let mut yaml = format!(
-            "amf_id: {}\nis_connected: {}",
-            self.amf_id, self.is_connected
-        );
-        if let Some(ref name) = self.amf_name {
-            yaml.push_str(&format!("\namf_name: {name}"));
-        }
-        yaml
-    }
 }
 
 impl<'a> GnbCmdHandler<'a> {
@@ -174,6 +149,9 @@ impl<'a> GnbCmdHandler<'a> {
             }
             GnbCliCommandType::RanConfigUpdate { amf_id } => {
                 self.handle_ran_config_update(*amf_id, response_addr)
+            }
+            GnbCliCommandType::NgRemoval { amf_id } => {
+                self.handle_ng_removal(*amf_id, response_addr)
             }
             GnbCliCommandType::UpSetupFail { psi } => {
                 self.handle_up_setup_fail(*psi, response_addr)
@@ -251,8 +229,13 @@ impl<'a> GnbCmdHandler<'a> {
         }
 
         let mut yaml = String::from("amfs:");
-        for amf in self.amf_contexts.values() {
+        let mut amfs: Vec<_> = self.amf_contexts.values().collect();
+        amfs.sort_unstable_by_key(|amf| amf.amf_id);
+        for amf in amfs {
             yaml.push_str(&format!("\n  - id: {}", amf.amf_id));
+            if let Some(name) = &amf.amf_name {
+                yaml.push_str(&format!("\n    name: {name}"));
+            }
         }
         CliResponse::success(yaml, response_addr)
     }
@@ -377,6 +360,19 @@ impl<'a> GnbCmdHandler<'a> {
     ///
     /// Validates the target before the App task sends anything: an unknown AMF ID
     /// is an operator typo, and answering "sent" for it would be a lie.
+    fn handle_ng_removal(&self, amf_id: i32, response_addr: Option<SocketAddr>) -> CliResponse {
+        if !self.amf_contexts.contains_key(&amf_id) {
+            return CliResponse::error(format!("AMF not found with ID: {amf_id}"), response_addr);
+        }
+        CliResponse::success(
+            format!(
+                "Asking AMF {amf_id} to remove the NG interface. When it agrees, its UEs are \
+                 released and the gNB does not connect to it again before a restart"
+            ),
+            response_addr,
+        )
+    }
+
     fn handle_ran_config_update(
         &self,
         amf_id: Option<i32>,
@@ -418,6 +414,7 @@ impl<'a> GnbCmdHandler<'a> {
 /// - `ue-suspend <ue_id> [t380_minutes]` - Suspend a UE to RRC_INACTIVE
 /// - `xn-path-switch <ue_id> <source_amf_ue_ngap_id>` - Report an Xn handover-in
 /// - `ran-config-update [amf_id]` - Send a RAN Configuration Update (all AMFs if omitted)
+/// - `ng-removal <amf_id>` - Ask an AMF to remove the NG interface
 /// - `up-setup-fail <psi>` - Test fault: fail the next setup of a PDU session with ID
 ///   `psi` once, for whichever UE comes first, so exact only with one UE (needs
 ///   `test_faults: true`)
@@ -517,6 +514,15 @@ pub fn parse_cli_command(input: &str) -> Result<GnbCliCommandType, String> {
                 ),
             };
             Ok(GnbCliCommandType::RanConfigUpdate { amf_id })
+        }
+        "ng-removal" => {
+            let Some(token) = tokens.get(1) else {
+                return Err("Usage: ng-removal <amf_id> (see amf-list)".to_string());
+            };
+            let amf_id = token
+                .parse::<i32>()
+                .map_err(|_| format!("Invalid AMF ID: {token}"))?;
+            Ok(GnbCliCommandType::NgRemoval { amf_id })
         }
         // `up-setup-fail <psi>` (nextgsim#609), a test fault. PSI 0 is "no PDU
         // session" and 15 is the last one (TS 24.007 §11.2.3.1b).
@@ -925,8 +931,10 @@ mod tests {
         let status_info = GnbStatusInfo::new();
         let ue_contexts = HashMap::new();
         let mut amf_contexts = HashMap::new();
-        amf_contexts.insert(1, AmfContext::new(1));
-        amf_contexts.insert(2, AmfContext::new(2));
+        for (amf_id, name) in [(2, None), (1, Some("amf-a"))] {
+            let amf_name = name.map(str::to_string);
+            amf_contexts.insert(amf_id, AmfContext { amf_id, amf_name });
+        }
 
         let handler = GnbCmdHandler::new(&task_base, &status_info, &ue_contexts, &amf_contexts);
         let response = handler.handle_command(&GnbCliCommandType::AmfList, None);
@@ -943,17 +951,6 @@ mod tests {
         assert!(yaml.contains("ue_id: 1"));
         assert!(yaml.contains("ran_ue_ngap_id: 100"));
         assert!(yaml.contains("amf_ue_ngap_id: 200"));
-    }
-
-    #[test]
-    fn test_amf_context_to_yaml() {
-        let mut amf = AmfContext::new(1);
-        amf.amf_name = Some("test-amf".to_string());
-        amf.is_connected = true;
-        let yaml = amf.to_yaml();
-        assert!(yaml.contains("amf_id: 1"));
-        assert!(yaml.contains("is_connected: true"));
-        assert!(yaml.contains("amf_name: test-amf"));
     }
 
     #[test]
@@ -1146,6 +1143,29 @@ mod tests {
         // A non-numeric argument is an error rather than being read as "all AMFs",
         // which would silently do something broader than the operator asked.
         assert!(parse_cli_command("ran-config-update all").is_err());
+    }
+
+    #[test]
+    fn ng_removal_needs_an_amf_that_is_connected_1042() {
+        assert!(matches!(
+            parse_cli_command("ng-removal 3").expect("parses"),
+            GnbCliCommandType::NgRemoval { amf_id: 3 }
+        ));
+        assert!(parse_cli_command("ng-removal").is_err());
+        assert!(parse_cli_command("ng-removal all").is_err());
+
+        let amf = AmfContext {
+            amf_id: 3,
+            amf_name: None,
+        };
+        let (ue_contexts, amf_contexts) = (HashMap::new(), HashMap::from([(3, amf)]));
+        let task_base = create_task_base(GnbConfig::default());
+        let status_info = GnbStatusInfo::new();
+        let handler = GnbCmdHandler::new(&task_base, &status_info, &ue_contexts, &amf_contexts);
+        for (amf_id, is_error) in [(3, false), (0, true)] {
+            let command = GnbCliCommandType::NgRemoval { amf_id };
+            assert_eq!(handler.handle_command(&command, None).is_error, is_error);
+        }
     }
 
     /// An unknown AMF ID is refused before anything is sent: answering "sent" for
