@@ -305,6 +305,11 @@ also implements the ShortMAC-I (TS 38.331 §5.3.7.4) and resumeMAC-I (§5.3.13.3
 computations over the UPER-encoded `VarShortMAC_Input` / `VarResumeMAC_Input`
 ASN.1 types from `nextgsim-rrc`, using the NIA algorithms from `nextgsim-crypto`.
 
+A handover command with a `nas-Container` (`masterKeyUpdate`) waits for the NAS task, which
+checks the container and takes its security context into use (TS 24.501 §4.4.2.3,
+`nas/mm/orchestrator/handover.rs`). A container that is not valid leads to a
+re-establishment. When the handover fails, both tasks go back to the keys from before.
+
 Below RRC, the **RLS task** (`rls/task.rs`, `RlsTask::from_ue_config`) is the
 simulated radio. It binds a UDP socket, runs `UeCellSearch` (heartbeats every
 ~1000 ms to every address in `gnb_search_list`, `DEFAULT_RLS_PORT = 4997`), and

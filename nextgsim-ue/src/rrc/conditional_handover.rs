@@ -260,6 +260,7 @@ pub fn handover_command_for(candidate: &ChoCandidateCell, transaction_id: u8) ->
         // key update (issue #107). So a CHO execution keeps the UE's current keys, which
         // is what the container actually says.
         key_update: None,
+        nas_container: None,
         full_config: false,
         transaction_id,
         // A conditional-reconfiguration container has NO t304: `ChoTargetCellConfig`

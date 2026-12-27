@@ -506,6 +506,20 @@ pub enum NasMessage {
     /// The suspended RRC connection was resumed (from RRC, TS 38.331
     /// §5.3.13.4): the same N1 NAS signalling connection, not a new one (#603).
     RrcConnectionResumed,
+    /// A handover command has a NAS container (from RRC, TS 38.331 §5.3.5.7, #1041). NAS
+    /// answers with `RrcMessage::HandoverContainerChecked`, and RRC does not start the
+    /// handover before.
+    HandoverContainer {
+        /// The number of the command, for the answer.
+        attempt: u32,
+        /// The `nas-Container`
+        contents: Vec<u8>,
+    },
+    /// The handover with a NAS container has ended (from RRC, #1041).
+    HandoverEnded {
+        /// The UE is in the target cell. Else NAS goes back to its context from before.
+        is_complete: bool,
+    },
     /// RRC establishment failure (from RRC)
     RrcEstablishmentFailure,
     /// The resumption of the RRC connection the NAS asked for failed and the UE
@@ -851,6 +865,13 @@ pub enum RrcMessage {
         /// §6.9.4.4, #941). Differs from `kgnb` when another NAS message opened the
         /// connection.
         security_mode_kgnb: Option<[u8; 32]>,
+    },
+    /// The answer to `NasMessage::HandoverContainer` (from NAS, #1041).
+    HandoverContainerChecked {
+        /// The number of the command
+        attempt: u32,
+        /// The keys for the target, `None` for a container that is invalid.
+        keys: Option<crate::nas::mm::HandoverKeys>,
     },
     /// The paging identity the AS shall match PCCH `PagingRecord`s against
     /// (from NAS).

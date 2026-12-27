@@ -91,6 +91,9 @@ pub struct HandoverCommand {
     /// `new_security_config: bool` that was hardcoded `false` and read by nothing —
     /// a flag saying "re-key" with no derivation behind it is worse than no flag.
     pub key_update: Option<KeyUpdate>,
+    /// The `nas-Container` of the `masterKeyUpdate`, for the NAS to check before the handover
+    /// starts (TS 38.331 §5.3.5.7, #1041).
+    pub nas_container: Option<Vec<u8>>,
     /// Full reconfiguration required
     pub full_config: bool,
     /// Transaction ID from RRC Reconfiguration
@@ -122,13 +125,12 @@ pub struct HandoverCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyUpdate {
     /// `keySetChangeIndicator`: `true` for a `KgNB` from the K_AMF that the latest NAS
-    /// security mode procedure took into use (TS 33.501 §6.9.4.4), `false` for one from
+    /// security mode procedure or NAS container took into use (TS 33.501 §6.9.2.3.4,
+    /// §6.9.4.4), `false` for one from
     /// the current `KgNB` or the NH, which the NCC decides.
     pub key_set_change: bool,
     /// `nextHopChainingCount` the derivation chains on.
     pub next_hop_chaining_count: u8,
-    /// Whether the update has a `nas-Container`, which this UE cannot process.
-    pub nas_container: bool,
 }
 
 /// Handover manager for UE
@@ -398,11 +400,11 @@ pub fn parse_handover_command(pdu: &[u8]) -> Option<HandoverCommand> {
         },
         // `masterKeyUpdate` is the IE that says the UE re-keys, and it IS in the command
         // now (issue #39), see `KeyUpdate`.
-        key_update: decoded.master_key_update.map(|u| KeyUpdate {
+        key_update: decoded.master_key_update.as_ref().map(|u| KeyUpdate {
             key_set_change: u.key_set_change_indicator,
             next_hop_chaining_count: u.next_hop_chaining_count,
-            nas_container: u.nas_container.is_some(),
         }),
+        nas_container: decoded.master_key_update.and_then(|u| u.nas_container),
         full_config: decoded.full_config,
         transaction_id: decoded.rrc_transaction_id,
         // Was dropped here. `decode_handover_command` has always produced it — see the
@@ -451,6 +453,7 @@ mod tests {
                 ssb_offset: None,
             },
             key_update: None,
+            nas_container: None,
             full_config: false,
             transaction_id: 1,
             t304_ms: 1000,
@@ -595,9 +598,9 @@ mod tests {
                 Some(KeyUpdate {
                     key_set_change,
                     next_hop_chaining_count: ncc,
-                    nas_container: key_set_change,
                 }),
             );
+            assert_eq!(cmd.nas_container, key_set_change.then(|| vec![0x7E; 9]));
         }
     }
 
