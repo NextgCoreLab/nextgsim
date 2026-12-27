@@ -142,10 +142,10 @@ pub fn filter(a: &EecAct1Config) -> Value {
     }}]})
 }
 
-/// The `EasDiscoveryReq`.
+/// The `EasDiscoveryReq`; `requestorId` is an object there (TS 24.558 Table 6.3.5.2.13-1).
 pub fn request_body(cfg: &EecClientConfig, a: &EecAct1Config, ask: &Ask) -> Value {
     let mut body = json!({
-        "requestorId": cfg.eec_id,
+        "requestorId": { "eecId": cfg.eec_id },
         "easDiscoveryFilter": filter(a),
         "suppFeat": ask.supp_feat,
     });

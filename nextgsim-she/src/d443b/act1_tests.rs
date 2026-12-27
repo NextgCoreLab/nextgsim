@@ -100,18 +100,18 @@ fn the_act1_bodies_are_the_plan_s_472() {
     let lifecycle = act1::ask("lifecycle", &[]).unwrap();
     assert_eq!(
         act1::request_body(&c, &a, &lifecycle),
-        json!({"requestorId": "eec-472", "easDiscoveryFilter": filter, "suppFeat": "8",
+        json!({"requestorId": {"eecId": "eec-472"}, "easDiscoveryFilter": filter, "suppFeat": "8",
                "easIntTrigSup": true})
     );
     let control = act1::ask(CONTROL, &[]).unwrap();
     assert_eq!(
         act1::request_body(&c, &a, &control),
-        json!({"requestorId": "eec-472", "easDiscoveryFilter": filter, "suppFeat": "8"})
+        json!({"requestorId": {"eecId": "eec-472"}, "easDiscoveryFilter": filter, "suppFeat": "8"})
     );
     let off = act1::ask("lifecycle", &["trig=off", "supp-feat=0"]).unwrap();
     assert_eq!(
         act1::request_body(&c, &a, &off),
-        json!({"requestorId": "eec-472", "easDiscoveryFilter": filter, "suppFeat": "0"})
+        json!({"requestorId": {"eecId": "eec-472"}, "easDiscoveryFilter": filter, "suppFeat": "0"})
     );
     c.ue_id = Some("msisdn-1".into());
     let sub = act1::ask(LIFECYCLE_SUB, &[]).unwrap();
