@@ -528,8 +528,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   intra-cell handover, not with a second SecurityModeCommand that the UE could not verify. The gNB
   keeps the old key until the UE has completed, and tells the AMF with a RESPONSE or a FAILURE
   whether the UE took the new one (#994).
-- gNB: the same holds for the key of every intra-gNB handover, and the DRBs are re-established at
-  one, as at the UE (#994).
+- gNB: at every intra-gNB handover the gNB keeps the old key until the UE has completed it, and
+  re-establishes the DRBs, as the UE does (#994).
 - gNB: the Mobility Restriction List of the AMF is applied. No handover starts to a forbidden
   tracking area, to a PLMN that is neither the serving nor an equivalent one, or where NR is
   restricted, and a HANDOVER REQUEST with another serving PLMN or SNPN is answered with HANDOVER
@@ -696,7 +696,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   congestion timers too (#1019).
 - UE: a URSP rule with a component that the UE does not recognize is skipped, and no longer costs
   the whole UE policy section (TS 24.526 §4.2.3). A simulator from before refuses a policy with the
-  components of NextgcoreLab/nextgcore#3106. (#1050)
+  components of NextgCoreLab/nextgcore#3106. (#1050)
 - UE: the authorized QoS rules are used. Each uplink packet goes on the flow of the first rule that
   matches, and a packet that matches none is discarded (#865).
 - UE: QoS flow descriptions are read (#954).
