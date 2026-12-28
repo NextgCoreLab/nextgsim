@@ -252,6 +252,16 @@ pub struct AssistanceDataForPagingValue {
     pub paging_attempt_information: Option<PagingAttemptInfoValue>,
 }
 
+/// NR Paging eDRX Information (TS 38.413 §9.3.1.227), as the coded values of the ASN.1, which
+/// are those of the Extended DRX parameters IE of TS 24.008 §10.5.5.32 too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NrPagingExtendedDrx {
+    /// 0 (a quarter of a hyperframe) to 12 (1024 hyperframes)
+    pub cycle: u8,
+    /// 0 (1.28 s) to 31 (40.96 s)
+    pub paging_time_window: Option<u8>,
+}
+
 /// Parameters for building a Paging message
 #[derive(Debug, Clone)]
 pub struct PagingParams {
@@ -267,6 +277,8 @@ pub struct PagingParams {
     pub paging_origin: Option<PagingOriginValue>,
     /// Assistance Data for Paging (optional, TS 38.413 §9.3.1.69)
     pub assistance_data: Option<AssistanceDataForPagingValue>,
+    /// NR Paging eDRX Information (optional, TS 38.413 §9.3.1.227)
+    pub nr_extended_drx: Option<NrPagingExtendedDrx>,
 }
 
 /// Parsed Paging message data
@@ -284,6 +296,8 @@ pub struct PagingData {
     pub paging_origin: Option<PagingOriginValue>,
     /// Assistance Data for Paging (optional, TS 38.413 §9.3.1.69)
     pub assistance_data: Option<AssistanceDataForPagingValue>,
+    /// NR Paging eDRX Information (optional, TS 38.413 §9.3.1.227)
+    pub nr_extended_drx: Option<NrPagingExtendedDrx>,
 }
 
 // ============================================================================
@@ -352,6 +366,21 @@ pub fn build_paging(params: &PagingParams) -> Result<NGAP_PDU, PagingError> {
             criticality: Criticality(Criticality::IGNORE),
             value: PagingProtocolIEs_EntryValue::Id_AssistanceDataForPaging(
                 build_assistance_data_for_paging(assistance)?,
+            ),
+        });
+    }
+
+    // IE: NR Paging eDRX Information (optional)
+    if let Some(drx) = params.nr_extended_drx {
+        protocol_ies.push(PagingProtocolIEs_Entry {
+            id: ProtocolIE_ID(ID_NR_PAGINGE_DRX_INFORMATION),
+            criticality: Criticality(Criticality::IGNORE),
+            value: PagingProtocolIEs_EntryValue::Id_NR_PagingeDRXInformation(
+                NR_PagingeDRXInformation {
+                    nr_paging_e_drx_cycle: NR_Paging_eDRX_Cycle(drx.cycle),
+                    nr_paging_time_window: drx.paging_time_window.map(NR_Paging_Time_Window),
+                    ie_extensions: None,
+                },
             ),
         });
     }
@@ -565,6 +594,7 @@ pub fn parse_paging(pdu: &NGAP_PDU) -> Result<PagingData, PagingError> {
     let mut paging_priority: Option<PagingPriorityValue> = None;
     let mut paging_origin: Option<PagingOriginValue> = None;
     let mut assistance_data: Option<AssistanceDataForPagingValue> = None;
+    let mut nr_extended_drx: Option<NrPagingExtendedDrx> = None;
 
     for ie in &paging.protocol_i_es.0 {
         match &ie.value {
@@ -586,6 +616,12 @@ pub fn parse_paging(pdu: &NGAP_PDU) -> Result<PagingData, PagingError> {
             PagingProtocolIEs_EntryValue::Id_AssistanceDataForPaging(assistance) => {
                 assistance_data = Some(parse_assistance_data_for_paging(assistance));
             }
+            PagingProtocolIEs_EntryValue::Id_NR_PagingeDRXInformation(drx) => {
+                nr_extended_drx = Some(NrPagingExtendedDrx {
+                    cycle: drx.nr_paging_e_drx_cycle.0,
+                    paging_time_window: drx.nr_paging_time_window.as_ref().map(|w| w.0),
+                });
+            }
             _ => {
                 // Ignore other IEs
             }
@@ -601,6 +637,7 @@ pub fn parse_paging(pdu: &NGAP_PDU) -> Result<PagingData, PagingError> {
         paging_priority,
         paging_origin,
         assistance_data,
+        nr_extended_drx,
     })
 }
 
@@ -803,6 +840,7 @@ mod tests {
             paging_priority: None,
             paging_origin: None,
             assistance_data: None,
+            nr_extended_drx: None,
         }
     }
 
@@ -1316,5 +1354,38 @@ mod tests {
         let params = create_test_params();
         let pdu = build_paging(&params).expect("Failed to build message");
         assert!(is_paging(&pdu));
+    }
+
+    /// The default PAGING of amfd with an NR Paging eDRX Information IE (id 332, ignore) after
+    /// it. Its octets by hand from the ASN.1: a cycle of hf8 (5) with a window of s16 (15) is
+    /// 010 | 0 0101 | 0 1111, with s17, the first behind the extension marker,
+    /// 010 | 0 0101 | 1 0 000000, and hf1 (2) without a window is 000 | 0 0010.
+    #[test]
+    fn the_nr_paging_extended_drx_information_3632() {
+        for (length, value, cycle, paging_time_window) in [
+            ("1f", "024578", 5, Some(15)),
+            ("1f", "024580", 5, Some(16)),
+            ("1e", "0102", 2, None),
+        ] {
+            let pdu =
+                AMFD_PAGING_DEFAULT.replacen("00184019000002", &format!("001840{length}000003"), 1)
+                    + "014c40"
+                    + value;
+            let drx = NrPagingExtendedDrx {
+                cycle,
+                paging_time_window,
+            };
+            let parsed = decode_paging(&unhex(&pdu)).expect("decode");
+            assert_eq!(parsed.nr_extended_drx, Some(drx));
+
+            let params = PagingParams {
+                nr_extended_drx: Some(drx),
+                tai_list_for_paging: parsed.tai_list_for_paging,
+                ..create_test_params()
+            };
+            assert_eq!(encode_paging(&params).expect("encode"), unhex(&pdu));
+        }
+        let parsed = decode_paging(&unhex(AMFD_PAGING_DEFAULT)).expect("decode");
+        assert_eq!(parsed.nr_extended_drx, None);
     }
 }

@@ -8,12 +8,15 @@
 //!
 //! ## Synchronisation model: wall clock on both sides
 //!
-//! The SFN is derived from the **UNIX epoch**, so every process on a host computes
-//! the same value with no synchronisation message at all:
+//! The frames are counted from the start of the **GPS time**, so every process on a host
+//! computes the same value with no synchronisation message at all:
 //!
 //! ```text
-//! SFN = (milliseconds since the UNIX epoch / 10) mod 1024
+//! frame = milliseconds of the GPS time / 10,  SFN = frame mod 1024,  H-SFN = frame div 1024
 //! ```
+//!
+//! The GPS time and not the UNIX epoch, because an AMF finds the Paging Time Windows of
+//! extended DRX from it (TS 23.501 §5.31.7.2.2.2, nextgcore #3632).
 //!
 //! Two alternatives were rejected, and the reasons matter more than the choice:
 //!
@@ -55,9 +58,29 @@ pub const SFN_CYCLE: u32 = 1024;
 /// and not the clock.
 pub const SFN_MSB6_GRANULARITY: u16 = 16;
 
+/// The GPS time began on 6 January 1980. It has no leap seconds: 18 since then.
+const GPS_EPOCH: Duration = Duration::from_secs(315_964_800 - 18);
+
+/// The number of the current radio frame since the start of the GPS time: the SFN and the
+/// Hyper-SFN in one.
+pub fn current_frame() -> u64 {
+    frame_at(SystemTime::now())
+}
+
+/// [`current_frame`] at a given instant.
+pub fn frame_at(instant: SystemTime) -> u64 {
+    let since = instant.duration_since(UNIX_EPOCH + GPS_EPOCH);
+    since.map_or(0, |time| time.as_millis() as u64) / RADIO_FRAME_MS
+}
+
+/// The Hyper-SFN of a frame (TS 38.331 `hyperSFN`, 10 bits).
+pub fn hyper_sfn(frame: u64) -> u16 {
+    (frame / u64::from(SFN_CYCLE) % 1024) as u16
+}
+
 /// The current system frame number, derived from the wall clock.
 ///
-/// Never panics: a clock before the UNIX epoch yields frame 0 rather than an
+/// Never panics: a clock before the GPS epoch yields frame 0 rather than an
 /// error, because a paging decision must not fail on a clock reading.
 pub fn current_sfn() -> u16 {
     sfn_at(SystemTime::now())
@@ -65,11 +88,7 @@ pub fn current_sfn() -> u16 {
 
 /// The system frame number at a given instant.
 pub fn sfn_at(instant: SystemTime) -> u16 {
-    let millis = instant
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    ((millis / u128::from(RADIO_FRAME_MS)) % u128::from(SFN_CYCLE)) as u16
+    (frame_at(instant) % u64::from(SFN_CYCLE)) as u16
 }
 
 /// The 6 most significant bits of an SFN, as the MIB carries them
@@ -137,7 +156,7 @@ mod tests {
 
     #[test]
     fn the_sfn_advances_one_per_radio_frame_and_wraps_at_1024() {
-        let base = UNIX_EPOCH;
+        let base = UNIX_EPOCH + GPS_EPOCH;
         assert_eq!(sfn_at(base), 0);
         assert_eq!(sfn_at(base + Duration::from_millis(10)), 1);
         assert_eq!(
@@ -170,6 +189,18 @@ mod tests {
         }
     }
 
+    /// The start of a cycle of 1024 hyperframes, from the GPS time and not from this code:
+    /// 1024 x 10.24 s x 100 = 1048576 s after 6 January 1980, with the 18 leap seconds.
+    #[test]
+    fn the_frames_follow_the_gps_time_3632() {
+        let start = UNIX_EPOCH + Duration::from_secs(315_964_800 - 18 + 1_048_576);
+        assert_eq!(frame_at(start), 104_857_600);
+        assert_eq!((sfn_at(start), hyper_sfn(frame_at(start))), (0, 0));
+        let later = start + Duration::from_millis(3 * 10_240 + 50);
+        assert_eq!((sfn_at(later), hyper_sfn(frame_at(later))), (5, 3));
+        assert_eq!(hyper_sfn(1024 * 1024 + 7), 0);
+    }
+
     #[test]
     fn the_distance_between_sfns_is_circular() {
         assert_eq!(sfn_distance(0, 0), 0);
@@ -184,7 +215,7 @@ mod tests {
 
     #[test]
     fn the_wait_until_a_future_frame_is_ten_milliseconds_per_frame() {
-        let base = UNIX_EPOCH; // SFN 0
+        let base = UNIX_EPOCH + GPS_EPOCH; // SFN 0
         assert_eq!(duration_until_sfn(base, 0), Duration::ZERO);
         assert_eq!(duration_until_sfn(base, 1), Duration::from_millis(10));
         assert_eq!(duration_until_sfn(base, 64), Duration::from_millis(640));

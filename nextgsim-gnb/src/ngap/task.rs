@@ -50,6 +50,7 @@ use nextgsim_ngap::procedures::mbs::{
     parse_multicast_group_paging, parse_multicast_session_activation_request,
     parse_multicast_session_deactivation_request, MbsSessionId,
 };
+use nextgsim_rrc::procedures::extended_drx::ExtendedDrx;
 use nextgsim_rrc::procedures::handover_preparation::{
     encode_handover_preparation_information, HandoverPreparationParams,
 };
@@ -6113,6 +6114,9 @@ impl NgapTask {
             drx_cycle_frames: paging
                 .paging_drx
                 .map(nextgsim_ngap::procedures::PagingDrxValue::radio_frames),
+            extended_drx: paging
+                .nr_extended_drx
+                .map(|drx| ExtendedDrx::new(drx.cycle, drx.paging_time_window)),
         };
         self.to_rrc.send(msg);
     }
@@ -10623,6 +10627,10 @@ pub(crate) mod tests {
             paging_priority: None,
             paging_origin: None,
             assistance_data: None,
+            nr_extended_drx: Some(nextgsim_ngap::procedures::paging::NrPagingExtendedDrx {
+                cycle: 5,
+                paging_time_window: Some(15),
+            }),
         };
         task.handle_paging(1, paging).await;
         assert_eq!(
@@ -10635,6 +10643,7 @@ pub(crate) mod tests {
                 ue_paging_tmsi,
                 tai_list_for_paging,
                 drx_cycle_frames,
+                extended_drx,
             })) => {
                 assert_eq!(ue_paging_tmsi.len(), 6);
                 assert_eq!(tai_list_for_paging.len(), 6); // one matching TAI
@@ -10644,6 +10653,7 @@ pub(crate) mod tests {
                 // decoded and dropped before issue #99. This fixture sends none,
                 // so the absence is what carries through.
                 assert_eq!(drx_cycle_frames, None);
+                assert_eq!(extended_drx, Some(ExtendedDrx::new(5, Some(15))));
             }
             other => panic!("expected RRC Paging, got {other:?}"),
         }
@@ -10668,6 +10678,7 @@ pub(crate) mod tests {
             paging_priority: None,
             paging_origin: None,
             assistance_data: None,
+            nr_extended_drx: None,
         };
         task.handle_paging(1, paging).await;
 

@@ -76,8 +76,9 @@ use crate::tasks::NwdafReporterMessage;
 #[cfg(feature = "nextgsim-she")]
 use crate::tasks::SheClientMessage;
 use crate::tasks::{
-    AccessCategories, AccessCategory, AccessIdentities, AppMessage, NasMessage, RegisteredIdentity,
-    RlfCause, RlsMessage, RrcMessage, Task, TaskMessage, UeStatusUpdate, UeTaskBase,
+    AccessCategories, AccessCategory, AccessIdentities, AppMessage, NasMessage, PagingMonitoring,
+    RegisteredIdentity, RlfCause, RlsMessage, RrcMessage, Task, TaskMessage, UeStatusUpdate,
+    UeTaskBase,
 };
 #[cfg(feature = "nextgsim-isac")]
 use crate::tasks::{IsacMeasurementType, IsacSensorMessage};
@@ -112,13 +113,12 @@ use nextgsim_rrc::procedures::measurement_report::{
 use nextgsim_rrc::codec::generated::MeasConfig as AsnMeasConfig;
 use nextgsim_rrc::procedures::meas_config::read_a3_meas_configs;
 // The sidelink resource request and the grant it is answered with (issue #141).
+use nextgsim_rrc::procedures::extended_drx::PagingFrames;
 use nextgsim_rrc::procedures::ntn_timing::NtnServingCellConfig;
 use nextgsim_rrc::procedures::paging::{
     decode_paging, PagedUeIdentity, FIVE_G_S_TMSI_LEN, I_RNTI_LEN, MAX_PAGE_RECORDS,
 };
-use nextgsim_rrc::procedures::paging_occasion::{
-    paging_occasion, ue_id_from_s_tmsi, PagingCycleConfig, PagingOccasion,
-};
+use nextgsim_rrc::procedures::paging_occasion::PagingCycleConfig;
 use nextgsim_rrc::procedures::rrc_reconfiguration::{
     encode_rrc_reconfiguration_complete, RrcReconfigurationCompleteParams, RrcReconfigurationData,
 };
@@ -599,7 +599,7 @@ pub struct RrcTask {
     /// occasion makes correct behaviour fail. Same reasoning as the `pub` on
     /// `handle_radio_power_on`, `handle_uplink_rrc` and `perform_cycle`, which that harness
     /// also drives. `None` in production, where nothing calls [`Self::pin_sfn`].
-    pinned_sfn: Option<u16>,
+    pinned_frame: Option<u64>,
     /// N310/N311/T310 radio-link monitoring for the serving cell (TS 38.331 §5.3.10.3).
     ///
     /// Owned here because `RlfDetector` had NO owner at all (issue #168): it was exported
@@ -780,6 +780,10 @@ pub struct RrcTask {
     /// against it (TS 38.331 §5.3.2.3). `None` until the UE has a GUTI, and no
     /// paging record can match then — the AS has no identity to compare.
     paging_s_tmsi: Option<[u8; FIVE_G_S_TMSI_LEN]>,
+    /// When the UE listens for a page in RRC_IDLE (`RrcMessage::PagingMonitoring`).
+    paging_monitoring: PagingMonitoring,
+    /// The cells whose SIB1 allows extended DRX in RRC_IDLE (TS 38.304 §7.4).
+    cells_with_extended_drx: std::collections::HashSet<i32>,
     /// The identity from the NAS that a connection establishment carries, so that
     /// the gNB finds the AMF of the UE (`RrcMessage::RegisteredIdentity`)
     registered_identity: Option<RegisteredIdentity>,
@@ -1001,7 +1005,7 @@ impl RrcTask {
             nas_access_attempt: AccessCategory::MO_SIGNALLING,
             reestablishment_proc: ReestablishmentProcedure::new(),
             reestablishment_awaiting_sib1: None,
-            pinned_sfn: None,
+            pinned_frame: None,
             // Starts on the TS 38.331 §7.1.1 defaults and is replaced by the serving cell's
             // broadcast `ue-TimersAndConstants` when SIB1 arrives.
             rlf_detector: RlfDetector::new(),
@@ -1044,6 +1048,8 @@ impl RrcTask {
             cond_reconfig: CondReconfigStore::new(),
             cho_transaction_id: 0,
             paging_s_tmsi: None,
+            paging_monitoring: PagingMonitoring::Normal,
+            cells_with_extended_drx: std::collections::HashSet::new(),
             registered_identity: None,
             setup_request_s_tmsi: None,
             configured_scells: std::collections::BTreeMap::new(),
@@ -1215,6 +1221,17 @@ impl RrcTask {
             None => debug!("Paging identity deleted"),
         }
         self.paging_s_tmsi = s_tmsi;
+    }
+
+    /// Installs when the UE listens for a page in RRC_IDLE. Called via
+    /// `RrcMessage::PagingMonitoring`, and by the in-process paging harness.
+    pub fn set_paging_monitoring(&mut self, monitoring: PagingMonitoring) {
+        match monitoring {
+            PagingMonitoring::Normal => info!("Listening for pages in each DRX cycle"),
+            PagingMonitoring::Extended(drx) => info!("Listening for pages in extended DRX: {drx}"),
+            PagingMonitoring::Off => info!("Not listening for pages: MICO mode"),
+        }
+        self.paging_monitoring = monitoring;
     }
 
     /// Returns the installed AS security context, if AS security has been
@@ -3200,6 +3217,11 @@ impl RrcTask {
             .set_cell_barring(cell_id, sib1.uac_barring.clone(), Some(1));
         self.cells_with_broadcast_si.insert(cell_id);
         self.cells_with_broadcast_sib1.insert(cell_id);
+        if sib1.edrx_allowed_idle {
+            self.cells_with_extended_drx.insert(cell_id);
+        } else {
+            self.cells_with_extended_drx.remove(&cell_id);
+        }
         self.cells_waiting_for_sib1.remove(&cell_id);
         self.cell_selector.update_sib1(
             cell_id,
@@ -3236,7 +3258,7 @@ impl RrcTask {
     /// records that match are reported to NAS. A message with no matching record
     /// is a normal event — PCCH is a broadcast channel, so most paging a UE
     /// receives is for somebody else.
-    /// This UE's paging occasion (TS 38.304 §7.1), or `None` before it has a
+    /// This UE's paging frames (TS 38.304 §7.1, §7.4), or `None` before it has a
     /// 5G-S-TMSI to derive `UE_ID` from.
     ///
     /// The DRX cycle comes from configuration, which has to match the cell's:
@@ -3244,53 +3266,66 @@ impl RrcTask {
     /// modelled, so the two ends agree by configuration rather than by signalling.
     /// Recorded here because a mismatch would look like paging being dropped at
     /// random.
-    fn paging_occasion(&self) -> Option<PagingOccasion> {
+    ///
+    /// Extended DRX counts in RRC_IDLE, in a cell that allows it. In RRC_INACTIVE the UE
+    /// also listens for the RAN, which gives no extended cycle here.
+    fn paging_frames(&self) -> Option<PagingFrames> {
         let s_tmsi = self.paging_s_tmsi?;
         let t = self.task_base.config.paging_default_cycle_frames;
         let config = PagingCycleConfig::with_default_spreading(t).ok()?;
-        Some(paging_occasion(ue_id_from_s_tmsi(&s_tmsi), &config))
+        let is_allowed = self.state_machine.state() == RrcState::Idle
+            && self
+                .serving_cell_id
+                .is_some_and(|cell| self.cells_with_extended_drx.contains(&cell));
+        let extended_drx = match self.paging_monitoring {
+            PagingMonitoring::Extended(drx) if is_allowed => Some(drx),
+            _ => None,
+        };
+        Some(PagingFrames::new(s_tmsi, &config, extended_drx))
     }
 
     /// Whether the current frame is within this UE's paging occasion.
     fn is_own_paging_occasion(&self) -> bool {
-        self.is_own_paging_occasion_at(self.current_sfn())
+        self.is_own_paging_occasion_at(self.current_frame())
     }
 
-    /// The current system frame number.
+    /// The current radio frame, whose number holds the SFN and the Hyper-SFN.
     ///
     /// One place, so a test can pin it (issue #171). In production this is always the live
     /// clock; the override exists only under `cfg(test)` and defaults to `None`, so the
-    /// production path is byte-identical to reading `frame_clock::current_sfn()` directly.
-    fn current_sfn(&self) -> u16 {
-        match self.pinned_sfn {
-            Some(sfn) => sfn,
-            None => frame_clock::current_sfn(),
-        }
+    /// production path is byte-identical to reading `frame_clock::current_frame()` directly.
+    fn current_frame(&self) -> u64 {
+        self.pinned_frame.unwrap_or_else(frame_clock::current_frame)
     }
 
     /// Pins the SFN `Self::is_own_paging_occasion` reads.
     ///
-    /// A harness hook, not a production knob: see `Self::pinned_sfn` for why it is not
+    /// A harness hook, not a production knob: see `Self::pinned_frame` for why it is not
     /// `#[cfg(test)]`. Nothing in production calls it, so the occasion check reads the live
     /// clock exactly as it did before.
     pub fn pin_sfn(&mut self, sfn: u16) {
-        self.pinned_sfn = Some(sfn);
+        self.pin_frame(u64::from(sfn));
     }
 
-    /// Whether `sfn` is within this UE's paging occasion.
+    /// [`Self::pin_sfn`] with the Hyper-SFN too: a frame since the start of the GPS time.
+    pub fn pin_frame(&mut self, frame: u64) {
+        self.pinned_frame = Some(frame);
+    }
+
+    /// Whether `frame` is within this UE's paging occasion.
     ///
-    /// The SFN is a parameter so the decision is deterministically testable; the
+    /// The frame is a parameter so the decision is deterministically testable; the
     /// live-clock caller above is the only production path.
     ///
     /// A UE with no 5G-S-TMSI has no occasion, and answers `true`: it cannot be
     /// the addressee of a matching record anyway (the identity check has already
     /// returned), so refusing here would only mask that.
-    pub(crate) fn is_own_paging_occasion_at(&self, sfn: u16) -> bool {
-        match self.paging_occasion() {
-            Some(occasion) => {
-                let tolerance = (occasion.t() / PAGING_OCCASION_TOLERANCE_DIVISOR)
+    pub(crate) fn is_own_paging_occasion_at(&self, frame: u64) -> bool {
+        match self.paging_frames() {
+            Some(paging) => {
+                let tolerance = (paging.occasion().t() / PAGING_OCCASION_TOLERANCE_DIVISOR)
                     .max(PAGING_OCCASION_MIN_TOLERANCE_FRAMES);
-                occasion.is_within_occasion(sfn, tolerance)
+                paging.is_near(frame, tolerance)
             }
             None => true,
         }
@@ -3386,6 +3421,12 @@ impl RrcTask {
             return;
         }
 
+        // The gNB pages without knowing that the UE sleeps: the AMF does (nextgcore #3632).
+        if state == RrcState::Idle && self.paging_monitoring == PagingMonitoring::Off {
+            info!("PCCH Paging from cell {cell_id} not heard: the UE sleeps in MICO mode");
+            return;
+        }
+
         // TS 38.304 §7.1: a UE monitors ONE paging occasion per DRX cycle, so a
         // record addressed to this UE arriving outside its own occasion did not
         // come from a conformant network and is not acted on (issue #99). Before
@@ -3393,7 +3434,7 @@ impl RrcTask {
         // occasion could not be got wrong. RAN paging uses the same occasion: its
         // UE_ID is the 5G-S-TMSI's too (§7.1).
         if !self.is_own_paging_occasion() {
-            let occasion = self.paging_occasion();
+            let occasion = self.paging_frames().map(|paging| paging.occasion());
             debug!(
                 "PCCH Paging from cell {cell_id} matched this UE but arrived outside its \
                  paging occasion (SFN {}, PF residue {:?} mod {:?}); ignored",
@@ -7111,6 +7152,7 @@ impl RrcTask {
         // The cell ids are reassigned with the STI, so what was read from a cell
         // under an old id says nothing about the cell under that id now.
         self.cells_with_broadcast_sib1.clear();
+        self.cells_with_extended_drx.clear();
         self.access_control.forget_cells();
         self.cells_waiting_for_sib1.clear();
         // So does what each cell last broadcast: a cell rediscovered under a
@@ -7652,6 +7694,9 @@ impl Task for RrcTask {
                             RrcMessage::PagingIdentity { s_tmsi } => {
                                 self.set_paging_identity(s_tmsi);
                             }
+                            RrcMessage::PagingMonitoring { monitoring } => {
+                                self.set_paging_monitoring(monitoring);
+                            }
                             RrcMessage::RegisteredIdentity { identity } => {
                                 self.registered_identity = identity;
                             }
@@ -7735,6 +7780,8 @@ impl Task for RrcTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nextgsim_rrc::procedures::extended_drx::ExtendedDrx;
+    use nextgsim_rrc::procedures::paging_occasion::{paging_occasion, ue_id_from_s_tmsi};
 
     /// #451 S1: the handover command line keeps its old text as a prefix, so
     /// existing greps still match, and appends the two levels.
@@ -14666,6 +14713,7 @@ mod tests {
             ecall_over_ims_support: false,
             ue_timers_and_constants: None,
             intra_freq_reselection_redcap: false,
+            edrx_idle_hyper_sfn: None,
             uac_barring: None,
         })
         .expect("SIB1");
@@ -14928,6 +14976,7 @@ mod tests {
             ecall_over_ims_support: false,
             ue_timers_and_constants: None,
             intra_freq_reselection_redcap: false,
+            edrx_idle_hyper_sfn: None,
             uac_barring: None,
         })
         .expect("SIB1");
@@ -15318,7 +15367,7 @@ mod tests {
         camp_on(&mut probe, PAGING_CELL);
         probe.set_paging_identity(Some(own));
         let outside = (0u16..1024)
-            .find(|sfn| !probe.is_own_paging_occasion_at(*sfn))
+            .find(|sfn| !probe.is_own_paging_occasion_at(u64::from(*sfn)))
             .expect("some frame must be outside a single identity's occasion");
 
         // NEGATIVE: outside the occasion, the record is dropped.
@@ -15386,7 +15435,7 @@ mod tests {
         // No `set_paging_identity`.
         for sfn in [0u16, 1, 17, 511, 1023] {
             assert!(
-                task.is_own_paging_occasion_at(sfn),
+                task.is_own_paging_occasion_at(u64::from(sfn)),
                 "an identity-less UE must not be gated at SFN {sfn}"
             );
         }
@@ -15438,6 +15487,83 @@ mod tests {
             !task.is_own_paging_occasion(),
             "an identity paged in another frame must be outside this occasion"
         );
+    }
+
+    /// Whether the UE tells its NAS of a page at `frame`, with `prepare` before.
+    fn hears_3632(frame: u64, prepare: impl FnOnce(&mut RrcTask)) -> bool {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RrcTask::new(task_base);
+        camp_on(&mut task, PAGING_CELL);
+        // The hashed ID of the 5G-TMSI is 1203, the paging frame 0x34 of each 128.
+        let own = [0x00, 0x41, 0x12, 0x34, 0x12, 0x34];
+        task.set_paging_identity(Some(own));
+        task.cells_with_extended_drx.insert(PAGING_CELL);
+        prepare(&mut task);
+        task.pin_frame(frame);
+        run_async(async {
+            task.handle_downlink_rrc(PAGING_CELL, RrcChannel::Pcch, pcch_paging(&[own]))
+                .await;
+        });
+        try_take_paging(&mut nas_rx) == Some(vec![own])
+    }
+
+    /// MICO mode (TS 24.501 §5.3.6), and awake again.
+    #[test]
+    fn a_ue_that_sleeps_does_not_hear_a_page_3632() {
+        assert!(hears_3632(0x34, |_| {}));
+        assert!(!hears_3632(0x34, |task| {
+            task.set_paging_monitoring(PagingMonitoring::Off);
+        }));
+        assert!(hears_3632(0x34, |task| {
+            task.set_paging_monitoring(PagingMonitoring::Off);
+            task.set_paging_monitoring(PagingMonitoring::Normal);
+        }));
+    }
+
+    /// TS 38.304 §7.4: with a cycle of 4 hyperframes the Paging Time Window begins at frame 512
+    /// of the fourth, here for 2.56 s.
+    #[test]
+    fn a_ue_in_extended_drx_hears_a_page_in_its_window_3632() {
+        const WINDOW: u64 = 3 * 1024 + 512;
+        let extended = PagingMonitoring::Extended(ExtendedDrx::new(4, Some(1)));
+        for (frame, hears) in [
+            (0x34, false),
+            (WINDOW + 0x34 - 128, false),
+            (WINDOW + 0x34, true),
+            (WINDOW + 0x34 + 128, true),
+            (WINDOW + 0x34 + 256, false),
+            (WINDOW + 0x34 + 4096, true),
+        ] {
+            let set = |task: &mut RrcTask| task.set_paging_monitoring(extended);
+            assert_eq!(hears_3632(frame, set), hears, "{frame}");
+            // In a cell that does not allow it the UE listens as usual.
+            assert!(hears_3632(frame, |task| {
+                task.set_paging_monitoring(extended);
+                task.cells_with_extended_drx.clear();
+            }));
+        }
+        // A cycle of 10.24 s: 5G-S-TMSI mod 1024 is 0x234.
+        let one = PagingMonitoring::Extended(ExtendedDrx::new(2, None));
+        for (frame, hears) in [(0x34, false), (0x234, true), (1024 + 0x234, true)] {
+            let set = |task: &mut RrcTask| task.set_paging_monitoring(one);
+            assert_eq!(hears_3632(frame, set), hears, "{frame}");
+        }
+    }
+
+    #[test]
+    fn extended_drx_does_not_count_in_rrc_inactive_3632() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RrcTask::new(task_base);
+        camp_on(&mut task, PAGING_CELL);
+        task.set_paging_identity(Some(OWN_S_TMSI));
+        task.cells_with_extended_drx.insert(PAGING_CELL);
+        task.set_paging_monitoring(PagingMonitoring::Extended(ExtendedDrx::new(2, None)));
+        let t = |task: &RrcTask| task.paging_frames().expect("an identity").occasion().t();
+        assert_eq!(t(&task), 1024);
+        task.state_machine.on_rrc_setup().expect("connected");
+        task.state_machine.on_rrc_suspend().expect("inactive");
+        assert_eq!(task.state_machine.state(), RrcState::Inactive);
+        assert_eq!(t(&task), 128);
     }
 
     /// TS 38.304 §7.1: PCCH is monitored in RRC_IDLE and RRC_INACTIVE only.
@@ -17858,6 +17984,7 @@ mod tests {
             ecall_over_ims_support: false,
             ue_timers_and_constants: Some(timers),
             intra_freq_reselection_redcap: false,
+            edrx_idle_hyper_sfn: None,
             uac_barring,
         })
         .expect("the gNB's own SIB1 encoder")

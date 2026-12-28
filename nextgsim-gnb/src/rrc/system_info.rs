@@ -136,6 +136,9 @@ pub fn sib1_params(config: &GnbConfig) -> Sib1Params {
         // no information.
         intra_freq_reselection_redcap: false,
         uac_barring: config.uac_barring.as_ref().map(uac_barring_info),
+        edrx_idle_hyper_sfn: config
+            .edrx_allowed_idle
+            .then(|| frame_clock::hyper_sfn(frame_clock::current_frame())),
     }
 }
 
@@ -1056,5 +1059,26 @@ ntn_config:
             change(config.uac_barring.as_mut().expect("set"));
             assert!(check_uac_barring(&config).is_err(), "{what}");
         }
+    }
+
+    #[test]
+    fn extended_drx_is_allowed_in_sib1_3632() {
+        let sib1 = |edrx_allowed_idle| {
+            let config = GnbConfig {
+                edrx_allowed_idle,
+                ..GnbConfig::default()
+            };
+            let bytes = encode_cell_sib1(&config).expect("a SIB1");
+            nextgsim_rrc::procedures::system_information::decode_sib1(&bytes).expect("decodes")
+        };
+        let hyper_sfn = || frame_clock::hyper_sfn(frame_clock::current_frame());
+        let before = hyper_sfn();
+        let allowed = sib1(true);
+        assert!(allowed.edrx_allowed_idle);
+        let broadcast = allowed.hyper_sfn.expect("a Hyper-SFN");
+        assert!([before, hyper_sfn()].contains(&broadcast));
+        let not = sib1(false);
+        assert_eq!((not.edrx_allowed_idle, not.hyper_sfn), (false, None));
+        assert!(GnbConfig::default().edrx_allowed_idle);
     }
 }

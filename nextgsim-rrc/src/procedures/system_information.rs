@@ -381,6 +381,9 @@ pub struct Sib1Params {
     pub intra_freq_reselection_redcap: bool,
     /// `uac-BarringInfo` (TS 38.331 §5.3.14); `None` bars no access
     pub uac_barring: Option<UacBarringInfo>,
+    /// `eDRX-AllowedIdle-r17` with `hyperSFN-r17`: `Some` lets a UE use extended DRX in
+    /// RRC_IDLE (TS 38.304 §7.4), and names the Hyper-SFN of this SIB1
+    pub edrx_idle_hyper_sfn: Option<u16>,
 }
 
 /// Parsed SIB1 data
@@ -401,6 +404,10 @@ pub struct Sib1Data {
     pub intra_freq_reselection_redcap: bool,
     /// `uac-BarringInfo` (TS 38.331 §5.3.14)
     pub uac_barring: Option<UacBarringInfo>,
+    /// `eDRX-AllowedIdle-r17`: a UE may use extended DRX in RRC_IDLE (TS 38.304 §7.4)
+    pub edrx_allowed_idle: bool,
+    /// `hyperSFN-r17`
+    pub hyper_sfn: Option<u16>,
 }
 
 /// Build a SIB1 message
@@ -495,12 +502,13 @@ pub fn build_sib1(params: &Sib1Params) -> Result<BCCH_DL_SCH_Message, SystemInfo
 /// Build the `SIB1 -> v1610 -> v1630 -> v1700` non-critical-extension chain, or
 /// `None` when nothing in it needs to be broadcast.
 ///
-/// Only `intraFreqReselectionRedCap-r17` is populated: it is the one post-Rel-15
-/// SIB1 field this codec models. When it is not being broadcast the whole chain
-/// is omitted, so a SIB1 that says nothing new is byte-identical to the Rel-15
-/// one -- which is why the existing SIB1 encode/decode tests still hold.
+/// Only `intraFreqReselectionRedCap-r17`, `eDRX-AllowedIdle-r17` and `hyperSFN-r17`
+/// are populated: the post-Rel-15 SIB1 fields this codec models. When none is being
+/// broadcast the whole chain is omitted, so a SIB1 that says nothing new is
+/// byte-identical to the Rel-15 one -- which is why the existing SIB1 encode/decode
+/// tests still hold.
 fn build_sib1_v1700_chain(params: &Sib1Params) -> Option<SIB1_v1610_IEs> {
-    if !params.intra_freq_reselection_redcap {
+    if !params.intra_freq_reselection_redcap && params.edrx_idle_hyper_sfn.is_none() {
         return None;
     }
 
@@ -511,12 +519,19 @@ fn build_sib1_v1700_chain(params: &Sib1Params) -> Option<SIB1_v1610_IEs> {
         red_cap_config_common_r17: None,
         feature_priorities_r17: None,
         si_scheduling_info_v1700: None,
-        hyper_sfn_r17: None,
-        edrx_allowed_idle_r17: None,
+        hyper_sfn_r17: params.edrx_idle_hyper_sfn.map(|hyper_sfn| {
+            let bits = hyper_sfn.view_bits::<Msb0>()[6..].iter().by_vals();
+            SIB1_v1700_IEsHyperSFN_r17(bits.collect())
+        }),
+        edrx_allowed_idle_r17: params
+            .edrx_idle_hyper_sfn
+            .map(|_| SIB1_v1700_IEsEDRX_AllowedIdle_r17(SIB1_v1700_IEsEDRX_AllowedIdle_r17::TRUE)),
         edrx_allowed_inactive_r17: None,
-        intra_freq_reselection_red_cap_r17: Some(SIB1_v1700_IEsIntraFreqReselectionRedCap_r17(
-            SIB1_v1700_IEsIntraFreqReselectionRedCap_r17::ALLOWED,
-        )),
+        intra_freq_reselection_red_cap_r17: params.intra_freq_reselection_redcap.then_some(
+            SIB1_v1700_IEsIntraFreqReselectionRedCap_r17(
+                SIB1_v1700_IEsIntraFreqReselectionRedCap_r17::ALLOWED,
+            ),
+        ),
         cell_barred_ntn_r17: None,
         non_critical_extension: None,
     };
@@ -637,11 +652,12 @@ pub fn parse_sib1(msg: &BCCH_DL_SCH_Message) -> Result<Sib1Data, SystemInformati
     // by walking the non-critical-extension chain. `notAllowed` and an absent
     // field both read back as `false`: absent is Need S (the UE's default) and
     // this codec's `Sib1Params` has no third state to carry the distinction.
-    let intra_freq_reselection_redcap = sib1
+    let v1700 = sib1
         .non_critical_extension
         .as_ref()
         .and_then(|v1610| v1610.non_critical_extension.as_ref())
-        .and_then(|v1630| v1630.non_critical_extension.as_ref())
+        .and_then(|v1630| v1630.non_critical_extension.as_ref());
+    let intra_freq_reselection_redcap = v1700
         .and_then(|v1700| v1700.intra_freq_reselection_red_cap_r17.as_ref())
         .map(|f| f.0 == SIB1_v1700_IEsIntraFreqReselectionRedCap_r17::ALLOWED)
         .unwrap_or(false);
@@ -658,6 +674,10 @@ pub fn parse_sib1(msg: &BCCH_DL_SCH_Message) -> Result<Sib1Data, SystemInformati
             .as_ref()
             .map(parse_uac_barring_info)
             .transpose()?,
+        edrx_allowed_idle: v1700.is_some_and(|v1700| v1700.edrx_allowed_idle_r17.is_some()),
+        hyper_sfn: v1700
+            .and_then(|v1700| v1700.hyper_sfn_r17.as_ref())
+            .map(|value| value.0.load_be()),
     })
 }
 
@@ -1966,6 +1986,7 @@ mod tests {
             ecall_over_ims_support: false,
             intra_freq_reselection_redcap: false,
             uac_barring: None,
+            edrx_idle_hyper_sfn: None,
         }
     }
 
@@ -2017,6 +2038,27 @@ mod tests {
                 .map(|f| f.0),
             Some(SIB1_v1700_IEsIntraFreqReselectionRedCap_r17::ALLOWED),
         );
+    }
+
+    /// `eDRX-AllowedIdle-r17` and `hyperSFN-r17`, without and with the other field of the
+    /// same extension.
+    #[test]
+    fn extended_drx_in_sib1_3632() {
+        for redcap in [false, true] {
+            for hyper_sfn in [0, 1, 0x2A5, 1023] {
+                let params = Sib1Params {
+                    intra_freq_reselection_redcap: redcap,
+                    edrx_idle_hyper_sfn: Some(hyper_sfn),
+                    ..create_test_sib1_params()
+                };
+                let data = decode_sib1(&encode_sib1(&params).unwrap()).unwrap();
+                assert!(data.edrx_allowed_idle);
+                assert_eq!(data.hyper_sfn, Some(hyper_sfn));
+                assert_eq!(data.intra_freq_reselection_redcap, redcap);
+            }
+        }
+        let data = decode_sib1(&encode_sib1(&create_test_sib1_params()).unwrap()).unwrap();
+        assert_eq!((data.edrx_allowed_idle, data.hyper_sfn), (false, None));
     }
 
     /// With the flag clear, SIB1 emits no extension chain at all -- so upgrading
