@@ -100,6 +100,8 @@ pub const MAX_TAU_ATTEMPTS: u8 = 5;
 
 /// ESM cause #81 "invalid PTI value" (§9.9.4.4).
 const ESM_INVALID_PTI: u8 = 81;
+/// ESM cause #47 "PTI mismatch".
+const ESM_PTI_MISMATCH: u8 = 47;
 /// ESM cause #54 "PDN connection does not exist".
 const ESM_PDN_CONNECTION_DOES_NOT_EXIST: u8 = 54;
 /// ESM cause #31 "request rejected, unspecified".
@@ -139,7 +141,8 @@ pub struct EpsNasConfig {
     pub eea: Vec<u8>,
     /// Supported EIA identities.
     pub eia: Vec<u8>,
-    /// APN to request; `None` asks for the subscription's default APN.
+    /// APN to request; `None` asks for the subscription's default APN. The network gets it when it
+    /// asks for the ESM information (§6.6.1.2), not in the ATTACH REQUEST.
     pub apn: Option<String>,
     /// PDN type to request.
     pub pdn_type: PdnType,
@@ -1078,7 +1081,7 @@ impl EpsNasUe {
             pti,
             request_type: self.request_type,
             pdn_type: self.cfg.pdn_type,
-            apn: self.cfg.apn.clone(),
+            esm_information_transfer: self.cfg.apn.is_some(),
             pdu_session_id: self.cfg.pdu_session_id,
         }
         .encode();
@@ -2115,9 +2118,17 @@ impl EpsNasUe {
         }
         match decoded {
             Ok(DownlinkEsm::EsmInformationRequest { pti }) => {
-                // §6.6.1.2: answer with the APN (or none, for the default).
-                log::info!("ESM: ESM INFORMATION REQUEST; ESM INFORMATION RESPONSE");
+                // §7.3.1 e): only for the pending request, and only if it had the flag.
+                if pti == 0 || pti == 255 {
+                    log::warn!("ESM: ESM INFORMATION REQUEST with PTI {pti}; ignored (§7.3.1 e)");
+                    return NasOutput::default();
+                }
                 let apn = self.cfg.apn.clone();
+                if apn.is_none() || self.attach_pti != Some(pti) {
+                    log::warn!("ESM: ESM INFORMATION REQUEST with PTI {pti} not asked for; #47");
+                    return self.send_emm(msg::encode_esm_status(0, pti, ESM_PTI_MISMATCH));
+                }
+                log::info!("ESM: ESM INFORMATION REQUEST; ESM INFORMATION RESPONSE");
                 self.send_emm(msg::encode_esm_information_response(pti, apn.as_deref()))
             }
             Ok(DownlinkEsm::PdnConnectivityReject { pti, cause }) => {
