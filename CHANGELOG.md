@@ -11,6 +11,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Upgrade notes
+- Update the gNB and the UE simulator together. SRB2 uses two new channel values on the simulated
+  radio link (11 and 12), which an older gNB or UE does not know, so NAS messages are lost after the
+  first PDU session (#937).
+
 ### Added
 - Demo D446C on the gNB (#485, feature `demo-d446c-agent-oauth`, key `d446c-agent-oauth`, modes
   `granted` and `deny-default`, held by nwdafd): the agents of the new `agent_oauth` block ask for
@@ -262,6 +267,68 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   notifications reach the other, and the token file lists every live token. Act 1 holds D443A's
   jobs flag while it runs. Part of #472
 - `SbiClient::post_json_within` (#472 P3b): a POST with its own attempt timeout, still sent once.
+- gNB: RAN paging. Downlink NAS, signalling and user data for a UE in RRC_INACTIVE wait while the
+  gNB pages the UE, and reach it after its resume. If the UE does not answer, the AMF gets a NAS NON
+  DELIVERY INDICATION and a UE CONTEXT RELEASE REQUEST (#929).
+- gNB: a cell with `snpn_config` gives the AMF its NID in NG SETUP REQUEST, RAN CONFIGURATION UPDATE
+  and every user location. A NID that is not 11 hexadecimal digits is refused at start (#942).
+- gNB and UE: a UE with `redcap: true` sets up its connection as a RedCap UE, and the gNB sends the
+  RedCap Indication in INITIAL UE MESSAGE. Such a UE needs a gNB of this version (#943).
+- gNB: `slice_groups` names the slice groups (NSAG) of the tracking area to the AMF. UE:
+  `slice_groups: true` reports the NSAG capability, and the UE stores the groups that the network
+  gives it (nextgcore #3716).
+- gNB: `counter-check <ue-id>` in `nr-cli` compares the COUNTs of a UE's DRBs with those of the UE
+  (TS 38.331 §5.3.6) and logs a warning for each DRB that differs. It needs a build with `drb-pdcp`
+  (#938).
+- gNB: location reporting (TS 38.413 §8.12). The gNB answers LOCATION REPORTING CONTROL, and the
+  same request in INITIAL CONTEXT SETUP REQUEST and HANDOVER REQUEST, with LOCATION REPORT:
+  directly, at a change of the serving cell, and for the presence in areas of interest. A request
+  that cannot be met gets LOCATION REPORTING FAILURE INDICATION (#899).
+- gNB: `plmn` of a `handover_neighbours` entry, for a neighbour of another PLMN, and
+  `emergency_arp_priority_level`, the ARP with which a QoS flow lifts the restrictions of its UE
+  (#1022).
+- gNB: downlink data forwarding through the UPF in an N2 handover, with End Marker handling (TS
+  38.300 §9.2.3.2.3, TS 23.502 §4.9.1.3). Both gNBs need this change; with an older one the handover
+  works as before (#901).
+- gNB: UPLINK and DOWNLINK RAN STATUS TRANSFER (TS 38.413 §8.4.6, §8.4.7). The source sends it for
+  DRBs in RLC AM with `drb-pdcp`; the target takes it without an ERROR INDICATION (#901).
+- gNB: a warning at the start for N2 and for N3 when the address is not loopback and nothing is
+  known to protect the link (TS 33.501 §9.2, §9.3). `n2_security.external_protection` and
+  `n3_security.external_protection` state that IPsec or a closed network does (#896).
+- gNB: `nr-cli <gnb> -e "ng-removal <amf-id>"` asks an AMF to remove the NG interface (TS 38.413
+  §8.7.9). After its consent the gNB releases the UEs, closes the associations and does not connect
+  again before a restart (#1042).
+- gNB: `n3_dscp` in the configuration sets the DSCP of uplink N3 packets per 5QI (#890).
+- gNB: `sctp_failure_detection` sets the HEARTBEAT interval, the retransmission time-outs and the
+  limit of the userspace SCTP transport (#914).
+- gNB and UE: public warnings (ETWS and CMAS). The gNB handles WRITE-REPLACE WARNING REQUEST and PWS
+  CANCEL REQUEST, broadcasts the messages in SIB6, SIB7 and SIB8, and sends PWS RESTART INDICATION
+  after a start. The UE shows the text in its log and with `nr-cli <ue> warnings`. New gNB setting
+  `emergency_area_ids` (#900).
+- gNB: DTLS over SCTP on N2 (RFC 6083, TS 33.501 §9.2) with the kernel SCTP transport.
+  `n2_security.mode` is `off` (default) or `required`, with `certificate`, `private_key`, `ca` and
+  `amf_name`; `amf_configs[].certificate_name` is the name of one AMF (#896).
+- gNB and UE: SRB2 is set up with the first DRB, and NAS messages go on it from then on. A handover,
+  a resume and a re-establishment restate it (#937).
+- gNB: `sen2.nf_address`, the IP address or FQDN in the AF's NRF profile (#909).
+- UE: periodic, area and motion events of a deferred location request. The UE answers the LMF's
+  request, reports the events with their minimum and maximum intervals, asks for a connection when
+  it is idle, and ends the reporting when the network cancels it (#974).
+- UE: answers a CounterCheck. It was ignored (#938).
+- UE: a PDU session of type `Ethernet` gets a TAP interface (Linux). Its MTU is the Ethernet frame
+  payload MTU of the network, which the UE now asks for (#1024).
+- UE: `status` and `ps-list` name the QoS flows of each PDU session with 5QI and bit rates (#954).
+- `nr-ue`: secondary authentication by a DN-AAA server (nextgcore#2670). With
+  `sessions[].secondary_auth` the UE gives its DN-specific identity in the PDU SESSION ESTABLISHMENT
+  REQUEST and answers the network with EAP-MD5. Without it the UE answers with an empty identity and
+  a Nak, where it sent 5GSM STATUS #98 before.
+- UE: steering of roaming and UE parameters update containers are checked with K_AUSF and their
+  counter, applied to the operator controlled PLMN list, the default configured NSSAI and disaster
+  roaming, and acknowledged when the home network asks (#867).
+- Unified access control (TS 38.331 §5.3.14): the gNB broadcasts the access barring of the new
+  option `uac_barring` in SIB1, and the UE checks each setup, resume and RNA update against it, with
+  T390 for each access category. The new UE option `access_identities` sets the access identities of
+  the USIM (#936).
 
 ### Changed
 - `sctp-proto` comes from nextgcore 8999e523. The gNB's userspace SCTP reports each end of an
@@ -342,6 +409,32 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   A barred RNA update, or a rejected RNA-update resume, is owed and goes when the barring is
   alleviated, unless the NAS resumes the connection itself. Any resume, or going to RRC_IDLE,
   clears it. #745
+- gNB and UE: AS security (`as_security_enabled`) is on by default and in every shipped
+  configuration. RRC messages on SRB1 are integrity protected and ciphered. Update the gNB and the
+  UE together, and set the same value on both: with only one end on, the activation fails. `false`
+  stays possible for debugging and logs a warning at start (#923).
+- gNB and UE: a three-digit MNC above 99 with `long_mnc: false` is refused. Before, another network
+  was sent (#911).
+- gNB and UE: a key of the configuration file that is not known gives a warning with its path
+  (#912).
+- gNB: new UEs are shared out among the AMFs in proportion to their Relative AMF Capacity; before,
+  the AMF with the highest value got all (#872).
+- gNB: the Allowed NSSAI is not in the INITIAL UE MESSAGE any more; the slices of the UE are in its
+  NAS message (#873).
+- gNB: an AMF that does not answer is given up in about 60 s when idle and in 22 s to 28 s with data
+  outstanding. With data it took about 6 minutes, and an idle gNB never noticed (#914).
+- gNB: `amf_configs[].secondary_addresses` needs `sctp_backend: kernel`. With the userspace
+  transport, which never used them, the gNB no longer starts (#895).
+- gNB: `ue-suspend` releases a UE without SRB2 and a DRB; it was suspended (#937).
+- RLS: DCCH messages are numbered, acknowledged and repeated, and SRB1 has a PDCP header with an SN
+  once AS security is on. The gNB and the UE must be of the same version (#925).
+- `sctp-proto` comes from nextgcore f82b0bc4. Data that the AMF takes back after a gap block is sent
+  again (RFC 9260 §6.2.1), and what is stored for received data is limited.
+- UE: the program refuses to start with a SUPI that is missing, is not an IMSI of at most 15 digits,
+  or does not begin with the MCC and MNC of `hplmn`. This holds for `--imsi`, `--num-ue` and MINT
+  too. Before, it registered with another identity (#910).
+- UE: a radio link failure without SRB2 and a DRB leads to RRC_IDLE and not to a re-establishment
+  (#937).
 
 ### Fixed
 - A UE whose radio link is lost is now released, about 7 s after its last heartbeat (#915). Before,
@@ -413,6 +506,248 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   Before, only the SDU's last segment was kept, so a lost earlier segment was never recovered,
   and a retransmission larger than the grant was held back. The receiver reassembles segments
   whose boundaries overlap. #717
+- `config/demo-semantic/ue.yaml` had one setting twice and did not load.
+- **fl** (demo D445A): the server's T8 monitoring subscription names an end
+  (`maximumNumberOfReports`), which the NEF requires (NextgCoreLab/nextgcore#3018).
+- gNB and UE: the PDCP and RLC entities of a released DRB go with it, and a new DRB starts with new
+  ones (#988).
+- gNB: a new DRB with user-plane security gets an identity that was not used with the current K_gNB.
+  When there is none left, the PDU session is refused (#988).
+- gNB: OVERLOAD START is applied with its action and its slice list, not only its percentage (#875).
+  A UE that is refused is released with a wait time, which the UE respects, or goes to another AMF
+  (#874).
+- gNB: an overloaded AMF keeps the radio on (#876), and an AMF that loses one of its GUAMIs still
+  gets new UEs (#877).
+- gNB: a resume that is unknown or cannot be verified is answered with RRCSetup, so the UE does not
+  wait for T319 (#927).
+- gNB: a UE that resumes under a new RLS id keeps its N2 connection and its tunnels (#928).
+- gNB: a release also ends the context of a UE in RRC_INACTIVE, and a UE that misses its periodic
+  RNA update is released (#930, #948).
+- gNB: a UE that falls back from a re-establishment has the RRC establishment cause notAvailable.
+- gNB: a new K_gNB in a UE CONTEXT MODIFICATION REQUEST is taken into use with the UE in an
+  intra-cell handover, not with a second SecurityModeCommand that the UE could not verify. The gNB
+  keeps the old key until the UE has completed, and tells the AMF with a RESPONSE or a FAILURE
+  whether the UE took the new one (#994).
+- gNB: the same holds for the key of every intra-gNB handover, and the DRBs are re-established at
+  one, as at the UE (#994).
+- gNB: the Mobility Restriction List of the AMF is applied. No handover starts to a forbidden
+  tracking area, to a PLMN that is neither the serving nor an equivalent one, or where NR is
+  restricted, and a HANDOVER REQUEST with another serving PLMN or SNPN is answered with HANDOVER
+  FAILURE (TS 38.413 clauses 8.3.1.2, 8.4.2, 8.6.2.2) (#1022).
+- gNB: a target says "data forwarding accepted" only for a QoS flow that it gives a forwarding
+  tunnel for (#901).
+- gNB: a UE that went to RRC_IDLE by itself, for example after a radio link failure without AS
+  security, can connect again at once. Its RRCSetupRequest was dropped while the gNB still held the
+  old connection. The old connection is now released through the AMF. A setup or resume that the UE
+  does not complete ends after 5 s (#916).
+- gNB: a UE that cannot be suspended is released through the AMF, which was not told before (#931).
+- gNB: an intra-gNB handover ends when the UE completes it, or 1 s after T304. Before, all later
+  measurement reports of the UE were ignored (#932).
+- gNB: the SCell and conditional handover configuration is sent again after a suspend, a
+  re-establishment or a new setup (#933).
+- gNB: `amf-list` shows the AMFs, with their names. It was always empty, and `ran-config-update` was
+  always refused (#1042).
+- gNB: the New Security Context Indicator and the NASC of a HANDOVER REQUEST are passed on to the UE
+  in the handover command, as `keySetChangeIndicator` and `nas-Container` (TS 33.501 clause
+  6.9.2.3.3) (#1001).
+- gNB: a PDU session modification leaves the default QoS flow (#869), and puts a flow on the DRB
+  that its 5QI needs, set up when missing (#952).
+- gNB: an uplink packet goes to the UPF with the QFI of its SDAP header (#870) and the DSCP of its
+  5QI (#890).
+- gNB: a session that is lost on N3 is released in the UE context and at the UE too (#888).
+- gNB: a failed N3 path releases its PDU sessions and reports them to the AMF (#889).
+- gNB: the UE-AMBR is enforced for the non-GBR flows in both directions (#891).
+- gNB: PATH SWITCH REQUEST names every QoS flow (#953).
+- gNB: with `up-security`, every DRB of a PDU session gets its keys, not only the default one.
+- gNB: N2 messages are received as they arrive, also while the gNB sends. It was one in 10 ms at
+  most, and none while it kept sending (#894).
+- gNB: the kernel SCTP transport connects to all addresses of an AMF, so that the association
+  survives the loss of a path (#895).
+- gNB: the SCTP and the NGAP task no longer block each other when both queues are full (#902).
+- gNB: `nr-gnb` ends with exit code 1 and names the address when its GTP-U or RLS socket does not
+  bind. It ran on without a user plane or radio link before (#946).
+- gNB NWDAF: the measurement history and the anomaly windows of a UE that is lost or renamed are
+  dropped, and at most 4096 UEs are kept (#905).
+- gNB: the NGAP task no longer waits for room in the queues of the RRC and App tasks, which wait for
+  room in its own. With several hundred UEs, the loss of an AMF while uplink NAS or CLI commands
+  arrived could stop all signalling until a restart. `nr-cli <gnb> status` has the new field
+  `signalling-backlogs` (#902).
+- gNB: a further association to an AMF that is already set up starts with RAN CONFIGURATION UPDATE
+  with the Global RAN Node ID, not with NG SETUP, which would erase the interface configuration (TS
+  38.412 §7). UEs use it after the acknowledge; a refused one is closed (#885).
+- gNB: New AMF UE NGAP ID and New GUAMI of UE CONTEXT MODIFICATION REQUEST are used. They were
+  ignored, and the request was answered with success (#886).
+- gNB: PATH SWITCH REQUEST has the security capabilities of the UE instead of fixed ones, and is not
+  sent when they are not known (#898).
+- gNB: a UE-associated NGAP message with an unknown RAN UE NGAP ID, or an AMF UE NGAP ID that does
+  not fit, is answered with ERROR INDICATION and not carried out (#878).
+- gNB: with several AMFs, a message reaches only the UEs of the AMF that sent it (#879).
+- gNB: an ERROR INDICATION releases the UE only when its cause is about the UE NGAP IDs (#880).
+- gNB: HANDOVER CANCEL ACKNOWLEDGE is accepted (#881), and a HANDOVER COMMAND after the cancel is
+  ignored (#882).
+- gNB: a PDU session setup, modification or release during a handover preparation cancels the
+  handover and is then carried out (#883).
+- gNB: HANDOVER REQUIRED and HANDOVER NOTIFY use the SCTP stream of the UE (#884).
+- gNB: the setup of a PDU session that is active already fails and leaves the session as it is
+  (#887).
+- gNB NWDAF: a configured model without an installed ONNX Runtime leads to the built-in fallback and
+  a warning. The gNB did not start before (#906).
+- gNB NWDAF: an anomaly is logged once, with the UE or cell, the metric and the value it belongs to.
+  After the first one every later measurement logged it again under its own UE (#907).
+- gNB: the {NH, NCC} of PATH SWITCH REQUEST ACKNOWLEDGE is stored for the UE's next key instead of
+  being used at once. The keys of the UE no longer differ from those of the gNB after a path switch.
+  With the New Security Context Indicator the UE gets the new K_gNB in an intra-cell handover
+  (#897).
+- gNB, eNB: a PLMN with a 3-digit MNC has the digit order of TS 38.413 §9.3.3.5 and TS 36.413
+  §9.2.3.8 on NG and S1 (310/410 is `13 40 01`). Before, it had the order of NAS there
+  (NextgCoreLab/nextgcore#3738). **Upgrade note:** a network with a 3-digit MNC updates core and
+  simulator together.
+- gNB: a UE that acknowledges nothing on an AM DRB has `radio_link_loss_guard_secs` to re-establish
+  its connection. Then the gNB requests its release (#921).
+- gNB and eNB: the optional fields and extension headers of a GTP-U packet are read only within its
+  Length (TS 29.281 §5.1); a packet whose fields do not fit is dropped.
+- gNB: a panic in a core task ends `nr-gnb` with a failure code, so that a supervisor can start it
+  again.
+- GTP-U: a packet with an unknown extension header that may be skipped is delivered. For one that
+  must be understood, the gNB sends a Supported Extension Headers Notification, at most once in 10
+  seconds (#892).
+- GTP-U: the next extension header type is not read when the E flag is 0 (#893).
+- `nr-cli`: a reply above 8192 bytes arrives complete, such as `ue-list` with more than about 150
+  UEs. `nr-cli` and the gNB or UE must both have this change (#904).
+- NWDAF: a small change is no anomaly when most of the window has one same value. Each metric has a
+  smallest scale: 1 dB for RSRP, RSRQ and SINR, 1 % for the PRB usage, 1 Mbit/s for the throughput
+  (#908).
+- PDCP: an SN from before the first hyperframe is discarded and no longer blocks the bearer (#940).
+- REGISTRATION REQUEST has the standard IEs for SNPN and disaster roaming: NID (IEI 32) only with a
+  5G-GUTI of another SNPN, the PLMN with disaster condition (IEI 16, new option
+  `mint_config.disaster_plmn`), and the registration type "disaster roaming initial registration".
+  The private IEs 0xA0 to 0xA7 and 0xA9 are gone. **The UE and the AMF of nextgcore must be updated
+  together** (#860).
+- SHE (demo d443b): the EEC sends `requestorId` of an EAS discovery as the object of TS 24.558. The
+  EES has to take it (NextgCoreLab/nextgcore#3727).
+- The UE refuses an AUTHENTICATION REQUEST whose ngKSI is already in use with cause #71 and keeps
+  its security context (#851).
+- The AF profile registered at the NRF has an address (TS 29.510 §6.1.6.2.2 NOTE 1), also when it is
+  registered again (#909).
+- UE: an unknown IE in a CONFIGURATION UPDATE COMMAND is skipped by its own format, so that the IEs
+  after it are read.
+- UE: user data waits while a handover, a resume or a reconfiguration changes the DRBs, so that no
+  packet leaves without protection or with a COUNT that the new key uses again (#988).
+- UE and gNB: a registered UE names its AMF in RRC, and the gNB sends it to that AMF or to one of
+  the same AMF Set (#871).
+- UE: a handover command with keySetChangeIndicator true is keyed from the K_AMF of the latest NAS
+  security mode procedure. A key update that the UE cannot apply leads to a re-establishment (#941).
+- UE: a MANAGE UE POLICY COMMAND or a URSP rule with a spare bit set is read, and the bit is
+  ignored. A PDU session type of a URSP rule that TS 24.501 Table 9.11.4.11.1 calls unused is IPv4v6
+  (#1018).
+- UE: an RLC SDU of an AM DRB that is not acknowledged after `maxRetxThreshold` repetitions is a
+  radio link failure. The UE re-establishes the connection, or goes to RRC_IDLE without AS security
+  (#921).
+- UE and gNB: a lost, repeated or swapped RRC message no longer ends an SRB1 with AS security
+  (#925); a bad uplink PDU no longer moves the gNB's COUNT (#924).
+- UE: a downlink SRB1 message that fails its integrity check starts a re-establishment (#926); every
+  way to RRC_IDLE discards the AS keys (#934); a release that answers a resume is handled as TS
+  38.331 §5.3.8.3 asks (#935).
+- UE and gNB: a resume runs on new AS keys, and the release that suspends the UE is protected
+  (#922).
+- UE: a NAS message during a handover waits for its end. It was sent with the key of the target and
+  a COUNT of the source (#937).
+- UE: 5GSM cause #50 or #51 in a PDU SESSION ESTABLISHMENT ACCEPT is remembered, and the other IP
+  version is not asked for again. The allowed type counts per DNN and S-NSSAI and ends on a new
+  PLMN, also after a reject, for which #58 and #61 are handled as well (TS 24.501 §6.4.1.3,
+  §6.4.1.4.3) (#1023).
+- UE: a handover command with a NAS container is followed. The UE checks the container and changes
+  K_AMF and the NAS algorithms as the target AMF says. Before, it started a re-establishment
+  (#1041).
+- UE: each SUCI is a new one unless T3519 runs, in registration and de-registration too (#847).
+- UE: an IDENTITY REQUEST is answered with the identity it asks for, or with "No identity" (#848).
+- UE: an IPv6 or IPv4v6 PDU session gets a TUN interface with the link-local address of the
+  network's interface identifier, solicits a router, and takes its global address and default route
+  from the Router Advertisement (#866).
+- UE: the 5GMM capability says that the UE supports LPP (TS 24.501 §5.5.1.2.2, §5.5.1.3.2), with or
+  without RACS (#960).
+- UE: 5G AKA and EAP-AKA' use the name of the serving network (with the NID in an SNPN), so a UE can
+  authenticate in a visited PLMN and in an SNPN (#844). An EAP-AKA' challenge with another network
+  name, another KDF or a wrong AT_MAC is refused (#846).
+- UE: a repeated AUTHENTICATION REQUEST gets the same response (#849); after a failed one the timers
+  stop, and three failures or T3520 expiry release the connection and bar the cell for 300 s (#850).
+  MAC and SQN are no longer logged (#862).
+- UE: K_gNB is derived again for a Service Request or registration from idle (#852).
+- UE: a reject #11/#73 in a visited PLMN forbids that PLMN, not the home PLMN (#853); every reject
+  that de-registers releases the PDU sessions (#845).
+- nr-ue: a de-registration by the network deletes the security context and its copy in the state
+  file together with the 5G-GUTI, for the causes that say so (TS 24.501 §5.5.2.3.2). #22 with a
+  T3346 value and #62 keep them (#1036).
+- nr-ue: with "re-registration required" the UE keeps its 5G-GUTI and security context, and
+  registers again with them, integrity protected. Before, it sent a SUCI without protection (#1036).
+- nr-ue: a de-registration without a cause starts T3502, and the UE registers again when it expires.
+  Before, only a cell change did that (#1036).
+- nr-ue: #12, #13 and #15 of a DEREGISTRATION REQUEST forbid the tracking area, #22 starts T3346,
+  and #27 disables N1 mode (#1036).
+- nr-ue: while T3511 or T3502 runs, a cell in another tracking area starts the initial registration
+  at once (#1036).
+- UE: after a de-registration by the network the S-NSSAIs rejected for the registration area are
+  requested again, and with "re-registration required" the 5GSM back-off timers stop. The rejected
+  NSSAI and the forbidden TAIs in the message are used (#1038).
+- UE: a PDU session request that the AMF sends back with 5GMM cause #91 (DNN not supported or not
+  subscribed in the slice) is held back for the time of the back-off timer and a configured session
+  is asked for again at its end; without a value it is held back until the UE is switched off (TS
+  24.501 clause 6.4.1.4.3). A modification that comes back with #22, #67 or #69 starts the
+  congestion timers too (#1019).
+- UE: a URSP rule with a component that the UE does not recognize is skipped, and no longer costs
+  the whole UE policy section (TS 24.526 §4.2.3). A simulator from before refuses a policy with the
+  components of NextgcoreLab/nextgcore#3106. (#1050)
+- UE: the authorized QoS rules are used. Each uplink packet goes on the flow of the first rule that
+  matches, and a packet that matches none is discarded (#865).
+- UE: QoS flow descriptions are read (#954).
+- UE: wrong QoS rules or descriptions are answered as TS 24.501 §6.3.2.4 and §6.4.1.3 say, with
+  MODIFICATION COMMAND REJECT, a request to delete them, or a release (#865, #954).
+- nr-ue: a reject with 5GMM cause #11, #73, #74 or #75 that does not fit the kind of network (PLMN
+  or SNPN) no longer ends the registration; the UE tries again (#1033).
+- UE: a registration update rejected with #13 or #27 leaves the UE registered (#854).
+- UE: T3346 takes a random value of 15 to 30 minutes when a REGISTRATION REJECT #22 is not integrity
+  protected. The UE used the value of the message (#855).
+- UE: the last visited registered TAI is deleted with the 5G-GUTI for all reject causes that ask for
+  it, and the equivalent PLMNs for #73 (#857).
+- UE: a CONFIGURATION UPDATE COMMAND stops T3346, and what waited for the timer starts (#859).
+- UE: a PDU SESSION RELEASE or MODIFICATION COMMAND that crosses a request of the UE for the same
+  session follows the collision rules of TS 24.501. The timer of an old release no longer drops a
+  new session with the same PSI (#863).
+- UE: the back-off timer value of a PDU session reject is used for all causes of TS 24.501
+  §6.4.1.4.3, such as #27 and #29. #8, #27, #32 and #33 without a value wait 12 minutes (#864).
+- UE: with AS security on, a cell is used only after its MIB and SIB1 are received. Before, the UE
+  could connect with a made-up cell identity, and its resume and re-establishment were then refused.
+  A cell without SIB1 is logged, and so is a gNB with `si_broadcast_period_ms: 0` (#972).
+- nr-ue: in an SNPN, a reject without integrity protection is handled by TS 24.501 §5.3.20.3, with
+  its own causes, T3247 values and attempt counter (#1034).
+- nr-ue: the UE no longer registers again at once in an SNPN that rejected it with #74 or #75. A
+  temporarily forbidden SNPN is allowed again after T3247 or 60 minutes (#1034).
+- nr-ue: #11, #74 and #75 in a DEREGISTRATION REQUEST count only in their kind of network, and make
+  the UE leave it (#1034).
+- nr-ue: a REGISTRATION ACCEPT resets the counters for rejects without integrity protection (#1034).
+- UE: T3512 runs in 5GMM-IDLE mode only, or in both modes with the strictly periodic registration
+  timer. A UE registered for emergency services de-registers when it expires, and the periodic
+  update waits for normal service (#856).
+- UE: the configured NSSAI of the network is stored per PLMN or SNPN, kept in the state file, and
+  used for the requested NSSAI (#858).
+- UE and gNB: a UE with a simulated motion tells a sensing gNB when it takes off, turns or stops.
+  The gNB moved it on at the old velocity for up to a second (#825).
+- With a `state_file` the UE keeps the highest accepted SQN over a restart, so it refuses an
+  authentication challenge from before the restart with a synch failure (#861).
+
+### Security
+- gNB and UE: the resumeMAC-I is not written to the log any more (#939).
+
+### Removed
+- gNB and UE: configuration keys that no code read, such as `mbs_enabled`, `xr_config` and
+  `v2x_config`. A file that has them still loads, with a warning if the value asks for something.
+  `docs/configuration.md` lists them (#913).
+- gNB: the `ignore_stream_ids` lines of the shipped configurations, which nothing reads any more
+  (#896).
+- `nr-loadtest`. It contacted no gNB or AMF, and every result it reported was random. Use `nr-ue -n
+  <NUM>` to run several real UEs (#903).
+- UE: the session option `requested_5qi`. It never reached the network and named 82 to 85 as XR
+  5QIs. Name the DNN with `apn`. An unknown key in `sessions[]` is now an error (#1004).
 
 ## [0.2.0] — 2026-12-10
 
