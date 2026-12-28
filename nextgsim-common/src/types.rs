@@ -62,13 +62,40 @@ impl Plmn {
         self.mcc > 0 || self.mnc > 0
     }
 
-    /// Encodes the PLMN to 3GPP format (3 bytes).
+    /// The PLMN Identity of the RAN protocols: NGAP (TS 38.413 §9.3.3.5) and S1AP (TS 36.413
+    /// §9.2.3.8). The digits follow each other: 310/410 is `13 40 01`. It is the order of NAS
+    /// when the MNC has 2 digits (nextgcore #3738).
+    pub fn to_ran_octets(&self) -> [u8; 3] {
+        let [a, b, c] = self.to_nas_octets();
+        if !self.long_mnc {
+            return [a, b, c];
+        }
+        // From MNC digit 3 | MCC digit 3, MNC digit 2 | MNC digit 1.
+        [a, (c & 0x0F) << 4 | (b & 0x0F), (b & 0xF0) | c >> 4]
+    }
+
+    /// The PLMN of a PLMN Identity of NGAP or S1AP. Octets that hold no PLMN give one that
+    /// [`Self::check`] refuses.
+    pub fn from_ran_octets(octets: [u8; 3]) -> Self {
+        let [a, b, c] = octets;
+        if b >> 4 == 0x0F {
+            return Self::from_nas_octets(octets);
+        }
+        if c >> 4 == 0x0F {
+            // The filler as MNC digit 3 is no digit, and would make another PLMN of it.
+            return Self::from_nas_octets([0xFF; 3]);
+        }
+        Self::from_nas_octets([a, (c & 0xF0) | (b & 0x0F), (c & 0x0F) << 4 | b >> 4])
+    }
+
+    /// The PLMN in the order of NAS (TS 24.501 §9.11.3.4, TS 24.008 §10.5.1.13):
     ///
-    /// The encoding follows 3GPP TS 24.008 format:
     /// - Byte 0: MCC digit 2 (high nibble) | MCC digit 1 (low nibble)
     /// - Byte 1: MNC digit 3 or 0xF (high nibble) | MCC digit 3 (low nibble)
     /// - Byte 2: MNC digit 2 (high nibble) | MNC digit 1 (low nibble)
-    pub fn encode(&self) -> [u8; 3] {
+    ///
+    /// 310/410 is `13 00 14`. A TMGI has this order too, also in NGAP.
+    pub fn to_nas_octets(&self) -> [u8; 3] {
         let mcc = self.mcc;
         let mcc3 = (mcc % 10) as u8;
         let mcc2 = ((mcc % 100) / 10) as u8;
@@ -92,14 +119,8 @@ impl Plmn {
         [octet1, octet2, octet3]
     }
 
-    /// Decodes a PLMN from 3GPP format (3 bytes).
-    ///
-    /// # Arguments
-    /// * `bytes` - 3-byte array in 3GPP PLMN encoding format
-    ///
-    /// # Returns
-    /// The decoded PLMN
-    pub fn decode(bytes: [u8; 3]) -> Self {
+    /// The PLMN of octets in the order of NAS, see [`Self::to_nas_octets`].
+    pub fn from_nas_octets(bytes: [u8; 3]) -> Self {
         let octet1 = bytes[0];
         let octet2 = bytes[1];
         let octet3 = bytes[2];
@@ -1103,7 +1124,7 @@ mod tests {
         let long = Plmn::new(310, 410, true);
         assert_eq!(long.check(), Ok(()));
         assert_eq!(
-            (long.encode(), long.digits()),
+            (long.to_nas_octets(), long.digits()),
             ([0x13, 0x00, 0x14], "310410".into())
         );
 
@@ -1115,11 +1136,60 @@ mod tests {
             assert!(Plmn::new(mcc, mnc, true).check().is_err(), "{mcc}-{mnc}");
         }
         let (two, three) = (Plmn::new(1, 1, false), Plmn::new(1, 1, true));
-        assert_ne!(two.encode(), three.encode());
+        assert_ne!(two.to_nas_octets(), three.to_nas_octets());
         assert_eq!(
             (two.digits(), three.digits()),
             ("00101".into(), "001001".into())
         );
+    }
+
+    /// nextgcore #3738: the octets are of the figures of TS 38.413 §9.3.3.5 and TS 24.008
+    /// §10.5.1.13.
+    #[test]
+    fn a_plmn_has_one_order_for_the_ran_and_one_for_nas_3738() {
+        for (plmn, ran, nas) in [
+            (
+                Plmn::new(310, 410, true),
+                [0x13, 0x40, 0x01],
+                [0x13, 0x00, 0x14],
+            ),
+            (
+                Plmn::new(310, 260, true),
+                [0x13, 0x20, 0x06],
+                [0x13, 0x00, 0x62],
+            ),
+            (
+                Plmn::new(123, 456, true),
+                [0x21, 0x43, 0x65],
+                [0x21, 0x63, 0x54],
+            ),
+            (
+                Plmn::new(1, 1, true),
+                [0x00, 0x01, 0x10],
+                [0x00, 0x11, 0x00],
+            ),
+            // An MNC of 2 digits: the same octets.
+            (
+                Plmn::new(1, 1, false),
+                [0x00, 0xF1, 0x10],
+                [0x00, 0xF1, 0x10],
+            ),
+            (
+                Plmn::new(999, 70, false),
+                [0x99, 0xF9, 0x07],
+                [0x99, 0xF9, 0x07],
+            ),
+        ] {
+            assert_eq!((plmn.to_ran_octets(), plmn.to_nas_octets()), (ran, nas));
+            assert_eq!(Plmn::from_ran_octets(ran), plmn);
+            assert_eq!(Plmn::from_nas_octets(nas), plmn);
+        }
+        for octets in [[0x13, 0x40, 0xF1], [0xFF; 3]] {
+            assert!(
+                Plmn::from_ran_octets(octets).check().is_err(),
+                "{octets:02x?}"
+            );
+        }
     }
 
     #[test]
@@ -1134,7 +1204,7 @@ mod tests {
     fn test_plmn_encode_2digit_mnc() {
         // MCC=310, MNC=41 (2-digit)
         let plmn = Plmn::new(310, 41, false);
-        let encoded = plmn.encode();
+        let encoded = plmn.to_nas_octets();
         // MCC: 3-1-0 -> mcc1=3, mcc2=1, mcc3=0
         // MNC: 4-1 -> mnc1=4, mnc2=1, mnc3=0xF
         // octet1 = mcc2<<4 | mcc1 = 0x13
@@ -1147,7 +1217,7 @@ mod tests {
     fn test_plmn_encode_3digit_mnc() {
         // MCC=310, MNC=410 (3-digit)
         let plmn = Plmn::new(310, 410, true);
-        let encoded = plmn.encode();
+        let encoded = plmn.to_nas_octets();
         // MCC: 3-1-0 -> mcc1=3, mcc2=1, mcc3=0
         // MNC: 4-1-0 -> mnc1=4, mnc2=1, mnc3=0
         // octet1 = mcc2<<4 | mcc1 = 0x13
@@ -1159,7 +1229,7 @@ mod tests {
     #[test]
     fn test_plmn_decode_2digit_mnc() {
         let bytes = [0x13, 0xF0, 0x14];
-        let plmn = Plmn::decode(bytes);
+        let plmn = Plmn::from_nas_octets(bytes);
         assert_eq!(plmn.mcc, 310);
         assert_eq!(plmn.mnc, 41);
         assert!(!plmn.long_mnc);
@@ -1168,7 +1238,7 @@ mod tests {
     #[test]
     fn test_plmn_decode_3digit_mnc() {
         let bytes = [0x13, 0x00, 0x14];
-        let plmn = Plmn::decode(bytes);
+        let plmn = Plmn::from_nas_octets(bytes);
         assert_eq!(plmn.mcc, 310);
         assert_eq!(plmn.mnc, 410);
         assert!(plmn.long_mnc);
@@ -1177,16 +1247,16 @@ mod tests {
     #[test]
     fn test_plmn_roundtrip_2digit() {
         let original = Plmn::new(234, 15, false);
-        let encoded = original.encode();
-        let decoded = Plmn::decode(encoded);
+        let encoded = original.to_nas_octets();
+        let decoded = Plmn::from_nas_octets(encoded);
         assert_eq!(original, decoded);
     }
 
     #[test]
     fn test_plmn_roundtrip_3digit() {
         let original = Plmn::new(234, 150, true);
-        let encoded = original.encode();
-        let decoded = Plmn::decode(encoded);
+        let encoded = original.to_nas_octets();
+        let decoded = Plmn::from_nas_octets(encoded);
         assert_eq!(original, decoded);
     }
 
@@ -1772,7 +1842,7 @@ mod tests {
 
     #[test]
     fn test_guti_decode() {
-        let plmn_bytes = Plmn::new(310, 410, true).encode();
+        let plmn_bytes = Plmn::new(310, 410, true).to_nas_octets();
         let amf_set_pointer: u16 = (0x123 << 6) | 0x15;
         let bytes = [
             plmn_bytes[0],
@@ -2123,7 +2193,7 @@ impl Tai {
     /// - Bytes 0-2: PLMN in 3GPP encoding
     /// - Bytes 3-5: TAC in big-endian format (24-bit)
     pub fn encode(&self) -> [u8; 6] {
-        let plmn_bytes = self.plmn.encode();
+        let plmn_bytes = self.plmn.to_nas_octets();
         let tac_bytes = [
             ((self.tac >> 16) & 0xFF) as u8,
             ((self.tac >> 8) & 0xFF) as u8,
@@ -2148,7 +2218,7 @@ impl Tai {
     /// # Returns
     /// The decoded TAI
     pub fn decode(bytes: [u8; 6]) -> Self {
-        let plmn = Plmn::decode([bytes[0], bytes[1], bytes[2]]);
+        let plmn = Plmn::from_nas_octets([bytes[0], bytes[1], bytes[2]]);
         let tac = ((bytes[3] as u32) << 16) | ((bytes[4] as u32) << 8) | (bytes[5] as u32);
 
         Self { plmn, tac }
@@ -2589,7 +2659,7 @@ impl Guti {
     /// - Bytes 4-5: AMF Set ID (10 bits) | AMF Pointer (6 bits)
     /// - Bytes 6-9: 5G-TMSI in big-endian format
     pub fn encode(&self) -> [u8; 10] {
-        let plmn_bytes = self.plmn.encode();
+        let plmn_bytes = self.plmn.to_nas_octets();
         let amf_set_pointer = ((self.amf_set_id & 0x3FF) << 6) | (self.amf_pointer as u16 & 0x3F);
 
         [
@@ -2614,7 +2684,7 @@ impl Guti {
     /// # Returns
     /// The decoded GUTI
     pub fn decode(bytes: [u8; 10]) -> Self {
-        let plmn = Plmn::decode([bytes[0], bytes[1], bytes[2]]);
+        let plmn = Plmn::from_nas_octets([bytes[0], bytes[1], bytes[2]]);
         let amf_region_id = bytes[3];
         let amf_set_pointer = ((bytes[4] as u16) << 8) | (bytes[5] as u16);
         let amf_set_id = (amf_set_pointer >> 6) & 0x3FF;

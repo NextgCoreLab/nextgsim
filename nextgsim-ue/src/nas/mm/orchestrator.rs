@@ -582,24 +582,7 @@ pub(crate) fn serving_network_name(plmn_bcd: [u8; 3], nid: Option<&str>) -> Stri
 
 /// Encode MCC/MNC as the 3-octet BCD PLMN field of TS 24.501 9.11.3.4.
 pub(crate) fn encode_plmn_bcd(mcc: u16, mnc: u16, long_mnc: bool) -> [u8; 3] {
-    let mcc_d = [
-        (mcc / 100 % 10) as u8,
-        (mcc / 10 % 10) as u8,
-        (mcc % 10) as u8,
-    ];
-    let (mnc_d3, mnc_d) = if long_mnc || mnc > 99 {
-        (
-            (mnc % 10) as u8,
-            [(mnc / 100 % 10) as u8, (mnc / 10 % 10) as u8],
-        )
-    } else {
-        (0x0F, [(mnc / 10 % 10) as u8, (mnc % 10) as u8])
-    };
-    [
-        (mcc_d[1] << 4) | mcc_d[0],
-        (mnc_d3 << 4) | mcc_d[2],
-        (mnc_d[1] << 4) | mnc_d[0],
-    ]
+    nextgsim_common::Plmn::new(mcc, mnc, long_mnc || mnc > 99).to_nas_octets()
 }
 
 /// Build an IMEISV 5GS mobile identity (TS 24.501 Section 9.11.3.4).

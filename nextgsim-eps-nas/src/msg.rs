@@ -207,7 +207,7 @@ impl AttachRequest {
         if let Some(tai) = self.last_visited_tai {
             // IEI 52, TV 6 (§9.9.3.32).
             out.push(0x52);
-            out.extend_from_slice(&tai.plmn.encode());
+            out.extend_from_slice(&tai.plmn.to_nas_octets());
             out.extend_from_slice(&tai.tac.to_be_bytes());
         }
         out
@@ -261,7 +261,7 @@ impl TrackingAreaUpdateRequest {
         }
         if let Some(tai) = self.last_visited_tai {
             out.push(0x52);
-            out.extend_from_slice(&tai.plmn.encode());
+            out.extend_from_slice(&tai.plmn.to_nas_octets());
             out.extend_from_slice(&tai.tac.to_be_bytes());
         }
         if let Some(s) = self.eps_bearer_context_status {

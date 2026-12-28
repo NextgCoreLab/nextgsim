@@ -656,7 +656,9 @@ fn paging_for(id: UEPagingID, tac: u16, cs: bool) -> Vec<u8> {
                 criticality: Criticality(Criticality::IGNORE),
                 value: TAIList_EntryValue::Id_TAIItem(TAIItem {
                     tai: TAI {
-                        plm_nidentity: TBCD_STRING(Plmn::new(999, 70, false).encode().to_vec()),
+                        plm_nidentity: TBCD_STRING(
+                            Plmn::new(999, 70, false).to_ran_octets().to_vec(),
+                        ),
                         tac: TAC(tac.to_be_bytes().to_vec()),
                         ie_extensions: None,
                     },

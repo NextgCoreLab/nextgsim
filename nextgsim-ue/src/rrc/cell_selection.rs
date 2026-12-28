@@ -1140,8 +1140,6 @@ pub enum PlmnSelectionMode {
     Manual,
 }
 
-/// Decode a 3-octet BCD PLMN (TS 24.501 Section 9.11.3.4 layout, as kept
-/// in the MM orchestrator's forbidden-PLMN list) into a [`Plmn`].
 /// Parse a configured PLMN written as `"<mcc>-<mnc>"`, e.g. `"001-01"` or
 /// `"262-030"` (issue #49).
 ///
@@ -1170,19 +1168,10 @@ pub fn parse_configured_plmn(text: &str) -> Option<Plmn> {
     ))
 }
 
+/// The PLMN of 3 octets in the order of TS 24.501 §9.11.3.4.
 pub fn plmn_from_bcd(bcd: &[u8; 3]) -> Plmn {
-    let mcc1 = u16::from(bcd[0] & 0x0F);
-    let mcc2 = u16::from(bcd[0] >> 4);
-    let mcc3 = u16::from(bcd[1] & 0x0F);
-    let mnc3 = bcd[1] >> 4;
-    let mnc1 = u16::from(bcd[2] & 0x0F);
-    let mnc2 = u16::from(bcd[2] >> 4);
-    let mcc = mcc1 * 100 + mcc2 * 10 + mcc3;
-    if mnc3 == 0x0F {
-        Plmn::new(mcc, mnc1 * 10 + mnc2, false)
-    } else {
-        Plmn::new(mcc, mnc1 * 100 + mnc2 * 10 + u16::from(mnc3), true)
-    }
+    let plmn = nextgsim_common::Plmn::from_nas_octets(*bcd);
+    Plmn::new(plmn.mcc, plmn.mnc, plmn.long_mnc)
 }
 
 /// The PLMN ID in the coding of TS 24.501 §9.11.3.4, the reverse of [`plmn_from_bcd`].

@@ -190,10 +190,8 @@ fn explicit_supported_tas_and_no_name() {
     };
     assert_eq!(t.0[0].tac.0, vec![0xBE, 0xEF]);
     assert_eq!(t.0[0].broadcast_plm_ns.0.len(), 2);
-    assert_eq!(
-        Plmn::decode(t.0[0].broadcast_plm_ns.0[1].0.clone().try_into().unwrap()),
-        Plmn::new(310, 410, true)
-    );
+    // The digit order of TS 36.413 §9.2.3.8, by hand (nextgcore #3738).
+    assert_eq!(t.0[0].broadcast_plm_ns.0[1].0, [0x13, 0x40, 0x01]);
     assert_eq!(t.0[1].tac.0, vec![0x00, 0x02]);
 }
 
@@ -568,4 +566,22 @@ fn peek_header_reads_real_pdus() {
 fn max_known_procedure_code_is_the_schemas_last() {
     // If a schema bump adds procedures, this constant must move with it.
     assert_eq!(MAX_KNOWN_PROCEDURE_CODE, 67);
+}
+
+/// nextgcore #3738: 310/410 is `13 40 01` in the Global eNB ID and in the GUMMEI of the MME.
+#[test]
+fn a_3_digit_mnc_has_the_order_of_s1ap_3738() {
+    let mut config = cfg();
+    config.plmn = Plmn::new(310, 410, true);
+    let request = build_s1_setup_request(&config);
+    let id = request_ies(&request).iter().find_map(|ie| match &ie.value {
+        S1SetupRequestProtocolIEs_EntryValue::Id_Global_ENB_ID(id) => Some(id),
+        _ => None,
+    });
+    assert_eq!(id.expect("an ID").plm_nidentity.0, [0x13, 0x40, 0x01]);
+
+    let mut served = gummeis();
+    served.0[0].served_plm_ns = ServedPLMNs(vec![TBCD_STRING(vec![0x13, 0x40, 0x01])]);
+    let served = served_gummeis(&served).expect("well formed");
+    assert_eq!(served[0].plmns, [Plmn::new(310, 410, true)]);
 }

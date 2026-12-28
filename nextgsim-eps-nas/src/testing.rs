@@ -76,7 +76,7 @@ impl Mme {
         let kasme = derive_kasme(
             &m.f3(&rand),
             &m.f4(&rand),
-            &Plmn::new(999, 70, false).encode(),
+            &Plmn::new(999, 70, false).to_nas_octets(),
             autn[..6].try_into().unwrap(),
         );
         Self {

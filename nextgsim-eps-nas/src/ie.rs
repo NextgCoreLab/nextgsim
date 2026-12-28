@@ -212,7 +212,7 @@ impl EpsMobileIdentity {
             Self::Guti(g) => {
                 // Octet 3: 1111 | odd/even 0 | type 110.
                 let mut out = vec![0xF0 | ID_TYPE_GUTI];
-                out.extend_from_slice(&g.plmn.encode());
+                out.extend_from_slice(&g.plmn.to_nas_octets());
                 out.extend_from_slice(&g.mme_group_id.to_be_bytes());
                 out.push(g.mme_code);
                 out.extend_from_slice(&g.m_tmsi.to_be_bytes());
@@ -232,7 +232,7 @@ impl EpsMobileIdentity {
                     return Err(NasDecodeError::Invalid("GUTI length"));
                 }
                 Ok(Self::Guti(Guti {
-                    plmn: Plmn::decode([v[1], v[2], v[3]]),
+                    plmn: Plmn::from_nas_octets([v[1], v[2], v[3]]),
                     mme_group_id: u16::from_be_bytes([v[4], v[5]]),
                     mme_code: v[6],
                     m_tmsi: u32::from_be_bytes([v[7], v[8], v[9], v[10]]),
@@ -433,7 +433,7 @@ pub fn decode_tai_list(v: &[u8]) -> Result<Vec<Tai>, NasDecodeError> {
         match (head >> 5) & 0x03 {
             0 => {
                 let p = r.bytes(3)?;
-                let plmn = Plmn::decode([p[0], p[1], p[2]]);
+                let plmn = Plmn::from_nas_octets([p[0], p[1], p[2]]);
                 for _ in 0..n {
                     let t = r.bytes(2)?;
                     out.push(Tai {
@@ -444,7 +444,7 @@ pub fn decode_tai_list(v: &[u8]) -> Result<Vec<Tai>, NasDecodeError> {
             }
             1 => {
                 let p = r.bytes(3)?;
-                let plmn = Plmn::decode([p[0], p[1], p[2]]);
+                let plmn = Plmn::from_nas_octets([p[0], p[1], p[2]]);
                 let t = r.bytes(2)?;
                 let first = u16::from_be_bytes([t[0], t[1]]);
                 for i in 0..n {
@@ -459,7 +459,7 @@ pub fn decode_tai_list(v: &[u8]) -> Result<Vec<Tai>, NasDecodeError> {
                     let p = r.bytes(3)?;
                     let t = r.bytes(2)?;
                     out.push(Tai {
-                        plmn: Plmn::decode([p[0], p[1], p[2]]),
+                        plmn: Plmn::from_nas_octets([p[0], p[1], p[2]]),
                         tac: u16::from_be_bytes([t[0], t[1]]),
                     });
                 }

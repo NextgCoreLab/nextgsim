@@ -24,7 +24,7 @@ impl NgapTask {
         }
         let config = &self.task_base.config;
         let gnb_id = GnbId {
-            plmn_identity: config.plmn.encode(),
+            plmn_identity: config.plmn.to_ran_octets(),
             gnb_id_value: config.gnb_id(),
             gnb_id_length: config.gnb_id_length,
         };

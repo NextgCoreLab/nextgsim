@@ -33,7 +33,7 @@ messages per mobile-terminated call, at the same reachability.
   1. the serving gNB logs `[demo:d440a-ai-paging] paging recommendation ... predictor=<mode>`;
   2. then `UE Context Release Complete sent ... nodes=[0x<serving>(visited),...]`;
   3. amfd logs `Paging sent to K/M gNB(s) recommended by the RAN in the registration area ... attempt 1`;
-  4. then `[demo:d440a-ai-paging] page answered ue=<supi> via gNB 0x.. attempt 1`.
+  4. then `[demo:d440a-ai-paging] page answered ue=ue-<8 hex digits> via gNB 0x.. attempt 1`.
 - **What the spec says:**
   - TS 38.413 §8.3.3.2: the AMF "shall, if supported, store it and may use it for subsequent paging".
   - TS 23.502 §4.2.3.3: the AMF "shall take that information into account to determine the (R)AN nodes for paging".

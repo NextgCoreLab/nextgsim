@@ -90,7 +90,7 @@ fn area(reference_id: u8, tac: u8) -> RequestedArea {
         area: AreaOfInterest {
             area_of_interest_tai_list: Some(AreaOfInterestTAIList(vec![AreaOfInterestTAIItem {
                 tai: build_tai(&Tai {
-                    plmn_identity: test_config().plmn.encode(),
+                    plmn_identity: test_config().plmn.to_ran_octets(),
                     tac: [0, 0, tac],
                 }),
                 ie_extensions: None,

@@ -8957,7 +8957,7 @@ mod tests {
         );
         assert_eq!(complete.registered_amf, None);
 
-        let hplmn = test_config().hplmn.encode();
+        let hplmn = test_config().hplmn.to_nas_octets();
         for (plmn, sent) in [
             (hplmn, None),
             (

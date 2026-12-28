@@ -49,7 +49,7 @@ pub enum EpsAlgorithmType {
 /// `K_ASME` from CK, IK, the serving network identity and SQN ⊕ AK (A.2).
 ///
 /// `sn_id` is the MCC/MNC octet string of Figure A.2-1 -- the TS 24.301 PLMN
-/// encoding, which is what `nextgsim_common::Plmn::encode` produces. `sqn_xor_ak`
+/// encoding, which is what `nextgsim_common::Plmn::to_nas_octets` produces. `sqn_xor_ak`
 /// is the first six octets of AUTN as received; A.2 uses it as sent, not the
 /// recovered SQN.
 pub fn derive_kasme(

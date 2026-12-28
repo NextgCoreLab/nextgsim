@@ -262,7 +262,7 @@ pub fn guami_key(mcc: &str, mnc: &str, amf_id_hex: &str) -> String {
 
 /// [`guami_key`] of an NGAP GUAMI (TS 38.413 §9.3.3.3).
 pub fn ngap_guami_key(plmn: [u8; 3], region: u8, set: u16, pointer: u8) -> String {
-    let p = Plmn::decode(plmn);
+    let p = Plmn::from_ran_octets(plmn);
     let mnc = if p.long_mnc {
         format!("{:03}", p.mnc)
     } else {
