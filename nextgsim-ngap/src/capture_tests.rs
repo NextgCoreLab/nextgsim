@@ -43,6 +43,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 1, sd: None }],
+                    slice_groups: Vec::new(),
                     nid: None,
                 }],
             }],
@@ -95,6 +96,7 @@ mod tests {
                             sd: Some([0x00, 0x00, 0x02]),
                         }, // MIoT
                     ],
+                    slice_groups: Vec::new(),
                     nid: None,
                 }],
             }],
@@ -302,6 +304,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 1, sd: None }],
+                    slice_groups: Vec::new(),
                     nid: None,
                 }],
             }],
@@ -425,6 +428,7 @@ mod tests {
                         sst: 255,
                         sd: Some([0xFF, 0xFF, 0xFF]),
                     }],
+                    slice_groups: Vec::new(),
                     nid: None,
                 }],
             }],
@@ -453,6 +457,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 0, sd: None }],
+                    slice_groups: Vec::new(),
                     nid: None,
                 }],
             }],
@@ -667,6 +672,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 1, sd: None }],
+                    slice_groups: Vec::new(),
                     nid: None,
                 }],
             }],

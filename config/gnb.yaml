@@ -28,6 +28,11 @@ nssai:
   - sst: 1
     sd: null  # No SD specified (default slice)
 
+# Slice groups (NSAG, TS 23.501 5.15.14) of the tracking area, for the NG SETUP REQUEST
+# slice_groups:
+#   - id: 7
+#     slices: [{ sst: 1 }]
+
 # AMF Configuration - Points to nextgcore AMF
 # `address` is an IP or a hostname (e.g. a Kubernetes Service name). A hostname
 # is re-resolved while connected and on every reconnect; the gNB reconnects and

@@ -69,6 +69,8 @@ mod config_update_iei {
     pub const OPERATOR_DEFINED_ACCESS_CATEGORY: u8 = 0x76;
     /// Configured NSSAI (Type 4, IEI 0x31)
     pub const CONFIGURED_NSSAI: u8 = 0x31;
+    /// NSAG information (Type 6, IEI 0x73) — TS 24.501 §9.11.3.87
+    pub const NSAG_INFORMATION: u8 = 0x73;
     /// Rejected NSSAI (Type 4, IEI 0x11)
     pub const REJECTED_NSSAI: u8 = 0x11;
     /// UE radio capability ID (Type 4, IEI 0x67) — RACS, TS 24.501 §9.11.3.68
@@ -138,6 +140,8 @@ pub struct ConfigurationUpdateCommand {
     pub t3512_value_secs: Option<u32>,
     /// Configured NSSAI (optional, Type 4, IEI 0x31)
     pub configured_nssai: Option<Vec<u8>>,
+    /// NSAG information (optional, Type 6, IEI 0x73) — TS 24.501 §9.11.3.87
+    pub nsag_information: Option<Vec<u8>>,
     /// Rejected NSSAI (optional, Type 4, IEI 0x11) — TS 24.501 §9.11.3.46
     pub rejected_nssai: Option<Vec<u8>>,
     /// Network-assigned UE radio capability ID (optional, Type 4, IEI 0x67).
@@ -299,6 +303,17 @@ impl ConfigurationUpdateCommand {
                     }
                     msg.configured_nssai = Some(buf.copy_to_bytes(len).to_vec());
                 }
+                config_update_iei::NSAG_INFORMATION => {
+                    buf.advance(1);
+                    if buf.remaining() < 2 {
+                        break;
+                    }
+                    let len = usize::from(buf.get_u16());
+                    if buf.remaining() < len {
+                        break;
+                    }
+                    msg.nsag_information = Some(buf.copy_to_bytes(len).to_vec());
+                }
                 config_update_iei::REJECTED_NSSAI => {
                     buf.advance(1);
                     if buf.remaining() < 1 {
@@ -333,16 +348,7 @@ impl ConfigurationUpdateCommand {
                     }
                     buf.advance(len); // Not stored — parsed but ignored in happy path
                 }
-                _ => {
-                    // Unknown IE: skip (try to consume length)
-                    buf.advance(1);
-                    if buf.remaining() > 0 {
-                        let len = buf.get_u8() as usize;
-                        if buf.remaining() >= len {
-                            buf.advance(len);
-                        }
-                    }
-                }
+                _ => nextgsim_nas::messages::mm::skip_unknown_ie(buf),
             }
         }
 
@@ -413,6 +419,8 @@ pub struct ConfigUpdateResult {
     pub new_t3512_secs: Option<u32>,
     /// New configured NSSAI bytes (if provided)
     pub new_configured_nssai: Option<Vec<u8>>,
+    /// NSAG information bytes (if provided) — TS 24.501 §9.11.3.87
+    pub new_nsag_information: Option<Vec<u8>>,
     /// Rejected NSSAI bytes (if provided) — TS 24.501 §9.11.3.46
     pub new_rejected_nssai: Option<Vec<u8>>,
     /// Network-assigned UE radio capability ID (if provided), as its
@@ -459,6 +467,7 @@ impl ConfigUpdateProcedure {
             new_allowed_nssai: cmd.allowed_nssai.clone(),
             new_t3512_secs: cmd.t3512_value_secs,
             new_configured_nssai: cmd.configured_nssai.clone(),
+            new_nsag_information: cmd.nsag_information.clone(),
             new_rejected_nssai: cmd.rejected_nssai.clone(),
             new_racs_id: cmd.ue_radio_capability_id.clone(),
             racs_deletion: cmd.ue_radio_capability_id_deletion,

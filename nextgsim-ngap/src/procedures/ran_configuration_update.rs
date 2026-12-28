@@ -208,7 +208,30 @@ pub fn parse_ran_configuration_update(
     })
 }
 
+fn parse_slices(list: &[SliceSupportItem]) -> Vec<SNssai> {
+    let one = |item: &SliceSupportItem| {
+        let snssai = &item.s_nssai;
+        SNssai {
+            sst: snssai.sst.0.first().copied().unwrap_or(0),
+            sd: snssai
+                .sd
+                .as_ref()
+                .and_then(|sd| sd.0.as_slice().try_into().ok()),
+        }
+    };
+    list.iter().map(one).collect()
+}
+
+fn parse_slice_groups(list: &TAINSAGSupportList) -> Vec<(u8, Vec<SNssai>)> {
+    let one = |group: &TAINSAGSupportItem| {
+        let slices = parse_slices(&group.nsag_slice_support_list.0);
+        (group.nsag_id.0, slices)
+    };
+    list.0.iter().map(one).collect()
+}
+
 fn parse_supported_ta_list(list: &SupportedTAList) -> Vec<SupportedTaItem> {
+    use BroadcastPLMNItemIE_Extensions_EntryExtensionValue as Extension;
     list.0
         .iter()
         .map(|ta| {
@@ -226,35 +249,24 @@ fn parse_supported_ta_list(list: &SupportedTAList) -> Vec<SupportedTaItem> {
                         .try_into()
                         .unwrap_or([0, 0, 0]);
 
-                    let slice_support_list: Vec<SNssai> = bp
-                        .tai_slice_support_list
-                        .0
-                        .iter()
-                        .map(|slice_item| {
-                            let sst = slice_item.s_nssai.sst.0.first().copied().unwrap_or(0);
-                            let sd = slice_item
-                                .s_nssai
-                                .sd
-                                .as_ref()
-                                .and_then(|sd| sd.0.as_slice().try_into().ok());
-                            SNssai { sst, sd }
-                        })
-                        .collect();
-
-                    BroadcastPlmnItem {
+                    let mut item = BroadcastPlmnItem {
                         plmn_identity,
-                        slice_support_list,
-                        nid: bp.ie_extensions.as_ref().and_then(|extensions| {
-                            extensions.0.iter().find_map(|e| {
-                                match &e.extension_value {
-                                BroadcastPLMNItemIE_Extensions_EntryExtensionValue::Id_NPN_Support(
-                                    NPN_Support::SNPN(nid),
-                                ) => Some(parse_nid(nid)),
-                                _ => None,
+                        slice_support_list: parse_slices(&bp.tai_slice_support_list.0),
+                        slice_groups: Vec::new(),
+                        nid: None,
+                    };
+                    for extension in bp.ie_extensions.iter().flat_map(|list| &list.0) {
+                        match &extension.extension_value {
+                            Extension::Id_NPN_Support(NPN_Support::SNPN(nid)) => {
+                                item.nid = Some(parse_nid(nid));
                             }
-                            })
-                        }),
+                            Extension::Id_TAINSAGSupportList(groups) => {
+                                item.slice_groups = parse_slice_groups(groups);
+                            }
+                            _ => {}
+                        }
                     }
+                    item
                 })
                 .collect();
 
@@ -451,6 +463,7 @@ mod tests {
                 broadcast_plmn_list: vec![BroadcastPlmnItem {
                     plmn_identity: [0x00, 0xF1, 0x10],
                     slice_support_list: vec![SNssai { sst: 1, sd: None }],
+                    slice_groups: Vec::new(),
                     nid: None,
                 }],
             }]),

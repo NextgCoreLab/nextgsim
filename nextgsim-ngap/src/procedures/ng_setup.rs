@@ -87,6 +87,8 @@ pub struct BroadcastPlmnItem {
     pub plmn_identity: [u8; 3],
     /// List of supported S-NSSAIs for this PLMN
     pub slice_support_list: Vec<SNssai>,
+    /// NSAG ID and slices of each slice group in the tracking area (§9.3.1.238)
+    pub slice_groups: Vec<(u8, Vec<SNssai>)>,
     /// Network Identifier (44 bits) when the PLMN ID and NID identify an SNPN
     pub nid: Option<u64>,
 }
@@ -412,6 +414,47 @@ pub(super) fn parse_global_gnb_id(id: &GlobalRANNodeID) -> Option<GnbId> {
     })
 }
 
+fn slice_items(slices: &[SNssai]) -> Vec<SliceSupportItem> {
+    let item = |snssai: &SNssai| SliceSupportItem {
+        s_nssai: S_NSSAI {
+            sst: SST(vec![snssai.sst]),
+            sd: snssai.sd.map(|sd| SD(sd.to_vec())),
+            ie_extensions: None,
+        },
+        ie_extensions: None,
+    };
+    slices.iter().map(item).collect()
+}
+
+/// The NPN Support and the TAI NSAG Support List of a Broadcast PLMN Item.
+fn broadcast_plmn_extensions(bp: &BroadcastPlmnItem) -> Option<BroadcastPLMNItemIE_Extensions> {
+    use BroadcastPLMNItemIE_Extensions_EntryExtensionValue as Value;
+    let entry = |id, criticality, extension_value| BroadcastPLMNItemIE_Extensions_Entry {
+        id: ProtocolExtensionID(id),
+        criticality: Criticality(criticality),
+        extension_value,
+    };
+    let npn = bp.nid.map(|nid| {
+        let value = Value::Id_NPN_Support(NPN_Support::SNPN(build_nid(nid)));
+        entry(ID_NPN_SUPPORT, Criticality::REJECT, value)
+    });
+    let groups = bp
+        .slice_groups
+        .iter()
+        .map(|(id, slices)| TAINSAGSupportItem {
+            nsag_id: NSAG_ID(*id),
+            nsag_slice_support_list: ExtendedSliceSupportList(slice_items(slices)),
+            ie_extensions: None,
+        });
+    let groups: Vec<TAINSAGSupportItem> = groups.collect();
+    let groups = (!groups.is_empty()).then(|| {
+        let value = Value::Id_TAINSAGSupportList(TAINSAGSupportList(groups));
+        entry(ID_TAINSAG_SUPPORT_LIST, Criticality::IGNORE, value)
+    });
+    let entries: Vec<_> = npn.into_iter().chain(groups).collect();
+    (!entries.is_empty()).then_some(BroadcastPLMNItemIE_Extensions(entries))
+}
+
 pub(super) fn build_supported_ta_list(ta_list: &[SupportedTaItem]) -> SupportedTAList {
     let items: Vec<SupportedTAItem> = ta_list
         .iter()
@@ -419,39 +462,10 @@ pub(super) fn build_supported_ta_list(ta_list: &[SupportedTaItem]) -> SupportedT
             let broadcast_plmn_list: Vec<BroadcastPLMNItem> = ta
                 .broadcast_plmn_list
                 .iter()
-                .map(|bp| {
-                    let slice_support_list: Vec<SliceSupportItem> = bp
-                        .slice_support_list
-                        .iter()
-                        .map(|snssai| {
-                            let sd = snssai.sd.map(|sd_bytes| SD(sd_bytes.to_vec()));
-                            SliceSupportItem {
-                                s_nssai: S_NSSAI {
-                                    sst: SST(vec![snssai.sst]),
-                                    sd,
-                                    ie_extensions: None,
-                                },
-                                ie_extensions: None,
-                            }
-                        })
-                        .collect();
-
-                    BroadcastPLMNItem {
-                        plmn_identity: PLMNIdentity(bp.plmn_identity.to_vec()),
-                        tai_slice_support_list: SliceSupportList(slice_support_list),
-                        ie_extensions: bp.nid.map(|nid| {
-                            BroadcastPLMNItemIE_Extensions(vec![
-                                BroadcastPLMNItemIE_Extensions_Entry {
-                                    id: ProtocolExtensionID(ID_NPN_SUPPORT),
-                                    criticality: Criticality(Criticality::REJECT),
-                                    extension_value:
-                                        BroadcastPLMNItemIE_Extensions_EntryExtensionValue::Id_NPN_Support(
-                                            NPN_Support::SNPN(build_nid(nid)),
-                                        ),
-                                },
-                            ])
-                        }),
-                    }
+                .map(|bp| BroadcastPLMNItem {
+                    plmn_identity: PLMNIdentity(bp.plmn_identity.to_vec()),
+                    tai_slice_support_list: SliceSupportList(slice_items(&bp.slice_support_list)),
+                    ie_extensions: broadcast_plmn_extensions(bp),
                 })
                 .collect();
 
@@ -1008,6 +1022,7 @@ mod tests {
                             sd: Some([0x00, 0x00, 0x01]),
                         },
                     ],
+                    slice_groups: Vec::new(),
                     nid: None,
                 }],
             }],

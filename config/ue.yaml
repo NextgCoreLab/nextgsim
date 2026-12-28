@@ -207,6 +207,9 @@ redcap: false
 # UPDATE COMMAND by hand.
 racs_store_assigned_id: true
 
+# Tell the network that the UE supports slice groups (NSAG, TS 23.501 5.15.14), and store them
+# slice_groups: true
+
 # Require a decoded broadcast SIB1 before a cell is selectable. With
 # as_security_enabled: true the UE always does, because its keys and MACs are
 # computed over the cell identity in SIB1.
