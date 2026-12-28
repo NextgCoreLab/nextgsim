@@ -8863,7 +8863,14 @@ impl MmOrchestrator {
                 let storable = instr.parts.iter().all(|part| {
                     if part.part_type == UePolicyPartType::Ursp {
                         match part.decode_ursp() {
-                            Ok(_) => true,
+                            Ok(rules) => {
+                                info!(
+                                    "UE policy: UPSC {} has {} URSP rule(s) that this UE can use",
+                                    instr.upsc,
+                                    rules.len()
+                                );
+                                true
+                            }
                             Err(e) => {
                                 warn!(
                                     "UE policy: URSP part of (PLMN {:?}, UPSC {}) is \
@@ -23303,6 +23310,28 @@ mod tests {
             rules[0].traffic_descriptor,
             vec![TrafficDescriptorComponent::MatchAll]
         );
+    }
+
+    /// The section of [`E1_VEC_F_COMMAND`] with another traffic descriptor type.
+    #[test]
+    fn a_section_with_an_unknown_component_is_stored_1050() {
+        let mut command = E1_VEC_F_COMMAND.to_vec();
+        assert_eq!(command[21], 0x01, "match-all");
+        command[21] = 0xFF;
+        let mut orch = new_orch();
+        let reaction = orch.handle_ue_policy_command(&command);
+        assert_eq!(reaction, UePolicyReaction::Reply(vec![0x80, 0x02]));
+        let section = orch.ue_policy_section(plmn_001_01(), 1).expect("stored");
+        assert_eq!(section.ursp_rules(), Some(vec![]), "its rule is skipped");
+
+        // The length of the traffic descriptor is wrong: rejected, and nothing is stored.
+        command[20] = 200;
+        let mut orch = new_orch();
+        let UePolicyReaction::Reply(reply) = orch.handle_ue_policy_command(&command) else {
+            panic!("no answer");
+        };
+        assert_eq!(reply[..2], [0x80, 0x03]);
+        assert_eq!(orch.ue_policy_section_count(), 0);
     }
 
     // ========================================================================
