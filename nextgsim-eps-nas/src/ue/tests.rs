@@ -1908,3 +1908,102 @@ fn a_service_request_reports_once_how_it_failed() {
     ue.on_released(now);
     assert_eq!(ue.take_service_request_failure(), None);
 }
+
+/// The UE of [`cfg`] that takes PDU session 5 to EPS (#1056).
+fn moving() -> EpsNasUe {
+    EpsNasUe::new(EpsNasConfig {
+        request_type: RequestType::Handover,
+        pdu_session_id: Some(5),
+        ..cfg()
+    })
+}
+
+/// The next ATTACH REQUEST of `ue`, plain: its PTI and request type. It names PDU session 5, and
+/// its capability has the ePCO bit.
+fn attach_request_1056(ue: &mut EpsNasUe, now: Instant) -> (u8, u8) {
+    let req = ue.initial_message(now).expect("attach due");
+    let plain = if req[0] == 0x07 { &req[..] } else { &req[6..] };
+    assert_eq!(plain[1], 0x41);
+    let capability = 4 + usize::from(plain[3]);
+    let esm = capability + 1 + usize::from(plain[capability]);
+    assert_eq!(
+        plain[capability..esm],
+        [6, 0xE0, 0xE0, 0, 0, 0, 0x80],
+        "EEA, EIA, no UEA and UIA, ePCO"
+    );
+    let len = usize::from(u16::from_be_bytes([plain[esm], plain[esm + 1]]));
+    let esm = &plain[esm + 2..][..len];
+    assert!(esm.ends_with(&[0x00, 0x1A, 0x01, 0x05]));
+    (esm[1], esm[3] & 0x0F)
+}
+
+/// #1056: the first attach asks for a handover. Once the network has given the bearer, the session
+/// is in EPS, and the next attach asks for a new connection.
+#[test]
+fn a_handover_is_asked_for_until_it_has_succeeded_1056() {
+    let now = Instant::now();
+    let mut ue = moving();
+    let (_, request_type) = attach_request_1056(&mut ue, now);
+    assert_eq!(request_type, 2);
+    // Without an answer it is asked for again.
+    assert!(ue.on_timer(now + T3410).release);
+    let now = now + T3410 + T3411;
+    ue.on_timer(now);
+    let (pti, request_type) = attach_request_1056(&mut ue, now);
+    assert_eq!(request_type, 2);
+
+    let mut mme = Mme::new(0x21);
+    ue.on_downlink(&mme.authentication_request(), now);
+    // The replayed security capabilities have no octet of the ePCO bit.
+    let out = ue.on_downlink(&mme.security_mode_command([0xE0, 0xE0], false), now);
+    assert_eq!(
+        mme.unprotect(&out.uplink[0])[1],
+        0x5E,
+        "SECURITY MODE COMPLETE"
+    );
+    ue.on_downlink(&mme.attach_accept(pti), now);
+    assert_eq!(ue.state(), EmmState::Registered);
+    assert!(ue.default_bearer().is_some());
+
+    ue.state = EmmState::Deregistered;
+    assert_eq!(attach_request_1056(&mut ue, now).1, 1);
+}
+
+/// #1056: ATTACH REJECT #19 with the PDN CONNECTIVITY REJECT in it (IEI 78). Only #54 "PDN
+/// connection does not exist" ends the handover (TS 24.301 §6.5.1.4.3).
+#[test]
+fn a_handover_ends_with_the_esm_cause_54_1056() {
+    let now = Instant::now();
+    let refusal = |esm_cause| {
+        Some(AttachRefusal {
+            emm_cause: 19,
+            esm_cause,
+        })
+    };
+    // (PTI offset, ESM cause) of the refusal, what the UE reads, the next request type.
+    for (offset, cause, read, next) in
+        [(0, 54, Some(54), 1), (0, 38, Some(38), 2), (1, 54, None, 2)]
+    {
+        let mut ue = moving();
+        let (pti, _) = attach_request_1056(&mut ue, now);
+        assert_eq!(ue.attach_refusal(), None);
+        let reject = [0x07, 0x44, 19, 0x78, 0, 4, 0x02, pti + offset, 0xD1, cause];
+        ue.on_downlink(&reject, now);
+        assert_eq!(ue.attach_refusal(), refusal(read));
+        assert_eq!(ue.state(), EmmState::AttemptingToAttach);
+        ue.on_timer(now + T3411);
+        assert_eq!(attach_request_1056(&mut ue, now + T3411).1, next);
+    }
+    // One without a container; an accepted attach ends the record.
+    let mut ue = moving();
+    attach_request_1056(&mut ue, now);
+    ue.on_downlink(&[0x07, 0x44, 19], now);
+    assert_eq!(ue.attach_refusal(), refusal(None));
+    ue.on_timer(now + T3411);
+    let (pti, _) = attach_request_1056(&mut ue, now + T3411);
+    let mut mme = Mme::new(0x21);
+    ue.on_downlink(&mme.authentication_request(), now);
+    ue.on_downlink(&mme.security_mode_command([0xE0, 0xE0], false), now);
+    ue.on_downlink(&mme.attach_accept(pti), now);
+    assert_eq!(ue.attach_refusal(), None);
+}

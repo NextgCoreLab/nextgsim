@@ -59,7 +59,8 @@ use nextgsim_common::Plmn;
 
 use crate::aka::{self, AkaOutcome, SqnState, UsimCredentials};
 use crate::ie::{
-    EpsMobileIdentity, Guti, MobileIdentity, NasKsi, PdnAddress, PdnType, Tai, UeNetworkCapability,
+    EpsMobileIdentity, Guti, MobileIdentity, NasKsi, PdnAddress, PdnType, RequestType, Tai,
+    UeNetworkCapability,
 };
 use crate::msg::{
     self, emm_cause, AttachRequest, DownlinkEmm, DownlinkEsm, EpsAttachType,
@@ -99,6 +100,8 @@ pub const MAX_TAU_ATTEMPTS: u8 = 5;
 
 /// ESM cause #81 "invalid PTI value" (§9.9.4.4).
 const ESM_INVALID_PTI: u8 = 81;
+/// ESM cause #54 "PDN connection does not exist".
+const ESM_PDN_CONNECTION_DOES_NOT_EXIST: u8 = 54;
 /// ESM cause #31 "request rejected, unspecified".
 const ESM_REQUEST_REJECTED_UNSPECIFIED: u8 = 31;
 /// ESM cause #36 "regular deactivation".
@@ -140,6 +143,21 @@ pub struct EpsNasConfig {
     pub apn: Option<String>,
     /// PDN type to request.
     pub pdn_type: PdnType,
+    /// The request type of the first attach. One with "handover" that has succeeded, or that the
+    /// network has refused with the ESM cause #54, is followed by an "initial request".
+    pub request_type: RequestType,
+    /// The PDU session ID to give the PDN connection, in the PCO. The UE then says that it supports
+    /// the ePCO, as §5.5.1.2.2 asks for.
+    pub pdu_session_id: Option<u8>,
+}
+
+/// The causes of the last ATTACH REJECT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachRefusal {
+    /// EMM cause.
+    pub emm_cause: u8,
+    /// ESM cause of the PDN CONNECTIVITY REJECT in it, for an "ESM failure" (#19).
+    pub esm_cause: Option<u8>,
 }
 
 /// The EMM state (§5.1.3.2), the substates this UE distinguishes.
@@ -434,6 +452,10 @@ pub struct EpsNasUe {
     cfg: EpsNasConfig,
     state: EmmState,
     capability: UeNetworkCapability,
+    /// The request type of the next attach.
+    request_type: RequestType,
+    /// The last attach was refused.
+    attach_refusal: Option<AttachRefusal>,
     /// The current EPS security context, after a NAS SMC.
     ctx: Option<EpsSecurityContext>,
     /// `K_ASME` of a completed AKA, waiting for the SMC that takes it into use.
@@ -553,7 +575,11 @@ struct StoredAuth {
 impl EpsNasUe {
     /// A powered-on UE with a USIM: EMM-DEREGISTERED, an attach due.
     pub fn new(cfg: EpsNasConfig) -> Self {
-        let capability = UeNetworkCapability::from_algorithms(&cfg.eea, &cfg.eia);
+        let capability = UeNetworkCapability {
+            epco: cfg.pdu_session_id.is_some(),
+            ..UeNetworkCapability::from_algorithms(&cfg.eea, &cfg.eia)
+        };
+        let request_type = cfg.request_type;
         let sqn = SqnState {
             highest: cfg.initial_sqn,
         };
@@ -561,6 +587,8 @@ impl EpsNasUe {
             cfg,
             state: EmmState::Deregistered,
             capability,
+            request_type,
+            attach_refusal: None,
             ctx: None,
             pending: None,
             sqn,
@@ -1048,8 +1076,10 @@ impl EpsNasUe {
         self.attach_pti = Some(pti);
         let esm = PdnConnectivityRequest {
             pti,
+            request_type: self.request_type,
             pdn_type: self.cfg.pdn_type,
             apn: self.cfg.apn.clone(),
+            pdu_session_id: self.cfg.pdu_session_id,
         }
         .encode();
         // §5.5.1.2.2: a valid GUTI is the identity when the UE has one, else the
@@ -1496,6 +1526,7 @@ impl EpsNasUe {
             }
             DownlinkEmm::AttachAccept(a) => self.on_attach_accept(a, now),
             DownlinkEmm::AttachReject(r) => {
+                self.note_attach_refusal(&r);
                 self.on_attach_reject(r.cause, r.t3402_s, r.t3346_s, now);
                 NasOutput::default()
             }
@@ -1699,7 +1730,7 @@ impl EpsNasUe {
             ));
         }
         // §5.4.3.3: the replayed capabilities must be the ones the UE sent.
-        let sent = self.capability.encode();
+        let sent = [self.capability.eea, self.capability.eia];
         if smc.replayed_capabilities.get(..2) != Some(&sent[..]) {
             log::warn!(
                 "EMM: replayed UE security capabilities {:02x?} differ from {sent:02x?}; #23",
@@ -1779,6 +1810,8 @@ impl EpsNasUe {
                         b.qci
                     );
                     let reply = msg::encode_activate_default_accept(b.ebi, b.pti);
+                    // A session that has moved is not in the other access any more.
+                    self.request_type = RequestType::Initial;
                     self.bearer = Some(DefaultBearer {
                         ebi: b.ebi,
                         apn: b.apn,
@@ -1803,6 +1836,7 @@ impl EpsNasUe {
             }
         };
         self.state = EmmState::Registered;
+        self.attach_refusal = None;
         self.attempts = 0;
         self.retry_at = None;
         self.attach_pti = None;
@@ -1825,6 +1859,38 @@ impl EpsNasUe {
         self.t3410 = None;
         self.retry_at = None;
         self.state = EmmState::NoService(cause);
+    }
+
+    /// The causes of an ATTACH REJECT. After the ESM cause #54 the next attach asks for a new PDN
+    /// connection (§6.5.1.4.3).
+    fn note_attach_refusal(&mut self, r: &msg::AttachReject) {
+        let esm_cause =
+            r.esm_message
+                .as_deref()
+                .and_then(|esm| match msg::decode_downlink_esm(esm) {
+                    Ok(DownlinkEsm::PdnConnectivityReject { pti, cause })
+                        if Some(pti) == self.attach_pti =>
+                    {
+                        log::warn!("ESM: PDN CONNECTIVITY REJECT #{cause} (PTI {pti})");
+                        Some(cause)
+                    }
+                    other => {
+                        log::warn!("ESM: ATTACH REJECT carries {other:?}; ignored");
+                        None
+                    }
+                });
+        if esm_cause == Some(ESM_PDN_CONNECTION_DOES_NOT_EXIST) {
+            self.request_type = RequestType::Initial;
+        }
+        self.attach_refusal = Some(AttachRefusal {
+            emm_cause: r.cause,
+            esm_cause,
+        });
+    }
+
+    /// Why the network refused the last attach; `None` once one is accepted.
+    pub fn attach_refusal(&self) -> Option<AttachRefusal> {
+        self.attach_refusal
     }
 
     fn on_attach_reject(

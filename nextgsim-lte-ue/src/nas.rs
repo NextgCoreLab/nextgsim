@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nextgsim_eps_nas::{
-    BearerCommand, BearerCommandRefusal, BearerResourceOutcome, DefaultBearer, EmmState,
-    EpsNasConfig, EpsNasUe, PagedWith, ServiceRequestFailure,
+    AttachRefusal, BearerCommand, BearerCommandRefusal, BearerResourceOutcome, DefaultBearer,
+    EmmState, EpsNasConfig, EpsNasUe, PagedWith, ServiceRequestFailure,
 };
 use nextgsim_lte_rrc::msg::{EstablishmentCauseValue, PagedUeIdentity};
 
@@ -164,6 +164,8 @@ pub struct EpsNasStatus {
     pub state: EmmState,
     /// The default EPS bearer, once activated.
     pub bearer: Option<DefaultBearer>,
+    /// Why the network refused the last attach.
+    pub attach_refusal: Option<AttachRefusal>,
     /// The tracking area updating attempt counter (TS 24.301 §5.5.3.1, #356):
     /// 0 after a TRACKING AREA UPDATE ACCEPT.
     pub tau_attempts: u8,
@@ -205,6 +207,7 @@ impl EpsNas {
         let status = Arc::new(Mutex::new(EpsNasStatus {
             state: ue.state(),
             bearer: None,
+            attach_refusal: None,
             tau_attempts: 0,
             m_tmsi: None,
             bearer_outcomes: Vec::new(),
@@ -226,6 +229,7 @@ impl EpsNas {
         if let Ok(mut s) = self.status.lock() {
             s.state = self.ue.state();
             s.bearer = self.ue.default_bearer().cloned();
+            s.attach_refusal = self.ue.attach_refusal();
             s.tau_attempts = self.ue.tau_attempts();
             s.m_tmsi = self.ue.guti().map(|g| g.m_tmsi);
             s.bearer_outcomes = self.ue.bearer_resource_outcomes().to_vec();
@@ -394,6 +398,7 @@ mod tests {
             status: Arc::new(Mutex::new(EpsNasStatus {
                 state: ue.state(),
                 bearer: None,
+                attach_refusal: None,
                 tau_attempts: 0,
                 m_tmsi: None,
                 bearer_outcomes: Vec::new(),
@@ -503,6 +508,7 @@ mod tests {
             status: Arc::new(Mutex::new(EpsNasStatus {
                 state: ue.state(),
                 bearer: None,
+                attach_refusal: None,
                 tau_attempts: 0,
                 m_tmsi: None,
                 bearer_outcomes: Vec::new(),

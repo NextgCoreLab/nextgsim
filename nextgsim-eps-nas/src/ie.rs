@@ -280,6 +280,8 @@ pub struct UeNetworkCapability {
     pub eea: u8,
     /// EIA0..EIA7, bit 8 = EIA0.
     pub eia: u8,
+    /// The ePCO bit: the extended protocol configuration options are supported.
+    pub epco: bool,
 }
 
 impl UeNetworkCapability {
@@ -293,6 +295,7 @@ impl UeNetworkCapability {
         Self {
             eea: mask(eea),
             eia: mask(eia),
+            epco: false,
         }
     }
 
@@ -306,11 +309,15 @@ impl UeNetworkCapability {
         alg < 8 && self.eia & (0x80 >> alg) != 0
     }
 
-    /// The value part: octets 3 and 4 only. The E-UTRAN-only UE has no UMTS
-    /// or GPRS algorithms to state, and §9.9.3.34 lets the IE end after
-    /// octet 4.
+    /// The value part: octets 3 and 4, and up to octet 8 if the ePCO bit (its bit 8) is set. The
+    /// E-UTRAN-only UE has no UMTS or GPRS algorithms to state (octets 5 and 6), and §9.9.3.34
+    /// lets the IE end after octet 4.
     pub fn encode(&self) -> Vec<u8> {
-        vec![self.eea, self.eia]
+        let mut out = vec![self.eea, self.eia];
+        if self.epco {
+            out.extend_from_slice(&[0, 0, 0, 0x80]);
+        }
+        out
     }
 }
 
@@ -468,6 +475,28 @@ pub fn decode_tai_list(v: &[u8]) -> Result<Vec<Tai>, NasDecodeError> {
         }
     }
     Ok(out)
+}
+
+/// The request type of a PDN connection (§9.9.4.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestType {
+    /// A new PDN connection.
+    #[default]
+    Initial,
+    /// One that exists in another access: a PDU session in 5GS moves to EPS (TS 23.502
+    /// §4.11.2.2).
+    Handover,
+}
+
+impl RequestType {
+    /// The 3-bit value.
+    pub fn value(self) -> u8 {
+        match self {
+            Self::Initial => 1,
+            Self::Handover => 2,
+        }
+    }
 }
 
 /// The PDN type (§9.9.4.10).

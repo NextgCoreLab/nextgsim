@@ -69,6 +69,7 @@ fn status_with(address: Option<Ipv4Addr>, state: EmmState) -> EpsNasStatus {
             qci: 9,
             dns_ipv4: Vec::new(),
         }),
+        attach_refusal: None,
         tau_attempts: 0,
         m_tmsi: None,
         bearer_outcomes: Vec::new(),
