@@ -8,7 +8,7 @@ use std::path::Path;
 use nextgsim_common::config::OpType;
 use nextgsim_common::Plmn;
 use nextgsim_eps_nas::aka::UsimCredentials;
-use nextgsim_eps_nas::ie::PdnType;
+use nextgsim_eps_nas::ie::{PdnType, RequestType};
 use nextgsim_eps_nas::EpsNasConfig;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -101,6 +101,13 @@ pub struct SubscriberConfig {
     /// PDN type to request.
     #[serde(default)]
     pub pdn_type: PdnType,
+    /// Request type of the first attach: `handover` takes a PDU session of 5GS to EPS.
+    #[serde(default)]
+    pub request_type: RequestType,
+    /// PDU session ID of the PDN connection, 1 to 15: that of the session to take over, or the one
+    /// that a new connection is to have in 5GS.
+    #[serde(default)]
+    pub pdu_session_id: Option<u8>,
 }
 
 fn default_eea() -> Vec<u8> {
@@ -129,6 +136,8 @@ impl LteUeConfig {
             eia: s.eia.clone(),
             apn: s.apn.clone(),
             pdn_type: s.pdn_type,
+            request_type: s.request_type,
+            pdu_session_id: s.pdu_session_id,
         })
     }
 }
@@ -206,6 +215,8 @@ pub fn load_with_env_and_validate(path: impl AsRef<Path>) -> Result<LteUeConfig,
 /// | `NEXTGSIM_UE_KEY` | `subscriber.key`, 32 hex digits |
 /// | `NEXTGSIM_UE_OPC` | `subscriber.op` with `op_type: Opc`, 32 hex digits |
 /// | `NEXTGSIM_UE_APN` | `subscriber.apn` |
+/// | `NEXTGSIM_UE_REQUEST_TYPE` | `subscriber.request_type`, `initial` or `handover` |
+/// | `NEXTGSIM_UE_PDU_SESSION_ID` | `subscriber.pdu_session_id` |
 /// | `NEXTGSIM_UE_TUN_NAME` | `tun.name` (creates the `tun` section if absent) |
 ///
 /// The subscriber variables need a `subscriber` section in the file to amend:
@@ -234,6 +245,8 @@ pub fn apply_env_overrides(
         "NEXTGSIM_UE_KEY",
         "NEXTGSIM_UE_OPC",
         "NEXTGSIM_UE_APN",
+        "NEXTGSIM_UE_REQUEST_TYPE",
+        "NEXTGSIM_UE_PDU_SESSION_ID",
     ];
     if let Some(var) = sub_vars.iter().find(|v| lookup(v).is_some()) {
         let s = c.subscriber.as_mut().ok_or_else(|| {
@@ -254,6 +267,18 @@ pub fn apply_env_overrides(
         }
         if let Some(v) = lookup("NEXTGSIM_UE_APN") {
             s.apn = Some(v.trim().to_string());
+        }
+        if let Some(v) = lookup("NEXTGSIM_UE_REQUEST_TYPE") {
+            s.request_type = match v.trim() {
+                "initial" => RequestType::Initial,
+                "handover" => RequestType::Handover,
+                other => return Err(bad("NEXTGSIM_UE_REQUEST_TYPE", format!("{other:?}"))),
+            };
+        }
+        if let Some(v) = lookup("NEXTGSIM_UE_PDU_SESSION_ID") {
+            let id = v.trim().parse();
+            s.pdu_session_id =
+                Some(id.map_err(|_| bad("NEXTGSIM_UE_PDU_SESSION_ID", format!("{v:?}")))?);
         }
     }
     if let Some(v) = lookup("NEXTGSIM_UE_TUN_NAME") {
@@ -283,6 +308,11 @@ pub fn validate(c: &LteUeConfig) -> Result<(), ConfigError> {
             if sv.len() != 16 || !sv.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(ConfigError::Invalid(format!("subscriber.imei_sv {sv:?}")));
             }
+        }
+        if let Some(id) = s.pdu_session_id.filter(|id| !(1..=15).contains(id)) {
+            return Err(ConfigError::Invalid(format!(
+                "subscriber.pdu_session_id {id}: 1 to 15"
+            )));
         }
         if s.eea.iter().chain(&s.eia).any(|a| *a > 3) {
             return Err(ConfigError::Invalid(
@@ -324,6 +354,40 @@ mod tests {
              op: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]\n  op_type: Op\n  sqn: 0\n  eea: [0]\n  eia: [1]\n  pdn_type: ipv4\n",
         )
         .unwrap()
+    }
+
+    /// #1056: the session that the UE takes to EPS, from the file or the environment.
+    #[test]
+    fn a_handover_is_configured_1056() {
+        let mut c = with_subscriber();
+        let nas = c.eps_nas().unwrap();
+        assert_eq!(nas.request_type, RequestType::Initial);
+        assert_eq!(nas.pdu_session_id, None);
+        let pairs = [
+            ("NEXTGSIM_UE_REQUEST_TYPE", "handover"),
+            ("NEXTGSIM_UE_PDU_SESSION_ID", "5"),
+        ];
+        apply_env_overrides(&mut c, env(&pairs)).unwrap();
+        validate(&c).unwrap();
+        let yaml = serde_yaml::to_string(&c).unwrap();
+        assert!(yaml.contains("request_type: handover") && yaml.contains("pdu_session_id: 5"));
+        let read: LteUeConfig = serde_yaml::from_str(&yaml).unwrap();
+        let nas = read.eps_nas().unwrap();
+        assert_eq!(nas.request_type, RequestType::Handover);
+        assert_eq!(nas.pdu_session_id, Some(5));
+
+        for (key, value) in [
+            ("NEXTGSIM_UE_REQUEST_TYPE", "Handover!"),
+            ("NEXTGSIM_UE_PDU_SESSION_ID", "five"),
+            ("NEXTGSIM_UE_PDU_SESSION_ID", "256"),
+        ] {
+            let e = apply_env_overrides(&mut c, env(&[(key, value)])).unwrap_err();
+            assert!(e.to_string().contains(key), "{e}");
+        }
+        for (id, is_valid) in [(0, false), (1, true), (15, true), (16, false)] {
+            c.subscriber.as_mut().unwrap().pdu_session_id = Some(id);
+            assert_eq!(validate(&c).is_ok(), is_valid, "{id}");
+        }
     }
 
     #[test]

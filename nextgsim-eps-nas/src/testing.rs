@@ -40,6 +40,8 @@ pub fn cfg() -> EpsNasConfig {
         eia: vec![0, 1, 2],
         apn: None,
         pdn_type: PdnType::Ipv4,
+        request_type: Default::default(),
+        pdu_session_id: None,
     }
 }
 

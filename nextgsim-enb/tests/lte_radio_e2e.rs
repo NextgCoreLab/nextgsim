@@ -413,6 +413,8 @@ async fn start() -> Harness {
             eia: vec![1, 2],
             apn: None,
             pdn_type: Default::default(),
+            request_type: Default::default(),
+            pdu_session_id: None,
         }),
         tun: None,
     };

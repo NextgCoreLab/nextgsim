@@ -314,6 +314,8 @@ fn subscriber() -> SubscriberConfig {
         eia: vec![1, 2, 3],
         apn: std::env::var("NEXTGSIM_TEST_APN").ok(),
         pdn_type: Default::default(),
+        request_type: Default::default(),
+        pdu_session_id: None,
     }
 }
 

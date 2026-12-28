@@ -24,6 +24,9 @@ subscriber:
   # Requested APN in the PDN CONNECTIVITY REQUEST; omitted, the network's default.
   # apn: internet
   pdn_type: ipv4
+  # A PDU session that the UE has in 5GS, taken to EPS with its address.
+  # request_type: handover
+  # pdu_session_id: 1
 
 # The TUN interface the default bearer's PDN address goes on (needs
 # CAP_NET_ADMIN). Remove the section to run without one.

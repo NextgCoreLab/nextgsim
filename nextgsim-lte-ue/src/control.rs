@@ -214,6 +214,7 @@ mod tests {
         Arc::new(Mutex::new(EpsNasStatus {
             state: EmmState::Registered,
             bearer: None,
+            attach_refusal: None,
             tau_attempts: 0,
             m_tmsi: None,
             bearer_outcomes: Vec::new(),

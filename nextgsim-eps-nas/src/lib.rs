@@ -27,6 +27,6 @@ pub mod tft;
 pub mod ue;
 
 pub use ue::{
-    BearerCommand, BearerCommandRefusal, BearerResourceOutcome, DedicatedBearer, DefaultBearer,
-    EmmState, EpsNasConfig, EpsNasUe, NasOutput, PagedWith, ServiceRequestFailure,
+    AttachRefusal, BearerCommand, BearerCommandRefusal, BearerResourceOutcome, DedicatedBearer,
+    DefaultBearer, EmmState, EpsNasConfig, EpsNasUe, NasOutput, PagedWith, ServiceRequestFailure,
 };

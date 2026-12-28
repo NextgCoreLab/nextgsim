@@ -9,7 +9,8 @@
 use crate::ie::{
     decode_apn, decode_pdn_address, decode_tai_list, encode_apn, gprs_timer3_seconds,
     gprs_timer_seconds, put_lv, put_lv_e, put_tlv, EpsBearerContextStatus, EpsMobileIdentity, Guti,
-    MobileIdentity, NasDecodeError, NasKsi, PdnAddress, PdnType, Reader, Tai, UeNetworkCapability,
+    MobileIdentity, NasDecodeError, NasKsi, PdnAddress, PdnType, Reader, RequestType, Tai,
+    UeNetworkCapability,
 };
 
 /// EPS mobility management protocol discriminator (TS 24.007 §11.2.3.1.1).
@@ -358,10 +359,14 @@ pub fn encode_emm_status(cause: u8) -> Vec<u8> {
 pub struct PdnConnectivityRequest {
     /// Procedure transaction identity (1..254, §9.4).
     pub pti: u8,
+    /// Request type.
+    pub request_type: RequestType,
     /// Requested PDN type.
     pub pdn_type: PdnType,
     /// Access point name (IEI 28); absent for the default APN.
     pub apn: Option<String>,
+    /// The PDU session ID that the UE gives the PDN connection.
+    pub pdu_session_id: Option<u8>,
 }
 
 /// Protocol configuration options container identifiers the UE requests
@@ -372,6 +377,8 @@ pub mod pco {
     pub const DNS_SERVER_IPV4: u16 = 0x000D;
     /// IP address allocation via NAS signalling.
     pub const IP_ADDRESS_ALLOCATION_VIA_NAS: u16 = 0x000A;
+    /// PDU session ID (MS to network), one octet.
+    pub const PDU_SESSION_ID: u16 = 0x001A;
 }
 
 /// The PCO a UE sends with its PDN CONNECTIVITY REQUEST (IEI 27, §9.9.4.11 ->
@@ -379,17 +386,21 @@ pub mod pco {
 /// as MS-to-network containers with no contents, "DNS Server IPv4 Address
 /// Request" and "IP address allocation via NAS signalling" -- what a UE needs
 /// to be told its resolver and to take the PDN address from NAS rather than
-/// DHCP.
-pub fn ue_pco() -> Vec<u8> {
+/// DHCP. The PDU session ID follows if the UE gives one.
+pub fn ue_pco(pdu_session_id: Option<u8>) -> Vec<u8> {
     let mut v = vec![0x80];
     for id in [pco::DNS_SERVER_IPV4, pco::IP_ADDRESS_ALLOCATION_VIA_NAS] {
         v.extend_from_slice(&id.to_be_bytes());
         v.push(0);
     }
+    if let Some(id) = pdu_session_id {
+        v.extend_from_slice(&pco::PDU_SESSION_ID.to_be_bytes());
+        v.extend_from_slice(&[1, id]);
+    }
     v
 }
 
-/// The IPv4 DNS servers in a network-to-MS PCO value.
+/// The IPv4 DNS servers in a network-to-MS PCO or ePCO value.
 pub fn pco_dns_ipv4(v: &[u8]) -> Vec<std::net::Ipv4Addr> {
     let mut out = Vec::new();
     let mut r = Reader::new(v.get(1..).unwrap_or_default());
@@ -408,18 +419,17 @@ pub fn pco_dns_ipv4(v: &[u8]) -> Vec<std::net::Ipv4Addr> {
 }
 
 impl PdnConnectivityRequest {
-    /// Encode the plain message. Request type is "initial request" (1,
-    /// §9.9.4.14), the request type of a PDN connection set up by attach; the
-    /// PCO is [`ue_pco`].
+    /// Encode the plain message. The options are in the PCO, [`ue_pco`], also if the UE supports
+    /// the ePCO: in WB-S1 mode with an IP PDN type §8.3.20.4 has them there.
     pub fn encode(&self) -> Vec<u8> {
         // EPS bearer identity 0 ("no EPS bearer identity assigned", §9.3.2).
         let mut out = vec![PD_ESM, self.pti, esm_type::PDN_CONNECTIVITY_REQUEST];
         // PDN type in bits 8-5, request type in bits 4-1: one octet together.
-        out.push((self.pdn_type.value() << 4) | 0x01);
+        out.push((self.pdn_type.value() << 4) | self.request_type.value());
         if let Some(apn) = &self.apn {
             put_tlv(&mut out, 0x28, &encode_apn(apn));
         }
-        put_tlv(&mut out, 0x27, &ue_pco());
+        put_tlv(&mut out, 0x27, &ue_pco(self.pdu_session_id));
         out
     }
 }
@@ -613,6 +623,8 @@ pub struct AttachReject {
     pub t3402_s: Option<u64>,
     /// T3346 (IEI 5F, GPRS timer 2), seconds.
     pub t3346_s: Option<u64>,
+    /// The ESM message container (IEI 78): the PDN CONNECTIVITY REJECT of an "ESM failure".
+    pub esm_message: Option<Vec<u8>>,
 }
 
 /// SECURITY MODE COMMAND (§8.2.20).
@@ -743,11 +755,13 @@ pub fn decode_downlink_emm(msg: &[u8]) -> Result<DownlinkEmm, NasDecodeError> {
                 cause,
                 t3402_s: None,
                 t3346_s: None,
+                esm_message: None,
             };
             for (iei, v) in r.optional_ies(&[])? {
                 match iei {
                     0x16 => rej.t3402_s = timer2(v),
                     0x5F => rej.t3346_s = timer2(v),
+                    0x78 => rej.esm_message = Some(v.to_vec()),
                     _ => {}
                 }
             }
@@ -879,7 +893,7 @@ pub struct ActivateDefaultBearerRequest {
     pub apn_ambr: Option<Vec<u8>>,
     /// ESM cause (IEI 58), e.g. #50 "PDN type IPv4 only allowed".
     pub esm_cause: Option<u8>,
-    /// IPv4 DNS servers from the PCO (IEI 27).
+    /// IPv4 DNS servers from the PCO (IEI 27) or the ePCO (IEI 7B).
     pub dns_ipv4: Vec<std::net::Ipv4Addr>,
 }
 
@@ -954,7 +968,7 @@ pub fn decode_downlink_esm(msg: &[u8]) -> Result<DownlinkEsm, NasDecodeError> {
                 match iei {
                     0x5E => req.apn_ambr = Some(v.to_vec()),
                     0x58 => req.esm_cause = v.first().copied(),
-                    0x27 => req.dns_ipv4 = pco_dns_ipv4(v),
+                    0x27 | 0x7B => req.dns_ipv4 = pco_dns_ipv4(v),
                     _ => {}
                 }
             }
@@ -1024,8 +1038,10 @@ mod tests {
         // LV UE network capability | LV-E ESM container.
         let esm = PdnConnectivityRequest {
             pti: 1,
+            request_type: RequestType::Initial,
             pdn_type: PdnType::Ipv4,
             apn: None,
+            pdu_session_id: None,
         }
         .encode();
         // 02 01 D0 | PDN type IPv4 / request type initial | 27 07 80 000D 00 000A 00
@@ -1050,6 +1066,55 @@ mod tests {
                 0x0A, 0x00
             ]
         );
+    }
+
+    /// #1056: a PDU session that moves to EPS: request type "handover" (2) in bits 3-1 of octet 4,
+    /// and container 001AH with the session's ID. The capability has the ePCO bit in octet 8.
+    #[test]
+    fn a_handover_names_the_pdu_session_1056() {
+        let esm = PdnConnectivityRequest {
+            pti: 9,
+            request_type: RequestType::Handover,
+            pdn_type: PdnType::Ipv4v6,
+            apn: None,
+            pdu_session_id: Some(5),
+        };
+        let pco = [
+            0x80, 0x00, 0x0D, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x1A, 0x01, 0x05,
+        ];
+        let head = [0x02, 0x09, 0xD0, 0x32, 0x27, 0x0B];
+        assert_eq!(esm.encode(), [&head[..], &pco[..]].concat());
+
+        let mut capability = UeNetworkCapability::from_algorithms(&[0, 1], &[1]);
+        assert_eq!(capability.encode(), [0xC0, 0x40]);
+        capability.epco = true;
+        assert_eq!(capability.encode(), [0xC0, 0x40, 0, 0, 0, 0x80]);
+    }
+
+    /// #1056: the ePCO (IEI 7B) has a length of two octets, and may be longer than any PCO.
+    #[test]
+    fn dns_servers_are_read_from_the_epco_1056() {
+        let mut epco = vec![0x80, 0x00, 0x0D, 0x04, 9, 9, 9, 9, 0xFF, 0x00, 0xFF];
+        epco.resize(epco.len() + 0xFF, 0);
+        epco.extend_from_slice(&[0x00, 0x0D, 0x04, 1, 1, 1, 1]);
+        let mut m = vec![
+            0x52, 1, 0xC1, 0x01, 0x09, 0x02, 0x01, b'x', 0x05, 0x01, 10, 45, 0, 2,
+        ];
+        m.push(0x7B);
+        m.extend_from_slice(&u16::try_from(epco.len()).unwrap().to_be_bytes());
+        m.extend_from_slice(&epco);
+        m.extend_from_slice(&[0x58, 50]);
+        let Ok(DownlinkEsm::ActivateDefaultBearerRequest(b)) = decode_downlink_esm(&m) else {
+            panic!("not decoded");
+        };
+        assert_eq!(
+            b.dns_ipv4,
+            [[9, 9, 9, 9].into(), [1, 1, 1, 1].into()] as [std::net::Ipv4Addr; 2]
+        );
+        assert_eq!(b.esm_cause, Some(50), "what follows it is read");
+        // One that ends too early.
+        m.truncate(m.len() - 3);
+        assert!(decode_downlink_esm(&m).is_err());
     }
 
     /// nextgcore #3738: the last visited TAI (IEI 52) has the PLMN in the order of NAS.
@@ -1194,7 +1259,8 @@ mod tests {
             DownlinkEmm::AttachReject(AttachReject {
                 cause: 17,
                 t3402_s: Some(60),
-                t3346_s: None
+                t3346_s: None,
+                esm_message: None,
             })
         );
     }

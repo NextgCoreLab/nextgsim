@@ -388,7 +388,7 @@ Example: `config/lte-ue.yaml`.
 | `enb_search_list` | list of string | Yes | - | eNB RLS endpoints, `"ip"` or `"ip:port"` |
 | `sti` | u64 | No | random | RLS sender identity |
 | `position` | `[i32; 3]` | No | origin | Simulated position (signal level) |
-| `subscriber` | object | No | none | USIM and attach parameters: `imsi`, `key`, `op`, `op_type`, `sqn`, `imei_sv`, `eea`, `eia`, `apn`, `pdn_type` (`ipv4`, `ipv6`, `ipv4v6`). Without it the UE camps and never attaches |
+| `subscriber` | object | No | none | USIM and attach parameters: `imsi`, `key`, `op`, `op_type`, `sqn`, `imei_sv`, `eea`, `eia`, `apn`, `pdn_type` (`ipv4`, `ipv6`, `ipv4v6`), `request_type` (`initial`, or `handover` for a PDU session that the UE takes from 5GS to EPS), `pdu_session_id` (1 to 15, sent in the protocol configuration options; the UE then says that it supports the ePCO). After a handover, or the ESM cause #54, the next attach is an `initial` one. Without it the UE camps and never attaches |
 | `tun` | object | No | none | `name` (default `lteuetun<EBI>`) and `configure_routing` (default `true`: the PDN connection's default route in a table of its own and a rule `from <PDN address>`, as the NR UE programs for a PDU session; removed on detach and stop). Absent, no TUN is created |
 
 ### Environment overrides (LTE containers)
