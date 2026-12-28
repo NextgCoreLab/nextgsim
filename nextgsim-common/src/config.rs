@@ -548,6 +548,12 @@ pub struct GnbConfig {
     /// the `PagingDrx::V128` the gNB already advertises in NG Setup.
     #[serde(default = "default_paging_cycle_frames")]
     pub paging_default_cycle_frames: u16,
+    /// Whether a UE may use extended DRX in RRC_IDLE in this cell (`eDRX-AllowedIdle` of
+    /// SIB1, TS 38.304 §7.4, nextgcore #3632). The gNB then pages such a UE as the NR Paging
+    /// eDRX Information of the AMF says. With `false` it ignores that, and the UE listens as
+    /// usual.
+    #[serde(default = "default_true")]
+    pub edrx_allowed_idle: bool,
     /// PDU sessions whose DRB uses RLC **Acknowledged Mode** instead of the
     /// default Unacknowledged Mode (TS 38.322 §4.2.1): AM adds STATUS
     /// reporting, selective retransmission and the ARQ timers, at the cost of
@@ -1220,6 +1226,7 @@ impl Default for GnbConfig {
             gtpu_restart_counter_path: None,
             uac_barring: None,
             paging_default_cycle_frames: default_paging_cycle_frames(),
+            edrx_allowed_idle: true,
             rlc_am_psis: Vec::new(),
             si_broadcast_period_ms: default_si_broadcast_period_ms(),
             accept_raw_nas_on_dcch: false,
@@ -3156,6 +3163,54 @@ impl Default for SessionConfig {
     }
 }
 
+/// The power saving that the UE asks the network for in each registration (nextgcore #3632).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PowerSavingConfig {
+    /// MICO mode (TS 24.501 §5.3.6): in 5GMM-IDLE mode the UE does not listen for a page
+    pub mico: bool,
+    /// The active time (T3324) in seconds: with MICO mode the UE listens for so long after it
+    /// entered 5GMM-IDLE mode. Rounded up to a value of the GPRS timer 3
+    pub active_time_secs: Option<u32>,
+    /// The periodic registration timer (T3512) in seconds, together with an active time only.
+    /// Rounded up to a value of the GPRS timer 3
+    pub periodic_timer_secs: Option<u32>,
+    /// The strictly periodic registration timer, with MICO mode
+    pub strictly_periodic: bool,
+    /// The extended DRX cycle in milliseconds (TS 24.501 §5.3.16): 2560 doubled up to twelve
+    /// times
+    pub edrx_cycle_ms: Option<u32>,
+}
+
+/// The longest time in a GPRS timer 3 (TS 24.008 §10.5.7.4a), 31 times 320 hours.
+const GPRS_TIMER_3_MAX_SECS: u32 = 31 * 320 * 3600;
+
+impl PowerSavingConfig {
+    /// Why the UE cannot ask for it, if so.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.mico && (self.active_time_secs.is_some() || self.strictly_periodic) {
+            return Err("active_time_secs and strictly_periodic need mico: true".into());
+        }
+        if self.periodic_timer_secs.is_some() && self.active_time_secs.is_none() {
+            return Err("periodic_timer_secs needs active_time_secs".into());
+        }
+        for (name, secs) in [
+            ("active_time_secs", self.active_time_secs),
+            ("periodic_timer_secs", self.periodic_timer_secs),
+        ] {
+            if secs.is_some_and(|secs| !(1..=GPRS_TIMER_3_MAX_SECS).contains(&secs)) {
+                return Err(format!("{name} is not from 1 to {GPRS_TIMER_3_MAX_SECS}"));
+            }
+        }
+        match self.edrx_cycle_ms {
+            Some(ms) if !(0..=12).any(|n| 2_560 << n == ms) => Err(format!(
+                "edrx_cycle_ms is {ms}, not 2560 doubled up to twelve times"
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// UE (User Equipment) configuration.
 ///
 /// Contains all configuration parameters for a 5G UE.
@@ -3258,6 +3313,9 @@ pub struct UeConfig {
     /// shows up as paging being dropped rather than as a configuration error.
     #[serde(default = "default_paging_cycle_frames")]
     pub paging_default_cycle_frames: u16,
+    /// MICO mode and extended DRX. By default the UE asks for neither.
+    #[serde(default)]
+    pub power_saving: PowerSavingConfig,
     /// `arfcnEUTRA` this UE puts in an LPP E-CID measurement report (issue #46,
     /// TS 37.355 `MeasuredResultsElement`), an `ARFCN-ValueEUTRA` in 0..65535.
     ///
@@ -3941,6 +3999,7 @@ impl Default for UeConfig {
             high_priority_access: false,
             access_identities: Vec::new(),
             paging_default_cycle_frames: default_paging_cycle_frames(),
+            power_saving: PowerSavingConfig::default(),
             lpp_arfcn_eutra: 0,
             rlc_am_psis: Vec::new(),
             state_file: None,
@@ -5850,5 +5909,38 @@ agents:
             }
         }
         assert!(gnbs > 10 && ues > 10, "{gnbs} gNB and {ues} UE files read");
+    }
+
+    #[test]
+    fn what_a_ue_asks_for_to_save_power_3632() {
+        let read = |yaml: &str| {
+            let config: PowerSavingConfig =
+                serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
+            config.validate().map(|()| config)
+        };
+        assert_eq!(read("{}"), Ok(PowerSavingConfig::default()));
+        for right in [
+            "{mico: true}",
+            "{mico: true, strictly_periodic: true}",
+            "{mico: true, active_time_secs: 1, periodic_timer_secs: 35712000}",
+            "{edrx_cycle_ms: 2560}",
+            "{edrx_cycle_ms: 10485760}",
+        ] {
+            assert!(read(right).is_ok(), "{right}");
+        }
+        for wrong in [
+            "{active_time_secs: 10}",
+            "{strictly_periodic: true}",
+            "{mico: true, periodic_timer_secs: 60}",
+            "{mico: true, active_time_secs: 0}",
+            "{mico: true, active_time_secs: 35712001}",
+            "{mico: true, active_time_secs: 10, periodic_timer_secs: 0}",
+            "{edrx_cycle_ms: 0}",
+            "{edrx_cycle_ms: 5000}",
+            "{edrx_cycle_ms: 20971520}",
+            "{edrx_cycle: 2560}",
+        ] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
     }
 }

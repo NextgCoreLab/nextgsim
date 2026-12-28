@@ -17,7 +17,7 @@
 //! | `N`         | number of total paging frames in `T`        |
 //! | `Ns`        | number of paging occasions for a PF         |
 //! | `PF_offset` | offset used for PF determination           |
-//! | `UE_ID`     | `5G-S-TMSI mod 1024` (non-eDRX)            |
+//! | `UE_ID`     | `5G-S-TMSI mod 1024`, with eDRX `mod 4096`  |
 //!
 //! This module is the *pure* half: no clock, no transmission, no state. The
 //! frame counter it is evaluated against lives in
@@ -33,6 +33,8 @@
 //! consumer that gains slot timing will need it) but it does not gate a
 //! transmission. Said here rather than left for a reader to discover, because a
 //! computed-and-unused value is the shape this tree keeps finding defects behind.
+
+use super::extended_drx::ExtendedDrx;
 
 /// The DRX cycle values `PCCH-Config.defaultPagingCycle` can take
 /// (TS 38.331: `rf32`, `rf64`, `rf128`, `rf256`), in radio frames.
@@ -121,6 +123,18 @@ impl PagingCycleConfig {
             ns,
             pf_offset,
         })
+    }
+
+    /// An extended DRX cycle of at most 1024 frames as `T` (§7.1), which is more than
+    /// `PCCH-Config` can signal, spread as in [`Self::with_default_spreading`].
+    pub(crate) fn extended(cycle: ExtendedDrx) -> Self {
+        let t = cycle.cycle_frames().min(u64::from(SFN_CYCLE)) as u16;
+        Self {
+            t,
+            n: t,
+            ns: 1,
+            pf_offset: 0,
+        }
     }
 
     /// The configuration this simulator uses when SIB1 signals no `PCCH-Config`:

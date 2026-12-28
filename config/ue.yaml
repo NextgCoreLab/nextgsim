@@ -210,6 +210,15 @@ racs_store_assigned_id: true
 # Tell the network that the UE supports slice groups (NSAG, TS 23.501 5.15.14), and store them
 # slice_groups: true
 
+# Ask the network for MICO mode (TS 24.501 5.3.6) and extended DRX (5.3.16). In MICO mode an
+# idle UE does not listen for pages once the active time is over. The network decides what the
+# UE gets.
+# power_saving:
+#   mico: true
+#   active_time_secs: 10
+#   periodic_timer_secs: 600
+#   edrx_cycle_ms: 10240
+
 # Require a decoded broadcast SIB1 before a cell is selectable. With
 # as_security_enabled: true the UE always does, because its keys and MACs are
 # computed over the cell identity in SIB1.

@@ -67,6 +67,10 @@ pub enum ConfigValidationError {
     #[error("Invalid simulated motion: {0}")]
     InvalidSimMotion(String),
 
+    /// What the UE cannot ask the network for
+    #[error("power_saving: {0}")]
+    InvalidPowerSaving(String),
+
     /// The truth log has no path
     #[error("sim_truth_log must be a file path, not empty")]
     EmptySimTruthLog,
@@ -186,6 +190,11 @@ pub fn validate_ue_config(config: &UeConfig) -> Result<(), ConfigValidationError
     config
         .validate_sim_motion()
         .map_err(Refused::InvalidSimMotion)?;
+
+    config
+        .power_saving
+        .validate()
+        .map_err(Refused::InvalidPowerSaving)?;
 
     // nextgsim#469: a truth log needs a path.
     let truth_log = config.sim_truth_log.as_deref();
@@ -329,6 +338,19 @@ mod tests {
                 Err(ConfigValidationError::InvalidAccessIdentity(refused)) if refused == identity
             ));
         }
+    }
+
+    #[test]
+    fn what_the_ue_cannot_ask_for_3632() {
+        let mut config = valid_config();
+        config.power_saving.edrx_cycle_ms = Some(10_240);
+        assert!(validate_ue_config(&config).is_ok());
+        config.power_saving.edrx_cycle_ms = Some(10_000);
+        let error = validate_ue_config(&config).expect_err("no such cycle");
+        assert!(matches!(
+            error,
+            ConfigValidationError::InvalidPowerSaving(_)
+        ));
     }
 
     #[test]

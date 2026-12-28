@@ -43,7 +43,7 @@
 |-----|---------|
 | 5GMM message coverage | DL/UL NAS Transport (`src/messages/mm/nas_transport.rs`, encode/decode for DlNasTransport + UlNasTransport), Notification (`notification.rs`), and UE policy / UPDP (`ue_policy.rs`, TS 24.501 Annex D + TS 24.526 URSP) are now implemented | Complete |
 | 5GSM coverage | PDU Session Release (Request/Command/Complete/Reject) now implemented in `src/messages/sm/pdu_session_release.rs` |
-| Missing IEs | UE security capabilities, LADN info, MICO indication encoding |
+| Missing IEs | UE security capabilities, LADN info |
 | No 6G NAS IEs | No AI/ML capability, ISAC, semantic comm, sub-THz parameters |
 | NTN extensions unwired | NTN NAS IEs (satellite timing advance, NTN access barring) now exist as bespoke sim-only prototypes; the gap is wire conformance and wiring, not absence |
 
@@ -110,6 +110,7 @@ Core NGAP procedures (NG Setup, NAS transport, PDU session, handover, paging) ar
 | Measurement Report | Done: the UE sends and the gNB parses a real UPER `MeasurementReport` (#107) |
 | Residual hand-rolled RRC PDUs | Done (#146): `RRCReestablishment`, `RRCResume`, the handover command and the measurement report are UPER. Two fallbacks remain in the gNB: a bespoke RRCSetup frame if the ASN.1 encode fails, and a bespoke UL-CCCH parse if the UPER decode fails |
 | Paging occasion (PF/PO) | Done (#99): the paging occasion is derived from a shared frame clock per TS 38.304 §7.1 (`paging_default_cycle_frames` on both ends) |
+| Extended DRX and MICO mode | Done for RRC_IDLE (nextgcore#3632): the UE asks for them (`power_saving`), and both ends follow the Paging Time Window of TS 38.304 §7.4 |
 | RRC Reestablishment | Now implemented: `procedures/rrc_reestablishment.rs` |
 | RRC Resume | Now implemented: `procedures/rrc_resume.rs` + UE-side `nextgsim-ue/src/rrc/resume.rs` (TS 38.331 5.3.13, T319) |
 | Conditional Handover | Now implemented: `procedures/conditional_handover.rs` |

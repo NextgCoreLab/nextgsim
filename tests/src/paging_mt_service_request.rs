@@ -34,10 +34,12 @@ use nextgsim_gnb::tasks::{
 use nextgsim_gnb::{NgapTask, RrcTask as GnbRrcTask};
 use nextgsim_ngap::procedures::initial_ue_message::{FiveGSTmsi, Tai};
 use nextgsim_ngap::procedures::paging::{
-    encode_paging as encode_ngap_paging, PagingParams, UePagingIdentityValue,
+    encode_paging as encode_ngap_paging, NrPagingExtendedDrx, PagingParams, UePagingIdentityValue,
 };
 use nextgsim_rls::RrcChannel;
+use nextgsim_rrc::procedures::extended_drx::ExtendedDrx;
 use nextgsim_rrc::procedures::paging::{decode_paging, PagedUeIdentity};
+use nextgsim_ue::tasks::PagingMonitoring;
 use nextgsim_ue::{NasMessage, RrcTask as UeRrcTask, TaskMessage as UeTaskMessage, UeTaskBase};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -93,6 +95,11 @@ fn gnb_config() -> GnbConfig {
 
 /// An AMF Paging PDU for `tai`, encoded by the NGAP procedure builder.
 fn amf_paging_pdu(tai: Tai) -> Vec<u8> {
+    amf_paging_pdu_with(tai, None)
+}
+
+/// [`amf_paging_pdu`] for a UE that uses extended DRX.
+fn amf_paging_pdu_with(tai: Tai, nr_extended_drx: Option<NrPagingExtendedDrx>) -> Vec<u8> {
     encode_ngap_paging(&PagingParams {
         ue_paging_identity: UePagingIdentityValue::FiveGSTmsi(FiveGSTmsi {
             amf_set_id: PAGED_AMF_SET_ID,
@@ -104,6 +111,7 @@ fn amf_paging_pdu(tai: Tai) -> Vec<u8> {
         paging_priority: None,
         paging_origin: None,
         assistance_data: None,
+        nr_extended_drx,
     })
     .expect("encode NGAP Paging")
 }
@@ -166,6 +174,7 @@ fn try_take_rrc_paging(
             ue_paging_tmsi,
             tai_list_for_paging,
             drx_cycle_frames,
+            ..
         }) = msg
         {
             return Some((ue_paging_tmsi, tai_list_for_paging, drx_cycle_frames));
@@ -274,7 +283,7 @@ async fn an_amf_paging_reaches_the_idle_ue_as_a_nas_paging_indication() {
     // broadcast deferred 310 ms; the opposite straddle (test 10 ms, gNB 0) made
     // the gNB transmit at once and failed criterion 4 below.
     let schedule = gnb_rrc
-        .handle_paging(ue_paging_tmsi, tai_list, Some(PAGING_DRX_FRAMES))
+        .handle_paging(ue_paging_tmsi, tai_list, Some(PAGING_DRX_FRAMES), None)
         .await
         .expect("a well-formed 5G-S-TMSI is scheduled, not dropped");
 
@@ -350,7 +359,7 @@ async fn a_ue_with_a_different_5g_s_tmsi_is_not_paged_by_the_same_broadcast() {
     let mut gnb_rrc = GnbRrcTask::new(gnb_base);
     // The schedule the gNB used, not a second clock read (issue #299).
     let schedule = gnb_rrc
-        .handle_paging(ue_paging_tmsi, tai_list, Some(PAGING_DRX_FRAMES))
+        .handle_paging(ue_paging_tmsi, tai_list, Some(PAGING_DRX_FRAMES), None)
         .await
         .expect("a well-formed 5G-S-TMSI is scheduled, not dropped");
     let (_, pcch_pdu) =
@@ -524,7 +533,7 @@ async fn the_gnb_broadcast_is_acted_on_only_by_a_ue_camped_on_that_cell() {
         GnbTaskBase::new(gnb_config(), 32);
     let mut gnb_rrc = GnbRrcTask::new(gnb_base);
     let schedule = gnb_rrc
-        .handle_paging(ue_paging_tmsi, tai_list, Some(PAGING_DRX_FRAMES))
+        .handle_paging(ue_paging_tmsi, tai_list, Some(PAGING_DRX_FRAMES), None)
         .await
         .expect("a well-formed 5G-S-TMSI is scheduled, not dropped");
     let (_, pcch_pdu) =
@@ -567,4 +576,78 @@ async fn the_gnb_broadcast_is_acted_on_only_by_a_ue_camped_on_that_cell() {
         Some(vec![PAGED_S_TMSI]),
         "the camped cell's page must reach NAS"
     );
+}
+
+/// Extended DRX (nextgcore #3632, TS 38.304 §7.4) from the octets of the PAGING to the NAS of
+/// the UE: the gNB sends the page in the frame in which this UE listens, and not in another
+/// paging frame of the usual cycle.
+#[tokio::test]
+async fn a_page_in_extended_drx_meets_the_ue_that_uses_it_3632() {
+    let (mut ngap, mut gnb_rrc_rx) = ngap_task_with_ready_amf().await;
+    // The shortest cycle, 2.56 s, so that the test does not wait longer.
+    let drx = NrPagingExtendedDrx {
+        cycle: 0,
+        paging_time_window: None,
+    };
+    ngap.handle_ngap_pdu(
+        AMF_CLIENT_ID,
+        NGAP_STREAM,
+        OctetString::from_slice(&amf_paging_pdu_with(served_tai(), Some(drx))),
+    )
+    .await;
+    let message = loop {
+        match gnb_rrc_rx.try_recv().expect("an RRC Paging") {
+            GnbTaskMessage::Message(message @ GnbRrcMessage::Paging { .. }) => break message,
+            _ => continue,
+        }
+    };
+    let GnbRrcMessage::Paging {
+        ue_paging_tmsi,
+        tai_list_for_paging,
+        drx_cycle_frames,
+        extended_drx,
+    } = message
+    else {
+        unreachable!()
+    };
+
+    let (gnb_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut gnb_rls_rx, _sctp_rx) =
+        GnbTaskBase::new(gnb_config(), 32);
+    let mut gnb_rrc = GnbRrcTask::new(gnb_base);
+    let schedule = gnb_rrc
+        .handle_paging(
+            ue_paging_tmsi,
+            tai_list_for_paging,
+            drx_cycle_frames,
+            extended_drx,
+        )
+        .await
+        .expect("scheduled");
+    assert_eq!(schedule.t, 256);
+    let (_, pcch_pdu) = await_broadcast(&mut gnb_rls_rx, schedule.delay + Duration::from_secs(1))
+        .await
+        .expect("PCCH broadcast");
+
+    let (ue_base, _ue_app_rx, mut ue_nas_rx, _ue_rrc_rx, _ue_rls_rx) =
+        UeTaskBase::new(ue_config_matching_gnb_paging(), 32);
+    let mut ue_rrc = UeRrcTask::new(ue_base);
+    camp(&mut ue_rrc, CELL_ID).await;
+    ue_rrc.set_paging_identity(Some(PAGED_S_TMSI));
+    // The octets of the REGISTRATION ACCEPT.
+    let given = ExtendedDrx::from_nas(&[0x00]).expect("a cycle");
+    let frame = schedule.paging_frame_number;
+    for (monitoring, at, hears) in [
+        (PagingMonitoring::Extended(given), frame, true),
+        (PagingMonitoring::Extended(given), frame + 128, false),
+        (PagingMonitoring::Normal, frame + 128, true),
+        (PagingMonitoring::Off, frame, false),
+    ] {
+        ue_rrc.set_paging_monitoring(monitoring);
+        ue_rrc.pin_frame(at);
+        ue_rrc
+            .handle_downlink_rrc(CELL_ID, RrcChannel::Pcch, pcch_pdu.clone())
+            .await;
+        let heard = try_take_ue_paging(&mut ue_nas_rx).is_some();
+        assert_eq!(heard, hears, "{monitoring:?} at {at}");
+    }
 }

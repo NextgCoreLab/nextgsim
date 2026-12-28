@@ -11,6 +11,7 @@
 //! # NAS Timer Definitions (3GPP TS 24.501)
 //!
 //! ## Mobility Management Timers
+//! - T3324: Active time of MICO mode
 //! - T3346: Backoff timer for congestion control
 //! - T3502: PLMN selection retry timer
 //! - T3510: Registration procedure timer
@@ -43,6 +44,8 @@ use std::time::{Duration, Instant};
 
 /// Timer code for T3247 (after a reject without integrity protection)
 pub const TIMER_T3247: u16 = 3247;
+/// Timer code for T3324 (active time of MICO mode)
+pub const TIMER_T3324: u16 = 3324;
 /// Timer code for T3346 (Backoff timer for congestion control)
 pub const TIMER_T3346: u16 = 3346;
 /// Timer code for T3502 (PLMN selection retry)
@@ -160,6 +163,25 @@ impl GprsTimer3Unit {
         }
     }
 
+    /// The least count of this unit that is not shorter than `secs`.
+    fn count_for(self, secs: u32) -> GprsTimer3 {
+        GprsTimer3::new(self, secs.div_ceil(self.to_seconds(1)).min(31) as u8)
+    }
+
+    /// The reverse of [`Self::from_bits`]
+    fn to_bits(self) -> u8 {
+        match self {
+            GprsTimer3Unit::MultiplesOf10Min => 0,
+            GprsTimer3Unit::MultiplesOf1Hour => 1,
+            GprsTimer3Unit::MultiplesOf10Hour => 2,
+            GprsTimer3Unit::MultiplesOf2Sec => 3,
+            GprsTimer3Unit::MultiplesOf30Sec => 4,
+            GprsTimer3Unit::MultiplesOf1Min => 5,
+            GprsTimer3Unit::MultiplesOf320Hour => 6,
+            GprsTimer3Unit::Deactivated => 7,
+        }
+    }
+
     /// Create from the 3-bit unit field in GPRS Timer 3 IE
     ///
     /// Unit mapping per 3GPP TS 24.008 Section 10.5.7.4a (GPRS Timer 3):
@@ -215,6 +237,28 @@ impl GprsTimer3 {
     /// Convert to seconds
     pub fn to_seconds(&self) -> u32 {
         self.unit.to_seconds(self.timer_value)
+    }
+
+    /// The shortest one that is not shorter than `secs`, or the longest there is.
+    pub fn at_least(secs: u32) -> Self {
+        use GprsTimer3Unit as Unit;
+        [
+            Unit::MultiplesOf2Sec,
+            Unit::MultiplesOf30Sec,
+            Unit::MultiplesOf1Min,
+            Unit::MultiplesOf10Min,
+            Unit::MultiplesOf1Hour,
+            Unit::MultiplesOf10Hour,
+        ]
+        .into_iter()
+        .find(|unit| secs <= unit.to_seconds(31))
+        .unwrap_or(Unit::MultiplesOf320Hour)
+        .count_for(secs)
+    }
+
+    /// The octet of the IE (unit in bits 8 to 6, value in bits 5 to 1)
+    pub fn to_byte(self) -> u8 {
+        self.unit.to_bits() << 5 | self.timer_value
     }
 
     /// Create from raw IE byte (unit in bits 7-5, value in bits 4-0)
@@ -496,6 +540,8 @@ pub struct NasTimerManager {
     /// T3247: started by a reject without integrity protection (TS 24.501
     /// §5.3.20.2)
     pub t3247: UeTimer,
+    /// T3324: Active time of MICO mode
+    pub t3324: UeTimer,
     /// T3346: Backoff timer for congestion control
     pub t3346: UeTimer,
     /// T3502: PLMN selection retry timer
@@ -536,6 +582,8 @@ impl NasTimerManager {
         Self {
             // MM timers
             t3247: UeTimer::new(TIMER_T3247, true, DEFAULT_T3247_INTERVAL),
+            // The AMF gives its value.
+            t3324: UeTimer::new(TIMER_T3324, true, 0),
             t3346: UeTimer::new(TIMER_T3346, true, DEFAULT_T3346_INTERVAL),
             t3502: UeTimer::new(TIMER_T3502, true, DEFAULT_T3502_INTERVAL),
             t3510: UeTimer::new(TIMER_T3510, true, DEFAULT_T3510_INTERVAL),
@@ -561,6 +609,7 @@ impl NasTimerManager {
     pub fn get_timer_mut(&mut self, code: u16) -> Option<&mut UeTimer> {
         match code {
             TIMER_T3247 => Some(&mut self.t3247),
+            TIMER_T3324 => Some(&mut self.t3324),
             TIMER_T3346 => Some(&mut self.t3346),
             TIMER_T3502 => Some(&mut self.t3502),
             TIMER_T3510 => Some(&mut self.t3510),
@@ -586,6 +635,7 @@ impl NasTimerManager {
     pub fn get_timer(&self, code: u16) -> Option<&UeTimer> {
         match code {
             TIMER_T3247 => Some(&self.t3247),
+            TIMER_T3324 => Some(&self.t3324),
             TIMER_T3346 => Some(&self.t3346),
             TIMER_T3502 => Some(&self.t3502),
             TIMER_T3510 => Some(&self.t3510),
@@ -729,6 +779,7 @@ impl NasTimerManager {
         // Check all MM timers
         let mm_timers = [
             &mut self.t3247,
+            &mut self.t3324,
             &mut self.t3346,
             &mut self.t3502,
             &mut self.t3510,
@@ -775,6 +826,7 @@ impl NasTimerManager {
     /// * `clear_expiry_counts` - Whether to reset all expiry counts
     pub fn stop_all(&mut self, clear_expiry_counts: bool) {
         self.t3247.stop(clear_expiry_counts);
+        self.t3324.stop(clear_expiry_counts);
         self.t3346.stop(clear_expiry_counts);
         self.t3502.stop(clear_expiry_counts);
         self.t3510.stop(clear_expiry_counts);
@@ -798,8 +850,9 @@ impl NasTimerManager {
     pub fn running_timers(&self) -> Vec<u16> {
         let mut running = Vec::new();
 
-        let all_timers: [&UeTimer; 16] = [
+        let all_timers: [&UeTimer; 17] = [
             &self.t3247,
+            &self.t3324,
             &self.t3346,
             &self.t3502,
             &self.t3510,
@@ -830,8 +883,9 @@ impl NasTimerManager {
     ///
     /// Returns a vector of (code, `is_running`, `remaining_secs`) tuples.
     pub fn status(&self) -> Vec<(u16, bool, u32)> {
-        let all_timers: [&UeTimer; 16] = [
+        let all_timers: [&UeTimer; 17] = [
             &self.t3247,
+            &self.t3324,
             &self.t3346,
             &self.t3502,
             &self.t3510,
@@ -973,6 +1027,28 @@ mod tests {
         timer.start_with_timer3(gprs_timer, true);
         assert!(timer.is_running());
         assert_eq!(timer.interval(), 300);
+    }
+
+    #[test]
+    fn a_gprs_timer3_is_not_shorter_than_asked_3632() {
+        for (secs, byte, is) in [
+            (1, 0b011_00001, 2),
+            (62, 0b011_11111, 62),
+            (63, 0b100_00011, 90),
+            (931, 0b101_10000, 960),
+            (1861, 0b000_00100, 2400),
+            (18_601, 0b001_00110, 21_600),
+            (111_601, 0b010_00100, 144_000),
+            (1_116_001, 0b110_00001, 1_152_000),
+            (35_712_000, 0b110_11111, 35_712_000),
+            (u32::MAX, 0b110_11111, 35_712_000),
+        ] {
+            let timer = GprsTimer3::at_least(secs);
+            assert_eq!((timer.to_byte(), timer.to_seconds()), (byte, is), "{secs}");
+        }
+        for byte in 0..=u8::MAX {
+            assert_eq!(GprsTimer3::from_byte(byte).to_byte(), byte);
+        }
     }
 
     #[test]
@@ -1142,7 +1218,7 @@ mod tests {
         manager.start(TIMER_T3510, true);
 
         let status = manager.status();
-        assert_eq!(status.len(), 16); // All 16 timers
+        assert_eq!(status.len(), 17); // All 17 timers
 
         // Find T3510 in status
         let t3510_status = status.iter().find(|(code, _, _)| *code == TIMER_T3510);

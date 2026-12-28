@@ -32,12 +32,11 @@ use nextgsim_rrc::procedures::information_transfer::{
 };
 use nextgsim_rrc::procedures::measurement_report::MeasurementReportData;
 // The sidelink resource-request answer (issue #141).
+use nextgsim_rrc::procedures::extended_drx::{ExtendedDrx, PagingFrames};
 use nextgsim_rrc::procedures::paging::{
     encode_paging, PagedUeIdentity, PagingRecordParams, FIVE_G_S_TMSI_LEN,
 };
-use nextgsim_rrc::procedures::paging_occasion::{
-    self, paging_occasion, ue_id_from_s_tmsi, PagingCycleConfig,
-};
+use nextgsim_rrc::procedures::paging_occasion::{self, ue_id_from_s_tmsi, PagingCycleConfig};
 use nextgsim_rrc::procedures::rrc_reconfiguration::{
     encode_rrc_reconfiguration, read_dedicated_nas_message_list, RrcReconfigurationError,
     RrcReconfigurationParams,
@@ -93,6 +92,8 @@ pub struct PagingSchedule {
     pub t: u16,
     /// The SFN the PCCH Paging will be transmitted in.
     pub paging_frame: u16,
+    /// The same with the Hyper-SFN in it: the frame since the start of the GPS time.
+    pub paging_frame_number: u64,
     /// How long from now until that frame.
     pub delay: std::time::Duration,
 }
@@ -3980,6 +3981,7 @@ impl RrcTask {
         ue_paging_tmsi: Vec<u8>,
         tai_list_for_paging: Vec<u8>,
         drx_cycle_frames: Option<u16>,
+        extended_drx: Option<ExtendedDrx>,
     ) -> Option<PagingSchedule> {
         let s_tmsi: [u8; FIVE_G_S_TMSI_LEN] = match ue_paging_tmsi.as_slice().try_into() {
             Ok(tmsi) => tmsi,
@@ -4001,7 +4003,23 @@ impl RrcTask {
             }
         };
 
-        let schedule = self.schedule_paging(&s_tmsi, drx_cycle_frames, frame_clock::current_sfn());
+        // A cell that does not allow it in its SIB1 has no UE that uses it (TS 38.304 §7.4).
+        let extended_drx = extended_drx.filter(|_| self.task_base.config.edrx_allowed_idle);
+        let now = frame_clock::current_frame();
+        let Some(schedule) = self.schedule_paging(&s_tmsi, drx_cycle_frames, extended_drx, now)
+        else {
+            warn!(
+                "Paging dropped: the Paging Time Window has no paging frame ({})",
+                extended_drx.map_or_else(String::new, |drx| drx.to_string())
+            );
+            return None;
+        };
+        if let Some(drx) = extended_drx {
+            info!(
+                "PCCH Paging in extended DRX: {drx}, waiting {} ms",
+                schedule.delay.as_millis()
+            );
+        }
 
         info!(
             "PCCH Paging for 5G-S-TMSI {:02x?} ({} served TAI(s) matched): UE_ID {}, \
@@ -4052,8 +4070,9 @@ impl RrcTask {
     ///
     /// Separated from the transmission so the decision is testable without a
     /// clock-dependent send: everything here is a pure function of the 5G-S-TMSI,
-    /// the DRX cycle and the current SFN.
-    /// `current_sfn` is a parameter rather than read here so the whole mapping --
+    /// the DRX cycles and the current frame. In extended DRX it waits for the Paging
+    /// Time Window (TS 38.304 §7.4); `None` when that has no paging frame.
+    /// `current_frame` is a parameter rather than read here so the whole mapping --
     /// identity and DRX cycle to paging frame and delay -- is deterministically
     /// testable. Reading the clock inside would make every assertion about it
     /// depend on when the test ran.
@@ -4061,27 +4080,24 @@ impl RrcTask {
         &self,
         s_tmsi: &[u8; FIVE_G_S_TMSI_LEN],
         drx_cycle_frames: Option<u16>,
-        current_sfn: u16,
-    ) -> PagingSchedule {
+        extended_drx: Option<ExtendedDrx>,
+        current_frame: u64,
+    ) -> Option<PagingSchedule> {
         let config = self.paging_cycle(drx_cycle_frames);
-        let ue_id = ue_id_from_s_tmsi(s_tmsi);
-        let occasion = paging_occasion(ue_id, &config);
-        let paging_frame = occasion.next_paging_frame_at_or_after(current_sfn);
+        let paging = PagingFrames::new(*s_tmsi, &config, extended_drx);
+        let frame = paging.next_at_or_after(current_frame)?;
         // Frames ahead, not a clock difference: the delay has to follow from the
-        // SFN the caller passed, or the returned schedule would describe a
+        // frame the caller passed, or the returned schedule would describe a
         // different instant from the frame it names.
-        let frames_ahead = u64::from(
-            (u32::from(paging_frame) + u32::from(paging_occasion::SFN_CYCLE)
-                - u32::from(current_sfn))
-                % u32::from(paging_occasion::SFN_CYCLE),
-        );
+        let frames_ahead = frame - current_frame;
 
-        PagingSchedule {
-            ue_id,
-            t: config.t(),
-            paging_frame,
+        Some(PagingSchedule {
+            ue_id: ue_id_from_s_tmsi(s_tmsi),
+            t: paging.occasion().t(),
+            paging_frame: (frame % u64::from(paging_occasion::SFN_CYCLE)) as u16,
+            paging_frame_number: frame,
             delay: std::time::Duration::from_millis(frames_ahead * frame_clock::RADIO_FRAME_MS),
-        }
+        })
     }
 
     /// The paging cycle in force: the one the AMF asked for, or the cell's default.
@@ -5521,8 +5537,8 @@ impl Task for RrcTask {
                                     error!("NGAP not told the DRB status of UE[{ue_id}]: {e}");
                                 }
                             }
-                            RrcMessage::Paging { ue_paging_tmsi, tai_list_for_paging, drx_cycle_frames } => {
-                                self.handle_paging(ue_paging_tmsi, tai_list_for_paging, drx_cycle_frames)
+                            RrcMessage::Paging { ue_paging_tmsi, tai_list_for_paging, drx_cycle_frames, extended_drx } => {
+                                self.handle_paging(ue_paging_tmsi, tai_list_for_paging, drx_cycle_frames, extended_drx)
                                     .await;
                             }
                             // `RrcMessage::NtnTimingAdvanceConfig` was RETIRED by
@@ -6722,14 +6738,18 @@ mod tests {
         let pf = occasion.pf_residue();
 
         // From the UE's own frame: transmit now.
-        let at_occasion = task.schedule_paging(&PAGED_S_TMSI, Some(32), pf);
+        let at_occasion = task
+            .schedule_paging(&PAGED_S_TMSI, Some(32), None, u64::from(pf))
+            .expect("a paging frame");
         assert_eq!(at_occasion.paging_frame, pf);
         assert!(at_occasion.delay.is_zero(), "already at the occasion");
 
         // From one frame past it: the next occasion is a full cycle away, and the
         // delay must be that many frames of 10 ms -- not zero.
         let one_past = (pf + 1) % 1024;
-        let deferred = task.schedule_paging(&PAGED_S_TMSI, Some(32), one_past);
+        let deferred = task
+            .schedule_paging(&PAGED_S_TMSI, Some(32), None, u64::from(one_past))
+            .expect("a paging frame");
         assert_ne!(
             deferred.paging_frame, one_past,
             "the paging frame must be the UE's, not the frame the paging arrived in"
@@ -6754,8 +6774,67 @@ mod tests {
         let task = RrcTask::new(task_base);
 
         // 100 frames is not a `defaultPagingCycle` value.
-        let schedule = task.schedule_paging(&PAGED_S_TMSI, Some(100), 0);
+        let schedule = task
+            .schedule_paging(&PAGED_S_TMSI, Some(100), None, 0)
+            .expect("a paging frame");
         assert_eq!(schedule.t, DEFAULT_PAGING_CYCLE_FRAMES);
+    }
+
+    /// The page waits for the Paging Time Window (TS 38.304 §7.4). The hashed ID of the 5G-TMSI
+    /// 0x12341234 is 1203: with a cycle of 4 hyperframes the window begins at frame 512 of the
+    /// fourth. The paging frame is 0x34 of each 128.
+    #[test]
+    fn a_page_waits_for_the_paging_time_window_3632() {
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let task = RrcTask::new(task_base);
+        let s_tmsi = [0x00, 0x41, 0x12, 0x34, 0x12, 0x34];
+        let drx = Some(ExtendedDrx::new(4, Some(1)));
+        let schedule = |now| task.schedule_paging(&s_tmsi, None, drx, now);
+        let first = 3 * 1024 + 512 + 0x34;
+        for (now, frame) in [
+            (0, first),
+            (first, first),
+            (first + 128, first + 128),
+            (first + 200, first + 4096),
+        ] {
+            let schedule = schedule(now).expect("a paging frame");
+            assert_eq!(schedule.paging_frame_number, frame);
+            assert_eq!(schedule.paging_frame, (frame % 1024) as u16);
+            assert_eq!(schedule.delay, Duration::from_millis((frame - now) * 10));
+            assert_eq!(schedule.t, 128);
+        }
+        // Without extended DRX it does not wait.
+        let usual = task.schedule_paging(&s_tmsi, None, None, 0);
+        assert_eq!(usual.expect("a paging frame").paging_frame, 0x34);
+
+        // The window of 1.28 s has no paging frame of a cycle of 2.56 s: nothing is sent.
+        let short = Some(ExtendedDrx::new(4, Some(0)));
+        let none = (0..100).any(|n| {
+            task.schedule_paging(&[0, 0x41, 0, 0, 0, n], Some(256), short, 0)
+                .is_none()
+        });
+        assert!(none);
+    }
+
+    /// A UE does not use extended DRX in a cell whose SIB1 does not allow it.
+    #[test]
+    fn a_cell_that_does_not_allow_extended_drx_3632() {
+        for (edrx_allowed_idle, t) in [(true, 256), (false, 32)] {
+            let config = GnbConfig {
+                edrx_allowed_idle,
+                ..test_config()
+            };
+            let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+                GnbTaskBase::new(config, 16);
+            let mut task = RrcTask::new(task_base);
+            let drx = Some(ExtendedDrx::new(0, None));
+            let schedule = run_async(async {
+                task.handle_paging(PAGED_S_TMSI.to_vec(), served_tai_list(), Some(32), drx)
+                    .await
+            });
+            assert_eq!(schedule.expect("scheduled").t, t);
+        }
     }
 
     #[test]
@@ -6774,7 +6853,7 @@ mod tests {
             // clock read: across a frame boundary the two differ by a whole cycle
             // (issue #299).
             let schedule = task
-                .handle_paging(PAGED_S_TMSI.to_vec(), served_tai_list(), Some(32))
+                .handle_paging(PAGED_S_TMSI.to_vec(), served_tai_list(), Some(32), None)
                 .await
                 .expect("a well-formed 5G-S-TMSI is scheduled, not dropped");
             await_broadcast(&mut rls_rx, schedule.delay + Duration::from_millis(200)).await
@@ -6807,7 +6886,7 @@ mod tests {
 
         run_async(async {
             assert_eq!(
-                task.handle_paging(vec![0xDE, 0xAD, 0xBE], served_tai_list(), None)
+                task.handle_paging(vec![0xDE, 0xAD, 0xBE], served_tai_list(), None, None)
                     .await,
                 None,
                 "a dropped paging has no schedule"

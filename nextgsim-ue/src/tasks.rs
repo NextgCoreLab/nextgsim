@@ -754,6 +754,18 @@ impl NasMessage {
 // RRC Task Messages
 // ============================================================================
 
+/// When a UE in RRC_IDLE listens for a page (nextgcore #3632).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PagingMonitoring {
+    /// In each DRX cycle
+    #[default]
+    Normal,
+    /// As extended DRX says, if the cell allows it (TS 38.304 §7.4)
+    Extended(nextgsim_rrc::procedures::extended_drx::ExtendedDrx),
+    /// Not at all: the UE sleeps in MICO mode (TS 24.501 §5.3.6)
+    Off,
+}
+
 /// How the UE names its AMF in RRC (TS 24.501 §5.3.1.1 e)).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RegisteredIdentity {
@@ -883,6 +895,11 @@ pub enum RrcMessage {
     PagingIdentity {
         /// 48-bit 5G-S-TMSI in TS 23.003 §2.10.1 order, or `None` to clear
         s_tmsi: Option<[u8; FIVE_G_S_TMSI_LEN]>,
+    },
+    /// When the UE listens for a page in RRC_IDLE (from NAS)
+    PagingMonitoring {
+        /// Holds until the next one
+        monitoring: PagingMonitoring,
     },
     /// The identity for the routing of the next initial NAS message to the right AMF
     /// (from NAS, TS 24.501 §5.3.1.1); `None` when the UE has none to give.

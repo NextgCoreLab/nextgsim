@@ -593,6 +593,10 @@ impl UeApp {
             // Only sessions the UE has: a released one's held uplink waits for
             // its TUN interface to go, and is discarded then (#601).
             let ready = orch.uplink_ready_psis() & orch.active_pdu_sessions();
+            // The expiry of T3324 and the end of a connection change when the UE
+            // listens for a page, with no message to send (nextgcore #3632).
+            orch.set_has_emergency_session(sm_orch.has_emergency_session());
+            sync_as_identities(&mut orch, &task_base).await;
             up_ready_tx.send_if_modified(|current| {
                 let changed = *current != ready;
                 *current = ready;
@@ -1715,6 +1719,12 @@ async fn sync_as_identities(
         let _ = task_base
             .rrc_tx
             .send(RrcMessage::PagingIdentity { s_tmsi })
+            .await;
+    }
+    if let Some(monitoring) = orch.take_paging_monitoring_update() {
+        let _ = task_base
+            .rrc_tx
+            .send(RrcMessage::PagingMonitoring { monitoring })
             .await;
     }
     if let Some(identities) = orch.take_access_identities_update() {

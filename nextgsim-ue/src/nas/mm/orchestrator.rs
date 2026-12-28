@@ -58,9 +58,9 @@ use nextgsim_nas::security::{
 };
 
 use crate::timer::{
-    GprsTimer2, GprsTimer3, NasTimerManager, TimerExpiryEvent, TIMER_T3247, TIMER_T3346,
-    TIMER_T3502, TIMER_T3510, TIMER_T3511, TIMER_T3512, TIMER_T3516, TIMER_T3517, TIMER_T3519,
-    TIMER_T3520, TIMER_T3521, TIMER_T3525,
+    GprsTimer2, GprsTimer3, NasTimerManager, TimerExpiryEvent, TIMER_T3247, TIMER_T3324,
+    TIMER_T3346, TIMER_T3502, TIMER_T3510, TIMER_T3511, TIMER_T3512, TIMER_T3516, TIMER_T3517,
+    TIMER_T3519, TIMER_T3520, TIMER_T3521, TIMER_T3525,
 };
 
 use self::home_network::HomeNetwork;
@@ -1013,6 +1013,8 @@ pub struct MmOrchestrator {
     configured_nssai: Vec<StoredConfiguredNssai>,
     /// The slice groups (NSAG) of the network that gave them last
     slice_groups: slice_groups::SliceGroups,
+    /// MICO mode and extended DRX (nextgcore #3632)
+    power_saving: power_saving::PowerSaving,
     /// What the home network sent through the AMF (#867)
     home_network: HomeNetwork,
     tai_list: Option<Vec<u8>>,
@@ -1258,6 +1260,7 @@ impl MmOrchestrator {
             registered_for_emergency: false,
             configured_nssai: Vec::new(),
             slice_groups: slice_groups::SliceGroups::default(),
+            power_saving: power_saving::PowerSaving::default(),
             home_network: HomeNetwork::default(),
             tai_list: None,
             allowed_nssai: None,
@@ -1326,6 +1329,7 @@ impl MmOrchestrator {
         let mut orch = Self::new(identity);
         orch.racs_store_assigned_id = config.racs_store_assigned_id;
         orch.slice_groups.supported = config.slice_groups;
+        orch.power_saving.asks = config.power_saving.clone();
         orch.configure_uav(config);
         let Some(ref path) = config.state_file else {
             return orch;
@@ -2668,6 +2672,7 @@ impl MmOrchestrator {
         }
         // TS 24.501 §5.3.7: 5GMM-DEREGISTERED stops T3512, however the UE got there.
         if !self.has_registration() {
+            self.timers.stop(TIMER_T3324, true);
             self.timers.stop(TIMER_T3512, true);
             self.periodic_update_due = false;
         }
@@ -2985,6 +2990,10 @@ impl MmOrchestrator {
                 }
             }
             TIMER_T3512 => self.on_t3512_expiry(),
+            TIMER_T3324 => {
+                self.on_t3324_expiry();
+                Vec::new()
+            }
             TIMER_T3247 => self.handle_t3247_expiry(),
             TIMER_T3346 => self.on_t3346_over("T3346 expired"),
             TIMER_T3516 => {
@@ -3138,6 +3147,9 @@ impl MmOrchestrator {
     fn enter_cm_state(&mut self, new: CmState) {
         let was_idle = self.state.is_idle();
         self.state.switch_cm_state(new);
+        if was_idle != self.state.is_idle() {
+            self.apply_t3324();
+        }
         if self.strictly_periodic_t3512 || was_idle == self.state.is_idle() {
             return;
         }
@@ -3476,6 +3488,7 @@ impl MmOrchestrator {
         }
         // Non-cleartext (§4.4.6), so `req` only.
         req.five_gmm_capability = Some(self.five_gmm_capability());
+        self.power_saving.ask(&mut req);
 
         let mut plain = Vec::new();
         req.encode(&mut plain);
@@ -3791,6 +3804,8 @@ impl MmOrchestrator {
             .is_some_and(|mico| mico.strictly_periodic);
         self.periodic_update_due = false;
         self.apply_t3512();
+        self.power_saving.take_over(&acc);
+        self.apply_t3324();
         // T3502 value for attempt-counter exhaustion handling
         if let Some(t3502_byte) = acc.t3502_value {
             self.t3502_value = Some(GprsTimer3::from_byte(t3502_byte));
@@ -9278,6 +9293,7 @@ fn access_category_of_registration(reg_type: RegistrationType) -> AccessCategory
 
 mod handover;
 mod home_network;
+mod power_saving;
 mod slice_groups;
 mod snpn;
 

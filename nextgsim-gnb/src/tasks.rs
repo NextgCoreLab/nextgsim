@@ -959,6 +959,9 @@ pub enum RrcMessage {
         /// occasion could not be derived from what the network actually asked for
         /// (issue #99).
         drx_cycle_frames: Option<u16>,
+        /// The NR Paging eDRX Information of the PAGING (TS 38.413 §9.3.1.227): the UE
+        /// listens only as TS 38.304 §7.4 says (nextgcore #3632).
+        extended_drx: Option<nextgsim_rrc::procedures::extended_drx::ExtendedDrx>,
     },
     // `NtnTimingAdvanceConfig` was REMOVED by issue #56.
     //

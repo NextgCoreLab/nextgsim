@@ -789,6 +789,13 @@ impl SmOrchestrator {
             .collect()
     }
 
+    /// Whether an emergency PDU session is established.
+    pub fn has_emergency_session(&self) -> bool {
+        self.active_sessions()
+            .iter()
+            .any(|s| s.params.emergency && s.state != PsState::ActivePending)
+    }
+
     /// Whether any session has a procedure in flight (establishment,
     /// modification or release pending). Used by MINT to route a downlink NAS
     /// PDU to the subscription whose SM procedure is awaiting a response on the
@@ -5423,6 +5430,32 @@ mod tests {
             assert_eq!(codes, Vec::from_iter(code), "#{cause}");
             assert_eq!(orch.start_modification(psi).is_empty(), code.is_some());
         }
+    }
+
+    #[test]
+    fn whether_an_emergency_session_is_there_3632() {
+        let mut orch = new_orch();
+        let emergency = SmSessionParams {
+            emergency: true,
+            ..test_params()
+        };
+        orch.start_establishment(test_params());
+        orch.start_establishment(emergency);
+        let psi = |orch: &SmOrchestrator, emergency| {
+            let sessions = orch.active_sessions();
+            let of = sessions.iter().find(|s| s.params.emergency == emergency);
+            of.expect("a session").psi
+        };
+        let (normal, emergency) = (psi(&orch, false), psi(&orch, true));
+        let set = |orch: &mut SmOrchestrator, psi: u8, state| {
+            orch.sessions[usize::from(psi)].as_mut().unwrap().state = state;
+        };
+        set(&mut orch, normal, PsState::Active);
+        assert!(!orch.has_emergency_session(), "not established yet");
+        set(&mut orch, emergency, PsState::Active);
+        assert!(orch.has_emergency_session());
+        orch.release_all_locally();
+        assert!(!orch.has_emergency_session());
     }
 
     /// An emergency PDU session names no DNN and no slice: its failure does not bar the

@@ -510,6 +510,12 @@ mod registration_request_iei {
     pub const NETWORK_SLICING_INDICATION: u8 = 0x9;
     /// 5GS update type
     pub const UPDATE_TYPE: u8 = 0x53;
+    /// Requested extended DRX parameters
+    pub const REQUESTED_EXTENDED_DRX: u8 = 0x6E;
+    /// T3324 value
+    pub const T3324_VALUE: u8 = 0x6A;
+    /// Requested T3512 value
+    pub const REQUESTED_T3512: u8 = 0x3B;
     /// NAS message container
     pub const NAS_MESSAGE_CONTAINER: u8 = 0x71;
     /// N5GC indication (Table 8.2.6.1.1 IEI `A-`, type 1 TV, §9.11.3.72)
@@ -601,6 +607,13 @@ pub struct RegistrationRequest {
     /// 5GMM capability (optional, Type 4 TLV, IEI 0x10) -- TS 24.501 §9.11.3.1,
     /// the value octets (octet 3 onwards). A non-cleartext IE (§4.4.6).
     pub five_gmm_capability: Option<Vec<u8>>,
+    /// The value of the Requested extended DRX parameters (optional, Type 4 TLV, IEI 0x6E,
+    /// §9.11.3.26A)
+    pub requested_extended_drx: Option<Vec<u8>>,
+    /// The requested active time, a GPRS timer 3 (optional, Type 4 TLV, IEI 0x6A)
+    pub t3324_value: Option<u8>,
+    /// The requested T3512 value, a GPRS timer 3 (optional, Type 4 TLV, IEI 0x3B)
+    pub requested_t3512: Option<u8>,
 }
 
 /// 5GMM capability octet 3, bit 3: "LPP in N1 mode supported" (TS 24.501 §9.11.3.1).
@@ -815,6 +828,9 @@ impl Default for RegistrationRequest {
             payload_container: None,
             ue_radio_capability_id: None,
             five_gmm_capability: None,
+            requested_extended_drx: None,
+            t3324_value: None,
+            requested_t3512: None,
         }
     }
 }
@@ -1055,6 +1071,18 @@ impl RegistrationRequest {
                     let Some(value) = take_tlv(buf) else { break };
                     msg.nid = decode_nid(&value);
                 }
+                registration_request_iei::REQUESTED_EXTENDED_DRX => {
+                    let Some(value) = take_tlv(buf) else { break };
+                    msg.requested_extended_drx = Some(value).filter(|value| !value.is_empty());
+                }
+                registration_request_iei::T3324_VALUE => {
+                    let Some(value) = take_tlv(buf) else { break };
+                    msg.t3324_value = value.first().copied();
+                }
+                registration_request_iei::REQUESTED_T3512 => {
+                    let Some(value) = take_tlv(buf) else { break };
+                    msg.requested_t3512 = value.first().copied();
+                }
                 registration_request_iei::DISASTER_PLMN => {
                     let Some(value) = take_tlv(buf) else { break };
                     msg.disaster_plmn = value.try_into().ok();
@@ -1184,6 +1212,16 @@ impl RegistrationRequest {
             buf.put_slice(container);
         }
 
+        if let Some(ref drx) = self.requested_extended_drx {
+            buf.put_u8(registration_request_iei::REQUESTED_EXTENDED_DRX);
+            buf.put_u8(drx.len() as u8);
+            buf.put_slice(drx);
+        }
+
+        if let Some(value) = self.t3324_value {
+            buf.put_slice(&[registration_request_iei::T3324_VALUE, 1, value]);
+        }
+
         // UE radio capability ID (RACS, TS 24.501 §8.2.6 / §9.11.3.68). An ID
         // whose digits cannot be packed is omitted rather than truncated onto the
         // wire: a partial identifier resolves to the wrong capability set at the
@@ -1231,6 +1269,10 @@ impl RegistrationRequest {
             buf.put_u8(registration_request_iei::SERVICE_LEVEL_AA_CONTAINER);
             buf.put_u16(contents.len() as u16);
             buf.put_slice(&contents);
+        }
+
+        if let Some(value) = self.requested_t3512 {
+            buf.put_slice(&[registration_request_iei::REQUESTED_T3512, 1, value]);
         }
     }
 
@@ -1299,6 +1341,10 @@ mod registration_accept_iei {
     pub const OPERATOR_DEFINED_ACCESS_CATEGORY_DEFINITIONS: u8 = 0x76;
     /// Negotiated DRX parameters
     pub const NEGOTIATED_DRX_PARAMETERS: u8 = 0x51;
+    /// Negotiated extended DRX parameters
+    pub const NEGOTIATED_EXTENDED_DRX: u8 = 0x6E;
+    /// T3324 value
+    pub const T3324_VALUE: u8 = 0x6A;
     /// UE radio capability ID (RACS, TS 24.501 Table 8.2.7.1.1, IEI 0x67, TLV,
     /// 9.11.3.68)
     pub const UE_RADIO_CAPABILITY_ID: u8 = 0x67;
@@ -1364,6 +1410,11 @@ pub struct RegistrationAccept {
     /// RACS, TS 24.501 §8.2.7.33 / §9.11.3.69: the 3-bit value (1 = delete the
     /// network-assigned IDs).
     pub ue_radio_capability_id_deletion: Option<u8>,
+    /// The value of the Negotiated extended DRX parameters (optional, Type 4, IEI 0x6E,
+    /// TS 24.501 §9.11.3.26A)
+    pub negotiated_extended_drx: Option<Vec<u8>>,
+    /// The active time, a GPRS timer 3 (optional, Type 4, IEI 0x6A)
+    pub t3324_value: Option<u8>,
 }
 
 impl RegistrationAccept {
@@ -1603,6 +1654,14 @@ impl RegistrationAccept {
                     buf.copy_to_slice(&mut data);
                     msg.pending_nssai = Some(data);
                 }
+                registration_accept_iei::NEGOTIATED_EXTENDED_DRX => {
+                    let Some(value) = take_tlv(buf) else { break };
+                    msg.negotiated_extended_drx = Some(value).filter(|value| !value.is_empty());
+                }
+                registration_accept_iei::T3324_VALUE => {
+                    let Some(value) = take_tlv(buf) else { break };
+                    msg.t3324_value = value.first().copied();
+                }
                 registration_accept_iei::UE_RADIO_CAPABILITY_ID => {
                     // UE radio capability ID (Type 4 TLV, 9.11.3.68)
                     buf.advance(1);
@@ -1750,6 +1809,16 @@ impl RegistrationAccept {
             buf.put_u8(registration_accept_iei::NEGOTIATED_DRX_PARAMETERS);
             buf.put_u8(1);
             buf.put_u8(drx);
+        }
+
+        if let Some(ref drx) = self.negotiated_extended_drx {
+            buf.put_u8(registration_accept_iei::NEGOTIATED_EXTENDED_DRX);
+            buf.put_u8(drx.len() as u8);
+            buf.put_slice(drx);
+        }
+
+        if let Some(value) = self.t3324_value {
+            buf.put_slice(&[registration_accept_iei::T3324_VALUE, 1, value]);
         }
 
         if let Some(ref nssai) = self.pending_nssai {
@@ -2537,6 +2606,36 @@ mod tests {
         );
         assert_eq!(decoded.t3512_value, Some(0x21));
         assert_eq!(decoded.allowed_nssai, Some(vec![0x01, 0x02]));
+    }
+
+    /// The IEs of MICO mode and extended DRX (Tables 8.2.6.1.1 and 8.2.7.1.1), and the same
+    /// without a value: they are optional, the rest of the message counts.
+    #[test]
+    fn mico_mode_and_extended_drx_3632() {
+        let mut request = request_860();
+        request.requested_extended_drx = Some(vec![0x05]);
+        request.t3324_value = Some(0x65);
+        request.requested_t3512 = Some(0x0C);
+        let mut wire = Vec::new();
+        request.encode(&mut wire);
+        let octets = [0x6E, 1, 0x05, 0x6A, 1, 0x65];
+        assert!(wire.windows(6).any(|w| w == octets), "{wire:02X?}");
+        assert!(wire.ends_with(&[0x3B, 1, 0x0C]), "{wire:02X?}");
+        assert_eq!(RegistrationRequest::decode(&mut &wire[3..]), Ok(request));
+
+        let empty = [&REQUEST_860[..], &[0x6E, 0, 0x6A, 0, 0x3B, 0]].concat();
+        let decoded = RegistrationRequest::decode(&mut &empty[3..]);
+        assert_eq!(decoded, Ok(request_860()));
+
+        let accept = |ies: &[u8]| {
+            let wire = [&[0x7E, 0, 0x42, 1, 0x01][..], ies, &[0x15, 2, 1, 1]].concat();
+            let accept = RegistrationAccept::decode(&mut &wire[3..]).expect("decodes");
+            assert_eq!(accept.allowed_nssai, Some(vec![1, 1]), "the next IE");
+            (accept.negotiated_extended_drx, accept.t3324_value)
+        };
+        let given = [0x6E, 2, 0x05, 0x0F, 0x6A, 1, 0x65];
+        assert_eq!(accept(&given), (Some(vec![0x05, 0x0F]), Some(0x65)));
+        assert_eq!(accept(&[0x6E, 0, 0x6A, 0]), (None, None));
     }
 
     #[test]
