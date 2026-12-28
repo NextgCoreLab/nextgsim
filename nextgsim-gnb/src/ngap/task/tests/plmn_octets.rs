@@ -26,7 +26,7 @@ fn plmns(message: &[u8]) -> (usize, usize) {
     (count(NGAP), count(NAS))
 }
 
-/// NG Setup in both directions, and the location of a UE in the INITIAL UE MESSAGE.
+/// NG Setup in both directions, the PWS restart and the location of a UE.
 #[tokio::test]
 async fn a_gnb_of_a_3_digit_mnc_has_the_order_of_ngap_3738() {
     let config = GnbConfig {
@@ -52,8 +52,10 @@ async fn a_gnb_of_a_3_digit_mnc_has_the_order_of_ngap_3738() {
     task.handle_initial_nas_delivery(61, nas, false, 3, None, Vec::new())
         .await;
     let sent = drain_sctp(&mut sctp);
-    // The NR CGI and the TAI.
-    assert_eq!((sent.len(), plmns(&sent[0])), (1, (2, 0)));
+    // PWS RESTART INDICATION: the cell, the gNB and the TAI. INITIAL UE MESSAGE: the NR CGI and
+    // the TAI.
+    let found: Vec<_> = sent.iter().map(|bytes| (bytes[1], plmns(bytes))).collect();
+    assert_eq!(found, [(34, (3, 0)), (15, (2, 0))]);
 }
 
 /// Every PLMN that the gNB itself writes or reads is one of NGAP: only the UE and the AMF have
