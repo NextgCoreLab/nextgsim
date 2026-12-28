@@ -446,6 +446,31 @@ const OVERLOAD_WAIT_TIME_S: u8 = 10;
 /// §9.2.4). The RAN-side allocator wraps back to 1 after it.
 const NRPPA_UE_MEASUREMENT_ID_MAX: u16 = 256;
 
+/// The tracking area of this gNB, with its slices and slice groups.
+fn supported_ta(config: &nextgsim_common::config::GnbConfig) -> SupportedTaItem {
+    let slices = |list: &[nextgsim_common::SNssai]| -> Vec<SNssai> {
+        let one = |s: &nextgsim_common::SNssai| SNssai {
+            sst: s.sst,
+            sd: s.sd,
+        };
+        list.iter().map(one).collect()
+    };
+    let groups = config.slice_groups.iter();
+    let [_, tac @ ..] = config.tac.to_be_bytes();
+    SupportedTaItem {
+        tac,
+        broadcast_plmn_list: vec![BroadcastPlmnItem {
+            plmn_identity: config.plmn.to_ran_octets(),
+            slice_support_list: match slices(&config.nssai) {
+                none if none.is_empty() => vec![SNssai { sst: 1, sd: None }], // Default slice
+                some => some,
+            },
+            slice_groups: groups.map(|g| (g.id, slices(&g.slices))).collect(),
+            nid: snpn_nid(config),
+        }],
+    }
+}
+
 /// The NID of this cell when it is an SNPN cell. A wrong one is refused at start.
 fn snpn_nid(config: &nextgsim_common::config::GnbConfig) -> Option<u64> {
     config.snpn_config.as_ref()?.nid_value()
@@ -1278,16 +1303,6 @@ impl NgapTask {
         // Build PLMN identity bytes
         let plmn_bytes = config.plmn.to_ran_octets();
 
-        // Build supported TA list
-        let slice_support: Vec<SNssai> = config
-            .nssai
-            .iter()
-            .map(|s| SNssai {
-                sst: s.sst,
-                sd: s.sd,
-            })
-            .collect();
-
         let params = NgSetupRequestParams {
             gnb_id: GnbId {
                 plmn_identity: plmn_bytes,
@@ -1295,22 +1310,7 @@ impl NgapTask {
                 gnb_id_length: config.gnb_id_length,
             },
             ran_node_name: Some("nextgsim-gnb".to_string()),
-            supported_ta_list: vec![SupportedTaItem {
-                tac: [
-                    ((config.tac >> 16) & 0xFF) as u8,
-                    ((config.tac >> 8) & 0xFF) as u8,
-                    (config.tac & 0xFF) as u8,
-                ],
-                broadcast_plmn_list: vec![BroadcastPlmnItem {
-                    plmn_identity: plmn_bytes,
-                    slice_support_list: if slice_support.is_empty() {
-                        vec![SNssai { sst: 1, sd: None }] // Default slice
-                    } else {
-                        slice_support
-                    },
-                    nid: snpn_nid(config),
-                }],
-            }],
+            supported_ta_list: vec![supported_ta(config)],
             default_paging_drx: PagingDrx::V128,
         };
 
@@ -5793,32 +5793,9 @@ impl NgapTask {
     async fn send_ran_configuration_update(&mut self, amf_id: i32, on_new_association: bool) {
         let config = &self.task_base.config;
         let plmn_bytes = config.plmn.to_ran_octets();
-        let slice_support: Vec<SNssai> = config
-            .nssai
-            .iter()
-            .map(|s| SNssai {
-                sst: s.sst,
-                sd: s.sd,
-            })
-            .collect();
         let params = RanConfigurationUpdateParams {
             ran_node_name: Some("nextgsim-gnb".to_string()),
-            supported_ta_list: Some(vec![SupportedTaItem {
-                tac: [
-                    ((config.tac >> 16) & 0xFF) as u8,
-                    ((config.tac >> 8) & 0xFF) as u8,
-                    (config.tac & 0xFF) as u8,
-                ],
-                broadcast_plmn_list: vec![BroadcastPlmnItem {
-                    plmn_identity: plmn_bytes,
-                    slice_support_list: if slice_support.is_empty() {
-                        vec![SNssai { sst: 1, sd: None }]
-                    } else {
-                        slice_support
-                    },
-                    nid: snpn_nid(config),
-                }],
-            }]),
+            supported_ta_list: Some(vec![supported_ta(config)]),
             default_paging_drx: Some(PagingDrx::V128),
             global_ran_node_id: on_new_association.then(|| GnbId {
                 plmn_identity: plmn_bytes,
@@ -9563,6 +9540,7 @@ pub(crate) mod tests {
     mod location_reporting;
     mod plmn_octets;
     mod qos_flows;
+    mod slice_groups;
     mod tnl_associations;
 
     use super::*;

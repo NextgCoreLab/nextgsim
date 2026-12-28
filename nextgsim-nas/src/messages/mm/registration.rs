@@ -609,6 +609,9 @@ pub const FIVE_GMM_CAPABILITY_OCTET3_LPP: u8 = 0x04;
 /// 5GMM capability octet 4, bit 8: "RACS supported" (TS 24.501 §9.11.3.1).
 pub const FIVE_GMM_CAPABILITY_OCTET4_RACS: u8 = 0x80;
 
+/// 5GMM capability octet 7, bit 6: "NSAG supported" (TS 24.501 §9.11.3.1).
+pub const FIVE_GMM_CAPABILITY_OCTET7_NSAG: u8 = 0x20;
+
 /// The filler nibble of a UE radio capability ID with an odd digit count
 /// (TS 24.501 §9.11.3.68).
 const RACS_ID_FILLER_NIBBLE: u8 = 0x0F;
@@ -750,7 +753,7 @@ fn take_tlv<B: Buf>(buf: &mut B) -> Option<Vec<u8>> {
 /// Skips an IE that this decoder does not know (TS 24.007 §11.2.4): one octet if bit
 /// 8 of the IEI is 1, a length of two octets if bits 5 to 8 are 0111, else a length
 /// of one octet. A length past the end of the message skips the rest of it.
-fn skip_unknown_ie<B: Buf>(buf: &mut B) {
+pub fn skip_unknown_ie<B: Buf>(buf: &mut B) {
     let iei = buf.get_u8();
     let len = match iei >> 4 {
         0x8..=0xF => 0,
@@ -1266,6 +1269,8 @@ mod registration_accept_iei {
     pub const PDU_SESSION_REACTIVATION_RESULT_ERROR_CAUSE: u8 = 0x72;
     /// LADN information
     pub const LADN_INFORMATION: u8 = 0x79;
+    /// NSAG information
+    pub const NSAG_INFORMATION: u8 = 0x7C;
     /// MICO indication
     pub const MICO_INDICATION: u8 = 0xB;
     /// Network slicing indication
@@ -1350,6 +1355,8 @@ pub struct RegistrationAccept {
     pub mico_indication: Option<IeMicoIndication>,
     /// LADN information (optional, Type 6, IEI 0x79)
     pub ladn_information: Option<Vec<u8>>,
+    /// NSAG information (optional, Type 6, IEI 0x7C) -- TS 24.501 §9.11.3.87
+    pub nsag_information: Option<Vec<u8>>,
     /// UE radio capability ID (optional, Type 4, IEI 0x67) -- RACS, TS 24.501
     /// §8.2.7.32 / §9.11.3.68, as its hexadecimal digits.
     pub ue_radio_capability_id: Option<String>,
@@ -1636,6 +1643,17 @@ impl RegistrationAccept {
                     buf.copy_to_slice(&mut data);
                     msg.ladn_information = Some(data);
                 }
+                registration_accept_iei::NSAG_INFORMATION => {
+                    buf.advance(1);
+                    if buf.remaining() < 2 {
+                        break;
+                    }
+                    let len = usize::from(buf.get_u16());
+                    if buf.remaining() < len {
+                        break;
+                    }
+                    msg.nsag_information = Some(buf.copy_to_bytes(len).to_vec());
+                }
                 _ => skip_unknown_ie(buf),
             }
         }
@@ -1777,6 +1795,11 @@ impl RegistrationAccept {
             buf.put_u8(
                 (registration_accept_iei::UE_RADIO_CAPABILITY_ID_DELETION << 4) | (value & 0x07),
             );
+        }
+        if let Some(ref groups) = self.nsag_information {
+            buf.put_u8(registration_accept_iei::NSAG_INFORMATION);
+            buf.put_u16(groups.len() as u16);
+            buf.put_slice(groups);
         }
     }
 

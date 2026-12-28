@@ -67,7 +67,14 @@ fn ng_setup_request_params() -> impl Strategy<Value = NgSetupRequestParams> {
             (
                 any::<[u8; 3]>(),
                 prop::collection::vec(
-                    (plmn_identity(), prop::collection::vec(s_nssai(), 1..=2)),
+                    (
+                        plmn_identity(),
+                        prop::collection::vec(s_nssai(), 1..=2),
+                        prop::collection::vec(
+                            (any::<u8>(), prop::collection::vec(s_nssai(), 1..=2)),
+                            0..=2,
+                        ),
+                    ),
                     1..=2,
                 ),
             ),
@@ -90,10 +97,13 @@ fn ng_setup_request_params() -> impl Strategy<Value = NgSetupRequestParams> {
                         tac,
                         broadcast_plmn_list: plmns
                             .into_iter()
-                            .map(|(plmn_identity, slice_support_list)| BroadcastPlmnItem {
-                                plmn_identity,
-                                slice_support_list,
-                                nid: None,
+                            .map(|(plmn_identity, slice_support_list, slice_groups)| {
+                                BroadcastPlmnItem {
+                                    plmn_identity,
+                                    slice_support_list,
+                                    slice_groups,
+                                    nid: None,
+                                }
                             })
                             .collect(),
                     })

@@ -77,6 +77,9 @@ pub enum ConfigValidationError {
     /// Invalid D440A paging grid (nextgsim#462)
     #[error("Invalid paging_grid: {0}")]
     InvalidPagingGrid(String),
+    /// Unusable `slice_groups`
+    #[error("Invalid slice_groups: {0}")]
+    InvalidSliceGroups(String),
     /// Unusable `n3_dscp`
     #[error("Invalid N3 DSCP map: {0}")]
     InvalidN3Dscp(String),
@@ -160,6 +163,27 @@ pub fn load_gnb_config_from_str(yaml: &str) -> Result<GnbConfig, ConfigError> {
     Ok(config)
 }
 
+/// Each slice group has an ID of its own, and slices of the gNB, each once.
+fn check_slice_groups(config: &GnbConfig) -> Result<(), String> {
+    for (n, group) in config.slice_groups.iter().enumerate() {
+        let id = group.id;
+        if config.slice_groups[..n].iter().any(|other| other.id == id) {
+            return Err(format!("{id} is there twice"));
+        }
+        if group.slices.is_empty() {
+            return Err(format!("{id} has no slice"));
+        }
+        for (n, slice) in group.slices.iter().enumerate() {
+            if !config.nssai.contains(slice) || group.slices[..n].contains(slice) {
+                return Err(format!(
+                    "{slice:?} of {id} is not in nssai, or is there twice"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates a gNB configuration.
 ///
 /// This function performs comprehensive validation of the configuration,
@@ -235,6 +259,8 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
             return Err(ConfigValidationError::InvalidNid(snpn.nid.clone()));
         }
     }
+
+    check_slice_groups(config).map_err(ConfigValidationError::InvalidSliceGroups)?;
 
     // A shadowing field that cannot exist fails startup (nextgsim#467)
     config
@@ -394,6 +420,44 @@ mod tests {
             ntn_config: None,
             snpn_config: None,
             ..Default::default()
+        }
+    }
+
+    /// nextgcore #3716: the groups are read from the file, and have slices of the gNB.
+    #[test]
+    fn slice_groups_have_slices_of_the_gnb() {
+        let check = |groups: &str| {
+            let mut config = valid_config();
+            let slice = |sst, sd| nextgsim_common::SNssai { sst, sd };
+            config.nssai = vec![slice(1, None), slice(2, Some([0xAA, 0xBB, 0xCC]))];
+            config.slice_groups = serde_yaml::from_str(groups).expect("groups");
+            validate_gnb_config(&config).map_err(|e| e.to_string())
+        };
+        let good = "[{id: 0, slices: [{sst: 1}]}, {id: 255, slices: [{sst: 1}, {sst: 2, sd: [170, 187, 204]}]}]";
+        assert_eq!(check(good), Ok(()));
+        for (bad, why) in [
+            ("[{id: 7, slices: []}]", "7 has no slice"),
+            ("[{id: 7, slices: [{sst: 3}]}]", "is not in nssai"),
+            ("[{id: 7, slices: [{sst: 2}]}]", "is not in nssai"),
+            ("[{id: 7, slices: [{sst: 1}, {sst: 1}]}]", "is there twice"),
+            (
+                "[{id: 7, slices: [{sst: 1}]}, {id: 7, slices: [{sst: 1}]}]",
+                "7 is there twice",
+            ),
+        ] {
+            let error = check(bad).expect_err(bad);
+            assert!(
+                error.contains("slice_groups") && error.contains(why),
+                "{error}"
+            );
+        }
+        for unreadable in [
+            "[{id: 256, slices: [{sst: 1}]}]",
+            "[{id: 7}]",
+            "[{id: 7, slice: []}]",
+        ] {
+            let read = serde_yaml::from_str::<Vec<nextgsim_common::config::SliceGroup>>(unreadable);
+            assert!(read.is_err(), "{unreadable}");
         }
     }
 

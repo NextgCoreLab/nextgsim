@@ -108,6 +108,7 @@ si_broadcast_period_ms: 80
 | `plmn` | object | Yes | - | `mcc`, `mnc`, `long_mnc` (all three required) |
 | `tac` | u32 | Yes | - | Tracking Area Code, 1..16777215 (validated: 0 is refused) |
 | `nssai` | list of S-NSSAI | Yes | - | Slices this gNB supports |
+| `slice_groups` | list of `{id, slices}` | No | `[]` | The slice groups (NSAG, TS 23.501 §5.15.14) of the tracking area: `id` from 0 to 255, `slices` of `nssai`. The AMF gets them in the NG SETUP REQUEST and the RAN CONFIGURATION UPDATE. nextgcore's AMF passes them on to the NSSF with `amf.report_slices` |
 | `amf_configs` | list | Yes | - | At least one AMF (validated) |
 | `amf_configs[].address` | string | Yes | - | IP address **or hostname** (for example a Kubernetes Service name). A hostname is resolved on connect and on every reconnect, so an AMF that restarts at a new address is found again |
 | `amf_configs[].port` | u16 | Yes | - | SCTP port, normally 38412 |
@@ -311,6 +312,7 @@ sessions:
 |-----------|------|---------|-------------|
 | `state_file` | path | none | File keeping the TS 24.501 Annex C.1 parameters (5G-GUTI, last visited TAI, update status, native security context) across restarts, with the SUPI they belong to; another SUPI's file is deleted on start. With several UE instances (`--num-ue`, MINT secondaries) each uses `<stem>-<supi>.<ext>` beside it. Unset disables persistence |
 | `racs_store_assigned_id` | bool | true | Keep the network-assigned UE radio capability ID (RACS) from a CONFIGURATION UPDATE COMMAND and present it in later Registration Requests |
+| `slice_groups` | bool | false | The UE says that it supports slice groups (NSAG) and stores the ones that the network gives it (TS 24.501 §4.6.2.2). A log line `Slice groups (NSAG)` names them after each change. Cell reselection and random access do not use them |
 | `access_identities` | list | `[]` | Access identities that the USIM configures (TS 24.501 table 4.5.2.1): 1 (multimedia priority service), 2 (mission critical service), 11 to 15 (access classes). 11 and 15 count in the home PLMN, the others in the home country. Used for the access barring check, and such a UE has high priority access |
 | `paging_default_cycle_frames` | u16 | 128 | Paging cycle for the UE's own paging occasion (TS 38.304 §7.1). Must match the gNB |
 | `as_security_enabled` | bool | true | AS security on SRB1. Must match the gNB. `false` is for debugging and logs a warning at start |

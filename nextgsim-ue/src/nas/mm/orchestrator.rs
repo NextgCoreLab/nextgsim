@@ -1011,6 +1011,8 @@ pub struct MmOrchestrator {
     registered_for_emergency: bool,
     /// The configured NSSAI of each network that sent one, the newest last (§4.6.2.2)
     configured_nssai: Vec<StoredConfiguredNssai>,
+    /// The slice groups (NSAG) of the network that gave them last
+    slice_groups: slice_groups::SliceGroups,
     /// What the home network sent through the AMF (#867)
     home_network: HomeNetwork,
     tai_list: Option<Vec<u8>>,
@@ -1255,6 +1257,7 @@ impl MmOrchestrator {
             periodic_update_due: false,
             registered_for_emergency: false,
             configured_nssai: Vec::new(),
+            slice_groups: slice_groups::SliceGroups::default(),
             home_network: HomeNetwork::default(),
             tai_list: None,
             allowed_nssai: None,
@@ -1322,6 +1325,7 @@ impl MmOrchestrator {
     pub fn from_config(identity: MmUeIdentity, config: &UeConfig) -> Self {
         let mut orch = Self::new(identity);
         orch.racs_store_assigned_id = config.racs_store_assigned_id;
+        orch.slice_groups.supported = config.slice_groups;
         orch.configure_uav(config);
         let Some(ref path) = config.state_file else {
             return orch;
@@ -1440,15 +1444,20 @@ impl MmOrchestrator {
     /// LPP is always set, because [`Self::handle_lpp_container`] answers LPP in every
     /// configuration (§5.5.1.2.2, §5.5.1.3.2): an AMF that does not see the bit may tell
     /// the LMF not to position the UE with LPP. RACS is what entitles the AMF to send a
-    /// UE radio capability ID or its deletion indication (§5.5.1.2.4). No other bit is
-    /// set. An absent octet 4 reads as "not supported".
+    /// UE radio capability ID or its deletion indication (§5.5.1.2.4). NSAG says that the
+    /// UE takes slice groups. No other bit is set. An absent octet reads as "not supported".
     fn five_gmm_capability(&self) -> Vec<u8> {
         use nextgsim_nas::messages::mm::{
             FIVE_GMM_CAPABILITY_OCTET3_LPP, FIVE_GMM_CAPABILITY_OCTET4_RACS,
+            FIVE_GMM_CAPABILITY_OCTET7_NSAG,
         };
         let mut octets = vec![FIVE_GMM_CAPABILITY_OCTET3_LPP];
         if self.racs_store_assigned_id {
             octets.push(FIVE_GMM_CAPABILITY_OCTET4_RACS);
+        }
+        if self.slice_groups.supported {
+            octets.resize(4, 0);
+            octets.push(FIVE_GMM_CAPABILITY_OCTET7_NSAG);
         }
         octets
     }
@@ -2089,6 +2098,10 @@ impl MmOrchestrator {
                 persist = true;
             }
         }
+        self.update_slice_groups(
+            result.new_nsag_information.as_deref(),
+            result.new_configured_nssai.is_some(),
+        );
 
         if let Some(ref nssai) = result.new_allowed_nssai {
             self.allowed_nssai = Some(nssai.clone());
@@ -3719,6 +3732,10 @@ impl MmOrchestrator {
         if let Some(ref nssai) = acc.configured_nssai {
             self.store_configured_nssai(nssai);
         }
+        self.update_slice_groups(
+            acc.nsag_information.as_deref(),
+            acc.configured_nssai.is_some(),
+        );
         if let Some(ref nssai) = acc.allowed_nssai {
             self.allowed_nssai = Some(nssai.clone());
             // TS 24.501 §4.6.2.2 a) 3): a slice the network now allows is no
@@ -9261,6 +9278,7 @@ fn access_category_of_registration(reg_type: RegistrationType) -> AccessCategory
 
 mod handover;
 mod home_network;
+mod slice_groups;
 mod snpn;
 
 pub use handover::HandoverKeys;

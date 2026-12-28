@@ -309,6 +309,17 @@ impl Default for QosMonitoringConfig {
     }
 }
 
+/// A Network Slice AS Group (NSAG, TS 23.501 §5.15.14): slices that a UE treats alike when it
+/// chooses a cell or a random access resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceGroup {
+    /// The NSAG ID.
+    pub id: u8,
+    /// At least one S-NSSAI.
+    pub slices: Vec<SNssai>,
+}
+
 /// gNB (gNodeB) configuration.
 ///
 /// Contains all configuration parameters for a 5G base station.
@@ -324,6 +335,10 @@ pub struct GnbConfig {
     pub tac: u32,
     /// Network Slice Selection Assistance Information
     pub nssai: Vec<SNssai>,
+    /// The slice groups (NSAG) of the tracking area, which the gNB names to the AMF in the NG
+    /// SETUP REQUEST and the RAN CONFIGURATION UPDATE. Their slices are of `nssai`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slice_groups: Vec<SliceGroup>,
     /// List of AMF configurations
     pub amf_configs: Vec<AmfConfig>,
     /// IP address for RLS link layer
@@ -1185,6 +1200,7 @@ impl Default for GnbConfig {
             plmn: Plmn::default(),
             tac: 0,
             nssai: Vec::new(),
+            slice_groups: Vec::new(),
             amf_configs: Vec::new(),
             link_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             ngap_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -3462,6 +3478,10 @@ pub struct UeConfig {
     /// without ever being compiled by the gate meant to cover it.
     #[serde(default = "default_racs_store_assigned_id")]
     pub racs_store_assigned_id: bool,
+    /// The UE says that it supports slice groups (NSAG, TS 23.501 §5.15.14) and stores the ones
+    /// that the network gives it. It names them in the log and does not use them to choose a cell.
+    #[serde(default)]
+    pub slice_groups: bool,
     /// Path to the file holding the 5GMM parameters TS 24.501 Annex C.1 wants
     /// kept in non-volatile memory: the 5G-GUTI, last visited registered TAI,
     /// 5GS update status and native 5G NAS security context.
@@ -3908,6 +3928,7 @@ impl Default for UeConfig {
             as_security_enabled: true,
             dl_arfcn: default_dl_arfcn(),
             racs_store_assigned_id: default_racs_store_assigned_id(),
+            slice_groups: false,
             require_broadcast_sib1: false,
             // No GNSS position by default: a non-NTN UE has nothing to
             // pre-compensate, and TS 38.300 §16.14.2.2 makes the absence
@@ -5074,6 +5095,7 @@ configured_nssai:
             plmn_operator_preferred: Vec::new(),
             plmn_hp_search_interval_secs: None,
             racs_store_assigned_id: default_racs_store_assigned_id(),
+            slice_groups: false,
             require_broadcast_sib1: false,
             eutra_neighbours: Vec::new(),
             eutra_b1_threshold_dbm: default_eutra_b1_threshold_dbm(),
@@ -5365,6 +5387,7 @@ configured_nssai:
             plmn_operator_preferred: Vec::new(),
             plmn_hp_search_interval_secs: None,
             racs_store_assigned_id: default_racs_store_assigned_id(),
+            slice_groups: false,
             require_broadcast_sib1: false,
             eutra_neighbours: Vec::new(),
             eutra_b1_threshold_dbm: default_eutra_b1_threshold_dbm(),
