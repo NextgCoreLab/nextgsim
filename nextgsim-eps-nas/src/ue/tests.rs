@@ -2007,3 +2007,59 @@ fn a_handover_ends_with_the_esm_cause_54_1056() {
     ue.on_downlink(&mme.attach_accept(pti), now);
     assert_eq!(ue.attach_refusal(), None);
 }
+
+/// #1059: no ATTACH REQUEST has the APN (TS 24.301 §8.3.20.3). The network asks for it once
+/// security is active, and gets it for the pending request only (§6.6.1.2, §7.3.1 e).
+#[test]
+fn the_apn_goes_only_to_a_network_that_asks_with_security_1059() {
+    let now = Instant::now();
+    let name = b"\x08internet";
+    let has_name = |pdu: &[u8]| pdu.windows(name.len()).any(|w| w == name);
+    for apn in [Some("internet"), None] {
+        let mut ue = EpsNasUe::new(EpsNasConfig {
+            apn: apn.map(Into::into),
+            ..cfg()
+        });
+        let request = ue.initial_message(now).unwrap();
+        assert!(!has_name(&request));
+        let (pti, flag) = (request[18], request[21]);
+        assert_eq!(flag, if apn.is_some() { 0xD1 } else { 0x27 });
+
+        let mut mme = Mme::new(0x21);
+        let ask = |pti| [0x02, pti, 0xD9];
+        // Not without security.
+        assert!(ue.on_downlink(&ask(pti), now).uplink.is_empty());
+        ue.on_downlink(&mme.authentication_request(), now);
+        let out = ue.on_downlink(&mme.security_mode_command([0xE0, 0xE0], false), now);
+        mme.unprotect(&out.uplink[0]);
+
+        for other in [0, 255] {
+            let out = ue.on_downlink(&mme.protect(&ask(other), 2), now);
+            assert!(out.uplink.is_empty(), "PTI {other}");
+        }
+        let status = |pti| vec![0x02, pti, 0xE8, 47];
+        let out = ue.on_downlink(&mme.protect(&ask(pti + 1), 2), now);
+        assert_eq!(mme.unprotect(&out.uplink[0]), status(pti + 1));
+
+        // Each time it asks, as after its T3489.
+        for _ in 0..2 {
+            let out = ue.on_downlink(&mme.protect(&ask(pti), 2), now);
+            assert_eq!(out.uplink[0][0], 0x27, "ciphered");
+            assert!(!has_name(&out.uplink[0]));
+            let mut answer = vec![0x02, pti, 0xDA, 0x28, 9];
+            answer.extend_from_slice(name);
+            let want = if apn.is_some() { answer } else { status(pti) };
+            assert_eq!(mme.unprotect(&out.uplink[0]), want);
+        }
+        let out = ue.on_downlink(&mme.attach_accept(pti), now);
+        mme.unprotect(&out.uplink[0]);
+        assert_eq!(ue.state(), EmmState::Registered);
+        // The request is not pending any more.
+        let out = ue.on_downlink(&mme.protect(&ask(pti), 2), now);
+        assert_eq!(mme.unprotect(&out.uplink[0]), status(pti));
+
+        // The next attach.
+        ue.state = EmmState::Deregistered;
+        assert!(!has_name(&ue.initial_message(now).unwrap()));
+    }
+}

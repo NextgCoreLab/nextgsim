@@ -354,7 +354,8 @@ pub fn encode_emm_status(cause: u8) -> Vec<u8> {
     vec![PD_EMM, emm_type::EMM_STATUS, cause]
 }
 
-/// PDN CONNECTIVITY REQUEST (§8.3.20).
+/// PDN CONNECTIVITY REQUEST (§8.3.20) as it is in an ATTACH REQUEST: without an access point name
+/// (§8.3.20.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdnConnectivityRequest {
     /// Procedure transaction identity (1..254, §9.4).
@@ -363,8 +364,9 @@ pub struct PdnConnectivityRequest {
     pub request_type: RequestType,
     /// Requested PDN type.
     pub pdn_type: PdnType,
-    /// Access point name (IEI 28); absent for the default APN.
-    pub apn: Option<String>,
+    /// The ESM information transfer flag (IEI D-): the UE gives its access point name once the
+    /// network asks, with security (§6.6.1.2).
+    pub esm_information_transfer: bool,
     /// The PDU session ID that the UE gives the PDN connection.
     pub pdu_session_id: Option<u8>,
 }
@@ -426,8 +428,8 @@ impl PdnConnectivityRequest {
         let mut out = vec![PD_ESM, self.pti, esm_type::PDN_CONNECTIVITY_REQUEST];
         // PDN type in bits 8-5, request type in bits 4-1: one octet together.
         out.push((self.pdn_type.value() << 4) | self.request_type.value());
-        if let Some(apn) = &self.apn {
-            put_tlv(&mut out, 0x28, &encode_apn(apn));
+        if self.esm_information_transfer {
+            out.push(0xD1);
         }
         put_tlv(&mut out, 0x27, &ue_pco(self.pdu_session_id));
         out
@@ -1040,7 +1042,7 @@ mod tests {
             pti: 1,
             request_type: RequestType::Initial,
             pdn_type: PdnType::Ipv4,
-            apn: None,
+            esm_information_transfer: false,
             pdu_session_id: None,
         }
         .encode();
@@ -1076,7 +1078,7 @@ mod tests {
             pti: 9,
             request_type: RequestType::Handover,
             pdn_type: PdnType::Ipv4v6,
-            apn: None,
+            esm_information_transfer: false,
             pdu_session_id: Some(5),
         };
         let pco = [
@@ -1089,6 +1091,26 @@ mod tests {
         assert_eq!(capability.encode(), [0xC0, 0x40]);
         capability.epco = true;
         assert_eq!(capability.encode(), [0xC0, 0x40, 0, 0, 0, 0x80]);
+    }
+
+    /// #1059: the flag is the octet D1 before the options (Table 8.3.20.1). The name is in the ESM
+    /// INFORMATION RESPONSE.
+    #[test]
+    fn the_flag_stands_for_the_apn_1059() {
+        let esm = PdnConnectivityRequest {
+            pti: 9,
+            request_type: RequestType::Initial,
+            pdn_type: PdnType::Ipv4,
+            esm_information_transfer: true,
+            pdu_session_id: None,
+        };
+        let options = [0x27, 0x07, 0x80, 0x00, 0x0D, 0x00, 0x00, 0x0A, 0x00];
+        let head = [0x02, 0x09, 0xD0, 0x11, 0xD1];
+        assert_eq!(esm.encode(), [&head[..], &options[..]].concat());
+        assert_eq!(
+            encode_esm_information_response(9, Some("ims.a")),
+            [2, 9, 0xDA, 0x28, 6, 3, b'i', b'm', b's', 1, b'a']
+        );
     }
 
     /// #1056: the ePCO (IEI 7B) has a length of two octets, and may be longer than any PCO.
