@@ -44,7 +44,7 @@ async fn a_gnb_of_a_3_digit_mnc_has_the_order_of_ngap_3738() {
     let response = OctetString::from_slice(&ng_setup_response(NGAP));
     task.handle_ngap_pdu(AMF, 0, response).await;
     let guami = &task.amf_contexts[&AMF].served_guami_list[0];
-    assert_eq!(guami.plmn_identity, NGAP);
+    assert_eq!(guami.guami.plmn_identity, NGAP);
     #[cfg(feature = "nextgsim-nkef")]
     assert!(crate::nkef::live::ngap_guami_key(NGAP, 2, 1, 0).starts_with("310-410-"));
 
