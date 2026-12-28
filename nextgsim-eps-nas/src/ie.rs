@@ -681,6 +681,26 @@ mod tests {
         assert_eq!(t2[0].plmn, Plmn::new(999, 70, false));
     }
 
+    /// nextgcore #3738: NAS keeps the order of TS 24.008 §10.5.1.13, 310/410 is `13 00 14`.
+    #[test]
+    fn a_3_digit_mnc_has_the_order_of_nas_3738() {
+        let plmn = Plmn::new(310, 410, true);
+        let guti = EpsMobileIdentity::Guti(Guti {
+            plmn,
+            mme_group_id: 2,
+            mme_code: 1,
+            m_tmsi: 5,
+        });
+        let octets = [0xF6, 0x13, 0x00, 0x14, 0, 2, 1, 0, 0, 0, 5];
+        assert_eq!(guti.encode(), octets);
+        assert_eq!(EpsMobileIdentity::decode(&octets).unwrap(), guti);
+        // The three types of a TAI list, each with TAC 7.
+        for kind in [0x00, 0x20, 0x40] {
+            let list = decode_tai_list(&[kind, 0x13, 0x00, 0x14, 0, 7]).unwrap();
+            assert_eq!(list, [Tai { plmn, tac: 7 }], "type {kind:#x}");
+        }
+    }
+
     #[test]
     fn gprs_timer_units() {
         assert_eq!(gprs_timer_seconds(0x09), Some(18));

@@ -35,6 +35,23 @@ fn kenb_is_the_mmes_with_the_security_mode_complete_count() {
     assert_eq!(ue.k_enb(), Some(derive_kenb(&mme.kasme, 0)));
 }
 
+/// nextgcore #3738: the SN id of K_ASME (TS 33.401 §A.2) has the order of NAS, 310/410 is
+/// `13 00 14`. With another K_ASME the UE would not answer the SECURITY MODE COMMAND.
+#[test]
+fn the_network_of_a_3_digit_mnc_gives_the_same_kasme_3738() {
+    let now = Instant::now();
+    let mut ue = EpsNasUe::new(EpsNasConfig {
+        plmn: Plmn::new(310, 410, true),
+        ..cfg()
+    });
+    ue.initial_message(now).unwrap();
+    let mut mme = Mme::of_network(0x21, [0x23; 16], [0x13, 0x00, 0x14]);
+    ue.on_downlink(&mme.authentication_request(), now);
+    let answer = ue.on_downlink(&mme.security_mode_command([0xE0, 0xE0], false), now);
+    let complete = mme.unprotect(&answer.uplink[0]);
+    assert_eq!(complete[..2], [0x07, 0x5E]);
+}
+
 #[test]
 fn a_tampered_attach_accept_is_discarded() {
     let now = Instant::now();
