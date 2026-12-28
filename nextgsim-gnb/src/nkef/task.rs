@@ -1054,7 +1054,7 @@ mod tests {
                 amf_name: "nextgcore-amf".to_string(),
                 served_guami_list: vec![ServedGuamiItem {
                     guami: Guami {
-                        plmn_identity: Plmn::new(1, 1, false).encode(),
+                        plmn_identity: Plmn::new(1, 1, false).to_ran_octets(),
                         amf_region_id: 2,
                         amf_set_id: 0x155,
                         amf_pointer: 0x2a,

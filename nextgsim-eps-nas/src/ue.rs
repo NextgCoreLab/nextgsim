@@ -1599,7 +1599,7 @@ impl EpsNasUe {
             log::info!("EMM: retransmitted challenge; stored RES re-sent (§5.4.2.3)");
             return self.send_emm(msg::encode_authentication_response(&res));
         }
-        let sn_id = self.cfg.plmn.encode();
+        let sn_id = self.cfg.plmn.to_nas_octets();
         match aka::authenticate(&self.cfg.credentials, &mut self.sqn, rand, autn, &sn_id) {
             AkaOutcome::Success { res, kasme } => {
                 // §5.4.2.3: store K_ASME under the KSI; it is taken into use by

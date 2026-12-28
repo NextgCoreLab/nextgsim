@@ -246,11 +246,11 @@ The ordered chain of the `nwdaf-mobility` arm (strings are the ones the code
 emits):
 
 1. smfd: `PFCP Session Report Request` (the downlink data);
-2. amfd: `NWDAF UE mobility: ue=<supi> predicted=(999-70, 0x000000020) confidence=<percent>`,
+2. amfd: `NWDAF UE mobility: ue=ue-<8 hex digits> predicted=(999-70, 0x000000020) confidence=<percent>`,
    logged only when nwdafd answered 200 naming cell B;
-3. amfd: `[demo:d440c-nwdaf-paging] Paging sent to 2/2 ue=<supi> scope=nwdaf-mobility targets=[gNB 0x2,gNB 0x1] attempt 1`;
+3. amfd: `[demo:d440c-nwdaf-paging] Paging sent to 2/2 ue=ue-<8 hex digits> scope=nwdaf-mobility targets=[gNB 0x2,gNB 0x1] attempt 1`;
 4. gNB B: `[demo:d440c-nwdaf-paging] PAGING assistance: cells=[0x10,0x20] attempt 1/5 next-scope=changed`;
-5. amfd: `[demo:d440c-nwdaf-paging] page answered ue=<supi> via gNB 0x2 attempt 1`.
+5. amfd: `[demo:d440c-nwdaf-paging] page answered ue=ue-<8 hex digits> via gNB 0x2 attempt 1`.
 
 The ticket's chain says `Paging sent to 1/1 ... targets=[gNB 0x2]`. As built,
 attempt 1 also pages the last known cell's gNB (A), so it is 2/2, and the
@@ -362,7 +362,8 @@ idle, is not paged.
 
 ### Baseline vs mode: the page
 
-`nwdaf-mobility` (`20261114T224054Z`), in order:
+`nwdaf-mobility` (`20261114T224054Z`), in order. This run is of an older version; newer ones print
+`ue=ue-<8 hex digits>` in place of the SUPI:
 
 ```
 smfd  22:51:49.821 PFCP Session Report Request: SEID=0x0001000000000002, seq=48, peer=10.10.5.190:8805

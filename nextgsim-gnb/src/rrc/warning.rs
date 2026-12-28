@@ -49,7 +49,7 @@ pub struct WarningCell {
 impl WarningCell {
     /// The cell `config` describes.
     pub fn from_config(config: &GnbConfig) -> Self {
-        let plmn_identity = config.plmn.encode();
+        let plmn_identity = config.plmn.to_ran_octets();
         let octets = |value: u32| {
             let [_, a, b, c] = value.to_be_bytes();
             [a, b, c]

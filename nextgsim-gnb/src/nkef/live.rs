@@ -262,7 +262,7 @@ pub fn guami_key(mcc: &str, mnc: &str, amf_id_hex: &str) -> String {
 
 /// [`guami_key`] of an NGAP GUAMI (TS 38.413 §9.3.3.3).
 pub fn ngap_guami_key(plmn: [u8; 3], region: u8, set: u16, pointer: u8) -> String {
-    let p = Plmn::decode(plmn);
+    let p = Plmn::from_ran_octets(plmn);
     let mnc = if p.long_mnc {
         format!("{:03}", p.mnc)
     } else {
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn an_ngap_guami_keys_as_the_nrf_names_it() {
         // PLMN 001/01, region 2, set 0x155, pointer 0x2a: AmfId 0x02556a.
-        let plmn = Plmn::new(1, 1, false).encode();
+        let plmn = Plmn::new(1, 1, false).to_ran_octets();
         assert_eq!(ngap_guami_key(plmn, 2, 0x155, 0x2a), "001-01-02556a");
         assert_eq!(guami_key("001", "01", "02556A"), "001-01-02556a");
     }

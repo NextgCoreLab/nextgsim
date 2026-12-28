@@ -473,7 +473,7 @@ fn serving_network_refusal(
     config: &nextgsim_common::config::GnbConfig,
     list: &MobilityRestrictions,
 ) -> Option<(&'static str, RadioNetworkCause)> {
-    if list.serving_plmn != config.plmn.encode() {
+    if list.serving_plmn != config.plmn.to_ran_octets() {
         return Some((
             "its serving PLMN is not the one of this cell",
             RadioNetworkCause::HoTargetNotAllowed,
@@ -1276,7 +1276,7 @@ impl NgapTask {
         let config = &self.task_base.config;
 
         // Build PLMN identity bytes
-        let plmn_bytes = config.plmn.encode();
+        let plmn_bytes = config.plmn.to_ran_octets();
 
         // Build supported TA list
         let slice_support: Vec<SNssai> = config
@@ -4045,7 +4045,7 @@ impl NgapTask {
                 sd: s.sd,
             })
             .collect();
-        let serving_plmn = self.task_base.config.plmn.encode();
+        let serving_plmn = self.task_base.config.plmn.to_ran_octets();
 
         // Convert RRC establishment cause to NGAP value
         let rrc_cause = match rrc_establishment_cause {
@@ -4675,7 +4675,7 @@ impl NgapTask {
         enquire_if_absent: bool,
         refresh: bool,
     ) {
-        let plmn = self.task_base.config.plmn.encode();
+        let plmn = self.task_base.config.plmn.to_ran_octets();
         let Some(ctx) = self.ue_contexts.get_mut(&ue_id) else {
             return;
         };
@@ -4751,7 +4751,7 @@ impl NgapTask {
         &mut self,
         mapping: nextgsim_ngap::procedures::ue_radio_capability::UeRadioCapabilityIdMappingResponseData,
     ) {
-        let plmn = self.task_base.config.plmn.encode();
+        let plmn = self.task_base.config.plmn.to_ran_octets();
         self.racs_cache.insert(
             (plmn, mapping.ue_radio_capability_id.clone()),
             mapping.ue_radio_capability.clone(),
@@ -4888,7 +4888,7 @@ impl NgapTask {
 
         if let Some(cap) = req.ue_radio_capability.as_deref() {
             if let Some(id) = req.ue_radio_capability_id.clone() {
-                let plmn = self.task_base.config.plmn.encode();
+                let plmn = self.task_base.config.plmn.to_ran_octets();
                 self.racs_cache.insert((plmn, id), cap.to_vec());
             }
             self.send_capability_check_response(&check, Some(cap)).await;
@@ -5792,7 +5792,7 @@ impl NgapTask {
     /// association, so it has the Global RAN Node ID (TS 38.412 §7).
     async fn send_ran_configuration_update(&mut self, amf_id: i32, on_new_association: bool) {
         let config = &self.task_base.config;
-        let plmn_bytes = config.plmn.encode();
+        let plmn_bytes = config.plmn.to_ran_octets();
         let slice_support: Vec<SNssai> = config
             .nssai
             .iter()
@@ -6070,7 +6070,7 @@ impl NgapTask {
     /// (logged) basis.
     async fn handle_paging(&mut self, client_id: i32, paging: PagingData) {
         let config = &self.task_base.config;
-        let served_plmn = config.plmn.encode();
+        let served_plmn = config.plmn.to_ran_octets();
         let served_tac = [
             ((config.tac >> 16) & 0xFF) as u8,
             ((config.tac >> 8) & 0xFF) as u8,
@@ -7528,8 +7528,8 @@ impl NgapTask {
         let stream = ctx.stream_id;
 
         let config = &self.task_base.config;
-        let plmn_bytes = config.plmn.encode();
-        let target_plmn_bytes = request.target_plmn.unwrap_or(config.plmn).encode();
+        let plmn_bytes = config.plmn.to_ran_octets();
+        let target_plmn_bytes = request.target_plmn.unwrap_or(config.plmn).to_ran_octets();
         let target_tac_bytes = tac_octets(request.target_tac);
         // TS 23.501 §5.3.4.1: the node chooses the target cell with regard to the
         // restrictions. Checked here for every trigger; RRC leaves the forbidden
@@ -7804,7 +7804,7 @@ impl NgapTask {
         };
         let config = &self.task_base.config;
         let gnb = GnbId {
-            plmn_identity: config.plmn.encode(),
+            plmn_identity: config.plmn.to_ran_octets(),
             gnb_id_value: config.gnb_id(),
             gnb_id_length: config.gnb_id_length,
         };
@@ -8421,7 +8421,7 @@ impl NgapTask {
             .iter()
             .filter(|n| {
                 ctx.handover_refusal(
-                    n.plmn.unwrap_or(config.plmn).encode(),
+                    n.plmn.unwrap_or(config.plmn).to_ran_octets(),
                     tac_octets(n.tac),
                     config.emergency_arp_priority_level,
                 )
@@ -8587,7 +8587,7 @@ impl NgapTask {
         let ss_rsrp = config.nrppa_serving_rsrp_dbm.clamp(-156, -31) + 156;
 
         NrppaCellInfo {
-            plmn_identity: config.plmn.encode(),
+            plmn_identity: config.plmn.to_ran_octets(),
             // NRCellIdentifier is BIT STRING (SIZE(36)), so only the low 36 bits
             // of the configured NCI are on the wire.
             nr_cell_identity: config.nci & 0xF_FFFF_FFFF,
@@ -8934,7 +8934,7 @@ impl NgapTask {
         paging: &nextgsim_ngap::procedures::mbs::MulticastGroupPagingData,
     ) {
         let config = &self.task_base.config;
-        let served_plmn = config.plmn.encode();
+        let served_plmn = config.plmn.to_ran_octets();
         let served_tac = [
             ((config.tac >> 16) & 0xFF) as u8,
             ((config.tac >> 8) & 0xFF) as u8,
@@ -9561,6 +9561,7 @@ pub(crate) mod tests {
     mod data_forwarding;
     mod drb_identities;
     mod location_reporting;
+    mod plmn_octets;
     mod qos_flows;
     mod tnl_associations;
 
@@ -10623,7 +10624,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_paging_matching_tai_triggers_rrc() {
         let config = test_config();
-        let served_plmn = config.plmn.encode();
+        let served_plmn = config.plmn.to_ran_octets();
         let served_tac = [
             ((config.tac >> 16) & 0xFF) as u8,
             ((config.tac >> 8) & 0xFF) as u8,
@@ -18775,7 +18776,10 @@ pub(crate) mod tests {
         // The serving cell is this gNB's configured cell, reached through the
         // production config rather than a test constant.
         let config = test_config();
-        assert_eq!(result.serving_cell_id.plmn_identity.0, config.plmn.encode());
+        assert_eq!(
+            result.serving_cell_id.plmn_identity.0,
+            config.plmn.to_ran_octets()
+        );
         let nrppa::NG_RANCell::NR_CellID(nci) = &result.serving_cell_id.ng_ra_ncell else {
             panic!("a gNB must report an NR cell identity");
         };
@@ -19829,7 +19833,7 @@ pub(crate) mod tests {
             drain_rrc_capability(&mut rrc_rx),
             vec![(1, Some(vec![9, 9]))]
         );
-        let plmn = test_config().plmn.encode();
+        let plmn = test_config().plmn.to_ran_octets();
         assert_eq!(task.racs_cache.get(&(plmn, vec![0x77])), Some(vec![9, 9]));
     }
 
@@ -19958,7 +19962,7 @@ pub(crate) mod tests {
         assert!(drain_rrc_capability(&mut rrc_rx).contains(&(1, Some(vec![7, 7]))));
         assert_eq!(
             task.racs_cache
-                .get(&(task.task_base.config.plmn.encode(), vec![0x31])),
+                .get(&(task.task_base.config.plmn.to_ran_octets(), vec![0x31])),
             Some(vec![7, 7]),
             "the pair is cached"
         );
@@ -20105,7 +20109,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             task.racs_cache
-                .get(&(task.task_base.config.plmn.encode(), vec![0x60])),
+                .get(&(task.task_base.config.plmn.to_ran_octets(), vec![0x60])),
             Some(expected),
             "cached under the ID"
         );

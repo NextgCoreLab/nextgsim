@@ -158,7 +158,7 @@ impl Gnb {
     fn choices(&mut self) -> [AmfChoice; 2] {
         let mut choose = |ue_id| {
             let choice = self.task.choose_amf(&NewUe {
-                plmn: test_config().plmn.encode(),
+                plmn: test_config().plmn.to_ran_octets(),
                 requested: &[],
                 registered: None,
                 cause: RrcEstablishmentCauseValue::MoSignalling,
@@ -192,7 +192,7 @@ async fn an_additional_association_starts_with_a_ran_configuration_update() {
     assert_eq!(
         update.global_ran_node_id,
         Some(GnbId {
-            plmn_identity: test_config().plmn.encode(),
+            plmn_identity: test_config().plmn.to_ran_octets(),
             gnb_id_value: 1,
             gnb_id_length: 32,
         })
@@ -357,7 +357,7 @@ async fn ng_removal_ends_the_interface_1042() {
         let mut gnb = Gnb::asking_for_removal().await;
         let config = &gnb.task.task_base.config;
         let node = decode_ng_removal_request(&gnb.last).expect("a request");
-        assert_eq!(node.plmn_identity, config.plmn.encode());
+        assert_eq!(node.plmn_identity, config.plmn.to_ran_octets());
         assert_eq!(node.gnb_id_value, config.gnb_id());
         assert_eq!(node.gnb_id_length, config.gnb_id_length);
         assert!(gnb.task.ue_contexts.contains_key(&UE), "before the answer");

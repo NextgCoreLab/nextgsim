@@ -2601,7 +2601,7 @@ impl RrcTask {
             )
         });
         Some(RegisteredAmf {
-            plmn: Some(plmn.encode()),
+            plmn: Some(plmn.to_ran_octets()),
             amf_region_id: Some(amf.amf_region_id),
             amf_set_id: amf.amf_set_id,
             amf_pointer: amf.amf_pointer,
@@ -6253,13 +6253,13 @@ mod tests {
                 random.clone(),
                 None,
                 Some(guami(None)),
-                from_guami(test_config().plmn.encode()),
+                from_guami(test_config().plmn.to_ran_octets()),
             ),
             (
                 random,
                 None,
                 Some(guami(Some(other_plmn))),
-                from_guami([0x13, 0x40, 0x62]),
+                from_guami([0x13, 0x20, 0x46]),
             ),
         ] {
             let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =

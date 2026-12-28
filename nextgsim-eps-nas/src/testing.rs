@@ -64,6 +64,11 @@ impl Mme {
 
     /// An AV for SQN `sqn` with a chosen RAND.
     pub fn with_rand(sqn: u64, rand: [u8; 16]) -> Self {
+        Self::of_network(sqn, rand, Plmn::new(999, 70, false).to_nas_octets())
+    }
+
+    /// An AV for the serving network `sn_id` (TS 33.401 §A.2, the octets of its PLMN).
+    pub fn of_network(sqn: u64, rand: [u8; 16], sn_id: [u8; 3]) -> Self {
         let m = Milenage::new(&K, &OPC);
         let sqn_b: [u8; 6] = sqn.to_be_bytes()[2..].try_into().unwrap();
         let ak = m.f5(&rand);
@@ -76,7 +81,7 @@ impl Mme {
         let kasme = derive_kasme(
             &m.f3(&rand),
             &m.f4(&rand),
-            &Plmn::new(999, 70, false).encode(),
+            &sn_id,
             autn[..6].try_into().unwrap(),
         );
         Self {

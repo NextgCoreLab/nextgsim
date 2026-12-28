@@ -23,11 +23,13 @@ const ERROR_INDICATION_CRITICALITY: u8 = Criticality::IGNORE;
 pub const MAX_KNOWN_PROCEDURE_CODE: u8 = ID_S1_REMOVAL;
 
 fn plmn_identity(p: &Plmn) -> PLMNidentity {
-    TBCD_STRING(p.encode().to_vec())
+    TBCD_STRING(p.to_ran_octets().to_vec())
 }
 
 fn decode_plmn(p: &PLMNidentity) -> Option<Plmn> {
-    <[u8; 3]>::try_from(p.0.as_slice()).ok().map(Plmn::decode)
+    <[u8; 3]>::try_from(p.0.as_slice())
+        .ok()
+        .map(Plmn::from_ran_octets)
 }
 
 /// The leftmost-bit-first BIT STRING of `value` in `bits` bits.

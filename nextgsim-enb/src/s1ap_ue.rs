@@ -19,7 +19,7 @@ pub const MAX_ENB_UE_S1AP_ID: u32 = (1 << 24) - 1;
 const NAS_PROCEDURE_CRITICALITY: u8 = Criticality::IGNORE;
 
 fn plmn_identity(p: &Plmn) -> PLMNidentity {
-    TBCD_STRING(p.encode().to_vec())
+    TBCD_STRING(p.to_ran_octets().to_vec())
 }
 
 fn bit_string(value: u32, bits: u32) -> bitvec::vec::BitVec<u8, bitvec::order::Msb0> {
@@ -408,7 +408,7 @@ fn handle_paging(paging: &Paging) -> S1Inbound {
                             let TAIList_EntryValue::Id_TAIItem(item) = &e.value;
                             let plmn = <[u8; 3]>::try_from(item.tai.plm_nidentity.0.as_slice())
                                 .ok()
-                                .map(Plmn::decode)?;
+                                .map(Plmn::from_ran_octets)?;
                             let tac = <[u8; 2]>::try_from(item.tai.tac.0.as_slice())
                                 .ok()
                                 .map(u16::from_be_bytes)?;

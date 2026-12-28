@@ -70,8 +70,8 @@ async fn the_list_of_the_amf_is_stored_and_replaced() {
     let (mut gnb, ran) = gnb_with_ue().await;
     let first = MobilityRestrictions {
         serving_nid: Some(0x7AB_0123_4567),
-        equivalent_plmns: vec![EQUIVALENT.encode()],
-        nr_restricted_plmns: vec![EQUIVALENT.encode()],
+        equivalent_plmns: vec![EQUIVALENT.to_ran_octets()],
+        nr_restricted_plmns: vec![EQUIVALENT.to_ran_octets()],
         ..forbids(3)
     };
     let steps = [
@@ -121,7 +121,7 @@ fn handover_request(list: Option<MobilityRestrictions>) -> Vec<u8> {
 async fn a_handover_request_for_another_network_fails() {
     let nid = 0x7AB_0123_4567;
     let plmn = MobilityRestrictions {
-        serving_plmn: EQUIVALENT.encode(),
+        serving_plmn: EQUIVALENT.to_ran_octets(),
         equivalent_plmns: vec![HOME],
         ..no_restrictions()
     };
@@ -168,7 +168,7 @@ async fn no_handover_is_started_to_a_target_that_the_list_forbids() {
         ..no_restrictions()
     };
     let other_plmn = MobilityRestrictions {
-        serving_plmn: EQUIVALENT.encode(),
+        serving_plmn: EQUIVALENT.to_ran_octets(),
         ..no_restrictions()
     };
     for (list, allowed) in [
@@ -195,7 +195,10 @@ async fn no_handover_is_started_to_a_target_that_the_list_forbids() {
 /// HANDOVER REQUIRED names its PLMN.
 #[tokio::test]
 async fn an_equivalent_plmn_is_a_target() {
-    for (equivalent_plmns, allowed) in [(vec![EQUIVALENT.encode()], true), (Vec::new(), false)] {
+    for (equivalent_plmns, allowed) in [
+        (vec![EQUIVALENT.to_ran_octets()], true),
+        (Vec::new(), false),
+    ] {
         let (mut gnb, _) = gnb_with_ue().await;
         let list = MobilityRestrictions {
             equivalent_plmns,
@@ -217,12 +220,15 @@ async fn an_equivalent_plmn_is_a_target() {
         assert_eq!(sent.len(), usize::from(allowed));
         for (_, _, pdu) in sent {
             let required = decode_handover_required(&pdu).expect("HANDOVER REQUIRED");
-            let selected_tai = [&EQUIVALENT.encode()[..], &[0, 0, 1]].concat();
+            let selected_tai = [&EQUIVALENT.to_ran_octets()[..], &[0, 0, 1]].concat();
             assert!(pdu.windows(6).any(|octets| octets == selected_tai));
             let container =
                 decode_source_to_target_container(&required.source_to_target_transparent_container)
                     .expect("container");
-            assert_eq!(container.target_cell.plmn_identity, EQUIVALENT.encode());
+            assert_eq!(
+                container.target_cell.plmn_identity,
+                EQUIVALENT.to_ran_octets()
+            );
             assert_eq!(container.visited_cells[0].plmn_identity, HOME);
         }
     }

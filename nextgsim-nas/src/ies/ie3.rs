@@ -420,7 +420,7 @@ impl InformationElement3 for Ie5gsTrackingAreaIdentity {
 
     fn decode(stream: &OctetView) -> Result<Self, Ie3Error> {
         let plmn_bytes = [stream.read(), stream.read(), stream.read()];
-        let plmn = Plmn::decode(plmn_bytes);
+        let plmn = Plmn::from_nas_octets(plmn_bytes);
         let tac = stream.read_u24();
         Ok(Self {
             tai: Tai::new(plmn, tac),

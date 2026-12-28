@@ -115,7 +115,7 @@ impl Grid {
         };
         let own_len = config.gnb_id_length.clamp(22, 32);
         Self {
-            plmn: config.plmn.encode(),
+            plmn: config.plmn.to_ran_octets(),
             own: GridCell {
                 nci: config.nci & 0xF_FFFF_FFFF,
                 gnb_id: config.gnb_id(),
@@ -504,7 +504,7 @@ mod tests {
                 position: nextgsim_common::config::SimPosition { x: 0, y: 99, z: 0 },
             });
         let g = Grid::from_config(&cfg);
-        assert_eq!(g.plmn, cfg.plmn.encode());
+        assert_eq!(g.plmn, cfg.plmn.to_ran_octets());
         assert_eq!((g.own.nci, g.own.gnb_id, g.own.gnb_id_len), (0x10, 1, 32));
         assert_eq!(
             g.neighbours

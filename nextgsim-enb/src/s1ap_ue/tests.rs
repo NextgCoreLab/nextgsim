@@ -413,3 +413,55 @@ fn an_erab_setup_response_lists_only_what_it_has() {
         ]
     );
 }
+
+/// nextgcore #3738: 310/410 is `13 40 01` in the location of a UE and in a PAGING, the order of
+/// TS 36.413 §9.2.3.8.
+#[test]
+fn a_3_digit_mnc_has_the_order_of_s1ap_3738() {
+    let plmn = Plmn::new(310, 410, true);
+    let octets = [0x13, 0x40, 0x01];
+    let place = UeLocation { plmn, ..location() };
+    assert_eq!(tai(&place).plm_nidentity.0, octets);
+    assert_eq!(ecgi(&place).plm_nidentity.0, octets);
+
+    let entry = |id, value| PagingProtocolIEs_Entry {
+        id: ProtocolIE_ID(id),
+        criticality: Criticality(Criticality::IGNORE),
+        value,
+    };
+    let index = UEIdentityIndexValue(bit_string(1, 10));
+    let identity = UEPagingID::S_TMSI(S_TMSI {
+        mmec: MME_Code(vec![1]),
+        m_tmsi: M_TMSI(vec![0, 0, 0, 5]),
+        ie_extensions: None,
+    });
+    let tais = TAIList(vec![TAIList_Entry {
+        id: ProtocolIE_ID(ID_TAI_ITEM),
+        criticality: Criticality(Criticality::IGNORE),
+        value: TAIList_EntryValue::Id_TAIItem(TAIItem {
+            tai: tai(&place),
+            ie_extensions: None,
+        }),
+    }]);
+    let paging = Paging {
+        protocol_i_es: PagingProtocolIEs(vec![
+            entry(
+                ID_UE_IDENTITY_INDEX_VALUE,
+                PagingProtocolIEs_EntryValue::Id_UEIdentityIndexValue(index),
+            ),
+            entry(
+                ID_UE_PAGING_ID,
+                PagingProtocolIEs_EntryValue::Id_UEPagingID(identity),
+            ),
+            entry(
+                ID_CN_DOMAIN,
+                PagingProtocolIEs_EntryValue::Id_CNDomain(CNDomain(CNDomain::PS)),
+            ),
+            entry(ID_TAI_LIST, PagingProtocolIEs_EntryValue::Id_TAIList(tais)),
+        ]),
+    };
+    let S1Inbound::Paging(request) = handle_paging(&paging) else {
+        panic!("a PAGING");
+    };
+    assert_eq!(request.tais, [(plmn, 1)]);
+}

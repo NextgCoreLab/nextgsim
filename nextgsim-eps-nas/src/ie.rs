@@ -212,7 +212,7 @@ impl EpsMobileIdentity {
             Self::Guti(g) => {
                 // Octet 3: 1111 | odd/even 0 | type 110.
                 let mut out = vec![0xF0 | ID_TYPE_GUTI];
-                out.extend_from_slice(&g.plmn.encode());
+                out.extend_from_slice(&g.plmn.to_nas_octets());
                 out.extend_from_slice(&g.mme_group_id.to_be_bytes());
                 out.push(g.mme_code);
                 out.extend_from_slice(&g.m_tmsi.to_be_bytes());
@@ -232,7 +232,7 @@ impl EpsMobileIdentity {
                     return Err(NasDecodeError::Invalid("GUTI length"));
                 }
                 Ok(Self::Guti(Guti {
-                    plmn: Plmn::decode([v[1], v[2], v[3]]),
+                    plmn: Plmn::from_nas_octets([v[1], v[2], v[3]]),
                     mme_group_id: u16::from_be_bytes([v[4], v[5]]),
                     mme_code: v[6],
                     m_tmsi: u32::from_be_bytes([v[7], v[8], v[9], v[10]]),
@@ -433,7 +433,7 @@ pub fn decode_tai_list(v: &[u8]) -> Result<Vec<Tai>, NasDecodeError> {
         match (head >> 5) & 0x03 {
             0 => {
                 let p = r.bytes(3)?;
-                let plmn = Plmn::decode([p[0], p[1], p[2]]);
+                let plmn = Plmn::from_nas_octets([p[0], p[1], p[2]]);
                 for _ in 0..n {
                     let t = r.bytes(2)?;
                     out.push(Tai {
@@ -444,7 +444,7 @@ pub fn decode_tai_list(v: &[u8]) -> Result<Vec<Tai>, NasDecodeError> {
             }
             1 => {
                 let p = r.bytes(3)?;
-                let plmn = Plmn::decode([p[0], p[1], p[2]]);
+                let plmn = Plmn::from_nas_octets([p[0], p[1], p[2]]);
                 let t = r.bytes(2)?;
                 let first = u16::from_be_bytes([t[0], t[1]]);
                 for i in 0..n {
@@ -459,7 +459,7 @@ pub fn decode_tai_list(v: &[u8]) -> Result<Vec<Tai>, NasDecodeError> {
                     let p = r.bytes(3)?;
                     let t = r.bytes(2)?;
                     out.push(Tai {
-                        plmn: Plmn::decode([p[0], p[1], p[2]]),
+                        plmn: Plmn::from_nas_octets([p[0], p[1], p[2]]),
                         tac: u16::from_be_bytes([t[0], t[1]]),
                     });
                 }
@@ -679,6 +679,26 @@ mod tests {
         // Type 10, one TAI.
         let t2 = decode_tai_list(&[0x40, 0x99, 0xF9, 0x07, 0x00, 0x03]).unwrap();
         assert_eq!(t2[0].plmn, Plmn::new(999, 70, false));
+    }
+
+    /// nextgcore #3738: NAS keeps the order of TS 24.008 §10.5.1.13, 310/410 is `13 00 14`.
+    #[test]
+    fn a_3_digit_mnc_has_the_order_of_nas_3738() {
+        let plmn = Plmn::new(310, 410, true);
+        let guti = EpsMobileIdentity::Guti(Guti {
+            plmn,
+            mme_group_id: 2,
+            mme_code: 1,
+            m_tmsi: 5,
+        });
+        let octets = [0xF6, 0x13, 0x00, 0x14, 0, 2, 1, 0, 0, 0, 5];
+        assert_eq!(guti.encode(), octets);
+        assert_eq!(EpsMobileIdentity::decode(&octets).unwrap(), guti);
+        // The three types of a TAI list, each with TAC 7.
+        for kind in [0x00, 0x20, 0x40] {
+            let list = decode_tai_list(&[kind, 0x13, 0x00, 0x14, 0, 7]).unwrap();
+            assert_eq!(list, [Tai { plmn, tac: 7 }], "type {kind:#x}");
+        }
     }
 
     #[test]

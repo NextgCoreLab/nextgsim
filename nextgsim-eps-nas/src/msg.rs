@@ -207,7 +207,7 @@ impl AttachRequest {
         if let Some(tai) = self.last_visited_tai {
             // IEI 52, TV 6 (§9.9.3.32).
             out.push(0x52);
-            out.extend_from_slice(&tai.plmn.encode());
+            out.extend_from_slice(&tai.plmn.to_nas_octets());
             out.extend_from_slice(&tai.tac.to_be_bytes());
         }
         out
@@ -261,7 +261,7 @@ impl TrackingAreaUpdateRequest {
         }
         if let Some(tai) = self.last_visited_tai {
             out.push(0x52);
-            out.extend_from_slice(&tai.plmn.encode());
+            out.extend_from_slice(&tai.plmn.to_nas_octets());
             out.extend_from_slice(&tai.tac.to_be_bytes());
         }
         if let Some(s) = self.eps_bearer_context_status {
@@ -1050,6 +1050,38 @@ mod tests {
                 0x0A, 0x00
             ]
         );
+    }
+
+    /// nextgcore #3738: the last visited TAI (IEI 52) has the PLMN in the order of NAS.
+    #[test]
+    fn the_last_visited_tai_has_the_order_of_nas_3738() {
+        let plmn = Plmn::new(310, 410, true);
+        let tai = [0x52, 0x13, 0x00, 0x14, 0x00, 0x07];
+        let attach = AttachRequest {
+            ksi: NasKsi::NO_KEY,
+            attach_type: EpsAttachType::Eps,
+            identity: EpsMobileIdentity::Imsi("310410000000001".into()),
+            ue_network_capability: UeNetworkCapability::from_algorithms(&[2], &[2]),
+            esm_message: vec![0],
+            last_visited_tai: Some(Tai { plmn, tac: 7 }),
+        };
+        assert!(attach.encode().ends_with(&tai));
+        let update = TrackingAreaUpdateRequest {
+            update_type: EpsUpdateType::Periodic,
+            active: false,
+            ksi: NasKsi::NO_KEY,
+            old_guti: Guti {
+                plmn,
+                mme_group_id: 2,
+                mme_code: 1,
+                m_tmsi: 5,
+            },
+            ue_network_capability: None,
+            last_visited_tai: Some(Tai { plmn, tac: 7 }),
+            eps_bearer_context_status: None,
+        };
+        let update = update.encode();
+        assert_eq!(update[update.len() - 7..update.len() - 1], tai);
     }
 
     #[test]
