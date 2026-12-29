@@ -6130,22 +6130,32 @@ impl NgapTask {
     /// timer TNGRELOCoverall, the NG-RAN node shall stop the timer TNGRELOCoverall
     /// and continue to serve the UE" (#538). The return is an RRC re-establishment
     /// committed on this gNB, for example after T304 expired at the target.
+    ///
+    /// TS 23.502 §4.11.1.2.3: "A handover cancel message shall also be sent by the source RAN
+    /// node after a handover command message is sent to the UE for the case where the handover
+    /// fails and the UE returns to the old cell", for the resources reserved at the target
+    /// (#1073).
     async fn handle_ue_reestablished(&mut self, ue_id: i32) {
         if let Some(ctx) = self.ue_contexts.get_mut(&ue_id) {
             ctx.release_if_handover_fails = false;
         }
-        if self
+        let returned = self
             .guard_timers
-            .cancel(GuardTimer::HandoverOverall { ue_id })
-        {
+            .cancel(GuardTimer::HandoverOverall { ue_id });
+        if returned {
             info!(
                 "UE[{ue_id}] returned to the source by RRC re-establishment: \
                  TNGRELOCoverall stopped, the UE is served here"
             );
             self.stop_forwarding(ue_id).await;
+            // It tells the NKEF agent as well.
+            self.send_handover_cancel(ue_id, RadioNetworkCause::HandoverCancelled)
+                .await;
         }
         #[cfg(feature = "nextgsim-nkef")]
-        self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCancelled);
+        if !returned {
+            self.offer_to_nkef(ue_id, crate::nkef::live::Event::HandoverCancelled);
+        }
     }
 
     /// TNGRELOCoverall expired at the source (TS 38.413 §8.3.3.4, §8.4.1.2; #538):
@@ -16389,14 +16399,35 @@ pub(crate) mod tests {
     }
 
     /// #538, §8.3.3.4: a UE that returns to the source (RRC re-establishment
-    /// committed here) stops TNGRELOCoverall and stays served.
+    /// committed here) stops TNGRELOCoverall and stays served. The handover is
+    /// cancelled, once (#1073, TS 23.502 §4.11.1.2.3).
     #[tokio::test]
     async fn a_ue_returning_by_reestablishment_stops_tngreloc_overall() {
-        let (mut task, mut sctp_rx, _, _, _) = handed_over(17).await;
+        let (mut task, mut sctp_rx, ran_ue_ngap_id, _, _) = handed_over(17).await;
         task.handle_ue_reestablished(17).await;
         assert!(!task
             .guard_timers
             .is_pending(GuardTimer::HandoverOverall { ue_id: 17 }));
+        let bytes = next_sctp_pdu(&mut sctp_rx).expect("a Handover Cancel");
+        let cancel = nextgsim_ngap::procedures::handover::decode_handover_cancel(&bytes)
+            .expect("the PDU must decode as Handover Cancel");
+        assert_eq!(cancel.amf_ue_ngap_id, 4242);
+        assert_eq!(cancel.ran_ue_ngap_id, ran_ue_ngap_id);
+        assert!(
+            matches!(
+                cancel.cause,
+                NgSetupFailureCause::RadioNetwork(RadioNetworkCause::HandoverCancelled)
+            ),
+            "{:?}",
+            cancel.cause
+        );
+        // A PDU session request of the AMF waits for the acknowledge, as after any cancel.
+        assert!(task
+            .guard_timers
+            .is_pending(GuardTimer::HandoverCancelAck { ue_id: 17 }));
+        // The next re-establishment is of no handover.
+        task.handle_ue_reestablished(17).await;
+        assert!(next_sctp_pdu(&mut sctp_rx).is_none());
         task.process_expired_guard_timers(Instant::now() + Duration::from_secs(3600))
             .await;
         assert!(
