@@ -34,6 +34,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use nextgsim_common::config::GnbConfig;
+use nextgsim_common::geo::GeoLocation;
+use nextgsim_common::satellite::{CellSite, Orbit};
 use nextgsim_common::OctetString;
 use nextgsim_common::SNssai;
 use nextgsim_ngap::procedures::initial_ue_message::NrCgi;
@@ -314,6 +316,10 @@ pub enum GnbCliCommandType {
         /// Which AMF (its SCTP client ID), or `None` for every Ready AMF
         amf_id: Option<i32>,
     },
+    /// Show whether the cell is on a satellite, or change it (#1066)
+    Satellite(Option<SatelliteSwitch>),
+    /// Show where the antenna is, or move it (#1066)
+    Location(Option<GeoLocation>),
     /// Ask an AMF to remove the NG interface (TS 38.413 §8.7.9, #1042). By command only:
     /// when a node removes it is left to the operator.
     NgRemoval {
@@ -334,6 +340,15 @@ pub enum GnbCliCommandType {
         /// The PDU session ID whose next setup fails (1..=15)
         psi: u8,
     },
+}
+
+/// What `nr-cli` does with the satellite switch of a cell (#1066).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SatelliteSwitch {
+    /// On a satellite, of this kind if one is given
+    On(Option<Orbit>),
+    /// On the ground
+    Off,
 }
 
 /// What the RRC plane tells NGAP to start a handover with (issue #39).
@@ -624,19 +639,6 @@ pub enum NgapMessage {
         /// Surviving sessions whose QoS flows changed state: (PSI, flows)
         notified_sessions: Vec<(u8, Vec<NotifiedQosFlow>)>,
     },
-    /// NTN timing info received from AMF (NTN extension IE in NG Setup Response)
-    NtnTimingInfoReceived {
-        /// Satellite type
-        satellite_type: String,
-        /// Satellite ID
-        satellite_id: u32,
-        /// Propagation delay in microseconds
-        propagation_delay_us: u64,
-        /// Common timing advance in microseconds
-        common_ta_us: u64,
-        /// K-offset for HARQ timing
-        k_offset: u16,
-    },
 }
 
 /// The establishment cause of a UE that fell back from a re-establishment, or from a resume
@@ -768,6 +770,8 @@ pub enum RrcMessage {
         /// UE ID
         ue_id: i32,
     },
+    /// The cell went to a satellite or to the ground, or moved (from the CLI, #1066)
+    SiteChanged,
     /// The COUNTs of a UE's DRBs (from RLS), as [`RlsMessage::ReadDrbCounts`] asked
     DrbCounts {
         /// UE ID
@@ -2104,6 +2108,9 @@ pub struct GnbTaskBase {
     /// How far each UE the RLS hears is from this gNB (written by RLS, read by
     /// NGAP for the NRPPa gNB Rx-Tx measurement, #347).
     pub ue_distances: UeDistances,
+    /// Whether the cell is on a satellite and where its antenna is (written by the
+    /// CLI, read by RRC and NGAP for SIB19 and by RLS for the delay, #1066).
+    pub site: CellSite,
     /// User data dropped between the GTP and RLS tasks (written by them, read by
     /// the CLI's `status`, #868).
     pub user_plane_drops: crate::queues::UserPlaneDrops,
@@ -2260,6 +2267,11 @@ impl GnbTaskBase {
             .and_then(|s| s.link_consent)
             .is_some_and(|c| c.default);
 
+        // `nr-gnb` has refused a file that describes no site (`validate_gnb_config`).
+        let site = CellSite::from_config(&config).unwrap_or_else(|e| {
+            tracing::error!("The cell is on the ground at 0 N 0 E: {e}");
+            CellSite::default()
+        });
         let base = Self {
             config: Arc::new(config),
             app_tx: TaskHandle::new(app_tx),
@@ -2270,6 +2282,7 @@ impl GnbTaskBase {
             sctp_tx: TaskHandle::new(sctp_tx),
             sixg: None,
             ue_distances: UeDistances::default(),
+            site,
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
             signalling_backlogs: crate::queues::SignallingBacklogs::default(),
             task_failures: TaskFailures::default(),

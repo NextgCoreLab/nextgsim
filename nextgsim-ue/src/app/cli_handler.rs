@@ -15,6 +15,7 @@
 //! - `ps-release` - Release a PDU session
 //! - `ps-release-all` - Release all PDU sessions
 //! - `enable-5gs` - Enable 5GS services again after a switch-off
+//! - `location` - Display or change where the UE is on the globe
 //!
 //! # Reference
 //!
@@ -25,6 +26,8 @@ use std::fmt;
 use crate::nas::mm::{DeregistrationCause, MmState, MmSubState, RmState};
 use crate::nas::sm::{ProcedureTransactionManager, SmMessageType, SM_TIMER_T3580, SM_TIMER_T3582};
 use crate::tasks::{CmState, UeCliCommand, UeCliCommandType};
+use crate::whereabouts::Whereabouts;
+use nextgsim_common::geo::GeoLocation;
 
 /// Result of a CLI command execution.
 #[derive(Debug, Clone)]
@@ -181,6 +184,8 @@ pub enum NasAction {
     EmergencyRegister,
     /// Enable 5GS services again (#686)
     Enable5gs,
+    /// The UE moved on the globe: the RRC task calculates its timing again
+    LocationChanged,
 }
 
 /// Public warning messages kept for the `warnings` command.
@@ -207,6 +212,8 @@ pub struct CliHandler {
     warnings: std::collections::VecDeque<crate::rrc::warning::WarningMessage>,
     /// CM state as last published by the NAS task (issue #270)
     cm_state: CmState,
+    /// Where the UE is on the globe
+    whereabouts: Whereabouts,
 }
 
 impl Default for CliHandler {
@@ -226,6 +233,15 @@ impl CliHandler {
             qos_flows: std::collections::BTreeMap::new(),
             warnings: std::collections::VecDeque::new(),
             cm_state: CmState::Idle,
+            whereabouts: Whereabouts::default(),
+        }
+    }
+
+    /// As [`Self::new`], for the UE that is at `whereabouts`.
+    pub fn at(whereabouts: Whereabouts) -> Self {
+        Self {
+            whereabouts,
+            ..Self::new()
         }
     }
 
@@ -275,6 +291,26 @@ impl CliHandler {
             UeCliCommandType::PsReleaseAll => self.handle_ps_release_all(rm_state, mm_state),
             UeCliCommandType::EmergencyRegister => self.handle_emergency_register(mm_state),
             UeCliCommandType::Enable5gs => Self::handle_enable_5gs(mm_state),
+            UeCliCommandType::Location(to) => self.handle_location(*to),
+        }
+    }
+
+    /// Handles the `location` command: moves the UE if asked to, and shows where it is.
+    fn handle_location(&self, to: Option<GeoLocation>) -> (CliCommandResult, NasAction) {
+        let Some(to) = to else {
+            let result = CliCommandResult::ok(self.whereabouts.describe());
+            return (result, NasAction::None);
+        };
+        match self.whereabouts.move_to(to) {
+            // The timing advance follows a moment later: ask again for it.
+            Ok(()) => (
+                CliCommandResult::ok(format!(
+                    "Moved to {}, {}",
+                    to.latitude_deg, to.longitude_deg
+                )),
+                NasAction::LocationChanged,
+            ),
+            Err(e) => (CliCommandResult::error(e), NasAction::None),
         }
     }
 

@@ -19,6 +19,7 @@
 // grant ceiling off `task::MAC_GRANT_BYTES`, so it has to be able to name it. Sharing
 // the constant is what stops the ceiling and the grant it bounds drifting apart. The
 // module stays crate-internal; only `RlsTask` is exported.
+mod space_link;
 pub(crate) mod task;
 
 pub use task::RlsTask;

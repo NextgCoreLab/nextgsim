@@ -1,0 +1,67 @@
+# A UE for the satellite cell of gnb-satellite.yaml, for local testing (host machine):
+# ue-local.yaml plus the location at the end.
+# gNB is running locally at 127.0.0.1:4997
+
+supi:
+  supi_type: Imsi
+  value: "999700000000001"
+
+# SUCI protection (TS 33.501 Annex C): 0=null, 1=Profile A, 2=Profile B.
+# See config/ue.yaml for the Annex C.4 test vector public keys matching the
+# nextgcore hnet provisioning (key id 1 = Profile A, key id 2 = Profile B).
+protection_scheme: 0
+home_network_public_key_id: 0
+home_network_public_key: []
+routing_indicator: "0000"
+
+hplmn:
+  mcc: 999
+  mnc: 70
+  long_mnc: false
+
+# Test key and OPc
+key: [0x46, 0x5B, 0x5C, 0xE8, 0xB1, 0x99, 0xB4, 0x9F, 0xAA, 0x5F, 0x0A, 0x2E, 0xE2, 0x38, 0xA6, 0xBC]
+op: [0xE8, 0xED, 0x28, 0x9D, 0xEB, 0xA9, 0x52, 0xE4, 0x28, 0x3B, 0x54, 0xE8, 0x8E, 0x6D, 0x83, 0x4D]
+op_type: Opc
+
+
+imei: "356938035643803"
+imei_sv: null
+
+supported_algs:
+  nia1: true
+  nia2: true
+  nia3: true
+  nea1: true
+  nea2: true
+  nea3: true
+
+# Local gNB (running on localhost)
+gnb_search_list:
+  - "127.0.0.1"
+
+sessions:
+  - type: Ipv4
+    s_nssai:
+      sst: 1
+      sd: null
+    apn: "internet"
+    is_emergency: false
+
+configured_nssai:
+  slices:
+    - sst: 1
+      sd: null
+
+tun_name: "uesimtun"
+
+# AS security (SRB1 integrity protection and ciphering, TS 33.501 §6.5). The gNB
+# and the UE must be set the same way.
+as_security_enabled: true
+
+# Where the UE is, in Munich. It calculates its timing advance from this and from where
+# SIB19 says that the satellite is. `nr-cli <node> -e "location 52.52 13.40"` moves it.
+location:
+  latitude_deg: 48.14
+  longitude_deg: 11.58
+  altitude_m: 520

@@ -170,6 +170,22 @@ impl AppTask {
             }
         }
 
+        // The UEs learn of it from the system information (#1066)
+        if matches!(
+            command,
+            GnbCliCommandType::Satellite(Some(_)) | GnbCliCommandType::Location(Some(_))
+        ) && !response.is_error
+        {
+            let site = &self.task_base.site;
+            info!(
+                "The cell has moved: {}",
+                site.describe().replace('\n', ", ")
+            );
+            if let Err(e) = self.task_base.rrc_tx.send(RrcMessage::SiteChanged).await {
+                error!("Failed to tell RRC that the cell has moved: {e}");
+            }
+        }
+
         // Handle a UE suspend request (issue #38): the production trigger for
         // RRC_INACTIVE. Sent to RRC and not to NGAP, because suspension is RAN-local
         // and the AMF is deliberately not told -- see `RrcMessage::SuspendUe`.
@@ -716,6 +732,7 @@ mod tests {
             sctp_tx: TaskHandle::new(sctp_tx),
             sixg: None,
             ue_distances: crate::tasks::UeDistances::default(),
+            site: Default::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
             signalling_backlogs: crate::queues::SignallingBacklogs::default(),
             task_failures: crate::tasks::TaskFailures::default(),
@@ -753,6 +770,39 @@ mod tests {
         task.handle_status_update(update);
 
         assert!(task.status_reporter.status().is_ngap_up);
+    }
+
+    /// #1066: RRC hears that the cell has moved, so that the UEs do too. It hears nothing
+    /// when the operator only looks, or when the command is refused.
+    #[tokio::test]
+    async fn rrc_hears_that_the_cell_has_moved_1066() {
+        use crate::tasks::SatelliteSwitch;
+        use nextgsim_common::geo::GeoLocation;
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 16);
+        let mut task = AppTask::new(task_base);
+        let place = |latitude| Some(GeoLocation::new(latitude, 9.0, None));
+        for (command, moves) in [
+            (GnbCliCommandType::Satellite(None), false),
+            (GnbCliCommandType::Location(None), false),
+            (GnbCliCommandType::Location(place(99.0)), false),
+            (GnbCliCommandType::Location(place(48.0)), true),
+            (
+                GnbCliCommandType::Satellite(Some(SatelliteSwitch::On(None))),
+                true,
+            ),
+            (
+                GnbCliCommandType::Satellite(Some(SatelliteSwitch::Off)),
+                true,
+            ),
+        ] {
+            task.handle_cli_command(command.clone(), None).await;
+            let told = matches!(
+                rrc_rx.try_recv(),
+                Ok(TaskMessage::Message(RrcMessage::SiteChanged))
+            );
+            assert_eq!(told, moves, "{command:?}");
+        }
     }
 
     /// The registry's upsert-and-remove semantics, exercised through the message

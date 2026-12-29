@@ -126,7 +126,7 @@ placeholder). "Drives a live path?" is answered for a *default* build/run.
 | UE MINT / UAV | `nextgsim-ue/src/mint/`, `src/uav.rs` | integrated with NextGCore (see note below) | Task spawned but idle by default | unit tests + nextgcore feature E2E |
 | gNB energy saving | `nextgsim-gnb/src/energy/` | prototype (cell sleep model) | No — the gNB does not start it | unit tests |
 | gNB MBS (NGAP) | `nextgsim-gnb/src/mbs_ngap.rs` | partial (Rel-17 MBS session procedures decoded and answered) | Yes — when the AMF sends MBS procedures | unit tests |
-| NTN serving cell (gNB/RRC) | `nextgsim-gnb/src/rrc/system_info.rs` (SIB19), UE timing advance | partial (real SIB19 UPER; one serving cell) | No — only with `ntn_config` | unit tests + `ntn_sib19_timing_e2e` |
+| NTN serving cell (gNB/RRC) | `nextgsim-gnb/src/rrc/system_info.rs` (SIB19), UE timing advance | partial (real SIB19 UPER; one serving cell) | No — only with `ntn_config` or `satellite` | unit tests + `ntn_sib19_timing_e2e` |
 | NTN helpers (gNB) | `nextgsim-gnb/src/rrc/ntn_gnb.rs` | prototype (simplified beam/distance maths) | No | unit tests |
 
 A note on scope: several Rel-17/18 features that *look* adjacent — **RedCap,

@@ -173,6 +173,10 @@ pub struct RlsHeartbeat {
     /// movement. Trailing and optional on the wire: a UE without one sends the
     /// octets it always did, and an older gNB ignores it.
     pub motion: Option<Motion>,
+    /// Where the UE is on the globe, in whole ECEF metres (nextgsim#1066), from a UE
+    /// that knows it. Trailing and optional on the wire, and an older gNB ignores it.
+    /// It gives the delay of the link to a satellite, not the received level.
+    pub globe_m: Option<[i32; 3]>,
 }
 
 /// A UE's motion at the moment of its heartbeat (nextgsim#825).
@@ -198,6 +202,7 @@ impl RlsHeartbeat {
             sim_pos: SimCoord::default(),
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         }
     }
 
@@ -208,6 +213,7 @@ impl RlsHeartbeat {
             sim_pos,
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         }
     }
 
@@ -219,6 +225,7 @@ impl RlsHeartbeat {
             sim_pos: SimCoord::new(whole[0] as i32, whole[1] as i32, whole[2] as i32),
             offset_mm: std::array::from_fn(|i| ((p[i] - whole[i]) * 1000.0).round() as i16),
             motion: None,
+            globe_m: None,
         }
     }
 

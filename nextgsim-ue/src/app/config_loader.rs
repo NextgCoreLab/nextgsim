@@ -66,6 +66,9 @@ pub enum ConfigValidationError {
     /// The simulated motion cannot be run
     #[error("Invalid simulated motion: {0}")]
     InvalidSimMotion(String),
+    /// Unusable `location` (#1066)
+    #[error("{0}")]
+    InvalidLocation(String),
 
     /// What the UE cannot ask the network for
     #[error("power_saving: {0}")]
@@ -222,6 +225,9 @@ pub fn validate_ue_config(config: &UeConfig) -> Result<(), ConfigValidationError
     for entry in &config.gnb_search_list {
         crate::rls::task::parse_gnb_search_entry(entry).map_err(Refused::InvalidGnbAddress)?;
     }
+
+    // #1066: one usable place at most.
+    config.place().map_err(Refused::InvalidLocation)?;
 
     // #462: at most one of sim_route / sim_movement, and a travellable route.
     config
@@ -656,5 +662,20 @@ configured_nssai:
             config.supi = Some(Supi::imsi(supi));
             assert_eq!(validate_ue_config(&config), Ok(()), "{supi}");
         }
+    }
+
+    /// #1066: a location that is not on the globe stops the start.
+    #[test]
+    fn a_location_that_is_none_is_refused_1066() {
+        let at = |latitude| UeConfig {
+            location: Some(nextgsim_common::geo::GeoLocation::new(latitude, 9.0, None)),
+            ..valid_config()
+        };
+        validate_ue_config(&at(48.0)).expect("a location");
+        let refused = validate_ue_config(&at(99.0));
+        assert!(
+            matches!(refused, Err(ConfigValidationError::InvalidLocation(_))),
+            "{refused:?}"
+        );
     }
 }

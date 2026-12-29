@@ -1168,6 +1168,9 @@ impl RlsTask {
         self.cell_search.set_position_m(pos);
         self.cell_search
             .set_velocity_mps(self.task_base.config.sim_velocity_mps_at(elapsed));
+        // How far the UE is from a satellite cell (#1066).
+        self.cell_search
+            .set_globe_m(self.task_base.whereabouts.position_m());
         // nextgsim#469: the truth a sensing demo scores against, once per
         // round, whatever the number of cells this round reaches.
         if let Some(log) = self.truth_log.as_mut() {
@@ -1339,15 +1342,8 @@ impl RlsTask {
     /// records — it is observable, it is derived from the ephemeris, and a receiver
     /// with a slot grid would see it directly.
     ///
-    /// What it deliberately does NOT do is `sleep`. The RLS air interface is loopback
-    /// UDP with no propagation model: there is no delay for an advance to cancel, so
-    /// delaying the `send_to` would make the uplink arrive *late* by the very amount
-    /// the advance exists to remove — applying the compensation backwards. And an
-    /// advance cannot be slept at all, because it moves the transmission earlier than
-    /// now. Adding a propagation delay to the RLS transport so that an advance had
-    /// something to cancel is a change to the air interface every non-NTN scenario
-    /// shares, and is out of this issue's scope; the timing offset recorded here is
-    /// the input such a model would consume.
+    /// It does not make the datagram leave earlier: the gNB holds it for the way to the
+    /// satellite (#1066), and there is no slot grid for which it could be late.
     ///
     /// The Doppler pre-compensation is applied to the transmitter's carrier
     /// (`doppler_hz`), which likewise has no byte on a wire that carries no carrier.
@@ -1429,8 +1425,12 @@ impl RlsTask {
         let now = Instant::now();
         let mut repeat = Vec::new();
         let mut failed = false;
+        // The timing advance is the round trip to a satellite cell (#1066).
+        let round_trip = self.ntn_precompensation.map_or(Duration::ZERO, |ntn| {
+            Duration::from_secs_f64((ntn.ta_us / 1e6).clamp(0.0, 1.0))
+        });
         for (cell_id, sender) in &mut self.srb_senders {
-            match sender.poll(now) {
+            match sender.poll(now, round_trip) {
                 SrbPoll::Repeat(messages) => {
                     if let Some(&dest) = self.cell_addresses.get(cell_id) {
                         repeat.extend(messages.into_iter().map(|m| (dest, m)));
@@ -2029,7 +2029,7 @@ impl RlsTask {
                 doppler_hz,
                 k_offset,
             } => {
-                info!(
+                debug!(
                     "NTN uplink pre-compensation installed: T_TA={ta_us:.3} us, \
                      Doppler={doppler_hz:.1} Hz, K_offset={k_offset} slots \
                      (TS 38.300 §16.14.2.2)"
@@ -2040,6 +2040,7 @@ impl RlsTask {
                     k_offset,
                 });
             }
+            RlsMessage::ClearNtnPrecompensation => self.ntn_precompensation = None,
             RlsMessage::RrcPduDelivery {
                 channel,
                 pdu_id,
@@ -2635,6 +2636,80 @@ pub(crate) mod tests {
             assert_eq!(updates[2].position_m(), [3.0, 3.0, 0.0]);
             assert_eq!(regular[0].velocity_mps(), Some([0.0; 3]), "hovering");
             assert_eq!(regular[3].velocity_mps(), Some([0.0; 3]), "stopped");
+        }
+    }
+
+    /// #1066: the heartbeat says where the UE is now.
+    #[tokio::test]
+    async fn a_heartbeat_says_where_the_ue_is_1066() {
+        let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let whereabouts = task_base.whereabouts.clone();
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        task.cell_search
+            .set_search_space(vec![gnb.local_addr().unwrap()]);
+        let equator = nextgsim_common::geo::GeoLocation::new(0.0, 0.0, Some(0.0));
+        for (place, want) in [(None, None), (Some(equator), Some([6_378_137, 0, 0]))] {
+            if let Some(place) = place {
+                whereabouts.move_to(place).unwrap();
+            }
+            task.send_heartbeats().await;
+            let mut buf = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(10), gnb.recv(&mut buf))
+                .await
+                .expect("a heartbeat")
+                .unwrap();
+            let Ok(RlsProtocolMessage::Heartbeat(hb)) = codec::decode(&buf[..n]) else {
+                panic!("a heartbeat");
+            };
+            assert_eq!(hb.globe_m, want);
+        }
+    }
+
+    /// #1066: on a satellite cell the UE waits for the round trip, too, before it sends
+    /// a message again; back on the ground it does not.
+    #[tokio::test]
+    async fn a_message_waits_for_the_round_trip_to_the_satellite_1066() {
+        let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        task.cell_addresses.insert(1, gnb.local_addr().unwrap());
+        let dcch = RrcChannel::UlDcch as u32;
+        let mut message =
+            nextgsim_rls::RlsPduTransmission::rrc(1, 1, dcch, Bytes::from_static(&[1]));
+        let waited = nextgsim_rls::srb_link::INITIAL_RETRANSMIT;
+        let sent = Instant::now().checked_sub(waited).unwrap();
+        let sender = task.srb_senders.entry(1).or_default();
+        sender.send(&mut message, sent);
+
+        task.handle_rls_message(RlsMessage::ApplyNtnPrecompensation {
+            ta_us: 1e6,
+            doppler_hz: 0.0,
+            k_offset: 1000,
+        })
+        .await;
+        task.poll_srb_senders().await;
+        // It arrives after whatever the task has sent.
+        let socket = task.socket.clone().unwrap();
+        let marker = b"marker";
+        socket
+            .send_to(marker, gnb.local_addr().unwrap())
+            .await
+            .unwrap();
+
+        task.handle_rls_message(RlsMessage::ClearNtnPrecompensation)
+            .await;
+        assert!(task.ntn_precompensation_applied().is_none());
+        task.poll_srb_senders().await;
+        let mut buf = [0u8; 256];
+        for is_marker in [true, false] {
+            let n = tokio::time::timeout(Duration::from_secs(10), gnb.recv(&mut buf))
+                .await
+                .expect("the marker, then the message again")
+                .unwrap();
+            assert_eq!(&buf[..n] == marker, is_marker);
         }
     }
 

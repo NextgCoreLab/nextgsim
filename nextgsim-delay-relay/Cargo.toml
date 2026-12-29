@@ -16,6 +16,7 @@ path = "src/bin/nr_delay_relay.rs"
 [dependencies]
 clap = { workspace = true }
 libc = "0.2"
+nextgsim-common = { workspace = true }
 rand = { workspace = true }
 socket2 = { workspace = true }
 tracing = { workspace = true }
