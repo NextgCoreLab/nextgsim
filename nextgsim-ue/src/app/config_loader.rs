@@ -120,7 +120,8 @@ pub fn load_ue_config<P: AsRef<Path>>(path: P) -> Result<UeConfig, ConfigError> 
 }
 
 /// Loads a UE configuration from a YAML string, and logs a warning for each key
-/// that has no effect (#912, #913).
+/// that has no effect (#912, #913), or that needs a cargo feature this build does not
+/// have (#1062).
 ///
 /// # Arguments
 ///
@@ -133,10 +134,46 @@ pub fn load_ue_config<P: AsRef<Path>>(path: P) -> Result<UeConfig, ConfigError> 
 pub fn load_ue_config_from_str(yaml: &str) -> Result<UeConfig, ConfigError> {
     let (config, warnings) = UeConfig::from_yaml_with_warnings(yaml)
         .map_err(|e| ConfigError::ParseError(e.to_string()))?;
-    for warning in warnings {
+    for warning in warnings.into_iter().chain(flags_of_other_builds(&config)) {
         tracing::warn!("UE configuration: {warning}");
     }
     Ok(config)
+}
+
+/// The warnings for the 6G flags that are on and that this build has no task for.
+fn flags_of_other_builds(config: &UeConfig) -> Vec<String> {
+    nextgsim_common::config::flags_without_feature(&[
+        (
+            "she_enabled",
+            config.she_enabled,
+            "nextgsim-she",
+            cfg!(feature = "nextgsim-she"),
+        ),
+        (
+            "ai_ml_enabled",
+            config.ai_ml_enabled,
+            "nextgsim-nwdaf",
+            cfg!(feature = "nextgsim-nwdaf"),
+        ),
+        (
+            "isac_enabled",
+            config.isac_enabled,
+            "nextgsim-isac",
+            cfg!(feature = "nextgsim-isac"),
+        ),
+        (
+            "federated_learning_enabled",
+            config.federated_learning_enabled,
+            "nextgsim-fl",
+            cfg!(feature = "nextgsim-fl"),
+        ),
+        (
+            "semantic_comm_enabled",
+            config.semantic_comm_enabled,
+            "nextgsim-semantic",
+            cfg!(feature = "nextgsim-semantic"),
+        ),
+    ])
 }
 
 /// Validates a UE configuration.
@@ -296,6 +333,38 @@ mod tests {
     use nextgsim_common::config::{MintConfig, OpType, SupportedAlgs};
     use nextgsim_common::types::{NetworkSlice, Plmn, Supi};
 
+    /// #1062: a 6G flag that is on in a build without its feature is named, with the feature.
+    #[test]
+    fn a_flag_without_its_feature_is_reported_1062() {
+        let config = UeConfig {
+            she_enabled: true,
+            ai_ml_enabled: true,
+            isac_enabled: true,
+            federated_learning_enabled: true,
+            semantic_comm_enabled: true,
+            ..Default::default()
+        };
+        let missing: &[(&str, &str)] = &[
+            #[cfg(not(feature = "nextgsim-she"))]
+            ("she_enabled", "nextgsim-she"),
+            #[cfg(not(feature = "nextgsim-nwdaf"))]
+            ("ai_ml_enabled", "nextgsim-nwdaf"),
+            #[cfg(not(feature = "nextgsim-isac"))]
+            ("isac_enabled", "nextgsim-isac"),
+            #[cfg(not(feature = "nextgsim-fl"))]
+            ("federated_learning_enabled", "nextgsim-fl"),
+            #[cfg(not(feature = "nextgsim-semantic"))]
+            ("semantic_comm_enabled", "nextgsim-semantic"),
+        ];
+        let found = flags_of_other_builds(&config);
+        assert_eq!(found.len(), missing.len(), "{found:?}");
+        for (warning, (key, feature)) in found.iter().zip(missing) {
+            assert!(warning.contains(&format!("`{key}` has no effect")));
+            assert!(warning.contains(&format!("`{feature}`")), "{warning}");
+        }
+        assert!(flags_of_other_builds(&UeConfig::default()).is_empty());
+    }
+
     /// Creates a valid test configuration.
     fn valid_config() -> UeConfig {
         UeConfig {
@@ -315,7 +384,6 @@ mod tests {
             sessions: Vec::new(),
             configured_nssai: NetworkSlice::new(),
             tun_name: None,
-            pqc_config: nextgsim_common::config::PqcConfig::default(),
             redcap: false,
             snpn_config: None,
             prose_enabled: false,

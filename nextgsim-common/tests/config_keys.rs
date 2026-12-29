@@ -58,14 +58,6 @@ fn names_after_a_dot(code: &str) -> BTreeSet<&str> {
 /// with one of another struct can still go unnoticed.
 #[test]
 fn every_config_field_has_a_reader_913() {
-    // The documentation and `config/ue.yaml` say that this block has no effect yet.
-    const DOCUMENTED: [&str; 4] = [
-        "pqc_config",
-        "kem_algorithm",
-        "sign_algorithm",
-        "hybrid_mode",
-    ];
-
     let root = repository();
     let mut sources = Vec::new();
     for entry in fs::read_dir(&root).expect("the repository") {
@@ -93,7 +85,7 @@ fn every_config_field_has_a_reader_913() {
 
     let unread: Vec<_> = fields
         .iter()
-        .filter(|field| !read.contains(*field) && !DOCUMENTED.contains(field))
+        .filter(|field| !read.contains(*field))
         .collect();
     assert!(unread.is_empty(), "no code reads {unread:?}");
 }
@@ -171,4 +163,46 @@ fn keys_that_nothing_reads_are_not_required_913() {
     assert_eq!(quiet.expect("loads").1, Vec::<String>::new());
     let asked = GnbConfig::from_yaml_with_warnings(&format!("{gnb}\nignore_stream_ids: true\n"));
     assert_eq!(asked.expect("loads").1.len(), 1);
+}
+
+/// #1062: energy saving, QUIC on N2 and the post-quantum settings do nothing. A file with
+/// them loads, and there is one warning for each that is on.
+#[test]
+fn settings_that_do_nothing_are_reported_once_1062() {
+    const PQC: &str = "{enabled: true, kem_algorithm: Kyber768, sign_algorithm: Dilithium3}";
+    let root = repository();
+    // Without the line of its own that the file has for the first setting.
+    let shipped = fs::read_to_string(root.join("config/gnb.yaml")).expect("there");
+    let kept = shipped
+        .lines()
+        .filter(|l| !l.starts_with("energy_saving_enabled"));
+    let gnb = kept.collect::<Vec<_>>().join("\n");
+    let ue = fs::read_to_string(root.join("config/ue.yaml")).expect("there");
+    let of_gnb = |more: &str| {
+        let loaded = GnbConfig::from_yaml_with_warnings(&format!("{gnb}\n{more}\n"));
+        loaded.expect("loads").1
+    };
+    let of_ue = |more: &str| {
+        let loaded = UeConfig::from_yaml_with_warnings(&format!("{ue}\n{more}\n"));
+        loaded.expect("loads").1
+    };
+    let no_effect = |key: &str| {
+        vec![format!(
+            "`{key}` has no effect: the simulator does not implement it"
+        )]
+    };
+
+    for key in ["energy_saving_enabled", "quic_enabled"] {
+        assert_eq!(of_gnb(&format!("{key}: true")), no_effect(key));
+        assert_eq!(of_gnb(&format!("{key}: false")), Vec::<String>::new());
+    }
+    // The second name is the one that older versions accepted too.
+    for key in ["pqc", "pqc_config"] {
+        let on = format!("{key}: {PQC}");
+        assert_eq!(of_gnb(&on), no_effect(key));
+        assert_eq!(of_ue(&on), no_effect(key));
+        let off = format!("{key}: {{enabled: false}}");
+        assert_eq!(of_gnb(&off), Vec::<String>::new());
+        assert_eq!(of_ue(&off), Vec::<String>::new());
+    }
 }

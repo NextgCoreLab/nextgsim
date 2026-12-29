@@ -2,8 +2,8 @@ diff --git a/nextgsim-gnb/src/wiring.rs b/nextgsim-gnb/src/wiring.rs
 index c7dbd91..5f5fa66 100644
 --- a/nextgsim-gnb/src/wiring.rs
 +++ b/nextgsim-gnb/src/wiring.rs
-@@ -121,7 +121,9 @@ impl GnbWiring {
-             rel18,
+@@ -116,7 +116,9 @@ impl GnbWiring {
+             core,
              sixg,
          } = self;
 -        let task_base = task_manager.task_base();

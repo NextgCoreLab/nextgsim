@@ -178,7 +178,7 @@ accept_raw_nas_on_dcch: false
 rlc_am_psis: []
 
 # Rel-18 5G-Advanced features
-energy_saving_enabled: false  # Cell sleep modes and energy efficiency (Rel-18)
+energy_saving_enabled: false  # No effect: the gNB has no cell sleep yet
 
 # Rel-20 6G AI-native network function features
 # All disabled by default; enable for 6G research deployments

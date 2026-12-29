@@ -73,7 +73,7 @@ The gNB binary's own modules (`src/lib.rs` declares them all):
 | `rls` | `src/rls/` | `RlsTask`: UDP radio-link simulation — UE discovery, RRC relay, user-plane relay. |
 | `gtp` | `src/gtp/` | `GtpTask`: N3 GTP-U user-plane tunnel management and forwarding. |
 | `sctp` | `src/sctp/` | `SctpTask` and `AmfConnection`: N2 transport (association management, backend selection). |
-| `energy` | `src/energy/` | `EnergyTask` (Rel-18): cell sleep/dormant modes and energy-efficiency metrics. Spawned only if `energy_saving_enabled`. |
+| `energy` | `src/energy/` | `EnergyTask` (Rel-18): cell sleep/dormant modes and energy-efficiency metrics. A model: the gNB does not start it. |
 | `daps` | `src/daps.rs` | Rel-17 DAPS handover types (`DapsManager`, `DapsState`), per code comments TS 38.300 §10.1.2.4. Library module — see [gaps](#simplifications--known-gaps). |
 | `mbs_ngap` | `src/mbs_ngap.rs` | Rel-17 MBS NGAP session state (`NgapMbsManager`, `GnbMbsState`), per code comments TS 38.413 §8.21. Live: the NGAP task owns one `NgapMbsManager` and routes the MBS session procedures into it. |
 | `agent` | `src/agent/` | 6G AI Agent Framework task. One-line honest pointer only; deferred to the [AI/6G stack chapter](../concepts/ai-6g-stack.md). |
@@ -198,9 +198,7 @@ with four message types: `Heartbeat`, `HeartbeatAck`, `PduTransmission`,
 - **What the gNB does with it:** the SCTP task maps `ConnectionRequest` → connect,
   routes inbound peer data up to the NGAP task as
   `NgapMessage::ReceiveNgapPdu`, and surfaces association up/down. A QUIC
-  transport exists (`nextgsim-sctp/src/quic.rs`) but is **not** selected: if
-  `quic_enabled` is set the task logs a warning and falls back to SCTP
-  (`src/sctp/task.rs`, `handle_connection_request`).
+  transport exists (`nextgsim-sctp/src/quic.rs`), but the gNB always uses SCTP.
 
 ### Supporting crates
 
@@ -246,9 +244,9 @@ struct holding an `Arc<GnbConfig>` plus one `TaskHandle<_>` per task
 message any other by name — this is the "wiring".
 
 **Channel topology.** `GnbTaskBase::new` creates all six core channels at
-`DEFAULT_CHANNEL_CAPACITY = 256` (`src/tasks.rs`). The 6G and Rel-18 channels are
-created lazily by `init_6g_tasks()` / `init_rel18_tasks()` only when those
-features are enabled (`src/main.rs`, `spawn_tasks`).
+`DEFAULT_CHANNEL_CAPACITY = 256` (`src/tasks.rs`). The 6G channels are
+created by `init_6g_tasks()` only when one of those features is enabled
+(`src/wiring.rs`, `GnbWiring::new`).
 
 The signalling data flow across tasks:
 
@@ -350,8 +348,7 @@ All of the following are grounded in the current source, not in spec text:
   `MbsSessionManager` was retired in #188 and the NGAP task drives
   `NgapMbsManager` from the wire.)
 - **QUIC transport is present but unreachable.** `nextgsim-sctp/src/quic.rs`
-  exists, yet `SctpTask::handle_connection_request` (`src/sctp/task.rs`) warns and
-  falls back to SCTP when `quic_enabled` is set — QUIC is never actually selected.
+  exists, but no setting selects it.
 - **Two RRC fallbacks remain.** The bespoke RRCSetup frame used only if the
   ASN.1 encode fails (`src/rrc/connection.rs`), and the bespoke UL-CCCH parse
   tried when the UPER decode fails (`src/rrc/task.rs`). The earlier hand-rolled

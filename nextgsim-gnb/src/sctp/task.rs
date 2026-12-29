@@ -338,17 +338,6 @@ impl SctpTask {
             local_address, local_port, remote_address, remote_port, client_id, ppid
         );
 
-        // Warn early if QUIC transport is configured — full wiring is a
-        // separate work item; we fall through to SCTP for now.
-        if self.task_base.config.quic_enabled {
-            warn!(
-                "quic_enabled=true in GnbConfig but QUIC transport selection is not yet \
-                 fully wired (client_id: {}). Falling back to SCTP.",
-                client_id
-            );
-            // TODO: instantiate QuicTransport here when the QUIC path is fully integrated.
-        }
-
         let remote = match PeerAddr::parse(&remote_address, remote_port) {
             Ok(PeerAddr::Literal(sa)) => PeerAddr::Literal(SocketAddr::new(sa.ip(), remote_port)),
             Ok(PeerAddr::Host(h, _)) => PeerAddr::Host(h, remote_port),
@@ -888,7 +877,6 @@ mod tests {
             gtp_advertise_ip: None,
             upf_addr: None,
             upf_port: 2152,
-            pqc_config: nextgsim_common::config::PqcConfig::default(),
             ntn_config: None,
             snpn_config: None,
             ..Default::default()

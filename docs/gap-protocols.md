@@ -183,7 +183,7 @@ Strong GTP-U implementation for simulation.
 | Gap | Details |
 |-----|---------|
 | No PR-SCTP | Partial reliability not supported |
-| QUIC not selectable | `quic.rs` exists, but the gNB's SCTP task falls back to SCTP when `quic_enabled` is set |
+| QUIC not selectable | `quic.rs` exists, but the gNB always uses SCTP |
 
 
 Async tokio interface. The userspace backend is SCTP over UDP and only interoperates with nextgcore's matching backend; the kernel backend talks to any AMF or MME.

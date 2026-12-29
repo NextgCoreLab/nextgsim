@@ -13,7 +13,7 @@
 //! ```text
 //! UDP heartbeat ──► gNB RlsTask ──NwdafMessage::UeMeasurement──► gNB NwdafTask
 //! RrcMessage::SixgInferenceRequest ──► UE RrcTask ──InferenceRequest──► UE SheClientTask
-//! TaskManager::shutdown ──Shutdown──► 6G / Energy tasks
+//! TaskManager::shutdown ──Shutdown──► 6G tasks
 //! ```
 //!
 //! A probe sits in front of each target task's receiver: it records what
@@ -184,27 +184,16 @@ async fn an_rls_heartbeat_reaches_the_gnb_nwdaf_task() {
     let _ = task_manager.shutdown().await;
 }
 
-/// The task manager's own base carries the 6G and Rel-18 handles, so
-/// `shutdown` reaches the NWDAF and Energy tasks. This is criterion 2's check
-/// for `init_rel18_tasks`: the gNB has no core-task producer for the Energy
-/// task, so its shutdown signal is the message that shows the handle is shared.
+/// The task manager's own base carries the 6G handles, so `shutdown` reaches the
+/// NWDAF task.
 #[tokio::test]
-async fn gnb_shutdown_reaches_the_6g_and_rel18_tasks() {
-    let config = GnbConfig {
-        energy_saving_enabled: true,
-        ..gnb_config(3)
-    };
-
-    let mut wiring = GnbWiring::new(config, DEFAULT_CHANNEL_CAPACITY);
+async fn gnb_shutdown_reaches_the_6g_tasks() {
+    let mut wiring = GnbWiring::new(gnb_config(3), DEFAULT_CHANNEL_CAPACITY);
     let sixg = wiring
         .sixg
         .as_mut()
         .expect("NWDAF is enabled and compiled in");
     let mut nwdaf_shutdown = probe(&mut sixg.nwdaf_rx, |msg| {
-        matches!(msg, GnbTaskMessage::Shutdown).then_some(())
-    });
-    let rel18 = wiring.rel18.as_mut().expect("energy saving is enabled");
-    let mut energy_shutdown = probe(&mut rel18.energy_rx, |msg| {
         matches!(msg, GnbTaskMessage::Shutdown).then_some(())
     });
     let mut task_manager = wiring.spawn(true);
@@ -215,10 +204,6 @@ async fn gnb_shutdown_reaches_the_6g_and_rel18_tasks() {
         .await
         .expect("shutdown did not reach the NWDAF task")
         .expect("NWDAF probe closed before shutdown arrived");
-    timeout(CROSSING_TIMEOUT, energy_shutdown.recv())
-        .await
-        .expect("shutdown did not reach the Energy task")
-        .expect("Energy probe closed before shutdown arrived");
 }
 
 /// A UE config with the SHE client enabled and no gNB to search for.

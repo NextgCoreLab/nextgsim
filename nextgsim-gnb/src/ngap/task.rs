@@ -9553,7 +9553,6 @@ pub(crate) mod tests {
             gtp_advertise_ip: None,
             upf_addr: None,
             upf_port: 2152,
-            pqc_config: nextgsim_common::config::PqcConfig::default(),
             ntn_config: None,
             snpn_config: None,
             ..Default::default()
