@@ -258,6 +258,18 @@ mod tests {
         }
     }
 
+    /// Over a satellite the acknowledgement comes a round trip later.
+    #[test]
+    fn a_message_is_not_repeated_before_the_round_trip_is_over_1066() {
+        let (t0, round_trip) = (Instant::now(), Duration::from_millis(540));
+        let mut tx = SrbSender::new(9);
+        send(&mut tx, &[11], t0);
+        let early = t0 + INITIAL_RETRANSMIT + round_trip / 2;
+        assert_eq!(tx.poll(early, round_trip), SrbPoll::Repeat(vec![]));
+        let due = t0 + INITIAL_RETRANSMIT + round_trip;
+        assert!(matches!(tx.poll(due, round_trip), SrbPoll::Repeat(m) if m.len() == 1));
+    }
+
     #[test]
     fn a_lost_message_is_repeated_and_the_order_stays_925() {
         let t0 = Instant::now();
