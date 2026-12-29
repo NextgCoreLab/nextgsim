@@ -15,6 +15,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - Update the gNB and the UE simulator together. SRB2 uses two new channel values on the simulated
   radio link (11 and 12), which an older gNB or UE does not know, so NAS messages are lost after the
   first PDU session (#937).
+- The gNB and the UE have to be of the same release: the SFN follows the GPS time now, and the UE
+  misses pages otherwise (NextgCoreLab/nextgcore#3632).
 
 ### Added
 - Demo D446C on the gNB (#485, feature `demo-d446c-agent-oauth`, key `d446c-agent-oauth`, modes
@@ -329,6 +331,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   option `uac_barring` in SIB1, and the UE checks each setup, resume and RNA update against it, with
   T390 for each access category. The new UE option `access_identities` sets the access identities of
   the USIM (#936).
+- **UE and gNB: MICO mode and extended DRX (NextgCoreLab/nextgcore#3632).** With `power_saving` the
+  UE asks for MICO mode (with an active time and a periodic timer) and for an extended DRX cycle. An
+  idle UE in MICO mode does not hear a page once T3324 has expired. In extended DRX the gNB holds a
+  page until the UE listens, in its Paging Time Window (TS 38.304 §7.4). SIB1 has `eDRX-AllowedIdle`
+  and the Hyper-SFN; `edrx_allowed_idle: false` of the gNB switches it off.
+- **LTE UE: attach that takes a PDU session from 5GS to EPS (#1056).** With
+  `subscriber.request_type: handover` and `subscriber.pdu_session_id` the UE asks for the session
+  that it has in 5GS (TS 23.502 §4.11.2.2). It says that it supports the extended protocol
+  configuration options and reads them. After the ESM cause #54 it asks for a new PDN connection.
 
 ### Changed
 - `sctp-proto` comes from nextgcore 8999e523. The gNB's userspace SCTP reports each end of an
@@ -435,6 +446,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   too. Before, it registered with another identity (#910).
 - UE: a radio link failure without SRB2 and a DRB leads to RRC_IDLE and not to a re-establishment
   (#937).
+- **The SFN follows the GPS time (NextgCoreLab/nextgcore#3632).** Before, it followed the UNIX time.
 
 ### Fixed
 - A UE whose radio link is lost is now released, about 7 s after its last heartbeat (#915). Before,
@@ -734,6 +746,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   The gNB moved it on at the old velocity for up to a second (#825).
 - With a `state_file` the UE keeps the highest accepted SQN over a restart, so it refuses an
   authentication challenge from before the restart with a synch failure (#861).
+- **LTE UE: the APN is not in the ATTACH REQUEST any more (#1059).** With `subscriber.apn` the UE
+  sets the ESM information transfer flag, and gives the APN once the network asks for it with
+  security (TS 24.301 §6.6.1.2). An MME that does not ask uses the default APN of the subscription.
 
 ### Security
 - gNB and UE: the resumeMAC-I is not written to the log any more (#939).
