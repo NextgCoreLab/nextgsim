@@ -114,8 +114,8 @@ use super::sidelink::{
     sl_rnti_for_ue, LocalRemoteUeIdAllocator, DEFAULT_SRAP_BEARER, SL_T400_MS,
 };
 use super::system_info::{
-    encode_cell_mib, encode_cell_sib1, encode_cell_system_information,
-    release_cell_reselection_priorities, sib19_params,
+    cell_sib19, encode_cell_mib, encode_cell_sib1, encode_cell_system_information,
+    release_cell_reselection_priorities,
 };
 use super::transaction::{RrcProcedure, TidVerification, C5_TYPED_DCCH_DISPATCH};
 use super::ue_context::{
@@ -128,25 +128,6 @@ use nextgsim_ngap::procedures::warning::{
 };
 use nextgsim_pdcp::srb_security::{SrbSecurity, SrbSecurityError};
 use nextgsim_rrc::procedures::srb2::{add_srb2, encode_bearers_after_reestablishment};
-use nextgsim_rrc::procedures::system_information::Sib19Params;
-
-/// The NTN configuration this cell broadcasts, held at RRC level (issue #56).
-///
-/// # Why this is the SIB19 parameters and not a bag of scalars
-///
-/// It used to be `{ satellite_type, common_ta_us, k_offset, max_doppler_hz,
-/// autonomous_ta }` — a set of numbers written once from a sim-internal message and
-/// then never read by anything, which is the defect issue #56 was filed about. The
-/// deeper problem was that the set could not have driven a conformant broadcast even
-/// if something had read it: it carried no **ephemeris**, and TS 38.300 §16.14.2.2
-/// makes the UE's autonomous timing advance a function of the ephemeris. A UE cannot
-/// derive its own slant range from a Common TA the network computed.
-///
-/// So the held state is now exactly what goes on the air: [`Sib19Params`], stamped
-/// with the `epochTime` SFN it was built at. [`RrcTask::broadcast_system_information`]
-/// reads it, and [`RrcTask::ntn_reconfiguration_params`] hands the same value to a
-/// connected UE — so the broadcast and the dedicated update cannot disagree.
-pub type NtnRrcConfig = Sib19Params;
 
 /// Short Message with etwsAndCmasIndication, bit 2 of 8 counted from the most
 /// significant one (TS 38.331 table 6.5-1).
@@ -300,7 +281,6 @@ pub struct RrcTask {
     ue_manager: RrcUeContextManager,
     connection_manager: RrcConnectionManager,
     pdu_id_counter: u32,
-    ntn_config: Option<NtnRrcConfig>,
     /// Public warnings being broadcast (TS 38.413 §8.9)
     warnings: WarningBroadcasts,
     /// UEs that have already been sent the configured secondary cell
@@ -437,19 +417,6 @@ impl RrcTask {
             ue_manager: RrcUeContextManager::new(),
             connection_manager: RrcConnectionManager::new(),
             pdu_id_counter: 0,
-            // Built from this cell's own configuration at construction, not awaited
-            // from a sim-internal message (issue #56). The NTN configuration is a
-            // property of the cell, exactly like the `reselection` block SIB2/3/4
-            // come from, so the RRC task derives it the same way SIB1 derives the
-            // PLMN. It used to arrive over `RrcMessage::NtnTimingAdvanceConfig`
-            // after NG Setup, which meant the cell could not broadcast its ephemeris
-            // until an AMF answered -- and then never did, because nothing read the
-            // stored copy.
-            //
-            // `None` on a terrestrial cell, and on an NTN cell whose configured
-            // values cannot be expressed in `NTN-Config-r17`; `sib19_params` logs
-            // which.
-            ntn_config: sib19_params(&task_base_config),
             warnings: WarningBroadcasts::default(),
             scell_configured_ues: std::collections::HashSet::new(),
             cho_configured_ues: std::collections::HashSet::new(),
@@ -4527,8 +4494,7 @@ impl RrcTask {
     /// Public since issue #56: the SIB19 end-to-end test
     /// (`tests/src/ntn_sib19_timing_e2e.rs`) drives the REAL broadcast to get the
     /// real bytes, rather than re-encoding them itself. A test that built its own
-    /// SIB19 would pass whether or not `self.ntn_config` was ever read, which is the
-    /// defect the issue is about.
+    /// SIB19 would pass whether or not the cell sends one.
     pub async fn broadcast_system_information(&mut self, with_sib1: bool) {
         match encode_cell_mib() {
             Ok(mib) => {
@@ -4556,14 +4522,13 @@ impl RrcTask {
         // cell, which is not an error -- the UE falls back to its constants and logs
         // that it did.
         //
-        // SIB19 rides the same message (issue #56). `self.ntn_config` is READ here:
-        // this is the broadcast path criterion 6 requires, and TS 38.300 §16.4 makes
-        // SIB19 the carrier of the serving cell's NTN parameters. Scheduled with
+        // SIB19 rides the same message (issue #56), and says where the satellite is
+        // now (#1066). Scheduled with
         // SIB1/SIB2 rather than on its own cadence for the same reason they are --
         // and a UE that has just read SIB1 is exactly the UE that cannot transmit
         // until it has the ephemeris (§16.14.2.2).
         if let Some(result) =
-            encode_cell_system_information(&self.task_base.config, self.ntn_config)
+            encode_cell_system_information(&self.task_base.config, cell_sib19(&self.task_base.site))
         {
             match result {
                 Ok(si) => {
@@ -4573,18 +4538,6 @@ impl RrcTask {
                 Err(e) => error!("Failed to encode SIB2/3/4/19 SystemInformation: {e}"),
             }
         }
-    }
-
-    /// The `ntn-Config` a connected UE's RRCReconfiguration should carry, or `None`
-    /// on a terrestrial cell (TS 38.300 §16.14.2.2, issue #56).
-    ///
-    /// The SAME held value the broadcast uses, so the two paths cannot hand a UE two
-    /// different ephemerides — §16.14.2.2's "In connected mode, the UE shall be able
-    /// to continuously update the Timing Advance and frequency pre-compensation" is
-    /// about refreshing the configuration, not about replacing it with a second
-    /// opinion.
-    pub fn ntn_reconfiguration_params(&self) -> Option<Sib19Params> {
-        self.ntn_config
     }
 
     /// Broadcasts an RRC PDU on a downlink common channel (PCCH paging).
@@ -5525,6 +5478,13 @@ impl Task for RrcTask {
                                 )
                                 .await;
                             }
+                            RrcMessage::SiteChanged => {
+                                // Not at the next period: the UEs send with the timing
+                                // advance of the old place until they hear of the new one.
+                                if si_period_ms > 0 {
+                                    self.on_system_information_period(true).await;
+                                }
+                            }
                             RrcMessage::CounterCheck { ue_id } => {
                                 self.start_counter_check(ue_id).await;
                             }
@@ -6137,6 +6097,30 @@ mod tests {
             assert!(try_take_broadcast(&mut rls_rx).is_none(), "no AMF ready");
             assert!(task.connection_manager.is_barred(), "RRC setups refused");
         });
+    }
+
+    /// #1066: the UEs get the system information as soon as the cell has moved, not
+    /// only at the next period.
+    #[tokio::test]
+    async fn the_system_information_goes_out_when_the_cell_has_moved_1066() {
+        let config = GnbConfig {
+            si_broadcast_period_ms: 3_600_000,
+            ..test_config()
+        };
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        task.handle_radio_power_on();
+        while rls_rx.try_recv().is_ok() {}
+        let (tx, rx) = mpsc::channel(4);
+        let run = tokio::spawn(async move { task.run(rx).await });
+        tx.send(TaskMessage::Message(RrcMessage::SiteChanged))
+            .await
+            .unwrap();
+        tx.send(TaskMessage::Shutdown).await.unwrap();
+        run.await.unwrap();
+        let (channel, _, _) = try_take_broadcast(&mut rls_rx).expect("a MIB");
+        assert_eq!(channel, RrcChannel::BcchBch);
     }
 
     #[test]

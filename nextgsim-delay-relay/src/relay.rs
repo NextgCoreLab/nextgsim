@@ -17,12 +17,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nextgsim_common::delay_line::{DelayLine, FlowId, Full};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tracing::{debug, info, warn};
 
 use crate::config::{check_routes, fmt_ms, Proto, RouteSpec, SrcMap};
-use crate::delayline::{DelayLine, FlowId, Full};
 use crate::srcmap::{MapError, MapTable};
 use crate::{BANNER, LABEL};
 

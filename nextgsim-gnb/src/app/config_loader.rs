@@ -17,7 +17,10 @@
 use std::path::Path;
 
 use nextgsim_common::config::{GnbConfig, SctpBackendKind};
+use nextgsim_common::satellite::CellSite;
 use thiserror::Error;
+
+use crate::rrc::system_info::sib19_params;
 
 /// Errors that can occur during configuration loading.
 #[derive(Debug, Error)]
@@ -77,6 +80,9 @@ pub enum ConfigValidationError {
     /// Invalid D440A paging grid (nextgsim#462)
     #[error("Invalid paging_grid: {0}")]
     InvalidPagingGrid(String),
+    /// A satellite or a location that cannot be (#1066)
+    #[error("Invalid satellite cell: {0}")]
+    InvalidSite(String),
     /// Unusable `slice_groups`
     #[error("Invalid slice_groups: {0}")]
     InvalidSliceGroups(String),
@@ -357,6 +363,11 @@ pub fn validate_gnb_config(config: &GnbConfig) -> Result<(), ConfigValidationErr
     config
         .validate_paging_grid()
         .map_err(ConfigValidationError::InvalidPagingGrid)?;
+    // #1066: also that SIB19 can carry it. A place that `nr-cli` accepts always fits.
+    let site = CellSite::from_config(config).map_err(ConfigValidationError::InvalidSite)?;
+    if let Some(satellite) = site.satellite() {
+        sib19_params(&satellite).map_err(ConfigValidationError::InvalidSite)?;
+    }
     config
         .validate_n3_dscp()
         .map_err(ConfigValidationError::InvalidN3Dscp)?;
@@ -933,6 +944,44 @@ upf_port: 2152
 
         let err = ConfigValidationError::InvalidNci("test".to_string());
         assert!(err.to_string().contains("Invalid NCI"));
+    }
+
+    /// #1066: a file whose satellite cannot be, or cannot be in SIB19, is refused.
+    #[test]
+    fn a_satellite_that_sib19_cannot_carry_is_refused_1066() {
+        use nextgsim_common::config::NtnConfig;
+        let with = |ntn: NtnConfig| {
+            validate_gnb_config(&GnbConfig {
+                satellite: Some(true),
+                ntn_config: Some(ntn),
+                ..valid_config()
+            })
+        };
+        assert!(with(NtnConfig::default()).is_ok());
+        for bad in [
+            NtnConfig {
+                satellite_type: "moon".into(),
+                ..Default::default()
+            },
+            NtnConfig {
+                ul_sync_validity_s: 7,
+                ..Default::default()
+            },
+            NtnConfig {
+                k_offset: Some(0),
+                ..Default::default()
+            },
+            NtnConfig {
+                common_ta_us: 1_000_000,
+                ..Default::default()
+            },
+        ] {
+            let refused = with(bad.clone());
+            assert!(
+                matches!(refused, Err(ConfigValidationError::InvalidSite(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub mod sim_truth;
 pub mod tasks;
 pub mod timer;
 pub mod tun;
+pub mod whereabouts;
 pub mod wiring;
 
 // Shared unit-test helpers: the `tracing` capture behind the honesty invariants

@@ -10,7 +10,7 @@
 //! - every packet (UDP) or chunk (TCP) is held for `delay` plus a uniform
 //!   jitter in `[-jitter, +jitter]`, **in both directions**;
 //! - a flow is never reordered: a packet's due time is raised to the previous
-//!   due time of its flow ([`delayline::due_time`]);
+//!   due time of its flow ([`nextgsim_common::delay_line::due_time`]);
 //! - the queue of each route and direction is bounded; UDP drops (counted)
 //!   past the bound, TCP stops reading (flow control pushes back);
 //! - no capabilities, raw sockets or TUN devices: ordinary sockets only.
@@ -25,7 +25,6 @@
 
 pub mod config;
 pub mod control;
-pub mod delayline;
 pub mod relay;
 pub mod srcmap;
 

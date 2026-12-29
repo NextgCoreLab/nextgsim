@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config_keys::{self, WithoutEffect};
+use crate::geo::{GeoLocation, Place};
 use crate::types::{NetworkSlice, Plmn, SNssai, Supi};
 
 /// AMF (Access and Mobility Management Function) configuration.
@@ -580,7 +581,16 @@ pub struct GnbConfig {
     /// dropped instead of rejected.
     #[serde(default, rename = "pqc", alias = "pqc_config")]
     pub pqc_config: PqcConfig,
-    /// NTN (Non-Terrestrial Network) configuration (optional)
+    /// Whether the cell is on a satellite (#1066). Left out, it is if there is an
+    /// `ntn_config`. `nr-cli` changes it at run time (`satellite on|off`).
+    #[serde(default)]
+    pub satellite: Option<bool>,
+    /// Where the antenna is: on the ground, or with `satellite` that of the satellite
+    /// (#1066). `nr-cli` changes it at run time (`location`). It has nothing to do with
+    /// `sim_position`, which gives the received level.
+    #[serde(default)]
+    pub location: Option<GeoLocation>,
+    /// The details of a satellite cell (NTN), for values other than the defaults
     #[serde(default)]
     pub ntn_config: Option<NtnConfig>,
     /// AS (Access Stratum) security: SRB1 PDCP integrity protection and ciphering
@@ -1241,6 +1251,8 @@ impl Default for GnbConfig {
             shadowing: ShadowingConfig::default(),
             handover_neighbours: Vec::new(),
             pqc_config: PqcConfig::default(),
+            satellite: None,
+            location: None,
             ntn_config: None,
             as_security_enabled: true,
             dl_arfcn: default_dl_arfcn(),
@@ -2345,40 +2357,46 @@ impl PqcConfig {
 
 /// NTN (Non-Terrestrial Network) configuration.
 ///
-/// Configures gNB for satellite-based 5G/6G operation (3GPP TS 38.300 Rel-17).
+/// The details of a cell on a satellite (3GPP TS 38.300 §16.14). Every key has a
+/// default. The delay of the radio link is not one of them: it comes from the distance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NtnConfig {
-    /// Satellite type (LEO, MEO, GEO, HAPS)
+    /// Satellite type (LEO, MEO, GEO, HAPS): its altitude, when no other is given.
     pub satellite_type: String,
-    /// One-way propagation delay in microseconds
-    pub propagation_delay_us: u64,
-    /// Common timing advance in microseconds
+    /// Common timing advance in microseconds: the round trip of the feeder link,
+    /// between the satellite and the gNB on the ground (TS 38.300 §16.14.2.1).
     pub common_ta_us: u64,
-    /// K-offset for HARQ timing (slots)
-    pub k_offset: u16,
-    /// The satellite's ECEF position and velocity, broadcast as SIB19's
-    /// `ephemerisInfo` (issue #56).
-    ///
-    /// This is the field that makes the UE's autonomous timing advance possible:
-    /// TS 38.300 §16.14.2.2 has the UE compute its RTT "based on the GNSS position,
-    /// the ephemeris, and the Common TA parameters", and no amount of
-    /// `propagation_delay_us` substitutes for it — a UE cannot derive its own
-    /// slant range from a number the network computed for a different UE.
-    ///
-    /// Defaults to a 600 km LEO satellite over the prime meridian on the equator,
-    /// receding at 1 km/s, so a `satellite_type: LEO` configuration that omits the
-    /// block still broadcasts a coherent SIB19 rather than an ephemeris of zeros
-    /// (which would place the satellite at the centre of the Earth).
-    #[serde(default)]
-    pub ephemeris: NtnEphemerisConfig,
+    /// K-offset for HARQ timing, in slots of 1 ms. Left out, it is calculated from
+    /// the altitude.
+    pub k_offset: Option<u16>,
+    /// The satellite's ECEF position and velocity (issue #56), in place of
+    /// [`GnbConfig::location`]. SIB19 carries them as `ephemerisInfo`, from which the
+    /// UE computes its RTT (TS 38.300 §16.14.2.2). This satellite does not move,
+    /// whatever its velocity says.
+    pub ephemeris: Option<NtnEphemerisConfig>,
     /// `ntn-UlSyncValidityDuration` in seconds: how long the UE may keep applying
     /// this configuration before it must re-acquire (TS 38.331 `NTN-Config-r17`).
     ///
     /// Must be one of the values the ENUMERATED defines — 5..60 in 5 s steps, then
     /// 120, 180, 240, 900. A value outside the set fails the SIB19 build rather
     /// than being rounded to a validity the network never chose.
-    #[serde(default = "default_ntn_ul_sync_validity_s")]
     pub ul_sync_validity_s: u16,
+}
+
+impl Default for NtnConfig {
+    fn default() -> Self {
+        Self {
+            satellite_type: "LEO".to_string(),
+            common_ta_us: 0,
+            k_offset: None,
+            ephemeris: None,
+            // s30: long enough that a simulator run does not spend its time
+            // re-acquiring, short enough to be a plausible LEO value (a 600 km pass
+            // lasts minutes).
+            ul_sync_validity_s: 30,
+        }
+    }
 }
 
 /// The satellite ephemeris an NTN cell broadcasts in SIB19 (issue #56).
@@ -2414,12 +2432,6 @@ fn default_ntn_uplink_carrier_hz() -> f64 {
     2e9
 }
 
-fn default_ntn_ul_sync_validity_s() -> u16 {
-    // s30: long enough that a simulator run does not spend its time re-acquiring,
-    // short enough to be a plausible LEO value (a 600 km pass lasts minutes).
-    30
-}
-
 /// What the gNB and the UE log at start when `as_security_enabled` is `false`.
 pub const AS_SECURITY_OFF_WARNING: &str = "AS security is OFF (as_security_enabled: false): \
      RRC messages go without integrity protection and ciphering, against TS 33.501 §5.3.3. \
@@ -2441,6 +2453,7 @@ const GNB_KEYS_WITHOUT_EFFECT: &[WithoutEffect] = &[
     WithoutEffect::new("ambient_iot_enabled"),
     WithoutEffect::new("uav_enabled"),
     WithoutEffect::new("ranging_enabled"),
+    WithoutEffect::new("ntn_config.propagation_delay_us"),
     WithoutEffect::new("ntn_config.satellite_id"),
     WithoutEffect::new("ntn_config.cell_center_lat"),
     WithoutEffect::new("ntn_config.cell_center_lon"),
@@ -3420,25 +3433,18 @@ pub struct UeConfig {
     /// selectable.
     #[serde(default)]
     pub require_broadcast_sib1: bool,
-    /// The UE's own GNSS position in ECEF metres, `[x, y, z]` (issue #56).
+    /// Where the UE is on the globe (#1066). `nr-cli` changes it at run time
+    /// (`location`). It has nothing to do with `sim_position`, which gives the
+    /// received level.
     ///
     /// TS 38.300 §16.14.2.2 requires the UE to "have valid GNSS position as well as
     /// ephemeris and Common TA before connecting to an NTN cell", and to compute its
-    /// RTT and Doppler "based on the GNSS position, the ephemeris, and the Common TA
-    /// parameters". This is that position. Configured rather than measured because
-    /// this simulator has no GNSS receiver to measure one with — the same choice
-    /// `RangingConfig::own_position` makes, and for the same reason.
-    ///
-    /// `None` (the default) means the UE has NO valid GNSS position. §16.14.2.2 is
-    /// explicit about the consequence: "If the UE does not have a valid GNSS position
-    /// and/or valid ephemeris and Common TA, it shall not transmit until both are
-    /// regained." So a UE with no position applies no pre-compensation, logs that it
-    /// cannot, and behaves exactly as it did before this issue — which is what keeps
-    /// every non-NTN scenario byte-identical.
-    ///
-    /// Given in ECEF and not latitude/longitude because that is the frame
-    /// `EphemerisInfo-r17` uses, and converting between frames in two places is how
-    /// the two ends come to disagree about where the UE is.
+    /// RTT and Doppler from them. This is that position: the simulator has no GNSS
+    /// receiver. Without it (the default) the UE applies no pre-compensation and
+    /// logs that, and the satellite cell takes it as standing right below.
+    #[serde(default)]
+    pub location: Option<GeoLocation>,
+    /// The same place in ECEF metres, `[x, y, z]` (issue #56). One of the two.
     #[serde(default)]
     pub gnss_position_ecef_m: Option<[f64; 3]>,
     /// The uplink carrier frequency in Hz, used for the NTN Doppler
@@ -3449,7 +3455,7 @@ pub struct UeConfig {
     /// the S-band the 3GPP NTN work items use (TS 38.101-5 band n256 neighbourhood),
     /// which is also what `ntn_link_sim`'s `s_band_ntn` link budget assumes.
     ///
-    /// Only read when [`Self::gnss_position_ecef_m`] is set, i.e. on an NTN UE.
+    /// Only read by a UE that knows where it is.
     #[serde(default = "default_ntn_uplink_carrier_hz")]
     pub ntn_uplink_carrier_hz: f64,
     /// Inter-RAT (E-UTRA) neighbour cells the UE measures, the source for
@@ -3991,6 +3997,7 @@ impl Default for UeConfig {
             // No GNSS position by default: a non-NTN UE has nothing to
             // pre-compensate, and TS 38.300 §16.14.2.2 makes the absence
             // meaningful rather than a missing default (issue #56).
+            location: None,
             gnss_position_ecef_m: None,
             ntn_uplink_carrier_hz: default_ntn_uplink_carrier_hz(),
             eutra_neighbours: Vec::new(),
@@ -4106,7 +4113,31 @@ impl GnbConfig {
     }
 }
 
+impl GnbConfig {
+    /// Whether the cell starts on a satellite: `satellite`, or with a file from
+    /// before that key, an `ntn_config` block.
+    #[must_use]
+    pub fn is_satellite(&self) -> bool {
+        self.satellite.unwrap_or(self.ntn_config.is_some())
+    }
+}
+
 impl UeConfig {
+    /// Where the UE is on the globe at start, or why the file does not say it.
+    pub fn place(&self) -> Result<Option<Place>, String> {
+        match (self.location, self.gnss_position_ecef_m) {
+            (Some(_), Some(_)) => {
+                Err("location and gnss_position_ecef_m are both set; set one of them".to_string())
+            }
+            (Some(location), None) => {
+                location.validate().map_err(|e| format!("location: {e}"))?;
+                Ok(Some(Place::Location(location, std::time::Instant::now())))
+            }
+            (None, Some(position)) => Ok(Some(Place::Ecef(position, [0.0; 3]))),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// The UE's simulated position `elapsed` after start-up: along `sim_route`
     /// (#462) or `sim_movement` (#324), whichever is set, else `sim_position`.
     /// When both are set (a config the UE binary refuses) the route wins.

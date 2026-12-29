@@ -84,6 +84,7 @@ use crate::tasks::{
 use crate::tasks::{IsacMeasurementType, IsacSensorMessage};
 #[cfg(feature = "nextgsim-semantic")]
 use crate::tasks::{SemanticCodecMessage, SemanticTaskType};
+use crate::whereabouts::AppliedTiming;
 use nextgsim_common::frame_clock;
 use nextgsim_common::OctetString;
 use nextgsim_common::Plmn;
@@ -340,26 +341,17 @@ const SIB1_WAIT_LOGGED_AFTER: Duration = Duration::from_secs(5);
 /// yet decoded has nothing else to guard with.
 const T300_DEFAULT_MS: u64 = 1000;
 
+/// A change of the timing advance that is worth a line in the log, in microseconds.
+/// A LEO satellite changes it by less than 10 in the time between two SIB19.
+const NTN_TA_JUMP_US: f64 = 100.0;
+
 /// The UE's NTN uplink pre-compensation, derived from a received SIB19
 /// (TS 38.300 §16.14.2.2, issue #56).
 ///
-/// # What changed and why the old shape could not work
-///
-/// This used to be `{ common_ta_us, k_offset, autonomous_ta, max_doppler_hz }`,
-/// written from a sim-internal `RrcMessage::NtnTimingAdvanceReceived` — a message
-/// that, as it turned out, **had no sender anywhere in the tree** — and read by
-/// nothing. Even with a sender and a reader it could not have produced a conformant
-/// pre-compensation: `autonomous_ta` was a `bool`, and §16.14.2.2 requires the TA to
-/// be *computed* "based on the GNSS position, the ephemeris, and the Common TA
-/// parameters". A flag saying "yes, do compute one" carries no ephemeris to compute
-/// it from.
-///
-/// So this now holds the **derived, applied** values: the timing advance in
+/// It holds the **derived, applied** values: the timing advance in
 /// microseconds and the Doppler pre-compensation in Hz, alongside the
 /// `NtnServingCellConfig` they came from and the position they were computed for.
-/// [`RrcTask::ntn_timing`] is read on the uplink transmit path — see
-/// `RrcTask::apply_ntn_precompensation` and the `RlsMessage::ApplyNtnPrecompensation`
-/// it sends — so the state is no longer stored-then-never-read at either end.
+/// `RrcTask::apply_ntn_precompensation` sends the values to the uplink.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UeNtnTiming {
     /// The `ntn-Config` this was derived from, as SIB19 carried it.
@@ -568,6 +560,10 @@ pub struct RrcTask {
     last_cell_selection: Option<Instant>,
     /// NTN timing advance state (if operating via satellite)
     ntn_timing: Option<UeNtnTiming>,
+    /// The serving cell's `ntn-Config`, which cell sent it, and when it arrived (#1066)
+    serving_ntn: Option<(i32, NtnServingCellConfig, tokio::time::Instant)>,
+    /// Whether the log has it that this UE does not know where it is
+    ntn_no_place_logged: bool,
     /// Unified access control: the barring in SIB1 of each cell, and T390 (TS
     /// 38.331 §5.3.14)
     access_control: AccessControl,
@@ -1000,6 +996,8 @@ impl RrcTask {
             establishment_cause: 3, // mo-Data
             last_cell_selection: None,
             ntn_timing: None,
+            serving_ntn: None,
+            ntn_no_place_logged: false,
             access_control: AccessControl::default(),
             access_identities: AccessIdentities::default(),
             nas_access_attempt: AccessCategory::MO_SIGNALLING,
@@ -2966,7 +2964,7 @@ impl RrcTask {
         if let Some(sib19) = si.sib19.as_ref() {
             match sib19.ntn_config {
                 Some(cfg) => {
-                    info!(
+                    debug!(
                         "SIB19 from cell {cell_id}: NTN serving-cell configuration \
                          (epochTime SFN {}, ta-Common {:.3} us, K_offset {} slots, \
                          validity {:?} s)",
@@ -2988,6 +2986,11 @@ impl RrcTask {
                     );
                 }
             }
+        } else if si.sib2.is_some() && self.serving_ntn.is_some() {
+            // The cell's own system information, not a warning, and without SIB19: the
+            // cell is on the ground now (#1066).
+            self.clear_ntn_precompensation("the cell sends no SIB19")
+                .await;
         }
     }
 
@@ -3046,52 +3049,64 @@ impl RrcTask {
     /// # Why a missing GNSS position applies nothing
     ///
     /// §16.14.2.2 requires the UE to "have valid GNSS position as well as ephemeris
-    /// and Common TA before connecting to an NTN cell", and: "If the UE does not have
-    /// a valid GNSS position and/or valid ephemeris and Common TA, it shall not
-    /// transmit until both are regained." A UE with no configured position therefore
-    /// applies NO pre-compensation and says so — rather than substituting the origin,
-    /// which would compute a slant range from the centre of the Earth and advance by
-    /// a number with nothing behind it.
+    /// and Common TA before connecting to an NTN cell". A UE that does not know where
+    /// it is applies NO pre-compensation and says so, rather than one for a place where
+    /// it is not. That such a UE shall not transmit either is not simulated.
     async fn apply_ntn_precompensation(&mut self, cell_id: i32, config: NtnServingCellConfig) {
-        let Some(position) = self.task_base.config.gnss_position_ecef_m else {
-            warn!(
-                "Cell {cell_id} broadcast an NTN configuration but this UE has no \
-                 gnss_position_ecef_m. TS 38.300 §16.14.2.2 requires a valid GNSS \
-                 position to compute the RTT and Doppler, so NO uplink \
-                 pre-compensation is applied."
-            );
+        self.serving_ntn = Some((cell_id, config, tokio::time::Instant::now()));
+        self.derive_ntn_precompensation().await;
+    }
+
+    /// Calculates the pre-compensation from the serving cell's `ntn-Config` and the
+    /// place of the UE now, and installs it if it is another one.
+    async fn derive_ntn_precompensation(&mut self) {
+        let Some((cell_id, config, _)) = self.serving_ntn else {
+            return;
+        };
+        let Some(position) = self.task_base.whereabouts.position_m() else {
+            if !std::mem::replace(&mut self.ntn_no_place_logged, true) {
+                warn!(
+                    "Cell {cell_id} is on a satellite, but this UE does not know where it is \
+                     (location, or gnss_position_ecef_m). TS 38.300 §16.14.2.2 requires a \
+                     valid GNSS position to compute the RTT and Doppler, so NO uplink \
+                     pre-compensation is applied."
+                );
+            }
             return;
         };
 
-        let timing = UeNtnTiming::derive(
-            config,
-            position,
-            self.task_base.config.ntn_uplink_carrier_hz,
-        );
-        // Unchanged configuration and unchanged position: nothing to reinstall. Each
-        // SI period rebroadcasts the same SIB19, and resending an identical
-        // pre-compensation every period would fill the log and the channel with
-        // no-ops.
-        if self.ntn_timing == Some(timing) {
-            debug!("NTN pre-compensation from cell {cell_id} is unchanged");
+        let carrier_hz = self.task_base.config.ntn_uplink_carrier_hz;
+        let timing = UeNtnTiming::derive(config, position, carrier_hz);
+        // Each SI period repeats SIB19, with another epochTime.
+        let applied = |t: &UeNtnTiming| (t.applied_ta_us, t.applied_doppler_hz, t.k_offset);
+        let before = self.ntn_timing.replace(timing);
+        if before.as_ref().map(applied) == Some(applied(&timing)) {
             return;
         }
-
-        info!(
+        // A satellite that moves gives another value each time; that is not news.
+        let jumped = before.is_none_or(|before| {
+            (before.applied_ta_us - timing.applied_ta_us).abs() > NTN_TA_JUMP_US
+        });
+        let line = format!(
             "NTN uplink pre-compensation derived from cell {cell_id}'s ephemeris: \
              T_TA={:.3} us (slant range {:.1} km, ta-Common {:.3} us), \
-             Doppler={:.1} Hz at {:.0} Hz carrier (TS 38.300 §16.14.2.2)",
+             Doppler={:.1} Hz at {carrier_hz:.0} Hz carrier (TS 38.300 §16.14.2.2)",
             timing.applied_ta_us,
             config.slant_range_m(position) / 1000.0,
             config.ta_common_us(),
             timing.applied_doppler_hz,
-            self.task_base.config.ntn_uplink_carrier_hz
         );
-        self.ntn_timing = Some(timing);
+        if jumped {
+            info!("{line}");
+        } else {
+            debug!("{line}");
+        }
+        self.task_base.whereabouts.set_timing(Some(AppliedTiming {
+            ta_us: timing.applied_ta_us,
+            doppler_hz: timing.applied_doppler_hz,
+        }));
 
-        // Hand the APPLIED values to the task that owns the transmitter. This send is
-        // what makes the derivation reach the uplink: before issue #56 the UE's NTN
-        // state stopped at the field above.
+        // Hand the APPLIED values to the task that owns the transmitter.
         if let Err(e) = self
             .task_base
             .rls_tx
@@ -3103,6 +3118,40 @@ impl RrcTask {
             .await
         {
             error!("Failed to install the NTN uplink pre-compensation: {e}");
+        }
+    }
+
+    /// Drops the pre-compensation when the UE is on another cell now, or when the last
+    /// SIB19 is older than its `ntn-UlSyncValidityDuration` (T430, TS 38.331 §5.2.2.6).
+    async fn expire_ntn_precompensation(&mut self, now: tokio::time::Instant) {
+        let Some((cell_id, config, received)) = self.serving_ntn else {
+            return;
+        };
+        if self
+            .serving_cell_id
+            .is_some_and(|serving| serving != cell_id)
+        {
+            self.clear_ntn_precompensation("the UE left the cell").await;
+            return;
+        }
+        let validity = config.ul_sync_validity_duration_s().unwrap_or(0);
+        if now.duration_since(received) >= std::time::Duration::from_secs(validity.into()) {
+            self.clear_ntn_precompensation("the last SIB19 is no longer valid")
+                .await;
+        }
+    }
+
+    async fn clear_ntn_precompensation(&mut self, why: &str) {
+        self.serving_ntn = None;
+        self.ntn_no_place_logged = false;
+        if self.ntn_timing.take().is_none() {
+            return;
+        }
+        info!("No NTN uplink pre-compensation any more: {why}");
+        self.task_base.whereabouts.set_timing(None);
+        let msg = RlsMessage::ClearNtnPrecompensation;
+        if let Err(e) = self.task_base.rls_tx.send(msg).await {
+            error!("Failed to clear the NTN uplink pre-compensation: {e}");
         }
     }
 
@@ -7592,6 +7641,9 @@ impl Task for RrcTask {
                                 self.deliver_uplink_nas(pdu_id, pdu, access_category)
                                     .await;
                             }
+                            RrcMessage::LocationChanged => {
+                                self.derive_ntn_precompensation().await;
+                            }
                             RrcMessage::RrcNotify => {
                                 debug!("RRC notify received");
                             }
@@ -7763,6 +7815,7 @@ impl Task for RrcTask {
                     self.on_t390_expiry().await;
                 }
                 _ = guard_timer_poll.tick() => {
+                    self.expire_ntn_precompensation(tokio::time::Instant::now()).await;
                     self.check_guard_timers().await;
                 }
             }
@@ -16167,6 +16220,104 @@ mod tests {
             ..Default::default()
         })
         .expect("the reselection SI must encode")
+    }
+
+    /// #1066: the timing advance follows the UE, stays as long as SIB19 is valid, and
+    /// ends when the cell sends its system information without SIB19.
+    #[tokio::test]
+    async fn the_timing_follows_the_ue_and_ends_with_sib19_1066() {
+        use nextgsim_common::geo::GeoLocation;
+        use nextgsim_rrc::procedures::ntn_timing::EphemerisStateVector;
+        use nextgsim_rrc::procedures::system_information::{
+            encode_system_information, Sib19Params, SystemInformationParams,
+        };
+
+        let at = |lon| GeoLocation::new(0.0, lon, Some(0.0));
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let ue = task_base.whereabouts.clone();
+        let mut task = RrcTask::new(task_base);
+        let sib19 = |epoch_sfn| {
+            let satellite = GeoLocation::new(0.0, 0.0, Some(600_000.0)).to_ecef();
+            encode_system_information(&SystemInformationParams {
+                sib19: Some(Sib19Params {
+                    ntn_config: NtnServingCellConfig {
+                        epoch_sfn,
+                        epoch_subframe: 0,
+                        ul_sync_validity_index: 1, // 10 s
+                        cell_specific_k_offset: 19,
+                        ta_common: 0,
+                        ta_common_drift: None,
+                        ephemeris: EphemerisStateVector::from_ecef(satellite, [0.0; 3]).unwrap(),
+                    },
+                    t_service: None,
+                    distance_thresh: None,
+                }),
+                ..Default::default()
+            })
+            .expect("SIB19")
+        };
+        async fn hear(task: &mut RrcTask, si: &[u8]) {
+            task.handle_downlink_rrc(1, RrcChannel::BcchDlSch, OctetString::from_slice(si))
+                .await;
+        }
+        let mut news = || {
+            let mut seen = Vec::new();
+            while let Ok(TaskMessage::Message(msg)) = rls_rx.try_recv() {
+                match msg {
+                    RlsMessage::ApplyNtnPrecompensation { ta_us, .. } => {
+                        seen.push(Some(ta_us.round() as i64));
+                    }
+                    RlsMessage::ClearNtnPrecompensation => seen.push(None),
+                    _ => {}
+                }
+            }
+            seen
+        };
+
+        hear(&mut task, &sib19(1)).await;
+        assert_eq!(news(), [], "the UE does not know where it is");
+        ue.move_to(at(0.0)).unwrap();
+        task.derive_ntn_precompensation().await;
+        assert_eq!(news(), [Some(4003)], "2 x 600 km");
+        hear(&mut task, &sib19(9)).await;
+        assert_eq!(news(), [], "the same, only with another epochTime");
+        ue.move_to(at(90.0)).unwrap();
+        task.derive_ntn_precompensation().await;
+        assert_eq!(news(), [Some(63069)], "a quarter of the globe away");
+        assert!(ue.describe().contains("timing_advance_us: 63069"));
+
+        let in_s = |s| tokio::time::Instant::now() + std::time::Duration::from_secs(s);
+        task.expire_ntn_precompensation(in_s(8)).await;
+        assert_eq!(news(), [], "valid for 10 s");
+        task.expire_ntn_precompensation(in_s(10)).await;
+        assert_eq!(news(), [None]);
+        assert!(!ue.describe().contains("timing_advance_us"));
+
+        hear(&mut task, &sib19(20)).await;
+        assert_eq!(news(), [Some(63069)]);
+        hear(&mut task, &broadcast_reselection_si(10, 3, &[])).await;
+        assert_eq!(news(), [None], "the cell is on the ground");
+        hear(&mut task, &broadcast_reselection_si(10, 3, &[])).await;
+        assert_eq!(news(), []);
+
+        hear(&mut task, &sib19(30)).await;
+        assert_eq!(news(), [Some(63069)]);
+        task.serving_cell_id = Some(2);
+        task.expire_ntn_precompensation(in_s(0)).await;
+        assert_eq!(news(), [None], "the UE is on another cell");
+
+        // The task does it when it hears that the UE has moved.
+        task.serving_cell_id = Some(1);
+        hear(&mut task, &sib19(40)).await;
+        assert_eq!(news(), [Some(63069)]);
+        ue.move_to(at(0.0)).unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let run = tokio::spawn(async move { task.run(rx).await });
+        let moved = TaskMessage::Message(RrcMessage::LocationChanged);
+        tx.send(moved).await.unwrap();
+        tx.send(TaskMessage::Shutdown).await.unwrap();
+        run.await.unwrap();
+        assert!(news().contains(&Some(4003)));
     }
 
     /// #50, criterion 2 and criterion 3: a camped idle UE takes `Q_hyst` and

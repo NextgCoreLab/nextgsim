@@ -37,7 +37,7 @@ use super::ue_context::{AsSecurityContext, NgapPduSession, NgapUeContext, OpenMo
 use super::up_security::{self, DrbSecurityDecision, UpSecurityRefusal};
 use crate::mbs_ngap::{GnbMbsSession, MbsJoinRefusal, NgapMbsManager};
 use crate::rrc::meas::a3_meas_config_params;
-use crate::rrc::system_info::sib19_params;
+use crate::rrc::system_info::cell_sib19;
 use crate::rrc::transaction::RrcProcedure;
 use crate::rrc::warning::WarningCell;
 // The RLS task's RLC mode decision, which `establish_drb` states (issue #616).
@@ -1386,28 +1386,6 @@ impl NgapTask {
                     ctx.on_ng_setup_response(response);
                 }
 
-                // The NTN configuration is no longer forwarded from here (issue #56).
-                //
-                // This used to send `RrcMessage::NtnTimingAdvanceConfig` so the RRC
-                // task could store parameters nothing read. Two things were wrong
-                // with the shape, not just with the missing reader: the cell's NTN
-                // configuration does not depend on an AMF answer (an NTN cell is an
-                // NTN cell before NG Setup completes, and a UE reads SIB19 while
-                // still in idle), and the message carried no ephemeris, without which
-                // TS 38.300 §16.14.2.2's pre-compensation cannot be computed.
-                //
-                // `RrcTask::new` now derives the SIB19 parameters from the same
-                // `config.ntn_config` block directly. The log line stays, because
-                // "this gNB is running as an NTN cell" is worth one line at startup.
-                if let Some(ref ntn) = self.task_base.config.ntn_config {
-                    info!(
-                        "NTN mode active: satellite_type={}, propagation_delay={}us, \
-                         k_offset={}; the serving-cell ephemeris and Common TA are \
-                         broadcast in SIB19 (TS 38.300 §16.4)",
-                        ntn.satellite_type, ntn.propagation_delay_us, ntn.k_offset
-                    );
-                }
-
                 true
             }
             Err(e) => {
@@ -2466,11 +2444,10 @@ impl NgapTask {
         // configuration; this is the refresh that keeps it valid past
         // `ntn-UlSyncValidityDuration` without requiring it to keep reading BCCH.
         //
-        // Derived from the same `sib19_params(&config)` the RRC task's broadcast uses,
-        // so the two cannot hand a UE two different ephemerides. `None` on a
+        // From the same `cell_sib19` as the RRC task's broadcast, so the two cannot hand a UE two different ephemerides. `None` on a
         // terrestrial cell, where the field is simply absent.
         let params = RrcReconfigurationParams {
-            ntn_config: sib19_params(&self.task_base.config),
+            ntn_config: cell_sib19(&self.task_base.site),
             dedicated_nas_message_list: nas_pdu.into_iter().map(<[u8]>::to_vec).collect(),
             ..params
         };
@@ -9494,18 +9471,6 @@ impl Task for NgapTask {
                     }
                     NgapMessage::UeContextReleaseRequest { ue_id, cause } => {
                         self.handle_ue_context_release_request(ue_id, cause).await;
-                    }
-                    NgapMessage::NtnTimingInfoReceived {
-                        satellite_type,
-                        satellite_id,
-                        propagation_delay_us,
-                        common_ta_us,
-                        k_offset,
-                    } => {
-                        info!(
-                                "NTN timing info: sat_type={}, sat_id={}, delay={}us, TA={}us, k_offset={}",
-                                satellite_type, satellite_id, propagation_delay_us, common_ta_us, k_offset
-                            );
                     }
                 },
                 Some(TaskMessage::Shutdown) => {

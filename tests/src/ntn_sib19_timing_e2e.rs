@@ -146,15 +146,12 @@ fn ntn_gnb_config() -> GnbConfig {
         tac: 1,
         ntn_config: Some(NtnConfig {
             satellite_type: "LEO".to_string(),
-            // Not read by the SIB19 path -- the UE derives its own delay from the
-            // ephemeris, which is the whole point -- but part of a coherent NTN block.
-            propagation_delay_us: (ALTITUDE_M / C_M_S * 1e6) as u64,
             common_ta_us: COMMON_TA_US,
-            k_offset: K_OFFSET,
-            ephemeris: NtnEphemerisConfig {
+            k_offset: Some(K_OFFSET),
+            ephemeris: Some(NtnEphemerisConfig {
                 position_m: [EARTH_RADIUS_M + ALTITUDE_M, 0.0, 0.0],
                 velocity_m_s: [RANGE_RATE_M_S, 0.0, 0.0],
-            },
+            }),
             ul_sync_validity_s: 30,
         }),
         ..Default::default()
@@ -535,4 +532,112 @@ async fn a_ue_without_a_gnss_position_derives_no_precompensation() {
          the RTT, so it must derive NO pre-compensation rather than one referenced \
          to the centre of the Earth"
     );
+}
+
+/// Waits until `location` of the UE shows a timing advance for which `is_right` holds
+/// (`None`: it shows none), and returns it.
+async fn timing_advance(
+    ue: &nextgsim_ue::whereabouts::Whereabouts,
+    is_right: impl Fn(Option<f64>) -> bool,
+) -> Option<f64> {
+    tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+        loop {
+            let ta_us = ue.describe().lines().find_map(|line| {
+                line.strip_prefix("timing_advance_us: ")
+                    .map(|ta| ta.parse().expect("a number"))
+            });
+            if is_right(ta_us) {
+                return ta_us;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the UE must follow the cell")
+}
+
+/// #1066: the real RRC and RLS tasks of both sides, connected over UDP. The cell goes to
+/// a satellite, the satellite and the UE move, and the cell comes back to the ground:
+/// the timing advance of the UE follows each time, and it is the delay of the link.
+#[tokio::test]
+async fn the_ue_follows_the_satellite_and_back_to_the_ground_1066() {
+    use nextgsim_common::geo::GeoLocation;
+    use nextgsim_common::satellite::Orbit;
+    use nextgsim_gnb::tasks::RrcMessage as GnbRrcMessage;
+
+    let gnb_config = GnbConfig {
+        ntn_config: None,
+        ..ntn_gnb_config()
+    };
+    let (gnb_base, _app_rx, _ngap_rx, gnb_rrc_rx, _gtp_rx, gnb_rls_rx, _sctp_rx) =
+        GnbTaskBase::new(gnb_config, 256);
+    let site = gnb_base.site.clone();
+    let to_gnb_rrc = gnb_base.rrc_tx.clone();
+    let mut gnb_rls =
+        GnbRlsTask::with_bind_address(gnb_base.clone(), SocketAddr::from(([127, 0, 0, 1], 0)));
+    let gnb_addr = gnb_rls.bind().await.expect("a free port");
+    let mut gnb_rrc = GnbRrcTask::new(gnb_base);
+    tokio::spawn(async move { gnb_rls.run(gnb_rls_rx).await });
+    tokio::spawn(async move { gnb_rrc.run(gnb_rrc_rx).await });
+    to_gnb_rrc
+        .send(GnbRrcMessage::RadioPowerOn)
+        .await
+        .expect("gNB RRC");
+
+    let (ue_base, _ue_app_rx, _ue_nas_rx, ue_rrc_rx, ue_rls_rx) =
+        UeTaskBase::new(UeConfig::default(), 256);
+    let ue = ue_base.whereabouts.clone();
+    let mut ue_rls = UeRlsTask::new(
+        ue_base.clone(),
+        RlsTaskConfig {
+            gnb_search_list: vec![gnb_addr],
+            bind_address: Some("127.0.0.1:0".parse().expect("UE bind address")),
+            ..Default::default()
+        },
+    );
+    let mut ue_rrc = UeRrcTask::new(ue_base);
+    tokio::spawn(async move { ue_rls.run(ue_rls_rx).await });
+    tokio::spawn(async move { ue_rrc.run(ue_rrc_rx).await });
+    ue.move_to(GeoLocation::new(48.14, 11.58, Some(520.0)))
+        .expect("a place");
+
+    let changed = || async {
+        let sent = to_gnb_rrc.send(GnbRrcMessage::SiteChanged).await;
+        sent.expect("gNB RRC");
+    };
+    // The way there and back, for the UE where it is.
+    let round_trip_us = || {
+        let satellite = site.satellite().expect("a satellite");
+        satellite.one_way_delay(ue.position_m()).as_secs_f64() * 2e6
+    };
+    let near = |want: f64| move |ta: Option<f64>| ta.is_some_and(|ta| (ta - want).abs() < 1.0);
+
+    // LEO right above 0 N 0 E, seen from Munich.
+    site.switch_on(None);
+    changed().await;
+    let first = timing_advance(&ue, near(round_trip_us())).await;
+    // GEO: 72 ms more each way than the horizon of the LEO satellite.
+    site.switch_on(Some(Orbit::Geo));
+    changed().await;
+    let geo = timing_advance(&ue, near(round_trip_us())).await;
+    assert!(geo > first.map(|ta| ta + 200_000.0), "{first:?} {geo:?}");
+    // The UE moves; its next SIB19 is enough.
+    ue.move_to(GeoLocation::new(0.0, 0.0, None))
+        .expect("a place");
+    let below = timing_advance(&ue, near(round_trip_us())).await;
+    assert!(below < geo, "{below:?} {geo:?}");
+    // The satellite moves by itself.
+    let moving = GeoLocation {
+        speed_m_s: 7_500.0,
+        heading_deg: 90.0,
+        ..GeoLocation::new(0.0, 20.0, Some(600_000.0))
+    };
+    site.move_to(moving).expect("a place");
+    changed().await;
+    let start = timing_advance(&ue, |ta| ta.is_some_and(|ta| ta < 50_000.0)).await;
+    timing_advance(&ue, |ta| ta > start.map(|ta| ta + 20.0)).await;
+
+    site.switch_off();
+    changed().await;
+    timing_advance(&ue, |ta| ta.is_none()).await;
 }

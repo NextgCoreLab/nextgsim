@@ -1,11 +1,12 @@
 //! The delay line: when each queued packet is due, and which is due next.
 //!
 //! Pure scheduling, with `now` passed in, so the rules are tested without a
-//! clock; [`crate::relay`] wraps it in a thread that sleeps to the next due
-//! time.
+//! clock. `nr-delay-relay` wraps it in a thread that sleeps to the next due
+//! time, and the gNB's radio link to a satellite in its task (#1066).
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 /// A flow (UDP client, or one direction of a TCP connection) within a line.
@@ -41,40 +42,41 @@ pub fn due_time(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Full;
 
-struct Entry<P> {
+struct Entry<P, F> {
     due: Instant,
     seq: u64,
-    flow: FlowId,
+    flow: F,
     len: usize,
     payload: P,
 }
 
 // A min-heap on (due, seq): BinaryHeap is a max-heap, so the order is reversed.
 // `seq` breaks ties in arrival order, so equal due times keep their order.
-impl<P> Ord for Entry<P> {
+impl<P, F> Ord for Entry<P, F> {
     fn cmp(&self, other: &Self) -> Ordering {
         (other.due, other.seq).cmp(&(self.due, self.seq))
     }
 }
-impl<P> PartialOrd for Entry<P> {
+impl<P, F> PartialOrd for Entry<P, F> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl<P> PartialEq for Entry<P> {
+impl<P, F> PartialEq for Entry<P, F> {
     fn eq(&self, other: &Self) -> bool {
         (self.due, self.seq) == (other.due, other.seq)
     }
 }
-impl<P> Eq for Entry<P> {}
+impl<P, F> Eq for Entry<P, F> {}
 
-/// One direction of one route (UDP) or of one TCP connection.
-pub struct DelayLine<P> {
-    heap: BinaryHeap<Entry<P>>,
+/// One direction of one route (UDP) or of one TCP connection, or of a radio link.
+/// `F` names a flow.
+pub struct DelayLine<P, F = FlowId> {
+    heap: BinaryHeap<Entry<P, F>>,
     /// The due time of each flow's latest queued packet: the ordering clamp.
     /// An entry goes when that packet is sent, so this holds only flows with
     /// something queued.
-    last_due: HashMap<FlowId, Instant>,
+    last_due: HashMap<F, Instant>,
     seq: u64,
     bytes: usize,
     max_packets: usize,
@@ -82,7 +84,7 @@ pub struct DelayLine<P> {
     high_water: usize,
 }
 
-impl<P> DelayLine<P> {
+impl<P, F: Copy + Eq + Hash> DelayLine<P, F> {
     pub fn new(max_packets: usize, max_bytes: usize) -> Self {
         Self {
             heap: BinaryHeap::new(),
@@ -107,7 +109,7 @@ impl<P> DelayLine<P> {
         arrival: Instant,
         delay: Duration,
         offset_us: i64,
-        flow: FlowId,
+        flow: F,
         len: usize,
         payload: P,
     ) -> Result<Instant, Full> {
@@ -135,7 +137,7 @@ impl<P> DelayLine<P> {
     }
 
     /// The next packet due at or before `now`.
-    pub fn pop_due(&mut self, now: Instant) -> Option<(FlowId, P)> {
+    pub fn pop_due(&mut self, now: Instant) -> Option<(F, P)> {
         if self.heap.peek()?.due > now {
             return None;
         }
@@ -165,6 +167,11 @@ impl<P> DelayLine<P> {
     /// The most packets ever queued at once.
     pub fn high_water(&self) -> usize {
         self.high_water
+    }
+
+    /// Whether something of `flow` is queued, which a new packet must not overtake.
+    pub fn holds(&self, flow: &F) -> bool {
+        self.last_due.contains_key(flow)
     }
 
     /// Flows with an ordering clamp (something queued).
@@ -291,8 +298,10 @@ mod tests {
         line.push(t0, ms(20), 0, 1, 1, "old").unwrap();
         let due = line.push(t0 + ms(1), ms(2), 0, 1, 1, "new").unwrap();
         assert_eq!(due, t0 + ms(20), "held behind the older packet");
+        assert!(line.holds(&1) && !line.holds(&2));
         assert_eq!(line.pop_due(t0 + ms(20)), Some((1, "old")));
         assert_eq!(line.pop_due(t0 + ms(20)), Some((1, "new")));
+        assert!(!line.holds(&1));
         // Another flow is not held back by the first.
         line.push(t0 + ms(21), ms(20), 0, 1, 1, "old").unwrap();
         let other = line.push(t0 + ms(22), ms(2), 0, 2, 1, "other").unwrap();

@@ -183,6 +183,8 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | `ps-release-all` | Release every PDU session |
 | `emergency-register` | Emergency registration (only from DEREGISTERED) |
 | `enable-5gs` | Enable 5GS services again after `deregister switch-off` (only from 5GMM-NULL); the UE then registers on its cell |
+| `location` | Where the UE is on the globe, as YAML. On a satellite cell also the timing advance and the Doppler pre-compensation it applies |
+| `location <latitude> <longitude> [altitude_m] [speed_m_s] [heading_deg]` | Move the UE there. Without an altitude it stays at the one it has; without a speed it stands still |
 
 ### gNB commands
 
@@ -199,6 +201,10 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | `ran-config-update [amf-id]` | Send a RAN Configuration Update (TS 38.413 §8.7.2) to this AMF, or to all |
 | `xn-path-switch <ue-id> <source-amf-ue-ngap-id>` | Send a Path Switch Request for a UE, as after an Xn handover |
 | `ng-removal <amf-id>` | Ask an AMF to remove the NG interface (TS 38.413 §8.7.9). When it agrees, the gNB releases the UEs of this AMF, closes the associations and does not connect again before a restart. When it refuses, the interface stays and the gNB log has the cause |
+| `satellite` | Whether the cell is on a satellite and, if so, its type, place, K_offset, the one-way delay to a UE below it, and the packets dropped because too many were on the way, as YAML |
+| `satellite on [leo\|meo\|geo\|haps]`, `satellite off` | Put the cell on a satellite, or back on the ground at the place it had there. UEs stay connected |
+| `location` | Where the gNB (the satellite) is on the globe, as YAML |
+| `location <latitude> <longitude> [altitude_m] [speed_m_s] [heading_deg]` | Move it there. Without an altitude it stays at the one it has; without a speed it stands still |
 | `up-setup-fail <psi>` | Test fault: fail the next resource setup of a PDU session with ID `psi` once, as radio resources not available, for whichever UE's setup of that PSI comes first. It names no UE, so it is exact only when one UE is served. Refused unless the config sets `test_faults: true` |
 
 The demo builds have further commands, such as `sen2-status`, `agent-audit` and `fl-train`; the
@@ -210,6 +216,9 @@ nr-cli ue0 -e "ps-release 1"
 nr-cli ue0 -e "deregister switch-off"
 nr-cli gnb -e ue-list
 nr-cli gnb -e "ue-suspend 1 5"
+nr-cli gnb -e "satellite on leo"
+nr-cli gnb -e "location 48.14 11.58 600000 7000 90"
+nr-cli ue0 -e "location 52.52 13.40"
 ```
 
 ---

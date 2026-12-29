@@ -107,6 +107,8 @@ pub struct UeCellSearch {
     position_m: [f64; 3],
     /// UE's simulated velocity, m/s, if it has a simulated motion (nextgsim#825)
     velocity_mps: Option<[f64; 3]>,
+    /// Where the UE is on the globe, ECEF metres, if it knows it (nextgsim#1066)
+    globe_m: Option<[f64; 3]>,
     /// Search space (addresses to send heartbeats to)
     search_space: Vec<SocketAddr>,
     /// Discovered cells indexed by STI
@@ -130,6 +132,7 @@ impl UeCellSearch {
             sti,
             position_m: [0.0; 3],
             velocity_mps: None,
+            globe_m: None,
             search_space,
             cells: HashMap::new(),
             cell_id_to_sti: HashMap::new(),
@@ -167,6 +170,11 @@ impl UeCellSearch {
     /// `None` for a UE without a simulated motion
     pub fn set_velocity_mps(&mut self, velocity_mps: Option<[f64; 3]>) {
         self.velocity_mps = velocity_mps;
+    }
+
+    /// Sets where the UE is on the globe, in ECEF metres, which heartbeats then carry
+    pub fn set_globe_m(&mut self, globe_m: Option<[f64; 3]>) {
+        self.globe_m = globe_m;
     }
 
     /// Sets the heartbeat threshold duration
@@ -207,10 +215,11 @@ impl UeCellSearch {
 
     fn heartbeats(&self, update: bool) -> Vec<(SocketAddr, RlsHeartbeat)> {
         let at = RlsHeartbeat::with_position_m(self.sti, self.position_m);
-        let heartbeat = match self.velocity_mps {
+        let mut heartbeat = match self.velocity_mps {
             Some(v) => at.with_motion(v, update),
             None => at,
         };
+        heartbeat.globe_m = self.globe_m.map(|m| m.map(|v| v.round() as i32));
         self.search_space
             .iter()
             .map(|addr| (*addr, heartbeat.clone()))

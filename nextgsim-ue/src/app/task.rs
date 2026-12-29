@@ -96,9 +96,9 @@ impl AppTask {
     /// Creates a new App task.
     pub fn new(task_base: UeTaskBase) -> Self {
         Self {
-            task_base,
             cli_server: None,
-            cli_handler: CliHandler::new(),
+            cli_handler: CliHandler::at(task_base.whereabouts.clone()),
+            task_base,
             rm_state: RmState::Deregistered,
             mm_state: MmState::Deregistered,
             mm_sub_state: MmSubState::DeregisteredNormalService,
@@ -109,9 +109,9 @@ impl AppTask {
     /// Creates a new App task with CLI disabled.
     pub fn new_without_cli(task_base: UeTaskBase) -> Self {
         Self {
-            task_base,
             cli_server: None,
-            cli_handler: CliHandler::new(),
+            cli_handler: CliHandler::at(task_base.whereabouts.clone()),
+            task_base,
             rm_state: RmState::Deregistered,
             mm_state: MmState::Deregistered,
             mm_sub_state: MmSubState::DeregisteredNormalService,
@@ -230,6 +230,13 @@ impl AppTask {
     async fn execute_nas_action(&self, action: NasAction) {
         match action {
             NasAction::None => {}
+            NasAction::LocationChanged => {
+                info!("CLI: the UE moved");
+                let msg = crate::tasks::RrcMessage::LocationChanged;
+                if let Err(e) = self.task_base.rrc_tx.send(msg).await {
+                    error!("Failed to tell RRC that the UE moved: {}", e);
+                }
+            }
             NasAction::EstablishPduSession {
                 psi,
                 pti,
@@ -493,6 +500,8 @@ impl AppTask {
 /// - `ps-release-all` - Release all PDU sessions
 /// - `emergency-register` - Initiate emergency registration (from DEREGISTERED state)
 /// - `enable-5gs` - Enable 5GS services again (from 5GMM-NULL, after a switch-off)
+/// - `location [<latitude> <longitude> [altitude_m] [speed_m_s] [heading_deg]]` - Show or
+///   change where the UE is on the globe
 ///
 /// # Returns
 ///
@@ -585,6 +594,10 @@ pub fn parse_ue_cli_command(input: &str) -> Result<UeCliCommandType, String> {
         "ps-release-all" => Ok(UeCliCommandType::PsReleaseAll),
         "emergency-register" => Ok(UeCliCommandType::EmergencyRegister),
         "enable-5gs" => Ok(UeCliCommandType::Enable5gs),
+        "location" => Ok(UeCliCommandType::Location(match &tokens[1..] {
+            [] => None,
+            args => Some(nextgsim_common::geo::GeoLocation::parse(args)?),
+        })),
         "ps-list" => {
             // Alias for status (shows PDU sessions)
             Ok(UeCliCommandType::Status)
@@ -659,6 +672,7 @@ mod tests {
             nas_tx: TaskHandle::new(nas_tx),
             rrc_tx: TaskHandle::new(rrc_tx),
             rls_tx: TaskHandle::new(rls_tx),
+            whereabouts: Default::default(),
             #[cfg(any(
                 feature = "nextgsim-she",
                 feature = "nextgsim-nwdaf",
@@ -683,6 +697,32 @@ mod tests {
         let task_base = create_task_base();
         let task = AppTask::new_without_cli(task_base);
         assert!(!task.cli_enabled);
+    }
+
+    /// #1066: RRC hears of a new location, and of nothing when the UE is only asked.
+    #[tokio::test]
+    async fn rrc_hears_that_the_ue_has_moved_1066() {
+        let (task_base, _app_rx, _nas_rx, mut rrc_rx, _rls_rx) =
+            UeTaskBase::new(UeConfig::default(), 16);
+        let mut task = AppTask::new(task_base);
+        for (command, moves) in [
+            ("location", false),
+            ("location 99 9", false),
+            ("location 48 9", true),
+        ] {
+            if let Ok(command) = parse_ue_cli_command(command) {
+                task.handle_cli_command(UeCliCommand {
+                    command,
+                    response_addr: None,
+                })
+                .await;
+            }
+            let told = matches!(
+                rrc_rx.try_recv(),
+                Ok(TaskMessage::Message(RrcMessage::LocationChanged))
+            );
+            assert_eq!(told, moves, "{command}");
+        }
     }
 
     #[test]

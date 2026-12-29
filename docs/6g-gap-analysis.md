@@ -78,7 +78,7 @@ nextgsim is a pure Rust 5G UE/gNB simulator converted from UERANSIM, currently a
 
 **6G Gaps:**
 - No RIS configuration types (panel geometry, reflection coefficients, phase control)
-- NTN configuration prototypes exist (gNB `ntn_config` YAML block, orbit/delay models in the rrc crate) but are logging-only/unwired
+- NTN: a gNB can be on a satellite (`satellite`, `location`, `ntn_config`); the orbit models in the rrc crate are unwired
 - No sub-THz/THz channel configuration parameters
 - No ISAC sensing configuration types
 - No network slicing enhancement types for 6G (inter-slice coordination)
@@ -220,7 +220,7 @@ nextgsim is a pure Rust 5G UE/gNB simulator converted from UERANSIM, currently a
 **6G Gaps:**
 - No AI/ML-based RRC procedure optimization (predictive handover)
 - No RIS beam management via RRC
-- NTN RRC prototypes exist (timing advance, link sim, constellation, ISL handover in nextgsim-rrc) but use bespoke encodings and are not wired into live signaling; no satellite cell selection or Doppler pre-compensation
+- NTN: SIB19, the timing advance and the Doppler pre-compensation are live; the prototypes in nextgsim-rrc (link sim, constellation, ISL handover) use bespoke encodings and are not wired into live signaling; no satellite cell selection
 - No sub-THz beam tracking procedures
 - No wire-conformant sidelink/D2D RRC support: no PC5-S exchange and no `SidelinkUEInformation`/`sl-Config` (issue #141). The ranging path on top of it IS wired and CI-tested (#136-#139), but its measurements are computed from configured geometry rather than carried over a PC5 radio
 - No dual connectivity (EN-DC, NR-DC) RRC procedures
@@ -244,7 +244,7 @@ nextgsim is a pure Rust 5G UE/gNB simulator converted from UERANSIM, currently a
 - **Channel modeling:** No 3GPP TR 38.901 channel models, no sub-THz channel models
 - **MIMO/Beamforming:** No massive MIMO simulation, no beam management
 - **RIS integration:** No reflective surface path modeling
-- **NTN propagation:** Prototype link simulation exists (delay/Doppler/link models in nextgsim-rrc) but is not integrated with the RLS channel path
+- **NTN propagation:** The gNB delays the radio link by the distance to the satellite; the link budget and Doppler channel models in nextgsim-rrc are not integrated with the RLS channel path
 - **Spectrum:** No sub-THz/THz propagation models (molecular absorption, weather effects)
 - **Sensing:** No radar-like waveform simulation for ISAC
 - **D2D/Sidelink:** No direct UE-to-UE communication simulation
@@ -625,7 +625,7 @@ These 5G gaps must be resolved before meaningful 6G simulation is possible:
 1. Implement channel models in RLS (3GPP TR 38.901, sub-THz extensions)
 2. Add massive MIMO / beamforming simulation
 3. Implement RIS channel modeling and control
-4. Wire the existing NTN link-simulation prototypes (satellite propagation, Doppler, delay) into live paths and make encodings wire-conformant
+4. Wire the existing NTN link-simulation prototypes (link budget, constellation) into live paths; the delay and the timing are live
 5. Implement semantic communication neural codecs (ONNX-based encoder/decoder)
 6. Add JSCC (Joint Source-Channel Coding) support
 

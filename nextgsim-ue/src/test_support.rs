@@ -88,6 +88,7 @@ pub(crate) fn task_base() -> UeTaskBase {
         nas_tx: TaskHandle::new(nas_tx),
         rrc_tx: TaskHandle::new(rrc_tx),
         rls_tx: TaskHandle::new(rls_tx),
+        whereabouts: Default::default(),
         #[cfg(any(
             feature = "nextgsim-she",
             feature = "nextgsim-nwdaf",

@@ -1,0 +1,45 @@
+# A gNB on a satellite, for local testing (host machine): gnb-local.yaml plus the two
+# blocks at the end. The UE that goes with it is ue-satellite.yaml.
+#
+#   nr-cli <node> -e "satellite off"                  the cell comes down to the ground
+#   nr-cli <node> -e "satellite on geo"               and goes to another orbit
+#   nr-cli <node> -e "location 48.14 20.0 600000"     the satellite is somewhere else
+# AMF is running in Docker at 172.23.0.5:38412
+
+nci: 0x000000010
+gnb_id_length: 32
+
+plmn:
+  mcc: 999
+  mnc: 70
+  long_mnc: false
+
+tac: 1
+
+nssai:
+  - sst: 1
+    sd: null
+
+amf_configs:
+  - address: 172.23.0.5
+    port: 38412
+
+# Local interfaces (running on host)
+link_ip: 127.0.0.1
+ngap_ip: 10.0.0.60
+gtp_ip: 127.0.0.1
+
+# AS security (SRB1 integrity protection and ciphering, TS 33.501 §6.5). The gNB
+# and the UE must be set the same way.
+as_security_enabled: true
+
+# The switch: this cell is on a satellite. The radio link gets the delay of the distance
+# to the UE, and SIB19 tells the UE where the satellite is.
+satellite: true
+
+# Where it is: 600 km above Munich. It moves by itself over the ground when it gets a
+# speed_m_s (a LEO satellite: about 7000) and a heading_deg (clockwise from north).
+location:
+  latitude_deg: 48.14
+  longitude_deg: 11.58
+  altitude_m: 600000

@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio::time::interval;
 use tracing::{debug, error, info, trace, warn};
 
+use super::space_link::SpaceLink;
 use crate::queues::{Outbox, UserDataSender};
 use crate::tasks::{
     AgentMessage, GnbTaskBase, GtpMessage, NwdafMessage, RlsMessage, RrcMessage, Task, TaskFailure,
@@ -78,6 +79,8 @@ pub struct RlsTask {
     ue_addresses: HashMap<i32, SocketAddr>,
     /// Mapping from STI to UE ID
     sti_to_ue_id: HashMap<u64, i32>,
+    /// The delay of the link while the cell is on a satellite (#1066)
+    space: SpaceLink,
     /// Pending acknowledgments per UE (UE ID -> list of PDU IDs)
     pending_acks: HashMap<i32, Vec<u32>>,
     /// The DL-DCCH messages each UE has not acknowledged (#925)
@@ -269,6 +272,7 @@ impl RlsTask {
         let bind_address = SocketAddr::new(task_base.config.link_ip, DEFAULT_RLS_PORT);
 
         Self {
+            space: SpaceLink::new(task_base.site.clone()),
             to_gtp: task_base.user_plane_drops.uplink_sender(&task_base.gtp_tx),
             to_rrc: Outbox::new("RRC", &task_base.rrc_tx, &task_base.signalling_backlogs),
             task_base,
@@ -334,6 +338,7 @@ impl RlsTask {
         let cell_tracker = build_cell_tracker(&task_base.config, sti, phy_location);
 
         Self {
+            space: SpaceLink::new(task_base.site.clone()),
             to_gtp: task_base.user_plane_drops.uplink_sender(&task_base.gtp_tx),
             to_rrc: Outbox::new("RRC", &task_base.rrc_tx, &task_base.signalling_backlogs),
             task_base,
@@ -1232,7 +1237,7 @@ impl RlsTask {
     }
 
     /// Sends a heartbeat acknowledgment to a UE
-    async fn send_heartbeat_ack(&self, dest: SocketAddr, ack: &RlsHeartbeatAck) {
+    async fn send_heartbeat_ack(&mut self, dest: SocketAddr, ack: &RlsHeartbeatAck) {
         let msg = RlsProtocolMessage::HeartbeatAck(ack.clone());
         self.send_rls_message(dest, &msg).await;
     }
@@ -1317,9 +1322,11 @@ impl RlsTask {
         let now = Instant::now();
         let mut repeat = Vec::new();
         for (ue_id, sender) in &mut self.srb_senders {
-            match sender.poll(now) {
+            let dest = self.ue_addresses.get(ue_id);
+            let round_trip = dest.map_or(Duration::ZERO, |dest| self.space.round_trip(dest));
+            match sender.poll(now, round_trip) {
                 SrbPoll::Repeat(messages) => {
-                    if let Some(&dest) = self.ue_addresses.get(ue_id) {
+                    if let Some(&dest) = dest {
                         repeat.extend(messages.into_iter().map(|m| (dest, m)));
                     }
                 }
@@ -1856,17 +1863,24 @@ impl RlsTask {
     }
 
     /// Sends an RLS message to a destination
-    async fn send_rls_message(&self, dest: SocketAddr, msg: &RlsProtocolMessage) {
-        let socket = match &self.socket {
-            Some(s) => s,
-            None => {
-                error!("Cannot send RLS message: socket not initialized");
-                return;
-            }
-        };
+    async fn send_rls_message(&mut self, dest: SocketAddr, msg: &RlsProtocolMessage) {
+        self.transmit(dest, codec::encode(msg)).await;
+    }
 
-        let encoded = codec::encode(msg);
-        if let Err(e) = socket.send_to(&encoded, dest).await {
+    /// Sends an encoded RLS message to `dest`, which gets it after the delay of the
+    /// link to the satellite if the cell is on one (#1066).
+    async fn transmit(&mut self, dest: SocketAddr, encoded: Bytes) {
+        if let Some(encoded) = self.space.take_downlink(dest, encoded, Instant::now()) {
+            self.write_socket(dest, &encoded).await;
+        }
+    }
+
+    async fn write_socket(&self, dest: SocketAddr, encoded: &[u8]) {
+        let Some(socket) = &self.socket else {
+            error!("Cannot send RLS message: socket not initialized");
+            return;
+        };
+        if let Err(e) = socket.send_to(encoded, dest).await {
             error!("Failed to send RLS message to {}: {}", dest, e);
         }
     }
@@ -1944,12 +1958,8 @@ impl RlsTask {
                 debug!("[demo:d441a-congestion-loop] exporter busy: a window was not exported");
             }
         }
-        if let Some(socket) = &self.socket {
-            for (dest, encoded) in out {
-                if let Err(e) = socket.send_to(&encoded, dest).await {
-                    error!("Failed to send RLS message to {}: {}", dest, e);
-                }
-            }
+        for (dest, encoded) in out {
+            self.transmit(dest, encoded).await;
         }
     }
 
@@ -2140,6 +2150,14 @@ impl RlsTask {
     }
 }
 
+/// Waits until `due`, or forever when nothing is due.
+async fn until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Wait for `timer`'s next tick, or forever when there is none.
 async fn maybe_tick(timer: Option<&mut tokio::time::Interval>) {
     match timer {
@@ -2304,6 +2322,22 @@ impl Task for RlsTask {
                     })
                 }, if !self.to_rrc.is_full() => {
                     if let Some((data, source)) = result {
+                        let data = self.space.take_uplink(source, data, Instant::now());
+                        if let Some(data) = data {
+                            self.handle_receive_rls_message(data, source).await;
+                        }
+                    }
+                }
+
+                // What has come all the way from the satellite (#1066), to the UEs and
+                // from them. The latter waits for room as the socket does.
+                () = until(self.space.next_downlink()) => {
+                    while let Some((dest, data)) = self.space.arrived_downlink(Instant::now()) {
+                        self.write_socket(dest, &data).await;
+                    }
+                }
+                () = until(self.space.next_uplink()), if !self.to_rrc.is_full() => {
+                    if let Some((source, data)) = self.space.arrived_uplink(Instant::now()) {
                         self.handle_receive_rls_message(data, source).await;
                     }
                 }
@@ -3043,6 +3077,7 @@ mod tests {
                 sim_pos: SimCoord::new(0, 0, 0),
                 offset_mm: [0; 3],
                 motion: None,
+                globe_m: None,
             });
             let heartbeat = codec::encode(&heartbeat);
             let found = async {
@@ -3507,6 +3542,7 @@ mod tests {
             sim_pos: SimCoord::new(30, 40, 0),
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         }));
         let measured = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -3522,6 +3558,44 @@ mod tests {
         assert!((measured - 50.0).abs() < 1e-9, "{measured}");
     }
 
+    /// #1066: a heartbeat goes up to a GEO satellite and its answer comes down again,
+    /// 119.4 ms each way. On the ground after that, there is no way to wait for.
+    #[tokio::test]
+    async fn a_heartbeat_takes_the_way_to_the_satellite_and_back_1066() {
+        let ue = UdpSocket::bind("127.0.0.1:0").await.expect("UE socket");
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 32);
+        let site = task_base.site.clone();
+        site.switch_on(Some(nextgsim_common::satellite::Orbit::Geo));
+        let (mut task, gnb_addr) = RlsTask::on_free_port(task_base).await;
+        tokio::spawn(async move { task.run(rls_rx).await });
+
+        let heartbeat = codec::encode(&RlsProtocolMessage::Heartbeat(
+            nextgsim_rls::RlsHeartbeat::new(0xFEED),
+        ));
+        let answer = || async {
+            let mut buf = [0u8; 256];
+            let sent = Instant::now();
+            ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
+            tokio::time::timeout(Duration::from_secs(10), ue.recv_from(&mut buf))
+                .await
+                .expect("an answer")
+                .unwrap();
+            sent.elapsed()
+        };
+        let way = answer().await;
+        assert!(way >= Duration::from_millis(238), "{way:?}");
+
+        // Sent while the cell is on the satellite, and heard on the ground: what is on
+        // its way stays there, and what is sent later does not come before it.
+        ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
+        let sent = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        site.switch_off();
+        answer().await;
+        assert!(sent.elapsed() >= Duration::from_millis(119));
+    }
+
     /// nextgsim#483: once an energy-saving switch-off put the cell off the air,
     /// a UE heartbeat is neither tracked nor answered, and each one is counted.
     #[tokio::test]
@@ -3534,6 +3608,7 @@ mod tests {
             sim_pos: SimCoord::new(30, 40, 0),
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         };
         let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
         task.handle_heartbeat(0xA1, src, &hb(0xA1)).await;
@@ -3710,6 +3785,7 @@ mod tests {
                 sim_pos: SimCoord::new(30, -40, 25),
                 offset_mm: [0; 3],
                 motion: None,
+                globe_m: None,
             };
             task.handle_heartbeat(sti, src, &hb).await;
             let want = task.sti_to_ue_id.get(&sti).copied();
@@ -3738,6 +3814,7 @@ mod tests {
             sim_pos: SimCoord::new(1, 2, 3),
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         };
         let src: SocketAddr = "127.0.0.1:4997".parse().unwrap();
         for _ in 0..3 {
@@ -3761,6 +3838,7 @@ mod tests {
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -4225,6 +4303,7 @@ mod tests {
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -4330,6 +4409,7 @@ mod tests {
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -4497,6 +4577,7 @@ mod tests {
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
@@ -4560,6 +4641,7 @@ mod tests {
             sim_pos: SimCoord::new(0, 0, 0),
             offset_mm: [0; 3],
             motion: None,
+            globe_m: None,
         }));
         ue.send_to(&heartbeat, gnb_addr).await.expect("heartbeat");
 
