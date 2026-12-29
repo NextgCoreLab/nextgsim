@@ -66,6 +66,9 @@ pub enum ConfigValidationError {
     /// The simulated motion cannot be run
     #[error("Invalid simulated motion: {0}")]
     InvalidSimMotion(String),
+    /// Unusable `location` (#1066)
+    #[error("{0}")]
+    InvalidLocation(String),
 
     /// What the UE cannot ask the network for
     #[error("power_saving: {0}")]
@@ -185,6 +188,9 @@ pub fn validate_ue_config(config: &UeConfig) -> Result<(), ConfigValidationError
     for entry in &config.gnb_search_list {
         crate::rls::task::parse_gnb_search_entry(entry).map_err(Refused::InvalidGnbAddress)?;
     }
+
+    // #1066: one usable place at most.
+    config.place().map_err(Refused::InvalidLocation)?;
 
     // #462: at most one of sim_route / sim_movement, and a travellable route.
     config

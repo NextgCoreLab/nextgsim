@@ -170,6 +170,22 @@ impl AppTask {
             }
         }
 
+        // The UEs learn of it from the system information (#1066)
+        if matches!(
+            command,
+            GnbCliCommandType::Satellite(Some(_)) | GnbCliCommandType::Location(Some(_))
+        ) && !response.is_error
+        {
+            let site = &self.task_base.site;
+            info!(
+                "The cell has moved: {}",
+                site.describe().replace('\n', ", ")
+            );
+            if let Err(e) = self.task_base.rrc_tx.send(RrcMessage::SiteChanged).await {
+                error!("Failed to tell RRC that the cell has moved: {e}");
+            }
+        }
+
         // Handle a UE suspend request (issue #38): the production trigger for
         // RRC_INACTIVE. Sent to RRC and not to NGAP, because suspension is RAN-local
         // and the AMF is deliberately not told -- see `RrcMessage::SuspendUe`.
@@ -718,6 +734,7 @@ mod tests {
             sixg: None,
             rel18: None,
             ue_distances: crate::tasks::UeDistances::default(),
+            site: Default::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
             signalling_backlogs: crate::queues::SignallingBacklogs::default(),
             task_failures: crate::tasks::TaskFailures::default(),

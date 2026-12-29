@@ -131,9 +131,12 @@ impl SrbSender {
         !self.kept.is_empty()
     }
 
-    /// The messages whose acknowledgement is overdue at `now`.
-    pub fn poll(&mut self, now: Instant) -> SrbPoll {
-        let overdue = |m: &Unacknowledged| now.saturating_duration_since(m.sent) >= m.wait();
+    /// The messages whose acknowledgement is overdue at `now`, on a link where a
+    /// message and its acknowledgement are on the way for `round_trip`. It is zero on
+    /// the ground, and longer than [`INITIAL_RETRANSMIT`] over a GEO satellite.
+    pub fn poll(&mut self, now: Instant, round_trip: Duration) -> SrbPoll {
+        let overdue =
+            |m: &Unacknowledged| now.saturating_duration_since(m.sent) >= m.wait() + round_trip;
         if self
             .kept
             .iter()
@@ -249,7 +252,7 @@ mod tests {
     }
 
     fn repeats(tx: &mut SrbSender, now: Instant) -> Vec<RlsPduTransmission> {
-        match tx.poll(now) {
+        match tx.poll(now, Duration::ZERO) {
             SrbPoll::Repeat(messages) => messages,
             SrbPoll::Failed(n) => panic!("failed with {n}"),
         }
@@ -299,7 +302,7 @@ mod tests {
             assert_eq!(repeats(&mut tx, now).len(), 2, "after {wait} ms");
         }
         now += MAX_RETRANSMIT;
-        assert_eq!(tx.poll(now), SrbPoll::Failed(2));
+        assert_eq!(tx.poll(now, Duration::ZERO), SrbPoll::Failed(2));
         assert!(!tx.is_waiting());
     }
 

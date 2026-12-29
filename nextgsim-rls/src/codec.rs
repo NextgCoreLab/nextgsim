@@ -98,8 +98,9 @@ pub fn encode_into(msg: &RlsMessage, buf: &mut BytesMut) {
             buf.put_i32(m.sim_pos.x);
             buf.put_i32(m.sim_pos.y);
             buf.put_i32(m.sim_pos.z);
-            // The motion follows the offset, so with one the offset is always there.
-            if m.offset_mm != [0; 3] || m.motion.is_some() {
+            // The motion and the place follow the offset, so with one of them the
+            // offset is always there.
+            if m.offset_mm != [0; 3] || m.motion.is_some() || m.globe_m.is_some() {
                 for mm in m.offset_mm {
                     buf.put_i16(mm);
                 }
@@ -109,6 +110,9 @@ pub fn encode_into(msg: &RlsMessage, buf: &mut BytesMut) {
                     buf.put_i32(v);
                 }
                 buf.put_u8(u8::from(motion.update));
+            }
+            for metres in m.globe_m.into_iter().flatten() {
+                buf.put_i32(metres);
             }
         }
         RlsMessage::HeartbeatAck(m) => {
@@ -229,6 +233,11 @@ fn decode_heartbeat(sti: u64, mut buf: &[u8]) -> Result<RlsMessage> {
             velocity_mmps: [buf.get_i32(), buf.get_i32(), buf.get_i32()],
             update: buf.get_u8() != 0,
         });
+    }
+    // Then, optionally, where the UE is on the globe: 12 octets, which is one less
+    // than a motion, so that a heartbeat without a motion can have it.
+    if buf.len() >= 12 {
+        heartbeat.globe_m = Some([buf.get_i32(), buf.get_i32(), buf.get_i32()]);
     }
 
     Ok(RlsMessage::Heartbeat(heartbeat))
@@ -412,6 +421,32 @@ mod tests {
                 }
                 other => panic!("not a heartbeat: {other:?}"),
             }
+        }
+    }
+
+    /// The place on the globe is last, with and without a motion before it, and what
+    /// an older gNB reads is unchanged (nextgsim#1066).
+    #[test]
+    fn a_heartbeat_carries_the_place_on_the_globe_last() {
+        let globe = Some([6_378_137, -1, 42_000_000]);
+        let at = RlsHeartbeat::with_position_m(7, [100.0, -200.0, 300.0]);
+        for (hb, len) in [
+            (at.clone(), 43),
+            (at.with_motion([2.5, 0.0, 0.0], true), 56),
+        ] {
+            let without = encode(&RlsMessage::Heartbeat(hb.clone()));
+            let msg = RlsMessage::Heartbeat(RlsHeartbeat {
+                globe_m: globe,
+                ..hb.clone()
+            });
+            let bytes = encode(&msg);
+            assert_eq!(bytes.len(), len);
+            assert_eq!(decode(&bytes).unwrap(), msg);
+            assert!(bytes.starts_with(&without));
+            assert_eq!(
+                decode(&bytes[..len - 12]).unwrap(),
+                RlsMessage::Heartbeat(hb)
+            );
         }
     }
 

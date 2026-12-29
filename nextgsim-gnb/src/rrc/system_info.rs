@@ -15,6 +15,7 @@
 
 use nextgsim_common::config::{GnbConfig, UacBarringConfig, UacCategoryBarringConfig};
 use nextgsim_common::frame_clock;
+use nextgsim_common::satellite::{CellSite, Satellite};
 use nextgsim_rrc::procedures::access_barring::{
     UacBarringInfo, UacBarringInfoSet, UacCategoryBarring, UacPlmnBarring,
 };
@@ -270,93 +271,59 @@ fn mnc_digits(mnc: u16, long_mnc: bool) -> Vec<u8> {
 /// SIB4 is omitted rather than emptied when no other carrier is configured:
 /// `interFreqCarrierFreqList` is `SIZE (1..maxFreq)`, so a zero-length list is
 /// not encodable.
-/// Builds the `SIB19-r17` parameters this cell broadcasts, or `None` when it is
-/// not an NTN cell (issue #56).
+/// The SIB19 of a cell on `satellite` (TS 38.300 §16.4, issue #56): the ephemeris and
+/// the Common TA from which the UE derives its uplink pre-compensation.
 ///
-/// TS 38.300 §16.4: "SIB19 contains NTN-specific parameters for serving cell."
-/// This is the function that turns the operator's `ntn_config` YAML block into the
-/// ephemeris and Common TA the UE derives its uplink pre-compensation from — the
-/// block used to reach the gNB's RRC task, be logged, be stored in
-/// `self.ntn_config`, and never be read (issue #56's stored-then-never-read half).
-///
-/// Returns `None` for a terrestrial cell (no `ntn_config` block), and `None` with a
-/// warning for an NTN block whose values cannot be expressed in `NTN-Config-r17` —
-/// the cell then broadcasts no SIB19 rather than a SIB19 describing a satellite
-/// somewhere other than where it was configured. Silence is recoverable; a wrong
-/// ephemeris is applied.
-///
-/// # epochTime
-///
-/// Set to the live SFN, because TS 38.331 `EpochTime` requires "the current SFN or
-/// the next upcoming SFN after the frame where the message indicating the epochTime
+/// `epochTime` is the live SFN, because TS 38.331 `EpochTime` requires "the current SFN
+/// or the next upcoming SFN after the frame where the message indicating the epochTime
 /// is received". `nextgsim_common::frame_clock` is the same clock the MIB's SFN
 /// comes from, so the UE and the gNB agree on it without a synchronisation message.
-pub fn sib19_params(config: &GnbConfig) -> Option<Sib19Params> {
-    let ntn = config.ntn_config.as_ref()?;
+///
+/// # Errors
+///
+/// A value that `NTN-Config-r17` cannot carry. It is not rounded or clamped: the UEs
+/// would pre-compensate for a satellite that is not there. A file with one is refused.
+pub fn sib19_params(satellite: &Satellite) -> Result<Sib19Params, String> {
+    let ephemeris = EphemerisStateVector::from_ecef(satellite.position_m, satellite.velocity_m_s)
+        .ok_or_else(|| {
+        format!(
+            "the position {:?} m or the velocity {:?} m/s of the satellite is outside what \
+                 SIB19 can carry (43618 km and 7864 m/s for each coordinate)",
+            satellite.position_m, satellite.velocity_m_s
+        )
+    })?;
 
-    let ephemeris =
-        match EphemerisStateVector::from_ecef(ntn.ephemeris.position_m, ntn.ephemeris.velocity_m_s)
-        {
-            Some(e) => e,
-            None => {
-                warn!(
-                    "NTN ephemeris position {:?} m / velocity {:?} m/s is outside the \
-                 EphemerisInfo-r17 ASN.1 ranges (position +-43618 km at 1.3 m steps, \
-                 velocity +-7864 m/s at 0.06 m/s steps). No SIB19 will be broadcast: \
-                 a clamped ephemeris would have every UE pre-compensate for a \
-                 satellite that is not there.",
-                    ntn.ephemeris.position_m, ntn.ephemeris.velocity_m_s
-                );
-                return None;
-            }
-        };
-
-    // `ntn-UlSyncValidityDuration` is an ENUMERATED, not a number of seconds: a
-    // value the set does not contain has no encoding, and rounding to the nearest
-    // one would advertise a validity the operator did not choose.
-    let Some(ul_sync_validity_index) = UL_SYNC_VALIDITY_DURATION_S
+    // `ntn-UlSyncValidityDuration` is an ENUMERATED, not a number of seconds.
+    let ul_sync_validity_index = UL_SYNC_VALIDITY_DURATION_S
         .iter()
-        .position(|s| *s == ntn.ul_sync_validity_s)
-    else {
-        warn!(
-            "ntn_config.ul_sync_validity_s = {} s is not one of the values \
-             ntn-UlSyncValidityDuration enumerates ({:?}). No SIB19 will be \
-             broadcast.",
-            ntn.ul_sync_validity_s, UL_SYNC_VALIDITY_DURATION_S
-        );
-        return None;
-    };
+        .position(|s| *s == satellite.ul_sync_validity_s)
+        .ok_or_else(|| {
+            format!(
+                "ntn_config.ul_sync_validity_s {} is not one of {UL_SYNC_VALIDITY_DURATION_S:?}",
+                satellite.ul_sync_validity_s
+            )
+        })?;
 
-    // `common_ta_us` is configured in microseconds; `ta-Common` is in 4.072 ns
-    // steps. Getting this conversion wrong by the factor of ~245 between them is
-    // the single most consequential mistake available here, which is why it is one
-    // expression against the named constant rather than an inline literal.
-    let ta_common_steps = (ntn.common_ta_us as f64 / TA_COMMON_STEP_US).round();
+    // `common_ta_us` is in microseconds; `ta-Common` is in 4.072 ns steps.
+    let ta_common_steps = (satellite.common_ta_us as f64 / TA_COMMON_STEP_US).round();
     if !(0.0..=f64::from(TA_COMMON_MAX)).contains(&ta_common_steps) {
-        warn!(
-            "ntn_config.common_ta_us = {} us is {} steps of {} us, outside \
-             ta-Common's INTEGER(0..{}) -- i.e. beyond ~270 ms. No SIB19 will be \
-             broadcast.",
-            ntn.common_ta_us, ta_common_steps, TA_COMMON_STEP_US, TA_COMMON_MAX
-        );
-        return None;
+        return Err(format!(
+            "ntn_config.common_ta_us {} is more than ta-Common can carry (about 270 ms)",
+            satellite.common_ta_us
+        ));
     }
 
-    // `cellSpecificKoffset` is INTEGER(1..1023). A configured 0 is not a value the
-    // IE can carry, and TS 38.300 §16.14.2.1 requires K_offset to be "larger or
-    // equal to the sum of the service link RTT and the Common TA" anyway -- zero
-    // could not be right for a satellite.
-    if !(CELL_SPECIFIC_K_OFFSET_MIN..=CELL_SPECIFIC_K_OFFSET_MAX).contains(&ntn.k_offset) {
-        warn!(
-            "ntn_config.k_offset = {} is outside cellSpecificKoffset's \
-             INTEGER({}..{}). No SIB19 will be broadcast.",
-            ntn.k_offset, CELL_SPECIFIC_K_OFFSET_MIN, CELL_SPECIFIC_K_OFFSET_MAX
-        );
-        return None;
+    // `cellSpecificKoffset` is INTEGER(1..1023).
+    if !(CELL_SPECIFIC_K_OFFSET_MIN..=CELL_SPECIFIC_K_OFFSET_MAX).contains(&satellite.k_offset) {
+        return Err(format!(
+            "ntn_config.k_offset {} is not between {CELL_SPECIFIC_K_OFFSET_MIN} and \
+             {CELL_SPECIFIC_K_OFFSET_MAX}",
+            satellite.k_offset
+        ));
     }
 
     let sfn = frame_clock::current_sfn();
-    Some(Sib19Params {
+    Ok(Sib19Params {
         ntn_config: NtnServingCellConfig {
             epoch_sfn: sfn,
             // Subframe 0 of the epoch frame. The frame clock's granularity IS the
@@ -364,12 +331,9 @@ pub fn sib19_params(config: &GnbConfig) -> Option<Sib19Params> {
             // any other value here would be a number with nothing behind it.
             epoch_subframe: 0,
             ul_sync_validity_index: ul_sync_validity_index as u8,
-            cell_specific_k_offset: ntn.k_offset,
+            cell_specific_k_offset: satellite.k_offset,
             ta_common: ta_common_steps as u32,
-            // Nothing here models the Common TA's rate of change -- the ephemeris is
-            // a snapshot at epoch and the satellite does not move between them -- so
-            // the drift is omitted rather than reported as a zero the UE would apply
-            // as "confirmed stationary".
+            // The feeder link has a fixed length here, whatever the satellite does.
             ta_common_drift: None,
             ephemeris,
         },
@@ -388,14 +352,17 @@ pub fn sib19_params(config: &GnbConfig) -> Option<Sib19Params> {
     })
 }
 
+/// The SIB19 this cell sends now, or `None` for a cell on the ground. The broadcast
+/// and the RRCReconfiguration both come from here, so they cannot disagree.
+pub fn cell_sib19(site: &CellSite) -> Option<Sib19Params> {
+    sib19_params(&site.satellite()?)
+        .inspect_err(|why| warn!("No SIB19: {why}"))
+        .ok()
+}
+
 /// The SIBs this cell broadcasts in a `SystemInformation`.
 ///
-/// `sib19` is the NTN configuration the RRC task is HOLDING, passed in rather than
-/// re-derived here (issue #56). Passed in for two reasons: criterion 6 requires
-/// `RrcTask::ntn_config` to be READ on the broadcast path, and SIB19's `epochTime`
-/// has to be the SFN the configuration was stamped at — a value only the holder
-/// knows, and one that must match what the connected-mode reconfiguration sends so
-/// the two paths cannot disagree.
+/// `sib19` comes from [`cell_sib19`].
 pub fn system_information_params(
     config: &GnbConfig,
     sib19: Option<Sib19Params>,
@@ -463,8 +430,7 @@ pub fn system_information_params(
 /// SIB2/SIB3/SIB4 and — on an NTN cell — its SIB19, or `None` when there is nothing
 /// to broadcast.
 ///
-/// `sib19` is the NTN configuration the RRC task is HOLDING — see
-/// [`system_information_params`].
+/// `sib19` comes from [`cell_sib19`].
 pub fn encode_cell_system_information(
     config: &GnbConfig,
     sib19: Option<Sib19Params>,
@@ -825,19 +791,22 @@ ntn_config:
             .expect("the ntn_config block must be read");
         assert_eq!(ntn.satellite_type, "MEO");
         assert_eq!(ntn.common_ta_us, 81440, "common_ta_us was dropped");
-        assert_eq!(ntn.k_offset, 900);
+        assert_eq!(ntn.k_offset, Some(900));
         assert_eq!(
             ntn.ul_sync_validity_s, 180,
             "ul_sync_validity_s was dropped (the default is 30)"
         );
         assert_eq!(
-            ntn.ephemeris.position_m,
+            ntn.ephemeris.expect("an ephemeris").position_m,
             [12_000_000.0, -3_000_000.0, 4_000_000.0],
             "the ephemeris position was dropped (the default is a 600 km LEO at \
              [6978137, 0, 0]) -- a dropped ephemeris means every UE derives its \
              timing advance for a satellite the operator did not configure"
         );
-        assert_eq!(ntn.ephemeris.velocity_m_s, [-500.0, 1200.0, 300.0]);
+        assert_eq!(
+            ntn.ephemeris.expect("an ephemeris").velocity_m_s,
+            [-500.0, 1200.0, 300.0]
+        );
     }
 
     /// What the cell broadcasts is what the config says, asserted by DECODING the
@@ -856,7 +825,7 @@ ntn_config:
             ..config()
         };
 
-        let encoded = encode_cell_system_information(&cfg, sib19_params(&cfg))
+        let encoded = encode_cell_system_information(&cfg, sib19_of(&cfg))
             .expect("an NTN cell broadcasts SI")
             .expect("and it must encode");
         let decoded = decode_system_information(&encoded).expect("and decode");
@@ -907,7 +876,7 @@ ntn_config:
             ntn_config: Some(ntn_config_with(NtnEphemerisConfig::default())),
             ..config()
         };
-        let encoded = encode_cell_system_information(&cfg, sib19_params(&cfg))
+        let encoded = encode_cell_system_information(&cfg, sib19_of(&cfg))
             .expect("an NTN cell must still broadcast SI")
             .expect("and it must encode");
         let decoded = decode_system_information(&encoded).expect("and decode");
@@ -928,73 +897,80 @@ ntn_config:
     /// mis-encoded Common TA is APPLIED by every UE in the cell; silence is not.
     #[test]
     fn an_unencodable_ntn_config_suppresses_sib19_rather_than_clamping_it() {
-        // A satellite beyond positionX's ~43618 km reach.
-        let too_far = GnbConfig {
-            ntn_config: Some(ntn_config_with(NtnEphemerisConfig {
-                position_m: [1.0e12, 0.0, 0.0],
-                velocity_m_s: [0.0, 0.0, 0.0],
-            })),
-            ..config()
-        };
-        assert!(
-            sib19_params(&too_far).is_none(),
-            "an ephemeris past EphemerisInfo-r17's range must yield no SIB19"
-        );
-
-        // A validity the ENUMERATED does not define.
-        let bad_validity = GnbConfig {
-            ntn_config: Some(NtnConfig {
-                ul_sync_validity_s: 7,
-                ..ntn_config_with(NtnEphemerisConfig::default())
-            }),
-            ..config()
-        };
-        assert!(
-            sib19_params(&bad_validity).is_none(),
-            "7 s is not one of ntn-UlSyncValidityDuration's values and must not be \
-             rounded to one the operator did not choose"
-        );
-
-        // A K_offset outside INTEGER(1..1023).
-        let bad_k_offset = GnbConfig {
-            ntn_config: Some(NtnConfig {
-                k_offset: 0,
-                ..ntn_config_with(NtnEphemerisConfig::default())
-            }),
-            ..config()
-        };
-        assert!(sib19_params(&bad_k_offset).is_none());
-
-        // A Common TA beyond ta-Common's ~270 ms reach.
-        let bad_ta = GnbConfig {
-            ntn_config: Some(NtnConfig {
-                common_ta_us: 1_000_000,
-                ..ntn_config_with(NtnEphemerisConfig::default())
-            }),
-            ..config()
-        };
-        assert!(
-            sib19_params(&bad_ta).is_none(),
-            "a Common TA of 1 s exceeds ta-Common's INTEGER(0..66485757) at 4.072 ns \
-             per step"
-        );
+        let site = CellSite::default();
+        site.switch_on(None);
+        let good = site.satellite().expect("a satellite");
+        assert!(sib19_params(&good).is_ok());
+        for (what, bad) in [
+            // Beyond positionX's ~43618 km reach.
+            (
+                "position",
+                Satellite {
+                    position_m: [1.0e12, 0.0, 0.0],
+                    ..good
+                },
+            ),
+            // Not one of ntn-UlSyncValidityDuration's values.
+            (
+                "ul_sync_validity_s",
+                Satellite {
+                    ul_sync_validity_s: 7,
+                    ..good
+                },
+            ),
+            // Outside INTEGER(1..1023).
+            (
+                "k_offset",
+                Satellite {
+                    k_offset: 0,
+                    ..good
+                },
+            ),
+            // Beyond ta-Common's ~270 ms reach.
+            (
+                "common_ta_us",
+                Satellite {
+                    common_ta_us: 1_000_000,
+                    ..good
+                },
+            ),
+        ] {
+            let why = sib19_params(&bad).expect_err(what);
+            assert!(why.contains(what), "{why}");
+        }
     }
 
-    /// A terrestrial cell broadcasts no SIB19.
+    /// SIB19 follows the switch and the place, and a cell on the ground has none.
     #[test]
-    fn a_cell_with_no_ntn_config_broadcasts_no_sib19() {
-        assert!(sib19_params(&config()).is_none());
+    fn sib19_says_where_the_satellite_is_now() {
+        assert!(sib19_of(&config()).is_none());
+        let site = CellSite::default();
+        let x_km = || {
+            let ntn = cell_sib19(&site)?.ntn_config;
+            Some((ntn.ephemeris.position_m()[0] / 1000.0).round())
+        };
+        assert_eq!(x_km(), None);
+        site.switch_on(None);
+        assert_eq!(x_km(), Some(6978.0));
+        let to = nextgsim_common::geo::GeoLocation::new(0.0, 180.0, Some(1_000_000.0));
+        site.move_to(to).expect("a place for a satellite");
+        assert_eq!(x_km(), Some(-7378.0));
+        site.switch_off();
+        assert_eq!(x_km(), None);
+    }
+
+    fn sib19_of(config: &GnbConfig) -> Option<Sib19Params> {
+        cell_sib19(&CellSite::from_config(config).expect("a site"))
     }
 
     /// The NTN block the SIB19 tests above configure, with a chosen ephemeris.
     fn ntn_config_with(ephemeris: NtnEphemerisConfig) -> NtnConfig {
         NtnConfig {
             satellite_type: "LEO".to_string(),
-            propagation_delay_us: 2001,
             // 4072 us == 1 000 000 steps of 4.072e-3 us.
             common_ta_us: 4072,
-            k_offset: 478,
-            ephemeris,
+            k_offset: Some(478),
+            ephemeris: Some(ephemeris),
             ul_sync_validity_s: 30,
         }
     }

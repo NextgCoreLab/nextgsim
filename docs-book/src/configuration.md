@@ -48,7 +48,8 @@ Format rules that are easy to get wrong:
   `mbs_enabled`, `prose_enabled`, `lcs_enabled`, `xr_qos_enabled`,
   `ai_ml_nr_enabled`, `ambient_iot_enabled`, `uav_enabled`, `ranging_enabled`; in
   `ntn_config` `satellite_id`, `cell_center_lat`, `cell_center_lon`,
-  `cell_radius_km`, `earth_fixed`, `autonomous_ta`, `max_doppler_hz`. UE: `amf`,
+  `cell_radius_km`, `earth_fixed`, `autonomous_ta`, `max_doppler_hz`,
+  `propagation_delay_us` (the delay comes from the distance). UE: `amf`,
   `pin_role`, `xr_config`, `ambient_iot_config`, `redcap_r18`, `v2x_config`,
   `uav_config.uss_address`, `uav_config.c2_link_required`,
   `prose_config.peer_timeout_ms`, `ranging_config.target_accuracy_meters`. Both:
@@ -64,6 +65,7 @@ The shipped files in `config/` all parse and are the best starting point:
 | `gnb.yaml`, `ue.yaml` | gNB and UE on the nextgcore Docker network (172.23.0.0/24) |
 | `gnb-docker.yaml`, `ue-docker.yaml` | Mounted by `docker/docker-compose.yml` |
 | `gnb-local.yaml`, `ue-local.yaml` | gNB and UE on the host (RLS over 127.0.0.1) against the Docker AMF |
+| `gnb-satellite.yaml`, `ue-satellite.yaml` | The same with the gNB [on a satellite](#a-cell-on-a-satellite) |
 | `gnb-kernel.yaml` | Kernel-SCTP N2 (`sctp_backend: kernel`) |
 | `enb.yaml`, `lte-ue.yaml` | LTE eNB and UE for nextgcore's EPC network (172.24.0.0/24) |
 | `features/*.yaml` | Rel-17/18 scenarios: RedCap, XR, MINT, SNPN accept/reject, UAV allow/deny |
@@ -174,12 +176,38 @@ si_broadcast_period_ms: 80
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `ntn_config` | object | none | Makes the cell an **NTN cell**: the gNB broadcasts `SIB19` (ephemeris, `common_ta_us`, `k_offset`, `ul_sync_validity_s`; TS 38.300 §16.4) and also sends it in an RRCReconfiguration's `dedicatedSystemInformationDelivery`. A UE with `gnss_position_ecef_m` set then applies an uplink timing advance and Doppler pre-compensation (§16.14.2.2). Absent is a terrestrial cell |
-| `ntn_config.ephemeris` | object | 600 km LEO over 0°N 0°E | The satellite's ECEF `position_m` and `velocity_m_s`, broadcast as SIB19's `ephemerisInfo`. A value outside `EphemerisInfo-r17`'s range is refused and no SIB19 is broadcast |
+| `satellite` | bool | `true` with `ntn_config`, else `false` | Puts the cell on a **satellite**, see [A cell on a satellite](#a-cell-on-a-satellite). `satellite on` and `satellite off` of `nr-cli` change it while the gNB runs |
+| `location` | object | 0°N 0°E | Where the gNB is, on the ground or as a satellite: `latitude_deg`, `longitude_deg` (required), `altitude_m`, `speed_m_s`, `heading_deg`. The `location` command of `nr-cli` changes it |
+| `ntn_config.satellite_type` | string | `LEO` | `LEO`, `MEO`, `GEO` or `HAPS`: the altitude of a satellite whose `location` gives none, 600, 10,000, 35,786 or 20 km |
+| `ntn_config.ephemeris` | object | none | The place as ECEF `position_m` and `velocity_m_s`, instead of `location`. Both together are refused |
+| `ntn_config.common_ta_us` | u64 | 0 | `ta-Common`: the round trip between the satellite and its gateway |
+| `ntn_config.k_offset` | u16 | calculated from the altitude | `cellSpecificKoffset`, 1..1023 |
 | `ntn_config.ul_sync_validity_s` | u16 | 30 | `ntn-UlSyncValidityDuration` in seconds: one of 5..60 in steps of 5, 120, 180, 240, 900 |
-| `ntn_config` (other keys) | | | `satellite_type`, `propagation_delay_us`, `common_ta_us` and `k_offset` are required inside the block |
 | `snpn_config` | object | none | SNPN cell: `nid` (required inside the block, 11 hexadecimal digits). The gNB sends the NID to the AMF in NG SETUP REQUEST, RAN CONFIGURATION UPDATE and every user location (TS 38.413) |
 | `energy_saving_enabled` | bool | false | Starts the energy-saving task, which nothing uses yet: no cell sleeps |
+
+### A cell on a satellite
+
+A gNB is on the ground or on a satellite, and the core does not see a difference. With
+`satellite: true`:
+
+- The radio link gets the delay of the distance between the UE and the satellite, plus
+  half of `common_ta_us`, in both directions. The gNB makes it itself: nothing is
+  needed from the kernel or the node, and packets stay in order when the distance
+  changes. It is exact to about 1 ms.
+- The gNB broadcasts `SIB19` with the place and the velocity of the satellite (TS 38.300
+  §16.4), and sends it in an RRCReconfiguration's `dedicatedSystemInformationDelivery`.
+- A UE that knows where it is (its `location`) applies the timing advance and the
+  Doppler pre-compensation that follow from it (§16.14.2.2).
+
+`config/gnb-satellite.yaml` and `config/ue-satellite.yaml` are ready to use. A satellite
+with a `speed_m_s` moves by itself, over the ground and at its altitude; the rotation of
+the Earth is not in it. A UE without a `location` counts as standing under the satellite.
+A satellite is between 8 and 37,000 km high, and a value that SIB19 cannot carry is
+refused at the start.
+
+The signal strength and the handover stay with `sim_position`: a place on the globe
+switches no cell on or off, also when the satellite is below the horizon.
 
 ### 6G research flags (gNB)
 
@@ -340,7 +368,8 @@ sessions:
 | `ursp_rules` | list | `[]` | Locally configured URSP rules: `precedence` (lower goes first), `traffic_descriptor` (text) and `route_descriptors`, a list of `{s_nssai, dnn, session_type, ssc_mode}` |
 | `reestablish_configured_sessions` | bool | true | Establish a configured PDU session (`sessions`) again after the network released it by synchronisation: a PDU session status IE in a Registration Accept, Service Accept or Service Reject marking it inactive, or a Modification Reject #43 (#608). It goes out after 2 s, doubled up to 64 s while the network keeps releasing it within 64 s of its establishment, and after any back-off timer. A session released with `ps-release` is not re-established |
 | `ursp_os_id`, `ursp_os_app_id` | string | none | The OS Id / OS App Id the UE reports to URSP evaluation (the simulator detects no applications) |
-| `gnss_position_ecef_m` | `[f64; 3]` | none | **NTN.** The UE's GNSS position in ECEF metres. With the cell's SIB19 ephemeris it is what the timing advance and Doppler pre-compensation are computed from. Unset: no pre-compensation, logged |
+| `location` | object | none | Where the UE is: `latitude_deg`, `longitude_deg` (required), `altitude_m`, `speed_m_s`, `heading_deg`. On a [satellite cell](#a-cell-on-a-satellite) the delay, the timing advance and the Doppler pre-compensation follow from it. The `location` command of `nr-cli` changes it. Unset: no pre-compensation, logged |
+| `gnss_position_ecef_m` | `[f64; 3]` | none | The same as ECEF metres. Together with `location` it is refused |
 | `ntn_uplink_carrier_hz` | f64 | 2e9 | **NTN.** Uplink carrier the Doppler pre-compensation is scaled by |
 
 ### Rel-17/18 Feature Configuration (UE)

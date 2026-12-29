@@ -16,7 +16,8 @@
 use std::net::SocketAddr;
 
 use super::status::{GnbStatusInfo, UserPlaneDropCounts};
-use crate::tasks::{GnbCliCommandType, GnbTaskBase};
+use crate::tasks::{GnbCliCommandType, GnbTaskBase, SatelliteSwitch};
+use nextgsim_common::geo::GeoLocation;
 use nextgsim_rrc::procedures::suspend_config::T380_MINUTES_TO_INDEX;
 
 /// Response from a CLI command.
@@ -150,6 +151,8 @@ impl<'a> GnbCmdHandler<'a> {
             GnbCliCommandType::RanConfigUpdate { amf_id } => {
                 self.handle_ran_config_update(*amf_id, response_addr)
             }
+            GnbCliCommandType::Satellite(change) => self.handle_satellite(*change, response_addr),
+            GnbCliCommandType::Location(to) => self.handle_location(*to, response_addr),
             GnbCliCommandType::NgRemoval { amf_id } => {
                 self.handle_ng_removal(*amf_id, response_addr)
             }
@@ -356,6 +359,34 @@ impl<'a> GnbCmdHandler<'a> {
         )
     }
 
+    /// Answers `satellite`: switches if asked to, and shows the result.
+    fn handle_satellite(
+        &self,
+        change: Option<SatelliteSwitch>,
+        response_addr: Option<SocketAddr>,
+    ) -> CliResponse {
+        let site = &self.task_base.site;
+        match change {
+            Some(SatelliteSwitch::On(orbit)) => site.switch_on(orbit),
+            Some(SatelliteSwitch::Off) => site.switch_off(),
+            None => {}
+        }
+        CliResponse::success(site.describe(), response_addr)
+    }
+
+    /// Answers `location`: moves the antenna if asked to, and shows where it is.
+    fn handle_location(
+        &self,
+        to: Option<GeoLocation>,
+        response_addr: Option<SocketAddr>,
+    ) -> CliResponse {
+        let site = &self.task_base.site;
+        match to.map_or(Ok(()), |to| site.move_to(to)) {
+            Ok(()) => CliResponse::success(site.location().to_string(), response_addr),
+            Err(e) => CliResponse::error(e, response_addr),
+        }
+    }
+
     /// Answers `ng-removal`. Only an AMF of `amf-list` has an interface to remove.
     fn handle_ng_removal(&self, amf_id: i32, response_addr: Option<SocketAddr>) -> CliResponse {
         if !self.amf_contexts.contains_key(&amf_id) {
@@ -415,6 +446,10 @@ impl<'a> GnbCmdHandler<'a> {
 /// - `ue-suspend <ue_id> [t380_minutes]` - Suspend a UE to RRC_INACTIVE
 /// - `xn-path-switch <ue_id> <source_amf_ue_ngap_id>` - Report an Xn handover-in
 /// - `ran-config-update [amf_id]` - Send a RAN Configuration Update (all AMFs if omitted)
+/// - `satellite [on [leo|meo|geo|haps] | off]` - Show or change whether the cell is on a
+///   satellite
+/// - `location [<latitude> <longitude> [altitude_m] [speed_m_s] [heading_deg]]` - Show or
+///   change where the antenna is
 /// - `ng-removal <amf_id>` - Ask an AMF to remove the NG interface
 /// - `up-setup-fail <psi>` - Test fault: fail the next setup of a PDU session with ID
 ///   `psi` once, for whichever UE comes first, so exact only with one UE (needs
@@ -516,6 +551,21 @@ pub fn parse_cli_command(input: &str) -> Result<GnbCliCommandType, String> {
             };
             Ok(GnbCliCommandType::RanConfigUpdate { amf_id })
         }
+        "satellite" => match tokens[1..] {
+            [] => Ok(GnbCliCommandType::Satellite(None)),
+            ["on"] => Ok(GnbCliCommandType::Satellite(Some(SatelliteSwitch::On(
+                None,
+            )))),
+            ["on", orbit] => Ok(GnbCliCommandType::Satellite(Some(SatelliteSwitch::On(
+                Some(orbit.parse()?),
+            )))),
+            ["off"] => Ok(GnbCliCommandType::Satellite(Some(SatelliteSwitch::Off))),
+            _ => Err("Usage: satellite [on [leo|meo|geo|haps] | off]".to_string()),
+        },
+        "location" => Ok(GnbCliCommandType::Location(match &tokens[1..] {
+            [] => None,
+            args => Some(GeoLocation::parse(args)?),
+        })),
         "ng-removal" => {
             let Some(token) = tokens.get(1) else {
                 return Err("Usage: ng-removal <amf_id> (see amf-list)".to_string());
@@ -600,6 +650,7 @@ mod tests {
             sixg: None,
             rel18: None,
             ue_distances: crate::tasks::UeDistances::default(),
+            site: Default::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
             signalling_backlogs: crate::queues::SignallingBacklogs::default(),
             task_failures: crate::tasks::TaskFailures::default(),
@@ -618,6 +669,47 @@ mod tests {
     fn test_parse_status_command() {
         let cmd = parse_cli_command("status").unwrap();
         assert!(matches!(cmd, GnbCliCommandType::Status));
+    }
+
+    /// #1066: the switch and the place, and what the commands answer.
+    #[test]
+    fn the_cell_goes_to_a_satellite_and_moves_by_command_1066() {
+        let base = create_task_base(test_config());
+        let status = GnbStatusInfo::default();
+        let (ues, amfs) = (HashMap::new(), HashMap::new());
+        let handler = GnbCmdHandler::new(&base, &status, &ues, &amfs);
+        let run = |line: &str| {
+            let command = parse_cli_command(line).expect(line);
+            handler.handle_command(&command, None)
+        };
+        assert_eq!(run("satellite").content, "satellite: false");
+        assert!(!run("location 48.14 11.58 520").is_error);
+        assert_eq!(
+            run("location").content,
+            "latitude_deg: 48.140000\nlongitude_deg: 11.580000\naltitude_m: 520\n\
+             speed_m_s: 0.0\nheading_deg: 0.0"
+        );
+        let on = run("satellite on").content;
+        assert!(on.starts_with("satellite: true\ntype: LEO\nlatitude_deg: 48.14"));
+        assert!(on.contains("one_way_delay_ms: 2.001"), "{on}");
+        assert!(run("satellite on geo").content.contains("k_offset: 279"));
+        assert!(run("location 0 19.2")
+            .content
+            .contains("altitude_m: 35786000"));
+        let low = run("location 0 19.2 520");
+        assert!(low.is_error && low.content.contains("8000"));
+        assert_eq!(run("satellite off").content, "satellite: false");
+        assert!(run("location").content.contains("altitude_m: 520"));
+
+        for bad in [
+            "satellite up",
+            "satellite on moon",
+            "satellite off now",
+            "location 48",
+            "location 91 0",
+        ] {
+            assert!(parse_cli_command(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

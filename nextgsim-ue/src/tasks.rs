@@ -31,7 +31,9 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::whereabouts::Whereabouts;
 use nextgsim_common::config::UeConfig;
+use nextgsim_common::geo::GeoLocation;
 use nextgsim_common::types::Tai;
 use nextgsim_common::OctetString;
 use nextgsim_rls::RrcChannel;
@@ -334,6 +336,8 @@ pub enum UeCliCommandType {
     EmergencyRegister,
     /// Enable 5GS services again, leaving 5GMM-NULL (#686)
     Enable5gs,
+    /// Show where the UE is on the globe, or move it (#1066)
+    Location(Option<GeoLocation>),
 }
 
 // ============================================================================
@@ -837,6 +841,8 @@ pub enum RrcMessage {
         /// The COUNTs of the DRBs that have a PDCP entity
         counts: Vec<nextgsim_rrc::procedures::counter_check::CountInfo>,
     },
+    /// The UE moved on the globe (from the CLI, #1066)
+    LocationChanged,
     /// Local release connection (from NAS)
     LocalReleaseConnection {
         /// Treat as barred
@@ -1210,6 +1216,9 @@ pub enum RlsMessage {
         /// offset that accompanies the timing advance.
         k_offset: u16,
     },
+    /// The serving cell is not on a satellite, or its SIB19 is too old: apply no NTN
+    /// uplink pre-compensation (#1066).
+    ClearNtnPrecompensation,
     /// RRC PDU delivery (from RRC)
     RrcPduDelivery {
         /// RRC channel
@@ -2166,6 +2175,9 @@ pub struct UeTaskBase {
     pub rrc_tx: TaskHandle<RrcMessage>,
     /// Handle to the RLS task
     pub rls_tx: TaskHandle<RlsMessage>,
+    /// Where the UE is on the globe, and the timing it applies on a satellite cell
+    /// (#1066)
+    pub whereabouts: Whereabouts,
     /// 6G task handles (initialized via `init_6g_tasks()`)
     #[cfg(any(
         feature = "nextgsim-she",
@@ -2272,6 +2284,7 @@ impl UeTaskBase {
         let (rls_tx, rls_rx) = mpsc::channel(channel_capacity);
 
         let base = Self {
+            whereabouts: Whereabouts::from_config(&config),
             config: Arc::new(config),
             app_tx: TaskHandle::new(app_tx),
             nas_tx: TaskHandle::new(nas_tx),
@@ -2308,6 +2321,7 @@ impl UeTaskBase {
         rel18: Option<UeRel18Handles>,
     ) -> Self {
         Self {
+            whereabouts: Whereabouts::from_config(&config),
             config,
             app_tx,
             nas_tx,

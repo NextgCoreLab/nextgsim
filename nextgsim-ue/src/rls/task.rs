@@ -1168,6 +1168,9 @@ impl RlsTask {
         self.cell_search.set_position_m(pos);
         self.cell_search
             .set_velocity_mps(self.task_base.config.sim_velocity_mps_at(elapsed));
+        // How far the UE is from a satellite cell (#1066).
+        self.cell_search
+            .set_globe_m(self.task_base.whereabouts.position_m());
         // nextgsim#469: the truth a sensing demo scores against, once per
         // round, whatever the number of cells this round reaches.
         if let Some(log) = self.truth_log.as_mut() {
@@ -1339,15 +1342,8 @@ impl RlsTask {
     /// records — it is observable, it is derived from the ephemeris, and a receiver
     /// with a slot grid would see it directly.
     ///
-    /// What it deliberately does NOT do is `sleep`. The RLS air interface is loopback
-    /// UDP with no propagation model: there is no delay for an advance to cancel, so
-    /// delaying the `send_to` would make the uplink arrive *late* by the very amount
-    /// the advance exists to remove — applying the compensation backwards. And an
-    /// advance cannot be slept at all, because it moves the transmission earlier than
-    /// now. Adding a propagation delay to the RLS transport so that an advance had
-    /// something to cancel is a change to the air interface every non-NTN scenario
-    /// shares, and is out of this issue's scope; the timing offset recorded here is
-    /// the input such a model would consume.
+    /// It does not make the datagram leave earlier: the gNB holds it for the way to the
+    /// satellite (#1066), and there is no slot grid for which it could be late.
     ///
     /// The Doppler pre-compensation is applied to the transmitter's carrier
     /// (`doppler_hz`), which likewise has no byte on a wire that carries no carrier.
@@ -1429,8 +1425,12 @@ impl RlsTask {
         let now = Instant::now();
         let mut repeat = Vec::new();
         let mut failed = false;
+        // The timing advance is the round trip to a satellite cell (#1066).
+        let round_trip = self.ntn_precompensation.map_or(Duration::ZERO, |ntn| {
+            Duration::from_secs_f64((ntn.ta_us / 1e6).clamp(0.0, 1.0))
+        });
         for (cell_id, sender) in &mut self.srb_senders {
-            match sender.poll(now) {
+            match sender.poll(now, round_trip) {
                 SrbPoll::Repeat(messages) => {
                     if let Some(&dest) = self.cell_addresses.get(cell_id) {
                         repeat.extend(messages.into_iter().map(|m| (dest, m)));
@@ -2029,7 +2029,7 @@ impl RlsTask {
                 doppler_hz,
                 k_offset,
             } => {
-                info!(
+                debug!(
                     "NTN uplink pre-compensation installed: T_TA={ta_us:.3} us, \
                      Doppler={doppler_hz:.1} Hz, K_offset={k_offset} slots \
                      (TS 38.300 §16.14.2.2)"
@@ -2040,6 +2040,7 @@ impl RlsTask {
                     k_offset,
                 });
             }
+            RlsMessage::ClearNtnPrecompensation => self.ntn_precompensation = None,
             RlsMessage::RrcPduDelivery {
                 channel,
                 pdu_id,
