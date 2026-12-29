@@ -7369,7 +7369,7 @@ impl RrcTask {
         // ARFCN-DL of the selected cell (Annex A.11 P1). This simulator is
         // single-carrier: RLS carries no carrier frequency, so every cell is on the
         // UE's configured `dl_arfcn`, which must therefore equal each gNB's
-        // `dl_arfcn` (docs/configuration.md). A gNB on another value derives a
+        // `dl_arfcn` (docs-book/src/configuration.md). A gNB on another value derives a
         // different KgNB* and the re-establishment fails its integrity check.
         let arfcn = self.task_base.config.dl_arfcn;
         let ncc = reestablishment.next_hop_chaining_count;

@@ -10,7 +10,7 @@
 #
 # Note on nr-cli:
 #   It is an interactive operator tool and not a service, so it has no entry here.
-#   Run it via `docker exec -it nextgsim-gnb nr-cli`.
+#   Run it via `docker exec -it nextgsim-ue nr-cli ue0`.
 
 x-common: &common
   restart: on-failure:3

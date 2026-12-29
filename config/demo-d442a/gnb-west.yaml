@@ -271,7 +271,7 @@ handover_neighbours:
 #   These are estimates: the check reads the phase boundaries and each n from
 #   senfd's own lines, never from these numbers.
 
-# The gNB as a TS 23.137 Sensing Entity (nextgsim#713; docs/configuration.md
+# The gNB as a TS 23.137 Sensing Entity (nextgsim#713; docs-book/src/configuration.md
 # `sen2`). position_enu_m must equal sim_position exactly: the demo's ENU frame
 # is the simulator's (e = x, n = y, u = z), and the d442a startup check refuses
 # anything else. nf_instance_id is a placeholder: the gNB's start script

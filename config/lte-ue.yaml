@@ -33,5 +33,5 @@ subscriber:
 tun:
   # name: lteuetun5
   # The PDN connection's default route and source rule (#653), on unless
-  # false: see docs/configuration.md.
+  # false: see docs-book/src/configuration.md.
   configure_routing: true

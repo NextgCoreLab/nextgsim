@@ -7,7 +7,7 @@ A pure Rust implementation of a 5G User Equipment (UE) and gNodeB (gNB) simulato
 - **Pure Rust**: No C/C++ dependencies in the default build
 - **5G-SA**: registration, authentication (5G-AKA, EAP-AKA'), NAS and AS security, PDU sessions over a GTP-U user plane, CM-IDLE paging and Service Request (the UE answers a page and holds the uplink packet that triggers a Service Request until the user plane is back), RRC_INACTIVE resume, N2 and conditional handover (no Xn-C between gNBs), re-registration after a network-initiated de-registration
 - **LTE (E-UTRA / EPC)**: an LTE eNB (`lte-enb`: S1 Setup, S1AP UE signalling, S1-U GTP-U) and an LTE UE (`lte-ue`: cell selection, RRC, EPS NAS attach with EPS AKA, AS security, SRB2 and DRBs on PDCP/RLC UM, TUN) that attach to nextgcore's EPC and pass a ping through the PDN
-- **Rel-17/18 features**: RedCap, XR DNN, SNPN (NID), MINT/disaster-roaming, and UAV aerial-UE registration, integrated end-to-end with nextgcore (UE config knobs in `docs/configuration.md` → Rel-17/18 Feature Configuration; example configs in `config/features/`)
+- **Rel-17/18 features**: RedCap, XR DNN, SNPN (NID), MINT/disaster-roaming, and UAV aerial-UE registration, integrated end-to-end with nextgcore (UE config knobs in `docs-book/src/configuration.md` → Rel-17/18 Feature Configuration; example configs in `config/features/`)
 - **6G Exploration**: Research-grade AI/ML prototypes (ISAC, federated learning, semantic communication) — not conformant to any frozen 3GPP spec (Rel-20 is in discussion; disabled by default)
 - **Cryptography**: Milenage, SNOW3G, ZUC, AES-based NEA/NIA algorithms, ECIES
 - **Protocol Support**: 5GS NAS, EPS NAS, NGAP and NRPPa (ASN.1 APER), S1AP (APER), NR RRC and E-UTRA RRC (ASN.1 UPER), RLC, PDCP, GTP-U, SCTP. The ASN.1 codecs are generated at build time from the 3GPP schemas in `tools/` by the [NextgCoreLab/asn1-codegen](https://github.com/NextgCoreLab/asn1-codegen) compiler (pinned by rev in `Cargo.toml`)
@@ -239,9 +239,9 @@ The simulator includes a set of 6G/AI research prototypes (disabled by default a
 
 ## Configuration
 
-The full key reference is [docs/configuration.md](docs/configuration.md). Two
+The full key reference is [docs-book/src/configuration.md](docs-book/src/configuration.md). Two
 format points trip people up: `nci` is a YAML integer (`0x000000010`, not a
-quoted string), and `key`, `op` and `amf` are byte arrays, not hex strings.
+quoted string), and `key` and `op` are byte arrays, not hex strings.
 Both examples below are cut down from the shipped `config/gnb.yaml` and
 `config/ue.yaml` and parse as they stand.
 
@@ -367,8 +367,8 @@ new library crate needs no Dockerfile change.
 ## Documentation
 
 - [CHANGELOG.md](CHANGELOG.md) — release notes and version history
-- [docs/configuration.md](docs/configuration.md) — every gNB, UE, eNB and LTE UE configuration key
-- [docs/cli-usage.md](docs/cli-usage.md) — the binaries, their flags, and `nr-cli`
+- [docs-book/src/configuration.md](docs-book/src/configuration.md) — every gNB, UE, eNB and LTE UE configuration key
+- [docs-book/src/cli-reference.md](docs-book/src/cli-reference.md) — the binaries, their flags, and `nr-cli`
 - [docs/ci-and-release.md](docs/ci-and-release.md) — CI pipeline and release process
 - [docs/architecture.md](docs/architecture.md) · [docs/nextgcore-integration.md](docs/nextgcore-integration.md) — design and the matched-sim E2E with nextgcore
 - `docs-book/` — the mdBook. `pages.yml` builds it (`mdbook build docs-book`, which writes `docs/book/`, not committed) and publishes it with the rest of `docs/` on GitHub Pages, from a release's tag or from `main`; see [docs/ci-and-release.md](docs/ci-and-release.md#pagesyml) for how a release's docs are published

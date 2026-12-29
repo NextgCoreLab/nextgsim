@@ -232,7 +232,7 @@ Each scenario swaps the UE (and, for SNPN, the gNB + AMF) config via the
 `docker-compose.features.yml` overlay and asserts the per-NF log signatures. The
 matching UE-side config knobs (`redcap`, `sessions`, `snpn_config`,
 `mint_config`, `uav_config`) are documented in
-[configuration.md](configuration.md#rel-1718-feature-configuration-ue); the
+[configuration.md](../docs-book/src/configuration.md#rel-1718-feature-configuration-ue); the
 nextgcore env knobs (`AMF_SNPN_ALLOWED_NIDS`, `AMF_UAV_GEOFENCE`,
 `REDCAP_SESS_AMBR_DL_BPS`/`_UL_BPS`) are documented in
 `nextgcore/docker/rust/README.md`. Example configs: `config/features/*.yaml`.
