@@ -6,7 +6,7 @@ struct; `nr-cli` commands from the gNB and UE command parsers.
 
 ## Binaries and flags
 
-`cargo build --release` produces five binaries:
+`cargo build --release` produces these binaries:
 
 | Binary | Crate | Description |
 |--------|-------|-------------|
@@ -15,6 +15,7 @@ struct; `nr-cli` commands from the gNB and UE command parsers.
 | `nr-cli` | `nextgsim-cli` | Control interface for running `nr-gnb` / `nr-ue` instances |
 | `lte-enb` | `nextgsim-enb` | LTE eNB simulator (needs `--features kernel-sctp` on Linux to do anything) |
 | `lte-ue` | `nextgsim-lte-ue` | LTE UE simulator |
+| `nr-delay-relay` | `nextgsim-delay-relay` | Relay that delays UDP and TCP, for the demos |
 
 ---
 
@@ -82,7 +83,7 @@ lte-ue  --config <FILE>
 ```
 
 Each takes `-c, --config <FILE>` (plus `-h` and `-V`); `lte-ue` also has the
-`detach` subcommand below. Their configuration,
+subcommands below. Their configuration,
 and the `NEXTGSIM_*` environment overrides they read, are in
 [configuration.md](configuration.md#lte-enb-configuration-lte-enb). Neither
 registers with `nr-cli`.
@@ -95,9 +96,39 @@ which waits for the default bearer's PDN address and asserts a 0%-loss ping
 `lte-ue-detach`) asks the running UE to detach (TS 24.301 §5.5.2.2) through its
 control socket (`LTE_UE_CONTROL_SOCKET`, default `/run/nextgsim/lte-ue.sock`):
 an integrity-protected DETACH REQUEST, "EPS detach", with the switch-off bit as
-asked. It exits 0 once the UE is EMM-DEREGISTERED (after DETACH ACCEPT, or at
+asked. `--timeout` is 60 by default, and `--socket PATH` names another socket; the same goes for the
+commands below. It exits 0 once the UE is EMM-DEREGISTERED (after DETACH ACCEPT, or at
 once for switch-off), 1 otherwise. The detached UE does not attach again, and
 its TUN interface goes down.
+
+`lte-ue bearer-modify <EBI> <GBR_KBPS>` asks the network for another bit rate of a dedicated EPS bearer
+(TS 24.301 §6.5.4), as GBR and MBR in both directions. `lte-ue bearer-release <EBI>` asks for the release
+of one. Both exit 0 once the network has done it, 1 when it refuses or does not answer.
+
+---
+
+## Demo programs
+
+`nr-delay-relay` relays each route with a delay in both directions:
+
+| Option | Description |
+|--------|-------------|
+| `--route <ROUTE>` | Required, repeatable: `name=..,proto=udp\|tcp,listen=IP:port,target=IP:port,delay_ms=F`, and optionally `jitter_ms` (0), `max_flows` (64), `queue_packets` (4096), `queue_bytes` (4194304) |
+| `--control <IP:port>` | A loopback address for `nr-delay-relay ctl` |
+| `--src-map <MODE>` | `off` (default), or `loopback24`: the target sees client a.b.c.d as 127.b.c.d (Linux only) |
+| `--seed <N>` | Seed of the jitter (default: from the clock) |
+| `--stats-interval-s <N>` | Seconds between two statistics lines (default 30); 0 for none |
+
+`nr-delay-relay ctl --control <IP:port> [--timeout-ms 2000] <COMMAND>` changes a running relay: `set
+<name> delay_ms=F [jitter_ms=F]`, where `name` may be `*` or end in `*`, or `stats [<name>]`.
+
+The others need a cargo feature of their demo and take `-c, --config <FILE>`:
+
+| Program | Further options |
+|---------|-----------------|
+| `nr-fl-server` | `--no-t8` and `--freeze-global`, in a test build only |
+| `nr-she-eas` | `--load <AVLCOMP>` (applied on SIGUSR1) with `--load-after <S>` and `--no-kpi-patch`; `--load-file <PATH>` with `--refresh-s <S>` (5); `--load-in <PATH>`; `--kpi-log-s <S>` (5); `--infer <SHA256>` |
+| `semantic-sink` | none |
 
 ---
 
@@ -165,9 +196,13 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | `ue-release <ue-id>` | Release one UE's context |
 | `counter-check <ue-id>` | Compare the COUNTs of a UE's DRBs with those of the UE (TS 38.331 §5.3.6). The gNB log has the result, with a warning for each DRB that differs. TS 33.501 §6.13 calls the check superfluous for DRBs with integrity protection, and leaves it to the visited network at which COUNT values it runs; here it runs by this command only. Needs a build with `drb-pdcp` and `as_security_enabled: true` |
 | `ue-suspend <ue-id> [t380-minutes]` | Move a UE to RRC_INACTIVE, optionally with a periodic RNAU timer. A UE without SRB2 and a DRB, so without a PDU session, is released instead (TS 38.331 §5.3.8.1) |
+| `ran-config-update [amf-id]` | Send a RAN Configuration Update (TS 38.413 §8.7.2) to this AMF, or to all |
 | `xn-path-switch <ue-id> <source-amf-ue-ngap-id>` | Send a Path Switch Request for a UE, as after an Xn handover |
 | `ng-removal <amf-id>` | Ask an AMF to remove the NG interface (TS 38.413 §8.7.9). When it agrees, the gNB releases the UEs of this AMF, closes the associations and does not connect again before a restart. When it refuses, the interface stays and the gNB log has the cause |
 | `up-setup-fail <psi>` | Test fault: fail the next resource setup of a PDU session with ID `psi` once, as radio resources not available, for whichever UE's setup of that PSI comes first. It names no UE, so it is exact only when one UE is served. Refused unless the config sets `test_faults: true` |
+
+The demo builds have further commands, such as `sen2-status`, `agent-audit` and `fl-train`; the
+[demo pages](demos/index.md) list them.
 
 ```bash
 nr-cli ue0 -e "ps-establish --type IPv4 --apn internet --sst 1"

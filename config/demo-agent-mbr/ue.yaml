@@ -61,10 +61,6 @@ op: [0xE8, 0xED, 0x28, 0x9D, 0xEB, 0xA9, 0x52, 0xE4, 0x28, 0x3B, 0x54, 0xE8, 0x8
 # Type of operator key
 op_type: Opc
 
-# Authentication Management Field (16-bit)
-# 0x8000 = separation bit set (5G)
-amf: [0x80, 0x00]
-
 # International Mobile Equipment Identity (optional)
 imei: "356938035643803"
 
