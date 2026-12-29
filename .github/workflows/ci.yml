@@ -175,6 +175,19 @@ jobs:
               awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
                    END{printf "%d %d\n", (t-a)/1024, (st-sf)/1024}' /proc/meminfo
             done > "$RUNNER_TEMP/mem.log" ) &
+          # #1053: the memory runs out when the library and the unit tests of the two generated
+          # codecs compile at the same time. This runs their rustc processes one after the
+          # other, and everything else as before.
+          cat > "$RUNNER_TEMP/codecs-in-turn.sh" <<'EOF'
+          #!/bin/bash
+          case " $* " in
+            *" --crate-name nextgsim_rrc "*|*" --crate-name nextgsim_lte_rrc "*)
+              exec flock "$RUNNER_TEMP/codecs.lock" "$@" ;;
+          esac
+          exec "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/codecs-in-turn.sh"
+          export RUSTC_WRAPPER="$RUNNER_TEMP/codecs-in-turn.sh"
           cargo test --workspace
       - name: Kernel routing tests, each in a network namespace of its own
         # #659: the kernel routing tests (nr-ue's PDU session routing, #650;
