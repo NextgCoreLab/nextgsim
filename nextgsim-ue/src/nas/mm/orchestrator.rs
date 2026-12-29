@@ -58,9 +58,9 @@ use nextgsim_nas::security::{
 };
 
 use crate::timer::{
-    GprsTimer2, GprsTimer3, NasTimerManager, TimerExpiryEvent, TIMER_T3247, TIMER_T3324,
-    TIMER_T3346, TIMER_T3502, TIMER_T3510, TIMER_T3511, TIMER_T3512, TIMER_T3516, TIMER_T3517,
-    TIMER_T3519, TIMER_T3520, TIMER_T3521, TIMER_T3525,
+    GprsTimer2, GprsTimer3, NasTimerManager, TimerExpiryEvent, DEFAULT_T3502_INTERVAL, TIMER_T3247,
+    TIMER_T3324, TIMER_T3346, TIMER_T3502, TIMER_T3510, TIMER_T3511, TIMER_T3512, TIMER_T3516,
+    TIMER_T3517, TIMER_T3519, TIMER_T3520, TIMER_T3521, TIMER_T3525,
 };
 
 use self::home_network::HomeNetwork;
@@ -132,6 +132,12 @@ pub fn gprs_timer2_seconds(byte: u8) -> u32 {
         0b111 => 0,              // deactivated
         _ => value * 60,         // other values interpreted as 1 minute
     }
+}
+
+/// The T3502 of an IE, a GPRS timer 2 (TS 24.501 Tables 8.2.7.1.1 and 8.2.9.1.1). `None`
+/// when it is "deactivated", which means the default (§5.3.8); zero is a value of its own.
+fn t3502_of(byte: u8) -> Option<GprsTimer2> {
+    (byte >> 5 != 0b111).then(|| GprsTimer2::new(gprs_timer2_seconds(byte)))
 }
 
 /// Octets of a 5G-S-TMSI (TS 23.003 §2.10.1): AMF Set ID (10 bits) and AMF
@@ -1048,8 +1054,9 @@ pub struct MmOrchestrator {
     /// BCD-encoded PLMN, in the network-supplied priority order. Replaced
     /// on every Registration Accept (deleted when the IE is absent).
     equivalent_plmns: Vec<[u8; 3]>,
-    /// T3502 value signalled by the network (used at attempt exhaustion)
-    t3502_value: Option<GprsTimer3>,
+    /// T3502 value signalled by the network (used at attempt exhaustion); `None` is the
+    /// default of 12 minutes (TS 24.501 §5.3.8)
+    t3502_value: Option<GprsTimer2>,
 
     // -- forbidden lists (TS 24.501 Section 5.3.13 / annexed lists) --
     forbidden_plmns: Vec<[u8; 3]>,
@@ -3806,9 +3813,12 @@ impl MmOrchestrator {
         self.apply_t3512();
         self.power_saving.take_over(&acc);
         self.apply_t3324();
-        // T3502 value for attempt-counter exhaustion handling
-        if let Some(t3502_byte) = acc.t3502_value {
-            self.t3502_value = Some(GprsTimer3::from_byte(t3502_byte));
+        // §5.3.8: without the IE the default counts again, but a periodic update keeps
+        // the value.
+        if acc.t3502_value.is_some()
+            || self.pending_reg_type != RegistrationType::PeriodicRegistrationUpdating
+        {
+            self.t3502_value = acc.t3502_value.and_then(t3502_of);
         }
 
         let mut outs = Vec::new();
@@ -4349,8 +4359,9 @@ impl MmOrchestrator {
         self.timers.stop(TIMER_T3510, true);
         self.timers.stop(TIMER_T3516, true);
         self.res_star = None;
+        // §5.3.8: the value of a reject without integrity protection does not count.
         if let Some(t3502_byte) = rej.t3502_value {
-            self.t3502_value = Some(GprsTimer3::from_byte(t3502_byte));
+            self.t3502_value = t3502_of(t3502_byte).filter(|_| protected);
         }
         // §5.5.1.2.5, §5.5.1.3.5, "Regardless of the 5GMM cause value received
         // in the REGISTRATION REJECT message via satellite NG-RAN": the
@@ -4867,11 +4878,10 @@ impl MmOrchestrator {
     /// timer, which expires on the next tick: "the actions defined for the expiry of
     /// the timer T3502" (§5.5.1.2.7, §5.5.1.3.7).
     fn start_t3502(&mut self) {
-        if let Some(timer3) = self.t3502_value {
-            self.timers.start_with_timer3(TIMER_T3502, timer3, true);
-        } else {
-            self.timers.start(TIMER_T3502, true);
-        }
+        let value = self
+            .t3502_value
+            .unwrap_or(GprsTimer2::new(DEFAULT_T3502_INTERVAL));
+        self.timers.start_with_timer2(TIMER_T3502, value, true);
     }
 
     /// Start T3346 after a reject with #22 (TS 24.501 §5.5.1.2.5, §5.5.1.3.5,
@@ -11492,6 +11502,56 @@ mod tests {
         let outs = orch.handle_timer_expiry(TimerExpiryEvent::new(TIMER_T3502, true, 1));
         assert!(!outs.is_empty());
         assert_eq!(orch.registration_attempt_counter(), 0);
+    }
+
+    /// TS 24.501 §5.3.8, TS 24.008 §10.5.7.4: T3502 is a GPRS timer 2. An accept without it
+    /// brings the default back unless it answers a periodic update, "deactivated" does too,
+    /// and a reject counts only with integrity protection.
+    #[test]
+    fn t3502_is_a_gprs_timer_2_and_goes_back_to_the_default() {
+        const DEFAULT: u32 = DEFAULT_T3502_INTERVAL;
+        fn started(orch: &mut MmOrchestrator) -> u32 {
+            orch.start_t3502();
+            assert!(orch.timers().t3502.is_running());
+            orch.timers().t3502.interval()
+        }
+        fn accept(orch: &mut MmOrchestrator, kind: RegistrationType, value: Option<u8>) -> u32 {
+            let mut acc =
+                RegistrationAccept::decode(&mut &build_registration_accept_pdu(true)[3..])
+                    .expect("accept");
+            acc.t3502_value = value;
+            let mut pdu = Vec::new();
+            acc.encode(&mut pdu);
+            orch.pending_reg_type = kind;
+            orch.handle_registration_accept(&pdu);
+            started(orch)
+        }
+        fn reject(orch: &mut MmOrchestrator, value: u8, protected: bool) -> u32 {
+            let mut rej =
+                RegistrationReject::new(Ie5gMmCause::new(MmCause::ProtocolErrorUnspecified));
+            rej.t3502_value = Some(value);
+            let mut pdu = Vec::new();
+            rej.encode(&mut pdu);
+            orch.handle_registration_reject(&pdu, protected);
+            started(orch)
+        }
+        let initial = RegistrationType::InitialRegistration;
+        let mut orch = establish_security_context();
+        for (octet, secs) in [
+            (0b010_00011, 1080), // 3 times 6 minutes
+            (0b001_00101, 300),
+            (0b000_11110, 60),
+            (0b000_00000, 0),
+            (0b111_00000, DEFAULT),
+        ] {
+            assert_eq!(accept(&mut orch, initial, Some(octet)), secs, "{octet:08b}");
+        }
+        assert_eq!(accept(&mut orch, initial, Some(0b010_00011)), 1080);
+        let periodic = RegistrationType::PeriodicRegistrationUpdating;
+        assert_eq!(accept(&mut orch, periodic, None), 1080, "kept");
+        assert_eq!(accept(&mut orch, initial, None), DEFAULT);
+        assert_eq!(reject(&mut orch, 0b001_00101, true), 300);
+        assert_eq!(reject(&mut orch, 0b010_11111, false), DEFAULT);
     }
 
     /// #343, TS 24.501 §5.5.1.2.7: the fifth failed initial registration
