@@ -1,13 +1,15 @@
 name: CI
 
 on:
-  push:
-    # `first_implementation` was dropped here (#206): that branch NO LONGER EXISTS
-    # -- `git ls-remote --heads` lists 26 branches and it is not among them. Its
-    # rename is what broke nextgcore's cross-repo checkout, which had to move to
-    # `ref: main` with a comment recording the rot. A trigger on a dead branch
-    # fires for nothing and reads as coverage.
-    branches: [main]
+  # LIGHT-CI: no run after a merge. The pull request ran the same jobs, and the runs of the
+  # schedule below have all of main eight times a day (and save the caches).
+  # push:
+  #   # `first_implementation` was dropped here (#206): that branch NO LONGER EXISTS
+  #   # -- `git ls-remote --heads` lists 26 branches and it is not among them. Its
+  #   # rename is what broke nextgcore's cross-repo checkout, which had to move to
+  #   # `ref: main` with a comment recording the rot. A trigger on a dead branch
+  #   # fires for nothing and reads as coverage.
+  #   branches: [main]
   pull_request:
     branches: [main]
   # Heavy Docker image/E2E jobs recompile both workspaces in a container and need
