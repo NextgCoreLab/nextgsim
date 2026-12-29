@@ -788,8 +788,6 @@ pub struct GnbConfig {
     /// (`ConfigValidationError::FlAggregatorRemoved`) rather than being ignored.
     #[serde(default)]
     pub federated_learning_enabled: bool,
-    /// Use QUIC transport instead of SCTP for NGAP (6G forward-looking, Rel-20+).
-    ///
     /// NGAP SCTP transport backend: `"userspace"` (default) or `"kernel"`.
     ///
     /// * `"userspace"` — the in-process `sctp-proto`-over-UDP transport. This
