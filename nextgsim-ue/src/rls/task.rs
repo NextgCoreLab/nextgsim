@@ -2639,6 +2639,80 @@ pub(crate) mod tests {
         }
     }
 
+    /// #1066: the heartbeat says where the UE is now.
+    #[tokio::test]
+    async fn a_heartbeat_says_where_the_ue_is_1066() {
+        let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let whereabouts = task_base.whereabouts.clone();
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        task.cell_search
+            .set_search_space(vec![gnb.local_addr().unwrap()]);
+        let equator = nextgsim_common::geo::GeoLocation::new(0.0, 0.0, Some(0.0));
+        for (place, want) in [(None, None), (Some(equator), Some([6_378_137, 0, 0]))] {
+            if let Some(place) = place {
+                whereabouts.move_to(place).unwrap();
+            }
+            task.send_heartbeats().await;
+            let mut buf = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(10), gnb.recv(&mut buf))
+                .await
+                .expect("a heartbeat")
+                .unwrap();
+            let Ok(RlsProtocolMessage::Heartbeat(hb)) = codec::decode(&buf[..n]) else {
+                panic!("a heartbeat");
+            };
+            assert_eq!(hb.globe_m, want);
+        }
+    }
+
+    /// #1066: on a satellite cell the UE waits for the round trip, too, before it sends
+    /// a message again; back on the ground it does not.
+    #[tokio::test]
+    async fn a_message_waits_for_the_round_trip_to_the_satellite_1066() {
+        let gnb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) = UeTaskBase::new(test_config(), 16);
+        let mut task = RlsTask::new(task_base, RlsTaskConfig::default());
+        task.socket = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        task.cell_addresses.insert(1, gnb.local_addr().unwrap());
+        let dcch = RrcChannel::UlDcch as u32;
+        let mut message =
+            nextgsim_rls::RlsPduTransmission::rrc(1, 1, dcch, Bytes::from_static(&[1]));
+        let waited = nextgsim_rls::srb_link::INITIAL_RETRANSMIT;
+        let sent = Instant::now().checked_sub(waited).unwrap();
+        let sender = task.srb_senders.entry(1).or_default();
+        sender.send(&mut message, sent);
+
+        task.handle_rls_message(RlsMessage::ApplyNtnPrecompensation {
+            ta_us: 1e6,
+            doppler_hz: 0.0,
+            k_offset: 1000,
+        })
+        .await;
+        task.poll_srb_senders().await;
+        // It arrives after whatever the task has sent.
+        let socket = task.socket.clone().unwrap();
+        let marker = b"marker";
+        socket
+            .send_to(marker, gnb.local_addr().unwrap())
+            .await
+            .unwrap();
+
+        task.handle_rls_message(RlsMessage::ClearNtnPrecompensation)
+            .await;
+        assert!(task.ntn_precompensation_applied().is_none());
+        task.poll_srb_senders().await;
+        let mut buf = [0u8; 256];
+        for is_marker in [true, false] {
+            let n = tokio::time::timeout(Duration::from_secs(10), gnb.recv(&mut buf))
+                .await
+                .expect("the marker, then the message again")
+                .unwrap();
+            assert_eq!(&buf[..n] == marker, is_marker);
+        }
+    }
+
     /// nextgsim#469 S1, off: a config without `sim_truth_log` gives the task
     /// no truth log, so heartbeat rounds write nothing.
     #[tokio::test]

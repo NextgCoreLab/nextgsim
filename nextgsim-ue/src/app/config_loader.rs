@@ -595,4 +595,19 @@ configured_nssai:
             assert_eq!(validate_ue_config(&config), Ok(()), "{supi}");
         }
     }
+
+    /// #1066: a location that is not on the globe stops the start.
+    #[test]
+    fn a_location_that_is_none_is_refused_1066() {
+        let at = |latitude| UeConfig {
+            location: Some(nextgsim_common::geo::GeoLocation::new(latitude, 9.0, None)),
+            ..valid_config()
+        };
+        validate_ue_config(&at(48.0)).expect("a location");
+        let refused = validate_ue_config(&at(99.0));
+        assert!(
+            matches!(refused, Err(ConfigValidationError::InvalidLocation(_))),
+            "{refused:?}"
+        );
+    }
 }

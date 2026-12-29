@@ -262,6 +262,27 @@ mod tests {
         assert!(site.describe().contains("dropped_packets: 1"));
     }
 
+    /// The place is kept for a bounded number of UEs. One of these can still move, and
+    /// one that comes later counts as right below.
+    #[test]
+    fn the_places_are_limited() {
+        let site = CellSite::default();
+        site.switch_on(None);
+        let mut link = SpaceLink::new(site);
+        let now = Instant::now();
+        for port in 1..=MAX_PLACES as u16 {
+            link.places.insert(ue(port), ([0.0; 3], now));
+        }
+        let aside = || heartbeat(Some(GeoLocation::new(0.0, 90.0, None)));
+        let ms = 6_978.137_f64.hypot(6_378.137) / 299.792_458;
+        let (one_of_them, later) = (ue(1), ue(MAX_PLACES as u16 + 1));
+        let _ = link.take_uplink(later, aside(), now);
+        let _ = link.take_uplink(one_of_them, aside(), now);
+        assert_eq!(link.places.len(), MAX_PLACES);
+        near(link.round_trip(&later), 2.0 * 2.0014);
+        near(link.round_trip(&one_of_them), 2.0 * ms);
+    }
+
     #[test]
     fn the_place_of_a_ue_is_forgotten_with_its_heartbeats() {
         let site = CellSite::default();

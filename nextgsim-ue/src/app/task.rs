@@ -699,6 +699,32 @@ mod tests {
         assert!(!task.cli_enabled);
     }
 
+    /// #1066: RRC hears of a new location, and of nothing when the UE is only asked.
+    #[tokio::test]
+    async fn rrc_hears_that_the_ue_has_moved_1066() {
+        let (task_base, _app_rx, _nas_rx, mut rrc_rx, _rls_rx) =
+            UeTaskBase::new(UeConfig::default(), 16);
+        let mut task = AppTask::new(task_base);
+        for (command, moves) in [
+            ("location", false),
+            ("location 99 9", false),
+            ("location 48 9", true),
+        ] {
+            if let Ok(command) = parse_ue_cli_command(command) {
+                task.handle_cli_command(UeCliCommand {
+                    command,
+                    response_addr: None,
+                })
+                .await;
+            }
+            let told = matches!(
+                rrc_rx.try_recv(),
+                Ok(TaskMessage::Message(RrcMessage::LocationChanged))
+            );
+            assert_eq!(told, moves, "{command}");
+        }
+    }
+
     #[test]
     fn test_parse_info_command() {
         let cmd = parse_ue_cli_command("info").unwrap();

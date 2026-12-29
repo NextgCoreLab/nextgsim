@@ -6099,6 +6099,30 @@ mod tests {
         });
     }
 
+    /// #1066: the UEs get the system information as soon as the cell has moved, not
+    /// only at the next period.
+    #[tokio::test]
+    async fn the_system_information_goes_out_when_the_cell_has_moved_1066() {
+        let config = GnbConfig {
+            si_broadcast_period_ms: 3_600_000,
+            ..test_config()
+        };
+        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(config, 16);
+        let mut task = RrcTask::new(task_base);
+        task.handle_radio_power_on();
+        while rls_rx.try_recv().is_ok() {}
+        let (tx, rx) = mpsc::channel(4);
+        let run = tokio::spawn(async move { task.run(rx).await });
+        tx.send(TaskMessage::Message(RrcMessage::SiteChanged))
+            .await
+            .unwrap();
+        tx.send(TaskMessage::Shutdown).await.unwrap();
+        run.await.unwrap();
+        let (channel, _, _) = try_take_broadcast(&mut rls_rx).expect("a MIB");
+        assert_eq!(channel, RrcChannel::BcchBch);
+    }
+
     #[test]
     fn test_pdu_id_generation() {
         let config = test_config();

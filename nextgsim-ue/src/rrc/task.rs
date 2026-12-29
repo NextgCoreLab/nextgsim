@@ -16305,6 +16305,19 @@ mod tests {
         task.serving_cell_id = Some(2);
         task.expire_ntn_precompensation(in_s(0)).await;
         assert_eq!(news(), [None], "the UE is on another cell");
+
+        // The task does it when it hears that the UE has moved.
+        task.serving_cell_id = Some(1);
+        hear(&mut task, &sib19(40)).await;
+        assert_eq!(news(), [Some(63069)]);
+        ue.move_to(at(0.0)).unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let run = tokio::spawn(async move { task.run(rx).await });
+        let moved = TaskMessage::Message(RrcMessage::LocationChanged);
+        tx.send(moved).await.unwrap();
+        tx.send(TaskMessage::Shutdown).await.unwrap();
+        run.await.unwrap();
+        assert!(news().contains(&Some(4003)));
     }
 
     /// #50, criterion 2 and criterion 3: a camped idle UE takes `Q_hyst` and
