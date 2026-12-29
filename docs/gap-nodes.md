@@ -163,7 +163,6 @@ The five node/infrastructure crates provide a solid 5G NR simulation baseline wi
 | Gap | Details |
 |---|---|
 | No 6G-specific types | Missing types for: ISAC sensing data, semantic communication metadata, FL model parameters, SHE compute descriptors |
-| PQC config selects algorithms nothing reads | `PqcConfig` exists in `src/config.rs` (deserialised from the `pqc:` key) with `KemAlgorithm` and `SignAlgorithm` enums restricted to the parameter sets `nextgsim-crypto` actually implements. No node crate consumes it, because no 3GPP procedure specifies where a PQC key exchange or signature belongs -- so the config describes an intent, not a behaviour. |
 
 ### Completeness: **95%** (fully functional for 5G; no 6G extensions)
 

@@ -43,16 +43,17 @@ Format rules that are easy to get wrong:
   with its path, for example `` unknown key `snpn_config.cag_id` is ignored ``. A few
   blocks refuse unknown keys; their entry below says so. `demo` is read by the demo
   builds, which refuse unknown keys in it.
-- **Keys that no code read are removed** (#913). A file that still has one loads,
+- **Keys that no code read are removed** (#913, #1062). A file that still has one loads,
   with a warning if its value asks for something. gNB: `ignore_stream_ids`,
-  `mbs_enabled`, `prose_enabled`, `lcs_enabled`, `xr_qos_enabled`,
+  `energy_saving_enabled`, `quic_enabled`, `mbs_enabled`, `prose_enabled`,
+  `lcs_enabled`, `xr_qos_enabled`,
   `ai_ml_nr_enabled`, `ambient_iot_enabled`, `uav_enabled`, `ranging_enabled`; in
   `ntn_config` `satellite_id`, `cell_center_lat`, `cell_center_lon`,
   `cell_radius_km`, `earth_fixed`, `autonomous_ta`, `max_doppler_hz`. UE: `amf`,
   `pin_role`, `xr_config`, `ambient_iot_config`, `redcap_r18`, `v2x_config`,
   `uav_config.uss_address`, `uav_config.c2_link_required`,
   `prose_config.peer_timeout_ms`, `ranging_config.target_accuracy_meters`. Both:
-  `snpn_config.cag_ids`, `snpn_config.onboarding_enabled`.
+  `snpn_config.cag_ids`, `snpn_config.onboarding_enabled`, `pqc`.
 
 "Required" below means the file is refused without the key. A key marked
 optional takes the default shown when absent.
@@ -142,7 +143,6 @@ si_broadcast_period_ms: 80
 | `n3_dscp` | map | `{}` | DSCP (0 to 63) of uplink G-PDUs by the 5QI of their QoS flow, such as `{1: 46, 9: 0}` (TS 38.414 §5.4). A 5QI that is not listed has a default: 46 for 1, 5, 65 and 69, 34 for 2 and 66, 26 for 3, 67 and 75, 18 for 4, 40 for 7 and 82 to 90, 10 for 6 and 8, else 0 |
 | `qos_monitoring` | object | off | Per QoS flow QoS monitoring on N3 (TS 23.501 §5.33.3.2, TS 38.415 §5.5.2). `enabled` (false): when true, a QoS Monitoring Packet (QMP) for a flow the SMF asked to monitor (NGAP QoS Monitoring Request) is answered in the UL PDU Session Container with T1, T2 and T3, on the flow's next uplink packet or in a dummy UL G-PDU after `dummy_response_after_ms` (10). `ran_dl_delay_ms` / `ran_ul_delay_ms` (unset): stated RAN-part delays reported as the DL/UL Delay Result; the simulator does not measure them. Off, a QMP is ignored and N3 is unchanged |
 | `gtpu_restart_counter_path` | path | none | File that keeps the GTP-U Recovery restart counter across restarts (TS 23.007). Unset advertises a fixed 0 |
-| `quic_enabled` | bool | false | Research flag. A QUIC transport exists in `nextgsim-sctp`, but the SCTP task logs a warning and stays on SCTP when this is set |
 
 ### Radio, RRC and mobility
 
@@ -179,12 +179,12 @@ si_broadcast_period_ms: 80
 | `ntn_config.ul_sync_validity_s` | u16 | 30 | `ntn-UlSyncValidityDuration` in seconds: one of 5..60 in steps of 5, 120, 180, 240, 900 |
 | `ntn_config` (other keys) | | | `satellite_type`, `propagation_delay_us`, `common_ta_us` and `k_offset` are required inside the block |
 | `snpn_config` | object | none | SNPN cell: `nid` (required inside the block, 11 hexadecimal digits). The gNB sends the NID to the AMF in NG SETUP REQUEST, RAN CONFIGURATION UPDATE and every user location (TS 38.413) |
-| `energy_saving_enabled` | bool | false | Starts the energy-saving task, which nothing uses yet: no cell sleeps |
 
 ### 6G research flags (gNB)
 
 These spawn research-prototype tasks, and only in a gNB built with
-`--features 6g`. All default to `false`.
+`--features 6g`. All default to `false`. A flag that is on in a build without its
+feature gives a warning at the start that names the feature.
 
 | Parameter | Description |
 |-----------|-------------|
@@ -198,7 +198,6 @@ These spawn research-prototype tasks, and only in a gNB built with
 | `isac_anchors` | Anchor positions `[x, y, z]` in metres; defaults to a 100 m triangle at 10 m height |
 | `agent_enabled` | AI agent framework task |
 | `federated_learning_enabled` | Removed (nextgsim#480): the gNB has no FL aggregator. `true` fails startup |
-| `pqc` | Post-quantum settings (`enabled`, `kem_algorithm`, `sign_algorithm`, `hybrid_mode`). No NAS or RRC path uses them yet: `enabled: true` changes nothing |
 
 ---
 
@@ -380,16 +379,16 @@ nextgcore. Each is inert unless set.
 
 All default to `false`. The task also needs the matching cargo feature
 (`nextgsim-she`, `nextgsim-nwdaf`, `nextgsim-isac`, `nextgsim-fl`,
-`nextgsim-semantic`) in the `nr-ue` build.
+`nextgsim-semantic`) in the `nr-ue` build. A flag that is on without it gives a
+warning at the start that names the feature.
 
 | Parameter | Description |
 |-----------|-------------|
 | `she_enabled` | Service Hosting Environment client |
-| `ai_ml_enabled` | NWDAF reporter. Nothing gives it a measurement yet, so it reports nothing |
+| `ai_ml_enabled` | NWDAF reporter. It gets the RSRP of the serving cell from the RRC task at each cycle, and logs it: the first one at `info`, the others at `debug`. Nothing goes to an NWDAF |
 | `isac_enabled` | ISAC sensor |
 | `federated_learning_enabled` | Federated-learning participant; it trains only with the `fl` block of demo D445A |
 | `semantic_comm_enabled` | Semantic codec |
-| `pqc` | Post-quantum settings; the comments in `config/ue.yaml` list the accepted values. As at the gNB, `enabled: true` changes nothing |
 
 ---
 

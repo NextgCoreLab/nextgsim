@@ -33,7 +33,6 @@ gtp_ip: 172.30.0.100
 upf_addr: 172.30.0.7
 upf_port: 2152
 
-energy_saving_enabled: false
 she_enabled: false
 nwdaf_enabled: false
 nkef_enabled: false

@@ -144,7 +144,8 @@ pub fn load_gnb_config<P: AsRef<Path>>(path: P) -> Result<GnbConfig, ConfigError
 }
 
 /// Loads a gNB configuration from a YAML string, and logs a warning for each key
-/// that has no effect (#912, #913).
+/// that has no effect (#912, #913), or that needs a cargo feature this build does not
+/// have (#1062).
 ///
 /// # Arguments
 ///
@@ -157,10 +158,46 @@ pub fn load_gnb_config<P: AsRef<Path>>(path: P) -> Result<GnbConfig, ConfigError
 pub fn load_gnb_config_from_str(yaml: &str) -> Result<GnbConfig, ConfigError> {
     let (config, warnings) = GnbConfig::from_yaml_with_warnings(yaml)
         .map_err(|e| ConfigError::ParseError(e.to_string()))?;
-    for warning in warnings {
+    for warning in warnings.into_iter().chain(flags_of_other_builds(&config)) {
         tracing::warn!("gNB configuration: {warning}");
     }
     Ok(config)
+}
+
+/// The warnings for the 6G flags that are on and that this build has no task for.
+fn flags_of_other_builds(config: &GnbConfig) -> Vec<String> {
+    nextgsim_common::config::flags_without_feature(&[
+        (
+            "she_enabled",
+            config.she_enabled,
+            "nextgsim-she",
+            cfg!(feature = "nextgsim-she"),
+        ),
+        (
+            "nwdaf_enabled",
+            config.nwdaf_enabled,
+            "nextgsim-nwdaf",
+            cfg!(feature = "nextgsim-nwdaf"),
+        ),
+        (
+            "nkef_enabled",
+            config.nkef_enabled,
+            "nextgsim-nkef",
+            cfg!(feature = "nextgsim-nkef"),
+        ),
+        (
+            "isac_enabled",
+            config.isac_enabled,
+            "nextgsim-isac",
+            cfg!(feature = "nextgsim-isac"),
+        ),
+        (
+            "agent_enabled",
+            config.agent_enabled,
+            "nextgsim-agent",
+            cfg!(feature = "nextgsim-agent"),
+        ),
+    ])
 }
 
 /// Each slice group has an ID of its own, and slices of the gNB, each once.
@@ -398,6 +435,38 @@ mod tests {
     use nextgsim_common::Plmn;
     use std::net::{IpAddr, Ipv4Addr};
 
+    /// #1062: a 6G flag that is on in a build without its feature is named, with the feature.
+    #[test]
+    fn a_flag_without_its_feature_is_reported_1062() {
+        let config = GnbConfig {
+            she_enabled: true,
+            nwdaf_enabled: true,
+            nkef_enabled: true,
+            isac_enabled: true,
+            agent_enabled: true,
+            ..Default::default()
+        };
+        let missing: &[(&str, &str)] = &[
+            #[cfg(not(feature = "nextgsim-she"))]
+            ("she_enabled", "nextgsim-she"),
+            #[cfg(not(feature = "nextgsim-nwdaf"))]
+            ("nwdaf_enabled", "nextgsim-nwdaf"),
+            #[cfg(not(feature = "nextgsim-nkef"))]
+            ("nkef_enabled", "nextgsim-nkef"),
+            #[cfg(not(feature = "nextgsim-isac"))]
+            ("isac_enabled", "nextgsim-isac"),
+            #[cfg(not(feature = "nextgsim-agent"))]
+            ("agent_enabled", "nextgsim-agent"),
+        ];
+        let found = flags_of_other_builds(&config);
+        assert_eq!(found.len(), missing.len(), "{found:?}");
+        for (warning, (key, feature)) in found.iter().zip(missing) {
+            assert!(warning.contains(&format!("`{key}` has no effect")));
+            assert!(warning.contains(&format!("`{feature}`")), "{warning}");
+        }
+        assert!(flags_of_other_builds(&GnbConfig::default()).is_empty());
+    }
+
     /// Creates a valid test configuration.
     fn valid_config() -> GnbConfig {
         GnbConfig {
@@ -416,7 +485,6 @@ mod tests {
             gtp_advertise_ip: None,
             upf_addr: None,
             upf_port: 2152,
-            pqc_config: nextgsim_common::config::PqcConfig::default(),
             ntn_config: None,
             snpn_config: None,
             ..Default::default()

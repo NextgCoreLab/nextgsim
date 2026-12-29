@@ -3,7 +3,6 @@
 //! This module provides configuration types for the nextgsim simulator,
 //! including gNB (gNodeB) and UE (User Equipment) configurations.
 
-use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -572,14 +571,6 @@ pub struct GnbConfig {
     /// because without storage this node genuinely cannot tell a peer it restarted.
     #[serde(default)]
     pub gtpu_restart_counter_path: Option<std::path::PathBuf>,
-    /// Post-quantum cryptography configuration.
-    ///
-    /// Deserialised from the `pqc` key. Without the rename the field name
-    /// `pqc_config` would be the expected key, and because nothing in this
-    /// config sets `deny_unknown_fields`, a `pqc:` block would be silently
-    /// dropped instead of rejected.
-    #[serde(default, rename = "pqc", alias = "pqc_config")]
-    pub pqc_config: PqcConfig,
     /// NTN (Non-Terrestrial Network) configuration (optional)
     #[serde(default)]
     pub ntn_config: Option<NtnConfig>,
@@ -674,9 +665,6 @@ pub struct GnbConfig {
     /// SNPN (Standalone Non-Public Network) configuration
     #[serde(default)]
     pub snpn_config: Option<SnpnConfig>,
-    /// Energy saving features enabled (Rel-18)
-    #[serde(default)]
-    pub energy_saving_enabled: bool,
     // =================================================================    // Rel-20 6G feature flags
     //
     // NOTE: "Rel-20" here is a research label, not a conformance claim — 3GPP
@@ -792,15 +780,6 @@ pub struct GnbConfig {
     pub federated_learning_enabled: bool,
     /// Use QUIC transport instead of SCTP for NGAP (6G forward-looking, Rel-20+).
     ///
-    /// When `true` the gNB will attempt to use `QuicTransport` for the AMF
-    /// connection.  QUIC provides built-in TLS 1.3, connection migration, and
-    /// multiplexed streams — capabilities that align with 6G requirements.
-    ///
-    /// **Note**: full QUIC transport selection is scaffolded here; the runtime
-    /// wiring logs a warning and falls back to SCTP until the path is fully
-    /// integrated.
-    #[serde(default)]
-    pub quic_enabled: bool,
     /// NGAP SCTP transport backend: `"userspace"` (default) or `"kernel"`.
     ///
     /// * `"userspace"` — the in-process `sctp-proto`-over-UDP transport. This
@@ -1240,7 +1219,6 @@ impl Default for GnbConfig {
             sim_position: SimPosition::default(),
             shadowing: ShadowingConfig::default(),
             handover_neighbours: Vec::new(),
-            pqc_config: PqcConfig::default(),
             ntn_config: None,
             as_security_enabled: true,
             dl_arfcn: default_dl_arfcn(),
@@ -1248,7 +1226,6 @@ impl Default for GnbConfig {
             nrppa_trp_ids: default_nrppa_trp_ids(),
             reselection: CellReselectionBroadcastConfig::default(),
             snpn_config: None,
-            energy_saving_enabled: false,
             she_enabled: false,
             nwdaf_enabled: false,
             nwdaf_model_path: None,
@@ -1266,7 +1243,6 @@ impl Default for GnbConfig {
             agent_oauth: None,
             paging_grid: Vec::new(),
             federated_learning_enabled: false,
-            quic_enabled: false,
             sctp_backend: SctpBackendKind::Userspace,
             n2_security: N2SecurityConfig::default(),
             n3_security: LinkSecurityConfig::default(),
@@ -2204,145 +2180,6 @@ impl Default for SupportedAlgs {
     }
 }
 
-// =====================================================================// 6G Post-Quantum Cryptography (PQC) Configuration
-// =====================================================================
-/// Post-quantum Key Encapsulation Mechanism (KEM) algorithm.
-///
-/// Only algorithms `nextgsim-crypto` actually implements are selectable. The
-/// backing implementation is RustCrypto `ml-kem` (FIPS 203), whose parameter
-/// sets are ML-KEM-512/768/1024; the `Kyber*` names here are the pre-
-/// standardisation spelling of exactly those three.
-///
-/// `Ntru` and `Saber` were previously offered here with no implementation
-/// behind them, so selecting one silently produced no PQC at all. They are
-/// removed rather than left as traps: NIST did not standardise either, and
-/// SABER was not selected in the PQC process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum KemAlgorithm {
-    /// No post-quantum KEM (classical only)
-    #[default]
-    None,
-    /// ML-KEM-512 (FIPS 203; formerly CRYSTALS-Kyber-512)
-    Kyber512,
-    /// ML-KEM-768 (FIPS 203; formerly CRYSTALS-Kyber-768)
-    Kyber768,
-    /// ML-KEM-1024 (FIPS 203; formerly CRYSTALS-Kyber-1024)
-    Kyber1024,
-}
-
-impl fmt::Display for KemAlgorithm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            KemAlgorithm::None => write!(f, "none"),
-            KemAlgorithm::Kyber512 => write!(f, "kyber512"),
-            KemAlgorithm::Kyber768 => write!(f, "kyber768"),
-            KemAlgorithm::Kyber1024 => write!(f, "kyber1024"),
-        }
-    }
-}
-
-/// Post-quantum signature algorithm.
-///
-/// Only algorithms `nextgsim-crypto` actually implements are selectable. The
-/// backing implementation is RustCrypto `ml-dsa` (FIPS 204), whose parameter
-/// sets are ML-DSA-44/65/87; the `Dilithium*` names here are the pre-
-/// standardisation spelling of exactly those three.
-///
-/// `Falcon512`, `Falcon1024` and `SphincsSha256` were previously offered here
-/// with no implementation behind them, so selecting one silently produced no
-/// PQC signatures at all. FN-DSA (Falcon) and SLH-DSA (SPHINCS+) are real NIST
-/// selections, so these can come back — but as variants with code behind them,
-/// not as config values that quietly do nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum SignAlgorithm {
-    /// No post-quantum signatures (classical only)
-    #[default]
-    None,
-    /// ML-DSA-44 (FIPS 204; formerly CRYSTALS-Dilithium-2)
-    Dilithium2,
-    /// ML-DSA-65 (FIPS 204; formerly CRYSTALS-Dilithium-3)
-    Dilithium3,
-    /// ML-DSA-87 (FIPS 204; formerly CRYSTALS-Dilithium-5)
-    Dilithium5,
-}
-
-impl fmt::Display for SignAlgorithm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SignAlgorithm::None => write!(f, "none"),
-            SignAlgorithm::Dilithium2 => write!(f, "dilithium2"),
-            SignAlgorithm::Dilithium3 => write!(f, "dilithium3"),
-            SignAlgorithm::Dilithium5 => write!(f, "dilithium5"),
-        }
-    }
-}
-
-/// Hybrid mode for combining classical and post-quantum cryptography.
-///
-/// Defines how classical and PQC algorithms are combined for transitional security.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum HybridMode {
-    /// Classical cryptography only (no PQC)
-    #[default]
-    ClassicalOnly,
-    /// Post-quantum cryptography only (no classical)
-    PqcOnly,
-    /// Hybrid: use both classical and PQC in parallel
-    HybridParallel,
-    /// Hybrid: concatenate outputs of classical and PQC
-    HybridConcatenate,
-    /// Hybrid: XOR outputs of classical and PQC
-    HybridXor,
-}
-
-impl fmt::Display for HybridMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HybridMode::ClassicalOnly => write!(f, "classical-only"),
-            HybridMode::PqcOnly => write!(f, "pqc-only"),
-            HybridMode::HybridParallel => write!(f, "hybrid-parallel"),
-            HybridMode::HybridConcatenate => write!(f, "hybrid-concatenate"),
-            HybridMode::HybridXor => write!(f, "hybrid-xor"),
-        }
-    }
-}
-
-/// Post-quantum cryptography configuration.
-///
-/// Defines the PQC algorithms and modes to use for quantum-resistant security.
-///
-/// Every field is `#[serde(default)]` so a partial `pqc:` block is accepted —
-/// which the shipped `config/ue.yaml` relies on, since it sets only `enabled`.
-/// Without these, correcting the block's YAML key turned a silently-ignored
-/// section into a hard startup failure ("missing field `kem_algorithm`").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct PqcConfig {
-    /// Whether PQC is enabled
-    #[serde(default)]
-    pub enabled: bool,
-    /// KEM algorithm for key exchange
-    #[serde(default)]
-    pub kem_algorithm: KemAlgorithm,
-    /// Signature algorithm for authentication
-    #[serde(default)]
-    pub sign_algorithm: SignAlgorithm,
-    /// Hybrid mode for combining classical and PQC
-    #[serde(default)]
-    pub hybrid_mode: HybridMode,
-}
-
-impl PqcConfig {
-    /// Creates a new PQC configuration with specified algorithms.
-    pub fn new(kem: KemAlgorithm, sign: SignAlgorithm, mode: HybridMode) -> Self {
-        Self {
-            enabled: kem != KemAlgorithm::None || sign != SignAlgorithm::None,
-            kem_algorithm: kem,
-            sign_algorithm: sign,
-            hybrid_mode: mode,
-        }
-    }
-}
-
 /// NTN (Non-Terrestrial Network) configuration.
 ///
 /// Configures gNB for satellite-based 5G/6G operation (3GPP TS 38.300 Rel-17).
@@ -2420,6 +2257,17 @@ fn default_ntn_ul_sync_validity_s() -> u16 {
     30
 }
 
+/// One warning for each flag that is on in a build without the cargo feature that it needs
+/// (#1062). A flag is its key, its value, its feature, and whether the build has that one.
+#[must_use]
+pub fn flags_without_feature(flags: &[(&str, bool, &str, bool)]) -> Vec<String> {
+    let idle = flags.iter().filter(|(_, on, _, built)| *on && !built);
+    idle.map(|(key, _, feature, _)| {
+        format!("`{key}` has no effect: this build does not have the cargo feature `{feature}`")
+    })
+    .collect()
+}
+
 /// What the gNB and the UE log at start when `as_security_enabled` is `false`.
 pub const AS_SECURITY_OFF_WARNING: &str = "AS security is OFF (as_security_enabled: false): \
      RRC messages go without integrity protection and ciphering, against TS 33.501 §5.3.3. \
@@ -2433,6 +2281,10 @@ pub const NO_SIB1_WITH_AS_SECURITY_WARNING: &str = "This gNB broadcasts no SIB1 
 /// Keys of a gNB file that nothing read when they were removed (#913).
 const GNB_KEYS_WITHOUT_EFFECT: &[WithoutEffect] = &[
     WithoutEffect::new("ignore_stream_ids"),
+    WithoutEffect::new("energy_saving_enabled"),
+    WithoutEffect::new("quic_enabled"),
+    WithoutEffect::new("pqc"),
+    WithoutEffect::new("pqc_config"),
     WithoutEffect::new("mbs_enabled"),
     WithoutEffect::new("prose_enabled"),
     WithoutEffect::new("lcs_enabled"),
@@ -2456,6 +2308,8 @@ const GNB_KEYS_WITHOUT_EFFECT: &[WithoutEffect] = &[
 const UE_KEYS_WITHOUT_EFFECT: &[WithoutEffect] = &[
     WithoutEffect::unless("amf", "[128, 0]"),
     WithoutEffect::new("pin_role"),
+    WithoutEffect::new("pqc"),
+    WithoutEffect::new("pqc_config"),
     WithoutEffect::new("xr_config"),
     WithoutEffect::new("ambient_iot_config"),
     WithoutEffect::new("redcap_r18"),
@@ -3550,14 +3404,6 @@ pub struct UeConfig {
     /// K_AMF and the NAS keys derived from it; it is created `0600` on Unix.
     #[serde(default)]
     pub state_file: Option<std::path::PathBuf>,
-    /// Post-quantum cryptography configuration.
-    ///
-    /// Deserialised from the `pqc` key, which is what `config/ue.yaml` has
-    /// always used. Without this rename the expected key was `pqc_config`, so
-    /// the shipped `pqc:` block was silently discarded and setting
-    /// `enabled: true` had no effect whatsoever.
-    #[serde(default, rename = "pqc", alias = "pqc_config")]
-    pub pqc_config: PqcConfig,
     /// `RedCap` (Reduced Capability) UE indication (Rel-17, TS 38.101)
     #[serde(default)]
     pub redcap: bool,
@@ -4003,7 +3849,6 @@ impl Default for UeConfig {
             lpp_arfcn_eutra: 0,
             rlc_am_psis: Vec::new(),
             state_file: None,
-            pqc_config: PqcConfig::default(),
             redcap: false,
             snpn_config: None,
             prose_enabled: false,
@@ -4873,7 +4718,6 @@ mod tests {
             gtp_advertise_ip: None,
             upf_addr: None,
             upf_port: 2152,
-            pqc_config: PqcConfig::default(),
             ntn_config: None,
             snpn_config: None,
             ..Default::default()
@@ -4899,7 +4743,6 @@ mod tests {
             gtp_advertise_ip: None,
             upf_addr: None,
             upf_port: 2152,
-            pqc_config: PqcConfig::default(),
             ntn_config: None,
             snpn_config: None,
             ..Default::default()
@@ -5010,7 +4853,6 @@ gtp_ip: 127.0.0.1
             gtp_advertise_ip: None,
             upf_addr: None,
             upf_port: 2152,
-            pqc_config: PqcConfig::default(),
             ntn_config: None,
             snpn_config: None,
             ..Default::default()
@@ -5039,7 +4881,6 @@ gtp_ip: 127.0.0.1
             gtp_advertise_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
             upf_addr: None,
             upf_port: 2152,
-            pqc_config: PqcConfig::default(),
             ntn_config: None,
             snpn_config: None,
             ..Default::default()
@@ -5163,7 +5004,6 @@ configured_nssai:
             access_identities: Vec::new(),
             rlc_am_psis: Vec::new(),
             state_file: None,
-            pqc_config: PqcConfig::default(),
             redcap: false,
             snpn_config: None,
             ursp_rules: vec![],
@@ -5205,270 +5045,6 @@ configured_nssai:
     fn test_ue_config_from_yaml_file_not_found() {
         let result = UeConfig::from_yaml_file("/nonexistent/path/config.yaml");
         assert!(result.is_err());
-    }
-
-    // PQC configuration tests
-
-    #[test]
-    fn test_kem_algorithm_display() {
-        // Only the ML-KEM parameter sets nextgsim-crypto implements. The Ntru
-        // assertion this replaced covered a variant with no implementation.
-        assert_eq!(KemAlgorithm::None.to_string(), "none");
-        assert_eq!(KemAlgorithm::Kyber512.to_string(), "kyber512");
-        assert_eq!(KemAlgorithm::Kyber768.to_string(), "kyber768");
-        assert_eq!(KemAlgorithm::Kyber1024.to_string(), "kyber1024");
-    }
-
-    #[test]
-    fn test_sign_algorithm_display() {
-        // Only the ML-DSA parameter sets nextgsim-crypto implements. The
-        // Falcon512 / SphincsSha256 assertions this replaced covered variants
-        // with no implementation.
-        assert_eq!(SignAlgorithm::None.to_string(), "none");
-        assert_eq!(SignAlgorithm::Dilithium2.to_string(), "dilithium2");
-        assert_eq!(SignAlgorithm::Dilithium3.to_string(), "dilithium3");
-        assert_eq!(SignAlgorithm::Dilithium5.to_string(), "dilithium5");
-    }
-
-    #[test]
-    fn test_hybrid_mode_display() {
-        assert_eq!(HybridMode::ClassicalOnly.to_string(), "classical-only");
-        assert_eq!(HybridMode::PqcOnly.to_string(), "pqc-only");
-        assert_eq!(HybridMode::HybridParallel.to_string(), "hybrid-parallel");
-    }
-
-    #[test]
-    fn test_pqc_config_default() {
-        let config = PqcConfig::default();
-        assert!(!config.enabled);
-        assert_eq!(config.kem_algorithm, KemAlgorithm::None);
-        assert_eq!(config.sign_algorithm, SignAlgorithm::None);
-        assert_eq!(config.hybrid_mode, HybridMode::ClassicalOnly);
-    }
-
-    /// A full `pqc:` block body for embedding in a YAML fixture.
-    fn pqc_yaml_block(kem: &str, sign: &str, hybrid: &str) -> String {
-        format!(
-            "  enabled: true\n  kem_algorithm: {kem}\n  \
-             sign_algorithm: {sign}\n  hybrid_mode: {hybrid}\n"
-        )
-    }
-
-    #[test]
-    fn test_shipped_ue_yaml_parses_and_its_pqc_block_is_honoured() {
-        // Two regressions in one, both about the same block.
-        //
-        // 1. The field is `pqc_config` while every shipped YAML writes `pqc:`,
-        //    and nothing here sets deny_unknown_fields -- so the block was
-        //    silently discarded and `enabled: true` did nothing at all.
-        // 2. PqcConfig's fields were not individually #[serde(default)], so once
-        //    the key was corrected the shipped file (which sets only `enabled`)
-        //    stopped parsing outright: "missing field `kem_algorithm`".
-        //
-        // Parsing the REAL config/ue.yaml is what catches (2). A hand-rolled
-        // fixture with all four fields present passes either way, which is
-        // precisely how the second defect could have shipped behind a fix for
-        // the first. The sibling test_ue_config_with_pqc builds UeConfig
-        // struct-literally and so never exercises serde at all.
-        let shipped = include_str!("../../config/ue.yaml");
-        let config: UeConfig =
-            serde_yaml::from_str(shipped).expect("the shipped config/ue.yaml must parse");
-
-        // The shipped file sets enabled: false and omits the algorithm fields,
-        // which must fall back to their defaults rather than failing.
-        assert!(!config.pqc_config.enabled);
-        assert_eq!(config.pqc_config.kem_algorithm, KemAlgorithm::None);
-        assert_eq!(config.pqc_config.sign_algorithm, SignAlgorithm::None);
-        assert_eq!(config.pqc_config.hybrid_mode, HybridMode::ClassicalOnly);
-    }
-
-    #[test]
-    fn test_ue_config_pqc_yaml_key_reaches_the_field() {
-        // The `pqc:` key must actually populate pqc_config. Uses the shipped
-        // file as the base with the PQC block overridden, so the assertion is
-        // about the real document shape.
-        // Strip the shipped `pqc:` block (its body is the indented lines that
-        // follow it) and substitute a fully-populated one. Appending a second
-        // `pqc:` key would be a duplicate-key parse error, not an override.
-        let shipped = include_str!("../../config/ue.yaml");
-        let without_pqc: String = {
-            let mut out = String::new();
-            let mut skipping = false;
-            for line in shipped.lines() {
-                if line.trim_start().starts_with("pqc:") {
-                    skipping = true;
-                    continue;
-                }
-                // The block ends at the next line that is neither indented nor
-                // blank nor a comment.
-                if skipping {
-                    let is_body = line.starts_with(' ') || line.trim().is_empty();
-                    if is_body {
-                        continue;
-                    }
-                    skipping = false;
-                }
-                out.push_str(line);
-                out.push('\n');
-            }
-            out
-        };
-        assert!(
-            !without_pqc.contains("pqc:"),
-            "the shipped pqc block must have been stripped"
-        );
-        let overridden = format!(
-            "{without_pqc}\npqc:\n{}",
-            pqc_yaml_block("Kyber768", "Dilithium3", "HybridParallel")
-        );
-
-        let config: UeConfig = serde_yaml::from_str(&overridden).expect("UE config must parse");
-        assert!(
-            config.pqc_config.enabled,
-            "the `pqc:` YAML key must populate pqc_config, not be dropped"
-        );
-        assert_eq!(config.pqc_config.kem_algorithm, KemAlgorithm::Kyber768);
-        assert_eq!(config.pqc_config.sign_algorithm, SignAlgorithm::Dilithium3);
-        assert_eq!(config.pqc_config.hybrid_mode, HybridMode::HybridParallel);
-    }
-
-    #[test]
-    fn test_pqc_algorithms_are_limited_to_implemented_ones() {
-        // The enums used to offer Ntru, Saber, Falcon512, Falcon1024 and
-        // SphincsSha256, none of which nextgsim-crypto implements: selecting one
-        // silently produced no PQC. They must not deserialize.
-        for bad in ["Ntru", "Saber"] {
-            let yaml = pqc_yaml_block(bad, "Dilithium3", "HybridParallel");
-            assert!(
-                serde_yaml::from_str::<PqcConfig>(&yaml).is_err(),
-                "KEM {bad} must not be selectable: it has no implementation"
-            );
-        }
-        for bad in ["Falcon512", "Falcon1024", "SphincsSha256"] {
-            let yaml = pqc_yaml_block("Kyber768", bad, "HybridParallel");
-            assert!(
-                serde_yaml::from_str::<PqcConfig>(&yaml).is_err(),
-                "signature {bad} must not be selectable: it has no implementation"
-            );
-        }
-        // The implemented ones must still parse.
-        for good in ["Kyber512", "Kyber768", "Kyber1024"] {
-            let yaml = pqc_yaml_block(good, "Dilithium3", "HybridParallel");
-            serde_yaml::from_str::<PqcConfig>(&yaml)
-                .unwrap_or_else(|e| panic!("KEM {good} must parse: {e}"));
-        }
-        for good in ["Dilithium2", "Dilithium3", "Dilithium5"] {
-            let yaml = pqc_yaml_block("Kyber768", good, "HybridParallel");
-            serde_yaml::from_str::<PqcConfig>(&yaml)
-                .unwrap_or_else(|e| panic!("signature {good} must parse: {e}"));
-        }
-    }
-
-    #[test]
-    fn test_pqc_config_new() {
-        let config = PqcConfig::new(
-            KemAlgorithm::Kyber768,
-            SignAlgorithm::Dilithium3,
-            HybridMode::HybridParallel,
-        );
-        assert!(config.enabled);
-        assert_eq!(config.kem_algorithm, KemAlgorithm::Kyber768);
-        assert_eq!(config.sign_algorithm, SignAlgorithm::Dilithium3);
-        assert_eq!(config.hybrid_mode, HybridMode::HybridParallel);
-    }
-
-    #[test]
-    fn test_pqc_config_new_no_algorithms() {
-        let config = PqcConfig::new(
-            KemAlgorithm::None,
-            SignAlgorithm::None,
-            HybridMode::ClassicalOnly,
-        );
-        assert!(!config.enabled);
-    }
-
-    #[test]
-    fn test_gnb_config_with_pqc() {
-        let config = GnbConfig {
-            nci: 16,
-            gnb_id_length: 24,
-            plmn: Plmn::new(310, 410, true),
-            tac: 1,
-            nssai: vec![],
-            amf_configs: vec![],
-            link_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            ngap_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            gtp_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            gtp_advertise_ip: None,
-            upf_addr: None,
-            upf_port: 2152,
-            pqc_config: PqcConfig::new(
-                KemAlgorithm::Kyber512,
-                SignAlgorithm::Dilithium2,
-                HybridMode::HybridParallel,
-            ),
-            ntn_config: None,
-            snpn_config: None,
-            ..Default::default()
-        };
-        assert!(config.pqc_config.enabled);
-        assert_eq!(config.pqc_config.kem_algorithm, KemAlgorithm::Kyber512);
-    }
-
-    #[test]
-    fn test_ue_config_with_pqc() {
-        let config = UeConfig {
-            supi: None,
-            protection_scheme: 0,
-            home_network_public_key_id: 0,
-            home_network_public_key: Vec::new(),
-            routing_indicator: None,
-            hplmn: Plmn::default(),
-            key: [0u8; 16],
-            op: [0u8; 16],
-            op_type: OpType::default(),
-            imei: None,
-            imei_sv: None,
-            supported_algs: SupportedAlgs::default(),
-            gnb_search_list: Vec::new(),
-            sim_position: SimPosition::default(),
-            sim_movement: None,
-            sim_route: None,
-            sim_truth_log: None,
-            sessions: Vec::new(),
-            configured_nssai: NetworkSlice::new(),
-            tun_name: None,
-            ursp_evaluation: false,
-            reestablish_configured_sessions: true,
-            ursp_os_app_id: None,
-            ursp_os_id: None,
-            plmn_user_preferred: Vec::new(),
-            plmn_operator_preferred: Vec::new(),
-            plmn_hp_search_interval_secs: None,
-            racs_store_assigned_id: default_racs_store_assigned_id(),
-            slice_groups: false,
-            require_broadcast_sib1: false,
-            eutra_neighbours: Vec::new(),
-            eutra_b1_threshold_dbm: default_eutra_b1_threshold_dbm(),
-            conditional_handover: false,
-            high_priority_access: false,
-            access_identities: Vec::new(),
-            rlc_am_psis: Vec::new(),
-            state_file: None,
-            pqc_config: PqcConfig::new(
-                KemAlgorithm::Kyber1024,
-                SignAlgorithm::Dilithium5,
-                HybridMode::HybridConcatenate,
-            ),
-            redcap: false,
-            snpn_config: None,
-            prose_enabled: false,
-            ursp_rules: vec![],
-            ..Default::default()
-        };
-        assert!(config.pqc_config.enabled);
-        assert_eq!(config.pqc_config.kem_algorithm, KemAlgorithm::Kyber1024);
-        assert_eq!(config.pqc_config.sign_algorithm, SignAlgorithm::Dilithium5);
     }
 
     /// #419: one configuration per MINT subscription. The secondary has its

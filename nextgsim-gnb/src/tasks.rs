@@ -2101,8 +2101,6 @@ pub struct GnbTaskBase {
     pub sctp_tx: TaskHandle<SctpMessage>,
     /// 6G task handles (initialized via `init_6g_tasks()`)
     pub sixg: Option<GnbSixgHandles>,
-    /// Rel-18 task handles (initialized via `init_rel18_tasks()`)
-    pub rel18: Option<GnbRel18Handles>,
     /// How far each UE the RLS hears is from this gNB (written by RLS, read by
     /// NGAP for the NRPPa gNB Rx-Tx measurement, #347).
     pub ue_distances: UeDistances,
@@ -2198,18 +2196,6 @@ impl UeDistances {
     }
 }
 
-/// Rel-18 5G-Advanced task handles for gNB
-#[derive(Clone)]
-pub struct GnbRel18Handles {
-    /// Handle to the Energy Savings task
-    pub energy_tx: TaskHandle<EnergyMessage>,
-}
-
-/// Rel-18 task receivers for gNB
-pub struct GnbRel18Receivers {
-    pub energy_rx: mpsc::Receiver<TaskMessage<EnergyMessage>>,
-}
-
 /// 6G task handles for gNB (Rel-20 extensions)
 #[derive(Clone)]
 pub struct GnbSixgHandles {
@@ -2283,7 +2269,6 @@ impl GnbTaskBase {
             rls_tx: TaskHandle::new(rls_tx),
             sctp_tx: TaskHandle::new(sctp_tx),
             sixg: None,
-            rel18: None,
             ue_distances: UeDistances::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
             signalling_backlogs: crate::queues::SignallingBacklogs::default(),
@@ -2327,17 +2312,6 @@ impl GnbTaskBase {
         }
     }
 
-    /// Initialize Rel-18 5G-Advanced task handles and return their receivers.
-    pub fn init_rel18_tasks(&mut self, channel_capacity: usize) -> GnbRel18Receivers {
-        let (energy_tx, energy_rx) = mpsc::channel(channel_capacity);
-
-        self.rel18 = Some(GnbRel18Handles {
-            energy_tx: TaskHandle::new(energy_tx),
-        });
-
-        GnbRel18Receivers { energy_rx }
-    }
-
     /// Sends shutdown signals to all tasks.
     pub async fn shutdown_all(&self) {
         // Ignore errors - tasks may already be shut down
@@ -2354,10 +2328,6 @@ impl GnbTaskBase {
             let _ = sixg.nkef_tx.shutdown().await;
             let _ = sixg.isac_tx.shutdown().await;
             let _ = sixg.agent_tx.shutdown().await;
-        }
-        // Rel-18 tasks (if initialized)
-        if let Some(ref rel18) = self.rel18 {
-            let _ = rel18.energy_tx.shutdown().await;
         }
     }
 }
@@ -2498,13 +2468,6 @@ impl TaskManager {
     /// [`crate::wiring::GnbWiring`] is the one caller that gets the order right.
     pub fn init_6g_tasks(&mut self, channel_capacity: usize) -> GnbSixgReceivers {
         self.task_base.init_6g_tasks(channel_capacity)
-    }
-
-    /// Initialize the Rel-18 task handles (Energy) on the manager's own task
-    /// base and return the receivers. The same ordering rule as
-    /// [`TaskManager::init_6g_tasks`] applies.
-    pub fn init_rel18_tasks(&mut self, channel_capacity: usize) -> GnbRel18Receivers {
-        self.task_base.init_rel18_tasks(channel_capacity)
     }
 
     /// Returns a receiver for the shutdown signal.
@@ -2711,7 +2674,6 @@ mod tests {
             gtp_advertise_ip: None,
             upf_addr: None,
             upf_port: 2152,
-            pqc_config: nextgsim_common::config::PqcConfig::default(),
             ntn_config: None,
             snpn_config: None,
             ..Default::default()

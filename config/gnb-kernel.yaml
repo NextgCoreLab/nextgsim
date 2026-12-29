@@ -55,9 +55,6 @@ gtp_ip: 172.23.0.100
 upf_addr: 172.23.0.7
 upf_port: 2152
 
-# Rel-18 5G-Advanced features
-energy_saving_enabled: false
-
 # Rel-20 6G AI-native network function features (disabled)
 she_enabled: false
 nwdaf_enabled: false

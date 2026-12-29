@@ -124,7 +124,7 @@ placeholder). "Drives a live path?" is answered for a *default* build/run.
 | UE ProSe / sidelink | `nextgsim-ue/src/sidelink/` | partial (real PC5-S messages and SRAP over an in-process medium; no PC5 radio) | No — `sidelink` feature and `prose_enabled` | unit tests + `sidelink_pc5_e2e` |
 | UE ranging | `nextgsim-ue/src/ranging/` | partial (range from configured geometry, reported to the LMF as SL-RTT over SLPP, TS 38.355) | No — `sidelink` feature and `ranging_config.enabled` | unit tests + `ranging_report_e2e` |
 | UE MINT / UAV | `nextgsim-ue/src/mint/`, `src/uav.rs` | integrated with NextGCore (see note below) | Task spawned but idle by default | unit tests + nextgcore feature E2E |
-| gNB energy saving | `nextgsim-gnb/src/energy/` | prototype (cell sleep model) | No — `energy_saving_enabled=false` | unit tests |
+| gNB energy saving | `nextgsim-gnb/src/energy/` | prototype (cell sleep model) | No — the gNB does not start it | unit tests |
 | gNB MBS (NGAP) | `nextgsim-gnb/src/mbs_ngap.rs` | partial (Rel-17 MBS session procedures decoded and answered) | Yes — when the AMF sends MBS procedures | unit tests |
 | NTN serving cell (gNB/RRC) | `nextgsim-gnb/src/rrc/system_info.rs` (SIB19), UE timing advance | partial (real SIB19 UPER; one serving cell) | No — only with `ntn_config` | unit tests + `ntn_sib19_timing_e2e` |
 | NTN helpers (gNB) | `nextgsim-gnb/src/rrc/ntn_gnb.rs` | prototype (simplified beam/distance maths) | No | unit tests |
@@ -291,7 +291,7 @@ demo points it at is the committed constant-velocity graph. So
 
 The gNB `NwdafTask` (`nextgsim-gnb/src/nwdaf/task.rs`) can emit a handover
 recommendation back to RRC (`NwdafHandoverRecommendation`); the UE
-`NwdafReporterTask` reports measurements. Both off by default; exercised by
+`NwdafReporterTask` takes the RSRP of the serving cell and logs it. Both off by default; exercised by
 `test_nwdaf_to_rrc_handover_recommendation_arrives` and
 `test_nwdaf_task_predict_trajectory_via_channel`.
 
@@ -379,7 +379,7 @@ logic with **bespoke encodings that are not wire-conformant** (consistent with
 - **UE UAV** (`uav.rs`, wrapping `rrc/uav.rs`, "TS 23.256"): UAV authorization,
   C2 link quality thresholds, geofence, Remote-ID.
 - **gNB energy saving** (`energy/task.rs`, Rel-18): cell sleep/dormant modes and
-  efficiency metrics — spawned only if `energy_saving_enabled`.
+  efficiency metrics. A model: the gNB does not start it.
 - **gNB MBS** (`mbs_ngap.rs`, "Rel-17, TS 38.413 §8.21"): MBS session
   NGAP signalling, routed live from the NGAP task (#187, #188).
 - **NTN** (`rrc/ntn_gnb.rs`): satellite timing-advance / HARQ / beam models with

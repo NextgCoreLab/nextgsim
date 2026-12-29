@@ -6,15 +6,15 @@
 //!
 //! # Why the order matters
 //!
-//! Every task gets its own clone of [`GnbTaskBase`], and the optional 6G and
-//! Rel-18 handles in it are a by-value `Option`. A clone taken before
-//! `init_6g_tasks` / `init_rel18_tasks` keeps `None` for the life of the task.
+//! Every task gets its own clone of [`GnbTaskBase`], and the optional 6G
+//! handles in it are a by-value `Option`. A clone taken before
+//! `init_6g_tasks` keeps `None` for the life of the task.
 //! The binary used to clone the RRC and RLS bases first and initialize the
 //! handles afterwards, on yet another clone, so:
 //!
 //! - nothing the RLS or RRC task sent ever reached a 6G task;
 //! - the [`TaskManager`]'s own base never had the handles either, so
-//!   `shutdown` never reached the 6G or Energy tasks.
+//!   `shutdown` never reached the 6G tasks.
 //!
 //! [`GnbWiring::new`] initializes every optional handle on the manager's own
 //! base **before** anything can clone it; the only way to get a base out of a
@@ -26,15 +26,14 @@ use tracing::{info, warn};
 use nextgsim_common::config::GnbConfig;
 
 use crate::app::AppTask;
-use crate::energy::EnergyTask;
 use crate::gtp::GtpTask;
 use crate::ngap::NgapTask;
 use crate::rls::RlsTask;
 use crate::rrc::RrcTask;
 use crate::sctp::SctpTask;
 use crate::tasks::{
-    AppMessage, GnbRel18Receivers, GnbSixgReceivers, GnbTaskBase, GtpMessage, NgapMessage,
-    RlsMessage, RrcMessage, SctpMessage, Task, TaskError, TaskId, TaskManager, TaskMessage,
+    AppMessage, GnbSixgReceivers, GnbTaskBase, GtpMessage, NgapMessage, RlsMessage, RrcMessage,
+    SctpMessage, Task, TaskId, TaskManager, TaskMessage,
 };
 
 /// Receivers for the six core gNB tasks.
@@ -56,8 +55,6 @@ pub struct GnbWiring {
     pub task_manager: TaskManager,
     /// Receivers for the core tasks.
     pub core: GnbCoreReceivers,
-    /// Rel-18 receivers, `Some` when `energy_saving_enabled`.
-    pub rel18: Option<GnbRel18Receivers>,
     /// 6G receivers, `Some` when at least one compiled-in 6G task is enabled.
     pub sixg: Option<GnbSixgReceivers>,
 }
@@ -74,19 +71,17 @@ fn any_6g_enabled(config: &GnbConfig) -> bool {
 
 impl GnbWiring {
     /// Builds the task graph for `config`: the manager, the core channels, and
-    /// the Rel-18 and 6G channels the config and features ask for.
+    /// the 6G channels the config and features ask for.
     ///
-    /// With every 6G flag and `energy_saving_enabled` off, as in the default
-    /// config, this builds exactly the six core channels it always did.
+    /// With every 6G flag off, as in the default config, this builds only the six
+    /// core channels.
     pub fn new(config: GnbConfig, channel_capacity: usize) -> Self {
-        let energy_saving = config.energy_saving_enabled;
         let sixg = any_6g_enabled(&config);
 
         let (mut task_manager, app_rx, ngap_rx, rrc_rx, gtp_rx, rls_rx, sctp_rx) =
             TaskManager::new(config, channel_capacity);
 
-        // Both before any clone of the task base exists (see the module docs).
-        let rel18 = energy_saving.then(|| task_manager.init_rel18_tasks(channel_capacity));
+        // Before any clone of the task base exists (see the module docs).
         let sixg = sixg.then(|| task_manager.init_6g_tasks(channel_capacity));
 
         Self {
@@ -99,7 +94,6 @@ impl GnbWiring {
                 rls_rx,
                 sctp_rx,
             },
-            rel18,
             sixg,
         }
     }
@@ -120,7 +114,6 @@ impl GnbWiring {
         let Self {
             task_manager,
             core,
-            rel18,
             sixg,
         } = self;
         let task_base = task_manager.task_base();
@@ -185,12 +178,6 @@ impl GnbWiring {
         );
         info!("SCTP task spawned");
 
-        // Rel-18 5G-Advanced tasks
-        if let Some(rel18) = rel18 {
-            spawn_task(EnergyTask::new(task_base.clone()), rel18.energy_rx);
-            info!("Energy task spawned");
-        }
-
         // 6G AI-native network function tasks (Rel-20). A receiver whose task is
         // not compiled in or not enabled is dropped here, which closes its
         // channel; producers check for that rather than logging a send failure.
@@ -216,15 +203,19 @@ fn spawn_core_task<T>(
 }
 
 /// Spawns `task` on its receiver.
+#[cfg(any(
+    feature = "nextgsim-she",
+    feature = "nextgsim-nwdaf",
+    feature = "nextgsim-nkef",
+    feature = "nextgsim-isac",
+    feature = "nextgsim-agent",
+))]
 fn spawn_task<T>(mut task: T, rx: mpsc::Receiver<TaskMessage<T::Message>>)
 where
     T: Task,
     T::Message: 'static,
 {
-    tokio::spawn(async move {
-        task.run(rx).await;
-        Ok::<(), TaskError>(())
-    });
+    tokio::spawn(async move { task.run(rx).await });
 }
 
 /// Spawns the enabled, compiled-in 6G tasks.
@@ -298,22 +289,8 @@ mod tests {
     #[test]
     fn a_default_config_builds_no_optional_channels() {
         let wiring = GnbWiring::new(GnbConfig::default(), DEFAULT_CHANNEL_CAPACITY);
-        assert!(wiring.rel18.is_none());
         assert!(wiring.sixg.is_none());
         let base = wiring.task_base();
-        assert!(base.rel18.is_none());
         assert!(base.sixg.is_none());
-    }
-
-    /// Every clone handed out carries the Rel-18 handles once energy saving is on.
-    #[test]
-    fn the_task_base_carries_the_rel18_handles() {
-        let config = GnbConfig {
-            energy_saving_enabled: true,
-            ..GnbConfig::default()
-        };
-        let wiring = GnbWiring::new(config, DEFAULT_CHANNEL_CAPACITY);
-        assert!(wiring.rel18.is_some());
-        assert!(wiring.task_base().rel18.is_some());
     }
 }

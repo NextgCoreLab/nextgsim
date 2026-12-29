@@ -692,7 +692,6 @@ mod tests {
             gtp_advertise_ip: None,
             upf_addr: None,
             upf_port: 2152,
-            pqc_config: nextgsim_common::config::PqcConfig::default(),
             ntn_config: None,
             snpn_config: None,
             ..Default::default()
@@ -716,7 +715,6 @@ mod tests {
             rls_tx: TaskHandle::new(rls_tx),
             sctp_tx: TaskHandle::new(sctp_tx),
             sixg: None,
-            rel18: None,
             ue_distances: crate::tasks::UeDistances::default(),
             user_plane_drops: crate::queues::UserPlaneDrops::default(),
             signalling_backlogs: crate::queues::SignallingBacklogs::default(),
