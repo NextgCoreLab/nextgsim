@@ -73,6 +73,8 @@ mod config_update_iei {
     pub const NSAG_INFORMATION: u8 = 0x73;
     /// Rejected NSSAI (Type 4, IEI 0x11)
     pub const REJECTED_NSSAI: u8 = 0x11;
+    /// Network slicing indication (type 1, half-byte)
+    pub const NETWORK_SLICING_INDICATION: u8 = 0x90;
     /// UE radio capability ID (Type 4, IEI 0x67) — RACS, TS 24.501 §9.11.3.68
     pub const UE_RADIO_CAPABILITY_ID: u8 = 0x67;
     /// UE radio capability ID deletion indication (Type 1, IEI 0xA)
@@ -144,6 +146,9 @@ pub struct ConfigurationUpdateCommand {
     pub nsag_information: Option<Vec<u8>>,
     /// Rejected NSSAI (optional, Type 4, IEI 0x11) — TS 24.501 §9.11.3.46
     pub rejected_nssai: Option<Vec<u8>>,
+    /// "Network slicing subscription changed" of the Network slicing indication
+    /// (TS 24.501 §9.11.3.36)
+    pub slicing_subscription_changed: bool,
     /// Network-assigned UE radio capability ID (optional, Type 4, IEI 0x67).
     ///
     /// Decoded to its hexadecimal-digit string: the IE packs each digit into a
@@ -189,6 +194,13 @@ impl ConfigurationUpdateCommand {
                 let indication = IeConfigurationUpdateIndication::decode(iei & 0x0F)
                     .map_err(|e| ConfigUpdateError::InvalidIeValue(e.to_string()))?;
                 msg.config_update_indication = Some(indication);
+                continue;
+            }
+
+            if iei & 0xF0 == config_update_iei::NETWORK_SLICING_INDICATION {
+                buf.advance(1);
+                // Bit 1 is NSSCI (TS 24.501 §9.11.3.36).
+                msg.slicing_subscription_changed = iei & 0x01 != 0;
                 continue;
             }
 
@@ -423,6 +435,8 @@ pub struct ConfigUpdateResult {
     pub new_nsag_information: Option<Vec<u8>>,
     /// Rejected NSSAI bytes (if provided) — TS 24.501 §9.11.3.46
     pub new_rejected_nssai: Option<Vec<u8>>,
+    /// "Network slicing subscription changed" of the Network slicing indication
+    pub slicing_subscription_changed: bool,
     /// Network-assigned UE radio capability ID (if provided), as its
     /// hexadecimal-digit string
     pub new_racs_id: Option<String>,
@@ -469,6 +483,7 @@ impl ConfigUpdateProcedure {
             new_configured_nssai: cmd.configured_nssai.clone(),
             new_nsag_information: cmd.nsag_information.clone(),
             new_rejected_nssai: cmd.rejected_nssai.clone(),
+            slicing_subscription_changed: cmd.slicing_subscription_changed,
             new_racs_id: cmd.ue_radio_capability_id.clone(),
             racs_deletion: cmd.ue_radio_capability_id_deletion,
             send_complete,
