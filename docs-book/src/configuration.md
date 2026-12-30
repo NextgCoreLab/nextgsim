@@ -184,7 +184,7 @@ si_broadcast_period_ms: 80
 | `ntn_config.common_ta_us` | u64 | 0 | `ta-Common`: the round trip between the satellite and its gateway |
 | `ntn_config.k_offset` | u16 | calculated from the altitude | `cellSpecificKoffset`, 1..1023 |
 | `ntn_config.ul_sync_validity_s` | u16 | 30 | `ntn-UlSyncValidityDuration` in seconds: one of 5..60 in steps of 5, 120, 180, 240, 900 |
-| `snpn_config` | object | none | SNPN cell: `nid` (required inside the block, 11 hexadecimal digits). The gNB sends the NID to the AMF in NG SETUP REQUEST, RAN CONFIGURATION UPDATE and every user location (TS 38.413) |
+| `snpn_config` | object | none | SNPN cell: `nid` (required inside the block, 11 hexadecimal digits). The cell is then an NPN-only cell: SIB1 has the SNPN in `npn-IdentityInfoList` and `cellReservedForOtherUse`, so a UE without `snpn_config` does not use it (TS 38.304 §5.3.1). The gNB sends the NID to the AMF in NG SETUP REQUEST, RAN CONFIGURATION UPDATE and every user location (TS 38.413) |
 
 ### A cell on a satellite
 
@@ -380,8 +380,8 @@ nextgcore. Each is inert unless set.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `redcap` | bool | false | **RedCap** (Rel-17). The UE sets up its connection as a RedCap UE and declares it in its capabilities, and the gNB tells the AMF with the NGAP RedCap Indication; the AMF caps UE-AMBR and the SMF reduces session-AMBR (nextgcore knobs `REDCAP_SESS_AMBR_DL_BPS` / `REDCAP_SESS_AMBR_UL_BPS`) |
-| `snpn_config` | object | none | **SNPN** (TS 23.501 §5.30). The UE only selects a cell broadcasting a matching NID. The gNB names the SNPN to the AMF (NID in the NGAP User Location Information); the UE sends a NID only with a 5G-GUTI that another SNPN assigned (TS 24.501 §8.2.6.36) |
-| `snpn_config.nid` | string | - | Network Identifier (required inside the block), for example `"7AB01234567"`. The AMF accepts it only if it is in `AMF_SNPN_ALLOWED_NIDS` (or that variable is unset), otherwise rejects with 5GMM cause #75 |
+| `snpn_config` | object | none | **SNPN** (TS 23.501 §5.30). Only a cell whose SIB1 has the UE's PLMN and NID is suitable; in another one the UE gets limited service. The gNB names the SNPN to the AMF (NID in the NGAP User Location Information); the UE sends a NID only with a 5G-GUTI that another SNPN assigned (TS 24.501 §8.2.6.36) |
+| `snpn_config.nid` | string | - | Network Identifier (required inside the block, 11 hexadecimal digits), for example `"7AB01234567"`. The AMF accepts it only if it is in `AMF_SNPN_ALLOWED_NIDS` (or that variable is unset), otherwise rejects with 5GMM cause #75 |
 | `mint_config` | object | none | **MINT** / disaster roaming (TS 23.761). Each subscription runs as its own UE instance: its own RLS identity, RRC connection, NAS and `uesimtun<N>` interface, so the gNB and core see one UE per SUPI (#419). The instances share a netns; use loose reverse-path filtering (`net.ipv4.conf.all.rp_filter=2`) when their addresses share a subnet |
 | `mint_config.enabled` | bool | false | Run one UE instance per subscription |
 | `mint_config.secondary_supis` | list of string | `[]` | Secondary SUPIs; each must be provisioned in the core |

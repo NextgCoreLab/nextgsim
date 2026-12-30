@@ -1405,10 +1405,16 @@ fn enable_5gs_services(
     orch: &mut nextgsim_ue::nas::mm::MmOrchestrator,
     camped_cell_category: Option<nextgsim_ue::rrc::cell_selection::CellCategory>,
 ) -> Option<nextgsim_nas::ies::RegistrationType> {
+    use nextgsim_ue::rrc::cell_selection::CellCategory;
     if !orch.enable_5gs_services() {
         return None;
     }
-    let category = camped_cell_category?;
+    // The cell of the last cell change can have become an acceptable one: its tracking area
+    // is forbidden now, which NAS decided itself (#1081).
+    let category = match camped_cell_category? {
+        _ if orch.serving_tai_forbidden() => CellCategory::AcceptableCell,
+        category => category,
+    };
     orch.initial_registration_on_cell_change()
         .then(|| registration_type_for_cell_category(category))
 }
@@ -3022,6 +3028,7 @@ mod tests {
     #[test]
     fn enable_5gs_starts_the_registration_a_cell_change_would_686() {
         use nextgsim_nas::ies::RegistrationType;
+        use nextgsim_nas::messages::mm::{Ie5gMmCause, MmCause, RegistrationReject};
         use nextgsim_ue::nas::mm::{DeregistrationCause, MmOrchestrator, MmSubState, MmUeIdentity};
         use nextgsim_ue::rrc::cell_selection::CellCategory;
 
@@ -3055,6 +3062,22 @@ mod tests {
                 "{what}: enabled"
             );
         }
+
+        // #1081: the cell was suitable until a rejection made its tracking area forbidden.
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
+        orch.set_serving_tai([0x99, 0xF9, 0x07, 0, 0, 1]);
+        orch.start_registration(RegistrationType::InitialRegistration);
+        let cause = Ie5gMmCause::new(MmCause::NoSuitableCellsInTa);
+        let mut reject = Vec::new();
+        RegistrationReject::new(cause).encode(&mut reject);
+        orch.handle_downlink(&reject);
+        assert!(orch.serving_tai_forbidden(), "precondition");
+        orch.start_deregistration_for(DeregistrationCause::Disable5g);
+        assert_eq!(
+            enable_5gs_services(&mut orch, Some(CellCategory::SuitableCell)),
+            Some(RegistrationType::EmergencyRegistration),
+            "forbidden tracking area"
+        );
 
         let mut orch = switched_off();
         enable_5gs_services(&mut orch, Some(CellCategory::SuitableCell));

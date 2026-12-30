@@ -13,7 +13,7 @@
 //! they are fixed at the values a 30 kHz FR1 cell would use and are documented as
 //! such below rather than being made configurable knobs nothing reads.
 
-use nextgsim_common::config::{GnbConfig, UacBarringConfig, UacCategoryBarringConfig};
+use nextgsim_common::config::{GnbConfig, SnpnConfig, UacBarringConfig, UacCategoryBarringConfig};
 use nextgsim_common::frame_clock;
 use nextgsim_common::satellite::{CellSite, Satellite};
 use nextgsim_rrc::procedures::access_barring::{
@@ -114,6 +114,7 @@ pub fn sib1_params(config: &GnbConfig) -> Sib1Params {
             tracking_area_code: Some(config.tac),
             cell_identity: config.nci,
         }],
+        snpn_nid: config.snpn_config.as_ref().and_then(SnpnConfig::nid_value),
         ims_emergency_support: false,
         ecall_over_ims_support: false,
         // The UE timers a cell may impose (TS 38.331 §7.1.1). T300 is the one
@@ -509,6 +510,26 @@ mod tests {
                 mnc: vec![0, 1],
             },
             "PLMN 001-01 with a TWO-digit MNC"
+        );
+    }
+
+    /// #1079: a cell of an SNPN broadcasts its NID, another cell none.
+    #[test]
+    fn the_configured_snpn_is_broadcast_in_sib1_1079() {
+        let mut config = config();
+        let sib1 = |config: &GnbConfig| decode_sib1(&encode_cell_sib1(config).unwrap()).unwrap();
+        let public = sib1(&config);
+        assert!(public.snpns.is_empty() && !public.is_reserved_for_other_use);
+        config.snpn_config = Some(SnpnConfig {
+            nid: "7ab01234567".to_string(),
+        });
+        let snpn = sib1(&config);
+        assert!(snpn.is_reserved_for_other_use);
+        assert_eq!(snpn.snpns.len(), 1);
+        let info = &snpn.snpns[0];
+        assert_eq!(
+            (info.nid, info.tracking_area_code, info.cell_identity),
+            (0x7AB_0123_4567, 7, 0x12)
         );
     }
 

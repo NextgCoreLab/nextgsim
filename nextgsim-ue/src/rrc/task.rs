@@ -153,7 +153,7 @@ use nextgsim_rrc::procedures::srb2::read_srb2;
 use nextgsim_rrc::procedures::suspend_config::{decode_suspend_config, RanNotificationArea};
 use nextgsim_rrc::procedures::system_information::{
     decode_mib, is_system_information, parse_sib1, parse_system_information, CellBarredStatus,
-    IntraFreqReselection, PlmnIdentity as SibPlmnIdentity, SystemInformationData,
+    IntraFreqReselection, PlmnIdentity as SibPlmnIdentity, SnpnIdentityInfo, SystemInformationData,
 };
 use nextgsim_rrc::procedures::ue_capability::{
     build_nr_capability_container, encode_ue_capability_information, RatType,
@@ -558,6 +558,8 @@ pub struct RrcTask {
     establishment_cause: i64,
     /// Last cell selection attempt time
     last_cell_selection: Option<Instant>,
+    /// The category of the camp after the last cell selection
+    last_camp_category: Option<CellCategory>,
     /// NTN timing advance state (if operating via satellite)
     ntn_timing: Option<UeNtnTiming>,
     /// The serving cell's `ntn-Config`, which cell sent it, and when it arrived (#1066)
@@ -980,9 +982,9 @@ impl RrcTask {
         cell_selector.set_selected_plmn(Some(selected_plmn));
         // SNPN (Rel-17, TS 23.501 §5.30): when configured, gate cell selection
         // on the SNPN NID so only the matching SNPN cell is selectable.
-        if let Some(ref snpn) = task_base.config.snpn_config {
-            cell_selector.set_required_nid(Some(snpn.nid.clone()));
-        }
+        let snpn = task_base.config.snpn_config.as_ref();
+        cell_selector
+            .set_required_nid(snpn.and_then(nextgsim_common::config::SnpnConfig::nid_value));
 
         Self {
             task_base,
@@ -997,6 +999,7 @@ impl RrcTask {
             initial_nas_pdu: None,
             establishment_cause: 3, // mo-Data
             last_cell_selection: None,
+            last_camp_category: None,
             ntn_timing: None,
             serving_ntn: None,
             ntn_no_place_logged: false,
@@ -1651,7 +1654,15 @@ impl RrcTask {
         }
 
         // Run cell selection algorithm
-        if let Some(selected_cell) = self.cell_selector.perform_cell_selection() {
+        let selection = self.cell_selector.perform_cell_selection();
+        let camp = self.cell_selector.current_cell().cloned();
+        let category = camp.as_ref().map(|camp| camp.category);
+        // The same cell can become a suitable one, as when its tracking area is no longer
+        // forbidden. NAS has to know: the UE gets normal service there (#1081).
+        let becomes_suitable = self.last_camp_category == Some(CellCategory::AcceptableCell)
+            && category == Some(CellCategory::SuitableCell);
+        self.last_camp_category = category.or(self.last_camp_category);
+        if let Some(selected_cell) = selection.or(camp.filter(|_| becomes_suitable)) {
             let old_cell = self.serving_cell_id;
             let old_tai = self.get_current_tai();
 
@@ -1700,8 +1711,8 @@ impl RrcTask {
                 return;
             }
 
-            // If cell changed, notify NAS
-            if old_cell != Some(selected_cell.cell_id) {
+            // If the cell changed, or its category for the better, notify NAS
+            if old_cell != Some(selected_cell.cell_id) || becomes_suitable {
                 if let Err(e) = self
                     .task_base
                     .nas_tx
@@ -2660,15 +2671,9 @@ impl RrcTask {
             q_rx_lev_min: -70, // Reasonable minimum
             q_rx_lev_min_offset: None,
             q_qual_min: None,
-            // SNPN (Rel-17, TS 23.501 §5.30): the simulated cell broadcasts the
-            // configured SNPN NID (the gNB SIB1 npn-IdentityInfoList in a real
-            // deployment); None for a public cell.
-            nid: self
-                .task_base
-                .config
-                .snpn_config
-                .as_ref()
-                .map(|s| s.nid.clone()),
+            // As the PLMN: the UE's own SNPN, until the cell broadcasts its SIB1.
+            nid: self.cell_selector.required_nid(),
+            network_index: None,
         };
         self.cell_selector.update_sib1(cell_id, sib1);
 
@@ -3196,22 +3201,46 @@ impl RrcTask {
             return;
         };
 
+        // TS 38.331 §5.2.2.4.2: the UE goes on with the values of the entry of its selected
+        // SNPN, or else with those of the PLMN. An SNPN that is not the UE's own is kept too,
+        // so that the cell selection can say why the cell is not suitable.
+        let required_nid = self.cell_selector.required_nid();
+        let snpn = required_nid.and_then(|nid| {
+            let own_plmn = self.cell_selector.selected_plmn();
+            let is_own = |snpn: &&SnpnIdentityInfo| {
+                snpn.nid == nid && broadcast_plmn(&snpn.plmn_identity) == own_plmn
+            };
+            let own = sib1.snpns.iter().find(is_own);
+            own.or(sib1.snpns.first())
+        });
+        let (plmn, tac, nci, nid, network_index) = match snpn {
+            Some(snpn) => (
+                broadcast_plmn(&snpn.plmn_identity).unwrap_or(plmn),
+                Some(snpn.tracking_area_code),
+                snpn.cell_identity,
+                Some(snpn.nid),
+                snpn.npn_index,
+            ),
+            None => (plmn, info.tracking_area_code, info.cell_identity, None, 1),
+        };
+        // TS 38.304 §5.3.1: "true" for other use bars the cell for all but a UE in SNPN access
+        // mode in a cell of an SNPN. This UE has no CAG.
+        let is_reserved =
+            sib1.is_reserved_for_future_use || (sib1.is_reserved_for_other_use && snpn.is_none());
+
         let q_rx_lev_min = sib1
             .cell_selection_info
             .as_ref()
             .map_or(DEFAULT_Q_RX_LEV_MIN, |info| info.q_rx_lev_min);
-        let changed =
-            self.broadcast_log
-                .sib1(cell_id, plmn, info.tracking_area_code, info.cell_identity);
+        let changed = self.broadcast_log.sib1(cell_id, plmn, tac, nci);
         log_broadcast!(
             self,
             changed,
             info,
-            "SIB1 from cell {cell_id}: plmn={}-{}, tac={:?}, nci={:#x}",
+            "SIB1 from cell {cell_id}: plmn={}-{}, tac={tac:?}, nci={nci:#x}{}",
             plmn.mcc,
             plmn.mnc,
-            info.tracking_area_code,
-            info.cell_identity
+            nid.map_or(String::new(), |nid| format!(", nid={nid:011X}"))
         );
         // `ue-TimersAndConstants` (TS 38.331 §7.1.1): the CELL decides these and SIB1
         // carries them. Before #168 the UE read none of them -- the gNB broadcasts all
@@ -3271,10 +3300,11 @@ impl RrcTask {
             }
         }
 
-        // This UE uses the first PLMN of SIB1 as that of the cell, so its
-        // `plmn-IdentityIndex` is 1.
-        self.access_control
-            .set_cell_barring(cell_id, sib1.uac_barring.clone(), Some(1));
+        self.access_control.set_cell_barring(
+            cell_id,
+            sib1.uac_barring.clone(),
+            Some(network_index),
+        );
         self.cells_with_broadcast_si.insert(cell_id);
         self.cells_with_broadcast_sib1.insert(cell_id);
         if sib1.edrx_allowed_idle {
@@ -3287,22 +3317,15 @@ impl RrcTask {
             cell_id,
             Sib1Info {
                 has_sib1: true,
-                is_reserved: false,
-                nci: info.cell_identity as i64,
-                tac: info.tracking_area_code.unwrap_or(0),
+                is_reserved,
+                nci: nci as i64,
+                tac: tac.unwrap_or(0),
                 plmn,
                 q_rx_lev_min,
                 q_rx_lev_min_offset: None,
                 q_qual_min: None,
-                // SIB1 `npn-IdentityInfoList-r16` (Rel-16 SNPN) sits in an ASN.1
-                // `[[ ]]` extension group of `CellAccessRelatedInfo`. Since #105 the
-                // schema is Rel-19 and the group is in the module, but
-                // `asn1-compiler` does not emit struct fields for extension groups,
-                // so the generated `CellAccessRelatedInfo` still carries only its
-                // two root components and there is nothing to read. A broadcast cell
-                // is therefore public here. Reaching it needs a compiler change, not
-                // a schema change.
-                nid: None,
+                nid,
+                network_index: Some(network_index),
             },
         );
     }
@@ -4330,6 +4353,10 @@ impl RrcTask {
             _ => None,
         };
 
+        let camp = self
+            .serving_cell_id
+            .and_then(|id| self.cell_selector.get_cell(id));
+        let selected_plmn_identity = camp.and_then(|cell| cell.sib1.network_index).unwrap_or(1);
         let params = RrcSetupCompleteParams {
             guami_type: registered_amf.as_ref().map(|_| GuamiType::Native),
             registered_amf,
@@ -4339,7 +4366,7 @@ impl RrcTask {
             // would have its Complete discarded for every tid but one. 0 only
             // when the peer's RRCSetup was undecodable and no tid was learned.
             rrc_transaction_id: self.rrc_setup_transaction_id.unwrap_or(0),
-            selected_plmn_identity: 1,
+            selected_plmn_identity,
             s_nssai_list,
             dedicated_nas_message: nas_data.clone(),
             ng_5g_s_tmsi_value,
@@ -13856,6 +13883,30 @@ mod tests {
         });
     }
 
+    /// #1079: `selectedPLMN-Identity` is the index of the cell's network in SIB1.
+    #[test]
+    fn the_setup_complete_names_the_network_of_sib1_1079() {
+        for (network_index, expected) in [(None, 1), (Some(1), 1), (Some(3), 3)] {
+            let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                camp_and_request(&mut task, &mut rls_rx).await;
+                let sib1 = task.cell_selector.get_cell(1).expect("cell 1").sib1.clone();
+                let sib1 = Sib1Info {
+                    network_index,
+                    ..sib1
+                };
+                task.cell_selector.update_sib1(1, sib1);
+                let setup = OctetString::from_slice(&LEGACY_PLACEHOLDER_RRC_SETUP);
+                task.handle_downlink_rrc(1, RrcChannel::DlCcch, setup).await;
+                let (_, complete) = next_uplink_rrc(&mut rls_rx);
+                let complete = decode_rrc_setup_complete(complete.data()).expect("complete");
+                assert_eq!(complete.selected_plmn_identity, expected);
+            });
+        }
+    }
+
     /// C2 tolerance gate: the pre-Wave-6 placeholder RRCSetup (no SRB1) must
     /// produce IDENTICAL external behavior — Connected + RRCSetupComplete —
     /// with a warning and no SRB1 recorded.
@@ -14816,6 +14867,7 @@ mod tests {
             ue_timers_and_constants: None,
             intra_freq_reselection_redcap: false,
             edrx_idle_hyper_sfn: None,
+            snpn_nid: None,
             uac_barring: None,
         })
         .expect("SIB1");
@@ -15079,6 +15131,7 @@ mod tests {
             ue_timers_and_constants: None,
             intra_freq_reselection_redcap: false,
             edrx_idle_hyper_sfn: None,
+            snpn_nid: None,
             uac_barring: None,
         })
         .expect("SIB1");
@@ -18185,6 +18238,7 @@ mod tests {
             ue_timers_and_constants: Some(timers),
             intra_freq_reselection_redcap: false,
             edrx_idle_hyper_sfn: None,
+            snpn_nid: None,
             uac_barring,
         })
         .expect("the gNB's own SIB1 encoder")

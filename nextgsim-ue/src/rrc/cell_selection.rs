@@ -120,10 +120,12 @@ pub struct Sib1Info {
     pub q_rx_lev_min: i8, // Minimum required RX level
     pub q_rx_lev_min_offset: Option<u8>,
     pub q_qual_min: Option<i8>, // Minimum quality level
-    /// Broadcast SNPN NID (Rel-17, TS 23.501 §5.30). When the cell is an SNPN
-    /// cell, SIB1 advertises the Network Identifier (`npn-IdentityInfoList`).
-    /// `None` for a public (PLMN) cell.
-    pub nid: Option<String>,
+    /// The NID of the cell's SNPN from `npn-IdentityInfoList` (TS 23.501 §5.30),
+    /// for a UE in SNPN access mode. `None` for a PLMN.
+    pub nid: Option<u64>,
+    /// The index of the network of `plmn` and `nid` in SIB1, which
+    /// `selectedPLMN-Identity` names it by; `None` without a received SIB1.
+    pub network_index: Option<u8>,
 }
 
 /// Description of a detected cell
@@ -303,7 +305,7 @@ pub struct CellSelector {
     /// Required SNPN NID (Rel-17, TS 23.501 §5.30). When set (SNPN mode), only
     /// a cell whose broadcast NID matches is treated as suitable; cells with a
     /// different or absent NID are rejected.
-    required_nid: Option<String>,
+    required_nid: Option<u64>,
     /// Forbidden TAIs for roaming
     forbidden_tai_roaming: Vec<Tai>,
     /// Forbidden TAIs for regional provision of service
@@ -404,13 +406,13 @@ impl CellSelector {
     /// Set the required SNPN NID for NID-qualified cell selection (Rel-17,
     /// TS 23.501 §5.30). When `Some`, only cells broadcasting the matching NID
     /// are selectable; clears SNPN gating when `None`.
-    pub fn set_required_nid(&mut self, nid: Option<String>) {
+    pub fn set_required_nid(&mut self, nid: Option<u64>) {
         self.required_nid = nid;
     }
 
     /// Get the required SNPN NID, if SNPN-qualified selection is active.
-    pub fn required_nid(&self) -> Option<&str> {
-        self.required_nid.as_deref()
+    pub fn required_nid(&self) -> Option<u64> {
+        self.required_nid
     }
 
     /// Add a TAI to the forbidden roaming list
@@ -580,11 +582,13 @@ impl CellSelector {
         &self.cells
     }
 
-    /// Get available PLMNs from detected cells
+    /// Get available PLMNs from detected cells. The PLMN identity of a reserved cell, as an
+    /// NPN-only cell is for a UE that is not in SNPN access mode, is not one.
     pub fn available_plmns(&self) -> Vec<Plmn> {
         let mut plmns = Vec::new();
         for cell in self.cells.values() {
-            if cell.sib1.has_sib1 && !plmns.contains(&cell.sib1.plmn) {
+            let serves_plmn = cell.sib1.has_sib1 && !cell.sib1.is_reserved;
+            if serves_plmn && !plmns.contains(&cell.sib1.plmn) {
                 plmns.push(cell.sib1.plmn);
             }
         }
@@ -643,9 +647,9 @@ impl CellSelector {
             if !cell_found && should_log_errors {
                 if !self.cells.is_empty() {
                     tracing::warn!(
-                        "Acceptable cell selection failed in {} cells: si_missing={}, reserved={}, barred={}, forbidden_tai={}, low_signal={}",
+                        "Acceptable cell selection failed in {} cells: si_missing={}, reserved={}, barred={}, low_signal={}",
                         self.cells.len(), report.si_missing_cells, report.reserved_cells,
-                        report.barred_cells, report.forbidden_tai_cells, report.low_signal_cells
+                        report.barred_cells, report.low_signal_cells
                     );
                 } else {
                     tracing::warn!("Cell selection failed, no cells in coverage");
@@ -970,11 +974,11 @@ impl CellSelector {
 
         // SNPN NID-qualified selection (Rel-17, TS 23.501 §5.30): in SNPN
         // mode only a cell broadcasting the configured NID is suitable.
-        if let Some(ref required_nid) = self.required_nid {
-            if cell.sib1.nid.as_deref() != Some(required_nid.as_str()) {
+        if let Some(required_nid) = self.required_nid {
+            if cell.sib1.nid != Some(required_nid) {
                 report.out_of_plmn_cells += 1;
                 tracing::debug!(
-                    "Cell {} rejected: SNPN NID mismatch (required={}, broadcast={:?})",
+                    "Cell {} rejected: SNPN NID mismatch (required={:011X}, broadcast={:X?})",
                     cell_id,
                     required_nid,
                     cell.sib1.nid
@@ -1061,12 +1065,8 @@ impl CellSelector {
                 continue;
             }
 
-            // Check forbidden TAIs
-            let tai = cell.tai();
-            if self.forbidden_tai_roaming.contains(&tai) || self.forbidden_tai_rps.contains(&tai) {
-                report.forbidden_tai_cells += 1;
-                continue;
-            }
+            // The forbidden tracking areas are a condition of a suitable cell only
+            // (TS 38.304 §4.5).
 
             // TS 38.304 §4.5 (38304-j30 l.1140): an acceptable cell too fulfils
             // "The cell selection criteria ... see clause 5.2.3.2", the S
@@ -1597,6 +1597,7 @@ mod tests {
                 q_rx_lev_min_offset: None,
                 q_qual_min: None,
                 nid: None,
+                network_index: Some(1),
             },
         }
     }
@@ -1628,10 +1629,10 @@ mod tests {
         let mut selector = CellSelector::new();
         let plmn = Plmn::new(999, 70, false);
         selector.set_selected_plmn(Some(plmn));
-        selector.set_required_nid(Some("7AB01234567".to_string()));
+        selector.set_required_nid(Some(0x7AB_0123_4567));
 
         let mut cell = make_cell_with_sib1(-80, plmn, 1, false, false);
-        cell.sib1.nid = Some("7AB01234567".to_string());
+        cell.sib1.nid = Some(0x7AB_0123_4567);
         selector.cells.insert(1, cell);
         selector.started_time = Instant::now() - Duration::from_secs(10);
 
@@ -1649,10 +1650,10 @@ mod tests {
         let mut selector = CellSelector::new();
         let plmn = Plmn::new(999, 70, false);
         selector.set_selected_plmn(Some(plmn));
-        selector.set_required_nid(Some("7AB01234567".to_string()));
+        selector.set_required_nid(Some(0x7AB_0123_4567));
 
         let mut cell = make_cell_with_sib1(-80, plmn, 1, false, false);
-        cell.sib1.nid = Some("FFFFFFFFFFF".to_string());
+        cell.sib1.nid = Some(0xFFF_FFFF_FFFF);
         selector.cells.insert(1, cell);
         selector.started_time = Instant::now() - Duration::from_secs(10);
 
@@ -2286,7 +2287,28 @@ mod tests {
         selector.add_forbidden_tai_roaming(Tai::new(plmn, 1));
         selector.started_time = Instant::now() - Duration::from_secs(10);
 
-        let result = selector.perform_cell_selection();
-        assert!(result.is_none() || result.unwrap().cell_id == 0);
+        // #1081, TS 38.304 §4.5: the cell is an acceptable one, for limited service.
+        let result = selector.perform_cell_selection().expect("a cell");
+        assert_eq!(
+            (result.cell_id, result.category),
+            (1, CellCategory::AcceptableCell)
+        );
+
+        // A barred cell is not acceptable either way.
+        selector.cells.get_mut(&1).unwrap().mib.is_barred = true;
+        selector.current_cell = None;
+        assert!(selector.perform_cell_selection().is_none());
+    }
+
+    /// #1079: the PLMN identity of an NPN-only cell is not a PLMN to select.
+    #[test]
+    fn a_reserved_cell_has_no_available_plmn_1079() {
+        let mut selector = CellSelector::new();
+        let plmn = Plmn::new(999, 70, false);
+        let cell = |reserved| make_cell_with_sib1(-80, plmn, 1, false, reserved);
+        selector.cells.insert(1, cell(true));
+        assert!(selector.available_plmns().is_empty());
+        selector.cells.insert(2, cell(false));
+        assert_eq!(selector.available_plmns(), [plmn]);
     }
 }
