@@ -15,7 +15,9 @@ that #464 and other consumers have real data.
 
 - **Success signal:** `GET /nnwdaf-analyticsinfo/v1/analytics?event-id=UE_MOBILITY&tgt-ue=...`
   returns 200 with non-empty `ueMobs[].locInfos` for the simulated SUPI, and
-  nwdafd logs `ue-mobility ingest supi=<supi> cell=<ncgi>`.
+  nwdafd logs `ue-mobility ingest ue=<name> cell=<ncgi>`, and at debug
+  `ue-mobility: <name> is <supi>`. The output below is from an earlier
+  version, which logged `supi=<supi>`.
 - **Not the point:** this is not a viewer-facing demo and not a claim about
   prediction quality. It is a milestone that unblocks consumers.
 
