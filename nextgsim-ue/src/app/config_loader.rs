@@ -85,6 +85,10 @@ pub enum ConfigValidationError {
     /// An access identity that a USIM does not configure
     #[error("Invalid access identity {0}: must be 1, 2 or 11 to 15")]
     InvalidAccessIdentity(u8),
+
+    /// The NID of `snpn_config` is not one
+    #[error("Invalid snpn_config.nid: {0:?} is not 11 hexadecimal digits (TS 23.003 §12.7.1)")]
+    InvalidNid(String),
 }
 
 /// Loads a UE configuration from a YAML file.
@@ -215,6 +219,12 @@ pub fn validate_ue_config(config: &UeConfig) -> Result<(), ConfigValidationError
     config.hplmn.check().map_err(Refused::InvalidHplmn)?;
     if let Some(plmn) = config.mint_config.as_ref().and_then(|m| m.disaster_plmn) {
         plmn.check().map_err(Refused::InvalidDisasterPlmn)?;
+    }
+
+    if let Some(snpn) = &config.snpn_config {
+        if snpn.nid_value().is_none() {
+            return Err(Refused::InvalidNid(snpn.nid.clone()));
+        }
     }
 
     // An entry that the RLS task cannot use would leave the UE without a cell.
@@ -396,6 +406,22 @@ mod tests {
     fn test_validate_valid_config() {
         let config = valid_config();
         assert!(validate_ue_config(&config).is_ok());
+    }
+
+    /// #1079: without a NID the UE would take the cell of any network for its own.
+    #[test]
+    fn the_nid_of_the_snpn_is_checked_1079() {
+        let mut config = valid_config();
+        for (nid, is_valid) in [("7ab01234567", true), ("7AB0123456", false), ("", false)] {
+            config.snpn_config = Some(nextgsim_common::config::SnpnConfig {
+                nid: nid.to_string(),
+            });
+            let expected = match is_valid {
+                true => Ok(()),
+                false => Err(ConfigValidationError::InvalidNid(nid.to_string())),
+            };
+            assert_eq!(validate_ue_config(&config), expected, "{nid}");
+        }
     }
 
     /// #936: TS 24.501 table 4.5.2.1. 0 is not configured, 3 is for disaster

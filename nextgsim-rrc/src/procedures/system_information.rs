@@ -358,6 +358,9 @@ pub struct Sib1Params {
     pub cell_selection_info: Option<CellSelectionInfo>,
     /// PLMN identity info list
     pub plmn_identity_info_list: Vec<PlmnIdentityInfo>,
+    /// The NID (44 bits) of an SNPN cell. The cell is then an NPN-only cell: it serves the
+    /// SNPN of this NID and the first PLMN of the list, and no PLMN.
+    pub snpn_nid: Option<u64>,
     /// IMS emergency support
     pub ims_emergency_support: bool,
     /// eCall over IMS support
@@ -386,6 +389,22 @@ pub struct Sib1Params {
     pub edrx_idle_hyper_sfn: Option<u16>,
 }
 
+/// An SNPN of `npn-IdentityInfoList` in SIB1, with the values of its entry
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnpnIdentityInfo {
+    /// PLMN identity
+    pub plmn_identity: PlmnIdentity,
+    /// NID (44 bits)
+    pub nid: u64,
+    /// Tracking area code (24 bits)
+    pub tracking_area_code: u32,
+    /// Cell identity (36 bits)
+    pub cell_identity: u64,
+    /// The NPN index of TS 38.331 §6.3.2, which `selectedPLMN-Identity` and
+    /// `plmn-IdentityIndex` name the SNPN by
+    pub npn_index: u8,
+}
+
 /// Parsed SIB1 data
 #[derive(Debug, Clone)]
 pub struct Sib1Data {
@@ -393,6 +412,12 @@ pub struct Sib1Data {
     pub cell_selection_info: Option<CellSelectionInfo>,
     /// PLMN identity info list
     pub plmn_identity_info_list: Vec<PlmnIdentityInfo>,
+    /// The SNPNs of `npn-IdentityInfoList`
+    pub snpns: Vec<SnpnIdentityInfo>,
+    /// `cellReservedForOtherUse`: reserved for all PLMNs, not for the NPNs of the cell
+    pub is_reserved_for_other_use: bool,
+    /// `cellReservedForFutureUse-r16`: reserved for all networks
+    pub is_reserved_for_future_use: bool,
     /// IMS emergency support
     pub ims_emergency_support: bool,
     /// eCall over IMS support
@@ -442,16 +467,23 @@ pub fn build_sib1(params: &Sib1Params) -> Result<BCCH_DL_SCH_Message, SystemInfo
         .map(build_plmn_identity_info)
         .collect();
 
-    // Rel-16 renamed the first component from `plmn-IdentityList` to
-    // `plmn-IdentityInfoList` and appended two extension groups after the `...`;
-    // the root layout, and so the UPER encoding of a root-only value, is
-    // unchanged. `asn1-compiler` does not emit fields for `[[ ]]` extension
-    // groups, so the generated struct carries only the two root components --
-    // the same shape it had under Rel-15.
+    // An NPN-only cell is one with `cellReservedForOtherUse` and `npn-IdentityInfoList`
+    // (TS 38.331 §3.1).
+    let npn_list = params
+        .snpn_nid
+        .map(|nid| build_snpn_identity_info_list(&params.plmn_identity_info_list[0], nid))
+        .transpose()?;
     let cell_access_related_info = CellAccessRelatedInfo {
-        extensions: Default::default(),
         plmn_identity_info_list: PLMN_IdentityInfoList(plmn_identity_list),
-        cell_reserved_for_other_use: None,
+        cell_reserved_for_other_use: npn_list.is_some().then_some(
+            CellAccessRelatedInfoCellReservedForOtherUse(
+                CellAccessRelatedInfoCellReservedForOtherUse::TRUE,
+            ),
+        ),
+        extensions: CellAccessRelatedInfo_ExtAdditions {
+            npn_identity_info_list_r16: npn_list,
+            ..Default::default()
+        },
     };
 
     let sib1 = SIB1 {
@@ -549,45 +581,99 @@ fn build_sib1_v1700_chain(params: &Sib1Params) -> Option<SIB1_v1610_IEs> {
     })
 }
 
+/// The low `len` bits of `value`, most significant first
+fn bits_of(value: u64, len: u32) -> BitVec<u8, Msb0> {
+    (0..len).rev().map(|i| (value >> i) & 1 == 1).collect()
+}
+
+fn build_plmn_identity(plmn: &PlmnIdentity) -> PLMN_Identity {
+    let digits = |digits: &[u8]| digits.iter().map(|&d| MCC_MNC_Digit(d)).collect();
+    PLMN_Identity {
+        mcc: plmn.mcc.map(|mcc| MCC(digits(&mcc))),
+        mnc: MNC(digits(&plmn.mnc)),
+    }
+}
+
+/// `npn-IdentityInfoList` with one SNPN: `nid` and the first PLMN of `info`
+fn build_snpn_identity_info_list(
+    info: &PlmnIdentityInfo,
+    nid: u64,
+) -> Result<NPN_IdentityInfoList_r16, SystemInformationError> {
+    let invalid = |why: &str| SystemInformationError::InvalidFieldValue(why.to_string());
+    if nid >> 44 != 0 {
+        return Err(invalid("a NID has 44 bits"));
+    }
+    let (Some(plmn), Some(tac)) = (info.plmn_identity_list.first(), info.tracking_area_code) else {
+        return Err(invalid(
+            "an SNPN needs a PLMN identity and a tracking area code",
+        ));
+    };
+    let snpn = NPN_Identity_r16::Snpn_r16(NPN_Identity_r16_snpn_r16 {
+        plmn_identity_r16: build_plmn_identity(plmn),
+        nid_list_r16: NPN_Identity_r16_snpn_r16Nid_List_r16(vec![NID_r16(bits_of(nid, 44))]),
+    });
+    Ok(NPN_IdentityInfoList_r16(vec![NPN_IdentityInfo_r16 {
+        npn_identity_list_r16: NPN_IdentityInfo_r16Npn_IdentityList_r16(vec![snpn]),
+        tracking_area_code_r16: TrackingAreaCode(bits_of(tac.into(), 24)),
+        ranac_r16: None,
+        cell_identity_r16: CellIdentity(bits_of(info.cell_identity, 36)),
+        cell_reserved_for_operator_use_r16: NPN_IdentityInfo_r16CellReservedForOperatorUse_r16(
+            NPN_IdentityInfo_r16CellReservedForOperatorUse_r16::NOT_RESERVED,
+        ),
+        iab_support_r16: None,
+        extensions: Default::default(),
+    }]))
+}
+
+/// The SNPNs of `npn-IdentityInfoList`, each with its NPN index: the PLMNs of an NPN-only
+/// cell do not count, an SNPN entry uses one index for each NID and a PNI-NPN entry one
+/// (TS 38.331 §6.3.2, field description of `npn-IdentityInfoList`).
+fn parse_snpns(info: &CellAccessRelatedInfo) -> Vec<SnpnIdentityInfo> {
+    let Some(list) = info.extensions.npn_identity_info_list_r16.as_ref() else {
+        return Vec::new();
+    };
+    let mut index = match info.cell_reserved_for_other_use {
+        Some(_) => 0,
+        None => {
+            let plmns = info.plmn_identity_info_list.0.iter();
+            plmns.map(|entry| entry.plmn_identity_list.0.len()).sum()
+        }
+    };
+    let mut snpns = Vec::new();
+    for entry in &list.0 {
+        for npn in &entry.npn_identity_list_r16.0 {
+            let NPN_Identity_r16::Snpn_r16(snpn) = npn else {
+                index += 1;
+                continue;
+            };
+            for nid in &snpn.nid_list_r16.0 {
+                index += 1;
+                snpns.push(SnpnIdentityInfo {
+                    plmn_identity: parse_plmn_identity(&snpn.plmn_identity_r16),
+                    nid: bitvec_to_u64(&nid.0),
+                    tracking_area_code: bitvec_to_u32(&entry.tracking_area_code_r16.0),
+                    cell_identity: bitvec_to_u64(&entry.cell_identity_r16.0),
+                    npn_index: u8::try_from(index).unwrap_or(u8::MAX),
+                });
+            }
+        }
+    }
+    snpns
+}
+
 /// Helper function to build PLMN Identity Info
 fn build_plmn_identity_info(info: &PlmnIdentityInfo) -> PLMN_IdentityInfo {
-    let plmn_list: Vec<PLMN_Identity> = info
-        .plmn_identity_list
-        .iter()
-        .map(|plmn| {
-            let mcc = plmn.mcc.map(|digits| {
-                MCC(vec![
-                    MCC_MNC_Digit(digits[0]),
-                    MCC_MNC_Digit(digits[1]),
-                    MCC_MNC_Digit(digits[2]),
-                ])
-            });
-            let mnc: Vec<MCC_MNC_Digit> = plmn.mnc.iter().map(|&d| MCC_MNC_Digit(d)).collect();
-            PLMN_Identity { mcc, mnc: MNC(mnc) }
-        })
-        .collect();
-
-    // Build tracking area code (24 bits)
-    let tac = info.tracking_area_code.map(|tac_val| {
-        let mut tac_bv: BitVec<u8, Msb0> = BitVec::new();
-        for i in (0..24).rev() {
-            tac_bv.push((tac_val >> i) & 1 == 1);
-        }
-        TrackingAreaCode(tac_bv)
-    });
-
-    // Build cell identity (36 bits)
-    let mut cell_id_bv: BitVec<u8, Msb0> = BitVec::new();
-    for i in (0..36).rev() {
-        cell_id_bv.push((info.cell_identity >> i) & 1 == 1);
-    }
-
+    let plmns = info.plmn_identity_list.iter();
     PLMN_IdentityInfo {
         extensions: Default::default(),
-        plmn_identity_list: PLMN_IdentityInfoPlmn_IdentityList(plmn_list),
-        tracking_area_code: tac,
+        plmn_identity_list: PLMN_IdentityInfoPlmn_IdentityList(
+            plmns.map(build_plmn_identity).collect(),
+        ),
+        tracking_area_code: info
+            .tracking_area_code
+            .map(|tac| TrackingAreaCode(bits_of(tac.into(), 24))),
         ranac: None,
-        cell_identity: CellIdentity(cell_id_bv),
+        cell_identity: CellIdentity(bits_of(info.cell_identity, 36)),
         cell_reserved_for_operator_use: PLMN_IdentityInfoCellReservedForOperatorUse(
             PLMN_IdentityInfoCellReservedForOperatorUse::NOT_RESERVED,
         ),
@@ -662,9 +748,13 @@ pub fn parse_sib1(msg: &BCCH_DL_SCH_Message) -> Result<Sib1Data, SystemInformati
         .map(|f| f.0 == SIB1_v1700_IEsIntraFreqReselectionRedCap_r17::ALLOWED)
         .unwrap_or(false);
 
+    let access = &sib1.cell_access_related_info;
     Ok(Sib1Data {
         cell_selection_info,
         plmn_identity_info_list,
+        snpns: parse_snpns(access),
+        is_reserved_for_other_use: access.cell_reserved_for_other_use.is_some(),
+        is_reserved_for_future_use: access.extensions.cell_reserved_for_future_use_r16.is_some(),
         ims_emergency_support,
         ecall_over_ims_support,
         ue_timers_and_constants,
@@ -879,17 +969,7 @@ fn parse_plmn_identity_info(info: &PLMN_IdentityInfo) -> PlmnIdentityInfo {
         .plmn_identity_list
         .0
         .iter()
-        .map(|plmn| {
-            let mcc = plmn.mcc.as_ref().map(|mcc_val| {
-                let mut digits = [0u8; 3];
-                for (i, digit) in mcc_val.0.iter().enumerate().take(3) {
-                    digits[i] = digit.0;
-                }
-                digits
-            });
-            let mnc: Vec<u8> = plmn.mnc.0.iter().map(|d| d.0).collect();
-            PlmnIdentity { mcc, mnc }
-        })
+        .map(parse_plmn_identity)
         .collect();
 
     // Parse tracking area code (24 bits)
@@ -906,6 +986,18 @@ fn parse_plmn_identity_info(info: &PLMN_IdentityInfo) -> PlmnIdentityInfo {
         tracking_area_code,
         cell_identity,
     }
+}
+
+fn parse_plmn_identity(plmn: &PLMN_Identity) -> PlmnIdentity {
+    let mcc = plmn.mcc.as_ref().map(|mcc_val| {
+        let mut digits = [0u8; 3];
+        for (i, digit) in mcc_val.0.iter().enumerate().take(3) {
+            digits[i] = digit.0;
+        }
+        digits
+    });
+    let mnc: Vec<u8> = plmn.mnc.0.iter().map(|d| d.0).collect();
+    PlmnIdentity { mcc, mnc }
 }
 
 /// Helper function to convert `BitVec` to u32
@@ -1982,6 +2074,7 @@ mod tests {
                 tracking_area_code: Some(0x000001),
                 cell_identity: 0x123456789,
             }],
+            snpn_nid: None,
             ims_emergency_support: false,
             ecall_over_ims_support: false,
             intra_freq_reselection_redcap: false,
@@ -2038,6 +2131,113 @@ mod tests {
                 .map(|f| f.0),
             Some(SIB1_v1700_IEsIntraFreqReselectionRedCap_r17::ALLOWED),
         );
+    }
+
+    /// #1079: `npn-IdentityInfoList-r16` makes the cell an NPN-only one.
+    #[test]
+    fn an_snpn_in_sib1_1079() {
+        for nid in [0, 0x7AB_0123_4567, (1 << 44) - 1] {
+            let params = Sib1Params {
+                snpn_nid: Some(nid),
+                ..create_test_sib1_params()
+            };
+            let data = decode_sib1(&encode_sib1(&params).unwrap()).unwrap();
+            let plmn = &params.plmn_identity_info_list[0];
+            let expected = SnpnIdentityInfo {
+                plmn_identity: plmn.plmn_identity_list[0].clone(),
+                nid,
+                tracking_area_code: 1,
+                cell_identity: plmn.cell_identity,
+                npn_index: 1,
+            };
+            assert_eq!(data.snpns, [expected]);
+            assert_eq!(data.plmn_identity_info_list, params.plmn_identity_info_list);
+            assert!(data.is_reserved_for_other_use && !data.is_reserved_for_future_use);
+        }
+        let data = decode_sib1(&encode_sib1(&create_test_sib1_params()).unwrap()).unwrap();
+        assert!(data.snpns.is_empty());
+        assert!(!data.is_reserved_for_other_use && !data.is_reserved_for_future_use);
+        let too_long = Sib1Params {
+            snpn_nid: Some(1 << 44),
+            ..create_test_sib1_params()
+        };
+        assert!(encode_sib1(&too_long).is_err());
+    }
+
+    /// #1079: the bits of the extension group, derived by hand from X.691.
+    ///
+    /// The addition is an open type with the group: a presence bit for each of its two
+    /// fields (01), then the list. One entry (4 bits, 0000), its extension bit and the
+    /// presence of `ranac` and `iab-Support` (000), one NPN identity (0000), the choice of
+    /// an SNPN (1), its PLMN identity with MCC 001 and MNC 01 (1, 3 digits, 0, 2 digits),
+    /// one NID (0000), the NID, TAC, cell identity and `notReserved` (1).
+    #[test]
+    fn the_bits_of_an_snpn_in_sib1_1079() {
+        let nid = 0x7AB_0123_4567_u64;
+        let params = Sib1Params {
+            snpn_nid: Some(nid),
+            ..create_test_sib1_params()
+        };
+        let digits = "0000 0000 0001";
+        let expected = format!(
+            "01 0000 000 0000 1 1 {digits} 0 0000 0001 0000 {nid:044b} {:024b} {:036b} 1",
+            1, 0x1_2345_6789_u64
+        )
+        .replace(' ', "");
+        let bytes = encode_sib1(&params).unwrap();
+        let bits: String = bytes.iter().map(|byte| format!("{byte:08b}")).collect();
+        assert!(bits.contains(&expected), "{expected} in {bits}");
+    }
+
+    /// #1079: the NPN index counts the PLMNs of a cell that serves PLMNs too, each NID,
+    /// and a PNI-NPN once.
+    #[test]
+    fn the_npn_index_1079() {
+        let msg = build_sib1(&Sib1Params {
+            snpn_nid: Some(5),
+            ..create_test_sib1_params()
+        })
+        .unwrap();
+        let BCCH_DL_SCH_MessageType::C1(BCCH_DL_SCH_MessageType_c1::SystemInformationBlockType1(
+            sib1,
+        )) = msg.message
+        else {
+            panic!("expected a SIB1");
+        };
+        let mut info = sib1.cell_access_related_info;
+        let list = info.extensions.npn_identity_info_list_r16.as_mut().unwrap();
+        let mut second = list.0[0].clone();
+        let NPN_Identity_r16::Snpn_r16(snpn) = &mut second.npn_identity_list_r16.0[0] else {
+            panic!("expected an SNPN");
+        };
+        snpn.nid_list_r16.0.push(NID_r16(bits_of(6, 44)));
+        let mut pni_npn = list.0[0].clone();
+        let cag = CAG_IdentityInfo_r16 {
+            cag_identity_r16: CAG_IdentityInfo_r16Cag_Identity_r16(bits_of(9, 32)),
+            manual_ca_gselection_allowed_r16: None,
+        };
+        pni_npn.npn_identity_list_r16.0[0] =
+            NPN_Identity_r16::Pni_npn_r16(NPN_Identity_r16_pni_npn_r16 {
+                plmn_identity_r16: build_plmn_identity(&PlmnIdentity {
+                    mcc: None,
+                    mnc: vec![0, 1],
+                }),
+                cag_identity_list_r16: NPN_Identity_r16_pni_npn_r16Cag_IdentityList_r16(vec![
+                    cag.clone(),
+                    cag,
+                ]),
+            });
+        list.0.extend([pni_npn, second]);
+        let indexes = |info: &CellAccessRelatedInfo| -> Vec<(u64, u8)> {
+            let snpns = parse_snpns(info);
+            snpns
+                .iter()
+                .map(|snpn| (snpn.nid, snpn.npn_index))
+                .collect()
+        };
+        assert_eq!(indexes(&info), [(5, 1), (5, 3), (6, 4)], "NPN-only cell");
+        info.cell_reserved_for_other_use = None;
+        assert_eq!(indexes(&info), [(5, 2), (5, 4), (6, 5)], "after one PLMN");
     }
 
     /// `eDRX-AllowedIdle-r17` and `hyperSFN-r17`, without and with the other field of the

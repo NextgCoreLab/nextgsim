@@ -34,6 +34,7 @@ fn provide_system_info(sel: &mut CellSelector, cell_id: i32, mcc: u16, mnc: u16)
             q_rx_lev_min_offset: None,
             q_qual_min: None,
             nid: None,
+            network_index: Some(1),
         },
     );
 }

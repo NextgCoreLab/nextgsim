@@ -225,6 +225,12 @@ path = "src/rrc_inactive_resume.rs"
 name = "as_security_default"
 path = "src/as_security_default.rs"
 
+# The cells a UE takes as suitable or acceptable, and the registration it starts there:
+# SNPN cells (#1079) and cells in a forbidden tracking area (#1081).
+[[test]]
+name = "cell_categories"
+path = "src/cell_categories.rs"
+
 # Public warnings from the AMF through the gNB to the UE's user (#900).
 [[test]]
 name = "public_warning_e2e"
