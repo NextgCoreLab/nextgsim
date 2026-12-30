@@ -1622,23 +1622,7 @@ async fn process_mm_outputs(
                     .await;
             }
             MmOutput::ForbiddenTaisChanged { roaming, service } => {
-                // TS 38.304 §4.5 (nextgsim #322): cell selection must not treat a
-                // cell in a forbidden TA as suitable, or the UE stays in the TA it
-                // was told to leave.
-                use nextgsim_ue::rrc::cell_selection::{plmn_from_bcd, Tai};
-                let to_tai = |t: &[u8; 6]| {
-                    Tai::new(
-                        plmn_from_bcd(&[t[0], t[1], t[2]]),
-                        u32::from_be_bytes([0, t[3], t[4], t[5]]),
-                    )
-                };
-                let _ = task_base
-                    .rrc_tx
-                    .send(RrcMessage::SetForbiddenTais {
-                        roaming: roaming.iter().map(to_tai).collect(),
-                        regional_service: service.iter().map(to_tai).collect(),
-                    })
-                    .await;
+                send_forbidden_tais(&roaming, &service, task_base).await;
             }
         }
     }
@@ -1703,6 +1687,27 @@ async fn send_registration(
     }
 }
 
+/// Hands RRC the lists of forbidden tracking areas.
+async fn send_forbidden_tais(roaming: &[[u8; 6]], service: &[[u8; 6]], task_base: &UeTaskBase) {
+    // TS 38.304 §4.5 (nextgsim #322): cell selection must not treat a
+    // cell in a forbidden TA as suitable, or the UE stays in the TA it
+    // was told to leave.
+    use nextgsim_ue::rrc::cell_selection::{plmn_from_bcd, Tai};
+    let to_tai = |t: &[u8; 6]| {
+        Tai::new(
+            plmn_from_bcd(&[t[0], t[1], t[2]]),
+            u32::from_be_bytes([0, t[3], t[4], t[5]]),
+        )
+    };
+    let _ = task_base
+        .rrc_tx
+        .send(RrcMessage::SetForbiddenTais {
+            roaming: roaming.iter().map(to_tai).collect(),
+            regional_service: service.iter().map(to_tai).collect(),
+        })
+        .await;
+}
+
 /// Hands the AS the 5G-S-TMSI to match PCCH paging records against (TS 38.331
 /// §5.3.2.3), and the identity that routes an initial NAS message to the AMF of the
 /// UE (TS 24.501 §5.3.1.1), and the access identities for the access barring check
@@ -1732,6 +1737,11 @@ async fn sync_as_identities(
             .rrc_tx
             .send(RrcMessage::AccessIdentities { identities })
             .await;
+    }
+    if let Some(nextgsim_ue::nas::mm::MmOutput::ForbiddenTaisChanged { roaming, service }) =
+        orch.take_forbidden_tais_update()
+    {
+        send_forbidden_tais(&roaming, &service, task_base).await;
     }
     if let Some(identity) = orch.take_registered_identity_update() {
         let _ = task_base

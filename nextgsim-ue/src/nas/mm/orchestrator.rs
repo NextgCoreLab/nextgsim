@@ -1062,6 +1062,7 @@ pub struct MmOrchestrator {
     forbidden_plmns: Vec<[u8; 3]>,
     forbidden_tais_roaming: Vec<[u8; 6]>,
     forbidden_tais_service: Vec<[u8; 6]>,
+    areas_without_slice: slicing_change::AreasWithoutSlice,
     /// What the rejects of the SNPN left
     snpn: snpn::SnpnAccess,
 
@@ -1283,6 +1284,7 @@ impl MmOrchestrator {
             forbidden_plmns: Vec::new(),
             forbidden_tais_roaming: Vec::new(),
             forbidden_tais_service: Vec::new(),
+            areas_without_slice: Default::default(),
             snpn: snpn::SnpnAccess::default(),
             usim_invalid: false,
             usim_invalid_events: 0,
@@ -2100,6 +2102,11 @@ impl MmOrchestrator {
             persist = true;
         }
 
+        // Before the slices of the same message, which count.
+        if result.slicing_subscription_changed {
+            self.slicing_subscription_changed();
+            persist = true;
+        }
         if let Some(ref nssai) = result.new_configured_nssai {
             if self.store_configured_nssai(nssai) {
                 // TS 24.501 §4.6.2.2 a) 3)
@@ -3747,6 +3754,9 @@ impl MmOrchestrator {
         } else {
             warn!("Registration Accept without TAI list (network not strict)");
         }
+        if acc.network_slicing_subscription_change == Some(true) {
+            self.slicing_subscription_changed();
+        }
         // Before the rejected NSSAI of the same message: a new configured NSSAI deletes
         // the stored one.
         if let Some(ref nssai) = acc.configured_nssai {
@@ -3887,6 +3897,7 @@ impl MmOrchestrator {
             info!("RACS ID deleted: starting a mobility registration update (§5.5.1.2.4 a))");
             outs.extend(self.start_registration(RegistrationType::MobilityRegistrationUpdating));
         }
+        outs.extend(self.take_forbidden_tais_update());
         // Surface the equivalent-PLMN list so the caller can wire it into the
         // TS 23.122 PLMN selector. Emitted only when the list changed (a list
         // becomes non-empty, or a previously signalled list is cleared by a
@@ -4101,6 +4112,9 @@ impl MmOrchestrator {
             &mut self.forbidden_tais_roaming
         };
         let added = Self::add_forbidden_tai(list, tai);
+        if !regional && (added || !unprotected) {
+            self.areas_without_slice.keep_forbidden(tai);
+        }
         if added && unprotected && !self.unprotected_reject_tais.contains(&tai) {
             self.unprotected_reject_tais.push(tai);
         }
@@ -4118,7 +4132,7 @@ impl MmOrchestrator {
         };
         let mut changed = false;
         for tai in forbid {
-            changed |= self.forbid_tai(false, tai, false);
+            changed |= self.forbid_tai_without_slice(tai);
         }
         changed
     }
@@ -4729,7 +4743,7 @@ impl MmOrchestrator {
                 self.registration_attempt_counter = 0;
                 if protected && !roaming_ie && self.every_s_nssai_rejected_one_for_the_area() {
                     if let Some(tai) = self.current_tai_for_reject() {
-                        Self::add_forbidden_tai(&mut self.forbidden_tais_roaming, tai);
+                        self.forbid_tai_without_slice(tai);
                     }
                     self.state
                         .switch_mm_state(MmSubState::DeregisteredLimitedService);
@@ -7351,6 +7365,7 @@ impl MmOrchestrator {
         self.stored_suci = None;
         self.forbidden_tais_roaming.clear();
         self.forbidden_tais_service.clear();
+        self.areas_without_slice = Default::default();
         info!(
             "USIM removed: its 5G-GUTI, TAI list and 5G NAS security context dropped \
              (TS 24.501 Annex C.1)"
@@ -9308,6 +9323,7 @@ mod handover;
 mod home_network;
 mod power_saving;
 mod slice_groups;
+mod slicing_change;
 mod snpn;
 
 pub use handover::HandoverKeys;
