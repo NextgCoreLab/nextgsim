@@ -408,8 +408,6 @@ mod tests {
         assert!(validate_ue_config(&config).is_ok());
     }
 
-    /// #936: TS 24.501 table 4.5.2.1. 0 is not configured, 3 is for disaster
-    /// roaming and 4 to 10 are reserved.
     /// #1079: without a NID the UE would take the cell of any network for its own.
     #[test]
     fn the_nid_of_the_snpn_is_checked_1079() {
@@ -426,6 +424,8 @@ mod tests {
         }
     }
 
+    /// #936: TS 24.501 table 4.5.2.1. 0 is not configured, 3 is for disaster
+    /// roaming and 4 to 10 are reserved.
     #[test]
     fn only_the_access_identities_of_a_usim_are_accepted() {
         let mut config = valid_config();

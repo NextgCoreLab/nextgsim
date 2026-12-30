@@ -558,7 +558,7 @@ pub struct RrcTask {
     establishment_cause: i64,
     /// Last cell selection attempt time
     last_cell_selection: Option<Instant>,
-    /// The category of the camp after the last cell selection
+    /// The category of the camp after the last cell selection that NAS could hear of
     last_camp_category: Option<CellCategory>,
     /// NTN timing advance state (if operating via satellite)
     ntn_timing: Option<UeNtnTiming>,
@@ -1658,10 +1658,15 @@ impl RrcTask {
         let camp = self.cell_selector.current_cell().cloned();
         let category = camp.as_ref().map(|camp| camp.category);
         // The same cell can become a suitable one, as when its tracking area is no longer
-        // forbidden. NAS has to know: the UE gets normal service there (#1081).
-        let becomes_suitable = self.last_camp_category == Some(CellCategory::AcceptableCell)
+        // forbidden. NAS has to know: the UE gets normal service there (#1081). It is not told
+        // during the cell search of a re-establishment, so a later round has to do it.
+        let is_nas_told = self.reestablishment_proc.state() != ReestablishmentState::CellSearch;
+        let becomes_suitable = is_nas_told
+            && self.last_camp_category == Some(CellCategory::AcceptableCell)
             && category == Some(CellCategory::SuitableCell);
-        self.last_camp_category = category.or(self.last_camp_category);
+        if is_nas_told {
+            self.last_camp_category = category.or(self.last_camp_category);
+        }
         if let Some(selected_cell) = selection.or(camp.filter(|_| becomes_suitable)) {
             let old_cell = self.serving_cell_id;
             let old_tai = self.get_current_tai();
@@ -18932,6 +18937,54 @@ mod tests {
                 task.reestablishment_proc.t301_remaining().is_some(),
                 "T301 armed"
             );
+        });
+    }
+
+    /// #1081: a cell that becomes suitable while a re-establishment searches for one is
+    /// reported to NAS by the first cell selection after the connection.
+    #[test]
+    fn a_cell_suitable_since_a_reestablishment_is_reported_after_it_1081() {
+        use nextgsim_rrc::procedures::rrc_reestablishment::RrcReestablishmentData;
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 64);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            connected_with_broadcast_timers(&mut task, &mut rls_rx, 1, 1, 2000).await;
+            // The UE camped on the cell as an acceptable one before it connected.
+            task.last_camp_category = Some(CellCategory::AcceptableCell);
+            let mut reports = || {
+                std::iter::from_fn(|| nas_rx.try_recv().ok())
+                    .filter_map(|msg| match msg {
+                        TaskMessage::Message(NasMessage::ActiveCellChanged {
+                            cell_category,
+                            ..
+                        }) => Some(cell_category),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            reports();
+
+            let cause = RlfCause::RadioLinkQualityLost;
+            task.handle_radio_link_failure(cause).await;
+            task.force_cell_selection_now();
+            task.perform_cycle().await;
+            assert_eq!(task.serving_cell_id, Some(1));
+            assert!(task.reestablishment_proc.t301_remaining().is_some());
+            assert_eq!(reports(), [], "NAS is not involved in a re-establishment");
+
+            let answer = RrcReestablishmentData {
+                rrc_transaction_id: 0,
+                next_hop_chaining_count: 0,
+            };
+            task.handle_rrc_reestablishment(1, &answer).await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            task.handle_rrc_release().await;
+            for expected in [vec![CellCategory::SuitableCell], vec![]] {
+                task.force_cell_selection_now();
+                task.perform_cycle().await;
+                assert_eq!(reports(), expected);
+            }
         });
     }
 
