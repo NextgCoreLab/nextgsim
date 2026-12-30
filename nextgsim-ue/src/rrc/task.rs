@@ -694,6 +694,8 @@ pub struct RrcTask {
     /// (TS 33.501 §6.9.4.1: KgNB = KDF(KAMF, uplink NAS COUNT)). Consumed by the
     /// AS SecurityModeCommand handler to derive K_RRCint/K_RRCenc (Wave-6 I5).
     pending_kgnb: Option<[u8; 32]>,
+    /// Whether the NAS uses NIA0, for emergency services without authentication (#1080).
+    nia0_allowed: bool,
     /// SRB1 configuration decoded from the RRCSetup (Wave-6 C2); `Some` once
     /// the RRCSetup's radioBearerConfig established SRB1 (TS 38.331
     /// §5.3.5.6.3) — recorded BEFORE any DL-DCCH (SRB1) message is handled
@@ -1026,6 +1028,7 @@ impl RrcTask {
             handover_awaiting_nas: None,
             handover_attempt: 0,
             pending_kgnb: None,
+            nia0_allowed: false,
             security_mode_kgnb: None,
             srb1_config: None,
             rrc_setup_transaction_id: None,
@@ -1098,6 +1101,12 @@ impl RrcTask {
     /// §6.9.4.4, #941). Called via `RrcMessage::AsSecurityKey` alongside the KgNB.
     pub fn set_security_mode_kgnb(&mut self, kgnb: Option<[u8; 32]>) {
         self.security_mode_kgnb = kgnb;
+    }
+
+    /// Sets whether the AS may use NIA0 (TS 33.501 §6.7.3.6, #1080). Called via
+    /// `RrcMessage::AsSecurityKey` alongside the KgNB.
+    pub fn set_nia0_allowed(&mut self, is_allowed: bool) {
+        self.nia0_allowed = is_allowed;
     }
 
     /// `KgNB*` for a target that signals `ncc` (TS 33.501 §6.9.2.3.3, §6.11,
@@ -1376,10 +1385,8 @@ impl RrcTask {
     ///
     /// `None` integrity is refused rather than defaulted: the algorithm identity is
     /// bound into the MAC, so guessing one produces a `resumeMAC-I` the network
-    /// recomputes differently and reads as a forgery. NIA0 is stored — unlike
-    /// §5.3.4.2's verification, where an all-zero MAC proves nothing, a NIA0
-    /// `resumeMAC-I` is what the network itself will recompute, so refusing it here
-    /// would strand a UE the gNB is willing to resume.
+    /// recomputes differently and reads as a forgery. NIA0 is refused as in
+    /// [`Self::verify_security_mode_command`] (TS 33.501 §6.7.3.6).
     fn store_inactive_as_context(&mut self, smc: &SecurityModeCommandData) {
         let Some(integ_alg) = smc.security_algorithms.integrity_algorithm else {
             warn!(
@@ -1402,6 +1409,10 @@ impl RrcTask {
             return;
         };
         let integrity = IntegrityAlgorithm::from(integ_alg);
+        if integrity == IntegrityAlgorithm::Nia0 && !self.nia0_allowed {
+            warn!("Not recording inactive AS keys: NIA0 is not for this registration");
+            return;
+        }
         let ciphering = CipheringAlgorithm::from(smc.security_algorithms.ciphering_algorithm);
         // The SAME four derivations the gNB makes from the same KgNB (TS 33.501
         // Annex A.8), through the shared constructor — so the K_RRCint this stores
@@ -1424,17 +1435,17 @@ impl RrcTask {
     /// `K_RRCint` (TS 38.331 §5.3.4.2, issue #31 criterion 3).
     ///
     /// The SMC is integrity protected but **not ciphered**, so the check is run
-    /// with a null cipher over the plaintext. A `Nia0` command is refused rather
-    /// than accepted: NIA0's MAC is all zeros, so "the MAC verified" would prove
-    /// nothing, and TS 33.501 §5.11.1 does not permit NIA0 for SRBs outside
-    /// unauthenticated emergency service.
+    /// with a null cipher over the plaintext. A `Nia0` command is refused, because its
+    /// MAC of zeros proves nothing, except when the NAS uses NIA0 too: "The UE shall
+    /// under no other circumstances accept selection of null integrity algorithm as the
+    /// AS integrity protection algorithm" (TS 33.501 §6.7.3.6).
     fn verify_security_mode_command(
         &self,
         ctx: &AsSecurityContext,
         protected_bytes: &[u8],
         mac_i: [u8; 4],
     ) -> Result<(), AsSecurityError> {
-        if ctx.integrity_algorithm == IntegrityAlgorithm::Nia0 {
+        if ctx.integrity_algorithm == IntegrityAlgorithm::Nia0 && !self.nia0_allowed {
             return Err(AsSecurityError::IntegrityCheckFailed);
         }
         // Integrity-only: the SMC is not ciphered, so the verifying context uses
@@ -7694,8 +7705,10 @@ impl Task for RrcTask {
                                 kgnb,
                                 kamf,
                                 security_mode_kgnb,
+                                nia0_allowed,
                             } => {
                                 debug!("Received KgNB for AS security from NAS plane");
+                                self.set_nia0_allowed(nia0_allowed);
                                 self.set_pending_kgnb(kgnb);
                                 self.set_security_mode_kgnb(security_mode_kgnb);
                                 if let Some(kamf) = kamf {
@@ -14632,6 +14645,42 @@ mod tests {
                 "and the refusal must be answered, not silent"
             );
         });
+    }
+
+    /// #1080, TS 33.501 §6.7.3.6: with NIA0 in the NAS the UE accepts it for the AS, and
+    /// the MAC-I is of zeros (Annex D.1).
+    #[test]
+    fn nia0_is_accepted_when_the_nas_has_it_1080() {
+        for (nas_has_nia0, mac, accepted) in [
+            (true, [0; MAC_I_LEN], true),
+            (true, [0, 0, 0, 1], false),
+            (false, [0; MAC_I_LEN], false),
+        ] {
+            let (task_base, _app_rx, _nas_rx, _rrc_rx, _rls_rx) =
+                UeTaskBase::new(as_security_on_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                task.set_pending_kgnb(TEST_KGNB);
+                task.set_nia0_allowed(nas_has_nia0);
+                let pdu = encode_security_mode_command(&SecurityModeCommandParams {
+                    rrc_transaction_id: 0,
+                    security_algorithms: SecurityAlgorithms {
+                        ciphering_algorithm: CipheringAlgorithmType::Nea0,
+                        integrity_algorithm: Some(IntegrityAlgorithmType::Nia0),
+                    },
+                })
+                .expect("encodes");
+                let smc = decode_security_mode_command(&pdu).expect("decode");
+                task.store_inactive_as_context(&smc);
+                assert_eq!(task.inactive_as_security.is_some(), nas_has_nia0);
+                task.handle_as_security_mode_command(smc, &pdu, mac).await;
+                assert_eq!(
+                    task.as_security().is_some(),
+                    accepted,
+                    "{nas_has_nia0} {mac:?}"
+                );
+            });
+        }
     }
 
     /// NEA3 is accepted now (criterion 6). It used to abort activation here.

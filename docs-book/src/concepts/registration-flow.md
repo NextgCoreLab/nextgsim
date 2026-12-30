@@ -380,8 +380,8 @@ in `orchestrator.rs`.
 
 On the gNB side, `activate_as_security` (`nextgsim-gnb/src/ngap/task.rs`) selects
 the AS algorithms from the UE Security Capabilities bitmaps
-(`select_as_algorithms`: prefer NEA2/NIA2, and integrity never falls back to
-NIA0), derives the four AS keys — `K_RRCenc`, `K_RRCint`, `K_UPenc`, `K_UPint` —
+(`AsAlgorithms::select`: prefer NEA2/NIA2; NIA0 only for a UE that the AMF admits
+for emergency services without authentication, TS 33.501 §6.7.3.6), derives the four AS keys — `K_RRCenc`, `K_RRCint`, `K_UPenc`, `K_UPint` —
 from the KgNB in the Security Key IE using `derive_rrc_up_key`
 (`nextgsim-crypto/src/kdf.rs`, cited against TS 33.501 Annex A.8 per code
 comments), stores them on the UE context, and sends an **RRC SecurityModeCommand**

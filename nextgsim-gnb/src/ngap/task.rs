@@ -31,6 +31,7 @@ use nextgsim_common::OctetString;
 
 use super::amf_context::{AmfIdentity, AmfState, NgapAmfContext};
 use super::amf_selection::{AmfChoice, AmfSelector, NewUe};
+use super::as_algorithms::{self, AsAlgorithms};
 use super::drb_identities::SessionDrbs;
 use super::location_reporting::LocationReportDue;
 use super::ue_context::{AsSecurityContext, NgapPduSession, NgapUeContext, OpenModification};
@@ -65,8 +66,7 @@ use nextgsim_rrc::procedures::rrc_reconfiguration::{
 };
 use nextgsim_rrc::procedures::rrc_reestablishment::{phys_cell_id_from_nci, SIMULATED_C_RNTI};
 use nextgsim_rrc::procedures::security_mode::{
-    encode_security_mode_command, CipheringAlgorithmType, IntegrityAlgorithmType,
-    SecurityAlgorithms, SecurityModeCommandParams,
+    encode_security_mode_command, SecurityAlgorithms, SecurityModeCommandParams,
 };
 
 use nextgsim_ngap::codec::{decode_ngap_pdu, encode_ngap_pdu, NGAP_PDU};
@@ -134,8 +134,9 @@ use nextgsim_ngap::procedures::handover::{
     SourceToTargetContainerParams, TaiValue, TargetIdValue,
 };
 use nextgsim_ngap::procedures::initial_context_setup::{
-    decode_initial_context_setup_request, encode_initial_context_setup_response,
-    InitialContextSetupResponseParams, UeAggregateMaxBitRate,
+    decode_initial_context_setup_request, encode_initial_context_setup_failure,
+    encode_initial_context_setup_response, InitialContextSetupFailureParams,
+    InitialContextSetupResponseParams, UeAggregateMaxBitRate, UeSecurityCapabilitiesValue,
 };
 use nextgsim_ngap::procedures::initial_ue_message::{FiveGSTmsi, UserLocationInfoNr};
 use nextgsim_ngap::procedures::location_reporting::{
@@ -546,7 +547,8 @@ fn repeated_session_setup(pdu_session_id: u8) -> PduSessionResourceFailedToSetup
 
 /// Criticality Diagnostics for a HANDOVER REQUEST missing its Security Context
 /// (TS 38.413 §9.2.3.4: mandatory, criticality reject; §10.3.5).
-fn missing_security_context_diagnostics(
+fn missing_ie_diagnostics(
+    ie_id: u16,
 ) -> nextgsim_ngap::procedures::error_indication::CriticalityDiagnosticsInfo {
     use nextgsim_ngap::procedures::error_indication::{
         CriticalityDiagnosticsInfo, CriticalityValue, IeCriticalityDiagnosticsItem,
@@ -558,7 +560,7 @@ fn missing_security_context_diagnostics(
         procedure_criticality: Some(CriticalityValue::Reject),
         ies_criticality_diagnostics: vec![IeCriticalityDiagnosticsItem {
             ie_criticality: CriticalityValue::Reject,
-            ie_id: nextgsim_ngap::codec::generated::ID_SECURITY_CONTEXT,
+            ie_id,
             type_of_error: TypeOfErrorValue::Missing,
         }],
     }
@@ -1690,41 +1692,9 @@ impl NgapTask {
         .await;
     }
 
-    /// Handles Initial Context Setup Request from AMF
-    ///
-    /// Select the NR ciphering + integrity algorithms from the UE Security
-    /// Capabilities (TS 38.413 §9.3.1.86 bitmaps: MSB / 0x8000 = 128-xEA1).
-    /// gNB priority: prefer algorithm 2 (AES) > 1 (SNOW3G) > 3 (ZUC) > 0 (null).
-    /// Integrity never falls back to NIA0 (TS 33.501 §5.11.2): NIA2 is
-    /// mandatory-to-support, so an empty integrity bitmap defaults to NIA2.
-    fn select_as_algorithms(
-        caps: &nextgsim_ngap::procedures::initial_context_setup::UeSecurityCapabilitiesValue,
-    ) -> ((u8, CipheringAlgorithmType), (u8, IntegrityAlgorithmType)) {
-        let ciph = {
-            let m = caps.nr_encryption_algorithms;
-            if m & 0x4000 != 0 {
-                (2, CipheringAlgorithmType::Nea2)
-            } else if m & 0x8000 != 0 {
-                (1, CipheringAlgorithmType::Nea1)
-            } else if m & 0x2000 != 0 {
-                (3, CipheringAlgorithmType::Nea3)
-            } else {
-                (0, CipheringAlgorithmType::Nea0)
-            }
-        };
-        let integ = {
-            let m = caps.nr_integrity_algorithms;
-            if m & 0x4000 != 0 {
-                (2, IntegrityAlgorithmType::Nia2)
-            } else if m & 0x8000 != 0 {
-                (1, IntegrityAlgorithmType::Nia1)
-            } else if m & 0x2000 != 0 {
-                (3, IntegrityAlgorithmType::Nia3)
-            } else {
-                (2, IntegrityAlgorithmType::Nia2)
-            }
-        };
-        (ciph, integ)
+    /// The AS algorithms for a UE with `caps`, `None` when it is to be rejected.
+    fn select_as_algorithms(&self, caps: &UeSecurityCapabilitiesValue) -> Option<AsAlgorithms> {
+        AsAlgorithms::select(caps, self.task_base.config.nia0_enabled)
     }
 
     /// Establish AS security at Initial Context Setup (TS 33.501 §6.7 / §6.9,
@@ -1738,7 +1708,14 @@ impl NgapTask {
         kgnb: [u8; 32],
         caps: &nextgsim_ngap::procedures::initial_context_setup::UeSecurityCapabilitiesValue,
     ) {
-        let ((ciph_id, ciph_alg), (int_id, int_alg)) = Self::select_as_algorithms(caps);
+        let Some(AsAlgorithms {
+            ciphering: (ciph_id, ciph_alg),
+            integrity: (int_id, int_alg),
+        }) = self.select_as_algorithms(caps)
+        else {
+            error!("UE[{ue_id}]: no AS algorithms for its capabilities, so no AS security");
+            return;
+        };
 
         // Derive the four AS keys from KgNB (TS 33.501 Annex A.8). Shared with the
         // handover re-keying path (issue #39), so a re-keyed UE's four keys come from the
@@ -1814,6 +1791,8 @@ impl NgapTask {
         }
     }
 
+    /// Handles Initial Context Setup Request from AMF
+    ///
     /// Establishes UE security context (KgNB), stores security capabilities,
     /// forwards piggybacked NAS PDU to UE, and sends response back to AMF.
     async fn handle_initial_context_setup_request(
@@ -1829,6 +1808,9 @@ impl NgapTask {
             ics_req.security_key.len()
         );
 
+        let is_possible = self
+            .select_as_algorithms(&ics_req.ue_security_capabilities)
+            .is_some();
         // Find UE context by RAN-UE-NGAP-ID
         let ue_ctx = self
             .ue_contexts
@@ -1836,6 +1818,25 @@ impl NgapTask {
             .find(|ctx| ctx.ran_ue_ngap_id == ics_req.ran_ue_ngap_id as i64);
 
         let ue_id = match ue_ctx {
+            Some(ctx) if !is_possible => {
+                warn!(
+                    "UE[{}]: no AS algorithms for its capabilities (is nia0_enabled off?); \
+                     INITIAL CONTEXT SETUP FAILURE (TS 33.501 §6.7.3.6)",
+                    ctx.ue_id
+                );
+                let failure = InitialContextSetupFailureParams {
+                    amf_ue_ngap_id: ics_req.amf_ue_ngap_id,
+                    ran_ue_ngap_id: ics_req.ran_ue_ngap_id,
+                    cause: NgSetupFailureCause::RadioNetwork(as_algorithms::NOT_SUPPORTED),
+                };
+                match encode_initial_context_setup_failure(&failure) {
+                    Ok(pdu) => {
+                        self.send_ngap_ue_associated(amf_id, stream, pdu).await;
+                    }
+                    Err(e) => error!("Failed to encode Initial Context Setup Failure: {e}"),
+                }
+                return;
+            }
             Some(ctx) => {
                 // Update AMF-UE-NGAP-ID
                 if ctx.amf_ue_ngap_id.is_none() {
@@ -2067,6 +2068,40 @@ impl NgapTask {
                 &ucm_req,
                 Err(UeContextModificationFailureCause::Protocol(
                     ProtocolCause::SemanticError,
+                )),
+            )
+            .await;
+            return;
+        }
+
+        // TS 33.501 §6.7.3.6. A key change keeps the algorithms, so it cannot take a UE from
+        // the null algorithms to others, or back.
+        let in_use = self
+            .ue_contexts
+            .get(&ue_id)
+            .and_then(|c| c.as_security.as_ref())
+            .filter(|_| self.task_base.config.as_security_enabled)
+            .map(|s| s.integrity_alg_id == 0);
+        let is_possible = match (&rekey_caps, ucm_req.security_key.is_some()) {
+            (Some(caps), true) => self.select_as_algorithms(caps).is_some_and(|selected| {
+                in_use.is_none_or(|is_null| is_null == (selected.integrity.0 == 0))
+            }),
+            _ => ucm_req
+                .ue_security_capabilities
+                .as_ref()
+                .is_none_or(|caps| self.select_as_algorithms(caps).is_some()),
+        };
+        if !is_possible {
+            warn!(
+                "UE[{ue_id}]: no AS algorithms for the capabilities in a UE Context Modification; \
+                 UE CONTEXT MODIFICATION FAILURE"
+            );
+            self.answer_ue_context_modification(
+                ue_id,
+                (amf_id, stream),
+                &ucm_req,
+                Err(UeContextModificationFailureCause::RadioNetwork(
+                    as_algorithms::NOT_SUPPORTED,
                 )),
             )
             .await;
@@ -6367,11 +6402,46 @@ impl NgapTask {
                 // §10.3.5: "report the missing IEs/IE groups": the Security
                 // Context (§9.2.3.4, criticality reject), missing, in the
                 // initiating message of Handover Resource Allocation.
-                Some(missing_security_context_diagnostics()),
+                Some(missing_ie_diagnostics(
+                    nextgsim_ngap::codec::generated::ID_SECURITY_CONTEXT,
+                )),
             )
             .await;
             return;
         };
+
+        // The UE Security Capabilities are mandatory too, and NIA0 is no substitute for them
+        // (TS 33.501 §6.7.3.6).
+        let refusal = match &ho_req.ue_security_capabilities {
+            None => Some((
+                "no UE Security Capabilities",
+                NgSetupFailureCause::Protocol(ProtocolCause::AbstractSyntaxErrorReject),
+                Some(missing_ie_diagnostics(
+                    nextgsim_ngap::codec::generated::ID_UE_SECURITY_CAPABILITIES,
+                )),
+            )),
+            Some(caps) if self.select_as_algorithms(caps).is_none() => Some((
+                "no AS algorithms for the capabilities of the UE",
+                NgSetupFailureCause::RadioNetwork(as_algorithms::NOT_SUPPORTED),
+                None,
+            )),
+            Some(_) => None,
+        };
+        if let Some((why, cause, diagnostics)) = refusal {
+            warn!(
+                "Handover Request for amf_ue_ngap_id={}: {why}; HANDOVER FAILURE",
+                ho_req.amf_ue_ngap_id
+            );
+            self.send_handover_failure(
+                client_id,
+                stream,
+                ho_req.amf_ue_ngap_id,
+                cause,
+                diagnostics,
+            )
+            .await;
+            return;
+        }
 
         // §8.4.2.4: the cell must support the serving network of the UE. Without a list it
         // is the PLMN of this cell, which has only one.
@@ -7308,41 +7378,28 @@ impl NgapTask {
         // Re-derive the AS keys from KgNB* and install them, which is what makes the
         // adoption real rather than a log line: the RRC and UP keys the target protects
         // with all hang off this KgNB.
-        let ((ciph_id, _), (int_id, _)) = match self
-            .ue_contexts
-            .values()
-            .find(|c| c.ue_id == ue_id)
-            .and_then(|c| c.as_security.as_ref())
-        {
+        let Some(ctx) = self.ue_contexts.values().find(|c| c.ue_id == ue_id) else {
+            return;
+        };
+        let (ciph_id, int_id) = if let Some(sec) = ctx.as_security.as_ref() {
             // Keep the algorithms the UE already negotiated: a handover re-keys, it does
             // not renegotiate (TS 33.501 §6.9.2.3.1).
-            Some(sec) => ((sec.ciphering_alg_id, ()), (sec.integrity_alg_id, ())),
+            (sec.ciphering_alg_id, sec.integrity_alg_id)
+        } else {
             // A fresh handover-in: select from the UE Security Capabilities the
             // Handover Request carried, as Initial Context Setup does (TS 33.501
-            // §6.7.3.1, #325). They are mandatory in the request (TS 38.413
-            // §9.2.3.4); a peer that omitted them gets NEA0/NIA0 and a warning.
-            None => match self
-                .ue_contexts
-                .values()
-                .find(|c| c.ue_id == ue_id)
-                .and_then(|c| c.ue_security_capabilities.as_ref())
-            {
-                Some(caps) => {
-                    let ((ciph, _), (integ, _)) = Self::select_as_algorithms(caps);
-                    info!(
-                        "Handover for UE {ue_id}: NEA{ciph}/NIA{integ} selected from the \
-                         Handover Request's UE Security Capabilities"
-                    );
-                    ((ciph, ()), (integ, ()))
-                }
-                None => {
-                    warn!(
-                        "Handover for UE {ue_id}: the Handover Request carried no UE \
-                         Security Capabilities (TS 38.413 §9.2.3.4); NEA0/NIA0"
-                    );
-                    ((0u8, ()), (0u8, ()))
-                }
-            },
+            // §6.7.3.1, #325). A request without usable ones was refused.
+            let caps = ctx.ue_security_capabilities.as_ref();
+            let Some(selected) = caps.and_then(|caps| self.select_as_algorithms(caps)) else {
+                error!("Handover for UE {ue_id}: no AS algorithms, so no AS security");
+                return;
+            };
+            let (ciph, integ) = (selected.ciphering.0, selected.integrity.0);
+            info!(
+                "Handover for UE {ue_id}: NEA{ciph}/NIA{integ} selected from the \
+                 Handover Request's UE Security Capabilities"
+            );
+            (ciph, integ)
         };
         let derived = AsSecurityContext::from_kgnb(kgnb_star, ciph_id, int_id);
         if let Some(ctx) = self.ue_contexts.values_mut().find(|c| c.ue_id == ue_id) {
@@ -9560,35 +9617,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_select_as_algorithms_prefers_aes_and_derives_distinct_keys() {
+    fn as_keys_of_one_kgnb_are_distinct() {
         use nextgsim_crypto::kdf::{derive_rrc_up_key, AlgorithmTypeDistinguisher};
-        use nextgsim_ngap::procedures::initial_context_setup::UeSecurityCapabilitiesValue;
-
-        // Caps: NEA1|NEA2 (0xC000), NIA1|NIA2 (0xC000) — MSB (0x8000) = 128-xEA1.
-        let caps = UeSecurityCapabilitiesValue {
-            nr_encryption_algorithms: 0xC000,
-            nr_integrity_algorithms: 0xC000,
-            eutra_encryption_algorithms: None,
-            eutra_integrity_algorithms: None,
-        };
-        let ((ciph_id, ciph), (int_id, integ)) = NgapTask::select_as_algorithms(&caps);
-        // gNB prefers AES (NEA2/NIA2).
-        assert_eq!(ciph_id, 2);
-        assert_eq!(int_id, 2);
-        assert_eq!(ciph, CipheringAlgorithmType::Nea2);
-        assert_eq!(integ, IntegrityAlgorithmType::Nia2);
-
-        // Empty bitmaps: no encryption -> NEA0, but integrity never falls back
-        // to NIA0 (TS 33.501 §5.11.2) — defaults to mandatory-to-support NIA2.
-        let caps0 = UeSecurityCapabilitiesValue {
-            nr_encryption_algorithms: 0,
-            nr_integrity_algorithms: 0,
-            eutra_encryption_algorithms: None,
-            eutra_integrity_algorithms: None,
-        };
-        let ((c0, _), (i0, _)) = NgapTask::select_as_algorithms(&caps0);
-        assert_eq!(c0, 0);
-        assert_eq!(i0, 2);
 
         // AS keys derived from KgNB are distinct per algorithm-type distinguisher
         // and non-zero (TS 33.501 Annex A.8).
@@ -11432,6 +11462,52 @@ pub(crate) mod tests {
         );
     }
 
+    /// #1080, TS 33.501 §6.7.3.6: a request that leaves no algorithm, or that would take a UE
+    /// from the null algorithms to others or back, is refused and changes nothing.
+    #[tokio::test]
+    async fn a_modification_that_leaves_no_as_algorithms_is_refused_1080() {
+        let null = caps(0, 0);
+        let real = caps(0xC000, 0xC000);
+        // NIA0 enabled, the capabilities of the UE, those of the request, a new key, accepted
+        for (nia0_enabled, before, asked, key, accepted) in [
+            (true, &real, &null, false, true),
+            (false, &real, &null, false, false),
+            (true, &real, &caps(0, 0x1000), false, false),
+            (true, &real, &null, true, false),
+            (true, &null, &real, true, false),
+            (true, &null, &real, false, true),
+        ] {
+            let (mut task, mut sctp_rx, ran) = seed_task_with_ue().await;
+            std::sync::Arc::make_mut(&mut task.task_base.config).nia0_enabled = nia0_enabled;
+            task.activate_as_security(10, [0x11; 32], before).await;
+            let request = UeContextModificationRequestData {
+                new_amf_ue_ngap_id: None,
+                new_guami: None,
+                amf_ue_ngap_id: 555,
+                ran_ue_ngap_id: ran as u32,
+                ue_aggregate_max_bit_rate: None,
+                ue_security_capabilities: Some(asked.clone()),
+                security_key: key.then_some([0x22; 32]),
+                ue_radio_capability_id: None,
+            };
+            let request = OctetString::from_slice(&encode_ucm_request(&request));
+            task.handle_ngap_pdu(1, 2, request).await;
+
+            let what = format!("{nia0_enabled} {before:?} -> {asked:?}, key {key}");
+            let sent = drain_sctp(&mut sctp_rx);
+            let ctx = task.find_ue_context(10).unwrap();
+            assert_eq!(ctx.ue_security_capabilities.is_some(), accepted, "{what}");
+            assert_eq!(ctx.as_security.as_ref().unwrap().kgnb, [0x11; 32], "{what}");
+            if accepted {
+                let answer = decode_ngap_pdu(&sent[0]).expect("decode");
+                assert!(matches!(answer, NGAP_PDU::SuccessfulOutcome(_)), "{what}");
+            } else {
+                let cause = NgSetupFailureCause::RadioNetwork(as_algorithms::NOT_SUPPORTED);
+                assert_eq!(failure_cause(&sent[0]), cause, "{what}");
+            }
+        }
+    }
+
     /// Updated UE Security Capabilities carried by the request are stored on the
     /// UE context (TS 38.413 §8.3.4.2).
     #[tokio::test]
@@ -12625,6 +12701,42 @@ pub(crate) mod tests {
         assert_eq!(task.ue_contexts.len(), before, "no UE context admitted");
         assert!(gtp_rx.try_recv().is_err(), "no session created");
         assert!(armed_arrivals(&mut rrc_rx).is_empty(), "no arrival armed");
+    }
+
+    /// #1080, TS 33.501 §6.7.3.6: a handover-in with the null algorithms only runs with NIA0,
+    /// and is refused where NIA0 is disabled. One without capabilities does not get NIA0.
+    #[tokio::test]
+    async fn a_handover_in_gets_nia0_only_from_null_capabilities_1080() {
+        use nextgsim_ngap::procedures::handover::{
+            build_handover_request, decode_handover_failure, parse_handover_request,
+        };
+        let not_supported = NgSetupFailureCause::RadioNetwork(as_algorithms::NOT_SUPPORTED);
+        let missing = NgSetupFailureCause::Protocol(ProtocolCause::AbstractSyntaxErrorReject);
+        for (capabilities, nia0_enabled, refusal) in [
+            (Some(caps(0, 0)), true, None),
+            (Some(caps(0, 0)), false, Some(not_supported.clone())),
+            (Some(caps(0xC000, 0x0800)), true, Some(not_supported)),
+            (None, true, Some(missing)),
+        ] {
+            let (mut task, _rrc_rx, _gtp_rx, mut sctp_rx) = task_with_sctp(1).await;
+            std::sync::Arc::make_mut(&mut task.task_base.config).nia0_enabled = nia0_enabled;
+            let mut params = handover_request_params(&[5], Some(test_security_context()));
+            params.ue_security_capabilities = capabilities;
+            let request = parse_handover_request(&build_handover_request(&params).unwrap());
+            task.handle_handover_request(1, 8, request.unwrap()).await;
+
+            let sent = drain_sctp(&mut sctp_rx);
+            let failure = sent.iter().find_map(|p| decode_handover_failure(p).ok());
+            assert_eq!(failure.map(|f| f.cause), refusal);
+            let mut keys = task
+                .ue_contexts
+                .values()
+                .filter_map(|c| c.as_security.as_ref());
+            let algorithms = keys
+                .next()
+                .map(|k| (k.ciphering_alg_id, k.integrity_alg_id));
+            assert_eq!(algorithms, refusal.is_none().then_some((0, 0)));
+        }
     }
 
     /// #355 review (BLOCKER): handover-in ids are never reused while their

@@ -1666,6 +1666,7 @@ async fn send_kgnb(
             kgnb,
             kamf: orch.security_context().keys().kamf().copied(),
             security_mode_kgnb: orch.security_mode_kgnb(),
+            nia0_allowed: orch.allows_nia0_for_as(),
         })
         .await;
 }

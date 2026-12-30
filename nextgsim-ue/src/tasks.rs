@@ -883,6 +883,9 @@ pub enum RrcMessage {
         /// §6.9.4.4, #941). Differs from `kgnb` when another NAS message opened the
         /// connection.
         security_mode_kgnb: Option<[u8; 32]>,
+        /// Whether the AS may use NIA0 (TS 33.501 §6.7.3.6, #1080), see
+        /// `MmOrchestrator::allows_nia0_for_as`.
+        nia0_allowed: bool,
     },
     /// The answer to `NasMessage::HandoverContainer` (from NAS, #1041).
     HandoverContainerChecked {

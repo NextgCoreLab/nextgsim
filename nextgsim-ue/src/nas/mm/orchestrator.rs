@@ -6126,6 +6126,16 @@ impl MmOrchestrator {
         outs
     }
 
+    /// Whether the UE accepts NIA0 for the AS: only when the NAS uses it, in a registration
+    /// for emergency services without authentication (TS 33.501 §6.7.3.6, §10.2.2.2, #1080).
+    pub fn allows_nia0_for_as(&self) -> bool {
+        let is_for_emergency = self.in_emergency_context()
+            || (self.registered_for_emergency && self.pending_is_registration_update());
+        is_for_emergency
+            && self.sec.is_active()
+            && self.sec.integrity_algorithm() == IntegrityAlgorithm::Nia0
+    }
+
     /// The temporary K_gNB of a key change on the fly (TS 33.501 §6.9.4.4): from the
     /// K_AMF in use and the uplink NAS COUNT of the latest SECURITY MODE COMPLETE.
     /// `None` when this process has not sent one.
@@ -25982,6 +25992,27 @@ mod tests {
             "the valid KAUSF stays"
         );
         assert_eq!(sec.integrity_algorithm(), IntegrityAlgorithm::Nia0);
+    }
+
+    /// #1080, TS 33.501 §6.7.3.6, §10.2.2.2: the AS may use NIA0 only while the NAS has it, in
+    /// a registration for emergency services and its updates.
+    #[test]
+    fn the_as_may_use_nia0_only_for_an_emergency_registration_without_authentication_1080() {
+        let mut orch = registered_ue_in(CmState::Connected);
+        assert!(!orch.allows_nia0_for_as(), "a normal registration");
+        orch.start_registration(RegistrationType::EmergencyRegistration);
+        assert!(
+            !orch.allows_nia0_for_as(),
+            "the context has another algorithm"
+        );
+        orch.handle_downlink(&emergency_null_smc_677(&orch, 0, None, None));
+        assert!(orch.allows_nia0_for_as());
+
+        orch.registered_for_emergency = true;
+        orch.pending_reg_type = RegistrationType::PeriodicRegistrationUpdating;
+        assert!(orch.allows_nia0_for_as(), "an update keeps what it is for");
+        orch.pending_reg_type = RegistrationType::InitialRegistration;
+        assert!(!orch.allows_nia0_for_as(), "a new normal registration");
     }
 
     /// **#677**, TS 24.501 §4.4.3.2: "Replay protection is not applicable when
