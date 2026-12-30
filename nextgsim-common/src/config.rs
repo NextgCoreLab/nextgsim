@@ -600,6 +600,15 @@ pub struct GnbConfig {
     #[serde(default = "default_true")]
     pub as_security_enabled: bool,
 
+    /// Whether the gNB can use NIA0, null integrity protection (TS 33.501 §5.3.3, §6.7.3.6).
+    ///
+    /// It does so only for a UE whose capabilities from the AMF have no other integrity
+    /// algorithm. Those are of a UE that the AMF admits for emergency services without
+    /// authentication. `false` rejects such a UE. TS 33.501 §5.3.3 has NIA0 disabled where
+    /// unauthenticated emergency sessions are not a regulatory requirement.
+    #[serde(default = "default_true")]
+    pub nia0_enabled: bool,
+
     /// Downlink `ARFCN-ValueNR` of this cell (0..3279165).
     ///
     /// Bound into the `KgNB*` derivation on handover alongside the target `physCellId`
@@ -1231,6 +1240,7 @@ impl Default for GnbConfig {
             location: None,
             ntn_config: None,
             as_security_enabled: true,
+            nia0_enabled: true,
             dl_arfcn: default_dl_arfcn(),
             nrppa_serving_rsrp_dbm: default_nrppa_serving_rsrp_dbm(),
             nrppa_trp_ids: default_nrppa_trp_ids(),

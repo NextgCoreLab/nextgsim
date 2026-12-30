@@ -20,6 +20,7 @@ use nextgsim_gnb::tasks::{
     SctpMessage, Task, TaskMessage, DEFAULT_CHANNEL_CAPACITY,
 };
 use nextgsim_gnb::{NgapTask, RrcTask as GnbRrcTask, TaskHandle};
+use nextgsim_ngap::procedures::initial_context_setup::decode_initial_context_setup_failure;
 use nextgsim_ngap::procedures::initial_ue_message::decode_initial_ue_message;
 use nextgsim_ngap::procedures::nas_transport::decode_uplink_nas_transport;
 use nextgsim_ngap::procedures::ue_context_release::{
@@ -72,13 +73,21 @@ fn ngap_request(procedure: u8, id: u8, ies: &[(u8, u8, Vec<u8>)]) -> Vec<u8> {
 /// INITIAL CONTEXT SETUP REQUEST with `kgnb` as Security Key. The UE Security
 /// Capabilities have NEA1, NEA2, NIA1 and NIA2.
 fn initial_context_setup(id: u8, kgnb: &[u8; 32]) -> Vec<u8> {
+    context_setup_with(id, kgnb, [0x18, 0, 0x0c, 0, 0, 0, 0, 0, 0])
+}
+
+/// The UE Security Capabilities of a UE without authentication: the null algorithms only
+/// (TS 33.501 §6.7.3.6).
+const NULL_ONLY: [u8; 9] = [0; 9];
+
+fn context_setup_with(id: u8, kgnb: &[u8; 32], capabilities: [u8; 9]) -> Vec<u8> {
     ngap_request(
         14,
         id,
         &[
             (0x1c, 0, vec![0, 0x99, 0xf9, 0x07, 0x02, 0x00, 0x41]),
             (0x00, 0, vec![0, 1]),
-            (0x77, 0, vec![0x18, 0, 0x0c, 0, 0, 0, 0, 0, 0]),
+            (0x77, 0, capabilities.to_vec()),
             (0x5e, 0, kgnb.to_vec()),
         ],
     )
@@ -622,4 +631,80 @@ async fn with_one_end_off_the_activation_fails() {
         }
         assert_eq!(release, gnb_on, "gNB on: {gnb_on}");
     }
+}
+
+/// The AMF admits a UE for emergency services without authentication: it sends the null
+/// algorithms only. `nas_has_nia0` is what the UE's NAS says of its own SECURITY MODE COMMAND.
+async fn admitted_without_authentication(
+    gnb: GnbConfig,
+    ue: UeConfig,
+    nas_has_nia0: bool,
+) -> Stack {
+    let mut s = Stack::start(gnb, ue).await;
+    s.uplink_nas(&REGISTRATION).await;
+    s.to_amf.clear();
+    let kgnb = derive_kgnb(&KAMF, 0, 1);
+    s.ue.set_pending_kgnb(kgnb);
+    s.ue.set_nia0_allowed(nas_has_nia0);
+    s.amf_sends(context_setup_with(1, &kgnb, NULL_ONLY)).await;
+    s
+}
+
+/// #1080, TS 33.501 §6.7.3.6: with AS security on, both ends take NIA0 and NEA0, the UE stays
+/// connected, and NAS messages get through each way. Before, the gNB took NIA2.
+#[tokio::test]
+async fn an_emergency_registration_without_authentication_runs_with_null_algorithms_1080() {
+    let (gnb, ue) = shipped();
+    let mut s = admitted_without_authentication(gnb, ue, true).await;
+    let keys = s.ue.as_security().expect("AS security is active");
+    let algorithms = (keys.ciphering_algorithm.id(), keys.integrity_algorithm.id());
+    assert_eq!(algorithms, (0, 0));
+    let asked_for_release = |s: &Stack| {
+        let mut sent = s.to_amf.iter();
+        sent.any(|pdu| decode_ue_context_release_request(pdu).is_ok())
+    };
+    assert!(!asked_for_release(&s));
+
+    let nas = [0x7e, 0x02, 0, 0, 0, 0, 0x01, 0x7e, 0x00, 0x42];
+    s.to_ue_nas.clear();
+    s.amf_sends(downlink_nas_transport(1, &nas)).await;
+    let mut to_ue = s.to_ue_nas.iter();
+    assert!(to_ue.any(|m| matches!(m, NasMessage::NasDelivery { pdu } if pdu.data() == nas)));
+    s.to_amf.clear();
+    s.uplink_nas(&nas).await;
+    let mut to_amf = s
+        .to_amf
+        .iter()
+        .filter_map(|p| decode_uplink_nas_transport(p).ok());
+    assert_eq!(to_amf.next().expect("UPLINK NAS TRANSPORT").nas_pdu, nas);
+    assert!(!asked_for_release(&s));
+}
+
+/// #1080: "The UE shall under no other circumstances accept selection of null integrity
+/// algorithm as the AS integrity protection algorithm" (TS 33.501 §6.7.3.6).
+#[tokio::test]
+async fn a_ue_whose_nas_is_protected_refuses_nia0_of_the_gnb_1080() {
+    let (gnb, ue) = shipped();
+    let mut s = admitted_without_authentication(gnb, ue, false).await;
+    assert!(s.ue.as_security().is_none());
+    let mut sent = s.to_amf.drain(..);
+    assert!(sent.any(|pdu| decode_ue_context_release_request(&pdu).is_ok()));
+}
+
+/// #1080, TS 33.501 §6.7.3.6: with NIA0 disabled "the gNB shall reject the session".
+#[tokio::test]
+async fn a_gnb_without_nia0_refuses_the_context_of_such_a_ue_1080() {
+    let (mut gnb, ue) = shipped();
+    gnb.nia0_enabled = false;
+    let s = admitted_without_authentication(gnb, ue, true).await;
+    assert!(s.ue.as_security().is_none());
+    assert!(!s.channels().contains(&RrcChannel::DlDcch), "no command");
+    let mut failures = s.to_amf.iter();
+    let failure = failures.find_map(|pdu| decode_initial_context_setup_failure(pdu).ok());
+    let cause = format!(
+        "{:?}",
+        failure.expect("INITIAL CONTEXT SETUP FAILURE").cause
+    );
+    // encryption-and-or-integrity-protection-algorithms-not-supported (TS 38.413 §9.4.5), value 30
+    assert_eq!(cause, "RadioNetwork(Other(30))");
 }
