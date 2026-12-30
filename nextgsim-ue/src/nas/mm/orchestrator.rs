@@ -315,6 +315,10 @@ impl RejectedSNssaiCause {
 /// protection is handled as if it were protected.
 const USIM_INVALID_EVENTS_MAX: u8 = 5;
 
+/// From this uplink NAS COUNT on, the UE takes its security context out of use
+/// ([`MmOrchestrator::end_worn_out_context`]).
+const UPLINK_COUNT_END: u32 = super::persistence::NAS_COUNT_MAX - 32;
+
 /// The TAIs each forbidden-TA list holds (TS 24.501 §5.3.13: "40 or more").
 const FORBIDDEN_TAIS_MAX: usize = 40;
 
@@ -1138,6 +1142,10 @@ pub struct MmOrchestrator {
     /// through all of them, and any one missed would leave a stale GUTI on disk
     /// that a restart would then present to the network.
     state_file: Option<std::path::PathBuf>,
+    /// The K_AMF in the state file and the uplink NAS COUNT stored with it. A UE that starts
+    /// from the file goes on with that COUNT, so none from there on is used before the file is
+    /// written again ([`Self::reserve_uplink_counts`]).
+    stored_uplink_count: Option<([u8; 32], u32)>,
 
     // -- LPP positioning (TS 37.355, over the NAS payload container) --
     /// The UE's LPP endpoint, which answers the LMF's capability and
@@ -1300,6 +1308,7 @@ impl MmOrchestrator {
             ue_policy_sections: HashMap::new(),
             updp_pti: 0,
             state_file: None,
+            stored_uplink_count: None,
             lpp: LppEndpoint::new(),
             slpp: SlppEndpoint::new(None),
             lcs: LcsEndpoint::default(),
@@ -1642,6 +1651,7 @@ impl MmOrchestrator {
                         sec.ng_ksi()
                     );
                     self.sec = sec;
+                    self.stored_uplink_count = stored_uplink_count(security);
                 }
                 Err(e) => warn!(
                     "stored 5G NAS security context not usable ({e}); a fresh primary \
@@ -1728,7 +1738,7 @@ impl MmOrchestrator {
     /// Call on graceful shutdown and after deregistration. A snapshot with
     /// neither a GUTI nor a security context is not written: the next start
     /// would take the SUCI branch either way.
-    pub fn persist_state(&self) {
+    pub fn persist_state(&mut self) {
         let Some(ref path) = self.state_file else {
             return;
         };
@@ -1737,8 +1747,33 @@ impl MmOrchestrator {
             return;
         }
         match snapshot.store(path) {
-            Ok(()) => info!("5GMM state persisted to {}", path.display()),
+            Ok(()) => {
+                info!("5GMM state persisted to {}", path.display());
+                self.stored_uplink_count = snapshot.security.as_ref().and_then(stored_uplink_count);
+            }
             Err(e) => warn!("could not persist 5GMM state to {}: {e}", path.display()),
+        }
+    }
+
+    /// Before an uplink NAS COUNT is used: when a restart from the state file would use it
+    /// again, the file gets one that is further ahead (TS 24.501 §4.4.3.1).
+    fn reserve_uplink_counts(&mut self) {
+        let (Some(path), Some((kamf, stored))) = (&self.state_file, &self.stored_uplink_count)
+        else {
+            return;
+        };
+        if self.sec.keys().kamf() != Some(kamf) || self.sec.uplink_count().to_u32() < *stored {
+            return;
+        }
+        match UeStateSnapshot::reserve_uplink_counts(path, &self.sec) {
+            Ok(reserved) => {
+                self.stored_uplink_count = reserved.map(|count| (*kamf, count));
+            }
+            Err(e) => warn!(
+                "could not store the uplink NAS COUNT in {} ({e}): a UE that is killed now uses \
+                 it again",
+                path.display()
+            ),
         }
     }
 
@@ -9039,6 +9074,42 @@ impl MmOrchestrator {
     // Uplink NAS protection (TS 24.501 Section 4.4)
     // ========================================================================
 
+    /// Ends the use of a security context whose uplink NAS COUNT is about to wrap (TS 24.501
+    /// §4.4.3.5): the UE releases the NAS signalling connection, deletes the context with its
+    /// ngKSI and registers again, unprotected, so that the network authenticates it. The PDU
+    /// sessions stay. A deregistered UE only deletes the context.
+    ///
+    /// Asked between two events, so [`UPLINK_COUNT_END`] leaves COUNTs for the messages of one
+    /// event and for a procedure that is under way, which is waited for. With 5G-IA0 the COUNT
+    /// may wrap.
+    pub fn end_worn_out_context(&mut self) -> Vec<MmOutput> {
+        let is_worn_out = self.sec.is_active()
+            && self.sec.integrity_algorithm() != IntegrityAlgorithm::Nia0
+            && self.sec.uplink_count().to_u32() >= UPLINK_COUNT_END;
+        let is_busy = matches!(
+            self.state.mm_substate(),
+            MmSubState::RegisteredInitiated | MmSubState::DeregisteredInitiated
+        ) || self.service_request_in_progress();
+        if !is_worn_out || is_busy {
+            return Vec::new();
+        }
+        warn!("The uplink NAS COUNT is about to wrap: the 5G NAS security context is deleted");
+        self.end_authentication();
+        self.sec.reset();
+        self.partial_native = None;
+        self.persist_state();
+        if !self.state.is_registered() {
+            return Vec::new();
+        }
+        let mut outs = Vec::new();
+        if !self.state.is_idle() {
+            outs.push(MmOutput::ReleaseConnectionLocally);
+        }
+        self.enter_5gmm_idle();
+        outs.extend(self.start_registration(RegistrationType::MobilityRegistrationUpdating));
+        outs
+    }
+
     /// Protect a non-initial uplink plain NAS message with the current 5G NAS
     /// security context, if one is active; pass it through otherwise.
     ///
@@ -9067,6 +9138,7 @@ impl MmOrchestrator {
     /// security header type (cipher first, then MAC over SQN || payload,
     /// matching TS 24.501 Section 4.4).
     fn protect_uplink(&mut self, plain: Vec<u8>, sht: SecurityHeaderType) -> Vec<u8> {
+        self.reserve_uplink_counts();
         let count = *self.sec.uplink_count();
         let mut payload = plain;
 
@@ -9107,6 +9179,12 @@ impl MmOrchestrator {
         out.extend_from_slice(&payload);
         out
     }
+}
+
+/// The K_AMF and the uplink NAS COUNT of a stored security context.
+fn stored_uplink_count(security: &SecurityContextSnapshot) -> Option<([u8; 32], u32)> {
+    let (overflow, sqn) = security.uplink_count;
+    Some((security.kamf?, NasCount::new(overflow, sqn).to_u32()))
 }
 
 /// Parse the first TAI from a TAI list IE value (list type 00,
@@ -9599,6 +9677,164 @@ mod tests {
         assert_eq!(restarted.security_context().downlink_count(), &downlink);
 
         UeStateSnapshot::remove(&path).unwrap();
+    }
+
+    /// A UE with a state file that has registered and has the uplink NAS COUNT `count`.
+    fn stored_ue_at(path: &std::path::Path, count: u32) -> MmOrchestrator {
+        let mut orch = establish_security_context();
+        orch.state_file = Some(path.to_path_buf());
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.sec.set_uplink_count(NasCount::from_u32(count));
+        orch.persist_state();
+        orch
+    }
+
+    /// Sends `n` messages. The COUNT of each is above `last`, the highest that the AMF has, and
+    /// the AMF's estimate of it is right (TS 24.501 §4.4.3.1).
+    fn send_uplink(orch: &mut MmOrchestrator, n: u32, last: &mut NasCount) {
+        for _ in 0..n {
+            let count = *orch.sec.uplink_count();
+            assert!(count.to_u32() > last.to_u32(), "{count:?} after {last:?}");
+            let sent = orch.protect_if_active(vec![0x7E, 0x00, 0x64, 0x6F]);
+            assert_eq!(last.estimate_from_sqn(sent[6]), count, "the estimate");
+            *last = count;
+        }
+    }
+
+    /// A UE that is killed after n messages uses no uplink NAS COUNT again, however n is to
+    /// the reserve, also a second time and over the wrap of the sequence number. After an
+    /// orderly end it goes on with the next one.
+    #[test]
+    fn a_killed_ue_uses_no_uplink_count_twice_1086() {
+        use super::super::persistence::UPLINK_COUNT_RESERVE as RESERVE;
+        for first in [3, 250, 0xFFF0] {
+            for n in [0, 1, RESERVE - 1, RESERVE, RESERVE + 1, 3 * RESERVE] {
+                let (config, path) = state_file_config("killed");
+                let mut last = NasCount::from_u32(first - 1);
+                let mut orch = stored_ue_at(&path, first);
+                for _ in 0..3 {
+                    send_uplink(&mut orch, n, &mut last);
+                    // Killed: nothing is written at the end.
+                    orch = MmOrchestrator::from_config(test_identity(), &config);
+                    let skipped = orch.sec.uplink_count().to_u32() - last.to_u32() - 1;
+                    assert!(skipped < RESERVE, "{first} {n}: {skipped} skipped");
+                }
+                send_uplink(&mut orch, n, &mut last);
+                orch.persist_state();
+                let orch = MmOrchestrator::from_config(test_identity(), &config);
+                assert_eq!(
+                    orch.sec.uplink_count().to_u32(),
+                    last.to_u32() + 1,
+                    "{first} {n}"
+                );
+                UeStateSnapshot::remove(&path).unwrap();
+            }
+        }
+    }
+
+    /// The file is not written at each message, and only the COUNTs change in it.
+    #[test]
+    fn the_uplink_count_is_stored_ahead_1086() {
+        use super::super::persistence::UPLINK_COUNT_RESERVE as RESERVE;
+        let (_, path) = state_file_config("ahead");
+        let mut orch = stored_ue_at(&path, 40);
+        let before = UeStateSnapshot::load(&path).unwrap().unwrap();
+        // Not saved yet, and no matter of the COUNT.
+        orch.usim_invalid_events = 1;
+        let mut last = NasCount::from_u32(39);
+        for (n, stored) in [
+            (1, 40 + RESERVE),
+            (RESERVE - 1, 40 + RESERVE),
+            (1, 40 + 2 * RESERVE),
+        ] {
+            send_uplink(&mut orch, n, &mut last);
+            let mut now = UeStateSnapshot::load(&path).unwrap().unwrap();
+            let security = now.security.as_mut().unwrap();
+            assert_eq!(security.uplink_count, (0, stored as u8), "{last:?}");
+            security.uplink_count = (0, 40);
+            assert_eq!(now, before);
+        }
+        // Another context, which the file does not have: nothing to reserve.
+        orch.sec.keys_mut().set_kamf(&[9; 32]);
+        orch.sec.set_uplink_count(NasCount::from_u32(200));
+        let before = std::fs::read(&path).unwrap();
+        send_uplink(&mut orch, RESERVE, &mut last);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        UeStateSnapshot::remove(&path).unwrap();
+    }
+
+    /// TS 24.501 §4.4.3.5: near the wrap of the COUNT the context leaves the file. The UE that
+    /// starts from it has its 5G-GUTI and is authenticated.
+    #[test]
+    fn a_context_near_the_wrap_is_not_stored_1086() {
+        use super::super::persistence::UPLINK_COUNT_RESERVE as RESERVE;
+        let top = 0x00FF_FFFF;
+        for (count, is_kept) in [(top - RESERVE, true), (top - RESERVE + 1, false)] {
+            let (config, path) = state_file_config("wrap");
+            let mut orch = stored_ue_at(&path, count);
+            send_uplink(&mut orch, 1, &mut NasCount::from_u32(count - 1));
+            let restarted = MmOrchestrator::from_config(test_identity(), &config);
+            assert!(restarted.stored_guti().is_some());
+            assert_eq!(restarted.sec.is_active(), is_kept, "{count:#x}");
+            UeStateSnapshot::remove(&path).unwrap();
+        }
+    }
+
+    /// TS 24.501 §4.4.3.5: before the uplink NAS COUNT wraps the UE releases the connection,
+    /// deletes the security context and registers again without one. It keeps its 5G-GUTI and
+    /// its PDU sessions, and does so once. The same in 5GMM-IDLE, without the release.
+    #[test]
+    fn a_registered_ue_ends_a_context_near_the_wrap_1086() {
+        for is_idle in [false, true] {
+            let (config, path) = state_file_config("worn-out");
+            let mut orch = stored_ue_at(&path, UPLINK_COUNT_END - 1);
+            orch.active_pdu_sessions = 1 << 1;
+            if !is_idle {
+                orch.on_rrc_connection_event(RrcConnectionEvent::Setup);
+            }
+            assert_eq!(orch.end_worn_out_context(), vec![], "one COUNT before");
+            let mut last = NasCount::from_u32(UPLINK_COUNT_END - 2);
+            send_uplink(&mut orch, 1, &mut last);
+
+            let outs = orch.end_worn_out_context();
+            let release = MmOutput::ReleaseConnectionLocally;
+            assert_eq!(outs.first() == Some(&release), !is_idle);
+            assert!(!orch.sec.is_active());
+            let pdu = first_sent_pdu(&outs);
+            assert_eq!(pdu[1], 0, "not protected");
+            let request = RegistrationRequest::decode(&mut &pdu[3..]).expect("decodes");
+            assert_eq!(request.ng_ksi, NasKeySetIdentifier::no_key());
+            assert_eq!(
+                request.mobile_identity.identity_type,
+                MobileIdentityType::Guti
+            );
+            assert_eq!(
+                request.registration_type.registration_type,
+                RegistrationType::MobilityRegistrationUpdating
+            );
+            assert_eq!(orch.active_pdu_sessions, 1 << 1);
+            assert_eq!(orch.end_worn_out_context(), vec![], "once");
+            // Nor does it come back with a restart.
+            let restarted = MmOrchestrator::from_config(test_identity(), &config);
+            assert!(!restarted.sec.is_active() && restarted.stored_guti().is_some());
+            UeStateSnapshot::remove(&path).unwrap();
+        }
+    }
+
+    /// A procedure under way goes first, and a deregistered UE does not register.
+    #[test]
+    fn a_context_near_the_wrap_waits_for_a_procedure_1086() {
+        let mut orch = establish_security_context();
+        orch.sec
+            .set_uplink_count(NasCount::from_u32(UPLINK_COUNT_END));
+        assert_eq!(orch.state.mm_substate(), MmSubState::RegisteredInitiated);
+        assert_eq!(orch.end_worn_out_context(), vec![]);
+        assert!(orch.sec.is_active(), "the registration goes on");
+        orch.state
+            .switch_mm_state(MmSubState::DeregisteredNormalService);
+        assert_eq!(orch.end_worn_out_context(), vec![]);
+        assert!(!orch.sec.is_active());
     }
 
     /// #861: a challenge that the UE has accepted is not good again after a restart,
