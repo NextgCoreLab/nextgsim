@@ -27,7 +27,7 @@ impl MmOrchestrator {
         if added {
             self.areas_without_slice.tais.push(tai);
         }
-        // The full list drops its oldest one.
+        // The full list drops its oldest one. So this one does not grow without an end.
         let forbidden = &self.forbidden_tais_roaming;
         let areas = &mut self.areas_without_slice.tais;
         areas.retain(|t| forbidden.contains(t));
@@ -51,8 +51,8 @@ impl MmOrchestrator {
         }
     }
 
-    /// The lists of forbidden tracking areas for RRC, when
-    /// [`Self::slicing_subscription_changed`] took some from them.
+    /// The lists of forbidden tracking areas for RRC, when a change of the subscribed slices
+    /// took some from them.
     pub fn take_forbidden_tais_update(&mut self) -> Option<MmOutput> {
         std::mem::take(&mut self.areas_without_slice.owed).then(|| self.forbidden_tais_output())
     }
@@ -199,5 +199,11 @@ mod tests {
         orch.slicing_subscription_changed();
         assert!(orch.forbidden_tais_roaming().contains(&HERE));
         assert!(!orch.forbidden_tais_roaming().contains(&THERE));
+
+        for n in 0..2 * FORBIDDEN_TAIS_MAX as u8 {
+            orch.forbid_tai_without_slice([0x99, 0xF9, 0x07, 0, 2, n]);
+        }
+        let areas = &orch.areas_without_slice.tais;
+        assert_eq!(areas, orch.forbidden_tais_roaming());
     }
 }
