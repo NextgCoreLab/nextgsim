@@ -1002,8 +1002,8 @@ impl UeApp {
                                 )
                                 .await
                             {
-                                // The registration starts once RRC says that the cell is a
-                                // suitable one now.
+                                // RRC says what the cell selection for that PLMN gives, and
+                                // the registration starts then.
                             } else if is_update {
                                 // A failed update's scheduled retry (T3511/T3502)
                                 // is bypassed only by a TAI change, and T3346 is
@@ -2047,7 +2047,12 @@ async fn select_plmn_on_cell(
     };
     info!("PLMN selection chose {plmn}: registering when a cell of it is suitable");
     plmn_selector.set_selected(plmn);
-    let message = RrcMessage::SetSelectedPlmn { plmn };
+    // When no cell of it is suitable, the answer brings the UE here again. This PLMN is not
+    // selected twice, so it goes on in limited service then.
+    let message = RrcMessage::SetSelectedPlmn {
+        plmn,
+        is_result_wanted: true,
+    };
     let _ = task_base.rrc_tx.send(message).await;
     true
 }
@@ -2090,7 +2095,10 @@ async fn perform_plmn_selection(
             // said should happen and nothing did.
             let _ = task_base
                 .rrc_tx
-                .send(RrcMessage::SetSelectedPlmn { plmn })
+                .send(RrcMessage::SetSelectedPlmn {
+                    plmn,
+                    is_result_wanted: false,
+                })
                 .await;
             // A UE still registered (5GMM-REGISTERED.PLMN-SEARCH after a #13
             // reject) updates its registration; a de-registered one registers
@@ -2897,8 +2905,10 @@ mod tests {
                 "{what}: once"
             );
             let mut told = Vec::new();
-            while let Ok(TaskMessage::Message(RrcMessage::SetSelectedPlmn { plmn })) =
-                rrc_rx.try_recv()
+            while let Ok(TaskMessage::Message(RrcMessage::SetSelectedPlmn {
+                plmn,
+                is_result_wanted: true,
+            })) = rrc_rx.try_recv()
             {
                 told.push(plmn);
             }
@@ -2907,6 +2917,81 @@ mod tests {
                 if selected { vec![visited] } else { vec![] },
                 "{what}"
             );
+        }
+    }
+
+    /// #1107: the UE waits for RRC after it has selected the visited PLMN. It registers normally
+    /// when the cell is a suitable one then, and for emergency services when it is not.
+    #[tokio::test]
+    async fn the_result_of_the_cell_selection_starts_the_registration_1107() {
+        use nextgsim_common::types::Tai;
+        use nextgsim_nas::ies::RegistrationType;
+        use nextgsim_ue::rrc::cell_selection::{CellCategory, Plmn};
+        use nextgsim_ue::TaskManager;
+
+        let visited = Plmn::new(999, 70, false);
+        for (result, expected) in [
+            (
+                CellCategory::AcceptableCell,
+                RegistrationType::EmergencyRegistration,
+            ),
+            (
+                CellCategory::SuitableCell,
+                RegistrationType::InitialRegistration,
+            ),
+        ] {
+            let config = UeConfig {
+                supi: Some(nextgsim_common::Supi::imsi("001010000000001")),
+                hplmn: nextgsim_common::Plmn::new(1, 1, false),
+                ..UeConfig::default()
+            };
+            let (task_manager, _app_rx, nas_rx, mut rrc_rx, _rls_rx) = TaskManager::new(config, 64);
+            let base = task_manager.task_base();
+            let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(16);
+            let (up_ready_tx, _up_ready_rx) = watch::channel(0);
+            let nas_tx = base.nas_tx.clone();
+            let nas = tokio::spawn(UeApp::run_nas_task(
+                base,
+                nas_rx,
+                tun_tx,
+                up_ready_tx,
+                Vec::new(),
+            ));
+            let camps = |cell_category| NasMessage::ActiveCellChanged {
+                previous_tai: Tai::default(),
+                serving_tai: Tai {
+                    plmn: nextgsim_common::Plmn::new(999, 70, false),
+                    tac: 1,
+                },
+                available_plmns: vec![visited],
+                serving_plmn: Some(visited),
+                cell_category,
+            };
+            // The next PLMN selection (true) or NAS message that RRC gets.
+            let mut next = async || loop {
+                let message = tokio::time::timeout(Duration::from_secs(60), rrc_rx.recv()).await;
+                match message.expect("NAS answers").expect("NAS runs") {
+                    TaskMessage::Message(RrcMessage::SetSelectedPlmn {
+                        plmn,
+                        is_result_wanted,
+                    }) => {
+                        assert!(plmn == visited && is_result_wanted);
+                        return None;
+                    }
+                    TaskMessage::Message(RrcMessage::UplinkNasDelivery { pdu, .. }) => {
+                        return Some(pdu.data()[3] & 0x07);
+                    }
+                    _ => {}
+                }
+            };
+            nas_tx
+                .send(camps(CellCategory::AcceptableCell))
+                .await
+                .unwrap();
+            assert_eq!(next().await, None, "it selects first");
+            nas_tx.send(camps(result)).await.unwrap();
+            assert_eq!(next().await, Some(expected as u8), "{result:?}");
+            nas.abort();
         }
     }
 

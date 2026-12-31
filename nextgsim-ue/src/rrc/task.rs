@@ -563,6 +563,8 @@ pub struct RrcTask {
     last_cell_selection: Option<Instant>,
     /// The category of the camp after the last cell selection that NAS could hear of
     last_camp_category: Option<CellCategory>,
+    /// NAS selected a PLMN and waits for the next cell selection (#1107)
+    is_selection_awaited: bool,
     /// NTN timing advance state (if operating via satellite)
     ntn_timing: Option<UeNtnTiming>,
     /// The serving cell's `ntn-Config`, which cell sent it, and when it arrived (#1066)
@@ -1006,6 +1008,7 @@ impl RrcTask {
             establishment_cause: 3, // mo-Data
             last_cell_selection: None,
             last_camp_category: None,
+            is_selection_awaited: false,
             ntn_timing: None,
             serving_ntn: None,
             ntn_no_place_logged: false,
@@ -1681,7 +1684,10 @@ impl RrcTask {
         if is_nas_told {
             self.last_camp_category = category.or(self.last_camp_category);
         }
-        if let Some(selected_cell) = selection.or(camp.filter(|_| becomes_suitable)) {
+        // So does a NAS that has selected a PLMN, whatever the camp is (#1107).
+        let is_awaited = is_nas_told && self.is_selection_awaited;
+        let is_news = becomes_suitable || is_awaited;
+        if let Some(selected_cell) = selection.or(camp.filter(|_| is_news)) {
             let old_cell = self.serving_cell_id;
             let old_tai = self.get_current_tai();
 
@@ -1730,8 +1736,9 @@ impl RrcTask {
                 return;
             }
 
-            // If the cell changed, or its category for the better, notify NAS
-            if old_cell != Some(selected_cell.cell_id) || becomes_suitable {
+            // If the cell changed, or its category for the better, or NAS waits, notify NAS
+            if old_cell != Some(selected_cell.cell_id) || is_news {
+                self.is_selection_awaited = false;
                 if let Err(e) = self
                     .task_base
                     .nas_tx
@@ -7776,7 +7783,10 @@ impl Task for RrcTask {
                             RrcMessage::ResumeRrcConnection => {
                                 self.handle_resume_request_from_nas().await;
                             }
-                            RrcMessage::SetSelectedPlmn { plmn } => {
+                            RrcMessage::SetSelectedPlmn {
+                                plmn,
+                                is_result_wanted,
+                            } => {
                                 // TS 23.122 §4.4.3 (issue #49): the PLMN NAS chose
                                 // becomes the one cell selection searches for. Before
                                 // this the RRC selector kept the configured home
@@ -7784,6 +7794,7 @@ impl Task for RrcTask {
                                 // available PLMN still could not camp on its cells.
                                 info!("Cell selection will now search for PLMN {plmn}");
                                 self.cell_selector.set_selected_plmn(Some(plmn));
+                                self.is_selection_awaited |= is_result_wanted;
                             }
                             RrcMessage::SetRegisteredPlmns {
                                 registered,
@@ -12276,6 +12287,56 @@ mod tests {
             Some(chosen),
             "cell selection must now search for the PLMN NAS chose"
         );
+    }
+
+    /// #1107: a NAS that waits for the result of its PLMN selection hears of the next cell
+    /// selection, once: also of the same cell, and when no cell of that PLMN is suitable.
+    #[test]
+    fn the_selection_of_a_plmn_has_one_result_1107() {
+        let config = test_config();
+        let home = CellPlmn::new(config.hplmn.mcc, config.hplmn.mnc, config.hplmn.long_mnc);
+        let (none, other) = (CellPlmn::new(310, 410, true), CellPlmn::new(262, 30, true));
+        for (plmn, is_result_wanted, expected) in [
+            (other, true, vec![CellCategory::AcceptableCell]),
+            (other, false, vec![]),
+            (home, true, vec![CellCategory::SuitableCell]),
+        ] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, _rls_rx) =
+                UeTaskBase::new(test_config(), 64);
+            let mut task = RrcTask::new(task_base);
+            let mut reports = || {
+                std::iter::from_fn(|| nas_rx.try_recv().ok())
+                    .filter_map(|message| match message {
+                        TaskMessage::Message(NasMessage::ActiveCellChanged {
+                            cell_category,
+                            ..
+                        }) => Some(cell_category),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            run_async(async {
+                task.cell_selector.set_selected_plmn(Some(none));
+                task.handle_signal_changed(1, -60).await;
+                task.force_cell_selection_now();
+                task.perform_cycle().await;
+                assert_eq!(reports(), [CellCategory::AcceptableCell], "it camps");
+
+                let (tx, rx) = mpsc::channel(4);
+                let message = RrcMessage::SetSelectedPlmn {
+                    plmn,
+                    is_result_wanted,
+                };
+                tx.send(TaskMessage::Message(message)).await.unwrap();
+                tx.send(TaskMessage::Shutdown).await.unwrap();
+                task.run(rx).await;
+                for _ in 0..3 {
+                    task.force_cell_selection_now();
+                    task.perform_cycle().await;
+                }
+                assert_eq!(reports(), expected, "{plmn}, wanted: {is_result_wanted}");
+            });
+        }
     }
 
     /// T300 establishment guard (issue #30, TS 38.331 §5.3.3.2 / §5.3.3.4):
