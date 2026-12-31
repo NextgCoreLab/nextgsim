@@ -1668,6 +1668,13 @@ impl RrcTask {
         // forbidden. NAS has to know: the UE gets normal service there (#1081). It is not told
         // during the cell search of a re-establishment, so a later round has to do it.
         let is_nas_told = self.reestablishment_proc.state() != ReestablishmentState::CellSearch;
+        if !is_nas_told && category == Some(CellCategory::AcceptableCell) {
+            // "Upon selecting a suitable NR cell" (TS 38.331 §5.3.7.3): the search goes on, and
+            // T311 ends it (#1109). The UE camps on this cell once it is in RRC_IDLE.
+            debug!("Re-establishment: the cell found is not a suitable one");
+            self.cell_selector.clear_camp();
+            return;
+        }
         let becomes_suitable = is_nas_told
             && self.last_camp_category == Some(CellCategory::AcceptableCell)
             && category == Some(CellCategory::SuitableCell);
@@ -2884,7 +2891,13 @@ impl RrcTask {
                 if self.reestablishment_proc.state() == ReestablishmentState::CellSearch
                     && self.serving_cell_id == Some(cell_id)
                 {
-                    self.send_reestablishment_request(cell_id).await;
+                    if self.cell_selector.camp_category(cell_id) == CellCategory::SuitableCell {
+                        self.send_reestablishment_request(cell_id).await;
+                    } else {
+                        // As in `perform_cell_selection`: the search goes on (#1109).
+                        self.serving_cell_id = None;
+                        self.cell_selector.clear_camp();
+                    }
                 }
             } else if self.reestablishment_proc.state() == ReestablishmentState::CellSearch
                 && self.serving_cell_id.is_none()
@@ -19236,6 +19249,94 @@ mod tests {
                 task.reestablishment_proc.t301_remaining().is_some(),
                 "T301 armed"
             );
+        });
+    }
+
+    /// #1109, TS 38.331 §5.3.7.3: the UE does not re-establish on a cell that is only an
+    /// acceptable one. It does when the cell gets suitable while T311 runs; when T311 expires
+    /// first, it camps on the cell and tells NAS.
+    #[test]
+    fn a_reestablishment_needs_a_suitable_cell_1109() {
+        for gets_suitable in [true, false] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 64);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                connected_with_broadcast_timers(&mut task, &mut rls_rx, 1, 1, 2000).await;
+                while rls_rx.try_recv().is_ok() {}
+                while nas_rx.try_recv().is_ok() {}
+                let home = task.cell_selector.get_cell(1).map(|cell| cell.sib1.plmn);
+                let another = Some(CellPlmn::new(310, 410, true));
+                task.cell_selector.set_selected_plmn(another);
+                task.handle_radio_link_failure(RlfCause::RadioLinkQualityLost)
+                    .await;
+                for _ in 0..2 {
+                    task.force_cell_selection_now();
+                    task.perform_cycle().await;
+                    assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "no request");
+                    assert_eq!(task.serving_cell_id, None);
+                    assert!(task.reestablishment_proc.is_in_progress());
+                }
+                while let Ok(TaskMessage::Message(message)) = nas_rx.try_recv() {
+                    let is_told = matches!(
+                        message,
+                        NasMessage::RadioLinkFailure | NasMessage::ActiveCellChanged { .. }
+                    );
+                    assert!(!is_told, "NAS is not told yet");
+                }
+
+                if gets_suitable {
+                    task.cell_selector.set_selected_plmn(home);
+                } else {
+                    task.reestablishment_proc.expire_guard_timers_for_test();
+                    task.check_guard_timers().await;
+                    assert_eq!(task.state_machine.state(), RrcState::Idle);
+                }
+                task.force_cell_selection_now();
+                task.perform_cycle().await;
+                assert_eq!(task.serving_cell_id, Some(1));
+                let request = next_uplink_rrc_opt(&mut rls_rx);
+                assert_eq!(request.is_some(), gets_suitable);
+                let reported = std::iter::from_fn(|| nas_rx.try_recv().ok())
+                    .filter_map(|message| match message {
+                        TaskMessage::Message(NasMessage::ActiveCellChanged {
+                            cell_category,
+                            ..
+                        }) => Some(cell_category),
+                        _ => None,
+                    })
+                    .next();
+                let camped = (!gets_suitable).then_some(CellCategory::AcceptableCell);
+                assert_eq!(reported, camped);
+            });
+        }
+    }
+
+    /// #1109: the same for a cell that was selected before its SIB1 came, and whose SIB1 has
+    /// another PLMN.
+    #[test]
+    fn a_reestablishment_needs_a_sib1_of_a_suitable_cell_1109() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            connected_with_broadcast_timers(&mut task, &mut rls_rx, 1, 1, 2000).await;
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_radio_link_failure(RlfCause::SignalLostToConnectedCell)
+                .await;
+            task.handle_signal_changed(1, i32::MIN).await;
+            task.handle_signal_changed(2, -60).await;
+            task.force_cell_selection_now();
+            task.perform_cycle().await;
+            assert_eq!(task.serving_cell_id, Some(2));
+            // Its SIB1 shows that the UE searches for another PLMN.
+            let another = Some(CellPlmn::new(310, 410, true));
+            task.cell_selector.set_selected_plmn(another);
+            let sib1 = OctetString::from_slice(&sib1_with_nci(0x20));
+            task.handle_downlink_rrc(2, RrcChannel::BcchDlSch, sib1)
+                .await;
+            assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "no request");
+            assert_eq!(task.serving_cell_id, None);
+            assert!(task.reestablishment_proc.is_in_progress());
         });
     }
 
