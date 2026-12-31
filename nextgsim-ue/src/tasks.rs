@@ -35,7 +35,7 @@ use crate::whereabouts::Whereabouts;
 use nextgsim_common::config::UeConfig;
 use nextgsim_common::geo::GeoLocation;
 use nextgsim_common::types::Tai;
-use nextgsim_common::OctetString;
+use nextgsim_common::{OctetString, SNssai};
 use nextgsim_rls::RrcChannel;
 use nextgsim_rrc::procedures::paging::FIVE_G_S_TMSI_LEN;
 
@@ -867,6 +867,9 @@ pub enum RrcMessage {
         /// with RRC inactive indication (TS 24.501 §4.5.4, nextgsim#743);
         /// `None` on a NAS signalling connection that is up.
         access_category: Option<AccessCategory>,
+        /// The NSSAI for the RRCSetupComplete when the message opens a connection
+        /// (TS 24.501 §4.6.2.3, #1103). Empty for none.
+        nssai: Vec<SNssai>,
     },
     /// RRC notify (from NAS)
     RrcNotify,
@@ -2941,6 +2944,7 @@ mod tests {
                 pdu_id: 1,
                 pdu: OctetString::from_slice(&[0x7e, 0x00, 0x42]),
                 access_category: None,
+                nssai: Vec::new(),
             })
             .await
             .unwrap();

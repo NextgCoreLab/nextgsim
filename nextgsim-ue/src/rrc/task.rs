@@ -87,7 +87,7 @@ use crate::tasks::{SemanticCodecMessage, SemanticTaskType};
 use crate::whereabouts::AppliedTiming;
 use nextgsim_common::frame_clock;
 use nextgsim_common::OctetString;
-use nextgsim_common::Plmn;
+use nextgsim_common::{Plmn, SNssai};
 use nextgsim_pdcp::srb_security::{MAC_I_LEN, SRB_HEADER_LEN};
 use nextgsim_rls::RrcChannel;
 use nextgsim_rrc::codec::{decode_rrc, BCCH_DL_SCH_Message, CellGroupConfig, RadioBearerConfig};
@@ -554,6 +554,9 @@ pub struct RrcTask {
     reported_serving_cell: Option<crate::nas::lcs::ServingCell>,
     /// Pending NAS PDU for initial message
     initial_nas_pdu: Option<OctetString>,
+    /// The NSSAI that the NAS gave with its last message (TS 24.501 §4.6.2.3, #1103). It
+    /// is for `initial_nas_pdu`: in RRC_CONNECTED nothing reads it.
+    initial_nas_nssai: Vec<SNssai>,
     /// RRC establishment cause
     establishment_cause: i64,
     /// Last cell selection attempt time
@@ -999,6 +1002,7 @@ impl RrcTask {
             reported_serving_measurement: None,
             reported_serving_cell: None,
             initial_nas_pdu: None,
+            initial_nas_nssai: Vec::new(),
             establishment_cause: 3, // mo-Data
             last_cell_selection: None,
             last_camp_category: None,
@@ -1664,6 +1668,13 @@ impl RrcTask {
         // forbidden. NAS has to know: the UE gets normal service there (#1081). It is not told
         // during the cell search of a re-establishment, so a later round has to do it.
         let is_nas_told = self.reestablishment_proc.state() != ReestablishmentState::CellSearch;
+        if !is_nas_told && category == Some(CellCategory::AcceptableCell) {
+            // "Upon selecting a suitable NR cell" (TS 38.331 §5.3.7.3): the search goes on, and
+            // T311 ends it (#1109). The UE camps on this cell once it is in RRC_IDLE.
+            debug!("Re-establishment: the cell found is not a suitable one");
+            self.cell_selector.clear_camp();
+            return;
+        }
         let becomes_suitable = is_nas_told
             && self.last_camp_category == Some(CellCategory::AcceptableCell)
             && category == Some(CellCategory::SuitableCell);
@@ -2880,7 +2891,13 @@ impl RrcTask {
                 if self.reestablishment_proc.state() == ReestablishmentState::CellSearch
                     && self.serving_cell_id == Some(cell_id)
                 {
-                    self.send_reestablishment_request(cell_id).await;
+                    if self.cell_selector.camp_category(cell_id) == CellCategory::SuitableCell {
+                        self.send_reestablishment_request(cell_id).await;
+                    } else {
+                        // As in `perform_cell_selection`: the search goes on (#1109).
+                        self.serving_cell_id = None;
+                        self.cell_selector.clear_camp();
+                    }
                 }
             } else if self.reestablishment_proc.state() == ReestablishmentState::CellSearch
                 && self.serving_cell_id.is_none()
@@ -4333,28 +4350,20 @@ impl RrcTask {
         // transfer the gNB triggers right after setup -- see
         // `handle_ue_capability_enquiry`.
 
-        // Advertise the UE's configured S-NSSAI(s) in RRCSetupComplete so the
-        // gNB can perform slice-aware AMF selection (TS 38.331 §6.2.2,
-        // TS 38.413 §8.6.1.2). An empty configured NSSAI signals none.
-        let configured = &self.task_base.config.configured_nssai.slices;
-        let s_nssai_list: Option<Vec<RrcSNssai>> = if configured.is_empty() {
-            None
-        } else {
-            Some(
-                configured
+        // TS 38.331 §5.3.3.4: "if upper layers provide one or more S-NSSAI", for the
+        // gNB's choice of an AMF (TS 38.413 §8.6.1.2)
+        let s_nssai_list: Option<Vec<RrcSNssai>> =
+            (!self.initial_nas_nssai.is_empty()).then(|| {
+                self.initial_nas_nssai
                     .iter()
                     .map(|s| RrcSNssai {
                         sst: s.sst,
                         sd: s.sd_as_u32(),
                     })
-                    .collect(),
-            )
-        };
+                    .collect()
+            });
         if let Some(ref list) = s_nssai_list {
-            info!(
-                "Signalling {} configured S-NSSAI(s) in RRCSetupComplete",
-                list.len()
-            );
+            info!("Signalling {} S-NSSAI(s) in RRCSetupComplete", list.len());
         }
 
         // TS 38.331 §5.3.3.4: the 5G-S-TMSI, of which the RRCSetupRequest may have
@@ -6437,6 +6446,18 @@ impl RrcTask {
         self.deliver_uplink_nas(pdu_id, pdu, None).await;
     }
 
+    /// [`Self::deliver_uplink_nas`] with the NSSAI for the RRCSetupComplete (#1103).
+    async fn deliver_uplink_nas_of(
+        &mut self,
+        pdu_id: u32,
+        pdu: OctetString,
+        access_category: Option<AccessCategory>,
+        nssai: Vec<SNssai>,
+    ) {
+        self.initial_nas_nssai = nssai;
+        self.deliver_uplink_nas(pdu_id, pdu, access_category).await;
+    }
+
     /// [`Self::handle_uplink_nas_delivery`] with the access category the NAS
     /// determined for the access attempt (TS 24.501 §4.5.4, nextgsim#743). From
     /// RRC_IDLE or RRC_INACTIVE the message makes an access attempt, which takes
@@ -7741,8 +7762,9 @@ impl Task for RrcTask {
                                 pdu_id,
                                 pdu,
                                 access_category,
+                                nssai,
                             } => {
-                                self.deliver_uplink_nas(pdu_id, pdu, access_category)
+                                self.deliver_uplink_nas_of(pdu_id, pdu, access_category, nssai)
                                     .await;
                             }
                             RrcMessage::LocationChanged => {
@@ -9157,6 +9179,37 @@ mod tests {
                 decode_rrc_setup_complete(complete.data()).expect("complete"),
             )
         })
+    }
+
+    /// #1103, TS 38.331 §5.3.3.4: the RRCSetupComplete has the S-NSSAIs that the NAS gave with
+    /// its message, not those of the configuration file, and no list without one.
+    #[test]
+    fn the_setup_complete_has_the_nssai_of_the_nas_1103() {
+        let mut config = test_config();
+        config.configured_nssai.slices = vec![SNssai::new(5)];
+        for nssai in [vec![], vec![SNssai::new(1), SNssai::with_sd(2, [0, 1, 2])]] {
+            let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(config.clone(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                task.handle_signal_changed(1, -60).await;
+                task.perform_cycle().await;
+                let nas = OctetString::from_slice(&[0x7E, 0x00, 0x41, 0x01]);
+                task.deliver_uplink_nas_of(1, nas, None, nssai.clone())
+                    .await;
+                next_uplink_rrc(&mut rls_rx);
+                let setup = OctetString::from_slice(&GOLDEN_RRC_SETUP_SRB1_TID0);
+                task.handle_downlink_rrc(1, RrcChannel::DlCcch, setup).await;
+                let (_, complete) = next_uplink_rrc(&mut rls_rx);
+                let complete = decode_rrc_setup_complete(complete.data()).expect("complete");
+                let sent = complete.s_nssai_list.map(|list| {
+                    let slices = list.iter().map(|s| (s.sst, s.sd));
+                    slices.collect::<Vec<_>>()
+                });
+                let wanted = (!nssai.is_empty()).then(|| vec![(1, None), (2, Some(0x0102))]);
+                assert_eq!(sent, wanted);
+            });
+        }
     }
 
     /// #871, TS 38.331 §5.3.3.3, §5.3.3.4: the 5G-S-TMSI goes in two parts, the
@@ -19196,6 +19249,94 @@ mod tests {
                 task.reestablishment_proc.t301_remaining().is_some(),
                 "T301 armed"
             );
+        });
+    }
+
+    /// #1109, TS 38.331 §5.3.7.3: the UE does not re-establish on a cell that is only an
+    /// acceptable one. It does when the cell gets suitable while T311 runs; when T311 expires
+    /// first, it camps on the cell and tells NAS.
+    #[test]
+    fn a_reestablishment_needs_a_suitable_cell_1109() {
+        for gets_suitable in [true, false] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 64);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                connected_with_broadcast_timers(&mut task, &mut rls_rx, 1, 1, 2000).await;
+                while rls_rx.try_recv().is_ok() {}
+                while nas_rx.try_recv().is_ok() {}
+                let home = task.cell_selector.get_cell(1).map(|cell| cell.sib1.plmn);
+                let another = Some(CellPlmn::new(310, 410, true));
+                task.cell_selector.set_selected_plmn(another);
+                task.handle_radio_link_failure(RlfCause::RadioLinkQualityLost)
+                    .await;
+                for _ in 0..2 {
+                    task.force_cell_selection_now();
+                    task.perform_cycle().await;
+                    assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "no request");
+                    assert_eq!(task.serving_cell_id, None);
+                    assert!(task.reestablishment_proc.is_in_progress());
+                }
+                while let Ok(TaskMessage::Message(message)) = nas_rx.try_recv() {
+                    let is_told = matches!(
+                        message,
+                        NasMessage::RadioLinkFailure | NasMessage::ActiveCellChanged { .. }
+                    );
+                    assert!(!is_told, "NAS is not told yet");
+                }
+
+                if gets_suitable {
+                    task.cell_selector.set_selected_plmn(home);
+                } else {
+                    task.reestablishment_proc.expire_guard_timers_for_test();
+                    task.check_guard_timers().await;
+                    assert_eq!(task.state_machine.state(), RrcState::Idle);
+                }
+                task.force_cell_selection_now();
+                task.perform_cycle().await;
+                assert_eq!(task.serving_cell_id, Some(1));
+                let request = next_uplink_rrc_opt(&mut rls_rx);
+                assert_eq!(request.is_some(), gets_suitable);
+                let reported = std::iter::from_fn(|| nas_rx.try_recv().ok())
+                    .filter_map(|message| match message {
+                        TaskMessage::Message(NasMessage::ActiveCellChanged {
+                            cell_category,
+                            ..
+                        }) => Some(cell_category),
+                        _ => None,
+                    })
+                    .next();
+                let camped = (!gets_suitable).then_some(CellCategory::AcceptableCell);
+                assert_eq!(reported, camped);
+            });
+        }
+    }
+
+    /// #1109: the same for a cell that was selected before its SIB1 came, and whose SIB1 has
+    /// another PLMN.
+    #[test]
+    fn a_reestablishment_needs_a_sib1_of_a_suitable_cell_1109() {
+        let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) = UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            connected_with_broadcast_timers(&mut task, &mut rls_rx, 1, 1, 2000).await;
+            while rls_rx.try_recv().is_ok() {}
+            task.handle_radio_link_failure(RlfCause::SignalLostToConnectedCell)
+                .await;
+            task.handle_signal_changed(1, i32::MIN).await;
+            task.handle_signal_changed(2, -60).await;
+            task.force_cell_selection_now();
+            task.perform_cycle().await;
+            assert_eq!(task.serving_cell_id, Some(2));
+            // Its SIB1 shows that the UE searches for another PLMN.
+            let another = Some(CellPlmn::new(310, 410, true));
+            task.cell_selector.set_selected_plmn(another);
+            let sib1 = OctetString::from_slice(&sib1_with_nci(0x20));
+            task.handle_downlink_rrc(2, RrcChannel::BcchDlSch, sib1)
+                .await;
+            assert!(next_uplink_rrc_opt(&mut rls_rx).is_none(), "no request");
+            assert_eq!(task.serving_cell_id, None);
+            assert!(task.reestablishment_proc.is_in_progress());
         });
     }
 

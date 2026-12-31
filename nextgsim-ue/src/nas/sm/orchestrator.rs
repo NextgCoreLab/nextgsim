@@ -400,6 +400,8 @@ pub enum SmOutput {
         ipv4: Option<[u8; 4]>,
         /// Interface identifier for the IPv6 link-local address, if any (#866)
         interface_id: Option<[u8; 8]>,
+        /// The value of its S-NSSAI IE, if any
+        s_nssai: Option<Vec<u8>>,
     },
     /// The established session is of type Ethernet, so it needs an interface for frames
     /// (TS 23.501 §5.6.10.2). Comes after `SessionEstablished`.
@@ -2254,6 +2256,8 @@ impl SmOrchestrator {
             }
         }
 
+        let asked = self.session(psi).and_then(|s| s.params.s_nssai.clone());
+        let s_nssai = acc.s_nssai.clone().or(asked);
         if let Some(s) = self.session_mut(psi) {
             s.state = PsState::Active;
             s.established_at = Some(std::time::Instant::now());
@@ -2284,6 +2288,7 @@ impl SmOrchestrator {
                 psi,
                 ipv4,
                 interface_id,
+                s_nssai,
             },
         ];
         if session_type == PduSessionTypeValue::Ethernet {
@@ -3189,7 +3194,8 @@ mod tests {
                 outs.contains(&SmOutput::SessionEstablished {
                     psi,
                     ipv4,
-                    interface_id
+                    interface_id,
+                    s_nssai: Some(vec![0x01]),
                 }),
                 "{session_type:?}: {outs:?}"
             );
@@ -3271,6 +3277,7 @@ mod tests {
                 psi,
                 ipv4: Some([10, 45, 0, 2]),
                 interface_id: None,
+                s_nssai: Some(vec![0x01]),
             }
         );
         let s = orch.session(psi).unwrap();
@@ -4624,6 +4631,7 @@ mod tests {
                 psi,
                 ipv4: Some([10, 45, 0, 2]),
                 interface_id: None,
+                s_nssai: Some(vec![0x01]),
             }],
             "the accept completes the establishment, with no 5GSM STATUS"
         );
@@ -5025,6 +5033,7 @@ mod tests {
             psi: *psi,
             ipv4: Some([10, 45, 0, 2]),
             interface_id: None,
+            s_nssai: Some(vec![0x01]),
         }));
         assert!(orch.retry_wanted_sessions().is_empty());
     }
@@ -5870,6 +5879,7 @@ mod tests {
                 psi,
                 ipv4: Some([10, 45, 0, 2]),
                 interface_id: None,
+                s_nssai: Some(vec![0x01]),
             }),
             "{outs:?}"
         );
@@ -5929,6 +5939,7 @@ mod tests {
             psi,
             ipv4: Some([10, 45, 0, 2]),
             interface_id: None,
+            s_nssai: Some(vec![0x01]),
         }));
         assert!(!orch.has_pending_retry());
     }
@@ -6098,6 +6109,7 @@ mod tests {
                 psi,
                 ipv4: Some([10, 45, 0, 2]),
                 interface_id: None,
+                s_nssai: Some(vec![0x01]),
             }),
             "{outs:?}"
         );
