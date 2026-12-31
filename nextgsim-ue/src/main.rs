@@ -586,6 +586,21 @@ impl UeApp {
         let mut mm_state_publisher = MmStatePublisher::new();
 
         loop {
+            // Whatever sent the last messages: their COUNTs may be used up.
+            let outs = orch.end_worn_out_context();
+            if !outs.is_empty() {
+                process_mm_outputs(
+                    outs,
+                    &mut orch,
+                    &mut sm_orch,
+                    &sm_session_params,
+                    &mut plmn_selector,
+                    &task_base,
+                    &tun_tx,
+                    &mut pdu_counter,
+                )
+                .await;
+            }
             // Published at the top of every iteration, so the state change any
             // arm made (Service Accept, RRC release, ...) reaches the TUN
             // forwarder before the next message is read. send_if_modified wakes

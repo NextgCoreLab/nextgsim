@@ -39,6 +39,13 @@ use nextgsim_nas::security::{
 
 use super::UpdateStatus;
 
+/// How many uplink NAS COUNT values one write of the state file covers. A UE that is killed
+/// skips at most this many. The AMF takes a step of up to 128, half of the 8-bit sequence number.
+pub const UPLINK_COUNT_RESERVE: u32 = 16;
+
+/// The NAS COUNT has 24 bits (TS 24.501 §4.4.3.1).
+pub(super) const NAS_COUNT_MAX: u32 = 0x00FF_FFFF;
+
 /// Errors from reading or writing the stored 5GMM state.
 #[derive(Debug)]
 pub enum StateFileError {
@@ -82,7 +89,9 @@ pub struct SecurityContextSnapshot {
     pub knas_int: Option<[u8; 16]>,
     /// K_NASenc (128-bit)
     pub knas_enc: Option<[u8; 16]>,
-    /// Uplink NAS COUNT as (overflow, sqn)
+    /// Uplink NAS COUNT as (overflow, sqn): the one for the next message (TS 24.501
+    /// §4.4.3.1). It is above all that were used, also while the UE runs
+    /// ([`UeStateSnapshot::reserve_uplink_counts`])
     pub uplink_count: (u16, u8),
     /// Downlink NAS COUNT as (overflow, sqn)
     pub downlink_count: (u16, u8),
@@ -445,6 +454,39 @@ impl UeStateSnapshot {
                 ..Self::default()
             });
         Self { sqn_ms, ..snapshot }.store(path)
+    }
+
+    /// Before the uplink NAS COUNT of `sec` is used: move the one in the file at `path`
+    /// [`UPLINK_COUNT_RESERVE`] ahead, so that a UE that is killed uses none twice. The downlink
+    /// one is written with it, the rest of the file stays as it is.
+    ///
+    /// Gives the stored COUNT. `None` when the file does not have the K_AMF of `sec`, or not any
+    /// more: near the wrap of the COUNT (§4.4.3.5) the context is taken out of the file, and a
+    /// UE that starts from it is authenticated.
+    pub fn reserve_uplink_counts(
+        path: &Path,
+        sec: &NasSecurityContext,
+    ) -> Result<Option<u32>, StateFileError> {
+        let Some(mut snapshot) = Self::load(path)? else {
+            return Ok(None);
+        };
+        let Some(stored) = snapshot.security.as_mut() else {
+            return Ok(None);
+        };
+        if stored.kamf.as_ref() != sec.keys().kamf() {
+            return Ok(None);
+        }
+        let ahead = sec.uplink_count().to_u32() + UPLINK_COUNT_RESERVE;
+        let reserved = (ahead <= NAS_COUNT_MAX).then_some(ahead);
+        if let Some(ahead) = reserved {
+            let (up, down) = (NasCount::from_u32(ahead), sec.downlink_count());
+            stored.uplink_count = (up.overflow, up.sqn);
+            stored.downlink_count = (down.overflow, down.sqn);
+        } else {
+            snapshot.security = None;
+        }
+        snapshot.store(path)?;
+        Ok(reserved)
     }
 
     /// Delete the parameters of the registration stored at `path`. SQN_MS, which is
