@@ -21,6 +21,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (#1066).
 - gNB and UE: a cell with `snpn_config` is for SNPN UEs only. Give a UE that is to use it a
   `snpn_config` too (#1079).
+- UE: without an NSSAI inclusion mode from the AMF the UE names no slice to the gNB, which then
+  chooses the AMF without it. The AMF of nextgcore sends none. With `default_nssai_inclusion_mode_c:
+  true` in the UE configuration the UE names its requested slices in its home PLMN after the first
+  registration there. The log line is now `Signalling {} S-NSSAI(s) in RRCSetupComplete`, without
+  the word "configured" (#1103).
+- With NIA3 the gNB and the UE have to be of the same release (#1096).
+- UE: `nr-cli <ue> ps-establish` refuses an unknown type or option, a missing value and an S-NSSAI
+  out of range, where it set up another session before. Check scripts that use it (#1099).
 
 ### Added
 - Demo D446C on the gNB (#485, feature `demo-d446c-agent-oauth`, key `d446c-agent-oauth`, modes
@@ -354,6 +362,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - UE: `no_default_session` in the configuration, off by default: an empty `sessions` means no PDU
   session. Without it the UE still establishes one IPv4 session with the DNN `internet`. Together
   with entries in `sessions` the UE refuses to start (#1088).
+- UE: `default_nssai_inclusion_mode_c` in the configuration, off by default: the home network
+  configures the UE for the NSSAI inclusion mode C (#1103).
 
 ### Changed
 - `sctp-proto` comes from nextgcore 8999e523. The gNB's userspace SCTP reports each end of an
@@ -469,6 +479,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - UE: a `snpn_config.nid` that is not 11 hexadecimal digits is refused at the start (#1079).
 - gNB, UE: a 6G flag that is on in a build without its cargo feature gives a warning at the start
   that names the feature (#1062).
+- UE: the slices in the RRCSetupComplete are those that the NAS gives, by the NSSAI inclusion mode
+  of TS 24.501 §4.6.2.3, and not the ones of the configuration file: the requested NSSAI, the
+  allowed one, those of the sessions with uplink data, or none. The mode of the REGISTRATION ACCEPT
+  is kept per network, also in the `state_file` (#1103).
 
 ### Fixed
 - A UE whose radio link is lost is now released, about 7 s after its last heartbeat (#915). Before,
@@ -791,6 +805,22 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   The COUNT in the file is up to 16 ahead of those in use, and the file is written once per 16
   uplink messages. Before the COUNT wraps the UE deletes the security context and registers again,
   so the network authenticates it (§4.4.3.5) (#1086).
+- UE: a PDU session establishment, modification or release that starts in CM-IDLE waits for a
+  SERVICE REQUEST, and so does the tracking report of an aerial UE. Before, the AMF dropped the
+  message (#1091).
+- UE: an AUTHENTICATION REJECT without an EAP message, which has 3 octets, is no longer dropped as
+  too short (#1093).
+- UE: a UE in RRC_INACTIVE that loses its cell stays suspended, selects a cell again and resumes
+  there. Before, it started a re-establishment and lost its connection (#1095).
+- gNB, UE: 128-NIA3 gives the MAC of the specification. Before, a UE or gNB with NIA3 worked only
+  against the simulator itself (#1096).
+- UE: the UE sets the Follow-on request when it has sessions, signalling or data to send after a
+  registration, and a request that meets the release of the connection is sent again. Before, a UE
+  that started again with a state file could stay without a session (#1098).
+- UE: `nr-cli <ue> ps-establish` asks for the session type and the slice that it is given, and takes
+  `--sd`. Before, each type became IPv4 and `--sst` had no effect (#1099).
+- UE: the REGISTRATION REQUEST says when its Requested NSSAI is made from the default configured
+  NSSAI (Network slicing indication, TS 24.501 §8.2.6.19) (#1104).
 
 ### Security
 - gNB and UE: the resumeMAC-I is not written to the log any more (#939).
