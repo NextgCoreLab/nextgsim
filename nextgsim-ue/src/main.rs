@@ -1568,6 +1568,7 @@ async fn process_mm_outputs(
                 in_registration,
             } => plmn_selector.on_steering_of_roaming(failed, in_registration),
             MmOutput::RegistrationFailed(cause) => {
+                use nextgsim_ue::rrc::cell_selection::plmn_from_bcd;
                 warn!("Registration failed: {:?} (#{})", cause, cause as u8);
                 // Only a reject that leaves the UE de-registered ends its
                 // registration on the PLMN. A mobility or periodic update
@@ -1579,6 +1580,20 @@ async fn process_mm_outputs(
                     plmn_selector.set_registered_plmn(None);
                     sync_registered_plmns(plmn_selector, task_base).await;
                     notify_rel18_registration(task_base, false).await;
+                    // RRC has the forbidden tracking areas by now, so its answer is an
+                    // acceptable cell, or a suitable one elsewhere (#1107).
+                    plmn_selector
+                        .set_forbidden(orch.forbidden_plmns().iter().map(plmn_from_bcd).collect());
+                    if let Some(plmn) =
+                        plmn_selector.plmn_after_refusal(orch.serving_tai_forbidden())
+                    {
+                        info!("Refused in the selected PLMN: back to limited service");
+                        let message = RrcMessage::SetSelectedPlmn {
+                            plmn,
+                            is_result_wanted: true,
+                        };
+                        let _ = task_base.rrc_tx.send(message).await;
+                    }
                 }
             }
             MmOutput::AuthenticationRejected => {
@@ -2046,7 +2061,7 @@ async fn select_plmn_on_cell(
         return false;
     };
     info!("PLMN selection chose {plmn}: registering when a cell of it is suitable");
-    plmn_selector.set_selected(plmn);
+    plmn_selector.set_selected_on_cell(plmn);
     // When no cell of it is suitable, the answer brings the UE here again. This PLMN is not
     // selected twice, so it goes on in limited service then.
     let message = RrcMessage::SetSelectedPlmn {
@@ -2991,6 +3006,92 @@ mod tests {
             assert_eq!(next().await, None, "it selects first");
             nas_tx.send(camps(result)).await.unwrap();
             assert_eq!(next().await, Some(expected as u8), "{result:?}");
+            nas.abort();
+        }
+    }
+
+    /// #1107: the normal registration in the selected PLMN is refused, and the UE goes on to one
+    /// for emergency services. RRC has the forbidden tracking area before it is asked for a cell.
+    #[tokio::test]
+    async fn a_refusal_in_the_selected_plmn_leads_to_limited_service_1107() {
+        use nextgsim_common::types::Tai;
+        use nextgsim_nas::ies::RegistrationType;
+        use nextgsim_nas::messages::mm::{Ie5gMmCause, MmCause, RegistrationReject};
+        use nextgsim_ue::rrc::cell_selection::{CellCategory, Plmn};
+        use nextgsim_ue::TaskManager;
+
+        let (home, visited) = (Plmn::new(1, 1, false), Plmn::new(999, 70, false));
+        for (cause, searched, areas) in [
+            (MmCause::NoSuitableCellsInTa, visited, 1),
+            (MmCause::PlmnNotAllowed, home, 0),
+        ] {
+            let config = UeConfig {
+                supi: Some(nextgsim_common::Supi::imsi("001010000000001")),
+                hplmn: nextgsim_common::Plmn::new(1, 1, false),
+                ..UeConfig::default()
+            };
+            let (task_manager, _app_rx, nas_rx, mut rrc_rx, _rls_rx) = TaskManager::new(config, 64);
+            let base = task_manager.task_base();
+            let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(16);
+            let (up_ready_tx, _up_ready_rx) = watch::channel(0);
+            let nas_tx = base.nas_tx.clone();
+            let nas = tokio::spawn(UeApp::run_nas_task(
+                base,
+                nas_rx,
+                tun_tx,
+                up_ready_tx,
+                Vec::new(),
+            ));
+            let camps = |cell_category| NasMessage::ActiveCellChanged {
+                previous_tai: Tai::default(),
+                serving_tai: Tai {
+                    plmn: nextgsim_common::Plmn::new(999, 70, false),
+                    tac: 1,
+                },
+                available_plmns: vec![visited],
+                serving_plmn: Some(visited),
+                cell_category,
+            };
+            let mut forbidden_areas = 0;
+            // The PLMN that RRC is to search for with an answer, or the type of a registration.
+            let mut next = async || loop {
+                let message = tokio::time::timeout(Duration::from_secs(60), rrc_rx.recv()).await;
+                match message.expect("NAS answers").expect("NAS runs") {
+                    TaskMessage::Message(RrcMessage::SetForbiddenTais { roaming, .. }) => {
+                        forbidden_areas = roaming.len();
+                    }
+                    TaskMessage::Message(RrcMessage::SetSelectedPlmn {
+                        plmn,
+                        is_result_wanted: true,
+                    }) => return (Some(plmn), None, forbidden_areas),
+                    TaskMessage::Message(RrcMessage::UplinkNasDelivery { pdu, .. }) => {
+                        return (None, Some(pdu.data()[3] & 0x07), forbidden_areas);
+                    }
+                    _ => {}
+                }
+            };
+            let normal = RegistrationType::InitialRegistration as u8;
+            let emergency = RegistrationType::EmergencyRegistration as u8;
+            nas_tx
+                .send(camps(CellCategory::AcceptableCell))
+                .await
+                .unwrap();
+            assert_eq!(next().await, (Some(visited), None, 0), "{cause:?}");
+            nas_tx
+                .send(camps(CellCategory::SuitableCell))
+                .await
+                .unwrap();
+            assert_eq!(next().await, (None, Some(normal), 0), "{cause:?}");
+            let mut reject = Vec::new();
+            RegistrationReject::new(Ie5gMmCause::new(cause)).encode(&mut reject);
+            let pdu = nextgsim_common::OctetString::from_slice(&reject);
+            nas_tx.send(NasMessage::NasDelivery { pdu }).await.unwrap();
+            assert_eq!(next().await, (Some(searched), None, areas), "{cause:?}");
+            nas_tx
+                .send(camps(CellCategory::AcceptableCell))
+                .await
+                .unwrap();
+            assert_eq!(next().await, (None, Some(emergency), areas), "{cause:?}");
             nas.abort();
         }
     }

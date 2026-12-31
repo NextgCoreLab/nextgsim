@@ -1228,6 +1228,8 @@ pub struct PlmnSelector {
     /// The PLMN of the last selection, which RRC searches for. Before the first one that is the
     /// home PLMN (#1107).
     selected: Option<Plmn>,
+    /// `selected` was chosen in limited service and has not led to a registration yet (#1107).
+    is_from_limited_service: bool,
     /// Manually chosen PLMN (manual mode)
     manual_selection: Option<Plmn>,
     /// Higher-priority PLMN search interval (timer T) in seconds
@@ -1260,6 +1262,7 @@ impl PlmnSelector {
             available: Vec::new(),
             serving_plmn: None,
             selected: None,
+            is_from_limited_service: false,
             manual_selection: None,
             hp_search_interval_secs: DEFAULT_HP_PLMN_SEARCH_INTERVAL_SECS,
             hp_search_elapsed_secs: 0,
@@ -1400,6 +1403,7 @@ impl PlmnSelector {
     pub fn set_registered_plmn(&mut self, plmn: Option<Plmn>) {
         self.registered_plmn = plmn;
         if plmn.is_some() {
+            self.is_from_limited_service = false;
             self.lowest_priority = None;
         }
         if plmn.is_none() || self.is_home_plmn(plmn.unwrap_or_default()) {
@@ -1494,6 +1498,30 @@ impl PlmnSelector {
         let searched = self.selected.unwrap_or(self.hplmn);
         self.select(&self.available)
             .filter(|plmn| category == CellCategory::AcceptableCell && *plmn != searched)
+    }
+
+    /// [`Self::set_selected`] for the result of [`Self::plmn_on_cell`].
+    pub fn set_selected_on_cell(&mut self, plmn: Plmn) {
+        self.set_selected(plmn);
+        self.is_from_limited_service = true;
+    }
+
+    /// The registration in the PLMN that was selected in limited service is refused (#1107): the
+    /// PLMN that RRC has to search for, so that the UE is in limited service again. That is the
+    /// home PLMN when the selected one is forbidden now, and the same one when only the tracking
+    /// area of the cell is (`is_area_forbidden`). `None` for any other refusal, and for a second one.
+    pub fn plmn_after_refusal(&mut self, is_area_forbidden: bool) -> Option<Plmn> {
+        let selected = self.selected.filter(|_| self.is_from_limited_service)?;
+        let plmn = if self.is_forbidden(selected) {
+            self.hplmn
+        } else if is_area_forbidden {
+            selected
+        } else {
+            return None;
+        };
+        self.is_from_limited_service = false;
+        self.selected = Some(plmn);
+        Some(plmn)
     }
 
     fn select_automatic(&self, available: &[Plmn]) -> Option<Plmn> {
@@ -1973,6 +2001,30 @@ mod tests {
         selector.set_available_plmns(vec![second]);
         selector.set_forbidden(vec![second]);
         assert_eq!(selector.plmn_on_cell(acceptable), None, "it is forbidden");
+    }
+
+    /// #1107: what RRC searches for after a refusal in the PLMN selected in limited service.
+    #[test]
+    fn a_refusal_leads_back_to_limited_service_once_1107() {
+        let selected = || {
+            let mut selector = PlmnSelector::new(HOME);
+            selector.set_selected_on_cell(VISITED);
+            selector
+        };
+        let mut selector = selected();
+        assert_eq!(selector.plmn_after_refusal(false), None, "another refusal");
+        assert_eq!(selector.plmn_after_refusal(true), Some(VISITED), "the area");
+        assert_eq!(selector.plmn_after_refusal(true), None, "once");
+        let mut selector = selected();
+        selector.set_forbidden(vec![VISITED]);
+        assert_eq!(selector.plmn_after_refusal(false), Some(HOME), "the PLMN");
+        let mut selector = selected();
+        selector.set_registered_plmn(Some(VISITED));
+        selector.set_registered_plmn(None);
+        assert_eq!(selector.plmn_after_refusal(true), None, "it was registered");
+        let mut selector = PlmnSelector::new(HOME);
+        selector.set_selected(HOME);
+        assert_eq!(selector.plmn_after_refusal(true), None, "its home PLMN");
     }
 
     #[test]
