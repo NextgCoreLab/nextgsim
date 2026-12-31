@@ -3138,8 +3138,15 @@ pub struct UeConfig {
     /// allows it only when it runs a single UE instance.
     #[serde(default)]
     pub sim_truth_log: Option<String>,
-    /// Default PDU sessions to establish
+    /// PDU sessions to establish after the registration. With an empty list the UE
+    /// establishes one IPv4 session with the DNN "internet", unless
+    /// `no_default_session` is set.
     pub sessions: Vec<SessionConfig>,
+    /// #1088: an empty `sessions` means no PDU session. The UE registers without one, and
+    /// establishes one only when it is asked to (`nr-cli <ue> ps-establish`). The UE
+    /// binary refuses it together with entries in `sessions`. `false` by default.
+    #[serde(default)]
+    pub no_default_session: bool,
     /// Configured NSSAI (network slices)
     pub configured_nssai: NetworkSlice,
     /// TUN interface name (optional)
@@ -3834,6 +3841,7 @@ impl Default for UeConfig {
             sim_route: None,
             sim_truth_log: None,
             sessions: Vec::new(),
+            no_default_session: false,
             configured_nssai: NetworkSlice::new(),
             tun_name: None,
             ursp_evaluation: false,
@@ -5024,6 +5032,7 @@ configured_nssai:
             supported_algs: SupportedAlgs::default(),
             gnb_search_list: vec!["192.168.1.1".to_string()],
             sessions: vec![SessionConfig::default()],
+            no_default_session: false,
             configured_nssai: NetworkSlice::new(),
             tun_name: Some("tun0".to_string()),
             ursp_evaluation: false,

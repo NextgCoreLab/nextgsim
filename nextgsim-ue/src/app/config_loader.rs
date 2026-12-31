@@ -66,6 +66,11 @@ pub enum ConfigValidationError {
     /// The simulated motion cannot be run
     #[error("Invalid simulated motion: {0}")]
     InvalidSimMotion(String),
+
+    /// `no_default_session` with entries in `sessions` (#1088)
+    #[error("no_default_session is set, but sessions has entries: remove one of them")]
+    SessionsWithoutDefault,
+
     /// Unusable `location` (#1066)
     #[error("{0}")]
     InvalidLocation(String),
@@ -234,6 +239,10 @@ pub fn validate_ue_config(config: &UeConfig) -> Result<(), ConfigValidationError
     }
     for entry in &config.gnb_search_list {
         crate::rls::task::parse_gnb_search_entry(entry).map_err(Refused::InvalidGnbAddress)?;
+    }
+
+    if config.no_default_session && !config.sessions.is_empty() {
+        return Err(Refused::SessionsWithoutDefault);
     }
 
     // #1066: one usable place at most.
@@ -652,6 +661,22 @@ configured_nssai:
         assert_eq!(config.hplmn.mcc, 310);
         assert_eq!(config.hplmn.mnc, 410);
         assert_eq!(config.gnb_search_list.len(), 1);
+    }
+
+    /// #1088: the setting is for an empty list; with entries it would hide them.
+    #[test]
+    fn no_default_session_goes_with_an_empty_list_only_1088() {
+        let mut config = valid_config();
+        config.no_default_session = true;
+        config.sessions = Vec::new();
+        assert_eq!(validate_ue_config(&config), Ok(()));
+        config.sessions = vec![nextgsim_common::config::SessionConfig::default()];
+        assert_eq!(
+            validate_ue_config(&config),
+            Err(ConfigValidationError::SessionsWithoutDefault)
+        );
+        config.no_default_session = false;
+        assert_eq!(validate_ue_config(&config), Ok(()));
     }
 
     #[test]

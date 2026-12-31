@@ -210,29 +210,62 @@ pub struct SmSessionParams {
     pub subscription_index: u8,
 }
 
-impl SmSessionParams {
-    /// Derive the default-session parameter list from the UE configuration.
-    /// When no session is configured a single IPv4 "internet" session with
-    /// the first configured slice is used.
-    pub fn from_config(config: &UeConfig) -> Vec<Self> {
-        let default_snssai = config.configured_nssai.slices.first().map(|s| {
-            let mut v = vec![s.sst];
-            if let Some(sd) = s.sd {
-                v.extend_from_slice(&sd);
-            }
-            v
-        });
-
-        if config.sessions.is_empty() {
-            return vec![Self {
-                session_type: PduSessionTypeValue::Ipv4,
-                ssc_mode: SscModeValue::SscMode1,
-                dnn: Some("internet".to_string()),
-                s_nssai: default_snssai,
-                emergency: false,
-                subscription_index: 0,
-            }];
+/// The first configured slice: that of a session without one of its own.
+fn default_snssai(config: &UeConfig) -> Option<Vec<u8>> {
+    config.configured_nssai.slices.first().map(|s| {
+        let mut v = vec![s.sst];
+        if let Some(sd) = s.sd {
+            v.extend_from_slice(&sd);
         }
+        v
+    })
+}
+
+impl SmSessionParams {
+    /// The session of a UE without `sessions`: IPv4, "internet", the first configured slice.
+    fn default_session(config: &UeConfig) -> Self {
+        Self {
+            session_type: PduSessionTypeValue::Ipv4,
+            ssc_mode: SscModeValue::SscMode1,
+            dnn: Some("internet".to_string()),
+            s_nssai: default_snssai(config),
+            emergency: false,
+            subscription_index: 0,
+        }
+    }
+
+    /// The session that `nr-cli ps-establish` asks for. The DNN, if it gives none, and the
+    /// slice are those of the first configured session, or of the default one.
+    pub fn requested(
+        config: &UeConfig,
+        session_type: PduSessionTypeValue,
+        dnn: Option<String>,
+    ) -> Self {
+        let base = Self::from_config(config).into_iter().next();
+        let base = base.unwrap_or_else(|| Self::default_session(config));
+        Self {
+            session_type,
+            ssc_mode: SscModeValue::SscMode1,
+            dnn: dnn.or(base.dnn),
+            s_nssai: base.s_nssai,
+            emergency: false,
+            // MINT (Rel-18, TS 23.761, #419): a CLI-triggered session is this
+            // instance's, so its subscription's.
+            subscription_index: config.subscription_index(),
+        }
+    }
+
+    /// The sessions to establish after the registration: those of the configuration, or
+    /// the default one when there is none and `no_default_session` is not set (#1088).
+    pub fn from_config(config: &UeConfig) -> Vec<Self> {
+        if config.sessions.is_empty() {
+            return if config.no_default_session {
+                Vec::new()
+            } else {
+                vec![Self::default_session(config)]
+            };
+        }
+        let default_snssai = default_snssai(config);
 
         config
             .sessions
@@ -4750,6 +4783,39 @@ mod tests {
         assert_eq!(params.len(), 1);
         assert_eq!(params[0].session_type, PduSessionTypeValue::Ipv4);
         assert_eq!(params[0].dnn.as_deref(), Some("internet"));
+    }
+
+    /// #1088: with the setting a UE has no session until it is asked for one, and that one
+    /// is not established again by itself.
+    #[test]
+    fn a_ue_can_register_without_a_session_1088() {
+        use nextgsim_common::types::SNssai;
+        let slices = vec![SNssai::with_sd(2, [0, 0, 7])];
+        let mut config = UeConfig {
+            configured_nssai: nextgsim_common::types::NetworkSlice { slices },
+            ..Default::default()
+        };
+        let default = SmSessionParams::from_config(&config);
+        let ipv6 = PduSessionTypeValue::Ipv6;
+        let by_default = SmSessionParams::requested(&config, ipv6, None);
+
+        config.no_default_session = true;
+        let none = SmSessionParams::from_config(&config);
+        assert!(none.is_empty());
+        let mut orch = SmOrchestrator::new();
+        assert!(orch.establish_default_sessions(&none).is_empty());
+        assert!(orch.retry_wanted_sessions().is_empty());
+        assert!(orch.active_sessions().is_empty());
+
+        let asked = SmSessionParams::requested(&config, ipv6, None);
+        assert_eq!(asked, by_default, "the setting changes nothing here");
+        assert_eq!(asked.dnn, default[0].dnn);
+        assert_eq!(asked.s_nssai.as_deref(), Some(&[2, 0, 0, 7][..]));
+        let named = SmSessionParams::requested(&config, ipv6, Some("ims".into()));
+        assert_eq!(named.dnn.as_deref(), Some("ims"));
+        one_request(&orch.start_establishment(asked));
+        assert_eq!(orch.active_sessions().len(), 1);
+        assert!(orch.wanted.is_empty());
     }
 
     // ========================================================================
