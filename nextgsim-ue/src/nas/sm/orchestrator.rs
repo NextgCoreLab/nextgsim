@@ -234,12 +234,13 @@ impl SmSessionParams {
         }
     }
 
-    /// The session that `nr-cli ps-establish` asks for. The DNN, if it gives none, and the
-    /// slice are those of the first configured session, or of the default one.
+    /// The session that `nr-cli ps-establish` asks for. A DNN or slice that it does not give
+    /// is that of the first configured session, or of the default one.
     pub fn requested(
         config: &UeConfig,
         session_type: PduSessionTypeValue,
         dnn: Option<String>,
+        s_nssai: Option<Vec<u8>>,
     ) -> Self {
         let base = Self::from_config(config).into_iter().next();
         let base = base.unwrap_or_else(|| Self::default_session(config));
@@ -247,7 +248,7 @@ impl SmSessionParams {
             session_type,
             ssc_mode: SscModeValue::SscMode1,
             dnn: dnn.or(base.dnn),
-            s_nssai: base.s_nssai,
+            s_nssai: s_nssai.or(base.s_nssai),
             emergency: false,
             // MINT (Rel-18, TS 23.761, #419): a CLI-triggered session is this
             // instance's, so its subscription's.
@@ -4835,7 +4836,7 @@ mod tests {
         };
         let default = SmSessionParams::from_config(&config);
         let ipv6 = PduSessionTypeValue::Ipv6;
-        let by_default = SmSessionParams::requested(&config, ipv6, None);
+        let by_default = SmSessionParams::requested(&config, ipv6, None, None);
 
         config.no_default_session = true;
         let none = SmSessionParams::from_config(&config);
@@ -4845,12 +4846,13 @@ mod tests {
         assert!(orch.retry_wanted_sessions().is_empty());
         assert!(orch.active_sessions().is_empty());
 
-        let asked = SmSessionParams::requested(&config, ipv6, None);
+        let asked = SmSessionParams::requested(&config, ipv6, None, None);
         assert_eq!(asked, by_default, "the setting changes nothing here");
         assert_eq!(asked.dnn, default[0].dnn);
         assert_eq!(asked.s_nssai.as_deref(), Some(&[2, 0, 0, 7][..]));
-        let named = SmSessionParams::requested(&config, ipv6, Some("ims".into()));
+        let named = SmSessionParams::requested(&config, ipv6, Some("ims".into()), Some(vec![2]));
         assert_eq!(named.dnn.as_deref(), Some("ims"));
+        assert_eq!(named.s_nssai, Some(vec![2]), "the slice asked for (#1099)");
         one_request(&orch.start_establishment(asked));
         assert_eq!(orch.active_sessions().len(), 1);
         assert!(orch.wanted.is_empty());
