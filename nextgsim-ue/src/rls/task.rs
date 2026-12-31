@@ -2755,6 +2755,11 @@ pub(crate) mod tests {
         assert!(task.truth_log.is_some(), "the config's path is opened");
         let before = crate::sim_truth::unix_ms(std::time::SystemTime::now());
         task.send_heartbeats().await;
+        // Two rounds in one millisecond have one line.
+        let first = crate::sim_truth::unix_ms(std::time::SystemTime::now());
+        while crate::sim_truth::unix_ms(std::time::SystemTime::now()) <= first {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         task.send_heartbeats().await;
         let after = crate::sim_truth::unix_ms(std::time::SystemTime::now());
         let text = std::fs::read_to_string(&path).expect("read");
