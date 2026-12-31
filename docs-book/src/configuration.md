@@ -293,7 +293,7 @@ tun_name: null
 | `supported_algs` | object | Yes | - | `nia1`, `nia2`, `nia3`, `nea1`, `nea2`, `nea3` (all six required) |
 | `gnb_search_list` | list of string | Yes | - | gNB RLS addresses: IPs or hostnames, optionally `:port` (default 4997). Hostnames are re-resolved periodically and on losing the cell. Must be non-empty (validated) |
 | `sessions` | list | Yes | - | PDU sessions to establish after registration. With `[]` the UE establishes one IPv4 session with the DNN `internet`, unless `no_default_session` is set |
-| `configured_nssai` | `{slices: [...]}` | Yes | - | Configured NSSAI |
+| `configured_nssai` | `{slices: [...]}` | Yes | - | Default configured NSSAI. The UE requests these slices until the network gives it a Configured NSSAI, and says so in the REGISTRATION REQUEST (Network slicing indication, TS 24.501 §9.11.3.36), so a network can answer with one |
 | `tun_name` | string | No | none | TUN interface name prefix: interfaces are `<tun_name><N>`, the lowest N free in the process (`uesimtun` gives `uesimtun0` first); unset gives `uesimtun<N>` |
 
 #### PDU sessions (`sessions[]`)

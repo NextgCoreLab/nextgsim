@@ -17,6 +17,7 @@
 
 use proptest::prelude::*;
 
+use crate::ies::ie1::{IeNetworkSlicingIndication, InformationElement1};
 use crate::messages::mm::{
     Abba, AuthenticationParameterAutn, AuthenticationParameterRand, AuthenticationRequest,
     Ie5gsMobileIdentity, IeNasSecurityAlgorithms, IeUeSecurityCapability, MobileIdentityType,
@@ -106,6 +107,7 @@ fn registration_request() -> impl Strategy<Value = RegistrationRequest> {
             any::<bool>(),
             proptest::option::of("[0-9A-F]{11}"),
             proptest::option::of(any::<[u8; 3]>()),
+            proptest::option::of((any::<bool>(), any::<bool>())),
         ),
     )
         .prop_map(
@@ -120,7 +122,7 @@ fn registration_request() -> impl Strategy<Value = RegistrationRequest> {
                 ue_status,
                 uplink_data_status,
                 pdu_session_status,
-                (n5gc_indication, nid, disaster_plmn),
+                (n5gc_indication, nid, disaster_plmn, slicing),
             )| {
                 let mut msg = RegistrationRequest::new(registration_type, ng_ksi, mobile_identity);
                 msg.non_current_ng_ksi = non_current_ng_ksi;
@@ -133,6 +135,10 @@ fn registration_request() -> impl Strategy<Value = RegistrationRequest> {
                 msg.n5gc_indication = n5gc_indication;
                 msg.nid = nid;
                 msg.disaster_plmn = disaster_plmn;
+                msg.network_slicing_indication = slicing.map(|(changed, created)| {
+                    let bits = u8::from(changed) | (u8::from(created) << 1);
+                    IeNetworkSlicingIndication::decode(bits).expect("two bits")
+                });
                 msg
             },
         )
@@ -250,6 +256,7 @@ proptest! {
         prop_assert_eq!(decoded.n5gc_indication, msg.n5gc_indication);
         prop_assert_eq!(&decoded.nid, &msg.nid);
         prop_assert_eq!(decoded.disaster_plmn, msg.disaster_plmn);
+        prop_assert_eq!(decoded.network_slicing_indication, msg.network_slicing_indication);
     }
 
     /// The encoding is a fixpoint: re-encoding what was decoded reproduces the
