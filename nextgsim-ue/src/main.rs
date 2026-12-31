@@ -786,42 +786,17 @@ impl UeApp {
                         }
                         NasMessage::NasDelivery { pdu } => {
                             info!("NAS delivery: len={}", pdu.len());
-
-                            // All downlink NAS arrives as 5GMM (EPD 0x7E):
-                            // 5GSM messages are carried inside DL NAS
-                            // Transport and dispatched to the SM
-                            // orchestrator via MmOutput::NotHandled. The
-                            // legacy raw-5GSM-over-RRC path was removed:
-                            // a strict peer always wraps N1 SM containers
-                            // (TS 24.501 Section 5.4.5).
-                            if pdu.len() >= 4 && pdu.data()[0] == 0x7E {
-                                {
-                                    let outs = orch.handle_downlink(pdu.data());
-                                    process_mm_outputs(
-                                        outs,
-                                        &mut orch,
-                                        &mut sm_orch,
-                                        &sm_session_params,
-                                        &mut plmn_selector,
-                                        &task_base,
-                                        &tun_tx,
-                                        &mut pdu_counter,
-                                    )
-                                    .await;
-                                    // A Service Accept brings the held 5GSM
-                                    // retransmissions out at once (#420 review)
-                                    let held = nextgsim_ue::nas::flush_held_sm(&orch, &mut sm_orch);
-                                    process_sm_outputs(held, &mut orch, &task_base, &tun_tx, &mut pdu_counter)
-                                        .await;
-                                }
-                            } else if pdu.len() >= 4 {
-                                warn!(
-                                    "Discarding NAS PDU with EPD 0x{:02x}: raw 5GSM over RRC is not accepted",
-                                    pdu.data()[0]
-                                );
-                            } else {
-                                warn!("NAS PDU too short: {} bytes", pdu.len());
-                            }
+                            take_downlink_nas(
+                                pdu.data(),
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
                         }
                         NasMessage::RrcConnectionSetup
                         | NasMessage::RrcConnectionResumed
@@ -1773,6 +1748,39 @@ async fn sync_as_identities(
             .send(RrcMessage::RegisteredIdentity { identity })
             .await;
     }
+}
+
+/// A downlink NAS message from RRC. All of them are 5GMM: a 5GSM one comes in a DL NAS
+/// TRANSPORT (TS 24.501 §5.4.5). [`MmOrchestrator::handle_downlink`] discards what is none, and
+/// what is too short: a plain message can have 3 octets only (#1093).
+///
+/// [`MmOrchestrator::handle_downlink`]: nextgsim_ue::nas::mm::MmOrchestrator::handle_downlink
+#[allow(clippy::too_many_arguments)]
+async fn take_downlink_nas(
+    pdu: &[u8],
+    orch: &mut nextgsim_ue::nas::mm::MmOrchestrator,
+    sm_orch: &mut nextgsim_ue::nas::sm::SmOrchestrator,
+    sm_session_params: &[nextgsim_ue::nas::sm::SmSessionParams],
+    plmn_selector: &mut nextgsim_ue::rrc::cell_selection::PlmnSelector,
+    task_base: &UeTaskBase,
+    tun_tx: &tokio::sync::mpsc::Sender<TunMessage>,
+    pdu_counter: &mut u32,
+) {
+    let outs = orch.handle_downlink(pdu);
+    process_mm_outputs(
+        outs,
+        orch,
+        sm_orch,
+        sm_session_params,
+        plmn_selector,
+        task_base,
+        tun_tx,
+        pdu_counter,
+    )
+    .await;
+    // A Service Accept brings the held 5GSM retransmissions out at once (#420 review).
+    let held = nextgsim_ue::nas::flush_held_sm(orch, sm_orch);
+    process_sm_outputs(held, orch, task_base, tun_tx, pdu_counter).await;
 }
 
 /// Deliver the outputs of a 5GSM procedure that the UE starts. Its request waits for a NAS
@@ -2816,6 +2824,54 @@ mod tests {
             }
             assert_eq!(messages, sent, "{cm_state:?}");
             assert_eq!(sm.has_held_retransmission(), sent == 0, "{cm_state:?}");
+        }
+    }
+
+    /// #1093, TS 24.501 §8.2.5: an AUTHENTICATION REJECT without an EAP message has 3 octets,
+    /// and ends the registration that waits for the answer to an AUTHENTICATION FAILURE.
+    #[tokio::test]
+    async fn an_authentication_reject_of_three_octets_is_taken_1093() {
+        use nextgsim_nas::ies::RegistrationType;
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
+        use nextgsim_ue::nas::sm::SmOrchestrator;
+        use nextgsim_ue::rrc::cell_selection::{Plmn, PlmnSelector};
+        use nextgsim_ue::TaskManager;
+
+        let config = UeConfig::default();
+        let (task_manager, _app_rx, _nas_rx, _rrc_rx, _rls_rx) =
+            TaskManager::new(config.clone(), 16);
+        let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+        let mut selector = PlmnSelector::new(Plmn::new(1, 1, false));
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
+        orch.start_registration(RegistrationType::InitialRegistration);
+        // An AUTN of another network: the MAC is wrong.
+        let request = [
+            &[0x7E, 0, 0x56, 0, 2, 0, 0, 0x21][..],
+            &[1; 16],
+            &[0x20, 16],
+            &[2; 16],
+        ];
+        for (pdu, waits) in [
+            (request.concat(), true),
+            (vec![0x7E, 0], true),
+            (vec![], true),
+            (vec![0x2E, 0, 0x58, 0], true),
+            (vec![0x7E, 0, 0x58], false),
+        ] {
+            take_downlink_nas(
+                &pdu,
+                &mut orch,
+                &mut SmOrchestrator::new(),
+                &[],
+                &mut selector,
+                &task_manager.task_base(),
+                &tun_tx,
+                &mut 0,
+            )
+            .await;
+            let timers = orch.timers();
+            let has_ended = (timers.t3520.is_running(), timers.t3247.is_running());
+            assert_eq!(has_ended, (waits, !waits), "{pdu:02x?}");
         }
     }
 
