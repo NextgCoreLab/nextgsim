@@ -32,6 +32,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use nextgsim_nas::ies::ie1::NssaiInclusionMode;
 use nextgsim_nas::messages::mm::{Ie5gsMobileIdentity, MobileIdentityType};
 use nextgsim_nas::security::{
     CipheringAlgorithm, IntegrityAlgorithm, NasCount, NasSecurityContext, SecurityContextType,
@@ -221,6 +222,53 @@ pub struct StoredConfiguredNssai {
     pub nssai: Vec<u8>,
 }
 
+/// The NSSAI inclusion mode for 3GPP access in a PLMN or SNPN (TS 24.501 §4.6.2.3, #1103).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredInclusionMode {
+    /// The PLMN identity, coded as in a TAI
+    pub plmn: [u8; 3],
+    /// The NID of an SNPN. `None` for a PLMN
+    #[serde(default)]
+    pub nid: Option<String>,
+    /// The mode
+    pub mode: StoredMode,
+}
+
+/// An NSSAI inclusion mode as stored: its letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoredMode {
+    /// Mode A
+    A,
+    /// Mode B
+    B,
+    /// Mode C
+    C,
+    /// Mode D
+    D,
+}
+
+impl From<NssaiInclusionMode> for StoredMode {
+    fn from(mode: NssaiInclusionMode) -> Self {
+        match mode {
+            NssaiInclusionMode::A => Self::A,
+            NssaiInclusionMode::B => Self::B,
+            NssaiInclusionMode::C => Self::C,
+            NssaiInclusionMode::D => Self::D,
+        }
+    }
+}
+
+impl From<StoredMode> for NssaiInclusionMode {
+    fn from(mode: StoredMode) -> Self {
+        match mode {
+            StoredMode::A => Self::A,
+            StoredMode::B => Self::B,
+            StoredMode::C => Self::C,
+            StoredMode::D => Self::D,
+        }
+    }
+}
+
 /// The 5GMM parameters TS 24.501 Annex C.1 requires to survive a restart.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UeStateSnapshot {
@@ -273,6 +321,10 @@ pub struct UeStateSnapshot {
     /// it was kept.
     #[serde(default)]
     pub configured_nssai: Vec<StoredConfiguredNssai>,
+    /// The NSSAI inclusion mode of each network that has one (#1103). They stay as the
+    /// configured NSSAIs do. Empty in a file written before they were kept.
+    #[serde(default)]
+    pub inclusion_modes: Vec<StoredInclusionMode>,
     /// What the home network sent to the UE through the AMF (#867). Empty in a file
     /// written before it was kept.
     #[serde(default)]
@@ -491,13 +543,14 @@ impl UeStateSnapshot {
 
     /// Delete the parameters of the registration stored at `path`. SQN_MS, which is
     /// the USIM's, and the configured NSSAIs, which are kept until the network sends
-    /// new ones (TS 24.501 §4.6.2.2 a)), stay, with the SUPI. So does what the home
+    /// new ones (TS 24.501 §4.6.2.2 a)), stay, with the NSSAI inclusion modes and the SUPI. So does what the home
     /// network sent, without the counters, which go with the K_AUSF.
     pub fn delete_registration(
         path: &Path,
         supi: &str,
         sqn_ms: [u8; 6],
         configured_nssai: &[StoredConfiguredNssai],
+        inclusion_modes: &[StoredInclusionMode],
         home_network: &StoredHomeNetwork,
     ) -> Result<(), StateFileError> {
         let home_network = StoredHomeNetwork {
@@ -507,6 +560,7 @@ impl UeStateSnapshot {
         };
         if sqn_ms == [0; 6]
             && configured_nssai.is_empty()
+            && inclusion_modes.is_empty()
             && home_network == StoredHomeNetwork::default()
         {
             return Self::remove(path);
@@ -515,6 +569,7 @@ impl UeStateSnapshot {
             supi: Some(supi.to_string()),
             sqn_ms,
             configured_nssai: configured_nssai.to_vec(),
+            inclusion_modes: inclusion_modes.to_vec(),
             home_network,
             ..Self::default()
         }
@@ -667,6 +722,11 @@ mod tests {
                 plmn: [0x99, 0xF9, 0x07],
                 nid: Some("7AB01234567".to_string()),
                 nssai: vec![0x01, 0x01, 0x04, 0x02, 0x00, 0x00, 0x07],
+            }],
+            inclusion_modes: vec![StoredInclusionMode {
+                plmn: [0x99, 0xF9, 0x07],
+                nid: Some("7AB01234567".to_string()),
+                mode: StoredMode::C,
             }],
         }
     }
@@ -862,29 +922,38 @@ mod tests {
             &supi,
             sqn_ms,
             &[],
+            &[],
             &StoredHomeNetwork::default(),
         )
         .unwrap();
         assert_eq!(load(), Some(alone), "only SQN_MS is kept");
         let configured = sample_snapshot().configured_nssai;
+        let modes = sample_snapshot().inclusion_modes;
         UeStateSnapshot::delete_registration(
             &path,
             &supi,
             [0; 6],
             &configured,
+            &modes,
             &StoredHomeNetwork::default(),
         )
         .unwrap();
         let expected = UeStateSnapshot {
             supi: Some(supi.clone()),
             configured_nssai: configured,
+            inclusion_modes: modes,
             ..UeStateSnapshot::default()
         };
-        assert_eq!(load(), Some(expected), "the configured NSSAIs are kept");
+        assert_eq!(
+            load(),
+            Some(expected),
+            "the configured NSSAIs and the modes are kept"
+        );
         UeStateSnapshot::delete_registration(
             &path,
             &supi,
             [0; 6],
+            &[],
             &[],
             &StoredHomeNetwork::default(),
         )

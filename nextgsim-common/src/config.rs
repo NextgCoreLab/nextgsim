@@ -3415,6 +3415,12 @@ pub struct UeConfig {
     /// that the network gives it. It names them in the log and does not use them to choose a cell.
     #[serde(default)]
     pub slice_groups: bool,
+    /// The home network configures the UE for the NSSAI inclusion mode C (TS 24.501 §4.6.2.3,
+    /// #1103; `DefaultNSSAIInclusionMode` of TS 24.368). After its first registration in the
+    /// home PLMN the UE names the requested slices to the gNB, in the RRCSetupComplete, unless
+    /// the AMF names another mode. Default `false`: mode D, and the gNB learns no slice.
+    #[serde(default)]
+    pub default_nssai_inclusion_mode_c: bool,
     /// Path to the file holding the 5GMM parameters TS 24.501 Annex C.1 wants
     /// kept in non-volatile memory: the 5G-GUTI, last visited registered TAI,
     /// 5GS update status and native 5G NAS security context.
@@ -3855,6 +3861,7 @@ impl Default for UeConfig {
             dl_arfcn: default_dl_arfcn(),
             racs_store_assigned_id: default_racs_store_assigned_id(),
             slice_groups: false,
+            default_nssai_inclusion_mode_c: false,
             require_broadcast_sib1: false,
             // No GNSS position by default: a non-NTN UE has nothing to
             // pre-compensate, and TS 38.300 §16.14.2.2 makes the absence
@@ -5044,6 +5051,7 @@ configured_nssai:
             plmn_hp_search_interval_secs: None,
             racs_store_assigned_id: default_racs_store_assigned_id(),
             slice_groups: false,
+            default_nssai_inclusion_mode_c: false,
             require_broadcast_sib1: false,
             eutra_neighbours: Vec::new(),
             eutra_b1_threshold_dbm: default_eutra_b1_threshold_dbm(),

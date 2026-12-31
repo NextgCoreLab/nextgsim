@@ -36,13 +36,17 @@ impl MmOrchestrator {
 
     /// The subscribed slices changed: what was rejected can be requested again, and what the
     /// UE has from other networks is out of date. Called before the slices of the same message
-    /// are stored. The default configured NSSAI stays.
+    /// are stored. The default configured NSSAI stays, the NSSAI inclusion modes of other networks
+    /// do not.
     pub(super) fn slicing_subscription_changed(&mut self) {
         info!("The subscribed slices changed: the rejected NSSAI is deleted");
         self.rejected_nssai.clear();
         let plmn = self.selected_plmn_bcd();
         let nid = &self.identity.snpn_nid;
         self.configured_nssai
+            .retain(|stored| stored.plmn == plmn && stored.nid == *nid);
+        self.inclusion
+            .stored
             .retain(|stored| stored.plmn == plmn && stored.nid == *nid);
         let areas = std::mem::take(&mut self.areas_without_slice.tais);
         if !areas.is_empty() {

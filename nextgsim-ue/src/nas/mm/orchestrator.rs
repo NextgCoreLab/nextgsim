@@ -33,8 +33,8 @@ use nextgsim_crypto::kdf::{
 use nextgsim_crypto::milenage::{compute_opc, Milenage};
 use nextgsim_nas::enums::{MmMessageType, SecurityHeaderType};
 use nextgsim_nas::ies::ie1::{
-    FollowOnRequest, IdentityType, Ie5gsRegistrationType, IeServiceType, PayloadContainerType,
-    RegistrationType, ServiceType,
+    FollowOnRequest, IdentityType, Ie5gsRegistrationType, IeServiceType, NssaiInclusionMode,
+    PayloadContainerType, RegistrationType, ServiceType,
 };
 use nextgsim_nas::messages::mm::ue_policy::{
     self as ue_policy, ManageUePolicyCommand, ManageUePolicyCommandReject, ManageUePolicyComplete,
@@ -1028,6 +1028,8 @@ pub struct MmOrchestrator {
     configured_nssai: Vec<StoredConfiguredNssai>,
     /// The slice groups (NSAG) of the network that gave them last
     slice_groups: slice_groups::SliceGroups,
+    /// Which NSSAI the lower layers get (§4.6.2.3)
+    inclusion: nssai_inclusion::InclusionModes,
     /// MICO mode and extended DRX (nextgcore #3632)
     power_saving: power_saving::PowerSaving,
     /// What the home network sent through the AMF (#867)
@@ -1283,6 +1285,7 @@ impl MmOrchestrator {
             registered_for_emergency: false,
             configured_nssai: Vec::new(),
             slice_groups: slice_groups::SliceGroups::default(),
+            inclusion: nssai_inclusion::InclusionModes::default(),
             power_saving: power_saving::PowerSaving::default(),
             home_network: HomeNetwork::default(),
             tai_list: None,
@@ -1354,6 +1357,7 @@ impl MmOrchestrator {
         let mut orch = Self::new(identity);
         orch.racs_store_assigned_id = config.racs_store_assigned_id;
         orch.slice_groups.supported = config.slice_groups;
+        orch.inclusion.home_default_is_c = config.default_nssai_inclusion_mode_c;
         orch.power_saving.asks = config.power_saving.clone();
         orch.configure_uav(config);
         let Some(ref path) = config.state_file else {
@@ -1620,6 +1624,7 @@ impl MmOrchestrator {
         }
         self.sqn_ms = snapshot.sqn_ms;
         self.configured_nssai.clone_from(&snapshot.configured_nssai);
+        self.inclusion.stored.clone_from(&snapshot.inclusion_modes);
         // §5.5.1.2.2 b) to d): a 5G-GUTI of a PLMN is for a PLMN, one of an SNPN for
         // an SNPN. With another one the UE registers with its SUCI.
         let usable = self.guti_is_usable(snapshot.guti.as_deref(), snapshot.guti_nid.as_deref());
@@ -1736,6 +1741,7 @@ impl MmOrchestrator {
             counters_nid: self.identity.snpn_nid.clone(),
             sqn_ms: self.sqn_ms,
             configured_nssai: self.configured_nssai.clone(),
+            inclusion_modes: self.inclusion.stored.clone(),
             home_network: self.stored_home_network(),
         }
     }
@@ -3889,6 +3895,7 @@ impl MmOrchestrator {
                 self.equivalent_plmns.len()
             );
         }
+        self.store_inclusion_mode(acc.nssai_inclusion_mode);
 
         // An update keeps what the registration is for.
         if !self.pending_is_registration_update() {
@@ -5094,6 +5101,7 @@ impl MmOrchestrator {
                 &self.identity.supi,
                 self.sqn_ms,
                 &self.configured_nssai,
+                &self.inclusion.stored,
                 &self.stored_home_network(),
             );
             if let Err(e) = kept {
@@ -9477,6 +9485,7 @@ fn access_category_of_registration(reg_type: RegistrationType) -> AccessCategory
 
 mod handover;
 mod home_network;
+mod nssai_inclusion;
 mod power_saving;
 mod slice_groups;
 mod slicing_change;

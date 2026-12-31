@@ -57,6 +57,7 @@ fn an_ethernet_session_gets_an_interface_for_frames_1024() {
             psi,
             ipv4: None,
             interface_id: None,
+            s_nssai: Some(vec![0x01]),
         }];
         wanted.extend(mtu.map(|payload_mtu| SmOutput::EthernetSession { psi, payload_mtu }));
         assert_eq!(outs, wanted, "{asked:?} {options:?}");
