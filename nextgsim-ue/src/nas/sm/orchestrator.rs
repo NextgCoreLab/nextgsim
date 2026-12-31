@@ -934,6 +934,17 @@ impl SmOrchestrator {
         outs
     }
 
+    /// What this layer has to send after a registration, `configured` being the sessions that
+    /// the UE asks for when it has none (nextgsim#1098).
+    pub fn signalling_after(&self, configured: bool) -> crate::nas::mm::SignallingAfter {
+        crate::nas::mm::SignallingAfter {
+            for_sessions: configured,
+            now: (configured && self.active_sessions().is_empty())
+                || self.has_held_retransmission()
+                || self.has_due_retry(),
+        }
+    }
+
     /// Whether a procedure timer's retransmission waits for a NAS signalling
     /// connection (#409 follow-up).
     pub fn has_held_retransmission(&self) -> bool {

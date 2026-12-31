@@ -21,7 +21,7 @@
 //! procedures and drive `tick()` once a second; it returns [`MmOutput`]
 //! values describing NAS PDUs to transmit and procedure outcomes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use tracing::{debug, error, info, warn};
 
@@ -988,6 +988,11 @@ pub struct MmOrchestrator {
     /// whose command sets RINMR (TS 24.501 §5.4.2.3) (#675).
     last_service_request: Option<Vec<u8>>,
     pending_reg_type: RegistrationType,
+    /// What the UE has to send after a registration, for the Follow-on request (#1098).
+    signalling_after: SignallingAfter,
+    /// The last ciphered uplink messages, each as sent and plain, for the ones that RRC
+    /// could not send (#1098).
+    ciphered_uplink: VecDeque<(Vec<u8>, Vec<u8>)>,
     registration_attempt_counter: u32,
     stored_guti: Option<Ie5gsMobileIdentity>,
     /// The NID of the SNPN that assigned `stored_guti`; `None` if a PLMN did
@@ -1264,6 +1269,8 @@ impl MmOrchestrator {
             registration_ul_count: None,
             last_service_request: None,
             pending_reg_type: RegistrationType::InitialRegistration,
+            signalling_after: SignallingAfter::default(),
+            ciphered_uplink: VecDeque::new(),
             registration_attempt_counter: 0,
             stored_guti: None,
             guti_nid: None,
@@ -3358,6 +3365,48 @@ impl MmOrchestrator {
         self.build_and_send_registration(reg_type)
     }
 
+    /// What the 5GSM layer has to send after a registration.
+    pub fn set_signalling_after(&mut self, after: SignallingAfter) {
+        self.signalling_after = after;
+    }
+
+    /// Whether the UE needs its connection after this registration, for signalling or uplink
+    /// data that waits (TS 24.501 §5.5.1.2.2, §5.5.1.3.2, nextgsim#1098). Without the
+    /// Follow-on request the AMF releases it (§5.3.1.3).
+    fn needs_connection_after(&self, reg_type: RegistrationType, non_allowed: bool) -> bool {
+        match reg_type {
+            RegistrationType::EmergencyRegistration => true,
+            RegistrationType::MobilityRegistrationUpdating
+            | RegistrationType::DisasterRoamingMobilityRegistrationUpdating
+            | RegistrationType::PeriodicRegistrationUpdating => {
+                !non_allowed
+                    && (self.signalling_after.now
+                        || self.has_location_report()
+                        || self.uplink_data_status_to_request().is_some())
+            }
+            // The UE has no session after it.
+            _ => self.signalling_after.for_sessions,
+        }
+    }
+
+    /// RRC could not send `pdu`: its connection had ended (nextgsim#1098). Returns the plain
+    /// message, once.
+    pub(in crate::nas) fn take_unsent(&mut self, pdu: &[u8]) -> Option<Vec<u8>> {
+        let at = self
+            .ciphered_uplink
+            .iter()
+            .position(|(sent, _)| sent == pdu)?;
+        self.ciphered_uplink.remove(at).map(|(_, plain)| plain)
+    }
+
+    /// The registration under way goes again: RRC could not send its request.
+    pub(in crate::nas) fn registration_not_sent(&mut self) -> Vec<MmOutput> {
+        if self.state.mm_substate() != MmSubState::RegisteredInitiated {
+            return Vec::new();
+        }
+        self.build_and_send_registration(self.pending_reg_type)
+    }
+
     /// Build, record and emit a Registration Request; arms T3510.
     fn build_and_send_registration(&mut self, reg_type: RegistrationType) -> Vec<MmOutput> {
         // TS 24.501 §5.1.3.2.1.2.1: none from 5GMM-NULL, whatever triggers it: a
@@ -3451,11 +3500,12 @@ impl MmOrchestrator {
             _ => None,
         };
         self.registration_uplink_data_status = uplink_data_status;
-        let follow_on = if uplink_data_status.is_some() {
-            FollowOnRequest::Pending
-        } else {
-            FollowOnRequest::NoPending
-        };
+        let follow_on =
+            if uplink_data_status.is_some() || self.needs_connection_after(reg_type, non_allowed) {
+                FollowOnRequest::Pending
+            } else {
+                FollowOnRequest::NoPending
+            };
         // §5.5.1.2.1: the type says that the registration is for disaster roaming.
         let disaster = self.is_for_disaster_roaming(reg_type);
         let registration_type = Ie5gsRegistrationType::new(
@@ -9140,6 +9190,7 @@ impl MmOrchestrator {
     fn protect_uplink(&mut self, plain: Vec<u8>, sht: SecurityHeaderType) -> Vec<u8> {
         self.reserve_uplink_counts();
         let count = *self.sec.uplink_count();
+        let kept = sht.is_ciphered().then(|| plain.clone());
         let mut payload = plain;
 
         if sht.is_ciphered() {
@@ -9177,8 +9228,25 @@ impl MmOrchestrator {
         out.extend_from_slice(&mac);
         out.push(count.sqn);
         out.extend_from_slice(&payload);
+        if let Some(plain) = kept {
+            self.ciphered_uplink.truncate(CIPHERED_UPLINK_KEPT - 1);
+            self.ciphered_uplink.push_front((out.clone(), plain));
+        }
         out
     }
+}
+
+/// How many of the last ciphered uplink messages the UE keeps for
+/// [`MmOrchestrator::take_unsent`]: RRC reports one at once.
+const CIPHERED_UPLINK_KEPT: usize = 8;
+
+/// What the 5GSM layer has to send after a registration (nextgsim#1098).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignallingAfter {
+    /// After an initial registration, which leaves no session: the UE has sessions to ask for
+    pub for_sessions: bool,
+    /// After an update: a session to ask for, or a request that waits
+    pub now: bool,
 }
 
 /// The K_AMF and the uplink NAS COUNT of a stored security context.
@@ -18355,6 +18423,108 @@ mod tests {
             let (_, sm_outs) = drive_sm_timers(&mut orch, &mut sm);
             assert_eq!(sm_outs, request, "{what}: the retransmission");
         }
+    }
+
+    /// nextgsim#1098, TS 24.501 §5.5.1.2.2, §5.5.1.3.2: the UE asks for its connection to
+    /// stay when it has something to send after the registration, and only then.
+    #[test]
+    fn a_registration_says_that_more_follows_1098() {
+        use RegistrationType::{
+            EmergencyRegistration, InitialRegistration, MobilityRegistrationUpdating,
+            PeriodicRegistrationUpdating,
+        };
+        let after = |for_sessions, now| SignallingAfter { for_sessions, now };
+        let follow_on = |reg_type, after, held_data: bool| {
+            let (mut orch, _) = idle_with_a_session_1091(false);
+            orch.set_signalling_after(after);
+            orch.held_uplink_data_status = held_data.then_some(1 << 1);
+            let outs = orch.build_and_send_registration(reg_type);
+            let (_, full) = open_registration_request(&orch, first_sent_pdu(&outs));
+            full.registration_type.follow_on_request_pending == FollowOnRequest::Pending
+        };
+        for reg_type in [MobilityRegistrationUpdating, PeriodicRegistrationUpdating] {
+            assert!(!follow_on(reg_type, after(true, false), false));
+            assert!(follow_on(reg_type, after(false, true), false), "signalling");
+            assert!(follow_on(reg_type, after(false, false), true), "user data");
+        }
+        assert!(follow_on(InitialRegistration, after(true, false), false));
+        assert!(!follow_on(InitialRegistration, after(false, false), false));
+        assert!(follow_on(EmergencyRegistration, after(false, false), false));
+    }
+
+    /// The 5GSM layer has something to send: a configured session that the UE does not have,
+    /// or a request that waits.
+    #[test]
+    fn what_5gsm_has_to_send_after_a_registration_1098() {
+        let (mut orch, mut sm) = idle_with_a_session_1091(false);
+        assert!(!sm.signalling_after(true).now, "it has its session");
+        assert!(sm.signalling_after(true).for_sessions);
+        let request = sm.start_release(1);
+        crate::nas::send_or_hold_sm(&mut orch, &mut sm, request);
+        assert!(sm.signalling_after(false).now, "a held request");
+        sm.release_all_locally();
+        assert!(sm.signalling_after(true).now, "no session");
+        assert_eq!(sm.signalling_after(false), SignallingAfter::default());
+    }
+
+    /// nextgsim#1098: a 5GSM request that RRC gets after the release goes again, after a
+    /// SERVICE REQUEST. The NAS can hear of the release later than of the request.
+    #[test]
+    fn a_5gsm_request_for_an_ended_connection_goes_again_1098() {
+        use crate::nas::{drive_sm_timers, flush_held_sm, send_or_hold_sm, uplink_not_sent};
+
+        for released_first in [true, false] {
+            let (mut orch, mut sm) = idle_with_a_session_1091(false);
+            orch.state_mut().switch_cm_state(CmState::Connected);
+            orch.secure_exchange = true;
+            let request = sm.start_release(1);
+            let (_, sent) = send_or_hold_sm(&mut orch, &mut sm, request.clone());
+            let crate::nas::sm::SmOutput::SendNasPdu(plain) = sent[0].clone() else {
+                panic!("{sent:?}");
+            };
+            let pdu = orch.protect_if_active(plain);
+            if released_first {
+                orch.on_nas_signalling_connection_released();
+            }
+            let mut mm_outs = uplink_not_sent(&mut orch, &mut sm, &pdu);
+            if !released_first {
+                assert!(mm_outs.is_empty(), "{mm_outs:?}");
+                orch.on_nas_signalling_connection_released();
+                mm_outs = drive_sm_timers(&mut orch, &mut sm).0;
+            }
+            assert!(is_service_request_1091(&mm_outs));
+            assert!(sm.has_held_retransmission());
+
+            // Told a second time, or of a message it does not know: nothing.
+            assert!(uplink_not_sent(&mut orch, &mut sm, &pdu).is_empty());
+
+            orch.on_rrc_connection_setup();
+            let mut plain = Vec::new();
+            ServiceAccept::new().encode(&mut plain);
+            orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+            assert_eq!(flush_held_sm(&orch, &mut sm), request);
+        }
+    }
+
+    /// nextgsim#1098: so does the registration update of a connected UE, now as an initial
+    /// NAS message.
+    #[test]
+    fn a_registration_for_an_ended_connection_goes_again_1098() {
+        let (mut orch, mut sm) = idle_with_a_session_1091(false);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        orch.secure_exchange = true;
+        let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+        let pdu = first_sent_pdu(&outs).to_vec();
+        assert_eq!(pdu[1], 2, "ciphered");
+        orch.on_nas_signalling_connection_released();
+        let outs = crate::nas::uplink_not_sent(&mut orch, &mut sm, &pdu);
+        let again = first_sent_pdu(&outs);
+        assert_eq!(again[1], 1, "not ciphered");
+        let (_, full) = open_registration_request(&orch, again);
+        assert_eq!(
+            full.registration_type.registration_type,
+            RegistrationType::MobilityRegistrationUpdating
+        );
     }
 
     /// Connected, a request goes at once. During a SERVICE REQUEST of another kind it waits

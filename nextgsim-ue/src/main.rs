@@ -462,6 +462,9 @@ impl UeApp {
         // established again, unless the config turns that off.
         sm_orch.set_reestablish_released_sessions(task_base.config.reestablish_configured_sessions);
         let sm_session_params = SmSessionParams::from_config(&task_base.config);
+        let has_own_sessions = sm_session_params
+            .iter()
+            .any(|p| p.subscription_index == task_base.config.subscription_index());
 
         // MINT (Rel-18, TS 23.761, #419): every subscription is its own UE
         // instance with its own RLS identity, RRC connection, NAS and TUN
@@ -612,6 +615,7 @@ impl UeApp {
             // The expiry of T3324 and the end of a connection change when the UE
             // listens for a page, with no message to send (nextgcore #3632).
             orch.set_has_emergency_session(sm_orch.has_emergency_session());
+            orch.set_signalling_after(sm_orch.signalling_after(has_own_sessions));
             sync_as_identities(&mut orch, &task_base).await;
             up_ready_tx.send_if_modified(|current| {
                 let changed = *current != ready;
@@ -828,6 +832,24 @@ impl UeApp {
                                 )
                                 .await;
                             }
+                        }
+                        NasMessage::UplinkNasNotSent { pdu } => {
+                            let outs = nextgsim_ue::nas::uplink_not_sent(
+                                &mut orch,
+                                &mut sm_orch,
+                                pdu.data(),
+                            );
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
                         }
                         NasMessage::HandoverContainer { attempt, contents } => {
                             let keys = orch.take_handover_container(&contents).map_err(|e| {
@@ -1481,9 +1503,8 @@ async fn process_mm_outputs(
                 // orchestrator (PSI/PTI allocation, T3580, UL NAS Transport
                 // wrapping all happen there)
                 if sm_orch.active_sessions().is_empty() {
-                    // Give the core a moment to finish the registration
-                    // path before requesting the PDU session
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    // At once: the REGISTRATION COMPLETE goes first on the same
+                    // connection, and a wait here would hide its release (#1098).
                     // MINT (Rel-18, TS 23.761, #419): this instance establishes
                     // the sessions the DNN map routes to its subscription; the
                     // others are another subscription's, in its own instance.

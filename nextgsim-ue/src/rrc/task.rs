@@ -4169,7 +4169,7 @@ impl RrcTask {
         // SecurityModeCommand (§5.3.3.4, #285).
         self.srb1_pdcp = None;
         self.srb2 = None;
-        self.held_uplink_nas.clear();
+        self.report_held_nas_unsent().await;
         // A suspension for a re-establishment does not outlive the connection it
         // was for: the next connection's SRB1 starts afresh (#348 run).
         self.srb1_suspended_for_reestablishment = false;
@@ -6459,6 +6459,11 @@ impl RrcTask {
             self.complete_rrc_setup().await;
             return;
         }
+        if self.state_machine.state() == RrcState::Idle && is_ciphered_nas(&pdu) {
+            info!("An uplink NAS message comes after its connection has ended: not sent");
+            self.report_unsent_nas(pdu).await;
+            return;
+        }
         // If not connected, this is initial NAS - start connection establishment
         if self.state_machine.state() == RrcState::Idle {
             self.nas_access_attempt = category;
@@ -6530,6 +6535,21 @@ impl RrcTask {
     async fn send_held_uplink_nas(&mut self) {
         for (pdu_id, pdu) in std::mem::take(&mut self.held_uplink_nas) {
             self.send_uplink_nas(pdu_id, pdu).await;
+        }
+    }
+
+    /// The connection ends: tell the NAS what [`Self::send_uplink_nas`] still keeps.
+    async fn report_held_nas_unsent(&mut self) {
+        for (_, pdu) in std::mem::take(&mut self.held_uplink_nas) {
+            self.report_unsent_nas(pdu).await;
+        }
+    }
+
+    /// Tell the NAS that `pdu` was not sent (`NasMessage::UplinkNasNotSent`).
+    async fn report_unsent_nas(&self, pdu: OctetString) {
+        let message = NasMessage::UplinkNasNotSent { pdu };
+        if let Err(e) = self.task_base.nas_tx.send(message).await {
+            error!("Failed to tell the NAS of a message not sent: {e}");
         }
     }
 
@@ -7414,7 +7434,7 @@ impl RrcTask {
         self.srb1_pdcp = None;
         self.srb1_suspended_for_reestablishment = false;
         self.srb2 = None;
-        self.held_uplink_nas.clear();
+        self.report_held_nas_unsent().await;
         self.reestablishment_awaiting_sib1 = None;
         self.inactive = None;
         self.suspended_in_cell_identity = None;
@@ -7913,6 +7933,16 @@ impl Task for RrcTask {
             self.state_machine.state(),
             self.cell_selector.cells().len()
         );
+    }
+}
+
+/// Whether an uplink NAS message is ciphered. An initial NAS message never is (TS 24.501
+/// §4.4.6), so such a message belongs to a connection that exists.
+fn is_ciphered_nas(pdu: &OctetString) -> bool {
+    match pdu.data() {
+        [0x7E, header, ..] => nextgsim_nas::enums::SecurityHeaderType::try_from(header & 0x0F)
+            .is_ok_and(|header| header.is_ciphered()),
+        _ => false,
     }
 }
 
@@ -9518,6 +9548,39 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// nextgsim#1098, TS 24.501 §4.4.6: a ciphered NAS message is for a connection that
+    /// exists. When that has ended, the NAS gets it back, and no connection starts with it.
+    #[test]
+    fn a_nas_message_for_an_ended_connection_goes_back_1098() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            camped_connected_and_keyed(&mut task, &mut rls_rx).await;
+            // One waits in RRC while the connection ends, one comes after that.
+            let waits = OctetString::from_slice(&[0x7E, 0x02, 1, 2, 3, 4, 5, 6]);
+            task.held_uplink_nas.push((1, waits.clone()));
+            task.handle_rrc_release().await;
+            while rls_rx.try_recv().is_ok() {}
+            let late = OctetString::from_slice(&[0x7E, 0x02, 1, 2, 3, 4, 6, 6]);
+            task.deliver_uplink_nas(2, late.clone(), None).await;
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
+            assert!(task.initial_nas_pdu.is_none() && !task.t300_running());
+            let mut back = Vec::new();
+            while let Ok(TaskMessage::Message(m)) = nas_rx.try_recv() {
+                if let NasMessage::UplinkNasNotSent { pdu } = m {
+                    back.push(pdu);
+                }
+            }
+            assert_eq!(back, [waits, late]);
+
+            // A SERVICE REQUEST, not ciphered, starts one.
+            let initial = OctetString::from_slice(&[0x7E, 0x01, 1, 2, 3, 4, 7, 0x7E, 0, 0x4C]);
+            task.deliver_uplink_nas(3, initial.clone(), None).await;
+            assert_eq!(task.initial_nas_pdu, Some(initial));
+        });
     }
 
     /// **#726**, TS 24.501 §5.3.1.4 b): the NAS asks for the suspended connection

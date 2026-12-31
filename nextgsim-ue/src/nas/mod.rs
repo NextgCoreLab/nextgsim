@@ -58,6 +58,33 @@ pub fn send_or_hold_sm(
     (connection_for_held_sm(mm, sm), sm_outs)
 }
 
+/// RRC could not send the ciphered message `pdu`, as its connection had ended
+/// (nextgsim#1098). Returns the messages that go instead.
+///
+/// The request of a 5GSM procedure is held as in [`send_or_hold_sm`], and a registration goes
+/// again. The release itself ends a SERVICE REQUEST and a de-registration, a location report
+/// has its own repetition, and an answer to the network ends with the connection.
+pub fn uplink_not_sent(
+    mm: &mut mm::MmOrchestrator,
+    sm: &mut sm::SmOrchestrator,
+    pdu: &[u8],
+) -> Vec<mm::MmOutput> {
+    use nextgsim_nas::enums::MmMessageType;
+
+    let Some(plain) = mm.take_unsent(pdu) else {
+        return Vec::new();
+    };
+    match plain.get(2).map(|kind| MmMessageType::try_from(*kind)) {
+        Some(Ok(MmMessageType::RegistrationRequest)) => mm.registration_not_sent(),
+        Some(Ok(MmMessageType::UlNasTransport)) => {
+            // Held also when the NAS has not heard of the release yet.
+            sm.hold_unsent(vec![sm::SmOutput::SendNasPdu(plain)], false, false);
+            connection_for_held_sm(mm, sm)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The SERVICE REQUEST for the 5GSM messages that wait for a connection, if any.
 fn connection_for_held_sm(
     mm: &mut mm::MmOrchestrator,
