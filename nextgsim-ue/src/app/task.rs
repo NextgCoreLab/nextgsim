@@ -15,7 +15,7 @@ use tracing::{debug, error, info, warn};
 
 use nextgsim_common::cli_server::{CliCommand, CliServer};
 
-use crate::app::{CliHandler, NasAction};
+use crate::app::{CliHandler, NasAction, PduSessionType};
 use crate::nas::mm::{MmState, MmStateMachine, MmSubState, RmState};
 use crate::tasks::{
     AppMessage, CmState, NasMessage, Task, TaskMessage, UeCliCommand, UeCliCommandType,
@@ -242,6 +242,7 @@ impl AppTask {
                 pti,
                 session_type,
                 apn,
+                s_nssai,
             } => {
                 info!(
                     "Initiating PDU session establishment: PSI={}, PTI={}, type={:?}, apn={:?}",
@@ -250,8 +251,9 @@ impl AppTask {
                 let msg = NasMessage::InitiatePduSessionEstablishment {
                     psi,
                     pti,
-                    session_type: format!("{session_type:?}"),
+                    session_type: session_type.into(),
                     apn,
+                    s_nssai,
                 };
                 if let Err(e) = self.task_base.nas_tx.send(msg).await {
                     error!("Failed to send PDU session establishment request: {}", e);
@@ -495,7 +497,8 @@ impl AppTask {
 /// - `timers` - Show active timers
 /// - `warnings` - Show the public warning messages received
 /// - `deregister [normal|switch-off|disable-5g|remove-sim]` - Deregister from network (`--switch-off`/`-s` also accepted)
-/// - `ps-establish [--type <type>] [--apn <apn>] [--sst <sst>]` - Establish PDU session
+/// - `ps-establish [<type>] [--type <type>] [--apn <apn>] [--sst <sst> [--sd <sd>]]` -
+///   Establish PDU session (`--dnn` is also accepted for `--apn`)
 /// - `ps-release <psi>` - Release PDU session
 /// - `ps-release-all` - Release all PDU sessions
 /// - `emergency-register` - Initiate emergency registration (from DEREGISTERED state)
@@ -551,37 +554,7 @@ pub fn parse_ue_cli_command(input: &str) -> Result<UeCliCommandType, String> {
                 cause: cause.unwrap_or(Cause::ExplicitDeregistration),
             })
         }
-        "ps-establish" => {
-            let mut session_type = None;
-            let mut apn = None;
-            let mut s_nssai = None;
-
-            let mut i = 1;
-            while i < tokens.len() {
-                match tokens[i] {
-                    "--type" | "-t" if i + 1 < tokens.len() => {
-                        session_type = Some(tokens[i + 1].to_string());
-                        i += 1;
-                    }
-                    "--apn" | "-a" if i + 1 < tokens.len() => {
-                        apn = Some(tokens[i + 1].to_string());
-                        i += 1;
-                    }
-                    "--sst" | "-s" if i + 1 < tokens.len() => {
-                        s_nssai = Some(tokens[i + 1].to_string());
-                        i += 1;
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-
-            Ok(UeCliCommandType::PsEstablish {
-                session_type,
-                apn,
-                s_nssai,
-            })
-        }
+        "ps-establish" => parse_ps_establish(&tokens[1..]),
         "ps-release" => {
             if tokens.len() < 2 {
                 return Err("ps-release requires a PSI argument".to_string());
@@ -604,6 +577,79 @@ pub fn parse_ue_cli_command(input: &str) -> Result<UeCliCommandType, String> {
         }
         _ => Err(format!("Unknown command: {}", tokens[0])),
     }
+}
+
+/// The options of `ps-establish` (nextgsim#1099). A value that the command cannot use is an
+/// error, as the session would be another one than asked for.
+fn parse_ps_establish(args: &[&str]) -> Result<UeCliCommandType, String> {
+    /// Takes a value once.
+    fn set<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), String> {
+        match slot.replace(value) {
+            Some(_) => Err(format!("ps-establish: more than one {what}")),
+            None => Ok(()),
+        }
+    }
+    let to_type = |value: &str| {
+        PduSessionType::from_str(value).ok_or_else(|| {
+            format!(
+                "Unknown session type: {value} (expected IPv4, IPv6, IPv4v6, Unstructured \
+                 or Ethernet)"
+            )
+        })
+    };
+
+    let (mut session_type, mut apn, mut sst, mut sd) = (None, None, None, None);
+    let mut args = args.iter();
+    while let Some(&option) = args.next() {
+        if !option.starts_with('-') {
+            // UERANSIM's form: the type without an option
+            set(&mut session_type, to_type(option)?, "session type")?;
+            continue;
+        }
+        let mut value = || {
+            args.next()
+                .copied()
+                .filter(|value| !value.starts_with('-'))
+                .ok_or_else(|| format!("{option} needs a value"))
+        };
+        match option {
+            "--type" | "-t" => set(&mut session_type, to_type(value()?)?, "session type")?,
+            "--apn" | "-a" | "--dnn" | "-n" => set(&mut apn, value()?.to_string(), "--apn")?,
+            "--sst" | "-s" => {
+                let value = value()?;
+                let number = value
+                    .parse::<u8>()
+                    .map_err(|_| format!("Invalid SST: {value} (expected 0 to 255)"))?;
+                set(&mut sst, number, "--sst")?;
+            }
+            "--sd" => {
+                let value = value()?;
+                let digits = value.strip_prefix("0x").unwrap_or(value);
+                let number = u32::from_str_radix(digits, 16)
+                    .ok()
+                    .filter(|_| digits.len() == 6 && !digits.starts_with('+'))
+                    .ok_or_else(|| format!("Invalid SD: {value} (expected 6 hex digits)"))?;
+                set(&mut sd, number, "--sd")?;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown option of ps-establish: {other} (expected --type, --apn, --sst \
+                     or --sd)"
+                ))
+            }
+        }
+    }
+    let s_nssai = match (sst, sd) {
+        (Some(sst), Some(sd)) => Some((u32::from(sst) << 24 | sd).to_be_bytes().to_vec()),
+        (Some(sst), None) => Some(vec![sst]),
+        (None, Some(_)) => return Err("--sd needs --sst".to_string()),
+        (None, None) => None,
+    };
+    Ok(UeCliCommandType::PsEstablish {
+        session_type,
+        apn,
+        s_nssai,
+    })
 }
 
 #[async_trait::async_trait]
@@ -770,34 +816,103 @@ mod tests {
         ));
     }
 
+    /// #1099: each option of `ps-establish` arrives, in UERANSIM's form too.
     #[test]
     fn test_parse_ps_establish_command() {
-        let cmd = parse_ue_cli_command("ps-establish").unwrap();
-        match cmd {
-            UeCliCommandType::PsEstablish {
+        use PduSessionType::{Ethernet, Ipv4, Ipv4v6, Ipv6, Unstructured};
+        let parsed = |options: &str| match parse_ue_cli_command(&format!("ps-establish {options}"))
+        {
+            Ok(UeCliCommandType::PsEstablish {
                 session_type,
                 apn,
                 s_nssai,
-            } => {
-                assert!(session_type.is_none());
-                assert!(apn.is_none());
-                assert!(s_nssai.is_none());
-            }
-            _ => panic!("Expected PsEstablish"),
+            }) => (session_type, apn, s_nssai),
+            other => panic!("{options}: {other:?}"),
+        };
+        assert_eq!(parsed(""), (None, None, None));
+        let internet = Some("internet".to_string());
+        assert_eq!(
+            parsed("--type IPv6 --apn internet --sst 2"),
+            (Some(Ipv6), internet.clone(), Some(vec![2]))
+        );
+        assert_eq!(
+            parsed("IPv4 --sst 1 --dnn internet"),
+            (Some(Ipv4), internet, Some(vec![1]))
+        );
+        for sd in ["0a0B0c", "0x0a0b0c"] {
+            let slice = parsed(&format!("--sd {sd} -s 255")).2;
+            assert_eq!(slice, Some(vec![255, 0x0A, 0x0B, 0x0C]));
         }
+        for (name, session_type) in [
+            ("ipv4", Ipv4),
+            ("IPv6", Ipv6),
+            ("IPv4v6", Ipv4v6),
+            ("Unstructured", Unstructured),
+            ("ethernet", Ethernet),
+        ] {
+            assert_eq!(parsed(&format!("-t {name}")).0, Some(session_type));
+        }
+    }
 
-        let cmd = parse_ue_cli_command("ps-establish --type IPv4 --apn internet").unwrap();
-        match cmd {
-            UeCliCommandType::PsEstablish {
+    /// #1099: what the command cannot use is an error, which names it.
+    #[test]
+    fn test_parse_ps_establish_refuses_1099() {
+        for (options, names) in [
+            ("--type IPv5", "IPv5"),
+            ("IPv5", "IPv5"),
+            ("IPv4 --type IPv6", "session type"),
+            ("--sst 256", "256"),
+            ("--sst one", "one"),
+            ("--sst", "--sst"),
+            ("--apn --sst 1", "--apn"),
+            ("--sst 1 --sst 2", "--sst"),
+            ("--sst 1 --sd 12345", "12345"),
+            ("--sst 1 --sd +12345", "+12345"),
+            ("--sst 1 --sd 00000g", "00000g"),
+            ("--sd 000001", "--sst"),
+            ("--slice 1", "--slice"),
+        ] {
+            let error = parse_ue_cli_command(&format!("ps-establish {options}")).unwrap_err();
+            assert!(error.contains(names), "{options}: {error}");
+        }
+    }
+
+    /// #1099: the type and the slice reach the NAS as they were asked for.
+    #[tokio::test]
+    async fn test_ps_establish_reaches_the_nas_1099() {
+        use nextgsim_nas::messages::sm::PduSessionTypeValue;
+
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, _rls_rx) =
+            UeTaskBase::new(UeConfig::default(), 16);
+        let task = AppTask::new_without_cli(task_base);
+        for (asked, sent) in [
+            (PduSessionType::Ipv4, PduSessionTypeValue::Ipv4),
+            (PduSessionType::Ipv6, PduSessionTypeValue::Ipv6),
+            (PduSessionType::Ipv4v6, PduSessionTypeValue::Ipv4v6),
+            (
+                PduSessionType::Unstructured,
+                PduSessionTypeValue::Unstructured,
+            ),
+            (PduSessionType::Ethernet, PduSessionTypeValue::Ethernet),
+        ] {
+            task.execute_nas_action(NasAction::EstablishPduSession {
+                psi: 1,
+                pti: 1,
+                session_type: asked,
+                apn: None,
+                s_nssai: Some(vec![2, 0, 0, 1]),
+            })
+            .await;
+            let Ok(TaskMessage::Message(NasMessage::InitiatePduSessionEstablishment {
                 session_type,
-                apn,
                 s_nssai,
-            } => {
-                assert_eq!(session_type, Some("IPv4".to_string()));
-                assert_eq!(apn, Some("internet".to_string()));
-                assert!(s_nssai.is_none());
-            }
-            _ => panic!("Expected PsEstablish"),
+                ..
+            })) = nas_rx.try_recv()
+            else {
+                panic!("{asked}: no request");
+            };
+            assert_eq!(session_type, sent);
+            assert_eq!(s_nssai, Some(vec![2, 0, 0, 1]));
         }
     }
 

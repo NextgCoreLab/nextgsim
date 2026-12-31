@@ -1185,23 +1185,20 @@ impl UeApp {
                             pti: _,
                             session_type,
                             apn,
+                            s_nssai,
                         } => {
                             // PSI and PTI are allocated by the SM
                             // orchestrator (TS 24.501 6.1.3.2 / 9.6); the
                             // CLI-provided hints are ignored
-                            use nextgsim_nas::messages::sm::PduSessionTypeValue;
-                            let requested_type = match session_type.as_str() {
-                                "IPv6" => PduSessionTypeValue::Ipv6,
-                                "IPv4v6" => PduSessionTypeValue::Ipv4v6,
-                                "Unstructured" => PduSessionTypeValue::Unstructured,
-                                "Ethernet" => PduSessionTypeValue::Ethernet,
-                                _ => PduSessionTypeValue::Ipv4,
-                            };
-                            let params =
-                                SmSessionParams::requested(&task_base.config, requested_type, apn);
+                            let params = SmSessionParams::requested(
+                                &task_base.config,
+                                session_type,
+                                apn,
+                                s_nssai,
+                            );
                             info!(
-                                "Initiating PDU session establishment: type={}, dnn={:?}",
-                                session_type, params.dnn
+                                "Initiating PDU session establishment: type={:?}, dnn={:?}, S-NSSAI {:?}",
+                                params.session_type, params.dnn, params.s_nssai
                             );
                             let outs = sm_orch.start_establishment(params);
                             send_or_hold_sm_outputs(
@@ -2801,7 +2798,7 @@ mod tests {
                 .switch_mm_state(MmSubState::RegisteredNormalService);
             orch.state_mut().switch_cm_state(cm_state);
             let mut sm = SmOrchestrator::new();
-            let params = SmSessionParams::requested(&config, PduSessionTypeValue::Ipv4, None);
+            let params = SmSessionParams::requested(&config, PduSessionTypeValue::Ipv4, None, None);
             let outs = sm.start_establishment(params);
             assert_eq!(outs.len(), 1);
             send_or_hold_sm_outputs(

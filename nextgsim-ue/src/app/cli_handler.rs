@@ -121,6 +121,18 @@ impl PduSessionType {
     }
 }
 
+impl From<PduSessionType> for nextgsim_nas::messages::sm::PduSessionTypeValue {
+    fn from(session_type: PduSessionType) -> Self {
+        match session_type {
+            PduSessionType::Ipv4 => Self::Ipv4,
+            PduSessionType::Ipv6 => Self::Ipv6,
+            PduSessionType::Ipv4v6 => Self::Ipv4v6,
+            PduSessionType::Unstructured => Self::Unstructured,
+            PduSessionType::Ethernet => Self::Ethernet,
+        }
+    }
+}
+
 impl fmt::Display for PduSessionType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -162,6 +174,8 @@ pub enum NasAction {
         session_type: PduSessionType,
         /// APN/DNN
         apn: Option<String>,
+        /// S-NSSAI: the SST, and the SD if one is given
+        s_nssai: Option<Vec<u8>>,
     },
     /// Initiate PDU session release
     ReleasePduSession {
@@ -281,7 +295,7 @@ impl CliHandler {
                 apn,
                 s_nssai,
             } => self.handle_ps_establish(
-                session_type.as_deref(),
+                *session_type,
                 apn.clone(),
                 s_nssai.clone(),
                 rm_state,
@@ -449,9 +463,9 @@ impl CliHandler {
     /// Handles the `ps-establish` command.
     fn handle_ps_establish(
         &mut self,
-        session_type: Option<&str>,
+        session_type: Option<PduSessionType>,
         apn: Option<String>,
-        _s_nssai: Option<String>,
+        s_nssai: Option<Vec<u8>>,
         rm_state: RmState,
         mm_state: MmState,
     ) -> (CliCommandResult, NasAction) {
@@ -475,10 +489,7 @@ impl CliHandler {
             );
         }
 
-        // Parse session type
-        let session_type = session_type
-            .and_then(PduSessionType::from_str)
-            .unwrap_or(PduSessionType::Ipv4);
+        let session_type = session_type.unwrap_or_default();
 
         // Allocate PTI
         let pti = match self.pt_manager.allocate() {
@@ -519,6 +530,7 @@ impl CliHandler {
                 pti,
                 session_type,
                 apn,
+                s_nssai,
             },
         )
     }
@@ -1079,9 +1091,9 @@ mod tests {
         let mut handler = CliHandler::new();
         let cmd = UeCliCommand {
             command: UeCliCommandType::PsEstablish {
-                session_type: Some("IPv4".to_string()),
+                session_type: Some(PduSessionType::Ipv6),
                 apn: Some("internet".to_string()),
-                s_nssai: None,
+                s_nssai: Some(vec![2]),
             },
             response_addr: None,
         };
@@ -1101,11 +1113,13 @@ mod tests {
                 pti,
                 session_type,
                 apn,
+                s_nssai,
             } => {
                 assert!((1..=15).contains(&psi));
                 assert!(pti >= 1);
-                assert_eq!(session_type, PduSessionType::Ipv4);
+                assert_eq!(session_type, PduSessionType::Ipv6);
                 assert_eq!(apn, Some("internet".to_string()));
+                assert_eq!(s_nssai, Some(vec![2]));
             }
             _ => panic!("Expected EstablishPduSession action"),
         }

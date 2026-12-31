@@ -318,12 +318,12 @@ pub enum UeCliCommandType {
     },
     /// Establish PDU session
     PsEstablish {
-        /// Session type (IPv4, IPv6, `IPv4v6`)
-        session_type: Option<String>,
+        /// Session type
+        session_type: Option<crate::app::PduSessionType>,
         /// APN/DNN
         apn: Option<String>,
-        /// S-NSSAI
-        s_nssai: Option<String>,
+        /// S-NSSAI: the SST, and the SD if one is given
+        s_nssai: Option<Vec<u8>>,
     },
     /// Release PDU session
     PsRelease {
@@ -677,10 +677,12 @@ pub enum NasMessage {
         psi: u8,
         /// Procedure transaction identity
         pti: u8,
-        /// Session type (e.g., "IPv4", "IPv6", "`IPv4v6`")
-        session_type: String,
+        /// Session type
+        session_type: nextgsim_nas::messages::sm::PduSessionTypeValue,
         /// APN/DNN (optional)
         apn: Option<String>,
+        /// S-NSSAI (optional): the SST, and the SD if one is given
+        s_nssai: Option<Vec<u8>>,
     },
     /// Initiate PDU session release (from App)
     InitiatePduSessionRelease {
