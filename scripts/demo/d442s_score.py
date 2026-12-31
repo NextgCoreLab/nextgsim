@@ -42,8 +42,9 @@ The arms (K's are the first seven; the rest are compose-only):
                      UE; amfd's one HandoverRequired inside [t_c - 1.3 s,
                      t_c + 0.45 s] then `relocated`; the UE's handover
                      command before any A3 entering for pci 32;
-                     isac-hints sent/acted; 20/20 pings; one
-                     truth-associated objectId; no AF event; no UE
+                     isac-hints counting one sent and one acted, its
+                     record that hint or a refusal after it; 20/20 pings;
+                     one truth-associated objectId; no AF event; no UE
                      identity in senf's log, the capture or the notifies.
   no-hints           senf logs the HINT `not sent (no-hints)`, the capture
                      holds none, gnb-west logs `no HINT received yet` once,
@@ -481,7 +482,7 @@ def arm_main(run, s):
     elif t_c is None:
         s.fail(f"{L}: no t_c (the truth never reaches the point equidistant from both gNBs)")
     check_command_before_a3(run, s, L)
-    check_isac_record(run, s, L, oid, "sent", None, "acted")
+    check_isac_acted(run, s, L, oid)
     check_pings(run, s, L)
     check_no_af_event(run, s, L)
     a.check_privacy(run, s)
@@ -662,6 +663,20 @@ def check_isac_acted_once(run, s, label):
     s.facts["isac_counters_west"] = c
     s.check(got[:2] == (1, 1) and not got[2], f"{label}: isac-hints counted one sent, one acted, none failed",
             f"{label}: isac-hints counters sent/acted/failed are {got}, expected (1, 1, 0)")
+
+
+def check_isac_acted(run, s, label, oid):
+    """One hint sent and one acted, and oid's record is that hint, or a refusal
+    after the act: senfd repeats the HINT each second until 1 s past the
+    crossing, and the record is the object's latest decision."""
+    check_isac_acted_once(run, s, label)
+    rec = ((isac_hints(run.isac["west"]) or {}).get("hints") or {}).get(oid) or {}
+    acted = next((ms for ms, _, d in gnb_hints(run.west, oid) if d.startswith("acted (UE ")), None)
+    if rec.get("decision") == "refused" and acted is not None and rec.get("t_ms", 0) >= acted:
+        s.facts["isac_hints_west"] = rec
+        s.ok(f"{label}: isac-hints obj={oid} refused/{rec.get('reason')} after the act")
+    else:
+        check_isac_record(run, s, label, oid, "sent", None, "acted")
 
 
 def arm_off_all(run, s):
