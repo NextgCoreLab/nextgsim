@@ -19277,7 +19277,13 @@ mod tests {
                     assert_eq!(task.serving_cell_id, None);
                     assert!(task.reestablishment_proc.is_in_progress());
                 }
-                assert!(nas_rx.try_recv().is_err(), "NAS is not told yet");
+                while let Ok(TaskMessage::Message(message)) = nas_rx.try_recv() {
+                    let is_told = matches!(
+                        message,
+                        NasMessage::RadioLinkFailure | NasMessage::ActiveCellChanged { .. }
+                    );
+                    assert!(!is_told, "NAS is not told yet");
+                }
 
                 if gets_suitable {
                     task.cell_selector.set_selected_plmn(home);

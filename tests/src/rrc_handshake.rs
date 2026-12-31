@@ -469,6 +469,7 @@ async fn nea2_command_sent(
 
     let (ue_base, _ue_app_rx, ue_nas_rx, _ue_rrc_rx, mut ue_rls_rx) = UeTaskBase::new(
         UeConfig {
+            hplmn: gnb_config().plmn,
             as_security_enabled: true,
             ..UeConfig::default()
         },
