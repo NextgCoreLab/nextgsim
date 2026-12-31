@@ -1204,7 +1204,7 @@ impl UeApp {
                             // PSI and PTI are allocated by the SM
                             // orchestrator (TS 24.501 6.1.3.2 / 9.6); the
                             // CLI-provided hints are ignored
-                            use nextgsim_nas::messages::sm::{PduSessionTypeValue, SscModeValue};
+                            use nextgsim_nas::messages::sm::PduSessionTypeValue;
                             let requested_type = match session_type.as_str() {
                                 "IPv6" => PduSessionTypeValue::Ipv6,
                                 "IPv4v6" => PduSessionTypeValue::Ipv4v6,
@@ -1212,22 +1212,8 @@ impl UeApp {
                                 "Ethernet" => PduSessionTypeValue::Ethernet,
                                 _ => PduSessionTypeValue::Ipv4,
                             };
-                            let dnn = apn.clone().or_else(|| {
-                                sm_session_params.first().and_then(|p| p.dnn.clone())
-                            });
-                            // MINT (Rel-18, TS 23.761, #419): a CLI-triggered
-                            // session is this instance's, so its subscription's.
-                            let subscription_index = task_base.config.subscription_index();
-                            let params = SmSessionParams {
-                                session_type: requested_type,
-                                ssc_mode: SscModeValue::SscMode1,
-                                dnn,
-                                s_nssai: sm_session_params
-                                    .first()
-                                    .and_then(|p| p.s_nssai.clone()),
-                                emergency: false,
-                                subscription_index,
-                            };
+                            let params =
+                                SmSessionParams::requested(&task_base.config, requested_type, apn);
                             info!(
                                 "Initiating PDU session establishment: type={}, dnn={:?}",
                                 session_type, params.dnn

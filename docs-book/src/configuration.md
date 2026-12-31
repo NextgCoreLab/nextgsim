@@ -292,7 +292,7 @@ tun_name: null
 | `imei`, `imei_sv` | string | No | none | Device identities |
 | `supported_algs` | object | Yes | - | `nia1`, `nia2`, `nia3`, `nea1`, `nea2`, `nea3` (all six required) |
 | `gnb_search_list` | list of string | Yes | - | gNB RLS addresses: IPs or hostnames, optionally `:port` (default 4997). Hostnames are re-resolved periodically and on losing the cell. Must be non-empty (validated) |
-| `sessions` | list | Yes | - | PDU sessions to establish after registration; may be `[]` |
+| `sessions` | list | Yes | - | PDU sessions to establish after registration. With `[]` the UE establishes one IPv4 session with the DNN `internet`, unless `no_default_session` is set |
 | `configured_nssai` | `{slices: [...]}` | Yes | - | Configured NSSAI |
 | `tun_name` | string | No | none | TUN interface name prefix: interfaces are `<tun_name><N>`, the lowest N free in the process (`uesimtun` gives `uesimtun0` first); unset gives `uesimtun<N>` |
 
@@ -366,6 +366,7 @@ sessions:
 | `plmn_hp_search_interval_secs` | u32 | none | Higher-priority PLMN search timer T; clamped to 6 min..8 h |
 | `ursp_evaluation` | bool | false | Evaluate URSP rules (TS 24.526 §5.2) to pick DNN, S-NSSAI, SSC mode and session type. Off: sessions come from `sessions` only |
 | `ursp_rules` | list | `[]` | Locally configured URSP rules: `precedence` (lower goes first), `traffic_descriptor` (text) and `route_descriptors`, a list of `{s_nssai, dnn, session_type, ssc_mode}` |
+| `no_default_session` | bool | false | An empty `sessions` means no PDU session (#1088): the UE registers without one and establishes one only when asked to, with `nr-cli <ue> ps-establish`. Together with entries in `sessions` it is refused at the start |
 | `reestablish_configured_sessions` | bool | true | Establish a configured PDU session (`sessions`) again after the network released it by synchronisation: a PDU session status IE in a Registration Accept, Service Accept or Service Reject marking it inactive, or a Modification Reject #43 (#608). It goes out after 2 s, doubled up to 64 s while the network keeps releasing it within 64 s of its establishment, and after any back-off timer. A session released with `ps-release` is not re-established |
 | `ursp_os_id`, `ursp_os_app_id` | string | none | The OS Id / OS App Id the UE reports to URSP evaluation (the simulator detects no applications) |
 | `location` | object | none | Where the UE is: `latitude_deg`, `longitude_deg` (required), `altitude_m`, `speed_m_s`, `heading_deg`. On a [satellite cell](#a-cell-on-a-satellite) the delay, the timing advance and the Doppler pre-compensation follow from it. The `location` command of `nr-cli` changes it. Unset: no pre-compensation, logged |

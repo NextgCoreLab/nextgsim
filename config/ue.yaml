@@ -74,7 +74,9 @@ supported_algs:
 gnb_search_list:
   - "172.23.0.100"
 
-# Default PDU sessions to establish after registration
+# Default PDU sessions to establish after registration. With an empty list the UE
+# establishes one IPv4 session with the DNN "internet"; for a UE without a session set
+# `sessions: []` and `no_default_session: true`.
 sessions:
   - type: Ipv4
     s_nssai:

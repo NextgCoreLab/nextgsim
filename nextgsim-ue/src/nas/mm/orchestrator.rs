@@ -9079,7 +9079,7 @@ impl MmOrchestrator {
     /// ngKSI and registers again, unprotected, so that the network authenticates it. The PDU
     /// sessions stay. A deregistered UE only deletes the context.
     ///
-    /// Asked between two events, so [`UPLINK_COUNT_END`] leaves COUNTs for the messages of one
+    /// Asked between two events, so `UPLINK_COUNT_END` leaves COUNTs for the messages of one
     /// event and for a procedure that is under way, which is waited for. With 5G-IA0 the COUNT
     /// may wrap.
     pub fn end_worn_out_context(&mut self) -> Vec<MmOutput> {
