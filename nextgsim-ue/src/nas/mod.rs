@@ -38,12 +38,35 @@ pub fn drive_sm_timers(
     mm: &mut mm::MmOrchestrator,
     sm: &mut sm::SmOrchestrator,
 ) -> (Vec<mm::MmOutput>, Vec<sm::SmOutput>) {
-    use nextgsim_nas::ies::ie1::ServiceType;
-
     let connected = mm.state().is_connected();
     let sm_outs = sm.tick_with_transport(connected, sm_transport_ready(mm));
+    (connection_for_held_sm(mm, sm), sm_outs)
+}
+
+/// What goes now of `outs`, the start of a UE-requested 5GSM procedure (nextgsim#1091).
+///
+/// In 5GMM-IDLE an UL NAS TRANSPORT is not an initial NAS message (TS 24.501 §5.3.1.1), so
+/// the AMF would drop it. The request is held as a retransmission is ([`drive_sm_timers`]),
+/// and the UE sends a SERVICE REQUEST first (§5.6.1.1). Returns the MM and SM outputs to
+/// deliver, in that order.
+pub fn send_or_hold_sm(
+    mm: &mut mm::MmOrchestrator,
+    sm: &mut sm::SmOrchestrator,
+    outs: Vec<sm::SmOutput>,
+) -> (Vec<mm::MmOutput>, Vec<sm::SmOutput>) {
+    let sm_outs = sm.hold_unsent(outs, mm.state().is_connected(), sm_transport_ready(mm));
+    (connection_for_held_sm(mm, sm), sm_outs)
+}
+
+/// The SERVICE REQUEST for the 5GSM messages that wait for a connection, if any.
+fn connection_for_held_sm(
+    mm: &mut mm::MmOrchestrator,
+    sm: &sm::SmOrchestrator,
+) -> Vec<mm::MmOutput> {
+    use nextgsim_nas::ies::ie1::ServiceType;
+
     let substate = mm.state().mm_substate();
-    let mm_outs = if connected || !sm.has_held_retransmission() {
+    if mm.state().is_connected() || !sm.has_held_retransmission() {
         Vec::new()
     } else if sm.has_held_emergency_retransmission()
         && matches!(
@@ -54,12 +77,21 @@ pub fn drive_sm_timers(
         // §5.6.1.1 / §5.6.1.2: service type "emergency services", which a UE
         // in 5GMM-REGISTERED.LIMITED-SERVICE may still ask for (#424 review)
         mm.start_service_request(ServiceType::EmergencyServices, None)
-    } else if substate == mm::MmSubState::RegisteredNormalService {
-        mm.start_service_request(ServiceType::Signalling, None)
     } else {
-        Vec::new()
-    };
-    (mm_outs, sm_outs)
+        signalling_connection(mm)
+    }
+}
+
+/// A SERVICE REQUEST for signalling, from 5GMM-IDLE in 5GMM-REGISTERED.NORMAL-SERVICE.
+fn signalling_connection(mm: &mut mm::MmOrchestrator) -> Vec<mm::MmOutput> {
+    use nextgsim_nas::ies::ie1::ServiceType;
+
+    if mm.state().is_connected()
+        || mm.state().mm_substate() != mm::MmSubState::RegisteredNormalService
+    {
+        return Vec::new();
+    }
+    mm.start_service_request(ServiceType::Signalling, None)
 }
 
 /// Whether a 5GSM message can go now: a NAS signalling connection, and not
@@ -83,19 +115,34 @@ pub fn drive_location_events(
     now: std::time::Duration,
     position: [f64; 3],
 ) -> Vec<mm::MmOutput> {
-    use nextgsim_nas::ies::ie1::ServiceType;
-
     mm.observe_location(now, position);
     if !mm.has_location_report() {
         Vec::new()
     } else if sm_transport_ready(mm) {
         mm.take_location_reports()
-    } else if !mm.state().is_connected()
-        && mm.state().mm_substate() == mm::MmSubState::RegisteredNormalService
-    {
-        mm.start_service_request(ServiceType::Signalling, None)
     } else {
+        signalling_connection(mm)
+    }
+}
+
+/// Send the UAV tracking report that is `due`, which `build` makes; call once a second
+/// (nextgsim#1091). From 5GMM-IDLE the UE asks for a connection first, as for a location
+/// report.
+pub fn drive_uav_report(
+    mm: &mut mm::MmOrchestrator,
+    due: &mut bool,
+    build: impl FnOnce(&mut mm::MmOrchestrator) -> Option<Vec<u8>>,
+) -> Vec<mm::MmOutput> {
+    if !*due {
         Vec::new()
+    } else if sm_transport_ready(mm) {
+        *due = false;
+        build(mm)
+            .map(mm::MmOutput::SendNasPdu)
+            .into_iter()
+            .collect()
+    } else {
+        signalling_connection(mm)
     }
 }
 
@@ -128,16 +175,11 @@ pub fn drive_session_retries(
     mm: &mut mm::MmOrchestrator,
     sm: &mut sm::SmOrchestrator,
 ) -> (Vec<mm::MmOutput>, Vec<sm::SmOutput>) {
-    use nextgsim_nas::ies::ie1::ServiceType;
-
     if !sm.has_due_retry() || mm.state().mm_substate() != mm::MmSubState::RegisteredNormalService {
         return (Vec::new(), Vec::new());
     }
     if mm.state().is_connected() {
         return (Vec::new(), sm.retry_wanted_sessions());
     }
-    (
-        mm.start_service_request(ServiceType::Signalling, None),
-        Vec::new(),
-    )
+    (signalling_connection(mm), Vec::new())
 }

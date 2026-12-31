@@ -538,6 +538,7 @@ impl UeApp {
         // position is the configured flight altitude at a fixed simulated
         // coordinate so the AMF geofence is exercised end to end.
         let mut uav_report_ticks: u64 = 0;
+        let mut uav_report_due = false;
         let uav_report_position: (f64, f64, f64) = task_base
             .config
             .uav_config
@@ -739,27 +740,29 @@ impl UeApp {
                     if orch.state().is_registered() {
                         uav_report_ticks += 1;
                         // Report at ~5 s cadence after registration.
-                        if uav_report_ticks.is_multiple_of(5) {
-                            let caa_id = uav_report_remote_id(uav);
-                            // Default flight position: the configured max
-                            // altitude at a fixed simulated coordinate, so the
-                            // report exercises the AMF geofence end to end.
-                            let (lat, lon, alt) = uav_report_position;
-                            if let Some(pdu) =
-                                orch.build_uav_tracking_report(&caa_id, lat, lon, alt, 1)
-                            {
-                                pdu_counter += 1;
-                                let _ = task_base
-                                    .rrc_tx
-                                    .send(RrcMessage::UplinkNasDelivery {
-                                        pdu_id: pdu_counter,
-                                        pdu: pdu.into(),
-                                        access_category: orch.access_category(),
-                                    })
-                                    .await;
-                            }
-                        }
+                        uav_report_due |= uav_report_ticks.is_multiple_of(5);
                     }
+                    let caa_id = uav_report_remote_id(uav);
+                    // Default flight position: the configured max altitude at a
+                    // fixed simulated coordinate, so the report exercises the AMF
+                    // geofence end to end.
+                    let (lat, lon, alt) = uav_report_position;
+                    let mm_outs = nextgsim_ue::nas::drive_uav_report(
+                        &mut orch,
+                        &mut uav_report_due,
+                        |orch| orch.build_uav_tracking_report(&caa_id, lat, lon, alt, 1),
+                    );
+                    process_mm_outputs(
+                        mm_outs,
+                        &mut orch,
+                        &mut sm_orch,
+                        &sm_session_params,
+                        &mut plmn_selector,
+                        &task_base,
+                        &tun_tx,
+                        &mut pdu_counter,
+                    )
+                    .await;
                 }
 
                 // Higher-priority PLMN periodic search (TS 23.122 4.4.3.3)
@@ -1141,6 +1144,7 @@ impl UeApp {
                             // packet mid-flight would need a flow table on the data
                             // path, which is a throughput change rather than a
                             // policy one.
+                            let mut steered = Vec::new();
                             if let Some(app) = app {
                                 // The FIRST configured session's parameters are the
                                 // base a URSP route selection descriptor overrides.
@@ -1160,14 +1164,7 @@ impl UeApp {
                                         app.protocol, app.port, selected
                                     );
                                 }
-                                process_sm_outputs(
-                                    outs,
-                                    &mut orch,
-                                    &task_base,
-                                    &tun_tx,
-                                    &mut pdu_counter,
-                                )
-                                .await;
+                                steered = outs;
                             }
                             // Data-triggered Service Request (TS 24.501 §5.6.1.1,
                             // §5.6.1.2): from 5GMM-IDLE, or from CM-CONNECTED for a
@@ -1182,6 +1179,19 @@ impl UeApp {
                             let outs = orch.uplink_pending(psi);
                             process_mm_outputs(
                                 outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
+                            // After the request above, which already asks for the
+                            // connection and names the held uplink.
+                            send_or_hold_sm_outputs(
+                                steered,
                                 &mut orch,
                                 &mut sm_orch,
                                 &sm_session_params,
@@ -1219,9 +1229,12 @@ impl UeApp {
                                 session_type, params.dnn
                             );
                             let outs = sm_orch.start_establishment(params);
-                            process_sm_outputs(
+                            send_or_hold_sm_outputs(
                                 outs,
                                 &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
                                 &task_base,
                                 &tun_tx,
                                 &mut pdu_counter,
@@ -1231,9 +1244,12 @@ impl UeApp {
                         NasMessage::InitiatePduSessionRelease { psi, pti: _ } => {
                             info!("Initiating PDU session release: PSI={}", psi);
                             let outs = sm_orch.start_release(psi);
-                            process_sm_outputs(
+                            send_or_hold_sm_outputs(
                                 outs,
                                 &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
                                 &task_base,
                                 &tun_tx,
                                 &mut pdu_counter,
@@ -1757,6 +1773,34 @@ async fn sync_as_identities(
             .send(RrcMessage::RegisteredIdentity { identity })
             .await;
     }
+}
+
+/// Deliver the outputs of a 5GSM procedure that the UE starts. Its request waits for a NAS
+/// signalling connection, which a SERVICE REQUEST asks for (nextgsim#1091).
+#[allow(clippy::too_many_arguments)]
+async fn send_or_hold_sm_outputs(
+    outputs: Vec<nextgsim_ue::nas::sm::SmOutput>,
+    orch: &mut nextgsim_ue::nas::mm::MmOrchestrator,
+    sm_orch: &mut nextgsim_ue::nas::sm::SmOrchestrator,
+    sm_session_params: &[nextgsim_ue::nas::sm::SmSessionParams],
+    plmn_selector: &mut nextgsim_ue::rrc::cell_selection::PlmnSelector,
+    task_base: &UeTaskBase,
+    tun_tx: &tokio::sync::mpsc::Sender<TunMessage>,
+    pdu_counter: &mut u32,
+) {
+    let (mm_outs, sm_outs) = nextgsim_ue::nas::send_or_hold_sm(orch, sm_orch, outputs);
+    process_mm_outputs(
+        mm_outs,
+        orch,
+        sm_orch,
+        sm_session_params,
+        plmn_selector,
+        task_base,
+        tun_tx,
+        pdu_counter,
+    )
+    .await;
+    process_sm_outputs(sm_outs, orch, task_base, tun_tx, pdu_counter).await;
 }
 
 /// Deliver SM orchestrator outputs: protect and transmit UL NAS Transport
@@ -2727,6 +2771,52 @@ mod tests {
             classifiers.push(classifier.map(|c| c.qfi_of(&[0x45])));
         }
         assert_eq!(classifiers, [Some(Some(9)), None]);
+    }
+
+    /// nextgsim#1091: RRC gets the request of a 5GSM procedure on a connection only.
+    #[tokio::test]
+    async fn a_5gsm_request_reaches_rrc_on_a_connection_only_1091() {
+        use nextgsim_nas::messages::sm::PduSessionTypeValue;
+        use nextgsim_ue::nas::mm::{CmState, MmOrchestrator, MmSubState, MmUeIdentity};
+        use nextgsim_ue::nas::sm::{SmOrchestrator, SmSessionParams};
+        use nextgsim_ue::rrc::cell_selection::{Plmn, PlmnSelector};
+        use nextgsim_ue::TaskManager;
+
+        let config = UeConfig::default();
+        let (task_manager, _app_rx, _nas_rx, mut rrc_rx, _rls_rx) =
+            TaskManager::new(config.clone(), 16);
+        let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+        let mut selector = PlmnSelector::new(Plmn::new(1, 1, false));
+        for (cm_state, sent) in [(CmState::Idle, 0), (CmState::Connected, 1)] {
+            let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
+            orch.state_mut()
+                .switch_mm_state(MmSubState::RegisteredNormalService);
+            orch.state_mut().switch_cm_state(cm_state);
+            let mut sm = SmOrchestrator::new();
+            let params = SmSessionParams::requested(&config, PduSessionTypeValue::Ipv4, None);
+            let outs = sm.start_establishment(params);
+            assert_eq!(outs.len(), 1);
+            send_or_hold_sm_outputs(
+                outs,
+                &mut orch,
+                &mut sm,
+                &[],
+                &mut selector,
+                &task_manager.task_base(),
+                &tun_tx,
+                &mut 0,
+            )
+            .await;
+            let mut messages = 0;
+            while let Ok(message) = rrc_rx.try_recv() {
+                messages += usize::from(matches!(
+                    message,
+                    TaskMessage::Message(RrcMessage::UplinkNasDelivery { .. })
+                ));
+            }
+            assert_eq!(messages, sent, "{cm_state:?}");
+            assert_eq!(sm.has_held_retransmission(), sent == 0, "{cm_state:?}");
+        }
     }
 
     /// #1024: an Ethernet session gets a TAP interface with the MTU of the network, and no
