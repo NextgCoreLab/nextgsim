@@ -362,7 +362,7 @@ sessions:
 | `eutra_neighbours` | list | `[]` | E-UTRA neighbour cells that the UE reports for events B1/B2: `earfcn`, `pci` and `rsrp_dbm` (the level it reports), with `cell_individual_offset_db` (0) and `frequency_offset_db` (0) |
 | `eutra_b1_threshold_dbm` | i32 | -110 | `b1-ThresholdEUTRA` of the default B1 measurement |
 | `lpp_arfcn_eutra` | u32 | 0 | `arfcnEUTRA` reported in an LPP E-CID measurement (configured, not measured) |
-| `plmn_user_preferred`, `plmn_operator_preferred` | list of `"mcc-mnc"` | `[]` | Preferred PLMN lists for automatic PLMN selection (TS 23.122) |
+| `plmn_user_preferred`, `plmn_operator_preferred` | list of `"mcc-mnc"` | `[]` | Preferred PLMN lists for automatic PLMN selection (TS 23.122). It runs when the UE is on a cell of a PLMN that it does not search for (at the start: any but `hplmn`), and after a rejected registration. So a UE without its home PLMN registers in a visited one |
 | `plmn_hp_search_interval_secs` | u32 | none | Higher-priority PLMN search timer T; clamped to 6 min..8 h |
 | `ursp_evaluation` | bool | false | Evaluate URSP rules (TS 24.526 §5.2) to pick DNN, S-NSSAI, SSC mode and session type. Off: sessions come from `sessions` only |
 | `ursp_rules` | list | `[]` | Locally configured URSP rules: `precedence` (lower goes first), `traffic_descriptor` (text) and `route_descriptors`, a list of `{s_nssai, dnn, session_type, ssc_mode}` |
@@ -570,7 +570,8 @@ The flags of every binary are listed in the [nr-cli Reference](cli-reference.md#
 1. **The file is refused.** The error names the key and line. The usual causes
    are a quoted `nci`, hex-string keys, an `imsi-...` string for `supi`, a
    missing `long_mnc`, or other spellings of the enum values (`IPv4`, `OPC`).
-2. **PLMN mismatch.** `plmn` (gNB) must match `hplmn` (UE) and the core.
+2. **PLMN mismatch.** `plmn` (gNB) must match the core. A UE with another
+   `hplmn` registers as a roaming UE, so the core needs a roaming agreement.
 3. **NSSAI mismatch.** The UE's `configured_nssai` must include a slice the gNB's
    `nssai` supports.
 4. **Authentication failure.** `key`, `op` and `op_type` must match the
