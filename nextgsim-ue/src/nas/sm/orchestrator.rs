@@ -924,7 +924,7 @@ impl SmOrchestrator {
             let Some(pending) = self.pending.get(&pti) else {
                 continue;
             };
-            info!("Held 5GSM retransmission sent on the connection (PTI={pti})");
+            info!("Held 5GSM message sent on the connection (PTI={pti})");
             outs.push(SmOutput::SendNasPdu(pending.ul_pdu.clone()));
             if let Some(timer) = self.pt.get_mut(pti).and_then(|t| t.timer_mut()) {
                 timer.start(false);
@@ -946,7 +946,8 @@ impl SmOrchestrator {
     #[cfg(test)]
     pub(crate) fn expire_procedure_timers_for_test(&mut self) {
         for pti in self.pt.pending_ptis() {
-            if let Some(timer) = self.pt.get_mut(pti).and_then(|t| t.timer_mut()) {
+            let timer = self.pt.get_mut(pti).and_then(|t| t.timer_mut());
+            if let Some(timer) = timer.filter(|timer| timer.is_running()) {
                 // The next tick is the next expiry in sequence; a restart
                 // then runs the real interval
                 timer.run_out_for_test();
@@ -1616,6 +1617,7 @@ impl SmOrchestrator {
             self.pt.abort(pti);
             self.pending.remove(&pti);
         }
+        self.held_retransmissions.clear();
         // The next registration asks for the configured sessions again
         // (establish_default_sessions); a re-attempt queued before must not race
         // it from 5GMM-DEREGISTERED.
@@ -1703,15 +1705,7 @@ impl SmOrchestrator {
                         // that has not been sent; it stops until the flush,
                         // so idle time does not use up the four retransmissions
                         // (#420 review)
-                        info!(
-                            "5GSM retransmission (PTI={pti}) held: no NAS signalling connection \
-                             (TS 24.501 §5.6.1.1); its timer waits for it"
-                        );
-                        let deadline = self.hold_deadline(pti);
-                        if let Some(timer) = self.pt.get_mut(pti).and_then(|t| t.timer_mut()) {
-                            timer.stop(false);
-                        }
-                        self.held_retransmissions.insert(pti, deadline);
+                        self.hold(pti, "retransmission");
                     }
                     out => outs.push(out),
                 }
@@ -1794,6 +1788,50 @@ impl SmOrchestrator {
         // Exhaustion: abort with the per-procedure abnormal action
         warn!("T{timer_code} exhausted after {expiry_count} expiries: aborting {msg_type} (PSI={psi}, PTI={pti})");
         self.abort_procedure(pti)
+    }
+
+    /// Hold the message of PTI `pti`'s procedure until a NAS signalling connection is up,
+    /// and stop its timer meanwhile.
+    fn hold(&mut self, pti: u8, what: &str) {
+        info!(
+            "5GSM {what} (PTI={pti}) held: no NAS signalling connection (TS 24.501 §5.6.1.1); \
+             its timer waits for it"
+        );
+        let deadline = self.hold_deadline(pti);
+        if let Some(timer) = self.pt.get_mut(pti).and_then(|t| t.timer_mut()) {
+            timer.stop(false);
+        }
+        self.held_retransmissions.insert(pti, deadline);
+    }
+
+    /// Hold the requests in `outs` that cannot go now, as [`Self::tick_with_transport`] does
+    /// with a retransmission, and return what is left of `outs` (nextgsim#1091).
+    pub fn hold_unsent(
+        &mut self,
+        outs: Vec<SmOutput>,
+        connected: bool,
+        ready: bool,
+    ) -> Vec<SmOutput> {
+        if ready {
+            return outs;
+        }
+        let mut now = Vec::new();
+        for out in outs {
+            let of_procedure = match &out {
+                SmOutput::SendNasPdu(pdu) => self
+                    .pending
+                    .iter()
+                    .find_map(|(pti, pending)| (pending.ul_pdu == *pdu).then_some(*pti)),
+                _ => None,
+            };
+            match of_procedure {
+                Some(pti) if !(connected && self.is_emergency_procedure(pti)) => {
+                    self.hold(pti, "request");
+                }
+                _ => now.push(out),
+            }
+        }
+        now
     }
 
     /// The (timer code, retransmission limit) of a procedure type.

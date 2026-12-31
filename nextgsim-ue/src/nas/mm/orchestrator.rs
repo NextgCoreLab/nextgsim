@@ -18275,6 +18275,176 @@ mod tests {
         assert!(mm_outs.is_empty() && sm_outs.is_empty(), "once");
     }
 
+    /// A UE in 5GMM-IDLE, and its session management with an active session on PSI 1.
+    fn idle_with_a_session_1091(
+        emergency: bool,
+    ) -> (MmOrchestrator, crate::nas::sm::SmOrchestrator) {
+        let mut orch = establish_security_context();
+        let acc = protect_downlink(&orch, &build_registration_accept_pdu(true), 1);
+        orch.handle_downlink(&acc);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        let mut sm = crate::nas::sm::SmOrchestrator::new();
+        sm.start_establishment(session_1091(emergency));
+        assert_eq!(sm.activate_pending_sessions_for_test(), [1]);
+        orch.on_nas_signalling_connection_released();
+        (orch, sm)
+    }
+
+    fn session_1091(emergency: bool) -> crate::nas::sm::SmSessionParams {
+        use nextgsim_nas::messages::sm::{PduSessionTypeValue, SscModeValue};
+        crate::nas::sm::SmSessionParams {
+            session_type: PduSessionTypeValue::Ipv4,
+            ssc_mode: SscModeValue::SscMode1,
+            dnn: (!emergency).then(|| "internet".to_string()),
+            s_nssai: None,
+            emergency,
+            subscription_index: 0,
+        }
+    }
+
+    /// The one NAS message of `outs` is a SERVICE REQUEST, not ciphered (§4.4.6).
+    fn is_service_request_1091(outs: &[MmOutput]) -> bool {
+        let mut sent = outs.iter().filter_map(|o| match o {
+            MmOutput::SendNasPdu(pdu) => Some(pdu),
+            _ => None,
+        });
+        let first = sent.next().expect("a message");
+        sent.next().is_none() && first[1] == 1 && first[9] == MmMessageType::ServiceRequest as u8
+    }
+
+    /// nextgsim#1091, TS 24.501 §5.6.1.1: each 5GSM request that the UE starts in 5GMM-IDLE
+    /// waits for the SERVICE ACCEPT, and its timer does not run meanwhile.
+    #[test]
+    fn a_5gsm_request_from_idle_goes_after_a_service_request_1091() {
+        use crate::nas::sm::{SmOrchestrator, SmOutput};
+        use crate::nas::{drive_sm_timers, flush_held_sm, send_or_hold_sm};
+
+        type Start = fn(&mut SmOrchestrator) -> Vec<SmOutput>;
+        let all: [(&str, Start); 3] = [
+            ("establishment", |sm| {
+                sm.start_establishment(session_1091(false))
+            }),
+            ("modification", |sm| sm.start_modification(1)),
+            ("release", |sm| sm.start_release(1)),
+        ];
+        for (what, start) in all {
+            let (mut orch, mut sm) = idle_with_a_session_1091(false);
+            let request = start(&mut sm);
+            assert_eq!(request.len(), 1, "{what}");
+            let (mm_outs, sm_outs) = send_or_hold_sm(&mut orch, &mut sm, request.clone());
+            assert!(sm_outs.is_empty(), "{what}: {sm_outs:?}");
+            assert!(is_service_request_1091(&mm_outs), "{what}");
+            assert_eq!(orch.pending_service_type, Some(ServiceType::Signalling));
+
+            // Neither its own timer nor the setup of the connection sends it.
+            // Six expiries would end the procedure.
+            orch.on_rrc_connection_setup();
+            for _ in 0..6 {
+                sm.expire_procedure_timers_for_test();
+                let (mm_outs, sm_outs) = drive_sm_timers(&mut orch, &mut sm);
+                assert!(mm_outs.is_empty() && sm_outs.is_empty(), "{what}");
+            }
+
+            let mut plain = Vec::new();
+            ServiceAccept::new().encode(&mut plain);
+            orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+            assert_eq!(flush_held_sm(&orch, &mut sm), request, "{what}");
+            assert!(flush_held_sm(&orch, &mut sm).is_empty(), "{what}: once");
+            // On the connection its timer runs again.
+            sm.expire_procedure_timers_for_test();
+            let (_, sm_outs) = drive_sm_timers(&mut orch, &mut sm);
+            assert_eq!(sm_outs, request, "{what}: the retransmission");
+        }
+    }
+
+    /// Connected, a request goes at once. During a SERVICE REQUEST of another kind it waits
+    /// for that one.
+    #[test]
+    fn a_5gsm_request_needs_no_second_service_request_1091() {
+        use crate::nas::{flush_held_sm, send_or_hold_sm};
+
+        let (mut orch, mut sm) = idle_with_a_session_1091(false);
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        let request = sm.start_release(1);
+        let (mm_outs, sm_outs) = send_or_hold_sm(&mut orch, &mut sm, request.clone());
+        assert!(mm_outs.is_empty());
+        assert_eq!(sm_outs, request);
+
+        let (mut orch, mut sm) = idle_with_a_session_1091(false);
+        let data = orch.start_service_request(ServiceType::Data, Some(2));
+        assert!(is_service_request_1091(&data));
+        orch.on_rrc_connection_setup();
+        let request = sm.start_release(1);
+        let (mm_outs, sm_outs) = send_or_hold_sm(&mut orch, &mut sm, request.clone());
+        assert!(mm_outs.is_empty() && sm_outs.is_empty());
+        let mut plain = Vec::new();
+        ServiceAccept::new().encode(&mut plain);
+        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        assert_eq!(flush_held_sm(&orch, &mut sm), request);
+    }
+
+    /// An emergency session: a SERVICE REQUEST for emergency services, and the request goes
+    /// on any connection.
+    #[test]
+    fn an_emergency_request_from_idle_1091() {
+        use crate::nas::{flush_held_sm, send_or_hold_sm};
+
+        let (mut orch, mut sm) = idle_with_a_session_1091(true);
+        let request = sm.start_release(1);
+        let (mm_outs, sm_outs) = send_or_hold_sm(&mut orch, &mut sm, request.clone());
+        assert!(sm_outs.is_empty());
+        assert!(is_service_request_1091(&mm_outs));
+        let service_type = orch.pending_service_type;
+        assert_eq!(service_type, Some(ServiceType::EmergencyServices));
+        orch.on_rrc_connection_setup();
+        assert_eq!(flush_held_sm(&orch, &mut sm), request);
+    }
+
+    /// The de-registration takes a held request with it.
+    #[test]
+    fn a_held_request_ends_with_the_registration_1091() {
+        use crate::nas::{flush_held_sm, send_or_hold_sm};
+
+        let (mut orch, mut sm) = idle_with_a_session_1091(false);
+        let request = sm.start_release(1);
+        send_or_hold_sm(&mut orch, &mut sm, request);
+        assert!(sm.has_held_retransmission());
+        sm.release_all_locally();
+        orch.state_mut().switch_cm_state(CmState::Connected);
+        orch.state_mut()
+            .switch_mm_state(MmSubState::RegisteredNormalService);
+        // The next request gets the PTI of that one, and is sent once.
+        let next = sm.start_establishment(session_1091(false));
+        let (_, sent) = send_or_hold_sm(&mut orch, &mut sm, next);
+        assert_eq!(sent.len(), 1);
+        assert!(flush_held_sm(&orch, &mut sm).is_empty());
+        let (_, again) = crate::nas::drive_sm_timers(&mut orch, &mut sm);
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    /// The tracking report of an aerial UE in 5GMM-IDLE waits for a connection too.
+    #[test]
+    fn an_uav_report_from_idle_goes_after_a_service_request_1091() {
+        use crate::nas::drive_uav_report;
+
+        let (mut orch, _) = idle_with_a_session_1091(false);
+        let report = |o: &mut MmOrchestrator| o.build_uav_tracking_report("A", 1.0, 2.0, 3.0, 1);
+        let mut due = false;
+        assert!(drive_uav_report(&mut orch, &mut due, report).is_empty());
+        due = true;
+        let outs = drive_uav_report(&mut orch, &mut due, report);
+        assert!(is_service_request_1091(&outs) && due);
+        orch.on_rrc_connection_setup();
+        assert!(drive_uav_report(&mut orch, &mut due, report).is_empty());
+        let mut plain = Vec::new();
+        ServiceAccept::new().encode(&mut plain);
+        orch.handle_downlink(&protect_downlink(&orch, &plain, 2));
+        let outs = drive_uav_report(&mut orch, &mut due, report);
+        assert!(matches!(&outs[..], [MmOutput::SendNasPdu(pdu)] if pdu[1] == 2));
+        assert!(!due);
+        assert!(drive_uav_report(&mut orch, &mut due, report).is_empty());
+    }
+
     /// #379, TS 24.501 §5.6.1.5 #22 / §5.6.1.7: a SERVICE REJECT #22 with T3346
     /// holds the re-attempt's signalling Service Request back until T3346
     /// expires; then the UE asks again.
