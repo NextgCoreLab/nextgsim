@@ -9550,19 +9550,6 @@ mod tests {
         }
     }
 
-    /// **#726**, TS 24.501 §5.3.1.4 b): the NAS asks for the suspended connection
-    /// back for uplink user data, with no NAS message. In RRC_INACTIVE that is one
-    /// `RRCResumeRequest1`, cause mo-Data, carrying no NAS; a second request while
-    /// the resume is under way (T319) sends nothing more. In RRC_IDLE the
-    /// suspended connection is already gone, and the NAS, which still holds it
-    /// suspended, is told it was released.
-    ///
-    /// REVERT-VERIFIED (specs/evidence-726): with the RRC_INACTIVE arm not
-    /// resuming, this fails at "expected an uplink RRC PDU"; without the RRC_IDLE
-    /// notification, at "told the connection is gone"; with
-    /// `ResumeProcedure::initiate` not refusing a resume under T319, at "not
-    /// requested again". There is no separate T319 guard here: one that only
-    /// spared the refusal's warning was removed (#736 review).
     /// nextgsim#1098, TS 24.501 §4.4.6: a ciphered NAS message is for a connection that
     /// exists. When that has ended, the NAS gets it back, and no connection starts with it.
     #[test]
@@ -9596,6 +9583,19 @@ mod tests {
         });
     }
 
+    /// **#726**, TS 24.501 §5.3.1.4 b): the NAS asks for the suspended connection
+    /// back for uplink user data, with no NAS message. In RRC_INACTIVE that is one
+    /// `RRCResumeRequest1`, cause mo-Data, carrying no NAS; a second request while
+    /// the resume is under way (T319) sends nothing more. In RRC_IDLE the
+    /// suspended connection is already gone, and the NAS, which still holds it
+    /// suspended, is told it was released.
+    ///
+    /// REVERT-VERIFIED (specs/evidence-726): with the RRC_INACTIVE arm not
+    /// resuming, this fails at "expected an uplink RRC PDU"; without the RRC_IDLE
+    /// notification, at "told the connection is gone"; with
+    /// `ResumeProcedure::initiate` not refusing a resume under T319, at "not
+    /// requested again". There is no separate T319 guard here: one that only
+    /// spared the refusal's warning was removed (#736 review).
     #[test]
     fn a_resume_request_from_nas_resumes_with_mo_data_726() {
         use nextgsim_rrc::procedures::rrc_resume::{decode_rrc_resume_request1, ResumeCauseValue};
