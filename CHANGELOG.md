@@ -17,6 +17,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   first PDU session (#937).
 - The gNB and the UE have to be of the same release: the SFN follows the GPS time now, and the UE
   misses pages otherwise (NextgCoreLab/nextgcore#3632).
+- gNB: `ntn_config.propagation_delay_us` has no effect any more; the delay is that of the distance
+  (#1066).
+- gNB and UE: a cell with `snpn_config` is for SNPN UEs only. Give a UE that is to use it a
+  `snpn_config` too (#1079).
 
 ### Added
 - Demo D446C on the gNB (#485, feature `demo-d446c-agent-oauth`, key `d446c-agent-oauth`, modes
@@ -340,6 +344,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `subscriber.request_type: handover` and `subscriber.pdu_session_id` the UE asks for the session
   that it has in 5GS (TS 23.502 §4.11.2.2). It says that it supports the extended protocol
   configuration options and reads them. After the ESM cause #54 it asks for a new PDN connection.
+- gNB, UE: a gNB goes to a satellite and back with one switch (`satellite`, also in nr-cli), and the
+  `location` of gNB and UE (latitude, longitude, altitude, optional speed) can change while they
+  run. SIB19, timing advance and Doppler pre-compensation follow, and the radio link has the delay
+  of the distance. `config/gnb-satellite.yaml` and `config/ue-satellite.yaml` are ready to use
+  (#1066).
+- gNB: `nia0_enabled` (on by default). With `false` the gNB rejects a UE that the AMF admits for
+  emergency services without authentication (#1080).
+- UE: `no_default_session` in the configuration, off by default: an empty `sessions` means no PDU
+  session. Without it the UE still establishes one IPv4 session with the DNN `internet`. Together
+  with entries in `sessions` the UE refuses to start (#1088).
 
 ### Changed
 - `sctp-proto` comes from nextgcore 8999e523. The gNB's userspace SCTP reports each end of an
@@ -447,6 +461,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - UE: a radio link failure without SRB2 and a DRB leads to RRC_IDLE and not to a re-establishment
   (#937).
 - **The SFN follows the GPS time (NextgCoreLab/nextgcore#3632).** Before, it followed the UNIX time.
+- gNB: a file with `ntn_config` gets the delay of the distance; `ntn_config.propagation_delay_us`
+  has no effect any more. An unknown `satellite_type` and values that SIB19 cannot carry are refused
+  at the start (#1066).
+- gNB, UE: a cell with `snpn_config` is an NPN-only cell. A UE without `snpn_config` no longer uses
+  it (#1079).
+- UE: a `snpn_config.nid` that is not 11 hexadecimal digits is refused at the start (#1079).
+- gNB, UE: a 6G flag that is on in a build without its cargo feature gives a warning at the start
+  that names the feature (#1062).
 
 ### Fixed
 - A UE whose radio link is lost is now released, about 7 s after its last heartbeat (#915). Before,
@@ -749,6 +771,26 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 - **LTE UE: the APN is not in the ATTACH REQUEST any more (#1059).** With `subscriber.apn` the UE
   sets the ESM information transfer flag, and gives the APN once the network asks for it with
   security (TS 24.301 §6.6.1.2). An MME that does not ask uses the default APN of the subscription.
+- gNB: a HANDOVER CANCEL goes to the AMF when the UE comes back to the source cell after the
+  HANDOVER COMMAND, so that the target frees what it reserved (#1073).
+- gNB, UE: an emergency registration without authentication completes with AS security on. The gNB
+  takes NIA0 and NEA0 when the capabilities from the AMF have no other integrity algorithm, and
+  never for another UE; the UE accepts NIA0 only while its NAS has it (#1080).
+- gNB: a HANDOVER REQUEST without UE security capabilities, which are mandatory, is refused (#1080).
+- gNB, UE: the gNB broadcasts its SNPN in SIB1 and the UE reads it there, so a UE registers normally
+  in its SNPN with AS security on (#1079).
+- UE: a cell in a forbidden tracking area is an acceptable cell: after 5GMM cause #15 the UE can
+  register for emergency services there (#1081).
+- UE: with "Network slicing subscription changed" in a Configuration Update Command or a
+  Registration Accept, the UE deletes the rejected NSSAI, the configured NSSAI of the other networks
+  and the tracking areas that were forbidden because no slice was left (#1078).
+- UE: the T3502 value of a Registration Accept or Reject is read as GPRS timer 2, so 12 minutes are
+  not 20 hours any more. "Deactivated", an accept without the value and an unprotected reject give
+  the default of 12 minutes (#1065, #1068).
+- UE: with a `state_file`, a UE that is killed uses no uplink NAS COUNT again (TS 24.501 §4.4.3.1).
+  The COUNT in the file is up to 16 ahead of those in use, and the file is written once per 16
+  uplink messages. Before the COUNT wraps the UE deletes the security context and registers again,
+  so the network authenticates it (§4.4.3.5) (#1086).
 
 ### Security
 - gNB and UE: the resumeMAC-I is not written to the log any more (#939).
@@ -763,6 +805,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   <NUM>` to run several real UEs (#903).
 - UE: the session option `requested_5qi`. It never reached the network and named 82 to 85 as XR
   5QIs. Name the DNN with `apn`. An unknown key in `sessions[]` is now an error (#1004).
+- gNB, UE: the settings `energy_saving_enabled`, `quic_enabled` and `pqc`, which had no effect. A
+  file that has them still loads; one warning at the start names each one that is on (#1062).
 
 ## [0.2.0] — 2026-12-10
 
