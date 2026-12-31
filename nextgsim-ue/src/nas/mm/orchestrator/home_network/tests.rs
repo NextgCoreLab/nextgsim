@@ -444,7 +444,8 @@ fn the_state_file_keeps_what_the_home_network_sent_867() {
         .is_some());
 
     let home = orch.stored_home_network();
-    UeStateSnapshot::delete_registration(&path, &orch.identity.supi, [0; 6], &[], &home).unwrap();
+    UeStateSnapshot::delete_registration(&path, &orch.identity.supi, [0; 6], &[], &[], &home)
+        .unwrap();
     let deleted = MmOrchestrator::from_config(test_identity(), &config);
     assert_eq!(deleted.operator_plmns(), orch.operator_plmns());
     let stored = deleted.stored_home_network();

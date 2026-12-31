@@ -1464,6 +1464,7 @@ async fn process_mm_outputs(
                         pdu_id: *pdu_counter,
                         pdu: nas_pdu.into(),
                         access_category: orch.access_category(),
+                        nssai: orch.nssai_for_lower_layers(),
                     })
                     .await;
             }
@@ -1695,6 +1696,7 @@ async fn send_registration(
                         pdu_id: *pdu_counter,
                         pdu: nas_pdu.into(),
                         access_category: orch.access_category(),
+                        nssai: orch.nssai_for_lower_layers(),
                     })
                     .await;
             }
@@ -1856,6 +1858,7 @@ async fn process_sm_outputs(
                         pdu_id: *pdu_counter,
                         pdu: pdu.into(),
                         access_category: orch.access_category(),
+                        nssai: orch.nssai_for_lower_layers(),
                     })
                     .await;
             }
@@ -1863,12 +1866,14 @@ async fn process_sm_outputs(
                 psi,
                 ipv4,
                 interface_id,
+                s_nssai,
             } => {
                 // "PDU Session" capitalised to match the 3GPP term used
                 // everywhere else in these logs (and in the E2E assertions).
                 info!("PDU Session {psi} is now ACTIVE (IPv4: {ipv4:?})");
                 // The PDU session status IE of a registration update (#334)
                 orch.on_pdu_session_established(psi);
+                orch.on_session_slice(psi, s_nssai.as_deref());
                 let _ = task_base
                     .app_tx
                     .send(AppMessage::StatusUpdate(
@@ -1914,6 +1919,7 @@ async fn process_sm_outputs(
                 info!("PDU session {psi} released");
                 // Its held uplink bit goes too (#313 re-review).
                 orch.on_pdu_session_released(psi);
+                orch.on_session_slice(psi, None);
                 let _ = task_base
                     .rls_tx
                     .send(RlsMessage::SetUplinkQos {
@@ -2148,6 +2154,7 @@ async fn handle_unmanaged_mm_message(
                             pdu_id: *pdu_counter,
                             pdu: nas_pdu.into(),
                             access_category: orch.access_category(),
+                            nssai: orch.nssai_for_lower_layers(),
                         })
                         .await;
                 }
@@ -2205,6 +2212,7 @@ async fn handle_unmanaged_mm_message(
                                         pdu_id: *pdu_counter,
                                         pdu: nas_pdu.into(),
                                         access_category: orch.access_category(),
+                                        nssai: orch.nssai_for_lower_layers(),
                                     })
                                     .await;
                             }
@@ -2233,6 +2241,7 @@ async fn handle_unmanaged_mm_message(
                                         pdu_id: *pdu_counter,
                                         pdu: nas_pdu.into(),
                                         access_category: orch.access_category(),
+                                        nssai: orch.nssai_for_lower_layers(),
                                     })
                                     .await;
                             }
@@ -2265,6 +2274,7 @@ async fn handle_unmanaged_mm_message(
                                         pdu_id: *pdu_counter,
                                         pdu: nas_pdu.into(),
                                         access_category: orch.access_category(),
+                                        nssai: orch.nssai_for_lower_layers(),
                                     })
                                     .await;
                             }
@@ -2292,6 +2302,7 @@ async fn handle_unmanaged_mm_message(
                                     pdu_id: *pdu_counter,
                                     pdu: nas_pdu.into(),
                                     access_category: orch.access_category(),
+                                    nssai: orch.nssai_for_lower_layers(),
                                 })
                                 .await;
                         }
@@ -2319,6 +2330,7 @@ async fn handle_unmanaged_mm_message(
                                         pdu_id: *pdu_counter,
                                         pdu: nas_pdu.into(),
                                         access_category: orch.access_category(),
+                                        nssai: orch.nssai_for_lower_layers(),
                                     })
                                     .await;
                             }
@@ -2371,6 +2383,7 @@ async fn handle_unmanaged_mm_message(
                         pdu_id: *pdu_counter,
                         pdu: nas_pdu.into(),
                         access_category: orch.access_category(),
+                        nssai: orch.nssai_for_lower_layers(),
                     })
                     .await;
             }
@@ -2910,6 +2923,7 @@ mod tests {
             psi: 3,
             ipv4: None,
             interface_id: None,
+            s_nssai: None,
         };
         let payload_mtu = Some(1378);
         let ethernet = SmOutput::EthernetSession {

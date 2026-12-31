@@ -91,6 +91,7 @@ fn the_rules_are_reported_before_the_session() {
             psi,
             ipv4: None,
             interface_id: None,
+            s_nssai: Some(vec![0x01]),
         },
     ];
     assert_eq!(outs, expected);
@@ -115,7 +116,8 @@ fn an_accept_with_a_wrong_dedicated_rule_asks_to_delete_it() {
     assert!(outs.contains(&SmOutput::SessionEstablished {
         psi,
         ipv4: None,
-        interface_id: None
+        interface_id: None,
+        s_nssai: Some(vec![0x01]),
     }));
     let messages = sent(&outs);
     assert_eq!(messages.len(), 1);

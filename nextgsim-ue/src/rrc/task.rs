@@ -87,7 +87,7 @@ use crate::tasks::{SemanticCodecMessage, SemanticTaskType};
 use crate::whereabouts::AppliedTiming;
 use nextgsim_common::frame_clock;
 use nextgsim_common::OctetString;
-use nextgsim_common::Plmn;
+use nextgsim_common::{Plmn, SNssai};
 use nextgsim_pdcp::srb_security::{MAC_I_LEN, SRB_HEADER_LEN};
 use nextgsim_rls::RrcChannel;
 use nextgsim_rrc::codec::{decode_rrc, BCCH_DL_SCH_Message, CellGroupConfig, RadioBearerConfig};
@@ -554,6 +554,9 @@ pub struct RrcTask {
     reported_serving_cell: Option<crate::nas::lcs::ServingCell>,
     /// Pending NAS PDU for initial message
     initial_nas_pdu: Option<OctetString>,
+    /// The NSSAI that the NAS gave with its last message (TS 24.501 §4.6.2.3, #1103). It
+    /// is for `initial_nas_pdu`: in RRC_CONNECTED nothing reads it.
+    initial_nas_nssai: Vec<SNssai>,
     /// RRC establishment cause
     establishment_cause: i64,
     /// Last cell selection attempt time
@@ -999,6 +1002,7 @@ impl RrcTask {
             reported_serving_measurement: None,
             reported_serving_cell: None,
             initial_nas_pdu: None,
+            initial_nas_nssai: Vec::new(),
             establishment_cause: 3, // mo-Data
             last_cell_selection: None,
             last_camp_category: None,
@@ -4333,28 +4337,20 @@ impl RrcTask {
         // transfer the gNB triggers right after setup -- see
         // `handle_ue_capability_enquiry`.
 
-        // Advertise the UE's configured S-NSSAI(s) in RRCSetupComplete so the
-        // gNB can perform slice-aware AMF selection (TS 38.331 §6.2.2,
-        // TS 38.413 §8.6.1.2). An empty configured NSSAI signals none.
-        let configured = &self.task_base.config.configured_nssai.slices;
-        let s_nssai_list: Option<Vec<RrcSNssai>> = if configured.is_empty() {
-            None
-        } else {
-            Some(
-                configured
+        // TS 38.331 §5.3.3.4: "if upper layers provide one or more S-NSSAI", for the
+        // gNB's choice of an AMF (TS 38.413 §8.6.1.2)
+        let s_nssai_list: Option<Vec<RrcSNssai>> =
+            (!self.initial_nas_nssai.is_empty()).then(|| {
+                self.initial_nas_nssai
                     .iter()
                     .map(|s| RrcSNssai {
                         sst: s.sst,
                         sd: s.sd_as_u32(),
                     })
-                    .collect(),
-            )
-        };
+                    .collect()
+            });
         if let Some(ref list) = s_nssai_list {
-            info!(
-                "Signalling {} configured S-NSSAI(s) in RRCSetupComplete",
-                list.len()
-            );
+            info!("Signalling {} S-NSSAI(s) in RRCSetupComplete", list.len());
         }
 
         // TS 38.331 §5.3.3.4: the 5G-S-TMSI, of which the RRCSetupRequest may have
@@ -6437,6 +6433,18 @@ impl RrcTask {
         self.deliver_uplink_nas(pdu_id, pdu, None).await;
     }
 
+    /// [`Self::deliver_uplink_nas`] with the NSSAI for the RRCSetupComplete (#1103).
+    async fn deliver_uplink_nas_of(
+        &mut self,
+        pdu_id: u32,
+        pdu: OctetString,
+        access_category: Option<AccessCategory>,
+        nssai: Vec<SNssai>,
+    ) {
+        self.initial_nas_nssai = nssai;
+        self.deliver_uplink_nas(pdu_id, pdu, access_category).await;
+    }
+
     /// [`Self::handle_uplink_nas_delivery`] with the access category the NAS
     /// determined for the access attempt (TS 24.501 §4.5.4, nextgsim#743). From
     /// RRC_IDLE or RRC_INACTIVE the message makes an access attempt, which takes
@@ -7741,8 +7749,9 @@ impl Task for RrcTask {
                                 pdu_id,
                                 pdu,
                                 access_category,
+                                nssai,
                             } => {
-                                self.deliver_uplink_nas(pdu_id, pdu, access_category)
+                                self.deliver_uplink_nas_of(pdu_id, pdu, access_category, nssai)
                                     .await;
                             }
                             RrcMessage::LocationChanged => {
@@ -9157,6 +9166,37 @@ mod tests {
                 decode_rrc_setup_complete(complete.data()).expect("complete"),
             )
         })
+    }
+
+    /// #1103, TS 38.331 §5.3.3.4: the RRCSetupComplete has the S-NSSAIs that the NAS gave with
+    /// its message, not those of the configuration file, and no list without one.
+    #[test]
+    fn the_setup_complete_has_the_nssai_of_the_nas_1103() {
+        let mut config = test_config();
+        config.configured_nssai.slices = vec![SNssai::new(5)];
+        for nssai in [vec![], vec![SNssai::new(1), SNssai::with_sd(2, [0, 1, 2])]] {
+            let (task_base, _app_rx, _nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(config.clone(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                task.handle_signal_changed(1, -60).await;
+                task.perform_cycle().await;
+                let nas = OctetString::from_slice(&[0x7E, 0x00, 0x41, 0x01]);
+                task.deliver_uplink_nas_of(1, nas, None, nssai.clone())
+                    .await;
+                next_uplink_rrc(&mut rls_rx);
+                let setup = OctetString::from_slice(&GOLDEN_RRC_SETUP_SRB1_TID0);
+                task.handle_downlink_rrc(1, RrcChannel::DlCcch, setup).await;
+                let (_, complete) = next_uplink_rrc(&mut rls_rx);
+                let complete = decode_rrc_setup_complete(complete.data()).expect("complete");
+                let sent = complete.s_nssai_list.map(|list| {
+                    let slices = list.iter().map(|s| (s.sst, s.sd));
+                    slices.collect::<Vec<_>>()
+                });
+                let wanted = (!nssai.is_empty()).then(|| vec![(1, None), (2, Some(0x0102))]);
+                assert_eq!(sent, wanted);
+            });
+        }
     }
 
     /// #871, TS 38.331 §5.3.3.3, §5.3.3.4: the 5G-S-TMSI goes in two parts, the
