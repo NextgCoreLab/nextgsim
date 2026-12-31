@@ -43,8 +43,8 @@ pub struct SimTruthLog {
     file: Option<File>,
     written: u64,
     cap: u64,
-    /// The last line's time and position.
-    last: Option<(u64, [f64; 3])>,
+    /// The last line's time.
+    last_ms: Option<u64>,
 }
 
 impl SimTruthLog {
@@ -84,23 +84,25 @@ impl SimTruthLog {
             file: Some(file),
             written: 0,
             cap,
-            last: None,
+            last_ms: None,
         })
     }
 
     /// Appends one line for the position `position_m` heartbeats carry at
     /// `t_ms`, to the millimetre as they carry it. Returns whether the line was
-    /// written: a heartbeat round and a motion update can fall in the same
-    /// millisecond (nextgsim#825), and one time has one position, the first.
+    /// written. The times of the lines rise: a heartbeat round and a motion update
+    /// can fall in the same millisecond (nextgsim#825, nextgsim#1111), and only the
+    /// first of them is written, wherever the UE is. After a step back of the clock
+    /// nothing is written until it has passed the last line.
     pub fn record(&mut self, t_ms: u64, position_m: [f64; 3]) -> bool {
         let Some(file) = self.file.as_mut() else {
             return false;
         };
-        // `+ 0.0` turns a negative zero into 0.
-        let at @ [x, y, z] = position_m.map(|v| (v * 1000.0).round() / 1000.0 + 0.0);
-        if self.last.is_some_and(|(t, p)| t == t_ms && p != at) {
+        if self.last_ms.is_some_and(|last| t_ms <= last) {
             return false;
         }
+        // `+ 0.0` turns a negative zero into 0.
+        let [x, y, z] = position_m.map(|v| (v * 1000.0).round() / 1000.0 + 0.0);
         let line = format!("{{\"t_ms\":{t_ms},\"x\":{x},\"y\":{y},\"z\":{z}}}\n");
         let len = line.len() as u64;
         if self.written + len > self.cap {
@@ -123,7 +125,7 @@ impl SimTruthLog {
             return false;
         }
         self.written += len;
-        self.last = Some((t_ms, at));
+        self.last_ms = Some(t_ms);
         true
     }
 
@@ -206,13 +208,16 @@ mod tests {
         }
     }
 
-    /// nextgsim#825: one time never has two positions; the next one is written.
+    /// nextgsim#825, nextgsim#1111: a time has one line, whatever the position, and the
+    /// times rise.
     #[test]
-    fn a_millisecond_has_one_position() {
+    fn a_millisecond_has_one_line_1111() {
         let path = TempPath::new("same-ms");
         let mut log = SimTruthLog::create(&path.0).expect("create");
         assert!(log.record(5, [1.0, 2.0, 3.0]));
+        assert!(!log.record(5, [1.0, 2.0, 3.0]), "the same position");
         assert!(!log.record(5, [1.003, 2.0, 3.0]), "another position");
+        assert!(!log.record(4, [1.003, 2.0, 3.0]), "an earlier time");
         assert!(log.record(6, [1.005, 2.0, 3.0]));
         let text = std::fs::read_to_string(&path.0).expect("read");
         assert_eq!(
@@ -377,14 +382,14 @@ mod tests {
         let one = "{\"t_ms\":1,\"x\":0,\"y\":0,\"z\":0}\n".len() as u64;
         let mut log = SimTruthLog::create_with_cap(&tmp.0, 2 * one + one / 2).expect("create");
         assert!(log.record(1, [0.0; 3]));
-        assert!(log.record(1, [0.0; 3]));
+        assert!(log.record(2, [0.0; 3]));
         assert!(!log.is_stopped());
         assert!(
-            !log.record(1, [0.0; 3]),
+            !log.record(3, [0.0; 3]),
             "the third line would pass the cap"
         );
         assert!(log.is_stopped());
-        assert!(!log.record(1, [0.0; 3]), "stopped for good");
+        assert!(!log.record(4, [0.0; 3]), "stopped for good");
         assert_eq!(std::fs::metadata(&tmp.0).expect("stat").len(), 2 * one);
         assert_eq!(log.bytes_written(), 2 * one);
     }
@@ -396,8 +401,8 @@ mod tests {
         let one = "{\"t_ms\":1,\"x\":0,\"y\":0,\"z\":0}\n".len() as u64;
         let mut log = SimTruthLog::create_with_cap(&tmp.0, 2 * one).expect("create");
         assert!(log.record(1, [0.0; 3]));
-        assert!(log.record(1, [0.0; 3]));
-        assert!(!log.record(1, [0.0; 3]));
+        assert!(log.record(2, [0.0; 3]));
+        assert!(!log.record(3, [0.0; 3]));
         assert_eq!(std::fs::metadata(&tmp.0).expect("stat").len(), 2 * one);
     }
 
