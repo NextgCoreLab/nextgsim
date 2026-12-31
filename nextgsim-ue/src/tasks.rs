@@ -821,6 +821,10 @@ pub enum RrcMessage {
     SetSelectedPlmn {
         /// The chosen PLMN.
         plmn: crate::rrc::cell_selection::Plmn,
+        /// Whether NAS waits for the result (#1107): RRC then answers the next cell selection
+        /// with one [`NasMessage::ActiveCellChanged`], also when it stays on the same cell and
+        /// that is no suitable one.
+        is_result_wanted: bool,
     },
     /// NAS's "5GS forbidden tracking areas" lists changed (TS 24.501 §5.3.13,
     /// nextgsim #322). Replaces both lists in the cell selector; a cell in one

@@ -1225,6 +1225,9 @@ pub struct PlmnSelector {
     /// selected -- and a cell is only selected once its SIB1 has been read, so this
     /// is a broadcast value rather than an assumed one.
     serving_plmn: Option<Plmn>,
+    /// The PLMN of the last selection, which RRC searches for. Before the first one that is the
+    /// home PLMN (#1107).
+    selected: Option<Plmn>,
     /// Manually chosen PLMN (manual mode)
     manual_selection: Option<Plmn>,
     /// Higher-priority PLMN search interval (timer T) in seconds
@@ -1256,6 +1259,7 @@ impl PlmnSelector {
             forbidden: Vec::new(),
             available: Vec::new(),
             serving_plmn: None,
+            selected: None,
             manual_selection: None,
             hp_search_interval_secs: DEFAULT_HP_PLMN_SEARCH_INTERVAL_SECS,
             hp_search_elapsed_secs: 0,
@@ -1475,6 +1479,21 @@ impl PlmnSelector {
             }
             PlmnSelectionMode::Automatic => self.select_automatic(available),
         }
+    }
+
+    /// The PLMN that RRC now searches for: the result of [`Self::select`].
+    pub fn set_selected(&mut self, plmn: Plmn) {
+        self.selected = Some(plmn);
+    }
+
+    /// The PLMN to select before a UE on a cell of this `category` registers (#1107): one other
+    /// than RRC searches for. "When in the limited service state with a valid SIM, the MS shall
+    /// search for available and allowable PLMNs in the manner described in clause 4.4.3.1"
+    /// (TS 23.122 §3.5).
+    pub fn plmn_on_cell(&self, category: CellCategory) -> Option<Plmn> {
+        let searched = self.selected.unwrap_or(self.hplmn);
+        self.select(&self.available)
+            .filter(|plmn| category == CellCategory::AcceptableCell && *plmn != searched)
     }
 
     fn select_automatic(&self, available: &[Plmn]) -> Option<Plmn> {
@@ -1928,6 +1947,33 @@ mod tests {
         mnc: 410,
         long_mnc: true,
     };
+
+    /// #1107, TS 23.122 §3.5: which PLMN a UE on an acceptable cell selects.
+    #[test]
+    fn a_ue_in_limited_service_selects_another_plmn_1107() {
+        let (first, second) = (VISITED, OTHER);
+        let acceptable = CellCategory::AcceptableCell;
+        let mut selector = PlmnSelector::new(HOME);
+        assert_eq!(selector.plmn_on_cell(acceptable), None, "no PLMN is there");
+        selector.set_available_plmns(vec![first]);
+        assert_eq!(selector.plmn_on_cell(CellCategory::SuitableCell), None);
+        assert_eq!(selector.plmn_on_cell(acceptable), Some(first));
+        selector.set_selected(first);
+        assert_eq!(
+            selector.plmn_on_cell(acceptable),
+            None,
+            "it is searched for"
+        );
+        // It comes to another PLMN, and then to its own.
+        selector.set_registered_plmn(Some(first));
+        selector.set_available_plmns(vec![second]);
+        assert_eq!(selector.plmn_on_cell(acceptable), Some(second));
+        selector.set_available_plmns(vec![second, HOME]);
+        assert_eq!(selector.plmn_on_cell(acceptable), Some(HOME));
+        selector.set_available_plmns(vec![second]);
+        selector.set_forbidden(vec![second]);
+        assert_eq!(selector.plmn_on_cell(acceptable), None, "it is forbidden");
+    }
 
     #[test]
     fn test_plmn_selection_prefers_hplmn() {
