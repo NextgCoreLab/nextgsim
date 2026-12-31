@@ -501,6 +501,12 @@ pub enum NasMessage {
     RrcConnectionFallback,
     /// RRC connection release (from RRC)
     RrcConnectionRelease,
+    /// An uplink NAS message was not sent (from RRC, nextgsim#1098): the connection it is for
+    /// had ended, and it is no message that starts another.
+    UplinkNasNotSent {
+        /// The NAS PDU, as RRC got it
+        pdu: OctetString,
+    },
     /// The RRC connection was suspended to RRC_INACTIVE (from RRC, TS 38.331
     /// §5.3.8.3). The N1 NAS signalling connection survives it (TS 24.501
     /// §5.3.1.4): NAS enters 5GMM-CONNECTED mode with RRC inactive indication,
