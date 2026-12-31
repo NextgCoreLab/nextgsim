@@ -732,6 +732,8 @@ pub struct RrcTask {
     /// alleviated (§5.3.13.8). Cleared when a resume is initiated (§5.3.13.2)
     /// and on going to RRC_IDLE (§5.3.11) (nextgsim#745).
     pending_rna_update: bool,
+    /// The cause of a resume that waits for a cell, in RRC_INACTIVE without one (#1095).
+    resume_awaiting_cell: Option<ResumeCause>,
     /// T300 duration in force (ms): the serving cell's broadcast value once one has been
     /// read, [`T300_DEFAULT_MS`] before that. T300 is owned by the task rather than by a
     /// procedure module, so this field is its home; see
@@ -1040,6 +1042,7 @@ impl RrcTask {
             barring_informed: AccessCategories::NONE,
             nas_resume_barred: AccessCategories::NONE,
             pending_rna_update: false,
+            resume_awaiting_cell: None,
             t300_duration_ms: T300_DEFAULT_MS,
             fallback_nas_deadline: None,
             cells_with_broadcast_si: std::collections::HashSet::new(),
@@ -1747,7 +1750,28 @@ impl RrcTask {
                     error!("Failed to notify NAS of cell change: {}", e);
                 }
             }
+            self.resume_on_selected_cell().await;
         }
+    }
+
+    /// Start the resume that has waited for a cell (#1095). It is an access attempt on
+    /// this cell, so it takes the access barring check here (TS 38.331 §5.3.13.2).
+    async fn resume_on_selected_cell(&mut self) {
+        let Some(cause) = self.resume_awaiting_cell.take() else {
+            return;
+        };
+        if cause == ResumeCause::RnaUpdate {
+            self.start_rna_update().await;
+            return;
+        }
+        let category = self.nas_access_attempt;
+        if let Some(barred) = self.check_access(category) {
+            info!("The resume that waited for a cell is barred ({category})");
+            self.initial_nas_pdu = None;
+            self.report_resume_failure_barred(barred, category).await;
+            return;
+        }
+        self.initiate_resume(cause).await;
     }
 
     /// Get the current TAI (Tracking Area Identity)
@@ -4812,6 +4836,16 @@ impl RrcTask {
             warn!("Cannot resume: no suspend configuration stored");
             return;
         };
+        // Without a cell nothing can be sent, and the resumeMAC-I covers the identity of
+        // the cell. An RNA update does not take the place of what the NAS waits for.
+        if self.serving_cell_id.is_none() {
+            info!("Resume ({cause}) waits for a cell");
+            if cause != ResumeCause::RnaUpdate || self.resume_awaiting_cell.is_none() {
+                self.resume_awaiting_cell = Some(cause);
+            }
+            return;
+        }
+        self.resume_awaiting_cell = None;
         // The ACTIVE AS security context when there is one, otherwise the UE Inactive
         // AS Context recorded from an SMC this UE refused on the wire (issue #201).
         //
@@ -7045,10 +7079,16 @@ impl RrcTask {
         // TS 38.331 §5.3.10.3 is for a UE in RRC_CONNECTED. An RLC entity goes on
         // repeating after its indication, so one more can come while the
         // re-establishment for the first runs, and must not end it (#921).
-        if cause == RlfCause::MaxRetransmissions
-            && self.state_machine.state() != RrcState::Connected
-        {
+        let state = self.state_machine.state();
+        if cause == RlfCause::MaxRetransmissions && state != RrcState::Connected {
             debug!("Radio link failure ({cause:?}) without a connection to lose: ignored");
+            return;
+        }
+        // Nor has a suspended connection a radio link that could fail. The UE keeps its
+        // UE Inactive AS context and looks for a cell again (TS 38.304 §5.2.7), and the
+        // NAS hears nothing of it (#1095). A resume under way is left to T319.
+        if state == RrcState::Inactive {
+            info!("Radio link lost in RRC_INACTIVE ({cause:?}): the UE stays suspended");
             return;
         }
         warn!("Radio link failure: {:?}", cause);
@@ -7379,6 +7419,7 @@ impl RrcTask {
         self.inactive = None;
         self.suspended_in_cell_identity = None;
         self.pending_rna_update = false;
+        self.resume_awaiting_cell = None;
         self.cond_reconfig.clear();
         self.release_all_scells();
         self.keyed_drbs.clear();
@@ -17178,6 +17219,161 @@ mod tests {
             assert_eq!(assigned, Some(1), "RLS is given the serving cell again");
             assert!(nas_told, "NAS hears of the camp and can restore service");
             assert_eq!(task.serving_cell_id, Some(1));
+        });
+    }
+
+    /// What `RlsTask::on_cell_lost` sends for the serving cell, in that order.
+    /// Gives the NR cell identity of the cell.
+    async fn lose_cell_1_1095(task: &mut RrcTask) -> u64 {
+        let nci = task.serving_cell_identity();
+        task.handle_radio_link_failure(RlfCause::SignalLostToConnectedCell)
+            .await;
+        task.handle_signal_changed(1, i32::MIN).await;
+        nci
+    }
+
+    /// The same cell is heard again, as cell 2 of RLS, and broadcasts its SIB1.
+    async fn hear_cell_2_1095(task: &mut RrcTask, nci: u64) {
+        task.handle_signal_changed(2, -60).await;
+        let sib1 = OctetString::from_slice(&sib1_with_nci(nci));
+        task.handle_downlink_rrc(2, RrcChannel::BcchDlSch, sib1)
+            .await;
+        task.force_cell_selection_now();
+        task.perform_cycle().await;
+    }
+
+    fn told_of_a_lost_connection_1095(
+        nas_rx: &mut mpsc::Receiver<TaskMessage<NasMessage>>,
+    ) -> bool {
+        let mut told = false;
+        while let Ok(msg) = nas_rx.try_recv() {
+            told |= matches!(
+                msg,
+                TaskMessage::Message(
+                    NasMessage::RadioLinkFailure
+                        | NasMessage::RrcConnectionRelease
+                        | NasMessage::RrcEstablishmentFailure
+                )
+            );
+        }
+        told
+    }
+
+    /// #1095: a UE in RRC_INACTIVE that loses its cell has no radio link failure
+    /// (TS 38.331 §5.3.10.3 is for RRC_CONNECTED). It stays suspended while there is no
+    /// cell, selects one again, and resumes there with its I-RNTI.
+    #[test]
+    fn an_inactive_ue_that_loses_its_cell_resumes_on_the_next_one_1095() {
+        use nextgsim_rrc::procedures::rrc_resume::decode_rrc_resume_request1;
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+            give_srb2_and_a_drb(&mut task);
+            let nci = lose_cell_1_1095(&mut task).await;
+            for _ in 0..3 {
+                task.force_cell_selection_now();
+                task.perform_cycle().await;
+                task.check_guard_timers().await;
+            }
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+            assert!(task.inactive.is_some() && task.as_security.is_some());
+            assert!(!task.reestablishment_proc.is_in_progress());
+            assert_eq!(task.serving_cell_id, None);
+            assert!(!told_of_a_lost_connection_1095(&mut nas_rx));
+            assert!(rls_rx.try_recv().is_err(), "nothing for the RLS task");
+
+            hear_cell_2_1095(&mut task, nci).await;
+            assert_eq!(
+                camp_reported(&mut nas_rx, &mut rls_rx),
+                (true, Some(2)),
+                "NAS and RLS have the new cell"
+            );
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+
+            task.handle_resume_request_from_nas().await;
+            let (channel, pdu) = next_uplink_rrc(&mut rls_rx);
+            assert_eq!(channel, RrcChannel::UlCcch1);
+            let request = decode_rrc_resume_request1(pdu.data()).expect("a resume request");
+            assert_eq!(request.resume_identity, 0x12_3456_789A);
+        });
+    }
+
+    /// #1095: what has to be sent while there is no cell waits for one, and goes there
+    /// once. The NAS comes before an RNA update.
+    #[test]
+    fn a_resume_without_a_cell_waits_for_one_1095() {
+        use nextgsim_rrc::procedures::rrc_resume::ResumeCauseValue;
+        for nas in [true, false] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            run_async(async {
+                suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+                let nci = lose_cell_1_1095(&mut task).await;
+                let message = OctetString::from_slice(&[0x7E, 0x00, 0x4C]);
+                if nas {
+                    task.handle_uplink_nas_delivery(3, message.clone()).await;
+                }
+                task.check_rnau(t380_expired_745()).await;
+                assert_eq!(task.state_machine.state(), RrcState::Inactive);
+                assert!(!task.resume_proc.is_in_progress(), "T319 does not run");
+                assert!(rls_rx.try_recv().is_err(), "nothing on the air");
+                assert!(!told_of_a_lost_connection_1095(&mut nas_rx));
+
+                hear_cell_2_1095(&mut task, nci).await;
+                let cause = if nas {
+                    ResumeCauseValue::MoData
+                } else {
+                    ResumeCauseValue::RnaUpdate
+                };
+                assert_eq!(next_resume_cause_745(&mut rls_rx), cause);
+                assert_eq!(task.initial_nas_pdu, nas.then_some(message));
+                assert!(task.resume_proc.is_in_progress());
+                assert_eq!(task.resume_awaiting_cell, None);
+            });
+        }
+    }
+
+    /// #1095: the resume that waited is an access attempt on the new cell.
+    #[test]
+    fn a_resume_that_waited_for_a_cell_can_be_barred_there_1095() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+            let nci = lose_cell_1_1095(&mut task).await;
+            task.handle_resume_request_from_nas().await;
+            task.start_t302(30);
+            hear_cell_2_1095(&mut task, nci).await;
+            assert!(barring_reports_738(&mut nas_rx).contains(&"resume failed, barred"));
+            assert!(!task.resume_proc.is_in_progress());
+            assert_eq!(task.state_machine.state(), RrcState::Inactive);
+        });
+    }
+
+    /// #1095: a cell lost while the resume is not answered leaves it to T319, whose
+    /// expiry takes the UE to RRC_IDLE (TS 38.331 §5.3.13.5).
+    #[test]
+    fn a_cell_lost_during_a_resume_leaves_it_to_t319_1095() {
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 32);
+        let mut task = RrcTask::new(task_base);
+        run_async(async {
+            suspended_745(&mut task, &mut rls_rx, &mut nas_rx).await;
+            give_srb2_and_a_drb(&mut task);
+            task.handle_resume_request_from_nas().await;
+            lose_cell_1_1095(&mut task).await;
+            assert!(task.resume_proc.is_in_progress());
+            assert!(!task.reestablishment_proc.is_in_progress());
+            assert!(!told_of_a_lost_connection_1095(&mut nas_rx));
+
+            task.resume_proc.expire_t319_for_test();
+            task.check_guard_timers().await;
+            assert_eq!(task.state_machine.state(), RrcState::Idle);
+            assert!(told_of_a_lost_connection_1095(&mut nas_rx));
         });
     }
 
