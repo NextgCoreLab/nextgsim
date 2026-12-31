@@ -183,6 +183,8 @@ class Run:
         rec["outcome"] = {"outcome": outcome} if outcome else None
         counters = {"received": 1, "refused": {reason: 1} if reason else {}}
         counters.update({"observed": 1} if decision == "observed" else {decision: 1} if decision != "refused" else {})
+        if outcome:
+            counters[outcome] = 1
         self.isac["west"] = isac({oid: rec}, counters=counters)
 
     # -- the arms ------------------------------------------------------------------
@@ -583,6 +585,36 @@ class ScoreTest(unittest.TestCase):
         r = Run("main")
         r.record("sent")
         self.assertFailsWith(r, "main: isac-hints obj=7 is ('sent', None, None), expected ('sent', None, 'acted')")
+
+    def main_as_k8s(self):
+        """The main arm as 20261231T225320Z-hints logged it on k8s: waiting,
+        waiting, acted, then senfd's next HINT past the crossing, refused in the
+        holdoff. isac-hints keeps the refusal as obj's record."""
+        r = Run("main")
+        r.gnb(f"ISAC: SEN2 hint obj={OID} waiting (in_ms=2779)", r.t_c - 2_779)
+        r.gnb(f"ISAC: SEN2 hint obj={OID} waiting (in_ms=1789)", r.t_c - 1_789)
+        r.gnb(f"ISAC: SEN2 hint obj={OID} refused reason=duplicate_in_holdoff (in_ms=-271)", r.t_c + 162)
+        r.isac["west"] = isac(
+            {OID: {"crossing_in_ms": -271, "decision": "refused", "outcome": None, "reason": "duplicate_in_holdoff",
+                   "t_ms": round(r.t_c + 162), "target_cell": 32, "ue_id": None}},
+            counters={"acted": 1, "dropped": 0, "failed": 0, "links_evicted": 0, "observed": 0, "received": 4,
+                      "refused": {"duplicate_in_holdoff": 1}, "sent": 1, "superseded": 0, "waiting": 2})
+        return r
+
+    def test_main_a_later_refused_hint_passes(self):
+        self.assertPasses(self.main_as_k8s())
+
+    def test_main_a_refusal_before_the_act_fails(self):
+        r = self.main_as_k8s()
+        r.isac["west"] = re.sub(r'"t_ms": \d+', f'"t_ms": {round(r.t_c - 2_000)}', r.isac["west"])
+        self.assertFailsWith(r, "main: isac-hints obj=7 is ('refused', 'duplicate_in_holdoff', None), expected")
+
+    def test_main_a_later_refusal_needs_one_sent_and_acted(self):
+        for bad in ('"sent": 1', "2"), ('"sent": 1', "0"), ('"acted": 1', "0"), ('"failed": 0', "1"):
+            with self.subTest(bad=bad):
+                r = self.main_as_k8s()
+                r.isac["west"] = r.isac["west"].replace(bad[0], bad[0][:-1] + bad[1])
+                self.assertFailsWith(r, "main: isac-hints counters sent/acted/failed are")
 
     def test_main_an_area_event_fails(self):
         r = Run("main")
