@@ -179,6 +179,11 @@ impl MmOrchestrator {
         self.home_network.stored.default_configured_nssai.as_deref()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_default_configured_nssai_for_test(&mut self, nssai: &[u8]) {
+        self.home_network.stored.default_configured_nssai = Some(nssai.to_vec());
+    }
+
     /// Whether the home network has disabled disaster roaming.
     pub(super) fn disaster_roaming_disabled(&self) -> bool {
         self.home_network.stored.disaster_roaming_enabled == Some(false)

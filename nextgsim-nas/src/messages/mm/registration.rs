@@ -12,8 +12,8 @@ use thiserror::Error;
 use crate::enums::MmMessageType;
 use crate::header::PlainMmHeader;
 use crate::ies::ie1::{
-    Ie5gsRegistrationType, IeMicoIndication, InformationElement1, NssaiInclusionMode,
-    PayloadContainerType,
+    Ie5gsRegistrationType, IeMicoIndication, IeNetworkSlicingIndication, InformationElement1,
+    NssaiInclusionMode, PayloadContainerType,
 };
 use crate::ies::service_level_aa::ServiceLevelAaContainer;
 use crate::security::NasKeySetIdentifier;
@@ -566,6 +566,9 @@ pub struct RegistrationRequest {
     pub mico_indication: Option<IeMicoIndication>,
     /// LADN indication (optional, Type 6, IEI 0x74)
     pub ladn_indication: Option<Vec<u8>>,
+    /// Network slicing indication (optional, Type 1, IEI `9-`, §8.2.6.19): the Requested NSSAI
+    /// is made from the default configured NSSAI. A non-cleartext IE (§4.4.6).
+    pub network_slicing_indication: Option<IeNetworkSlicingIndication>,
     /// The UE is an N5GC device (optional, Type 1, IEI `A-`, §9.11.3.72)
     pub n5gc_indication: bool,
     /// NID (optional, Type 4, IEI 0x32): the SNPN that assigned the 5G-GUTI in
@@ -819,6 +822,7 @@ impl Default for RegistrationRequest {
             pdu_session_status: None,
             nas_message_container: None,
             mico_indication: None,
+            network_slicing_indication: None,
             ladn_indication: None,
             n5gc_indication: false,
             nid: None,
@@ -894,9 +898,9 @@ impl RegistrationRequest {
                         Some(IeMicoIndication::decode(val).expect("value expected"));
                     continue;
                 }
-                0x9 => {
-                    // Network slicing indication
-                    buf.advance(1);
+                registration_request_iei::NETWORK_SLICING_INDICATION => {
+                    let val = buf.get_u8() & 0x0F;
+                    msg.network_slicing_indication = IeNetworkSlicingIndication::decode(val).ok();
                     continue;
                 }
                 registration_request_iei::N5GC_INDICATION => {
@@ -1191,6 +1195,13 @@ impl RegistrationRequest {
             buf.put_u8(registration_request_iei::LADN_INDICATION);
             buf.put_u16(ladn.len() as u16);
             buf.put_slice(ladn);
+        }
+
+        if let Some(ref slicing) = self.network_slicing_indication {
+            buf.put_u8(
+                (registration_request_iei::NETWORK_SLICING_INDICATION << 4)
+                    | (slicing.encode() & 0x0F),
+            );
         }
 
         // Payload container type + Payload container (TS 24.501 §8.2.6.17A,
@@ -2380,6 +2391,35 @@ mod tests {
         0x7E, 0x00, 0x41, 0x71, 0x00, 0x0B, 0xF2, 0x99, 0xF9, 0x07, 0x01, 0x00, 0x40, 0xDE, 0xAD,
         0xBE, 0xEF,
     ];
+
+    /// TS 24.501 §9.11.3.36: the bit for the default configured NSSAI is the second one.
+    #[test]
+    fn the_network_slicing_indication_of_a_request_1104() {
+        use crate::ies::ie1::{
+            DefaultConfiguredNssaiIndication::CreatedFromDefault,
+            NetworkSlicingSubscriptionChangeIndication as Change,
+        };
+        let plain = request_860();
+        let mut octets = Vec::new();
+        plain.encode(&mut octets);
+        let mut with = plain.clone();
+        let created = IeNetworkSlicingIndication::new(Change::default(), CreatedFromDefault);
+        with.network_slicing_indication = Some(created);
+        let mut more = Vec::new();
+        with.encode(&mut more);
+        assert_eq!(more.len(), octets.len() + 1);
+        let at = more.iter().zip(&octets).position(|(a, b)| a != b);
+        assert_eq!(more[at.unwrap_or(octets.len())], 0x92);
+        for request in [plain, with] {
+            let mut octets = Vec::new();
+            request.encode(&mut octets);
+            let got = RegistrationRequest::decode(&mut &octets[3..]).unwrap();
+            assert_eq!(
+                got.network_slicing_indication,
+                request.network_slicing_indication
+            );
+        }
+    }
 
     fn request_860() -> RegistrationRequest {
         RegistrationRequest::new(

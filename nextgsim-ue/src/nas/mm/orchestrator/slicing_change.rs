@@ -3,6 +3,7 @@
 //! §5.5.1.3.4).
 
 use super::*;
+use nextgsim_nas::ies::ie1::{DefaultConfiguredNssaiIndication, IeNetworkSlicingIndication};
 
 /// The tracking areas that are forbidden for roaming because every S-NSSAI of the UE was
 /// rejected, one of them for the registration area (#62).
@@ -49,6 +50,20 @@ impl MmOrchestrator {
             self.forbidden_tais_roaming.retain(|t| !areas.contains(t));
             self.areas_without_slice.owed = true;
         }
+    }
+
+    /// The Network slicing indication of a REGISTRATION REQUEST with the NSSAI `requested`
+    /// (§8.2.6.19): without a configured NSSAI of the current network it is made from the
+    /// default configured one.
+    pub(super) fn slicing_indication(
+        &self,
+        requested: Option<&[u8]>,
+    ) -> Option<IeNetworkSlicingIndication> {
+        let is_from_default = requested.is_some() && self.configured_nssai_of_network().is_none();
+        is_from_default.then(|| IeNetworkSlicingIndication {
+            dcni: DefaultConfiguredNssaiIndication::CreatedFromDefault,
+            ..Default::default()
+        })
     }
 
     /// The lists of forbidden tracking areas for RRC, when a change of the subscribed slices

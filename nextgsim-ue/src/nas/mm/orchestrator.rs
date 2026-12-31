@@ -3543,6 +3543,7 @@ impl MmOrchestrator {
         // requested again, so the configured set is filtered rather than sent
         // verbatim.
         req.requested_nssai = self.requested_nssai_for_registration();
+        req.network_slicing_indication = self.slicing_indication(req.requested_nssai.as_deref());
         req.last_visited_tai = self.current_tai;
         // TS 24.501 §5.5.1.2.2: report the stored UE policy sections so the PCF
         // knows what this UE already holds. Before this the sections existed in
@@ -28839,6 +28840,62 @@ mod tests {
                 Some(NETWORK_NSSAI_858.to_vec())
             );
         }
+    }
+
+    /// #1104, TS 24.501 §8.2.6.19, §4.6.2.1 c): a request that is made from the default
+    /// configured NSSAI says so, and one that is made from the Configured NSSAI of the network,
+    /// or has no Requested NSSAI, does not. Nothing of it is in the clear.
+    #[test]
+    fn a_request_from_the_default_configured_nssai_says_so_1104() {
+        let next = |orch: &mut MmOrchestrator| {
+            let asked = requested_nssai_in_the_next_request(orch);
+            let full = orch.last_registration_request.clone().unwrap();
+            let request = RegistrationRequest::decode(&mut &full[3..]).unwrap();
+            let slicing = request
+                .network_slicing_indication
+                .map(|i| u8::from(i.nssci) | (u8::from(i.dcni) << 1));
+            (asked.map(|nssai| nssai.len()), slicing)
+        };
+        let other_plmn = |o: &mut MmOrchestrator| {
+            o.store_configured_nssai(&NETWORK_NSSAI_858);
+            o.configured_nssai[0].plmn = [0x99, 0xF9, 0x08];
+        };
+        let from_the_home_network = |o: &mut MmOrchestrator| {
+            o.set_default_configured_nssai_for_test(&[0x01, 0x04, 0x01, 0x05]);
+        };
+        let of_the_network = |o: &mut MmOrchestrator| {
+            o.store_configured_nssai(&NETWORK_NSSAI_858);
+        };
+        let without_slices = |o: &mut MmOrchestrator| o.identity.requested_nssai = None;
+        let all_rejected = |o: &mut MmOrchestrator| {
+            o.store_rejected_nssai(&[0x10, 0x01]);
+        };
+        type Change = fn(&mut MmOrchestrator);
+        for (what, change, wanted) in [
+            ("the file", (|_| {}) as Change, (Some(2), Some(2))),
+            ("the UDM", from_the_home_network, (Some(4), Some(2))),
+            ("another PLMN", other_plmn, (Some(2), Some(2))),
+            ("the network", of_the_network, (Some(11), None)),
+            ("no slices", without_slices, (None, None)),
+            ("all rejected", all_rejected, (None, None)),
+        ] {
+            let mut orch = new_orch();
+            change(&mut orch);
+            assert_eq!(next(&mut orch), wanted, "{what}");
+        }
+
+        let mut orch = new_orch();
+        let outs = orch.start_registration(RegistrationType::InitialRegistration);
+        let sent = RegistrationRequest::decode(&mut &first_sent_pdu(&outs)[3..]).unwrap();
+        assert_eq!(sent.network_slicing_indication, None, "in the clear");
+
+        // After the Accept that brings a Configured NSSAI an update has none any more.
+        let mut orch = connected_with_accept(|_| {});
+        assert_eq!(next(&mut orch), (Some(2), Some(2)));
+        let mut orch = connected_with_accept(|_| {});
+        let acc = accept_with(|acc| acc.configured_nssai = Some(vec![0x01, 0x01]));
+        orch.handle_downlink(&protect_downlink(&orch, &acc, 2));
+        assert_eq!(next(&mut orch), (Some(2), None));
     }
 
     /// **#858**, TS 24.501 §4.6.2.2: a configured NSSAI is for the PLMN or SNPN that
