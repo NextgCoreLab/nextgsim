@@ -121,17 +121,14 @@ pub fn nia2_compute_mac(
 /// Implements the 5G integrity algorithm NIA3 as specified in 3GPP TS 33.501
 /// and TS 35.223. NIA3 uses the ZUC stream cipher to generate a MAC.
 ///
-/// # IV Construction (128 bits)
-/// ```text
-/// | COUNT (32 bits) | BEARER (5 bits) | DIRECTION (1 bit) | 0 (26 bits) |
-/// | COUNT (32 bits) | BEARER (5 bits) | DIRECTION (1 bit) | 0 (26 bits) |
-/// ```
-/// Note: The IV is constructed by repeating the same 64-bit pattern twice.
+/// The IV is not the one of NEA3: see `build_nia3_iv`.
 ///
 /// # Algorithm
 /// 1. Initialize ZUC with key and IV
-/// 2. Generate keystream words z\[0\], z\[1\], ..., z\[L\] where L = ceil(length/32) + 1
-/// 3. Compute MAC = T XOR z\[L\] where T is accumulated from message bits and keystream
+/// 2. Generate the keystream words z\[0\] to z\[L-1\], L = ceil((LENGTH + 64) / 32)
+/// 3. T = XOR of the 32 keystream bits from bit i on, for each message bit i that is 1
+/// 4. T = T XOR the 32 keystream bits from bit LENGTH on
+/// 5. MAC = T XOR z\[L-1\]
 ///
 /// # Parameters
 /// - `count`: 32-bit counter value (NAS COUNT or PDCP COUNT)
@@ -155,22 +152,9 @@ pub fn nia3_compute_mac(
     // Length in bits
     let length_bits = data.len() * 8;
 
-    // Number of 32-bit words needed: L = ceil(length/32) + 1
-    // We need L+1 keystream words total (z[0] to z[L])
-    let l = length_bits.div_ceil(32);
-    let num_keystream_words = l + 2; // z[0] to z[L], plus one extra for safety
-
-    // Generate keystream
-    let keystream: Vec<u32> = (0..num_keystream_words).map(|_| zuc.generate()).collect();
-
-    // Compute MAC using the EIA3 algorithm
-    // T = 0
-    // For i = 0 to length-1:
-    //   If M[i] == 1:
-    //     T = T XOR GetWord(z, i)
-    // MAC = T XOR z[L]
-    //
-    // Where GetWord(z, i) returns a 32-bit word starting at bit position i
+    // z[0] to z[L-1]: LENGTH bits, the word at bit LENGTH, and the last word for the MAC
+    let l = (length_bits + 64).div_ceil(32);
+    let keystream: Vec<u32> = (0..l).map(|_| zuc.generate()).collect();
 
     let mut t: u32 = 0;
 
@@ -186,39 +170,36 @@ pub fn nia3_compute_mac(
         }
     }
 
-    // Final XOR with z[L]
-    let mac_value = t ^ keystream[l];
+    t ^= get_word_from_keystream(&keystream, length_bits);
+    let mac_value = t ^ keystream[l - 1];
 
     mac_value.to_be_bytes()
 }
 
 /// Build the IV for NIA3 from COUNT, BEARER, and DIRECTION
 ///
-/// IV format (128 bits) per 3GPP TS 35.223:
+/// Not the IV of NEA3: DIRECTION is not beside BEARER, but the top bit of IV\[8\] and IV\[14\].
 /// ```text
 /// IV[0..3]   = COUNT[0..3]
-/// IV[4]      = BEARER || DIRECTION || 0 (padding)
+/// IV[4]      = BEARER || 000
 /// IV[5..7]   = 0
-/// IV[8..11]  = COUNT[0..3]
-/// IV[12]     = BEARER || DIRECTION || 0 (padding)
-/// IV[13..15] = 0
+/// IV[8]      = COUNT[0] XOR (DIRECTION << 7)
+/// IV[9..11]  = COUNT[1..3]
+/// IV[12]     = IV[4]
+/// IV[13]     = 0
+/// IV[14]     = DIRECTION << 7
+/// IV[15]     = 0
 /// ```
 fn build_nia3_iv(count: u32, bearer: u8, direction: u8) -> [u8; 16] {
     let mut iv = [0u8; 16];
+    let direction_bit = (direction & 0x01) << 7;
 
-    // First 64 bits
-    iv[0] = (count >> 24) as u8;
-    iv[1] = (count >> 16) as u8;
-    iv[2] = (count >> 8) as u8;
-    iv[3] = count as u8;
-    iv[4] = ((bearer & 0x1F) << 3) | ((direction & 0x01) << 2);
+    iv[..4].copy_from_slice(&count.to_be_bytes());
+    iv[4] = (bearer & 0x1F) << 3;
 
-    // Second 64 bits (same pattern)
-    iv[8] = (count >> 24) as u8;
-    iv[9] = (count >> 16) as u8;
-    iv[10] = (count >> 8) as u8;
-    iv[11] = count as u8;
-    iv[12] = ((bearer & 0x1F) << 3) | ((direction & 0x01) << 2);
+    iv.copy_within(..8, 8);
+    iv[8] ^= direction_bit;
+    iv[14] = direction_bit;
 
     iv
 }
@@ -304,34 +285,21 @@ mod tests {
 
     #[test]
     fn test_build_nia3_iv() {
-        let iv = build_nia3_iv(0x12345678, 0x0A, 1);
+        let uplink = [
+            0x12, 0x34, 0x56, 0x78, 0x50, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0x50, 0, 0, 0,
+        ];
+        assert_eq!(build_nia3_iv(0x12345678, 0x0A, 0), uplink);
 
-        // First 64 bits
-        assert_eq!(iv[0], 0x12);
-        assert_eq!(iv[1], 0x34);
-        assert_eq!(iv[2], 0x56);
-        assert_eq!(iv[3], 0x78);
-        // BEARER (0x0A = 01010) << 3 | DIRECTION (1) << 2 = 0x54
-        assert_eq!(iv[4], 0x54);
-        assert_eq!(iv[5], 0);
-        assert_eq!(iv[6], 0);
-        assert_eq!(iv[7], 0);
-
-        // Second 64 bits (same pattern)
-        assert_eq!(iv[8], 0x12);
-        assert_eq!(iv[9], 0x34);
-        assert_eq!(iv[10], 0x56);
-        assert_eq!(iv[11], 0x78);
-        assert_eq!(iv[12], 0x54);
-        assert_eq!(iv[13], 0);
-        assert_eq!(iv[14], 0);
-        assert_eq!(iv[15], 0);
+        // DIRECTION changes the top bit of octets 8 and 14, and leaves the BEARER octets.
+        let downlink = [
+            0x12, 0x34, 0x56, 0x78, 0x50, 0, 0, 0, 0x92, 0x34, 0x56, 0x78, 0x50, 0, 0x80, 0,
+        ];
+        assert_eq!(build_nia3_iv(0x12345678, 0x0A, 1), downlink);
     }
 
     #[test]
     fn test_build_nia3_iv_zero_values() {
-        let iv = build_nia3_iv(0, 0, 0);
-        assert_eq!(iv, [0u8; 16]);
+        assert_eq!(build_nia3_iv(0, 0, 0), [0u8; 16]);
     }
 
     #[test]
@@ -492,42 +460,55 @@ mod tests {
 
         // Should not panic on empty data
         let mac = nia3_compute_mac(0, 0, 0, &key, &[]);
-        // MAC should be non-zero (it's z[0] since L=0)
         assert_eq!(mac.len(), 4);
     }
 
-    /// 3GPP TS 35.223 Test Set 1
+    /// Known answers of 128-NIA3 for whole octets.
+    ///
+    /// Where they come from: the document with the 3GPP test sets of 128-EIA3 (TS 35.223) was
+    /// not at hand, so these are not quoted from it. The first value is also the one in the test
+    /// of the EIA3 of the nextgcore project, written apart from this one. All of them were
+    /// calculated with a third program, with its own ZUC, that gives the ciphertexts of the two
+    /// NEA3 tests in `zuc.rs` too.
     #[test]
-    fn test_nia3_3gpp_test_vector_set1() {
-        let key: [u8; 16] = [0x00; 16];
-        let count: u32 = 0;
-        let bearer: u8 = 0;
-        let direction: u8 = 0;
-        let message: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
-
-        let mac = nia3_compute_mac(count, bearer, direction, &key, &message);
-
-        // Expected MAC from 3GPP TS 35.223 Test Set 1
-        let expected_mac: [u8; 4] = [0x01, 0x80, 0x82, 0xda];
-        assert_eq!(mac, expected_mac);
-    }
-
-    /// 3GPP TS 35.223 Test Set 2
-    #[test]
-    fn test_nia3_3gpp_test_vector_set2() {
+    fn test_nia3_known_answers() {
         let key: [u8; 16] = [
             0xc9, 0xe6, 0xce, 0xc4, 0x60, 0x7c, 0x72, 0xdb, 0x00, 0x0a, 0xef, 0xa8, 0x83, 0x85,
             0xab, 0x0a,
         ];
-        let count: u32 = 0xa94059da;
-        let bearer: u8 = 0x0a;
-        let direction: u8 = 1;
-        let message: [u8; 8] = [0x98, 0x3b, 0x41, 0xd4, 0x7d, 0x78, 0x0c, 0x9e];
+        let message: [u8; 73] = [
+            0x98, 0x3b, 0x41, 0xd4, 0x7d, 0x78, 0x0c, 0x9e, 0x1a, 0xd1, 0x1d, 0x7e, 0xb7, 0x03,
+            0x91, 0xb1, 0xde, 0x0b, 0x35, 0xda, 0x2d, 0xc6, 0x2f, 0x83, 0xe7, 0xb7, 0x8d, 0x63,
+            0x06, 0xca, 0x0e, 0xa0, 0x7e, 0x94, 0x1b, 0x7b, 0xe9, 0x13, 0x48, 0xf9, 0xfc, 0xb1,
+            0x70, 0xe2, 0x21, 0x7f, 0xec, 0xd9, 0x7f, 0x9f, 0x68, 0xad, 0xb1, 0x6e, 0x5d, 0x7d,
+            0x21, 0xe5, 0x69, 0xd2, 0x80, 0xed, 0x77, 0x5c, 0xeb, 0xde, 0x3f, 0x40, 0x93, 0xc5,
+            0x38, 0x81, 0x00,
+        ];
 
-        let mac = nia3_compute_mac(count, bearer, direction, &key, &message);
+        // (COUNT, BEARER, DIRECTION, octets of the message, MAC)
+        let answers: [(u32, u8, u8, usize, u32); 7] = [
+            (0xa94059da, 0x0a, 1, 73, 0x24a842b3),
+            (0xa94059da, 0x0a, 0, 73, 0x248554ba),
+            (0, 1, 0, 0, 0x8a6a5129),
+            (0, 1, 1, 1, 0xa25ca7e2),
+            (1, 1, 0, 4, 0xf9922179),
+            (0xff000001, 0x1f, 1, 5, 0x7ad57cf1),
+            (2, 1, 0, 8, 0x527b8361),
+        ];
+        for (count, bearer, direction, octets, mac) in answers {
+            assert_eq!(
+                nia3_compute_mac(count, bearer, direction, &key, &message[..octets]),
+                mac.to_be_bytes(),
+                "COUNT {count:#x}, BEARER {bearer}, DIRECTION {direction}, {octets} octets"
+            );
+        }
+    }
 
-        // Expected MAC from 3GPP TS 35.223 Test Set 2
-        let expected_mac: [u8; 4] = [0xa7, 0xde, 0x6e, 0x94];
-        assert_eq!(mac, expected_mac);
+    /// The MAC goes on after the last message bit: a zero octet at the end changes it.
+    #[test]
+    fn test_nia3_covers_the_length() {
+        let key: [u8; 16] = [0; 16];
+        let short = nia3_compute_mac(0, 0, 0, &key, &[0; 3]);
+        assert_ne!(short, nia3_compute_mac(0, 0, 0, &key, &[0; 4]));
     }
 }
