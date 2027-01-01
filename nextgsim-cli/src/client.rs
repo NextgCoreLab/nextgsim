@@ -69,6 +69,9 @@ impl CliClient {
     pub fn send_command(&self, command: &str) -> Result<()> {
         let msg = CliMessage::command(&self.node_name, command);
         let data = msg.encode();
+        if data.len() > CMD_BUFFER_SIZE {
+            anyhow::bail!("The command is too long: {CMD_BUFFER_SIZE} octets are the most");
+        }
 
         self.socket
             .send_to(&data, self.target_addr)
@@ -216,6 +219,20 @@ mod tests {
         // Port 0 should fail since there's nothing listening
         // But the socket binding should succeed
         assert!(result.is_ok());
+    }
+
+    /// The server reads no more, and would not answer.
+    #[test]
+    fn a_command_that_is_too_long_is_not_sent() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = CliClient::connect(server.local_addr().unwrap().port(), "node").unwrap();
+        let sent = |length| {
+            let sent = client.send_command(&"a".repeat(length));
+            sent.map_err(|error| error.to_string())
+        };
+        assert_eq!(sent(8000), Ok(()));
+        let error = sent(8192).unwrap_err();
+        assert!(error.contains("too long"), "{error}");
     }
 
     /// The real server's answer to one command, as the real client gives it.

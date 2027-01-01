@@ -217,3 +217,51 @@ fn a_message_that_rrc_could_not_send() {
     let outs = drive_sms(&mut orch, at(2));
     assert_eq!(container(&orch, &outs), first);
 }
+
+/// A REGISTRATION ACCEPT without "SMS over NAS allowed" ends what has not gone out. What the
+/// user forces stays, and a message that is on its way ends as usual.
+#[test]
+fn messages_that_wait_when_sms_is_taken_away() {
+    let accept = |orch: &mut MmOrchestrator, count| {
+        let plain = build_registration_accept_pdu(true);
+        orch.handle_downlink(&protect_downlink(orch, &plain, count));
+        assert!(!orch.sms_allowed());
+    };
+    let send = |orch: &mut MmOrchestrator, text: &str, forced| {
+        let sms = orch.sms_mut().expect("SMS is on");
+        let to = "+15550100002".parse().expect("a number");
+        sms.send_text(to, text, false, forced).expect("taken").0
+    };
+    let failed = State::Failed(Reason::NotAllowed);
+
+    // Nothing went out yet: the first one waits for the connection.
+    let mut orch = registered(true);
+    orch.on_nas_signalling_connection_released();
+    let long = "a".repeat(200);
+    let [first, forced, last] = [("a", false), ("b", true), (&long[..], false)]
+        .map(|(text, forced)| send(&mut orch, text, forced));
+    drive_sms(&mut orch, at(1));
+    service_accept(&mut orch);
+    accept(&mut orch, 3);
+    let states = [first, forced, last].map(|id| state(&orch, id));
+    assert_eq!(states, [failed, State::Sending, failed]);
+    let outs = drive_sms(&mut orch, at(2));
+    container(&orch, &outs);
+    orch.handle_sms_container(&[0x99, 1, 2, 3, 1], None);
+    assert_eq!(state(&orch, forced), State::Accepted);
+    assert!(drive_sms(&mut orch, at(3)).is_empty());
+
+    // The first message is on its way, the second one waits.
+    let mut orch = registered(true);
+    let (one, two) = (send(&mut orch, "a", false), send(&mut orch, "b", false));
+    assert_eq!(drive_sms(&mut orch, at(1)).len(), 1);
+    accept(&mut orch, 2);
+    assert_eq!(
+        [one, two].map(|id| state(&orch, id)),
+        [State::Sending, failed]
+    );
+    let outs = orch.handle_sms_container(&[0x89, 1, 2, 3, 0], None);
+    assert_eq!(container(&orch, &outs), [0x09, 4], "CP-ACK and no message");
+    assert_eq!(state(&orch, one), State::Accepted);
+    assert_eq!(Reason::NotAllowed.to_string(), "not allowed");
+}

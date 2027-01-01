@@ -220,6 +220,27 @@ pub enum AppMessage {
     StatusUpdate(UeStatusUpdate),
     /// CLI command received
     CliCommand(UeCliCommand),
+    /// The answer of the NAS task to a CLI command
+    CliAnswer(CliAnswer),
+}
+
+/// An answer for a CLI client. `Debug` shows its length only, as it may have the text of a short
+/// message in it.
+pub struct CliAnswer {
+    /// Where it goes to
+    pub client_addr: std::net::SocketAddr,
+    /// The answer, or what is wrong with the command
+    pub result: Result<String, String>,
+}
+
+impl std::fmt::Debug for CliAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, text) = match &self.result {
+            Ok(text) => ("result", text),
+            Err(text) => ("error", text),
+        };
+        write!(f, "CliAnswer({kind}, {} octets)", text.len())
+    }
 }
 
 /// UE status update information.
@@ -255,6 +276,11 @@ pub enum UeStatusUpdate {
     CmStateChanged {
         /// New CM state
         cm_state: CmState,
+    },
+    /// Whether the network allows SMS over NAS changed. Only from a UE that has SMS on.
+    SmsChanged {
+        /// The UE is registered with "SMS over NAS allowed"
+        allowed: bool,
     },
     /// The serving cell broadcast a public warning message (TS 23.041)
     WarningReceived(crate::rrc::warning::WarningMessage),
@@ -487,6 +513,14 @@ impl FromIterator<u8> for AccessIdentities {
 /// Based on `NmUeRrcToNas`, `NmUeAppToNas`, `NmUeNasToNas` from `src/ue/nts.hpp`.
 #[derive(Debug)]
 pub enum NasMessage {
+    /// A CLI command for short messages (from the App task), answered with
+    /// [`AppMessage::CliAnswer`]
+    Sms {
+        /// The command
+        command: crate::nas::sms::command::Command,
+        /// Where the answer goes to
+        client_addr: std::net::SocketAddr,
+    },
     /// NAS notify (from RRC)
     NasNotify,
     /// Downlink NAS delivery (from RRC)

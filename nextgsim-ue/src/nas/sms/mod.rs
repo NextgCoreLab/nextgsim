@@ -15,6 +15,7 @@
 //!
 //! The text of a message and the numbers are personal data: no log line here has them.
 
+pub mod command;
 mod link;
 #[cfg(test)]
 mod tests;
@@ -59,6 +60,8 @@ pub enum Reason {
     Timeout,
     /// The message could not go out
     NoConnection,
+    /// The network took SMS away before the message went out (TS 24.501 §5.5.1.3.4)
+    NotAllowed,
 }
 
 impl fmt::Display for Reason {
@@ -69,6 +72,7 @@ impl fmt::Display for Reason {
             Self::Mm(cause) => write!(f, "5gmm-cause {cause}"),
             Self::Timeout => f.write_str("timeout"),
             Self::NoConnection => f.write_str("no connection"),
+            Self::NotAllowed => f.write_str("not allowed"),
         }
     }
 }
@@ -116,6 +120,8 @@ pub struct Sent {
     id: u32,
     to: Address,
     wants_report: bool,
+    /// The user sends it whatever the network allows
+    forced: bool,
     parts: Vec<SentPart>,
 }
 
@@ -155,11 +161,18 @@ impl Sent {
 /// A message that the UE got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
+    id: u32,
     message: SmsDeliver,
     times: u32,
 }
 
 impl Received {
+    /// Its number, from 1 on. Deleted messages keep theirs.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
     #[must_use]
     pub fn message(&self) -> &SmsDeliver {
         &self.message
@@ -233,10 +246,15 @@ pub struct SmsEndpoint {
     storage: usize,
     now: Duration,
     next_id: u32,
+    next_received_id: u32,
     next_tp_reference: u8,
     next_rp_reference: u8,
     next_transaction: u8,
+    /// The reference of the next message in parts
+    next_part_reference: u8,
     sent: VecDeque<Sent>,
+    /// How many messages went out of `sent`
+    forgotten: u32,
     /// The parts that wait for their turn
     queue: VecDeque<(u32, usize)>,
     received: Vec<Received>,
@@ -267,10 +285,13 @@ impl SmsEndpoint {
             storage: config.storage,
             now: Duration::ZERO,
             next_id: 1,
+            next_received_id: 1,
             next_tp_reference: first_reference,
             next_rp_reference: 0,
             next_transaction: 0,
+            next_part_reference: first_reference,
             sent: VecDeque::new(),
+            forgotten: 0,
             queue: VecDeque::new(),
             received: Vec::new(),
             refused_for_memory: false,
@@ -278,6 +299,27 @@ impl SmsEndpoint {
             outgoing: None,
             answer: None,
         })
+    }
+
+    /// Take a text to be sent, in parts if it is long. Returns its number and how many parts it
+    /// has. If `forced`, it goes also when the network does not allow SMS.
+    pub fn send_text(
+        &mut self,
+        to: Address,
+        text: &str,
+        wants_report: bool,
+        forced: bool,
+    ) -> Result<(u32, usize), SendError> {
+        let parts = UserData::from_text(text, self.next_part_reference)?;
+        let count = parts.len();
+        let id = self.send(to, parts, wants_report)?;
+        if let Some(message) = self.sent.back_mut() {
+            message.forced = forced;
+        }
+        if count > 1 {
+            self.next_part_reference = self.next_part_reference.wrapping_add(1);
+        }
+        Ok((id, count))
     }
 
     /// Take a message to be sent, in one or more parts. Returns its number.
@@ -298,6 +340,7 @@ impl SmsEndpoint {
             self.sent
                 .remove(finished.ok_or(SendError::TooMany)?)
                 .ok_or(SendError::TooMany)?;
+            self.forgotten += 1;
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -313,13 +356,52 @@ impl SmsEndpoint {
             id,
             to,
             wants_report,
+            forced: false,
             parts: parts.collect(),
         });
         Ok(id)
     }
 
+    /// The network does not allow SMS any more: what has not gone out fails, but for what the user
+    /// forces. A message that is on its way ends as usual.
+    pub fn not_allowed(&mut self) {
+        let forced: Vec<u32> = self
+            .sent
+            .iter()
+            .filter(|m| m.forced)
+            .map(|m| m.id)
+            .collect();
+        let fails = |id: &u32| !forced.contains(id);
+        let waits = self.outgoing.as_ref().filter(|o| !o.link.was_sent());
+        match waits.map(|o| o.errand) {
+            Some(Errand::Message { id, .. }) if fails(&id) => {
+                self.finish(Err(Reason::NotAllowed), false);
+            }
+            Some(Errand::MemoryAvailable { .. }) => self.outgoing = None,
+            _ => {}
+        }
+        let (lost, rest) = self.queue.drain(..).partition(|(id, _)| fails(id));
+        self.queue = rest;
+        let lost: VecDeque<(u32, usize)> = lost;
+        for (id, part) in lost {
+            info!("SMS {id}: part {} failed: {}", part + 1, Reason::NotAllowed);
+            let message = self.sent.iter_mut().find(|m| m.id == id);
+            if let Some(part) = message.and_then(|m| m.parts.get_mut(part)) {
+                part.state = State::Failed(Reason::NotAllowed);
+            }
+        }
+        self.notification = None;
+        self.refused_for_memory = false;
+    }
+
     pub fn sent(&self) -> impl Iterator<Item = &Sent> {
         self.sent.iter()
+    }
+
+    /// How many sent messages the UE does not remember any more.
+    #[must_use]
+    pub fn forgotten(&self) -> u32 {
+        self.forgotten
     }
 
     #[must_use]
@@ -598,7 +680,13 @@ impl SmsEndpoint {
                         FCS_MEMORY_CAPACITY_EXCEEDED,
                     );
                 } else {
-                    self.received.push(Received { message, times: 1 });
+                    let id = self.next_received_id;
+                    self.next_received_id += 1;
+                    self.received.push(Received {
+                        id,
+                        message,
+                        times: 1,
+                    });
                     info!("SMS: message received, {} stored", self.received.len());
                 }
             }

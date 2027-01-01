@@ -32,9 +32,12 @@ impl Sms {
 
     pub(super) fn take_over(&mut self, accept: &RegistrationAccept) {
         self.allowed = accept.registration_result.sms_allowed == SmsOverNasAllowed::Allowed;
-        if self.endpoint.is_some() {
+        if let Some(endpoint) = &mut self.endpoint {
             let not = if self.allowed { "" } else { "not " };
             info!("SMS over NAS {not}allowed");
+            if !self.allowed {
+                endpoint.not_allowed();
+            }
         }
     }
 }

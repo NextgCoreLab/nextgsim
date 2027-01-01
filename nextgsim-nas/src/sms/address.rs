@@ -12,6 +12,8 @@ const MAX_DIGITS: usize = 20;
 /// known. Both in the numbering plan E.164.
 const INTERNATIONAL: u8 = 0x91;
 const UNKNOWN: u8 = 0x81;
+/// The type of number 111: a second octet has the type of number.
+const EXTENDED: u8 = 0x70;
 /// The type of number 101: the address is a name.
 const ALPHANUMERIC: u8 = 0x50;
 
@@ -24,6 +26,8 @@ const SIGNS: &[u8; 15] = b"0123456789*#abc";
 pub struct Address {
     /// The type octet as it was received: type of number and numbering plan
     kind: u8,
+    /// The second type octet, with the extended type of number (emergency number)
+    extended: Option<u8>,
     value: Value,
 }
 
@@ -82,6 +86,7 @@ impl FromStr for Address {
         }
         Ok(Self {
             kind,
+            extended: None,
             value: Value::Digits(digits.to_string()),
         })
     }
@@ -107,6 +112,7 @@ impl Address {
             [_, digits @ ..] if digits.len() > MAX_DIGITS / 2 => Err(SmsError::TooLong(FIELD)),
             [kind, digits @ ..] => Ok(Self {
                 kind: *kind,
+                extended: None,
                 value: Value::Digits(from_semi_octets(digits, digits.len() * 2)),
             }),
         }
@@ -126,7 +132,10 @@ impl Address {
                 octets,
             } => (*semi_octets, octets.clone()),
         };
-        Ok([vec![semi_octets, self.kind], value].concat())
+        let mut out = vec![semi_octets, self.kind];
+        out.extend(self.extended);
+        out.extend(value);
+        Ok(out)
     }
 
     /// Reads an address of the transfer layer.
@@ -137,6 +146,10 @@ impl Address {
             return Err(SmsError::TooLong(field));
         }
         let kind = rest.octet(field)?;
+        let extended = match kind & 0x70 {
+            EXTENDED => Some(rest.octet(field)?),
+            _ => None,
+        };
         let octets = rest.take(count.div_ceil(2), field)?;
         let value = if kind & 0x70 == ALPHANUMERIC {
             Value::Name {
@@ -146,7 +159,11 @@ impl Address {
         } else {
             Value::Digits(from_semi_octets(octets, count))
         };
-        Ok(Self { kind, value })
+        Ok(Self {
+            kind,
+            extended,
+            value,
+        })
     }
 }
 

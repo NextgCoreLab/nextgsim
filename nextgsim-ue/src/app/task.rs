@@ -18,7 +18,7 @@ use nextgsim_common::cli_server::{CliCommand, CliServer};
 use crate::app::{CliHandler, NasAction, PduSessionType};
 use crate::nas::mm::{MmState, MmStateMachine, MmSubState, RmState};
 use crate::tasks::{
-    AppMessage, CmState, NasMessage, Task, TaskMessage, UeCliCommand, UeCliCommandType,
+    AppMessage, CliAnswer, CmState, NasMessage, Task, TaskMessage, UeCliCommand, UeCliCommandType,
     UeStatusUpdate, UeTaskBase,
 };
 
@@ -31,6 +31,7 @@ pub struct MmStatePublisher {
     /// The CM state last published (issue #270: it was never published, so the
     /// CLI `status` reported CM-IDLE forever).
     last_cm: Option<crate::nas::mm::CmState>,
+    last_sms: Option<bool>,
 }
 
 impl MmStatePublisher {
@@ -53,6 +54,13 @@ impl MmStatePublisher {
             mm_state: now.1,
             mm_sub_state: now.2,
         })
+    }
+
+    /// Returns a [`UeStatusUpdate::SmsChanged`] when `allowed` differs from what was last
+    /// published, and records it.
+    pub fn poll_sms(&mut self, allowed: bool) -> Option<UeStatusUpdate> {
+        let changed = self.last_sms.replace(allowed) != Some(allowed);
+        changed.then_some(UeStatusUpdate::SmsChanged { allowed })
     }
 
     /// Returns a [`UeStatusUpdate::CmStateChanged`] when the CM state in
@@ -181,6 +189,7 @@ impl AppTask {
             UeStatusUpdate::WarningReceived(message) => {
                 self.cli_handler.on_warning_received(message);
             }
+            UeStatusUpdate::SmsChanged { allowed } => self.cli_handler.set_sms(allowed),
             UeStatusUpdate::CmStateChanged { cm_state } => {
                 info!("CM state changed to: {}", cm_state);
                 self.cli_handler.set_cm_state(cm_state);
@@ -391,6 +400,12 @@ impl AppTask {
             return;
         }
 
+        // `sms-...` is answered by the NAS task, which has the messages.
+        if let Some(command) = crate::nas::sms::command::Command::parse(&cmd.command) {
+            self.forward_sms_command(command, cmd.client_addr).await;
+            return;
+        }
+
         // Parse the command string into a UeCliCommandType
         let command_type = match parse_ue_cli_command(&cmd.command) {
             Ok(cmd_type) => cmd_type,
@@ -410,6 +425,46 @@ impl AppTask {
         };
 
         self.handle_cli_command(ue_cmd).await;
+    }
+
+    /// Gives a command for short messages to the NAS task, or answers that it is wrong.
+    async fn forward_sms_command(
+        &self,
+        command: Result<crate::nas::sms::command::Command, String>,
+        client_addr: std::net::SocketAddr,
+    ) {
+        let error = match command {
+            Ok(command) => {
+                let message = NasMessage::Sms {
+                    command,
+                    client_addr,
+                };
+                match self.task_base.nas_tx.send(message).await {
+                    Ok(()) => return,
+                    Err(_) => "the NAS task has ended".to_string(),
+                }
+            }
+            Err(error) => error,
+        };
+        self.answer_cli(CliAnswer {
+            client_addr,
+            result: Err(error),
+        })
+        .await;
+    }
+
+    /// Sends an answer to the CLI client that asked.
+    async fn answer_cli(&self, answer: CliAnswer) {
+        let Some(server) = &self.cli_server else {
+            return;
+        };
+        let sent = match answer.result {
+            Ok(text) => server.send_result(answer.client_addr, text).await,
+            Err(text) => server.send_error(answer.client_addr, text).await,
+        };
+        if let Err(e) = sent {
+            warn!("Failed to send CLI response: {}", e);
+        }
     }
 
     /// Polls the CLI server for incoming commands.
@@ -461,6 +516,7 @@ impl AppTask {
         match msg {
             AppMessage::StatusUpdate(update) => self.handle_status_update(update),
             AppMessage::CliCommand(cmd) => self.handle_cli_command(cmd).await,
+            AppMessage::CliAnswer(answer) => self.answer_cli(answer).await,
             AppMessage::TunDataDelivery { psi, data } => self.handle_tun_data(psi, data).await,
             AppMessage::TunError { error } => error!("TUN error: {}", error),
             AppMessage::DownlinkDataDelivery { psi, data } => self.handle_downlink_data(psi, data),
@@ -1115,6 +1171,91 @@ mod tests {
         task.handle_message(AppMessage::StatusUpdate(update)).await;
         let out = status(&mut task);
         assert!(out.contains("CM-IDLE"), "{out}");
+    }
+
+    /// nextgcore#3865: `sms-...` goes to the NAS task with its text as it was written, and the
+    /// answer of that task, also a long one, to the client. A wrong command is answered here.
+    #[tokio::test]
+    async fn short_messages_are_commands_of_the_nas_task_3865() {
+        use nextgsim_common::cli_server::{CliMessage, CliMessageType};
+
+        let (base, mut nas_rx) = create_task_base_with_nas_rx();
+        let mut task = AppTask::new(base);
+        task.cli_server = Some(CliServer::new().await.unwrap());
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let command = |command: &str| CliCommand {
+            command: command.into(),
+            node_name: "ue".into(),
+            client_addr,
+        };
+        async fn receive(
+            client: &tokio::net::UdpSocket,
+            buffer: &mut [u8],
+        ) -> (usize, std::net::SocketAddr) {
+            let limit = std::time::Duration::from_secs(10);
+            let received = tokio::time::timeout(limit, client.recv_from(buffer)).await;
+            received.expect("an answer in time").unwrap()
+        }
+        let mut buffer = [0; 8192];
+
+        let input = "sms-send --to 1 --text a  B\n";
+        task.process_cli_command(command(input)).await;
+        let Ok(TaskMessage::Message(NasMessage::Sms {
+            command: crate::nas::sms::command::Command::Send { text, .. },
+            client_addr: to,
+        })) = nas_rx.try_recv()
+        else {
+            panic!("no command");
+        };
+        assert_eq!((text.as_str(), to), ("a  B\n", client_addr));
+
+        for (result, expected) in [
+            (Ok("{}".to_string()), CliMessageType::Result),
+            (Err("no".to_string()), CliMessageType::Error),
+            (Ok("a".repeat(9000)), CliMessageType::Stream),
+        ] {
+            let answer = CliAnswer {
+                client_addr,
+                result,
+            };
+            task.handle_message(AppMessage::CliAnswer(answer)).await;
+            let (length, from) = receive(&client, &mut buffer).await;
+            let message = CliMessage::decode(&buffer[..length], from).unwrap();
+            assert_eq!(message.msg_type, expected);
+        }
+
+        task.process_cli_command(command("sms-send")).await;
+        assert!(nas_rx.try_recv().is_err());
+        let (length, from) = receive(&client, &mut buffer).await;
+        let message = CliMessage::decode(&buffer[..length], from).unwrap();
+        assert_eq!(message.msg_type, CliMessageType::Error);
+        assert!(message.value.contains("usage"), "{}", message.value);
+    }
+
+    /// nextgcore#3865: `status` has whether SMS is allowed, once the NAS task said so.
+    #[tokio::test]
+    async fn status_reports_whether_sms_is_allowed_3865() {
+        let mut task = AppTask::new_without_cli(create_task_base());
+        let mut publisher = MmStatePublisher::new();
+        let status = |task: &mut AppTask| {
+            let command = UeCliCommand {
+                command: UeCliCommandType::Status,
+                response_addr: None,
+            };
+            let states = (task.rm_state, task.mm_state, task.mm_sub_state);
+            let handler = &mut task.cli_handler;
+            let (result, _) = handler.handle_command(&command, states.0, states.1, states.2);
+            result.message
+        };
+        assert!(!status(&mut task).contains("sms"));
+        for (allowed, line) in [(false, "sms: not allowed"), (true, "sms: allowed")] {
+            let update = publisher.poll_sms(allowed).expect("a change");
+            assert!(publisher.poll_sms(allowed).is_none());
+            task.handle_message(AppMessage::StatusUpdate(update)).await;
+            let out = status(&mut task);
+            assert!(out.lines().any(|l| l == line), "{out}");
+        }
     }
 
     /// Issue #266: `deregister` reached the App task, which still believed the
