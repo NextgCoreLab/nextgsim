@@ -587,6 +587,9 @@ pub struct RrcTask {
     /// RRCReestablishmentRequest, whose shortMAC-I covers the cell's identity
     /// from SIB1. The request goes when the SIB1 arrives, while T311 runs.
     reestablishment_awaiting_sib1: Option<i32>,
+    /// The cell that a handover led to, as long as NAS does not know its TAI: its SIB1 has not
+    /// been read yet.
+    handover_awaiting_sib1: Option<i32>,
     /// The SFN the paging-occasion check reads, pinned by a harness (issue #171).
     ///
     /// A radio frame is 10 ms. A test that chooses an identity for a particular frame and
@@ -1017,6 +1020,7 @@ impl RrcTask {
             nas_access_attempt: AccessCategory::MO_SIGNALLING,
             reestablishment_proc: ReestablishmentProcedure::new(),
             reestablishment_awaiting_sib1: None,
+            handover_awaiting_sib1: None,
             pinned_frame: None,
             // Starts on the TS 38.331 §7.1.1 defaults and is replaced by the serving cell's
             // broadcast `ue-TimersAndConstants` when SIB1 arrives.
@@ -1739,34 +1743,8 @@ impl RrcTask {
             // If the cell changed, or its category for the better, or NAS waits, notify NAS
             if old_cell != Some(selected_cell.cell_id) || is_news {
                 self.is_selection_awaited = false;
-                if let Err(e) = self
-                    .task_base
-                    .nas_tx
-                    .send(NasMessage::ActiveCellChanged {
-                        previous_tai: old_tai,
-                        // Read after `serving_cell_id` was updated above, so this
-                        // is the NEW cell's TAI (#277).
-                        serving_tai: self.get_current_tai(),
-                        // Report the PLMNs the UE can currently see so NAS can
-                        // run TS 23.122 §4.4.3 selection over the real radio
-                        // rather than a hardcoded home-PLMN list.
-                        available_plmns: self.cell_selector.available_plmns(),
-                        // The camped cell's own PLMN, which is what makes the
-                        // REGISTERED PLMN knowable (issue #49). Always Some here,
-                        // and that is a property of cell selection rather than an
-                        // assumption: `perform_cell_selection` skips any cell whose
-                        // SIB1 has not been read, so a selected cell's PLMN is one
-                        // the cell BROADCAST rather than one the UE assumed.
-                        serving_plmn: Some(selected_cell.plmn),
-                        // TS 38.304 §4.4: a SUITABLE cell gives normal service, an
-                        // ACCEPTABLE one only limited service. NAS decides which
-                        // registration to attempt from this (issue #50).
-                        cell_category: selected_cell.category,
-                    })
-                    .await
-                {
-                    error!("Failed to notify NAS of cell change: {}", e);
-                }
+                self.report_cell_to_nas(old_tai, selected_cell.plmn, selected_cell.category)
+                    .await;
             }
             self.resume_on_selected_cell().await;
         }
@@ -1793,6 +1771,46 @@ impl RrcTask {
     }
 
     /// Get the current TAI (Tracking Area Identity)
+    /// Tell NAS of the serving cell, in place of the one in `previous_tai`.
+    async fn report_cell_to_nas(
+        &self,
+        previous_tai: nextgsim_common::types::Tai,
+        plmn: super::cell_selection::Plmn,
+        cell_category: CellCategory,
+    ) {
+        let message = NasMessage::ActiveCellChanged {
+            previous_tai,
+            serving_tai: self.get_current_tai(),
+            // Report the PLMNs the UE can currently see so NAS can run TS 23.122 §4.4.3
+            // selection over the real radio rather than a hardcoded home-PLMN list.
+            available_plmns: self.cell_selector.available_plmns(),
+            // The cell's own PLMN from its SIB1, which is what makes the REGISTERED PLMN
+            // knowable (issue #49).
+            serving_plmn: Some(plmn),
+            // TS 38.304 §4.4: a SUITABLE cell gives normal service, an ACCEPTABLE one only
+            // limited service. NAS decides which registration to attempt from this (#50).
+            cell_category,
+        };
+        if let Err(e) = self.task_base.nas_tx.send(message).await {
+            error!("Failed to notify NAS of cell change: {}", e);
+        }
+    }
+
+    /// Tell NAS of the cell that a handover led to, once its SIB1 is there: NAS registers when its
+    /// TAI is not in the TAI list (TS 24.501 §5.5.1.3.2 a), TS 23.502 §4.9.1.3.3 step 12).
+    async fn report_handover_cell(
+        &mut self,
+        cell_id: i32,
+        previous_tai: nextgsim_common::types::Tai,
+    ) {
+        self.handover_awaiting_sib1 = Some(cell_id).filter(|id| !self.cell_has_sib1(*id));
+        let plmn = self.cell_selector.get_cell(cell_id).map(|c| c.sib1.plmn);
+        if let (None, Some(plmn)) = (self.handover_awaiting_sib1, plmn) {
+            let category = self.cell_selector.camp_category(cell_id);
+            self.report_cell_to_nas(previous_tai, plmn, category).await;
+        }
+    }
+
     fn get_current_tai(&self) -> nextgsim_common::types::Tai {
         if let Some(cell_id) = self.serving_cell_id {
             if let Some(cell) = self.cell_selector.get_cell(cell_id) {
@@ -2890,6 +2908,14 @@ impl RrcTask {
                 .await;
         } else {
             self.handle_broadcast_sib1_message(cell_id, &msg);
+            if self
+                .handover_awaiting_sib1
+                .take_if(|id| *id == cell_id)
+                .is_some()
+                && self.serving_cell_id == Some(cell_id)
+            {
+                self.report_handover_cell(cell_id, Default::default()).await;
+            }
             // The SIB1 a re-establishment was waiting for (#349 review): the
             // request goes now, if T311 is still running and the cell still the
             // one selected.
@@ -6185,6 +6211,7 @@ impl RrcTask {
             }
             // Update serving cell
             let old_cell_id = self.serving_cell_id;
+            let old_tai = self.get_current_tai();
             self.serving_cell_id = Some(new_cell_id);
 
             // Update measurement manager
@@ -6245,6 +6272,7 @@ impl RrcTask {
             self.send_reconfiguration_complete(transaction_id).await;
             self.resume_drbs().await;
             self.send_held_uplink_nas().await;
+            self.report_handover_cell(new_cell_id, old_tai).await;
         }
     }
 
@@ -7464,6 +7492,7 @@ impl RrcTask {
         self.srb2 = None;
         self.report_held_nas_unsent().await;
         self.reestablishment_awaiting_sib1 = None;
+        self.handover_awaiting_sib1 = None;
         self.inactive = None;
         self.suspended_in_cell_identity = None;
         self.pending_rna_update = false;
@@ -16296,6 +16325,55 @@ mod tests {
         );
     }
 
+    /// #1119: NAS gets the TAI of the cell that a handover led to, at once or with its SIB1.
+    #[test]
+    fn nas_gets_the_cell_after_a_handover_1119() {
+        for is_sib1_late in [false, true] {
+            let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+                UeTaskBase::new(test_config(), 32);
+            let mut task = RrcTask::new(task_base);
+            let mut cells = move || {
+                let mut told = Vec::new();
+                while let Ok(message) = nas_rx.try_recv() {
+                    if let TaskMessage::Message(NasMessage::ActiveCellChanged {
+                        previous_tai,
+                        serving_tai,
+                        ..
+                    }) = message
+                    {
+                        told.push((previous_tai.tac, serving_tai.tac));
+                    }
+                }
+                told
+            };
+            let sib1 = OctetString::from_slice(&sib1_in_area(
+                broadcast_guard_timers(),
+                NEIGHBOUR_CELL as u64,
+                None,
+                9,
+            ));
+            run_async(async {
+                if !is_sib1_late {
+                    task.handle_signal_changed(NEIGHBOUR_CELL, -70).await;
+                    task.handle_broadcast_bcch_dl_sch(NEIGHBOUR_CELL, &sib1)
+                        .await;
+                }
+                handed_over_to_the_neighbour(&mut task, &mut rls_rx).await;
+                let told = cells();
+                if is_sib1_late {
+                    assert!(told.iter().all(|(_, tac)| *tac != 9), "{told:?}");
+                    for _ in 0..2 {
+                        task.handle_broadcast_bcch_dl_sch(NEIGHBOUR_CELL, &sib1)
+                            .await;
+                    }
+                    assert_eq!(cells(), [(0, 9)]);
+                } else {
+                    assert_eq!(told.last().map(|(_, tac)| *tac), Some(9), "{told:?}");
+                }
+            });
+        }
+    }
+
     /// #518 review, MAJOR 1, the release itself: TS 38.304 §5.2.6 has the UE select a
     /// cell at the RRCRelease, so the first idle cycle after a release that followed a
     /// handover puts the serving cell and the selector's camp back in step. Here the
@@ -18587,6 +18665,15 @@ mod tests {
         nci: u64,
         uac_barring: Option<nextgsim_rrc::procedures::access_barring::UacBarringInfo>,
     ) -> Vec<u8> {
+        sib1_in_area(timers, nci, uac_barring, 1)
+    }
+
+    fn sib1_in_area(
+        timers: nextgsim_rrc::procedures::system_information::UeTimersAndConstantsParams,
+        nci: u64,
+        uac_barring: Option<nextgsim_rrc::procedures::access_barring::UacBarringInfo>,
+        tac: u32,
+    ) -> Vec<u8> {
         use nextgsim_rrc::procedures::system_information::{
             encode_sib1, CellSelectionInfo, PlmnIdentityInfo, Sib1Params,
         };
@@ -18608,7 +18695,7 @@ mod tests {
                     ]),
                     mnc: vec![((hplmn.mnc / 10) % 10) as u8, (hplmn.mnc % 10) as u8],
                 }],
-                tracking_area_code: Some(1),
+                tracking_area_code: Some(tac),
                 cell_identity: nci,
             }],
             ims_emergency_support: false,
