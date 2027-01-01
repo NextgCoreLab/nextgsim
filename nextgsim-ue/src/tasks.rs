@@ -357,6 +357,8 @@ impl AccessCategory {
     pub const EMERGENCY: Self = Self(2);
     /// '3': mobile originated signalling, a registration among others.
     pub const MO_SIGNALLING: Self = Self(3);
+    /// '6': mobile originated SMS.
+    pub const MO_SMS: Self = Self(6);
     /// '7': mobile originated data.
     pub const MO_DATA: Self = Self(7);
     /// '8': mobile originated signalling on RRC level, other than in answer
