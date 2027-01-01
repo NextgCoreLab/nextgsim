@@ -842,14 +842,20 @@ impl Task for SctpTask {
             "SCTP task shutting down, closing {} connections",
             self.connections.len()
         );
+        // At the same time: an AMF that does not answer takes the whole time that the
+        // shutdown of the gNB has.
+        let mut closing = tokio::task::JoinSet::new();
         for (client_id, mut connection) in self.connections.drain() {
-            if let Err(e) = connection.close().await {
-                warn!(
-                    "Error closing connection {} during shutdown: {}",
-                    client_id, e
-                );
-            }
+            closing.spawn(async move {
+                if let Err(e) = connection.close().await {
+                    warn!(
+                        "Error closing connection {} during shutdown: {}",
+                        client_id, e
+                    );
+                }
+            });
         }
+        while closing.join_next().await.is_some() {}
 
         info!("SCTP task stopped");
     }
@@ -1042,6 +1048,44 @@ mod tests {
         );
         tx.send(TaskMessage::Shutdown).await.unwrap();
         let _ = runner.await;
+    }
+
+    /// #1126: AMFs that do not answer the SHUTDOWN do not add up their waits of 5 s, so
+    /// that those after them have theirs within the time that the gNB has.
+    #[tokio::test]
+    async fn the_associations_are_shut_down_at_the_same_time_1126() {
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let mut task = SctpTask::new(task_base);
+        let (tx, rx) = mpsc::channel(16);
+        let runner = tokio::spawn(async move { task.run(rx).await });
+        let mut silent = Vec::new();
+        for client_id in 0..2 {
+            let (amf, amf_task) = amf_stand_in("127.0.0.1:0".parse().unwrap()).await;
+            tx.send(TaskMessage::Message(SctpMessage::ConnectionRequest {
+                client_id,
+                local_address: "127.0.0.1".into(),
+                local_port: 0,
+                remote_address: amf.ip().to_string(),
+                remote_port: amf.port(),
+                ppid: nextgsim_sctp::NGAP_PPID,
+            }))
+            .await
+            .unwrap();
+            assert!(matches!(
+                next_association_event(&mut ngap_rx).await,
+                NgapMessage::SctpAssociationUp { .. }
+            ));
+            amf_task.abort();
+            let _ = amf_task.await;
+            // A port that nobody reads, not one that refuses the packets.
+            silent.push(std::net::UdpSocket::bind(amf).expect("the AMF's port"));
+        }
+        tx.send(TaskMessage::Shutdown).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), runner)
+            .await
+            .expect("one wait, not two")
+            .unwrap();
     }
 
     /// #338: an AMF that restarts at the SAME address silently drops the old

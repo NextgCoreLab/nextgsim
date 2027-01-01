@@ -180,6 +180,65 @@ fn sigterm_takes_the_shutdown_path_652() {
     );
 }
 
+/// #1126: the gNB ends its N2 association before the process ends. The AMF sees the
+/// end at once, and not when its own timers run out.
+#[test]
+fn sigterm_ends_the_association_with_the_amf_1126() {
+    let _ports = ports();
+    let (port_tx, port_rx) = mpsc::channel();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    // It ends with the test.
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        runtime.block_on(async {
+            let any_port = "127.0.0.1:0".parse().expect("an address");
+            let mut amf = nextgsim_sctp::SctpServer::bind(any_port, Default::default())
+                .await
+                .expect("the AMF's socket");
+            let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            amf.set_event_sender(events_tx);
+            port_tx.send(amf.local_addr().port()).expect("the test");
+            loop {
+                let _ = amf.recv(Duration::from_millis(50)).await;
+                while let Ok(event) = events.try_recv() {
+                    if let nextgsim_sctp::ServerEvent::AssociationClosed { .. } = event {
+                        let _ = ended_tx.send(());
+                    }
+                }
+            }
+        });
+    });
+    let port = port_rx.recv().expect("the AMF's port");
+    let config = ConfigFile::new("association", "127.0.0.1", "127.0.0.1");
+    let text = std::fs::read_to_string(&config.0).expect("the configuration");
+    assert_eq!(text.matches("port: 38412").count(), 1);
+    let text = text.replace("port: 38412", &format!("port: {port}"));
+    std::fs::write(&config.0, text).expect("the configuration");
+
+    let (status, output) = run_until(
+        env!("CARGO_BIN_EXE_nr-gnb"),
+        &["-c", config.path()],
+        &[
+            "gNB started, waiting for shutdown signal",
+            "Connected to AMF at 127.0.0.1",
+        ],
+    );
+    assert!(status.success(), "{status:?}\n{output}");
+    assert!(
+        ended_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "the AMF sees the end of the association:\n{output}"
+    );
+    let at = |line: &str| {
+        output
+            .find(line)
+            .unwrap_or_else(|| panic!("{line}:\n{output}"))
+    };
+    assert!(
+        at("SCTP task stopped") < at("gNB exited successfully"),
+        "{output}"
+    );
+}
+
 /// #946: without its GTP-U or RLS socket the gNB cannot serve a UE. It ends with a
 /// failure that names the address, so that a supervisor starts it again. The address
 /// is not on this host (192.0.2.1, RFC 5737), or another process has the port.
