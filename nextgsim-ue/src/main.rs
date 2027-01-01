@@ -2495,9 +2495,13 @@ async fn handle_unmanaged_mm_message(
                     .switch_mm_state(MmSubState::RegisteredUpdateNeeded);
                 let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
                 send_registration(outs, orch, task_base, pdu_counter).await;
+            } else if orch.registers_for_sms(&result) {
+                info!("ConfigurationUpdate: SMS over NAS is available, asking for it");
+                let outs = orch.start_registration(RegistrationType::MobilityRegistrationUpdating);
+                send_registration(outs, orch, task_base, pdu_counter).await;
             } else if t3346_stopped {
                 // What waited for T3346 starts now (TS 24.501 §5.4.4.3, §5.6.1.5
-                // #22, #859). A registration asked for above carries the held
+                // #22, #859). A registration started above carries the held
                 // uplink itself.
                 let outs = orch.on_t3346_stopped_by_config_update();
                 send_registration(outs, orch, task_base, pdu_counter).await;
@@ -3193,6 +3197,59 @@ mod tests {
                 vec![0x7e, 0, 0x67, 2, 0, 7, 0x89, 1, 4, 4, 5, 1, 97],
             ];
             assert_eq!(sent, if enabled { &expected[..] } else { &[] });
+        }
+    }
+
+    /// nextgcore#3865: after a CONFIGURATION UPDATE COMMAND with "SMS over NAS available" the UE
+    /// registers to ask for SMS, once, and after the CONFIGURATION UPDATE COMPLETE (TS 24.501
+    /// §5.4.4.3).
+    #[tokio::test]
+    async fn a_registration_follows_when_sms_is_available_3865() {
+        use nextgsim_common::config::SmsConfig;
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmSubState, MmUeIdentity};
+        use nextgsim_ue::nas::sm::SmOrchestrator;
+        use nextgsim_ue::TaskManager;
+
+        const COMPLETE: u8 = 0x55;
+        const REGISTRATION_REQUEST: u8 = 0x41;
+        for (enabled, ies, expected) in [
+            (true, [0xd1, 0xf1], &[COMPLETE, REGISTRATION_REQUEST][..]),
+            (true, [0xd1, 0xf0], &[COMPLETE]),
+            (false, [0xd1, 0xf1], &[COMPLETE]),
+            // The network asks for a registration itself.
+            (true, [0xd3, 0xf1], &[COMPLETE, REGISTRATION_REQUEST]),
+        ] {
+            let config = UeConfig {
+                sms: SmsConfig {
+                    enabled,
+                    service_centre: "1234".into(),
+                    ..SmsConfig::default()
+                },
+                ..UeConfig::default()
+            };
+            let (task_manager, _app_rx, _nas_rx, mut rrc_rx, _rls_rx) =
+                TaskManager::new(config.clone(), 16);
+            let identity = MmUeIdentity::from_config(&config);
+            let mut orch = MmOrchestrator::from_config(identity, &config);
+            orch.state_mut()
+                .switch_mm_state(MmSubState::RegisteredNormalService);
+            let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+            handle_unmanaged_mm_message(
+                [&[0x7e, 0, 0x54][..], &ies].concat(),
+                &mut orch,
+                &mut SmOrchestrator::new(),
+                &task_manager.task_base(),
+                &tun_tx,
+                &mut 0,
+            )
+            .await;
+            let mut sent = Vec::new();
+            while let Ok(message) = rrc_rx.try_recv() {
+                if let TaskMessage::Message(RrcMessage::UplinkNasDelivery { pdu, .. }) = message {
+                    sent.push(pdu.data()[2]);
+                }
+            }
+            assert_eq!(sent, expected, "{enabled} {ies:02x?}");
         }
     }
 

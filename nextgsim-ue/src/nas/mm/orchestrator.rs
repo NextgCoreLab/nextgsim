@@ -2216,6 +2216,10 @@ impl MmOrchestrator {
             }
         }
 
+        if let Some(availability) = result.sms_availability {
+            self.sms.indicated(availability);
+        }
+
         if persist {
             self.persist_state();
         }

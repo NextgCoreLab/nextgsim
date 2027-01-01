@@ -16,6 +16,7 @@
 //! - Short name for network
 //! - T3512 value
 //! - Operator-defined access category definitions
+//! - SMS indication
 //!
 //! # Acknowledgement
 //!
@@ -35,7 +36,8 @@ use thiserror::Error;
 use nextgsim_nas::enums::MmMessageType;
 use nextgsim_nas::header::PlainMmHeader;
 use nextgsim_nas::ies::ie1::{
-    Acknowledgement, IeConfigurationUpdateIndication, InformationElement1, RegistrationRequested,
+    Acknowledgement, IeConfigurationUpdateIndication, IeSmsIndication, InformationElement1,
+    RegistrationRequested, SmsAvailabilityIndication,
 };
 use nextgsim_nas::messages::mm::Ie5gsMobileIdentity;
 
@@ -80,6 +82,8 @@ mod config_update_iei {
     /// UE radio capability ID deletion indication (Type 1, IEI 0xA)
     /// — TS 24.501 §9.11.3.69
     pub const UE_RADIO_CAPABILITY_ID_DELETION: u8 = 0xA0;
+    /// SMS indication (Type 1, IEI 0xF) — TS 24.501 §9.11.3.50A
+    pub const SMS_INDICATION: u8 = 0xF0;
 }
 
 /// UE radio capability ID deletion indication (TS 24.501 §9.11.3.69).
@@ -157,6 +161,8 @@ pub struct ConfigurationUpdateCommand {
     pub ue_radio_capability_id: Option<String>,
     /// UE radio capability ID deletion indication (optional, Type 1, IEI 0xA)
     pub ue_radio_capability_id_deletion: Option<RacsDeletionRequest>,
+    /// SMS indication (optional, Type 1, IEI 0xF)
+    pub sms_availability: Option<SmsAvailabilityIndication>,
 }
 
 /// Error type for Configuration Update message encoding/decoding.
@@ -210,6 +216,12 @@ impl ConfigurationUpdateCommand {
                 buf.advance(1);
                 msg.ue_radio_capability_id_deletion =
                     Some(RacsDeletionRequest::from_bits(iei & 0x07));
+                continue;
+            }
+
+            if iei & 0xF0 == config_update_iei::SMS_INDICATION {
+                buf.advance(1);
+                msg.sms_availability = IeSmsIndication::decode(iei & 0x0F).ok().map(|ie| ie.sai);
                 continue;
             }
 
@@ -442,6 +454,8 @@ pub struct ConfigUpdateResult {
     pub new_racs_id: Option<String>,
     /// UE radio capability ID deletion request (if the IE was present)
     pub racs_deletion: Option<RacsDeletionRequest>,
+    /// Whether SMS over NAS is available now (if the IE was present)
+    pub sms_availability: Option<SmsAvailabilityIndication>,
     /// Whether UE must send ConfigurationUpdateComplete
     pub send_complete: bool,
     /// Whether UE must initiate a new registration procedure
@@ -486,6 +500,7 @@ impl ConfigUpdateProcedure {
             slicing_subscription_changed: cmd.slicing_subscription_changed,
             new_racs_id: cmd.ue_radio_capability_id.clone(),
             racs_deletion: cmd.ue_radio_capability_id_deletion,
+            sms_availability: cmd.sms_availability,
             send_complete,
             re_register,
             new_sub_state,
