@@ -45,7 +45,7 @@ fn from_network(transaction: TransactionId, body: CpBody) -> Vec<u8> {
 }
 
 /// A transaction of the UE, as the network names it.
-fn mo(value: u8) -> TransactionId {
+pub(super) fn mo(value: u8) -> TransactionId {
     TransactionId {
         value,
         to_originator: true,
@@ -53,7 +53,7 @@ fn mo(value: u8) -> TransactionId {
 }
 
 /// A transaction of the network, as the network names it.
-fn mt(value: u8) -> TransactionId {
+pub(super) fn mt(value: u8) -> TransactionId {
     TransactionId {
         value,
         to_originator: false,
@@ -65,16 +65,16 @@ fn rp(transaction: TransactionId, reference: u8, body: RpBody) -> Vec<u8> {
     from_network(transaction, CpBody::Data(rpdu.expect("encodes")))
 }
 
-fn rp_ack(transaction: TransactionId, reference: u8) -> Vec<u8> {
+pub(super) fn rp_ack(transaction: TransactionId, reference: u8) -> Vec<u8> {
     rp(transaction, reference, RpBody::Ack { tpdu: None })
 }
 
-fn rp_error(transaction: TransactionId, reference: u8, cause: u8) -> Vec<u8> {
+pub(super) fn rp_error(transaction: TransactionId, reference: u8, cause: u8) -> Vec<u8> {
     let cause = RpCause(cause);
     rp(transaction, reference, RpBody::Error { cause, tpdu: None })
 }
 
-fn rp_data(transaction: TransactionId, reference: u8, tpdu: Vec<u8>) -> Vec<u8> {
+pub(super) fn rp_data(transaction: TransactionId, reference: u8, tpdu: Vec<u8>) -> Vec<u8> {
     let service_centre = "+15550100000".parse().expect("a number");
     let body = RpBody::Data {
         service_centre,
@@ -84,12 +84,16 @@ fn rp_data(transaction: TransactionId, reference: u8, tpdu: Vec<u8>) -> Vec<u8> 
 }
 
 fn deliver(user_data: UserData, second: u8) -> Vec<u8> {
+    deliver_from(PEER, user_data, second)
+}
+
+pub(super) fn deliver_from(from: &str, user_data: UserData, second: u8) -> Vec<u8> {
     let message = SmsDeliver {
         more_messages: false,
         loop_prevention: false,
         reply_path: false,
         status_report_indication: false,
-        originator: PEER.parse().expect("a number"),
+        originator: from.parse().expect("a number"),
         protocol_id: 0,
         service_centre_time: Timestamp::new([27, 1, 15, 10, 30, second], 4),
         user_data,
@@ -97,7 +101,7 @@ fn deliver(user_data: UserData, second: u8) -> Vec<u8> {
     message.encode().expect("encodes")
 }
 
-fn status_report(reference: u8, recipient: &str, status: u8) -> Vec<u8> {
+pub(super) fn status_report(reference: u8, recipient: &str, status: u8) -> Vec<u8> {
     let time = Timestamp::new([27, 1, 15, 10, 30, 45], 4);
     let report = StatusReport {
         more_messages: false,

@@ -226,6 +226,8 @@ pub struct CliHandler {
     warnings: std::collections::VecDeque<crate::rrc::warning::WarningMessage>,
     /// CM state as last published by the NAS task (issue #270)
     cm_state: CmState,
+    /// Whether the network allows SMS; nothing with SMS off
+    sms_allowed: Option<bool>,
     /// Where the UE is on the globe
     whereabouts: Whereabouts,
 }
@@ -247,6 +249,7 @@ impl CliHandler {
             qos_flows: std::collections::BTreeMap::new(),
             warnings: std::collections::VecDeque::new(),
             cm_state: CmState::Idle,
+            sms_allowed: None,
             whereabouts: Whereabouts::default(),
         }
     }
@@ -262,6 +265,11 @@ impl CliHandler {
     /// Records the CM state the NAS task published, for `status`.
     pub fn set_cm_state(&mut self, cm_state: CmState) {
         self.cm_state = cm_state;
+    }
+
+    /// Records whether the network allows SMS, for `status`.
+    pub fn set_sms(&mut self, allowed: bool) {
+        self.sms_allowed = Some(allowed);
     }
 
     /// Processes a CLI command and returns the result and any NAS action needed.
@@ -360,6 +368,9 @@ impl CliHandler {
         status.set_mm_state(mm_state);
         status.set_mm_sub_state(mm_sub_state);
         status.set_cm_state(self.cm_state);
+        if let Some(allowed) = self.sms_allowed {
+            status.set_sms(allowed);
+        }
         // Add active sessions
         for &psi in &self.active_sessions {
             status.pdu_sessions.push(psi);

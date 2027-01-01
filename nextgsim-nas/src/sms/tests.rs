@@ -531,6 +531,18 @@ fn a_number_as_the_user_writes_it() {
     assert_eq!("123456789012345678901".parse::<Address>(), too_long);
 }
 
+/// TS 23.040 §9.1.2.5: an emergency number has a second type octet.
+#[test]
+fn an_emergency_number_as_an_address() {
+    let octets = [
+        0x01, 0x05, 0x05, 0xf1, 0x90, 0x19, 0xa1, 0xf1, 0x00, 0x00, 0x01, 0x41,
+    ];
+    let TpduFromUe::Submit(submit) = TpduFromUe::decode(&octets).unwrap();
+    assert_eq!(submit.destination.to_string(), "911*1");
+    assert_eq!(submit.user_data.text().as_deref(), Some("A"));
+    assert_eq!(submit.encode().unwrap(), octets);
+}
+
 #[test]
 fn user_data_has_the_length_that_it_says() {
     let fits = |length, octets| UserData::new(0, false, length, vec![0; octets]).is_ok();

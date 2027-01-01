@@ -635,6 +635,14 @@ impl UeApp {
                     .send(AppMessage::StatusUpdate(update))
                     .await;
             }
+            if orch.sms().is_some() {
+                if let Some(update) = mm_state_publisher.poll_sms(orch.sms_allowed()) {
+                    let _ = task_base
+                        .app_tx
+                        .send(AppMessage::StatusUpdate(update))
+                        .await;
+                }
+            }
             tokio::select! {
             _ = sl_prs_tick.tick(), if sl_prs_enabled => {
                 // The occasion itself is the sidelink task's business: it owns the
@@ -1302,6 +1310,30 @@ impl UeApp {
                             info!("Initiating emergency registration");
                             let outs =
                                 orch.start_registration(RegistrationType::EmergencyRegistration);
+                            process_mm_outputs(
+                                outs,
+                                &mut orch,
+                                &mut sm_orch,
+                                &sm_session_params,
+                                &mut plmn_selector,
+                                &task_base,
+                                &tun_tx,
+                                &mut pdu_counter,
+                            )
+                            .await;
+                        }
+                        NasMessage::Sms {
+                            command,
+                            client_addr,
+                        } => {
+                            let result = command.run(&mut orch);
+                            let answer = nextgsim_ue::tasks::CliAnswer {
+                                client_addr,
+                                result,
+                            };
+                            let _ = task_base.app_tx.send(AppMessage::CliAnswer(answer)).await;
+                            let outs =
+                                nextgsim_ue::nas::drive_sms(&mut orch, started_at.elapsed());
                             process_mm_outputs(
                                 outs,
                                 &mut orch,

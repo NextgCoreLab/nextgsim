@@ -8,6 +8,8 @@ use std::time::Duration;
 use nextgsim_common::config::{SmsConfig, UeConfig};
 use nextgsim_nas::sms::{SmsDeliver, Timestamp, UserData};
 use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
+use nextgsim_ue::nas::sms::command::Command;
+use nextgsim_ue::tasks::CliAnswer;
 
 const UE: &str = "+15550100001";
 const PEER: &str = "+15550100002";
@@ -103,6 +105,30 @@ fn neither_text_nor_numbers_are_logged() {
     tracing::info!("{sms:?} {:?}", sms.received());
     for second in 2..60 {
         sms.poll(Duration::from_secs(second), true);
+    }
+
+    for input in [
+        format!("sms-send --to {PEER} --text {TEXT}"),
+        format!("sms-send --to {PEER} --force --text {TEXT}"),
+        format!("sms-send --to {TEXT} --text {PEER}"),
+        "sms-list".into(),
+        "sms-clear".into(),
+    ] {
+        let command = Command::parse(&input).expect("a command for short messages");
+        tracing::info!("{command:?}");
+        if let Ok(command) = command {
+            let client_addr = ([127, 0, 0, 1], 9).into();
+            let result = command.run(&mut orch);
+            assert_eq!(
+                result.as_ref().is_ok_and(|list| list.contains(PEER)),
+                input == "sms-list"
+            );
+            let answer = CliAnswer {
+                client_addr,
+                result,
+            };
+            tracing::info!("{answer:?}");
+        }
     }
 
     let log = log.0.lock().expect("the log").clone();

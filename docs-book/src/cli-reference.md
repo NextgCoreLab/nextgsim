@@ -173,7 +173,7 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | Command | Description |
 |---------|-------------|
 | `info` | UE information (SUPI, sessions, pending procedures) as YAML |
-| `status` | RM, CM and MM state and the PDU sessions, as YAML |
+| `status` | RM, CM and MM state and the PDU sessions, as YAML. With SMS on also `sms: allowed` or `sms: not allowed` |
 | `ps-list` | Same as `status` |
 | `timers` | Running NAS session-management timers |
 | `warnings` | The last 50 public warning messages (ETWS and CMAS) received, as YAML: `kind`, `message-identifier`, `serial-number`, and the `text` |
@@ -185,6 +185,37 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | `enable-5gs` | Enable 5GS services again after `deregister switch-off` (only from 5GMM-NULL); the UE then registers on its cell |
 | `location` | Where the UE is on the globe, as YAML. On a satellite cell also the timing advance and the Doppler pre-compensation it applies |
 | `location <latitude> <longitude> [altitude_m] [speed_m_s] [heading_deg]` | Move the UE there. Without an altitude it stays at the one it has; without a speed it stands still |
+| `sms-send --to <number> [--report] [--force] --text <text>` | Send a [short message](#short-messages) |
+| `sms-list` | The short messages sent and received |
+| `sms-clear` | Delete the received ones. If one was refused for want of memory, the network is told that there is some again |
+
+#### Short messages
+
+They need `sms.enabled: true` in the [UE configuration](configuration.md). Each answer is one line
+of JSON. Line breaks, control characters and characters that change the direction of the text are
+escaped in it (`\n`, `\u001b`). The log of the UE has neither texts nor numbers.
+
+`sms-send` takes the rest of the line after `--text` as the text, with its spaces and line breaks. A
+file goes with `--text "$(cat FILE)"`. `--report` asks for a status report. A text that is too long
+for one message is sent in parts; the whole command has 8192 octets at most. The command fails when
+the network has not allowed SMS; `--force` sends the message all the same. The answer has the number
+of the message and of its parts: `{"id":1,"parts":1}`. It does not wait for the network.
+
+`sms-list` answers with these fields:
+
+- `allowed`: whether the UE is registered with "SMS over NAS allowed".
+- `sent`: for each message `id`, `to`, `text`, `parts`, `state`, `reason` and `report`.
+  - `state`: `sending`, `accepted` (the service centre has it) or `failed`.
+  - `reason`: why it failed, as `rp-cause 21`, `cp-cause 97`, `5gmm-cause 90`, `timeout`,
+    `no connection`, or `not allowed` if the network took SMS away before the message went out;
+    else `null`.
+  - `report`: `null` if none was asked for, else `waiting`, `delivered`, `trying`, or `failed 46`
+    with the TP-Status in hex.
+- `received`: for each message `id`, `from`, `text` (`null` if it is no text), `time` at the service
+  centre, `parts`, and `times`, which is more than 1 if the same message came again.
+- `incomplete`: long messages of which a part has not come, with `from`, `parts` and the numbers in
+  `missing`.
+- `omitted`: how many sent messages the UE does not remember any more. It keeps the last 1000.
 
 ### gNB commands
 
@@ -214,6 +245,7 @@ The demo builds have further commands, such as `sen2-status`, `agent-audit` and 
 nr-cli ue0 -e "ps-establish --type IPv4 --apn internet --sst 1"
 nr-cli ue0 -e "ps-release 1"
 nr-cli ue0 -e "deregister switch-off"
+nr-cli ue0 -e "sms-send --to +15550100002 --report --text Hello, how are you?"
 nr-cli gnb -e ue-list
 nr-cli gnb -e "ue-suspend 1 5"
 nr-cli gnb -e "satellite on leo"

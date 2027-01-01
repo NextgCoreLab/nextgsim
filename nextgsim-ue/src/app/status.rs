@@ -37,6 +37,9 @@ pub struct UeStatusInfo {
     /// Connection Management state
     #[serde(rename = "cm-state")]
     pub cm_state: String,
+    /// Whether the network allows SMS over NAS; nothing with SMS off
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sms: Option<String>,
     /// Active PDU sessions (list of PSIs)
     #[serde(rename = "pdu-sessions")]
     pub pdu_sessions: Vec<u8>,
@@ -96,6 +99,7 @@ impl Default for UeStatusInfo {
             mm_state: MmState::default().to_string(),
             mm_sub_state: MmSubState::default().to_string(),
             cm_state: CmState::Idle.to_string(),
+            sms: None,
             pdu_sessions: Vec::new(),
             qos_flows: Vec::new(),
         }
@@ -128,6 +132,11 @@ impl UeStatusInfo {
         self.cm_state = state.to_string();
     }
 
+    /// Updates whether the network allows SMS over NAS.
+    pub fn set_sms(&mut self, allowed: bool) {
+        self.sms = Some(if allowed { "allowed" } else { "not allowed" }.to_string());
+    }
+
     /// Applies a status update to the status info.
     ///
     /// # Arguments
@@ -158,6 +167,7 @@ impl UeStatusInfo {
             }
             // Kept by the App task's CLI handler for `warnings`.
             UeStatusUpdate::WarningReceived(_) => {}
+            UeStatusUpdate::SmsChanged { allowed } => self.set_sms(*allowed),
             UeStatusUpdate::CmStateChanged { cm_state } => {
                 self.cm_state = cm_state.to_string();
             }

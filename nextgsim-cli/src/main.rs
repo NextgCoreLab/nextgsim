@@ -173,6 +173,9 @@ fn print_help(node_name: &str) {
     if node_name.contains("ue") {
         println!("  5G Core:");
         println!("    status, info, ps-establish, ps-release, ps-list, deregister");
+        println!("  Short messages (UEs with sms.enabled):");
+        println!("    sms-send --to <number> [--report] [--force] --text <text>");
+        println!("    sms-list, sms-clear");
         println!("  6G Features:");
         println!("    nwdaf-query <analytics-id>     - Query NWDAF analytics");
         println!("    she-offload job [count=<n>] [interval-ms=<ms>] - Run D443A edge jobs via the EES (demo-d443a-edge-budget builds)");
