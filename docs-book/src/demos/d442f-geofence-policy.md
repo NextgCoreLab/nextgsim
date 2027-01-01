@@ -6,7 +6,7 @@
 
 Show a core sensing event driving a real 5GC policy change. nextgcore's Sensing Function (`senfd`) reports that a tracked object entered a no-fly area. An AF asks the PCF for a policy on the drone's PDU session, and the session's rate drops, in the core, at the UPF and in the UE. When the drone leaves, the rate comes back.
 
-**Success signal:** the AF logs `GEOFENCE restrict` and creates one app session; pcfd caps the Session-AMBR for it; smfd logs one PDU Session Modification from the subscribed rate to the cap, with the 5QI unchanged; the UE logs `network set Session-AMBR`; the uplink falls to the cap and upfd counts `qer_gate` drops. After LEAVING the same chain restores the subscribed rate.
+**Success signal:** the AF logs `GEOFENCE restrict` and creates one app session; pcfd caps the Session-AMBR for it; smfd logs one PDU Session Modification from the subscribed rate to the cap, with the 5QI unchanged; the UE logs `network set Session-AMBR`; the uplink falls to the cap, and the gNB logs that packets are over the UE-AMBR or upfd counts `qer_gate` drops (both police this rate, and the gNB's bucket is empty first). After LEAVING the same chain restores the subscribed rate.
 
 **Not the point:** the sensing physics, or how a real network would recognise a drone.
 

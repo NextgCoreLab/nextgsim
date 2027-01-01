@@ -123,6 +123,11 @@ class Flight(ta.Capture):
             with open(os.path.join(d, name + ".jsonl"), "w") as f:
                 f.writelines(json.dumps({"t_ms": t, key: v}) + "\n" for t, v in rows)
 
+    def gnb_drops(self, at, n):
+        """The gNB's line about its n-th uplink packet over the UE-AMBR."""
+        self.west.append((T0 + at, ta.W + "nextgsim_gnb::gtp::qos: Uplink packet dropped: UE[1] PSI 1 QFI 9 is over "
+                          f"the UE-AMBR; {n} such packet(s) dropped so far"))
+
     def edit(self, log, old, new):
         """Replace `old` in the lines of `log`; `new` None drops them."""
         lines = getattr(self, log)
@@ -280,10 +285,33 @@ class ScoreTest(unittest.TestCase):
     def test_the_drops_must_be_the_caps(self):
         f = Flight("restrict")
         f.drops = [[t, 0] for t, _ in f.drops]
-        self.fails(f, "drops: qer_gate did not grow while capped")
+        self.fails(f, "drops: neither qer_gate (0) nor the gNB dropped while capped")
         f = Flight("restrict")
         f.drops = [[t, (t - T0) // 1000] for t, _ in f.drops]
         self.fails(f, "drops: qer_gate grew by 19 before the cap")
+
+    def test_the_gnb_can_be_the_one_that_drops(self):
+        """Its bucket is empty long before that of the UPF, which then drops nothing."""
+        def at_the_gnb(*more):
+            f = Flight("restrict")
+            f.drops = [[t, 0] for t, _ in f.drops]
+            for at, n in ((IN + 300, 1), *more):
+                f.gnb_drops(at, n)
+            return f
+
+        self.passes(at_the_gnb())
+        self.assertEqual(self.facts["gnb_drop_lines"], {"before": 0, "capped": 1, "after": 0})
+        self.passes(at_the_gnb((IN + 3_500, 1000)))
+        self.fails(at_the_gnb((20_000, 1)), "drops: the gNB wrote 1 drop line(s) before the cap")
+        self.fails(at_the_gnb((60_000, 1000)), "drops: the gNB wrote 1 drop line(s) after the cap")
+        f = Flight("observe")
+        f.gnb_drops(40_000, 1)
+        self.fails(f, "observe: the gNB wrote 1 drop line(s)")
+
+    def test_the_line_is_the_gnbs(self):
+        with open(os.path.join(HERE, "..", "..", "nextgsim-gnb", "src", "gtp", "qos.rs"), encoding="utf-8") as q:
+            text = " ".join(q.read().replace("\\\n", " ").split())
+        self.assertIn("is over the UE-AMBR; {n} such packet(s) dropped so far", text)
 
     def test_observe_that_caps_fails(self):
         f = Flight("observe")

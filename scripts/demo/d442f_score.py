@@ -21,7 +21,12 @@ The arms:
                delete restores, the SMF confirms. smfd: exactly two Session-AMBR
                changes, subscribed to cap and back, the 5QI unchanged. The UE:
                the same two values. Traffic: full, at most the cap, full again,
-               with qer_gate drops only under the cap. In that order.
+               with drops for the rate only under the cap. In that order.
+               The gNB and the UPF police the same uplink rate, and the one whose
+               bucket is empty first drops: at 4 Mbps under a cap of 1 Mbps that
+               is the gNB (65535 octets, empty after 0.2 s), and the UPF with its
+               two seconds of the rate (TS 23.501 5.7.3.6: 250000 octets) may drop
+               nothing at all. So drops of either count.
   observe      pcfd in mode observe: it logs the same app session and nothing
                changes. Scored as the story, the run must fail its `cap` check.
   track-lost   sensing stops while the drone is inside. No LEAVING; the AF
@@ -78,6 +83,8 @@ PCF_ANY = re.compile(rf"\[demo:{KEY}\]")
 PCF_UNKNOWN_MODE = re.compile(rf'unknown mode "([^"]*)" for demo "{KEY}"')
 SMF_AMBR = re.compile(r"network-requested PDU Session Modification \(AMBR UL/DL (\d+)/(\d+) -> (\d+)/(\d+) bps, "
                       r"5QI (\d+) -> (\d+),")
+# The gNB writes its first drop of this kind and every 1000th (nextgsim-gnb gtp/qos.rs).
+GNB_DROPS = re.compile(r"over the UE-AMBR; (\d+) such packet\(s\) dropped so far")
 UE_AMBR = re.compile(r"network set Session-AMBR DL (\d+) \(unit (\d+)\) / UL (\d+) \(unit (\d+)\)")
 
 # One node, one clock; a container's log lines are stamped when they are read.
@@ -107,6 +114,7 @@ class Run(a.Run):
         self.smf = a.read_log(os.path.join(d, "smf.log"))
         self.traffic = self._rows("traffic.jsonl", "bps")
         self.drops = self._rows("upf-drops.jsonl", "qer_gate")
+        self.gnb_drops = [t for log in (self.west, self.east) for t, _ in a.every(log, GNB_DROPS)]
         # (ms, (ul, dl) before, (ul, dl) after, 5QI before, 5QI after)
         self.smf_changes = []
         for ms, m in a.every(self.smf, SMF_AMBR):
@@ -167,7 +175,7 @@ def samples(rows, t_from, t_to):
 
 
 def check_rate(run, s, t_down, t_up):
-    """Full, capped, full; and qer_gate drops only while capped."""
+    """Full, capped, full; and drops for the rate only while capped, at the gNB or the UPF."""
     offered, cap = run.facts["offered_bps"], run.facts["cap_bps"][0]
     windows = (("before", run.traffic[0][0], t_down - 1000), ("capped", t_down + SETTLE_MS, t_up),
                ("after", t_up + SETTLE_MS, run.traffic[-1][0]))
@@ -189,10 +197,18 @@ def check_rate(run, s, t_down, t_up):
         c = samples(run.drops, t0, t1)
         grown[name] = c[-1] - c[0] if len(c) >= 2 else None
     s.facts["qer_gate_drops"] = grown
-    s.check((grown["capped"] or 0) > 0, f"drops: {grown['capped']} qer_gate drops while capped",
-            f"drops: qer_gate did not grow while capped ({grown['capped']})")
+    # The gNB's first line comes as soon as its bucket is empty, so its window is the whole cap.
+    said = {"before": sum(t < t_down - ORDER_SLACK_MS for t in run.gnb_drops),
+            "after": sum(t > t_up + SETTLE_MS for t in run.gnb_drops)}
+    said["capped"] = sum(t_down - ORDER_SLACK_MS <= t <= t_up for t in run.gnb_drops)
+    s.facts["gnb_drop_lines"] = said
+    s.check((grown["capped"] or 0) > 0 or said["capped"] > 0,
+            f"drops: {grown['capped']} qer_gate drops and {said['capped']} line(s) of the gNB while capped",
+            f"drops: neither qer_gate ({grown['capped']}) nor the gNB dropped while capped")
     for name in ("before", "after"):
         s.check(grown[name] == 0, f"drops: none {name}", f"drops: qer_gate grew by {grown[name]} {name} the cap")
+        s.check(said[name] == 0, f"drops: none at the gNB {name}",
+                f"drops: the gNB wrote {said[name]} drop line(s) {name} the cap")
 
 
 def check_nothing_changed(run, s, arm):
@@ -206,6 +222,8 @@ def check_nothing_changed(run, s, arm):
     s.check(m >= FULL * offered, f"{arm}: {m:.0f} bps throughout", f"{arm}: {m:.0f} bps, expected about {offered:.0f}")
     grown = run.drops[-1][1] - run.drops[0][1]
     s.check(grown == 0, f"{arm}: no qer_gate drop", f"{arm}: qer_gate grew by {grown}")
+    s.check(not run.gnb_drops, f"{arm}: the gNB dropped nothing for the rate",
+            f"{arm}: the gNB wrote {len(run.gnb_drops)} drop line(s)")
 
 
 def check_af(run, s, oid, reason):
