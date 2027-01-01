@@ -47,6 +47,7 @@ pub mod header;
 pub mod ies;
 pub mod messages;
 pub mod security;
+pub mod sms;
 
 #[cfg(test)]
 mod capture_tests;
