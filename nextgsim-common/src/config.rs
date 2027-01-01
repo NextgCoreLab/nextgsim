@@ -3086,6 +3086,42 @@ impl PowerSavingConfig {
     }
 }
 
+/// SMS over NAS (nextgcore #3865). Without it the UE does not ask for SMS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmsConfig {
+    /// Ask for SMS over NAS in each registration (TS 24.501 §5.5.1.2.2, §5.5.1.3.2)
+    pub enabled: bool,
+    /// The number of the service centre that the messages go to
+    pub service_centre: String,
+    /// How many received messages the UE keeps. It refuses more with "memory capacity exceeded"
+    pub storage: usize,
+}
+
+impl Default for SmsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            service_centre: String::new(),
+            storage: 100,
+        }
+    }
+}
+
+impl SmsConfig {
+    /// Why the UE cannot send a message with it, if so.
+    pub fn validate(&self) -> Result<(), String> {
+        let number = &self.service_centre;
+        let digits = number.strip_prefix('+').unwrap_or(number);
+        let is_number =
+            (1..=20).contains(&digits.len()) && digits.bytes().all(|d| d.is_ascii_digit());
+        if self.enabled && !is_number {
+            return Err("service_centre is not a number of 1 to 20 digits".into());
+        }
+        Ok(())
+    }
+}
+
 /// UE (User Equipment) configuration.
 ///
 /// Contains all configuration parameters for a 5G UE.
@@ -3198,6 +3234,9 @@ pub struct UeConfig {
     /// MICO mode and extended DRX. By default the UE asks for neither.
     #[serde(default)]
     pub power_saving: PowerSavingConfig,
+    /// SMS over NAS. By default the UE does not ask for it.
+    #[serde(default)]
+    pub sms: SmsConfig,
     /// `arfcnEUTRA` this UE puts in an LPP E-CID measurement report (issue #46,
     /// TS 37.355 `MeasuredResultsElement`), an `ARFCN-ValueEUTRA` in 0..65535.
     ///
@@ -3876,6 +3915,7 @@ impl Default for UeConfig {
             access_identities: Vec::new(),
             paging_default_cycle_frames: default_paging_cycle_frames(),
             power_saving: PowerSavingConfig::default(),
+            sms: SmsConfig::default(),
             lpp_arfcn_eutra: 0,
             rlc_am_psis: Vec::new(),
             state_file: None,

@@ -79,6 +79,10 @@ pub enum ConfigValidationError {
     #[error("power_saving: {0}")]
     InvalidPowerSaving(String),
 
+    /// SMS without a service centre (nextgcore #3865)
+    #[error("sms: {0}")]
+    InvalidSms(String),
+
     /// The truth log has no path
     #[error("sim_truth_log must be a file path, not empty")]
     EmptySimTruthLog,
@@ -257,6 +261,7 @@ pub fn validate_ue_config(config: &UeConfig) -> Result<(), ConfigValidationError
         .power_saving
         .validate()
         .map_err(Refused::InvalidPowerSaving)?;
+    config.sms.validate().map_err(Refused::InvalidSms)?;
 
     // nextgsim#469: a truth log needs a path.
     let truth_log = config.sim_truth_log.as_deref();
@@ -447,6 +452,23 @@ mod tests {
                 Err(ConfigValidationError::InvalidAccessIdentity(refused)) if refused == identity
             ));
         }
+    }
+
+    #[test]
+    fn sms_needs_a_service_centre_3865() {
+        let mut config = valid_config();
+        config.sms.enabled = true;
+        for wrong in ["", "+", "+1555010x000", "123456789012345678901"] {
+            config.sms.service_centre = wrong.into();
+            let error = validate_ue_config(&config).expect_err("not a number");
+            assert!(matches!(error, ConfigValidationError::InvalidSms(_)));
+        }
+        for number in ["+15550100000", "1234"] {
+            config.sms.service_centre = number.into();
+            assert!(validate_ue_config(&config).is_ok());
+        }
+        config.sms = Default::default();
+        assert!(validate_ue_config(&config).is_ok(), "off");
     }
 
     #[test]

@@ -199,6 +199,11 @@ racs_store_assigned_id: true
 #   periodic_timer_secs: 600
 #   edrx_cycle_ms: 10240
 
+# SMS over NAS: ask for it in each registration, and send messages to this service centre
+# sms:
+#   enabled: true
+#   service_centre: "+15550100000"
+
 # Require a decoded broadcast SIB1 before a cell is selectable. With
 # as_security_enabled: true the UE always does, because its keys and MACs are
 # computed over the cell identity in SIB1.

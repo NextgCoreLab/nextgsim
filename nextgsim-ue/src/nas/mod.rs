@@ -11,6 +11,7 @@
 //! - `sm`: Session Management procedures (PDU session establishment, modification, release)
 //! - `lpp`: LPP positioning procedures carried in the NAS payload container
 //! - `lcs`: periodic and triggered location events, reported to the LMF
+//! - `sms`: the short message service over NAS
 //!
 //! # Reference
 //!
@@ -21,6 +22,7 @@ pub mod lpp;
 pub mod mm;
 pub mod slpp;
 pub mod sm;
+pub mod sms;
 
 /// The SM timers of a subscription with its own NAS signalling connection
 /// (the primary), once a second (#409 follow-up).
@@ -77,6 +79,12 @@ pub fn uplink_not_sent(
     match plain.get(2).map(|kind| MmMessageType::try_from(*kind)) {
         Some(Ok(MmMessageType::RegistrationRequest)) => mm.registration_not_sent(),
         Some(Ok(MmMessageType::UlNasTransport)) => {
+            if let Some(container) = sms_container(&plain) {
+                if let Some(sms) = mm.sms_mut() {
+                    sms.not_sent(&container);
+                }
+                return connection_for_sms(mm);
+            }
             // Held also when the NAS has not heard of the release yet.
             sm.hold_unsent(vec![sm::SmOutput::SendNasPdu(plain)], false, false);
             connection_for_held_sm(mm, sm)
@@ -171,6 +179,44 @@ pub fn drive_uav_report(
     } else {
         signalling_connection(mm)
     }
+}
+
+/// Send and repeat the short messages of the UE; call once a second, and at once after a new one
+/// (nextgcore #3865, TS 24.011 §5.3.2.2). `now` is the time since any fixed moment.
+///
+/// From 5GMM-IDLE the UE asks for a connection first, as for a location report.
+pub fn drive_sms(mm: &mut mm::MmOrchestrator, now: std::time::Duration) -> Vec<mm::MmOutput> {
+    let ready = sm_transport_ready(mm);
+    let Some(sms) = mm.sms_mut() else {
+        return Vec::new();
+    };
+    let containers = sms.poll(now, ready);
+    if ready {
+        mm.sms_uplink(containers)
+    } else {
+        connection_for_sms(mm)
+    }
+}
+
+/// The SERVICE REQUEST for the short messages that wait for a connection, if any.
+fn connection_for_sms(mm: &mut mm::MmOrchestrator) -> Vec<mm::MmOutput> {
+    let waits = mm.sms().is_some_and(sms::SmsEndpoint::needs_connection);
+    if !waits
+        || mm.state().is_connected()
+        || mm.state().mm_substate() != mm::MmSubState::RegisteredNormalService
+    {
+        return Vec::new();
+    }
+    mm.start_service_request_for_sms()
+}
+
+/// The SMS container of the plain UL NAS TRANSPORT `plain`, if it has one.
+fn sms_container(plain: &[u8]) -> Option<Vec<u8>> {
+    use nextgsim_nas::ies::ie1::PayloadContainerType;
+    use nextgsim_nas::messages::mm::UlNasTransport;
+
+    let ul = UlNasTransport::decode(&mut plain.get(3..)?).ok()?;
+    (ul.payload_container_type == PayloadContainerType::Sms).then_some(ul.payload_container)
 }
 
 /// The held 5GSM retransmissions, once the connection a SERVICE REQUEST asked

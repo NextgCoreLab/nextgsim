@@ -720,8 +720,9 @@ impl UeApp {
                 // TS 23.273 §6.3.1), over the position that the heartbeats carry.
                 let elapsed = started_at.elapsed();
                 let position = task_base.config.sim_position_m_at(elapsed);
-                let mm_outs =
+                let mut mm_outs =
                     nextgsim_ue::nas::drive_location_events(&mut orch, elapsed, position);
+                mm_outs.extend(nextgsim_ue::nas::drive_sms(&mut orch, elapsed));
                 process_mm_outputs(
                     mm_outs,
                     &mut orch,
@@ -2181,7 +2182,7 @@ async fn handle_unmanaged_mm_message(
     use nextgsim_nas::enums::MmMessageType;
     use nextgsim_nas::ies::RegistrationType;
     use nextgsim_nas::messages::mm::{DlNasTransport, IdentityRequest};
-    use nextgsim_ue::nas::mm::MmSubState;
+    use nextgsim_ue::nas::mm::{MmOutput, MmSubState};
 
     let Ok(msg_type) = MmMessageType::try_from(plain[2]) else {
         warn!("Unknown NAS message type: 0x{:02x}", plain[2]);
@@ -2342,6 +2343,26 @@ async fn handle_unmanaged_mm_message(
                         ) {
                             let nas_pdu = orch.protect_if_active(nas_pdu);
                             info!("LCS: sending UL NAS TRANSPORT, len={}", nas_pdu.len());
+                            *pdu_counter += 1;
+                            let _ = task_base
+                                .rrc_tx
+                                .send(RrcMessage::UplinkNasDelivery {
+                                    pdu_id: *pdu_counter,
+                                    pdu: nas_pdu.into(),
+                                    access_category: orch.access_category(),
+                                    nssai: orch.nssai_for_lower_layers(),
+                                })
+                                .await;
+                        }
+                    } else if dl.payload_container_type == PayloadContainerType::Sms
+                        && orch.sms().is_some()
+                    {
+                        // Short messages from the SMSF (nextgcore#3865).
+                        let outs = orch.handle_sms_container(&dl.payload_container, dl.mm_cause);
+                        for out in outs {
+                            let MmOutput::SendNasPdu(nas_pdu) = out else {
+                                continue;
+                            };
                             *pdu_counter += 1;
                             let _ = task_base
                                 .rrc_tx
@@ -3086,6 +3107,60 @@ mod tests {
             let timers = orch.timers();
             let has_ended = (timers.t3520.is_running(), timers.t3247.is_running());
             assert_eq!(has_ended, (waits, !waits), "{pdu:02x?}");
+        }
+    }
+
+    /// nextgcore#3865: an SMS container of a DL NAS TRANSPORT reaches the short messages of the
+    /// UE, and what they answer goes to RRC. With SMS off it goes nowhere.
+    #[tokio::test]
+    async fn an_sms_container_is_answered_3865() {
+        use nextgsim_common::config::SmsConfig;
+        use nextgsim_nas::ies::ie1::PayloadContainerType;
+        use nextgsim_nas::messages::mm::DlNasTransport;
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
+        use nextgsim_ue::nas::sm::SmOrchestrator;
+        use nextgsim_ue::TaskManager;
+
+        for enabled in [true, false] {
+            let config = UeConfig {
+                sms: SmsConfig {
+                    enabled,
+                    service_centre: "1234".into(),
+                    ..SmsConfig::default()
+                },
+                ..UeConfig::default()
+            };
+            let (task_manager, _app_rx, _nas_rx, mut rrc_rx, _rls_rx) =
+                TaskManager::new(config.clone(), 16);
+            let identity = MmUeIdentity::from_config(&config);
+            let mut orch = MmOrchestrator::from_config(identity, &config);
+            let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+            // CP-DATA with an RPDU of the reserved type 7
+            let container = vec![0x09, 1, 2, 7, 5];
+            let mut plain = Vec::new();
+            DlNasTransport::new(PayloadContainerType::Sms, container).encode(&mut plain);
+            handle_unmanaged_mm_message(
+                plain,
+                &mut orch,
+                &mut SmOrchestrator::new(),
+                &task_manager.task_base(),
+                &tun_tx,
+                &mut 0,
+            )
+            .await;
+            let mut sent = Vec::new();
+            while let Ok(message) = rrc_rx.try_recv() {
+                let TaskMessage::Message(RrcMessage::UplinkNasDelivery { pdu, .. }) = message
+                else {
+                    panic!("{message:?}");
+                };
+                sent.push(pdu.data().to_vec());
+            }
+            let expected = [
+                vec![0x7e, 0, 0x67, 2, 0, 2, 0x89, 4],
+                vec![0x7e, 0, 0x67, 2, 0, 7, 0x89, 1, 4, 4, 5, 1, 97],
+            ];
+            assert_eq!(sent, if enabled { &expected[..] } else { &[] });
         }
     }
 

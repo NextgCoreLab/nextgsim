@@ -623,7 +623,13 @@ pub struct RegistrationRequest {
     pub t3324_value: Option<u8>,
     /// The requested T3512 value, a GPRS timer 3 (optional, Type 4 TLV, IEI 0x3B)
     pub requested_t3512: Option<u8>,
+    /// The value octet of the 5GS update type (optional, Type 4 TLV, IEI 0x53, §9.11.3.9A). A
+    /// non-cleartext IE (§4.4.6).
+    pub update_type: Option<u8>,
 }
+
+/// 5GS update type, bit 1: "SMS over NAS supported", the UE asks for it (TS 24.501 §9.11.3.9A).
+pub const UPDATE_TYPE_SMS_REQUESTED: u8 = 0x01;
 
 /// 5GMM capability octet 3, bit 3: "LPP in N1 mode supported" (TS 24.501 §9.11.3.1).
 pub const FIVE_GMM_CAPABILITY_OCTET3_LPP: u8 = 0x04;
@@ -841,6 +847,7 @@ impl Default for RegistrationRequest {
             requested_extended_drx: None,
             t3324_value: None,
             requested_t3512: None,
+            update_type: None,
         }
     }
 }
@@ -1093,6 +1100,10 @@ impl RegistrationRequest {
                     let Some(value) = take_tlv(buf) else { break };
                     msg.requested_t3512 = value.first().copied();
                 }
+                registration_request_iei::UPDATE_TYPE => {
+                    let Some(value) = take_tlv(buf) else { break };
+                    msg.update_type = value.first().copied();
+                }
                 registration_request_iei::DISASTER_PLMN => {
                     let Some(value) = take_tlv(buf) else { break };
                     msg.disaster_plmn = value.try_into().ok();
@@ -1227,6 +1238,10 @@ impl RegistrationRequest {
             buf.put_u8(registration_request_iei::PAYLOAD_CONTAINER);
             buf.put_u16(container.len() as u16);
             buf.put_slice(container);
+        }
+
+        if let Some(value) = self.update_type {
+            buf.put_slice(&[registration_request_iei::UPDATE_TYPE, 1, value]);
         }
 
         if let Some(ref drx) = self.requested_extended_drx {
@@ -2682,6 +2697,22 @@ mod tests {
         let given = [0x6E, 2, 0x05, 0x0F, 0x6A, 1, 0x65];
         assert_eq!(accept(&given), (Some(vec![0x05, 0x0F]), Some(0x65)));
         assert_eq!(accept(&[0x6E, 0, 0x6A, 0]), (None, None));
+    }
+
+    /// The 5GS update type (Table 8.2.6.1.1), and one without a value.
+    #[test]
+    fn update_type_3865() {
+        let mut request = request_860();
+        request.update_type = Some(UPDATE_TYPE_SMS_REQUESTED);
+        request.requested_extended_drx = Some(vec![0x05]);
+        let mut wire = Vec::new();
+        request.encode(&mut wire);
+        assert!(wire.ends_with(&[0x53, 1, 1, 0x6E, 1, 5]), "{wire:02X?}");
+        assert_eq!(RegistrationRequest::decode(&mut &wire[3..]), Ok(request));
+
+        let empty = [&REQUEST_860[..], &[0x53, 0]].concat();
+        let decoded = RegistrationRequest::decode(&mut &empty[3..]);
+        assert_eq!(decoded, Ok(request_860()));
     }
 
     #[test]

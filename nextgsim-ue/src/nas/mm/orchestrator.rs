@@ -918,6 +918,8 @@ pub struct MmOrchestrator {
     held_uplink_data_status: Option<u16>,
     /// Service type of the last SERVICE REQUEST sent (§5.6.1.5 #28 depends on it).
     pending_service_type: Option<ServiceType>,
+    /// The access category of that service request
+    service_access_category: AccessCategory,
     /// Consecutive data SERVICE REQUESTs a release or lower-layer failure
     /// aborted (#344). Cleared by SERVICE ACCEPT and by a registration that
     /// brought the user plane back.
@@ -1032,6 +1034,7 @@ pub struct MmOrchestrator {
     inclusion: nssai_inclusion::InclusionModes,
     /// MICO mode and extended DRX (nextgcore #3632)
     power_saving: power_saving::PowerSaving,
+    sms: sms::Sms,
     /// What the home network sent through the AMF (#867)
     home_network: HomeNetwork,
     tai_list: Option<Vec<u8>>,
@@ -1253,6 +1256,7 @@ impl MmOrchestrator {
             sr_backoff_until: None,
             held_uplink_data_status: None,
             pending_service_type: None,
+            service_access_category: AccessCategory::MO_SIGNALLING,
             sr_abort_retries: 0,
             sr_abort_retry_at: None,
             sr_from_idle: false,
@@ -1287,6 +1291,7 @@ impl MmOrchestrator {
             slice_groups: slice_groups::SliceGroups::default(),
             inclusion: nssai_inclusion::InclusionModes::default(),
             power_saving: power_saving::PowerSaving::default(),
+            sms: sms::Sms::default(),
             home_network: HomeNetwork::default(),
             tai_list: None,
             allowed_nssai: None,
@@ -1359,6 +1364,7 @@ impl MmOrchestrator {
         orch.slice_groups.supported = config.slice_groups;
         orch.inclusion.home_default_is_c = config.default_nssai_inclusion_mode_c;
         orch.power_saving.asks = config.power_saving.clone();
+        orch.sms = sms::Sms::new(config);
         orch.configure_uav(config);
         let Some(ref path) = config.state_file else {
             return orch;
@@ -3600,6 +3606,7 @@ impl MmOrchestrator {
         // Non-cleartext (§4.4.6), so `req` only.
         req.five_gmm_capability = Some(self.five_gmm_capability());
         self.power_saving.ask(&mut req);
+        self.sms.ask(&mut req);
 
         let mut plain = Vec::new();
         req.encode(&mut plain);
@@ -3920,6 +3927,7 @@ impl MmOrchestrator {
         self.periodic_update_due = false;
         self.apply_t3512();
         self.power_saving.take_over(&acc);
+        self.sms.take_over(&acc);
         self.apply_t3324();
         // T3502 value for attempt-counter exhaustion handling
         // (§5.3.8). Without the IE the default is back, except after a periodic
@@ -6343,6 +6351,22 @@ impl MmOrchestrator {
         service_type: ServiceType,
         uplink_data_status: Option<u16>,
     ) -> Vec<MmOutput> {
+        let category = access_category_of_service(service_type);
+        self.start_service_request_as(service_type, uplink_data_status, category)
+    }
+
+    /// A SERVICE REQUEST for the SMS that the UE has to send (TS 24.501 §5.6.1.1), with the
+    /// access category of SMS (table 4.5.2.2).
+    pub(in crate::nas) fn start_service_request_for_sms(&mut self) -> Vec<MmOutput> {
+        self.start_service_request_as(ServiceType::Signalling, None, AccessCategory::MO_SMS)
+    }
+
+    fn start_service_request_as(
+        &mut self,
+        service_type: ServiceType,
+        uplink_data_status: Option<u16>,
+        category: AccessCategory,
+    ) -> Vec<MmOutput> {
         if !self.state.is_registered() {
             warn!("Service Request not started: UE not registered");
             return Vec::new();
@@ -6363,7 +6387,7 @@ impl MmOrchestrator {
             debug!("Service Request ({service_type:?}) not started: one is already in progress");
             return Vec::new();
         }
-        if let Some(reason) = self.service_request_barred(service_type) {
+        if let Some(reason) = self.service_request_barred_as(service_type, category) {
             info!("Service Request ({service_type:?}) not started: {reason}");
             return Vec::new();
         }
@@ -6388,7 +6412,7 @@ impl MmOrchestrator {
             );
             return Vec::new();
         }
-        if let Some(reason) = self.service_request_barred(service_type) {
+        if let Some(reason) = self.service_request_barred_as(service_type, category) {
             info!("Service Request ({service_type:?}) not started: {reason}");
             return Vec::new();
         }
@@ -6420,6 +6444,7 @@ impl MmOrchestrator {
         let initial = self.state.is_idle();
 
         self.pending_service_type = Some(service_type);
+        self.service_access_category = category;
         self.sr_from_idle = initial;
         self.sr_uplink_data_status = uplink_data_status;
         self.state
@@ -6678,6 +6703,14 @@ impl MmOrchestrator {
     ///   triggers (data, signalling): it is this UE's choice, not the network's,
     ///   and must not stop the UE answering a page.
     fn service_request_barred(&self, service_type: ServiceType) -> Option<&'static str> {
+        self.service_request_barred_as(service_type, access_category_of_service(service_type))
+    }
+
+    fn service_request_barred_as(
+        &self,
+        service_type: ServiceType,
+        category: AccessCategory,
+    ) -> Option<&'static str> {
         // §5.2.3.2.4-5: 5GMM-REGISTERED.LIMITED-SERVICE and PLMN-SEARCH offer no
         // normal service; the UE reselects (or selects a PLMN) and only an
         // emergency request may go out. After #27 N1 mode is disabled (§4.9).
@@ -6714,11 +6747,7 @@ impl MmOrchestrator {
         // TS 24.501 §4.5.4.1, §5.3.1.4 a) (#738), §5.6.1.7 (#744): the lower
         // layers indicated access barring for the category of the request, which
         // would only ask RRC for the barred access again.
-        if self
-            .barred
-            .contains(access_category_of_service(service_type))
-            && (self.is_rrc_inactive() || self.state.is_idle())
-        {
+        if self.barred.contains(category) && (self.is_rrc_inactive() || self.state.is_idle()) {
             return Some("access is barred for its access category (T302 or T390)");
         }
         if exempt {
@@ -7899,17 +7928,16 @@ impl MmOrchestrator {
     /// Simplified: a SERVICE REQUEST for mobile terminated services is '0'
     /// (the response to paging), one for emergency services or emergency
     /// services fallback, and an emergency registration, are '2', one for data
-    /// or high priority access is '7', and every other message, a registration
-    /// among them, is '3'. Operator-defined categories and the MMTEL voice,
-    /// video and SMS categories are not distinguished.
+    /// or high priority access is '7', one for SMS over NAS is '6', and every
+    /// other message, a registration among them, is '3'. Operator-defined
+    /// categories and the MMTEL voice and video categories are not
+    /// distinguished.
     pub fn access_category(&self) -> Option<AccessCategory> {
         if self.state.is_connected() && !self.is_rrc_inactive() {
             return None;
         }
         Some(match self.state.mm_substate() {
-            MmSubState::ServiceRequestInitiated => self
-                .pending_service_type
-                .map_or(AccessCategory::MO_SIGNALLING, access_category_of_service),
+            MmSubState::ServiceRequestInitiated => self.service_access_category,
             MmSubState::RegisteredInitiated => {
                 access_category_of_registration(self.pending_reg_type)
             }
@@ -9540,6 +9568,7 @@ mod nssai_inclusion;
 mod power_saving;
 mod slice_groups;
 mod slicing_change;
+mod sms;
 mod snpn;
 
 pub use handover::HandoverKeys;
@@ -10314,7 +10343,7 @@ mod tests {
     ///   deciphered with the uplink COUNT the MAC was computed over (or the outer
     ///   request itself when it needed no container, §4.4.6 b) 3));
     /// - type 2: from 5GMM-CONNECTED, the whole message ciphered.
-    fn open_registration_request(
+    pub(super) fn open_registration_request(
         orch: &MmOrchestrator,
         pdu: &[u8],
     ) -> (RegistrationRequest, RegistrationRequest) {
@@ -10420,7 +10449,7 @@ mod tests {
 
     /// As [`establish_security_context`], for an orchestrator built with a
     /// different identity (e.g. a multi-slice requested NSSAI).
-    fn establish_security_context_with(mut orch: MmOrchestrator) -> MmOrchestrator {
+    pub(super) fn establish_security_context_with(mut orch: MmOrchestrator) -> MmOrchestrator {
         let outs = orch.start_registration(RegistrationType::InitialRegistration);
         assert_eq!(outs.len(), 1);
         assert!(orch.timers().t3510.is_running());
