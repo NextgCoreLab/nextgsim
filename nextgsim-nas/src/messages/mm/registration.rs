@@ -215,6 +215,8 @@ pub enum MmCause {
     RestrictedServiceArea = 28,
     /// Redirection to EPC required
     RedirectionToEpcRequired = 31,
+    /// IAB-node operation not authorized
+    IabNodeOperationNotAuthorized = 36,
     /// LADN not available
     LadnNotAvailable = 43,
     /// No network slices available
@@ -239,6 +241,8 @@ pub enum MmCause {
     NotAuthorizedForCag = 76,
     /// Wireline access area not allowed
     WirelineAccessAreaNotAllowed = 77,
+    /// PLMN not allowed to operate at the present UE location
+    PlmnNotAllowedAtUeLocation = 78,
     /// Payload was not forwarded
     PayloadNotForwarded = 90,
     /// DNN not supported or not subscribed in the slice
@@ -288,6 +292,7 @@ impl TryFrom<u8> for MmCause {
             27 => Ok(MmCause::N1ModeNotAllowed),
             28 => Ok(MmCause::RestrictedServiceArea),
             31 => Ok(MmCause::RedirectionToEpcRequired),
+            36 => Ok(MmCause::IabNodeOperationNotAuthorized),
             43 => Ok(MmCause::LadnNotAvailable),
             62 => Ok(MmCause::NoNetworkSlicesAvailable),
             65 => Ok(MmCause::MaxPduSessionsReached),
@@ -300,6 +305,7 @@ impl TryFrom<u8> for MmCause {
             75 => Ok(MmCause::PermanentlyNotAuthorizedForSnpn),
             76 => Ok(MmCause::NotAuthorizedForCag),
             77 => Ok(MmCause::WirelineAccessAreaNotAllowed),
+            78 => Ok(MmCause::PlmnNotAllowedAtUeLocation),
             90 => Ok(MmCause::PayloadNotForwarded),
             91 => Ok(MmCause::DnnNotSupportedOrNotSubscribed),
             92 => Ok(MmCause::InsufficientUserPlaneResources),

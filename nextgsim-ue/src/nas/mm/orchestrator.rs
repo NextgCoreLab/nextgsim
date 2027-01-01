@@ -67,7 +67,7 @@ use self::home_network::HomeNetwork;
 use super::config_update::ConfigUpdateResult;
 use super::deregistration::{DeregistrationCause, DeregistrationProcedure};
 use super::persistence::{SecurityContextSnapshot, StoredConfiguredNssai, UeStateSnapshot};
-use super::state::{CmState, MmStateMachine, MmSubState, UpdateStatus};
+use super::state::{CmState, MmStateMachine, MmSubState, RmState, UpdateStatus};
 use super::suci::SuciConfig;
 use super::uuaa::{UuaaProcedure, UuaaReaction, UuaaState};
 use crate::nas::lcs::{LcsEndpoint, ServingCell, Situation};
@@ -3197,9 +3197,14 @@ impl MmOrchestrator {
     /// Whether the UE has a registration: 5GMM-REGISTERED, or an update of one that is
     /// under way, for which the state machine says RM-DEREGISTERED.
     fn has_registration(&self) -> bool {
-        self.state.is_registered()
-            || (self.state.mm_substate() == MmSubState::RegisteredInitiated
-                && self.pending_is_registration_update())
+        self.state.is_registered() || self.update_in_progress()
+    }
+
+    /// Whether a registration procedure for mobility and periodic registration update
+    /// (TS 24.501 §5.5.1.3) waits for its answer.
+    fn update_in_progress(&self) -> bool {
+        self.state.mm_substate() == MmSubState::RegisteredInitiated
+            && self.pending_is_registration_update()
     }
 
     /// Enter 5GMM-IDLE or 5GMM-CONNECTED mode, with what that does to T3512 (TS 24.501
@@ -6871,8 +6876,8 @@ impl MmOrchestrator {
                 return self.send_invalid_mandatory_information_status();
             }
         };
-        // The cause octet as sent: #78 has no MmCause variant, so the decoded
-        // value cannot tell it apart from any other unknown cause.
+        // The cause octet as sent: a value that MmCause does not know is
+        // decoded as another one.
         let raw_cause = plain.get(3).copied().unwrap_or(0);
         // TS 24.501 §5.6.1.5: a SERVICE REJECT with #76 or #78 that is not
         // integrity protected is discarded, before anything else acts on it.
@@ -7520,7 +7525,20 @@ impl MmOrchestrator {
         // left the UE in 5GMM-NULL, where this message is ignored, see
         // `handle_downlink`. A USIM removal left it in NO-SUPI, RM-DEREGISTERED,
         // where the procedure below does not process it, #624.)
-        let colliding = self.deregistration_in_progress();
+        let mut colliding = self.deregistration_in_progress();
+
+        // TS 24.501 §5.5.1.3.7 g): it collides with a registration update. The cause
+        // decides which of the two goes on.
+        let updating = self.update_in_progress();
+        if updating
+            && msg
+                .mm_cause
+                .as_ref()
+                .is_some_and(|ie| leaves_an_update_running(ie.value))
+        {
+            info!("Network de-registration ignored: the registration update in progress goes on");
+            return Vec::new();
+        }
 
         // §5.5.2.3.4 b): a cause that is not for this kind of network is handled
         // as no cause.
@@ -7528,7 +7546,13 @@ impl MmOrchestrator {
 
         // Drive the TS 24.501 §5.5.2.3.2 receive-side procedure with the current
         // registration state.
-        let rm_state = self.state.rm_state();
+        // During an update the UE is registered, whatever `rm_state` says in
+        // 5GMM-REGISTERED-INITIATED. An initial registration goes on (§5.5.1.2.7 g)).
+        let rm_state = if updating {
+            RmState::Registered
+        } else {
+            self.state.rm_state()
+        };
         let proc = DeregistrationProcedure::new();
         let result = match proc.receive_deregistration_request(&msg, rm_state) {
             Ok(r) => r,
@@ -7561,10 +7585,17 @@ impl MmOrchestrator {
             outs.push(MmOutput::StopSessionBackoffTimers);
         }
 
-        // Nothing of the registration goes on in 5GMM-DEREGISTERED: a retry of
-        // an update, the periodic update, a service request, an authentication,
+        // The de-registration of the UE's own that waited for the update has nothing to
+        // de-register now. Its cause still counts.
+        if let Some((own, _)) = self.deregistration_after_update.take() {
+            self.dereg_cause = Some(own);
+            colliding = true;
+        }
+
+        // Nothing of the registration goes on in 5GMM-DEREGISTERED: an update or
+        // its retry, the periodic update, a service request, an authentication,
         // the user plane.
-        for timer in [TIMER_T3502, TIMER_T3511, TIMER_T3512] {
+        for timer in [TIMER_T3510, TIMER_T3502, TIMER_T3511, TIMER_T3512] {
             self.timers.stop(timer, true);
         }
         self.abort_service_request("de-registered by the network");
@@ -9475,6 +9506,23 @@ fn access_category_of_service(service_type: ServiceType) -> AccessCategory {
         ServiceType::Data | ServiceType::HighPriorityAccess => AccessCategory::MO_DATA,
         _ => AccessCategory::MO_SIGNALLING,
     }
+}
+
+/// The 5GMM causes with which a DEREGISTRATION REQUEST of the network does not end a
+/// registration update in progress (TS 24.501 §5.5.1.3.7 g)).
+fn leaves_an_update_running(cause: MmCause) -> bool {
+    matches!(
+        cause,
+        MmCause::PlmnNotAllowed
+            | MmCause::TrackingAreaNotAllowed
+            | MmCause::RoamingNotAllowedInTa
+            | MmCause::NoSuitableCellsInTa
+            | MmCause::IabNodeOperationNotAuthorized
+            | MmCause::NoNetworkSlicesAvailable
+            | MmCause::TemporarilyNotAuthorizedForSnpn
+            | MmCause::PermanentlyNotAuthorizedForSnpn
+            | MmCause::PlmnNotAllowedAtUeLocation
+    )
 }
 
 /// The access category of a REGISTRATION REQUEST (TS 24.501 §4.5.2, table 4.5.2.2).
@@ -22954,6 +23002,85 @@ mod tests {
             orch.state().mm_substate(),
             MmSubState::DeregisteredAttemptingRegistration
         );
+    }
+
+    /// TS 24.501 §5.5.1.3.7 g): a DEREGISTRATION REQUEST of the network meets an update.
+    /// It ends the update, but for the causes that leave it running and for the other
+    /// access. An initial registration goes on (§5.5.1.2.7 g)).
+    #[test]
+    fn a_network_deregistration_during_an_update_1124() {
+        use nextgsim_nas::ies::ie1::{DeRegistrationAccessType as Access, ReRegistrationRequired};
+        const MOBILITY: RegistrationType = RegistrationType::MobilityRegistrationUpdating;
+        const PERIODIC: RegistrationType = RegistrationType::PeriodicRegistrationUpdating;
+        let met_by = |reg_type, access, cause: Option<u8>, own| {
+            let mut orch = registered_with_update_in_flight(reg_type, TAI_NOT_IN_LIST);
+            // The sessions of a UE that registers anew are gone already.
+            if reg_type != RegistrationType::InitialRegistration {
+                orch.active_pdu_sessions = 1 << 1;
+            }
+            if let Some(own) = own {
+                assert!(orch.start_deregistration_for(own).is_empty(), "deferred");
+            }
+            let mut req = network_deregistration_610(access, ReRegistrationRequired::NotRequired);
+            req.extend(cause.iter().flat_map(|cause| [0x58, *cause]));
+            let req = protect_downlink(&orch, &req, 2);
+            let outs = orch.handle_downlink(&req);
+            (orch, outs)
+        };
+
+        for (reg_type, cause) in [(MOBILITY, None), (PERIODIC, None), (MOBILITY, Some(7))] {
+            let (mut orch, outs) = met_by(reg_type, Access::ThreeGppAccess, cause, None);
+            let what = format!("{reg_type:?}, {cause:?}");
+            assert!(
+                matches!(
+                    outs[..2],
+                    [MmOutput::SendNasPdu(_), MmOutput::ReleasePduSessionsLocally]
+                ),
+                "{what}: the accept: {outs:?}"
+            );
+            assert!(orch.state().is_deregistered(), "{what}");
+            assert_ne!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredInitiated,
+                "{what}: the update is over"
+            );
+            assert!(!orch.timers().t3510.is_running(), "{what}: T3510 stopped");
+            let after = orch.on_nas_signalling_connection_released();
+            assert!(after.is_empty(), "{what}: no update again: {after:?}");
+        }
+
+        for (reg_type, access, cause) in [
+            (MOBILITY, Access::ThreeGppAccess, Some(11)),
+            (MOBILITY, Access::ThreeGppAccess, Some(12)),
+            (MOBILITY, Access::ThreeGppAccess, Some(13)),
+            (MOBILITY, Access::ThreeGppAccess, Some(15)),
+            (PERIODIC, Access::ThreeGppAccess, Some(62)),
+            (MOBILITY, Access::ThreeGppAccess, Some(74)),
+            (MOBILITY, Access::ThreeGppAccess, Some(75)),
+            (MOBILITY, Access::ThreeGppAccess, Some(36)),
+            (MOBILITY, Access::ThreeGppAccess, Some(78)),
+            (MOBILITY, Access::NonThreeGppAccess, None),
+            (
+                RegistrationType::InitialRegistration,
+                Access::ThreeGppAccess,
+                None,
+            ),
+        ] {
+            let (orch, outs) = met_by(reg_type, access, cause, None);
+            let what = format!("{reg_type:?}, {access:?}, {cause:?}");
+            assert!(outs.is_empty(), "{what}: {outs:?}");
+            assert_eq!(
+                orch.state().mm_substate(),
+                MmSubState::RegisteredInitiated,
+                "{what}: the registration goes on"
+            );
+            assert!(orch.timers().t3510.is_running(), "{what}");
+        }
+
+        // A de-registration of the UE's own waited for the update: its cause still counts.
+        let own = Some(DeregistrationCause::Disable5g);
+        let (orch, _) = met_by(MOBILITY, Access::ThreeGppAccess, None, own);
+        assert_eq!(orch.state().mm_substate(), MmSubState::Null);
     }
 
     /// Issue #272: a de-registration for non-3GPP access only leaves the 3GPP
