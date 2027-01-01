@@ -1770,7 +1770,6 @@ impl RrcTask {
         self.initiate_resume(cause).await;
     }
 
-    /// Get the current TAI (Tracking Area Identity)
     /// Tell NAS of the serving cell, in place of the one in `previous_tai`.
     async fn report_cell_to_nas(
         &self,
@@ -1796,9 +1795,10 @@ impl RrcTask {
         }
     }
 
-    /// Tell NAS of the cell that a handover led to, once its SIB1 is there: NAS registers when its
-    /// TAI is not in the TAI list (TS 24.501 §5.5.1.3.2 a), TS 23.502 §4.9.1.3.3 step 12).
-    async fn report_handover_cell(
+    /// Tell NAS of the cell that a handover or a re-establishment led to, once its SIB1 is there:
+    /// NAS registers when its TAI is not in the TAI list (TS 24.501 §5.5.1.3.2 a), TS 23.502
+    /// §4.9.1.3.3 step 12).
+    async fn report_connected_cell(
         &mut self,
         cell_id: i32,
         previous_tai: nextgsim_common::types::Tai,
@@ -1811,6 +1811,7 @@ impl RrcTask {
         }
     }
 
+    /// Get the current TAI (Tracking Area Identity)
     fn get_current_tai(&self) -> nextgsim_common::types::Tai {
         if let Some(cell_id) = self.serving_cell_id {
             if let Some(cell) = self.cell_selector.get_cell(cell_id) {
@@ -2914,7 +2915,8 @@ impl RrcTask {
                 .is_some()
                 && self.serving_cell_id == Some(cell_id)
             {
-                self.report_handover_cell(cell_id, Default::default()).await;
+                self.report_connected_cell(cell_id, Default::default())
+                    .await;
             }
             // The SIB1 a re-establishment was waiting for (#349 review): the
             // request goes now, if T311 is still running and the cell still the
@@ -4614,6 +4616,8 @@ impl RrcTask {
                 }
                 self.serving_cell_id = Some(cell_id);
                 info!("RRC re-establishment complete on cell {}", cell_id);
+                self.report_connected_cell(cell_id, Default::default())
+                    .await;
             }
             Err(e) => {
                 warn!("RRCReestablishment handling failed: {}", e);
@@ -6272,7 +6276,7 @@ impl RrcTask {
             self.send_reconfiguration_complete(transaction_id).await;
             self.resume_drbs().await;
             self.send_held_uplink_nas().await;
-            self.report_handover_cell(new_cell_id, old_tai).await;
+            self.report_connected_cell(new_cell_id, old_tai).await;
         }
     }
 
@@ -19527,12 +19531,55 @@ mod tests {
             };
             task.handle_rrc_reestablishment(1, &answer).await;
             assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert_eq!(reports(), [CellCategory::SuitableCell], "#1119");
             task.handle_rrc_release().await;
             for expected in [vec![CellCategory::SuitableCell], vec![]] {
                 task.force_cell_selection_now();
                 task.perform_cycle().await;
                 assert_eq!(reports(), expected);
             }
+        });
+    }
+
+    /// #1119: NAS gets the TAI of the cell that a re-establishment led to, after it.
+    #[test]
+    fn nas_gets_the_cell_after_a_reestablishment_1119() {
+        use nextgsim_rrc::procedures::rrc_reestablishment::RrcReestablishmentData;
+        let (task_base, _app_rx, mut nas_rx, _rrc_rx, mut rls_rx) =
+            UeTaskBase::new(test_config(), 64);
+        let mut task = RrcTask::new(task_base);
+        let mut areas = move || {
+            std::iter::from_fn(|| nas_rx.try_recv().ok())
+                .filter_map(|message| match message {
+                    TaskMessage::Message(NasMessage::ActiveCellChanged { serving_tai, .. }) => {
+                        Some(serving_tai.tac)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        run_async(async {
+            connected_with_broadcast_timers(&mut task, &mut rls_rx, 1, 1, 2000).await;
+            areas();
+            task.handle_radio_link_failure(RlfCause::SignalLostToConnectedCell)
+                .await;
+            task.handle_signal_changed(1, i32::MIN).await;
+            task.handle_signal_changed(2, -60).await;
+            let sib1 = sib1_in_area(broadcast_guard_timers(), 0x20, None, 9);
+            task.handle_broadcast_bcch_dl_sch(2, &OctetString::from_slice(&sib1))
+                .await;
+            task.force_cell_selection_now();
+            task.perform_cycle().await;
+            assert!(task.reestablishment_proc.t301_remaining().is_some());
+            assert!(areas().is_empty(), "the connection is not back yet");
+
+            let answer = RrcReestablishmentData {
+                rrc_transaction_id: 0,
+                next_hop_chaining_count: 0,
+            };
+            task.handle_rrc_reestablishment(2, &answer).await;
+            assert_eq!(task.state_machine.state(), RrcState::Connected);
+            assert_eq!(areas(), [9]);
         });
     }
 
