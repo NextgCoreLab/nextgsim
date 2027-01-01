@@ -1,7 +1,7 @@
 //! The messages of the transfer layer (TS 23.040 §9.2): what the UE and the service centre say
 //! to each other.
 
-use super::{Address, Reader, SmsError};
+use super::{Address, Coding, Reader, SmsError};
 use std::fmt;
 
 /// The message type indicators (TS 23.040 §9.2.3.1). Each has one meaning in each direction.
@@ -36,11 +36,6 @@ fn flag(set: bool, bit: u8) -> u8 {
     }
 }
 
-/// How many octets `septets` characters of 7 bits take.
-fn packed(septets: u8) -> usize {
-    (usize::from(septets) * 7).div_ceil(8)
-}
-
 /// The user data as it is sent, with its coding (TS 23.038). `Debug` shows the length only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UserData {
@@ -67,6 +62,7 @@ impl fmt::Debug for UserData {
 impl UserData {
     /// User data with the coding `data_coding` and, if `header`, a header in front of the text.
     /// `length` counts septets for the 7 bit alphabet and octets for all else (§9.2.3.16).
+    /// [`UserData::from_text`] makes it from a text.
     pub fn new(
         data_coding: u8,
         header: bool,
@@ -76,7 +72,7 @@ impl UserData {
         if octets.len() > MAX_USER_DATA {
             return Err(SmsError::TooLong("TP-User-Data"));
         }
-        if octets.len() != usize::from(length) && octets.len() != packed(length) {
+        if octets.len() != Coding::of(data_coding).octets(length) {
             return Err(SmsError::Invalid("TP-User-Data-Length"));
         }
         Ok(Self {
@@ -113,14 +109,9 @@ impl UserData {
         flag(self.header, USER_DATA_HEADER)
     }
 
-    /// The coding is not looked at: if fewer octets are left than the length says, it has to be
-    /// one in septets.
     fn decode(rest: &mut Reader<'_>, data_coding: u8, header: bool) -> Result<Self, SmsError> {
         let length = rest.octet("TP-User-Data-Length")?;
-        let count = match usize::from(length) {
-            octets if octets <= rest.remaining() => octets,
-            _ => packed(length),
-        };
+        let count = Coding::of(data_coding).octets(length);
         let octets = rest.take(count, "TP-User-Data")?.to_vec();
         Self::new(data_coding, header, length, octets)
     }

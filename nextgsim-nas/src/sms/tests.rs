@@ -74,16 +74,18 @@ impl Vector {
 
     fn address(&mut self, key: &str) -> Address {
         match self.text(key) {
-            // A name cannot be written without the 7 bit alphabet of TS 23.038.
+            // The UE reads names and does not write them.
             "Info" => {
                 let octets = [0x07, 0xd0, 0x49, 0xb7, 0xf9, 0x0d];
-                Address::from_tp(&mut Reader::new(&octets), key_name(key)).unwrap()
+                let name = Address::from_tp(&mut Reader::new(&octets), key_name(key)).unwrap();
+                assert_eq!(name.to_string(), "Info");
+                name
             }
             number => number.parse().unwrap(),
         }
     }
 
-    /// The user data is the end of the message. Its text needs TS 23.038 and is not compared.
+    /// The user data is the end of the message.
     fn user_data(&mut self) -> UserData {
         let (coding, length) = (self.hex("tp_dcs"), self.number("tp_udl"));
         let count = match coding {
@@ -91,14 +93,19 @@ impl Vector {
             _ => usize::from(length),
         };
         let octets = self.octets[self.octets.len() - count..].to_vec();
-        self.text("text");
+        let text = self.text("text");
         let header = self.values.remove("tp_udhi") == Some("1");
         if header {
             let (head, rest) = octets.split_at(6);
             let hex: String = head.iter().map(|octet| format!("{octet:02x}")).collect();
             assert_eq!((hex.as_str(), rest.len()), (self.text("udh"), count - 6));
         }
-        UserData::new(coding, header, length, octets).unwrap()
+        let data = UserData::new(coding, header, length, octets).unwrap();
+        assert_eq!(data.text().as_deref(), Some(text), "{}", self.name);
+        if !header {
+            assert_eq!(UserData::from_text(text, 0), Ok(vec![data.clone()]));
+        }
+        data
     }
 
     fn submit(&mut self) -> SmsSubmit {
@@ -527,8 +534,10 @@ fn a_number_as_the_user_writes_it() {
 #[test]
 fn user_data_has_the_length_that_it_says() {
     let fits = |length, octets| UserData::new(0, false, length, vec![0; octets]).is_ok();
-    assert!(fits(160, 140) && fits(140, 140) && fits(0, 0) && fits(5, 5));
-    assert!(!fits(161, 141) && !fits(141, 141) && !fits(160, 139) && !fits(5, 6));
+    assert!(fits(160, 140) && fits(0, 0) && fits(5, 5) && fits(8, 7));
+    assert!(!fits(161, 141) && !fits(140, 140) && !fits(160, 139) && !fits(8, 8));
+    let fits = |length, octets| UserData::new(8, false, length, vec![0; octets]).is_ok();
+    assert!(fits(140, 140) && !fits(160, 140) && !fits(141, 141) && !fits(8, 7));
 }
 
 /// Neither the text nor a number is in what a log line could take from a message.
@@ -547,5 +556,160 @@ fn debug_shows_no_text_and_no_number() {
     );
     for hidden in ["Hello", "5550100", "200, 50, 155", "81, 85"] {
         assert!(!all.contains(hidden), "{hidden} in {all}");
+    }
+}
+
+/// NAME | TP-DCS | TP-UDHI | TP-UDL | TP-UD | PART | TEXT, and how they were made is in the file.
+const TEXTS: &str = include_str!("../../tests/data/sms-text-vectors.txt");
+
+struct TextVector {
+    name: &'static str,
+    data: UserData,
+    part: Option<Part>,
+    text: String,
+}
+
+fn texts() -> Vec<TextVector> {
+    let lines = TEXTS.lines().filter(|line| !line.starts_with('#'));
+    lines
+        .map(|line| {
+            let columns: Vec<_> = line.split(" | ").collect();
+            let [name, coding, header, length, hex, part, text] = columns[..] else {
+                panic!("seven columns: {line}");
+            };
+            let octet = |hex| u8::from_str_radix(hex, 16).unwrap();
+            let octets = (0..hex.len()).step_by(2).map(|n| octet(&hex[n..n + 2]));
+            let data = UserData::new(
+                octet(coding),
+                header == "1",
+                length.parse().unwrap(),
+                octets.collect(),
+            );
+            let numbers: Vec<u16> = part.split(':').filter_map(|n| n.parse().ok()).collect();
+            let small = |n| u8::try_from(n).unwrap();
+            let mut characters = text.chars();
+            TextVector {
+                name,
+                data: data.unwrap_or_else(|error| panic!("{name}: {error}")),
+                part: match numbers[..] {
+                    [] => None,
+                    [bits, reference, count, number] => Some(Part {
+                        reference: match bits {
+                            8 => PartReference::Short(small(reference)),
+                            _ => PartReference::Long(reference),
+                        },
+                        count: small(count),
+                        number: small(number),
+                    }),
+                    _ => panic!("{name}: part {part}"),
+                },
+                text: std::iter::from_fn(|| match characters.next()? {
+                    '\\' => match characters.next()? {
+                        'n' => Some('\n'),
+                        'r' => Some('\r'),
+                        'f' => Some('\x0c'),
+                        other => Some(other),
+                    },
+                    character => Some(character),
+                })
+                .collect(),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn each_text_is_read() {
+    let texts = texts();
+    assert!(texts.len() >= 30, "{}", texts.len());
+    for TextVector {
+        name,
+        data,
+        part,
+        text,
+    } in texts
+    {
+        assert_eq!(data.text(), Some(text), "{name}");
+        assert_eq!(data.part(), part, "{name}");
+    }
+}
+
+/// A text goes into one message if it fits, and into parts with a header if not. No character is
+/// split.
+#[test]
+fn each_text_is_written() {
+    let of = |names: &str| -> Vec<TextVector> {
+        let number = |rest: &str| rest.parse::<u8>().is_ok();
+        let named = |name: &str| {
+            name.strip_prefix(names)
+                .is_some_and(|n| n.is_empty() || number(n))
+        };
+        let found: Vec<_> = texts().into_iter().filter(|t| named(t.name)).collect();
+        assert!(!found.is_empty(), "{names}");
+        found
+    };
+    for names in [
+        "alphabet",
+        "extension",
+        "ucs2",
+        "ucs2-two-units",
+        "long-",
+        "long-ucs2-",
+        "most-in-one",
+        "most-in-one-ucs2",
+    ] {
+        let expected = of(names);
+        let text: String = expected.iter().map(|vector| vector.text.as_str()).collect();
+        let data: Vec<_> = expected.into_iter().map(|vector| vector.data).collect();
+        assert_eq!(UserData::from_text(&text, 42), Ok(data), "{names}");
+    }
+}
+
+#[test]
+fn a_text_has_255_parts_at_most() {
+    for (character, in_part) in [('a', 153), ('д', 67)] {
+        let parts = |count: usize| {
+            let text: String = std::iter::repeat_n(character, count).collect();
+            UserData::from_text(&text, 1).map(|parts| parts.len())
+        };
+        assert_eq!(parts(255 * in_part), Ok(255));
+        assert_eq!(parts(255 * in_part + 1), Err(SmsError::TooLong("the text")));
+    }
+}
+
+/// TS 23.038 §4, for every value of the TP-DCS
+#[test]
+fn the_coding_of_each_data_coding_scheme() {
+    for dcs in 0..=u8::MAX {
+        let expected = match dcs {
+            // Compressed
+            0x20..=0x3f | 0x60..=0x7f => Coding::Octets,
+            0x00..=0x1f | 0x40..=0x5f => match dcs & 0x0c {
+                0x04 => Coding::Octets,
+                0x08 => Coding::Ucs2,
+                _ => Coding::SevenBit,
+            },
+            0xe0..=0xef => Coding::Ucs2,
+            0xf4..=0xf7 | 0xfc..=0xff => Coding::Octets,
+            0x80..=0xdf | 0xf0..=0xf3 | 0xf8..=0xfb => Coding::SevenBit,
+        };
+        assert_eq!(Coding::of(dcs), expected, "{dcs:#04x}");
+    }
+}
+
+/// Octets, compressed text and a header that is longer than the data are no text.
+#[test]
+fn what_is_not_text_is_not_shown_as_text() {
+    for (dcs, header, length, octets) in [
+        (0x04, false, 5, &b"Hello"[..]),
+        (0x24, false, 5, b"Hello"),
+        (0x00, true, 5, &[0xc8, 0x32, 0x9b, 0xfd, 0x06]),
+        (0x08, true, 2, &[0x02, 0x00]),
+        // The header ends inside the last character that the length counts.
+        (0x00, true, 2, &[0x01, 0x00]),
+        (0x08, true, 0, &[]),
+    ] {
+        let data = UserData::new(dcs, header, length, octets.to_vec()).unwrap();
+        assert_eq!((data.text(), data.part()), (None, None), "{octets:?}");
     }
 }
