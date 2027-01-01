@@ -8412,10 +8412,12 @@ impl MmOrchestrator {
     /// sessions releases them locally, whatever the message was and protected or
     /// not (TS 24.501 §5.1.3.2.1.2.2: no 5GMM context, so no sessions). First of
     /// all outputs: a PLMN selection among them may register the UE again.
+    /// A UE that updates its registration still has it: a challenge in between
+    /// leaves the sessions as they are.
     pub fn handle_downlink(&mut self, raw: &[u8]) -> Vec<MmOutput> {
         let mut outs = self.process_downlink(raw);
         if self.active_pdu_sessions != 0
-            && self.state.is_deregistered()
+            && !self.has_registration()
             && !outs.contains(&MmOutput::ReleasePduSessionsLocally)
         {
             outs.insert(0, MmOutput::ReleasePduSessionsLocally);
@@ -13978,6 +13980,32 @@ mod tests {
         let outs = orch.handle_downlink(&integrity_protected_662(&orch, &congestion, 40));
         assert!(orch.state().is_registered());
         assert!(!outs.contains(&MmOutput::ReleasePduSessionsLocally));
+    }
+
+    /// The network may authenticate a UE that updates its registration: the sessions stay. In
+    /// an initial registration they go (#1116).
+    #[test]
+    fn a_challenge_during_a_registration_update_keeps_the_pdu_sessions() {
+        for (reg_type, keeps) in [
+            (RegistrationType::MobilityRegistrationUpdating, true),
+            (RegistrationType::PeriodicRegistrationUpdating, true),
+            (RegistrationType::InitialRegistration, false),
+        ] {
+            let mut orch = registered_idle_updated();
+            orch.on_pdu_session_established(1);
+            orch.start_registration(reg_type);
+            orch.on_rrc_connection_setup();
+            let outs = orch.handle_downlink(&build_auth_request_pdu([0, 0, 0, 0, 1, 0], [0x80, 0]));
+            assert!(
+                outs.iter().any(|o| matches!(o, MmOutput::SendNasPdu(_))),
+                "{reg_type:?}: {outs:?}"
+            );
+            assert_eq!(
+                !outs.contains(&MmOutput::ReleasePduSessionsLocally),
+                keeps,
+                "{reg_type:?}: {outs:?}"
+            );
+        }
     }
 
     #[test]
