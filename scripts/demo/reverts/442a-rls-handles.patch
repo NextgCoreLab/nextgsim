@@ -19,7 +19,7 @@ index 6122db1..7e3e659 100644
 +        let mut rls_base = task_base.clone();
 +        rls_base.sixg = None;
          spawn_core_task(
-             &task_manager,
+             &mut task_manager,
              TaskId::Rls,
 -            RlsTask::new(task_base.clone()),
 +            RlsTask::new(rls_base),
