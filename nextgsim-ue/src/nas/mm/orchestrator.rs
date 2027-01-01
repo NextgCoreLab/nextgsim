@@ -3197,9 +3197,14 @@ impl MmOrchestrator {
     /// Whether the UE has a registration: 5GMM-REGISTERED, or an update of one that is
     /// under way, for which the state machine says RM-DEREGISTERED.
     fn has_registration(&self) -> bool {
-        self.state.is_registered()
-            || (self.state.mm_substate() == MmSubState::RegisteredInitiated
-                && self.pending_is_registration_update())
+        self.state.is_registered() || self.update_in_progress()
+    }
+
+    /// Whether a registration procedure for mobility and periodic registration update
+    /// (TS 24.501 §5.5.1.3) waits for its answer.
+    fn update_in_progress(&self) -> bool {
+        self.state.mm_substate() == MmSubState::RegisteredInitiated
+            && self.pending_is_registration_update()
     }
 
     /// Enter 5GMM-IDLE or 5GMM-CONNECTED mode, with what that does to T3512 (TS 24.501
@@ -3307,18 +3312,6 @@ impl MmOrchestrator {
             RegistrationType::MobilityRegistrationUpdating
                 | RegistrationType::PeriodicRegistrationUpdating
         )
-    }
-
-    /// Whether a registration procedure for mobility and periodic registration update
-    /// (TS 24.501 §5.5.1.3) waits for its answer.
-    fn update_in_progress(&self) -> bool {
-        self.state.mm_substate() == MmSubState::RegisteredInitiated
-            && matches!(
-                self.pending_reg_type,
-                RegistrationType::MobilityRegistrationUpdating
-                    | RegistrationType::PeriodicRegistrationUpdating
-                    | RegistrationType::DisasterRoamingMobilityRegistrationUpdating
-            )
     }
 
     // ========================================================================
@@ -6883,8 +6876,8 @@ impl MmOrchestrator {
                 return self.send_invalid_mandatory_information_status();
             }
         };
-        // The cause octet as sent: #78 has no MmCause variant, so the decoded
-        // value cannot tell it apart from any other unknown cause.
+        // The cause octet as sent: a value that MmCause does not know is
+        // decoded as another one.
         let raw_cause = plain.get(3).copied().unwrap_or(0);
         // TS 24.501 §5.6.1.5: a SERVICE REJECT with #76 or #78 that is not
         // integrity protected is discarded, before anything else acts on it.
@@ -9516,8 +9509,7 @@ fn access_category_of_service(service_type: ServiceType) -> AccessCategory {
 }
 
 /// The 5GMM causes with which a DEREGISTRATION REQUEST of the network does not end a
-/// registration update in progress (TS 24.501 §5.5.1.3.7 g)). The list has #36 and #78
-/// too, which [`MmCause`] does not know.
+/// registration update in progress (TS 24.501 §5.5.1.3.7 g)).
 fn leaves_an_update_running(cause: MmCause) -> bool {
     matches!(
         cause,
@@ -9525,9 +9517,11 @@ fn leaves_an_update_running(cause: MmCause) -> bool {
             | MmCause::TrackingAreaNotAllowed
             | MmCause::RoamingNotAllowedInTa
             | MmCause::NoSuitableCellsInTa
+            | MmCause::IabNodeOperationNotAuthorized
             | MmCause::NoNetworkSlicesAvailable
             | MmCause::TemporarilyNotAuthorizedForSnpn
             | MmCause::PermanentlyNotAuthorizedForSnpn
+            | MmCause::PlmnNotAllowedAtUeLocation
     )
 }
 
@@ -23020,6 +23014,10 @@ mod tests {
         const PERIODIC: RegistrationType = RegistrationType::PeriodicRegistrationUpdating;
         let met_by = |reg_type, access, cause: Option<u8>, own| {
             let mut orch = registered_with_update_in_flight(reg_type, TAI_NOT_IN_LIST);
+            // The sessions of a UE that registers anew are gone already.
+            if reg_type != RegistrationType::InitialRegistration {
+                orch.active_pdu_sessions = 1 << 1;
+            }
             if let Some(own) = own {
                 assert!(orch.start_deregistration_for(own).is_empty(), "deferred");
             }
@@ -23059,6 +23057,8 @@ mod tests {
             (PERIODIC, Access::ThreeGppAccess, Some(62)),
             (MOBILITY, Access::ThreeGppAccess, Some(74)),
             (MOBILITY, Access::ThreeGppAccess, Some(75)),
+            (MOBILITY, Access::ThreeGppAccess, Some(36)),
+            (MOBILITY, Access::ThreeGppAccess, Some(78)),
             (MOBILITY, Access::NonThreeGppAccess, None),
             (
                 RegistrationType::InitialRegistration,
