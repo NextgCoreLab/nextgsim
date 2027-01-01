@@ -67,7 +67,7 @@ That table is generator ground truth, not a result about semantic communication.
 | pcfd | nextgcore `nextgcore-pcfd` | Reads the subscriber's Session-AMBR from its store (nextgcore#1461), keeps its UDR policy-data subscription alive (nextgcore#1467), and on the UDR's notification re-authorises the live session with Npcf_SMPolicyControl_UpdateNotify | base |
 | udrd | nextgcore `nextgcore-udrd` | Holds the UE's `policy-data/ues/<ueId>/sm-data`, which the scenario PUTs (throttle and restore; PUT on this resource is a udrd extension), and notifies pcfd of the change | base |
 | smfd | nextgcore `nextgcore-smfd` | Updates the QER over N4, then sends the N1N2MessageTransfer with the N2 Modify Request Transfer and the N1 PDU SESSION MODIFICATION COMMAND (step 3b, nextgcore#1385) | base |
-| upfd | nextgcore `nextgcore-upfd` | Installs the new QER and polices the UL Session-AMBR, in kbit/s since nextgcore#1476 (`qer_gate` drops) | base |
+| upfd | nextgcore `nextgcore-upfd` | Installs the new QER and polices the UL Session-AMBR, in kbit/s since nextgcore#1476 (`qer_gate` drops). With two seconds of the rate as its bucket it drops from about 2 s to 9 s after the throttle of the raw arm; after that the gNB, which polices the same rate, drops first | base |
 | amfd | nextgcore `nextgcore-amfd` | Relays the N1N2 message to the gNB, and the PDU SESSION MODIFICATION COMPLETE back to smfd (nextgcore#1470) | base |
 | gNB | nextgsim `nextgsim-gnb` | PDU SESSION RESOURCE MODIFY REQUEST and RESPONSE, and the NAS relay to the UE | base |
 | UE NAS | nextgsim `nextgsim-ue` | Applies the PTI-0 modification, sends the COMPLETE, and reports `SessionParametersChanged` above NAS (#454) | base |
