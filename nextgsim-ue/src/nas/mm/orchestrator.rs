@@ -8412,10 +8412,12 @@ impl MmOrchestrator {
     /// sessions releases them locally, whatever the message was and protected or
     /// not (TS 24.501 §5.1.3.2.1.2.2: no 5GMM context, so no sessions). First of
     /// all outputs: a PLMN selection among them may register the UE again.
+    /// A registration for a mobility or periodic update that is under way keeps them
+    /// (§5.5.1.3), also when the network authenticates the UE in it.
     pub fn handle_downlink(&mut self, raw: &[u8]) -> Vec<MmOutput> {
         let mut outs = self.process_downlink(raw);
         if self.active_pdu_sessions != 0
-            && self.state.is_deregistered()
+            && !self.has_registration()
             && !outs.contains(&MmOutput::ReleasePduSessionsLocally)
         {
             outs.insert(0, MmOutput::ReleasePduSessionsLocally);
@@ -13978,6 +13980,35 @@ mod tests {
         let outs = orch.handle_downlink(&integrity_protected_662(&orch, &congestion, 40));
         assert!(orch.state().is_registered());
         assert!(!outs.contains(&MmOutput::ReleasePduSessionsLocally));
+    }
+
+    /// The PDU sessions stay while the network authenticates the UE in a registration for a
+    /// mobility or periodic update (TS 24.501 §5.5.1.3). An initial registration ends them.
+    #[test]
+    fn an_authentication_in_a_registration_update_keeps_the_pdu_sessions() {
+        for (kind, kept) in [
+            (RegistrationType::MobilityRegistrationUpdating, true),
+            (RegistrationType::PeriodicRegistrationUpdating, true),
+            (RegistrationType::InitialRegistration, false),
+        ] {
+            let mut orch = registered_idle_updated();
+            orch.on_pdu_session_established(1);
+            orch.start_registration(kind);
+            orch.on_rrc_connection_setup();
+
+            let request =
+                auth_request_637(1, &REAUTH_ABBA_637, REAUTH_SQN_637, [0x80, 0x00], false);
+            let outs = orch.handle_downlink(&request);
+            assert!(orch.partial_native.is_some(), "{kind:?}: {outs:?}");
+            let released = |outs: &[MmOutput]| outs.contains(&MmOutput::ReleasePduSessionsLocally);
+            assert_eq!(released(&outs), !kept, "{kind:?}: {outs:?}");
+            if kept {
+                let accept = build_registration_accept_pdu(true);
+                let outs = orch.handle_downlink(&protect_downlink(&orch, &accept, 2));
+                assert!(orch.state().is_registered(), "{kind:?}: {outs:?}");
+                assert!(!released(&outs), "{kind:?}: {outs:?}");
+            }
+        }
     }
 
     #[test]
