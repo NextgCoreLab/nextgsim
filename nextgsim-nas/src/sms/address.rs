@@ -1,7 +1,7 @@
 //! The addresses of the service centre and of the other user (TS 24.011 §8.2.5, TS 23.040
 //! §9.1.2.5).
 
-use super::{Reader, SmsError};
+use super::{alphabet, Reader, SmsError};
 use std::fmt;
 use std::str::FromStr;
 
@@ -19,7 +19,7 @@ const SIGNS: &[u8; 15] = b"0123456789*#abc";
 
 /// An address: a number, or a name in place of it.
 ///
-/// `Display` gives the number, `Debug` does not.
+/// `Display` gives the number or the name, `Debug` does not.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Address {
     /// The type octet as it was received: type of number and numbering plan
@@ -54,7 +54,13 @@ impl fmt::Display for Address {
                 let international = self.kind & 0x70 == INTERNATIONAL & 0x70;
                 write!(f, "{}{digits}", if international { "+" } else { "" })
             }
-            Value::Name { .. } => f.write_str("(a name)"),
+            Value::Name {
+                semi_octets,
+                octets,
+            } => {
+                let count = usize::from(*semi_octets) * 4 / 7;
+                f.write_str(&alphabet::text(&alphabet::unpack(octets, 0, count)))
+            }
         }
     }
 }

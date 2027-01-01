@@ -5,14 +5,17 @@
 //!
 //! - [`cp`]: CP-DATA, CP-ACK and CP-ERROR (TS 24.011 §7.2 and §8.1),
 //! - [`rp`]: RP-DATA, RP-SMMA, RP-ACK and RP-ERROR (TS 24.011 §7.3 and §8.2),
-//! - [`tpdu`]: SMS-SUBMIT, SMS-DELIVER and their reports (TS 23.040 §9.2).
+//! - [`tpdu`]: SMS-SUBMIT, SMS-DELIVER and their reports (TS 23.040 §9.2), with the [`text`] in
+//!   the alphabets of TS 23.038.
 //!
 //! The text of a message and the numbers are personal data. No error of this module holds a part
 //! of them, and the `Debug` of a type that has them shows only lengths.
 
 pub mod address;
+pub mod alphabet;
 pub mod cp;
 pub mod rp;
+pub mod text;
 pub mod tpdu;
 
 #[cfg(test)]
@@ -21,8 +24,10 @@ mod tests;
 use thiserror::Error;
 
 pub use address::Address;
+pub use alphabet::Coding;
 pub use cp::{CpBody, CpCause, CpDecodeError, CpMessage, TransactionId};
 pub use rp::{RpBody, RpCause, RpDecodeError, RpMessage};
+pub use text::{Part, PartReference};
 pub use tpdu::{
     DeliverReport, Parameters, SmsDeliver, SmsSubmit, StatusReport, SubmitReport, Timestamp,
     TpduFromUe, TpduToUe, UserData, ValidityPeriod,
@@ -75,11 +80,6 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn octet(&mut self, field: &'static str) -> Result<u8, SmsError> {
         Ok(self.take(1, field)?[0])
-    }
-
-    /// How many octets are left.
-    pub(crate) fn remaining(&self) -> usize {
-        self.0.len()
     }
 
     /// A field with an octet for its length before it.
