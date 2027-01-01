@@ -324,6 +324,10 @@ pub struct RrcTask {
     /// [`REESTABLISHMENT_BIND_TIMEOUT`], on another request for the context,
     /// and with the context.
     pending_reestablishment_binds: std::collections::HashMap<i32, (i32, std::time::Instant)>,
+    /// The UEs that RLS was asked to report under another id, by the id before, until it says
+    /// that it does (`RrcMessage::UeRebound`). What it had handed over by then has the id before
+    /// (#1121).
+    rebinding: std::collections::HashMap<i32, i32>,
     /// The local Remote UE IDs assigned per relay UE, for L2 UE-to-Network relay
     /// (TS 38.300 §16.12.2.1; issue #190).
     ///
@@ -424,6 +428,7 @@ impl RrcTask {
             pending_handover_security: std::collections::HashMap::new(),
             pending_handover_drbs: std::collections::HashMap::new(),
             pending_reestablishment_binds: std::collections::HashMap::new(),
+            rebinding: std::collections::HashMap::new(),
             relay_local_ue_ids: std::collections::HashMap::new(),
             ran_paging: super::ran_paging::RanPaging::default(),
             handover_manager: {
@@ -973,6 +978,20 @@ impl RrcTask {
         }
     }
 
+    /// Have RLS report and address the UE that it knows as `from` as `to`. Until it does, an
+    /// uplink message with `from` is one of `to` ([`Self::rebinding`]).
+    async fn rebind_ue(&mut self, from: i32, to: i32) -> bool {
+        let message = RlsMessage::RebindUe { from, to };
+        if let Err(e) = self.task_base.rls_tx.send(message).await {
+            error!("Failed to rebind UE[{from}] as UE[{to}]: {e}");
+            return false;
+        }
+        if from != to {
+            self.rebinding.insert(from, to);
+        }
+        true
+    }
+
     /// Handles `RrcMessage::UplinkRrc`: dispatches an uplink RRC PDU by
     /// logical channel (UL-CCCH / UL-DCCH).
     ///
@@ -994,6 +1013,7 @@ impl RrcTask {
         data: OctetString,
         c_rnti: Option<u16>,
     ) {
+        let ue_id = self.rebinding.get(&ue_id).copied().unwrap_or(ue_id);
         debug!(
             "Uplink RRC: ue_id={}, channel={:?}, len={}",
             ue_id,
@@ -2105,17 +2125,7 @@ impl RrcTask {
         self.pending_reestablishment_binds
             .retain(|_, (c, _)| *c != context);
         info!("UE[{rls_id}]: RRCReestablishmentComplete verified; rebinding to UE[{context}]");
-        if let Err(e) = self
-            .task_base
-            .rls_tx
-            .send(RlsMessage::RebindUe {
-                from: rls_id,
-                to: context,
-            })
-            .await
-        {
-            error!("Failed to rebind UE[{rls_id}] as UE[{context}]: {e}");
-        }
+        self.rebind_ue(rls_id, context).await;
         // After the rebind, so they reach the UE where it is now
         self.resume_radio_bearers(context).await;
         self.release_held_downlink(context).await;
@@ -2396,16 +2406,7 @@ impl RrcTask {
         info!(
             "UE[{ue_id}] arrives with C-RNTI {c_rnti:#06x}: the handover admission UE[{admitted}]"
         );
-        if let Err(e) = self
-            .task_base
-            .rls_tx
-            .send(RlsMessage::RebindUe {
-                from: ue_id,
-                to: admitted,
-            })
-            .await
-        {
-            error!("Failed to rebind UE[{ue_id}] as UE[{admitted}]: {e}");
+        if !self.rebind_ue(ue_id, admitted).await {
             return (ue_id, None);
         }
         let ctx = self.ue_manager.find_or_create_ue(admitted);
@@ -3531,13 +3532,7 @@ impl RrcTask {
                 // Before the RRCResume, so that it reaches the UE where it is now (#928)
                 if result.ue_id != ue_id {
                     info!("UE[{ue_id}] resumes the connection of UE[{}]", result.ue_id);
-                    let msg = RlsMessage::RebindUe {
-                        from: ue_id,
-                        to: result.ue_id,
-                    };
-                    if let Err(e) = self.task_base.rls_tx.send(msg).await {
-                        error!("Failed to rebind UE[{ue_id}]: {e}");
-                    }
+                    self.rebind_ue(ue_id, result.ue_id).await;
                 }
                 self.ran_paging.answered(result.ue_id);
                 if let Some(ctx) = self.ue_manager.try_find_ue_mut(result.ue_id) {
@@ -5410,6 +5405,9 @@ impl Task for RrcTask {
                             RrcMessage::UplinkRrc { ue_id, rrc_channel, data, c_rnti } => {
                                 self.handle_uplink_rrc_with_c_rnti(ue_id, rrc_channel, data, c_rnti)
                                     .await;
+                            }
+                            RrcMessage::UeRebound { from } => {
+                                self.rebinding.remove(&from);
                             }
                             msg @ (RrcMessage::NasDelivery { .. }
                             | RrcMessage::RrcReconfiguration { .. }
@@ -11759,6 +11757,151 @@ mod tests {
         assert!(task.expects_handover_arrival(1000));
     }
 
+    fn uplink_nas(ue_id: i32, nas: u8) -> RrcMessage {
+        let transfer = encode_ul_information_transfer(&UlInformationTransferParams {
+            dedicated_nas_message: Some(vec![nas]),
+        });
+        RrcMessage::UplinkRrc {
+            ue_id,
+            rrc_channel: RrcChannel::UlDcchSrb2,
+            data: OctetString::from_slice(&transfer.expect("encode")),
+            c_rnti: None,
+        }
+    }
+
+    /// The RRCReconfigurationComplete of an arrival that RLS hears as `heard_as`, admitted as
+    /// `ue_id` with a PDU session: what NGAP and RLS say about it.
+    fn arrival_with_a_session(heard_as: i32, ue_id: i32, c_rnti: u16) -> [RrcMessage; 2] {
+        use nextgsim_rrc::procedures::drb_l2_config::DrbRlcMode;
+        use nextgsim_rrc::procedures::rrc_reconfiguration::{
+            DrbIntegrityProtection, DrbSpec, HandoverBearerSession,
+        };
+        let session = HandoverBearerSession {
+            pdu_session_id: 1,
+            specs: vec![DrbSpec {
+                drb_id: 1,
+                lcid: 4,
+                qfis: vec![1],
+                default_drb: true,
+                sdap_header: true,
+                integrity_protection: DrbIntegrityProtection::Disabled,
+            }],
+            rlc_mode: DrbRlcMode::Acknowledged,
+        };
+        let admission = RrcMessage::ExpectHandoverArrival {
+            ue_id,
+            c_rnti,
+            security: None,
+            drbs: vec![session],
+        };
+        let complete = RrcMessage::UplinkRrc {
+            ue_id: heard_as,
+            rrc_channel: RrcChannel::UlDcch,
+            data: reconfiguration_complete(),
+            c_rnti: Some(c_rnti),
+        };
+        [admission, complete]
+    }
+
+    /// Runs the task with `messages`: the NAS messages for NGAP, and what goes to RLS.
+    fn after_1121(messages: Vec<RrcMessage>) -> (Vec<(i32, u8)>, Vec<String>) {
+        let (task_base, _app_rx, mut ngap_rx, _rrc_rx, _gtp_rx, mut rls_rx, _sctp_rx) =
+            GnbTaskBase::new(test_config(), 64);
+        let mut task = RrcTask::new(task_base);
+        task.handle_radio_power_on();
+        run_async(async {
+            let (tx, rx) = mpsc::channel(64);
+            for message in messages {
+                tx.send(TaskMessage::Message(message))
+                    .await
+                    .expect("queued");
+            }
+            tx.send(TaskMessage::Shutdown).await.expect("queued");
+            task.run(rx).await;
+        });
+        let nas = std::iter::from_fn(|| ngap_rx.try_recv().ok())
+            .filter_map(|message| match message {
+                TaskMessage::Message(NgapMessage::UplinkNasDelivery { ue_id, pdu }) => {
+                    Some((ue_id, pdu.data()[0]))
+                }
+                _ => None,
+            })
+            .collect();
+        (nas, rls_trace(&mut rls_rx))
+    }
+
+    /// #1121: what RLS handed over before it knew the UE under its admitted id is a message of
+    /// that UE. Afterwards the id before names nobody. Two UEs that arrive at the same time
+    /// keep apart, and so does one that has not arrived.
+    #[test]
+    fn an_uplink_message_right_after_an_arrival_is_handled_1121() {
+        let mut messages = Vec::new();
+        messages.extend(arrival_with_a_session(0, 1000, 0x03E8));
+        messages.push(uplink_nas(0, 1));
+        messages.extend(arrival_with_a_session(4, 1001, 0x03E9));
+        messages.extend([
+            uplink_nas(4, 2),
+            uplink_nas(0, 3),
+            uplink_nas(5, 4),
+            RrcMessage::UeRebound { from: 0 },
+            uplink_nas(0, 5),
+            uplink_nas(4, 6),
+            uplink_nas(1000, 7),
+            RrcMessage::UeRebound { from: 4 },
+            uplink_nas(4, 8),
+            uplink_nas(1001, 9),
+        ]);
+        let (nas, to_rls) = after_1121(messages);
+        assert_eq!(
+            nas,
+            [
+                (1000, 1),
+                (1001, 2),
+                (1000, 3),
+                (1001, 6),
+                (1000, 7),
+                (1001, 9)
+            ]
+        );
+        assert_eq!(to_rls, ["rebind 0->1000", "rebind 4->1001"]);
+    }
+
+    /// #1121: the UE is released before RLS has changed its id. Its late messages reach nobody.
+    /// When it connects again, it is answered under the id that RLS has for it by then.
+    #[test]
+    fn a_release_before_rls_has_changed_the_id_1121() {
+        use nextgsim_rrc::procedures::rrc_setup::{
+            encode_rrc_setup_request, RrcSetupRequestParams,
+        };
+        let request = encode_rrc_setup_request(&RrcSetupRequestParams {
+            ue_identity: UeIdentity::RandomValue(0x1234567890),
+            establishment_cause: AsnEstablishmentCause::MoSignalling,
+        })
+        .expect("encode RRCSetupRequest");
+        let mut messages = Vec::from(arrival_with_a_session(0, 1000, 0x03E8));
+        messages.extend([
+            RrcMessage::AnRelease {
+                ue_id: 1000,
+                wait_time: None,
+            },
+            uplink_nas(0, 1),
+            RrcMessage::UplinkRrc {
+                ue_id: 0,
+                rrc_channel: RrcChannel::UlCcch,
+                data: OctetString::from_slice(&request),
+                c_rnti: None,
+            },
+            RrcMessage::UeRebound { from: 0 },
+            uplink_nas(0, 2),
+        ]);
+        let (nas, to_rls) = after_1121(messages);
+        assert_eq!(nas, []);
+        assert_eq!(
+            to_rls,
+            ["rebind 0->1000", "DlDcch to 1000", "DlCcch to 1000"]
+        );
+    }
+
     /// #324, #355 review: two concurrent handovers into one target. Each arriving
     /// UE speaks first under an RLS id of its own, and is bound to the admission
     /// whose C-RNTI it presents, whatever the order of arrival. The binding used to
@@ -12724,7 +12867,8 @@ mod tests {
         } else {
             complete
         };
-        task.handle_uplink_rrc(1, RrcChannel::UlDcch, OctetString::from_slice(&complete))
+        // RLS still has the id before for it (#1121).
+        task.handle_uplink_rrc(5, RrcChannel::UlDcch, OctetString::from_slice(&complete))
             .await;
         let mut told = Vec::new();
         while let Ok(TaskMessage::Message(msg)) = ngap_rx.try_recv() {

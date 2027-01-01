@@ -927,6 +927,12 @@ pub enum RrcMessage {
         /// arrives: the RRC context's DRB mirror starts from them (#671).
         drbs: Vec<nextgsim_rrc::procedures::rrc_reconfiguration::HandoverBearerSession>,
     },
+    /// RLS reports the UE that it heard as `from` under its other id from now on
+    /// (`RlsMessage::RebindUe`): no message with `from` comes after this one (#1121).
+    UeRebound {
+        /// The id before.
+        from: i32,
+    },
     /// AN release request (from NGAP)
     AnRelease {
         /// UE ID
