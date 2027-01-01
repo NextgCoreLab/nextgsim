@@ -2074,6 +2074,7 @@ impl RlsTask {
         self.released_drbs.retain(|(u, _)| *u != from);
         self.frozen_drbs.retain(|(u, _)| *u != from);
         self.forget_in_nwdaf(from);
+        self.to_rrc.send(RrcMessage::UeRebound { from });
         info!("UE[{from}] is the handover arrival UE[{to}]: rebound");
     }
 
@@ -2718,7 +2719,7 @@ mod tests {
     /// the id every upper task holds its contexts under.
     #[test]
     fn a_rebound_ue_is_known_by_its_admitted_id() {
-        let (task_base, _app_rx, _ngap_rx, _rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
+        let (task_base, _app_rx, _ngap_rx, mut rrc_rx, _gtp_rx, _rls_rx, _sctp_rx) =
             GnbTaskBase::new(test_config(), 16);
         let mut task = RlsTask::new(task_base);
         let addr: SocketAddr = "127.0.0.1:4997".parse().unwrap();
@@ -2740,6 +2741,11 @@ mod tests {
             "a loss of tracker UE 9 is UE 1000's"
         );
         assert_eq!(task.external_ue_id(8), 8, "other UEs keep their ids");
+        // #1121: RRC hears that no message with the old id comes any more.
+        assert!(matches!(
+            rrc_rx.try_recv(),
+            Ok(TaskMessage::Message(RrcMessage::UeRebound { from: 9 }))
+        ));
     }
 
     /// A rebind onto an id whose old incarnation is still tracked (a
@@ -5406,8 +5412,10 @@ mod tests {
         task.handle_pdu_transmission(STI, ue_addr(), &pdu).await;
     }
 
+    /// What RRC hears, without the answers to `RebindUe`.
     fn to_rrc(rrc_rx: &mut mpsc::Receiver<TaskMessage<RrcMessage>>) -> Vec<String> {
         std::iter::from_fn(|| rrc_rx.try_recv().ok())
+            .filter(|msg| !matches!(msg, TaskMessage::Message(RrcMessage::UeRebound { .. })))
             .map(|msg| match msg {
                 TaskMessage::Message(RrcMessage::SignalDetected { ue_id }) => {
                     format!("detected {ue_id}")
