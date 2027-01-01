@@ -112,7 +112,7 @@ impl GnbWiring {
     /// from inside a Tokio runtime.
     pub fn spawn(self, disable_cmd: bool) -> TaskManager {
         let Self {
-            task_manager,
+            mut task_manager,
             core,
             sixg,
         } = self;
@@ -143,35 +143,35 @@ impl GnbWiring {
         info!("App task spawned");
 
         spawn_core_task(
-            &task_manager,
+            &mut task_manager,
             TaskId::Ngap,
             NgapTask::new(task_base.clone()),
             core.ngap_rx,
         );
         info!("NGAP task spawned");
         spawn_core_task(
-            &task_manager,
+            &mut task_manager,
             TaskId::Rrc,
             RrcTask::new(task_base.clone()),
             core.rrc_rx,
         );
         info!("RRC task spawned");
         spawn_core_task(
-            &task_manager,
+            &mut task_manager,
             TaskId::Gtp,
             GtpTask::new(task_base.clone()),
             core.gtp_rx,
         );
         info!("GTP task spawned");
         spawn_core_task(
-            &task_manager,
+            &mut task_manager,
             TaskId::Rls,
             RlsTask::new(task_base.clone()),
             core.rls_rx,
         );
         info!("RLS task spawned");
         spawn_core_task(
-            &task_manager,
+            &mut task_manager,
             TaskId::Sctp,
             SctpTask::new(task_base.clone()),
             core.sctp_rx,
@@ -191,7 +191,7 @@ impl GnbWiring {
 
 /// Spawns the core task `task_id` on its receiver, supervised by `manager`.
 fn spawn_core_task<T>(
-    manager: &TaskManager,
+    manager: &mut TaskManager,
     task_id: TaskId,
     mut task: T,
     rx: mpsc::Receiver<TaskMessage<T::Message>>,

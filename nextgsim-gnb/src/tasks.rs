@@ -2503,17 +2503,24 @@ impl TaskManager {
     /// panic inside the task it happened in, so nothing else would notice. A
     /// task that returns is not reported here: it says itself, through
     /// [`GnbTaskBase::task_failures`], when it could not start.
-    pub fn spawn_supervised<F>(&self, task_id: TaskId, task: F)
+    ///
+    /// [`TaskManager::shutdown`] waits for the end of `task`.
+    pub fn spawn_supervised<F>(&mut self, task_id: TaskId, task: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let running = tokio::spawn(task);
         let failures = self.task_base.task_failures.clone();
-        tokio::spawn(async move {
+        let supervisor = tokio::spawn(async move {
             if running.await.is_err_and(|e| e.is_panic()) {
-                failures.report(TaskFailure::Panicked(task_id));
+                let failure = TaskFailure::Panicked(task_id);
+                let message = failure.to_string();
+                failures.report(failure);
+                return Err(TaskError { task_id, message });
             }
+            Ok(())
         });
+        self.register_task_handle(task_id, supervisor);
     }
 
     /// Returns a receiver for the first core task that panicked or could not start.
@@ -2745,11 +2752,30 @@ mod tests {
         }
     }
 
+    /// The shutdown waits for what a supervised task still does after its signal (#1126).
+    #[tokio::test]
+    async fn the_shutdown_waits_for_a_supervised_task_1126() {
+        let (mut manager, _app, _ngap, _rrc, _gtp, _rls, mut sctp_rx) =
+            TaskManager::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let (done, mut is_done) = tokio::sync::oneshot::channel();
+        manager.spawn_supervised(TaskId::Sctp, async move {
+            while !matches!(sctp_rx.recv().await, Some(TaskMessage::Shutdown)) {}
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = done.send(());
+        });
+        manager.shutdown().await.expect("the task ends");
+        assert!(is_done.try_recv().is_ok(), "the task has ended before");
+        assert_eq!(
+            manager.get_task_state(TaskId::Sctp),
+            Some(TaskState::Stopped)
+        );
+    }
+
     /// A panic in a supervised task is reported with the task's name; a task
     /// that returns is not, and a later panic does not replace the first.
     #[tokio::test]
     async fn a_panic_in_a_supervised_task_is_reported() {
-        let (manager, ..) = TaskManager::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
+        let (mut manager, ..) = TaskManager::new(test_config(), DEFAULT_CHANNEL_CAPACITY);
         let mut failed = manager.task_failure_receiver();
         manager.spawn_supervised(TaskId::Rls, async {});
         let quiet = tokio::time::timeout(
