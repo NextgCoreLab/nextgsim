@@ -626,10 +626,16 @@ pub struct RegistrationRequest {
     /// The value octet of the 5GS update type (optional, Type 4 TLV, IEI 0x53, §9.11.3.9A). A
     /// non-cleartext IE (§4.4.6).
     pub update_type: Option<u8>,
+    /// The value octet of the UE's usage setting (optional, Type 4 TLV, IEI 0x18, §9.11.3.55). A
+    /// non-cleartext IE (§4.4.6).
+    pub usage_setting: Option<u8>,
 }
 
 /// 5GS update type, bit 1: "SMS over NAS supported", the UE asks for it (TS 24.501 §9.11.3.9A).
 pub const UPDATE_TYPE_SMS_REQUESTED: u8 = 0x01;
+
+/// UE's usage setting, bit 1: "data centric" (TS 24.501 §9.11.3.55).
+pub const USAGE_SETTING_DATA_CENTRIC: u8 = 0x01;
 
 /// 5GMM capability octet 3, bit 3: "LPP in N1 mode supported" (TS 24.501 §9.11.3.1).
 pub const FIVE_GMM_CAPABILITY_OCTET3_LPP: u8 = 0x04;
@@ -848,6 +854,7 @@ impl Default for RegistrationRequest {
             t3324_value: None,
             requested_t3512: None,
             update_type: None,
+            usage_setting: None,
         }
     }
 }
@@ -1104,6 +1111,10 @@ impl RegistrationRequest {
                     let Some(value) = take_tlv(buf) else { break };
                     msg.update_type = value.first().copied();
                 }
+                registration_request_iei::UES_USAGE_SETTING => {
+                    let Some(value) = take_tlv(buf) else { break };
+                    msg.usage_setting = value.first().copied();
+                }
                 registration_request_iei::DISASTER_PLMN => {
                     let Some(value) = take_tlv(buf) else { break };
                     msg.disaster_plmn = value.try_into().ok();
@@ -1206,6 +1217,10 @@ impl RegistrationRequest {
 
         if let Some(ref mico) = self.mico_indication {
             buf.put_u8((registration_request_iei::MICO_INDICATION << 4) | (mico.encode() & 0x0F));
+        }
+
+        if let Some(value) = self.usage_setting {
+            buf.put_slice(&[registration_request_iei::UES_USAGE_SETTING, 1, value]);
         }
 
         if let Some(ref ladn) = self.ladn_indication {
@@ -2711,6 +2726,22 @@ mod tests {
         assert_eq!(RegistrationRequest::decode(&mut &wire[3..]), Ok(request));
 
         let empty = [&REQUEST_860[..], &[0x53, 0]].concat();
+        let decoded = RegistrationRequest::decode(&mut &empty[3..]);
+        assert_eq!(decoded, Ok(request_860()));
+    }
+
+    /// The UE's usage setting (Table 8.2.6.1.1), and one without a value.
+    #[test]
+    fn usage_setting_3866() {
+        let mut request = request_860();
+        request.usage_setting = Some(USAGE_SETTING_DATA_CENTRIC);
+        request.update_type = Some(0);
+        let mut wire = Vec::new();
+        request.encode(&mut wire);
+        assert!(wire.ends_with(&[0x18, 1, 1, 0x53, 1, 0]), "{wire:02X?}");
+        assert_eq!(RegistrationRequest::decode(&mut &wire[3..]), Ok(request));
+
+        let empty = [&REQUEST_860[..], &[0x18, 0]].concat();
         let decoded = RegistrationRequest::decode(&mut &empty[3..]);
         assert_eq!(decoded, Ok(request_860()));
     }

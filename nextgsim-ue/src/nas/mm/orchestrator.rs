@@ -1035,6 +1035,7 @@ pub struct MmOrchestrator {
     /// MICO mode and extended DRX (nextgcore #3632)
     power_saving: power_saving::PowerSaving,
     sms: sms::Sms,
+    ims: ims::Ims,
     /// What the home network sent through the AMF (#867)
     home_network: HomeNetwork,
     tai_list: Option<Vec<u8>>,
@@ -1292,6 +1293,7 @@ impl MmOrchestrator {
             inclusion: nssai_inclusion::InclusionModes::default(),
             power_saving: power_saving::PowerSaving::default(),
             sms: sms::Sms::default(),
+            ims: ims::Ims::default(),
             home_network: HomeNetwork::default(),
             tai_list: None,
             allowed_nssai: None,
@@ -1365,6 +1367,7 @@ impl MmOrchestrator {
         orch.inclusion.home_default_is_c = config.default_nssai_inclusion_mode_c;
         orch.power_saving.asks = config.power_saving.clone();
         orch.sms = sms::Sms::new(config);
+        orch.ims = ims::Ims::new(config);
         orch.configure_uav(config);
         let Some(ref path) = config.state_file else {
             return orch;
@@ -3611,6 +3614,7 @@ impl MmOrchestrator {
         req.five_gmm_capability = Some(self.five_gmm_capability());
         self.power_saving.ask(&mut req);
         self.sms.ask(&mut req);
+        self.ims.ask(&mut req);
 
         let mut plain = Vec::new();
         req.encode(&mut plain);
@@ -3932,6 +3936,7 @@ impl MmOrchestrator {
         self.apply_t3512();
         self.power_saving.take_over(&acc);
         self.sms.take_over(&acc);
+        self.ims.take_over(&acc);
         self.apply_t3324();
         // T3502 value for attempt-counter exhaustion handling
         // (§5.3.8). Without the IE the default is back, except after a periodic
@@ -9568,6 +9573,7 @@ fn access_category_of_registration(reg_type: RegistrationType) -> AccessCategory
 
 mod handover;
 mod home_network;
+mod ims;
 mod nssai_inclusion;
 mod power_saving;
 mod slice_groups;

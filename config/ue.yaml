@@ -204,6 +204,10 @@ racs_store_assigned_id: true
 #   enabled: true
 #   service_centre: "+15550100000"
 
+# Voice over IMS: ask for the address of the P-CSCF with each IP session
+# ims:
+#   enabled: true
+
 # Require a decoded broadcast SIB1 before a cell is selectable. With
 # as_security_enabled: true the UE always does, because its keys and MACs are
 # computed over the cell identity in SIB1.

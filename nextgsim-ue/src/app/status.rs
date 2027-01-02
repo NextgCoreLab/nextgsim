@@ -40,12 +40,27 @@ pub struct UeStatusInfo {
     /// Whether the network allows SMS over NAS; nothing with SMS off
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sms: Option<String>,
+    /// Whether the network supports voice over IMS; nothing with IMS off
+    #[serde(rename = "ims-voice", default, skip_serializing_if = "Option::is_none")]
+    pub ims_voice: Option<String>,
     /// Active PDU sessions (list of PSIs)
     #[serde(rename = "pdu-sessions")]
     pub pdu_sessions: Vec<u8>,
     /// The QoS flows of the active PDU sessions
     #[serde(rename = "qos-flows", default, skip_serializing_if = "Vec::is_empty")]
     pub qos_flows: Vec<QosFlowInfo>,
+    /// The P-CSCF of each active session that the UE asked for it with
+    #[serde(rename = "p-cscf", default, skip_serializing_if = "Vec::is_empty")]
+    pub pcscf: Vec<PcscfInfo>,
+}
+
+/// The P-CSCF of a PDU session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcscfInfo {
+    /// PDU session identity
+    pub psi: u8,
+    /// In the order of the network, none if it sent none
+    pub addresses: Vec<std::net::IpAddr>,
 }
 
 /// A QoS flow of a PDU session as the network described it (TS 24.501 §9.11.4.12).
@@ -100,8 +115,10 @@ impl Default for UeStatusInfo {
             mm_sub_state: MmSubState::default().to_string(),
             cm_state: CmState::Idle.to_string(),
             sms: None,
+            ims_voice: None,
             pdu_sessions: Vec::new(),
             qos_flows: Vec::new(),
+            pcscf: Vec::new(),
         }
     }
 }
@@ -137,6 +154,16 @@ impl UeStatusInfo {
         self.sms = Some(if allowed { "allowed" } else { "not allowed" }.to_string());
     }
 
+    /// Updates whether the network supports voice over IMS.
+    pub fn set_ims_voice(&mut self, supported: bool) {
+        let text = if supported {
+            "supported"
+        } else {
+            "not supported"
+        };
+        self.ims_voice = Some(text.to_string());
+    }
+
     /// Applies a status update to the status info.
     ///
     /// # Arguments
@@ -155,6 +182,7 @@ impl UeStatusInfo {
                 let psi_u8 = *psi as u8;
                 self.pdu_sessions.retain(|&p| p != psi_u8);
                 self.qos_flows.retain(|f| f.psi != psi_u8);
+                self.pcscf.retain(|p| p.psi != psi_u8);
             }
             // The status view lists sessions, not their QoS; the App task's
             // CLI handler keeps the Session-AMBR (#454).
@@ -168,6 +196,13 @@ impl UeStatusInfo {
             // Kept by the App task's CLI handler for `warnings`.
             UeStatusUpdate::WarningReceived(_) => {}
             UeStatusUpdate::SmsChanged { allowed } => self.set_sms(*allowed),
+            UeStatusUpdate::ImsVoiceChanged { supported } => self.set_ims_voice(*supported),
+            UeStatusUpdate::PcscfAddresses { psi, addresses } => {
+                let psi = *psi as u8;
+                self.pcscf.retain(|p| p.psi != psi);
+                let addresses = addresses.clone();
+                self.pcscf.push(PcscfInfo { psi, addresses });
+            }
             UeStatusUpdate::CmStateChanged { cm_state } => {
                 self.cm_state = cm_state.to_string();
             }

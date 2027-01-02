@@ -32,6 +32,7 @@ pub struct MmStatePublisher {
     /// CLI `status` reported CM-IDLE forever).
     last_cm: Option<crate::nas::mm::CmState>,
     last_sms: Option<bool>,
+    last_ims_voice: Option<bool>,
 }
 
 impl MmStatePublisher {
@@ -61,6 +62,13 @@ impl MmStatePublisher {
     pub fn poll_sms(&mut self, allowed: bool) -> Option<UeStatusUpdate> {
         let changed = self.last_sms.replace(allowed) != Some(allowed);
         changed.then_some(UeStatusUpdate::SmsChanged { allowed })
+    }
+
+    /// Returns a [`UeStatusUpdate::ImsVoiceChanged`] when `supported` differs from what was last
+    /// published, and records it.
+    pub fn poll_ims_voice(&mut self, supported: bool) -> Option<UeStatusUpdate> {
+        let changed = self.last_ims_voice.replace(supported) != Some(supported);
+        changed.then_some(UeStatusUpdate::ImsVoiceChanged { supported })
     }
 
     /// Returns a [`UeStatusUpdate::CmStateChanged`] when the CM state in
@@ -190,6 +198,12 @@ impl AppTask {
                 self.cli_handler.on_warning_received(message);
             }
             UeStatusUpdate::SmsChanged { allowed } => self.cli_handler.set_sms(allowed),
+            UeStatusUpdate::ImsVoiceChanged { supported } => {
+                self.cli_handler.set_ims_voice(supported);
+            }
+            UeStatusUpdate::PcscfAddresses { psi, addresses } => {
+                self.cli_handler.on_pcscf_addresses(psi as u8, addresses);
+            }
             UeStatusUpdate::CmStateChanged { cm_state } => {
                 info!("CM state changed to: {}", cm_state);
                 self.cli_handler.set_cm_state(cm_state);
@@ -1256,6 +1270,57 @@ mod tests {
             let out = status(&mut task);
             assert!(out.lines().any(|l| l == line), "{out}");
         }
+    }
+
+    /// nextgcore#3866: `status` has whether the network supports voice and the P-CSCF of each
+    /// session, until the session is released.
+    #[tokio::test]
+    async fn status_reports_voice_and_the_pcscf_3866() {
+        let mut task = AppTask::new_without_cli(create_task_base());
+        let mut publisher = MmStatePublisher::new();
+        let status = |task: &mut AppTask| {
+            let command = UeCliCommand {
+                command: UeCliCommandType::Status,
+                response_addr: None,
+            };
+            let states = (task.rm_state, task.mm_state, task.mm_sub_state);
+            let handler = &mut task.cli_handler;
+            let (result, _) = handler.handle_command(&command, states.0, states.1, states.2);
+            result.message
+        };
+        let before = status(&mut task);
+        assert!(!before.contains("ims") && !before.contains("p-cscf"));
+        for (supported, line) in [
+            (false, "ims-voice: not supported"),
+            (true, "ims-voice: supported"),
+        ] {
+            let update = publisher.poll_ims_voice(supported).expect("a change");
+            assert!(publisher.poll_ims_voice(supported).is_none());
+            task.handle_message(AppMessage::StatusUpdate(update)).await;
+            let out = status(&mut task);
+            assert!(out.lines().any(|l| l == line), "{out}");
+        }
+
+        let addresses = ["10.45.0.1", "2001:db8::5"].map(|a| a.parse().expect("an address"));
+        for (psi, addresses) in [(2, addresses.to_vec()), (1, Vec::new())] {
+            for update in [
+                UeStatusUpdate::SessionEstablishment { psi },
+                UeStatusUpdate::PcscfAddresses { psi, addresses },
+            ] {
+                task.handle_message(AppMessage::StatusUpdate(update)).await;
+            }
+        }
+        let list = "p-cscf:\n- psi: 1\n  addresses: []\n- psi: 2\n  addresses:\n  - 10.45.0.1\n  \
+                    - 2001:db8::5\n";
+        let out = status(&mut task);
+        assert!(out.ends_with(list), "{out}");
+        let release = UeStatusUpdate::SessionRelease { psi: 2 };
+        task.handle_message(AppMessage::StatusUpdate(release)).await;
+        let out = status(&mut task);
+        assert!(
+            out.ends_with("p-cscf:\n- psi: 1\n  addresses: []\n"),
+            "{out}"
+        );
     }
 
     /// Issue #266: `deregister` reached the App task, which still believed the

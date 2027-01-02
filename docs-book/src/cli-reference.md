@@ -173,7 +173,7 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | Command | Description |
 |---------|-------------|
 | `info` | UE information (SUPI, sessions, pending procedures) as YAML |
-| `status` | RM, CM and MM state and the PDU sessions, as YAML. With SMS on also `sms: allowed` or `sms: not allowed` |
+| `status` | RM, CM and MM state and the PDU sessions, as YAML. With SMS on also `sms: allowed` or `sms: not allowed`. With IMS on also `ims-voice: supported` or `ims-voice: not supported`, as the last REGISTRATION ACCEPT says, and `p-cscf`: for each IP session its `psi` and the `addresses` from the network, `[]` if it sent none. Of each IP version the first three are kept |
 | `ps-list` | Same as `status` |
 | `timers` | Running NAS session-management timers |
 | `warnings` | The last 50 public warning messages (ETWS and CMAS) received, as YAML: `kind`, `message-identifier`, `serial-number`, and the `text` |
