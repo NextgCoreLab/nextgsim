@@ -176,6 +176,8 @@ fn print_help(node_name: &str) {
         println!("  Short messages (UEs with sms.enabled):");
         println!("    sms-send --to <number> [--report] [--force] --text <text>");
         println!("    sms-list, sms-clear");
+        println!("  Voice over IMS (UEs with ims.enabled):");
+        println!("    usim-auth <RAND> <AUTN>         - The answer of the USIM to a challenge of the IMS");
         println!("  6G Features:");
         println!("    nwdaf-query <analytics-id>     - Query NWDAF analytics");
         println!("    she-offload job [count=<n>] [interval-ms=<ms>] - Run D443A edge jobs via the EES (demo-d443a-edge-budget builds)");

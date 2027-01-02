@@ -416,7 +416,23 @@ impl AppTask {
 
         // `sms-...` is answered by the NAS task, which has the messages.
         if let Some(command) = crate::nas::sms::command::Command::parse(&cmd.command) {
-            self.forward_sms_command(command, cmd.client_addr).await;
+            let client_addr = cmd.client_addr;
+            let message = command.map(|command| NasMessage::Sms {
+                command,
+                client_addr,
+            });
+            self.forward_to_nas(message, client_addr).await;
+            return;
+        }
+
+        // `usim-auth` too: it has the USIM.
+        if let Some(challenge) = crate::nas::mm::UsimChallenge::parse(&cmd.command) {
+            let client_addr = cmd.client_addr;
+            let message = challenge.map(|challenge| NasMessage::UsimAuth {
+                challenge,
+                client_addr,
+            });
+            self.forward_to_nas(message, client_addr).await;
             return;
         }
 
@@ -441,23 +457,17 @@ impl AppTask {
         self.handle_cli_command(ue_cmd).await;
     }
 
-    /// Gives a command for short messages to the NAS task, or answers that it is wrong.
-    async fn forward_sms_command(
+    /// Gives a command to the NAS task, or answers that it is wrong.
+    async fn forward_to_nas(
         &self,
-        command: Result<crate::nas::sms::command::Command, String>,
+        message: Result<NasMessage, String>,
         client_addr: std::net::SocketAddr,
     ) {
-        let error = match command {
-            Ok(command) => {
-                let message = NasMessage::Sms {
-                    command,
-                    client_addr,
-                };
-                match self.task_base.nas_tx.send(message).await {
-                    Ok(()) => return,
-                    Err(_) => "the NAS task has ended".to_string(),
-                }
-            }
+        let error = match message {
+            Ok(message) => match self.task_base.nas_tx.send(message).await {
+                Ok(()) => return,
+                Err(_) => "the NAS task has ended".to_string(),
+            },
             Err(error) => error,
         };
         self.answer_cli(CliAnswer {

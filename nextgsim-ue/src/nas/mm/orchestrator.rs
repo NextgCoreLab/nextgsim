@@ -5200,28 +5200,17 @@ impl MmOrchestrator {
         }
 
         let m = Milenage::new(&self.identity.k, &self.identity.opc);
-        let ak = m.f5(rand);
-
         // AUTN = (SQN xor AK) || AMF || MAC
         let mut sqn_xor_ak = [0u8; 6];
         sqn_xor_ak.copy_from_slice(&autn[0..6]);
-        let mut amf_autn = [0u8; 2];
-        amf_autn.copy_from_slice(&autn[6..8]);
-        let mac_autn = &autn[8..16];
-
-        let mut sqn = [0u8; 6];
-        for i in 0..6 {
-            sqn[i] = sqn_xor_ak[i] ^ ak[i];
-        }
 
         // 1) MAC check (TS 24.501 5.4.1.3.6 c: cause #20)
-        let expected_mac = m.f1(rand, &sqn, &amf_autn);
-        if expected_mac != mac_autn {
+        let Some((sqn, amf_autn)) = usim::open_autn(&m, rand, autn) else {
             // Neither MAC is logged: the expected one makes a valid AUTN of a
             // forged one.
             warn!("AUTN MAC failure");
             return self.send_authentication_failure(MmCause::MacFailure, None);
-        }
+        };
         // Log the success case too. This is where the UE decides the network
         // proved knowledge of K (TS 33.501 §6.1.3.2), so it is as diagnostic as
         // the failure branch above -- and previously only failures were visible,
@@ -5384,19 +5373,10 @@ impl MmOrchestrator {
         let autn = &autn_v;
 
         let m = Milenage::new(&self.identity.k, &self.identity.opc);
-        let ak = m.f5(&rand);
-        let mut sqn = [0u8; 6];
-        for i in 0..6 {
-            sqn[i] = autn[i] ^ ak[i];
-        }
-        let mut amf_autn = [0u8; 2];
-        amf_autn.copy_from_slice(&autn[6..8]);
-        let mac_autn = &autn[8..16];
-
-        if m.f1(&rand, &sqn, &amf_autn) != mac_autn {
+        let Some((sqn, _)) = usim::open_autn(&m, &rand, autn) else {
             warn!("EAP-AKA' AUTN MAC failure");
             return self.eap_challenge_failed(reject());
-        }
+        };
 
         if !self.sqn_in_range(&sqn) {
             warn!("EAP-AKA' SQN out of range: synch failure");
@@ -9580,6 +9560,8 @@ mod slice_groups;
 mod slicing_change;
 mod sms;
 mod snpn;
+mod usim;
+pub use usim::{UsimAnswer, UsimChallenge};
 
 pub use handover::HandoverKeys;
 
@@ -10311,7 +10293,7 @@ mod tests {
     }
 
     /// Build a valid AUTN for the test credentials with the given SQN and AMF
-    fn build_autn(sqn: [u8; 6], amf: [u8; 2]) -> Vec<u8> {
+    pub(super) fn build_autn(sqn: [u8; 6], amf: [u8; 2]) -> Vec<u8> {
         let m = Milenage::new(&TEST_K, &compute_opc(&TEST_K, &TEST_OP));
         let mac = m.f1(&TEST_RAND, &sqn, &amf);
         let mut autn = Vec::with_capacity(16);
@@ -10323,7 +10305,7 @@ mod tests {
         autn
     }
 
-    fn build_auth_request_pdu(sqn: [u8; 6], amf: [u8; 2]) -> Vec<u8> {
+    pub(super) fn build_auth_request_pdu(sqn: [u8; 6], amf: [u8; 2]) -> Vec<u8> {
         let req = AuthenticationRequest::for_5g_aka(
             NasKeySetIdentifier::new(nextgsim_nas::security::SecurityContextType::Native, 0),
             Abba::new(vec![0x00, 0x00]),

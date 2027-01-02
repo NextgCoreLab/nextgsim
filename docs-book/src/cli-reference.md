@@ -188,6 +188,23 @@ until the UE is RM-DEREGISTERED (exit 0), the 5G counterpart of `lte-ue-detach`.
 | `sms-send --to <number> [--report] [--force] --text <text>` | Send a [short message](#short-messages) |
 | `sms-list` | The short messages sent and received |
 | `sms-clear` | Delete the received ones. If one was refused for want of memory, the network is told that there is some again |
+| `usim-auth <RAND> <AUTN>` | The [answer of the USIM](#challenges-for-the-usim) to a challenge of the IMS |
+
+#### Challenges for the USIM
+
+`usim-auth <RAND> <AUTN>`, with 32 hex digits each, is for a SIP client that registers in the IMS
+and has no key of its own (TS 33.203 §6.1). It needs `ims.enabled: true` in the
+[UE configuration](configuration.md). The answer is one line of JSON, with the octets in hex:
+
+- `{"result":"success","res":"...","ck":"...","ik":"..."}`
+- `{"result":"synchronisation-failure","auts":"..."}`: the sequence number is too old, or too far
+  ahead. The home network finds the one of the USIM in the AUTS.
+- `{"result":"mac-failure"}`: the challenge is not from the home network.
+
+The USIM has one sequence number for the registration in 5GS and for the IMS, and keeps it in the
+state file. So each challenge is good once, and a client has to keep the answer as long as it uses
+the challenge. Whoever can use nr-cli gets RES and keys: this is for a laboratory. They are in the
+answer alone, never in the log.
 
 #### Short messages
 

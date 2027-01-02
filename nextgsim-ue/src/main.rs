@@ -1331,6 +1331,17 @@ impl UeApp {
                             )
                             .await;
                         }
+                        NasMessage::UsimAuth {
+                            challenge,
+                            client_addr,
+                        } => {
+                            let answer = orch.usim_authenticate(&challenge);
+                            let answer = nextgsim_ue::tasks::CliAnswer {
+                                client_addr,
+                                result: answer.map(|answer| answer.to_json()),
+                            };
+                            let _ = task_base.app_tx.send(AppMessage::CliAnswer(answer)).await;
+                        }
                         NasMessage::Sms {
                             command,
                             client_addr,
