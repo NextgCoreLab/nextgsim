@@ -3122,6 +3122,15 @@ impl SmsConfig {
     }
 }
 
+/// Voice over IMS (nextgcore #3866). Without it the UE asks for nothing of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImsConfig {
+    /// Ask for the addresses of the P-CSCF with each IP session (TS 24.008 §10.5.6.3), and show
+    /// them and whether the network supports voice
+    pub enabled: bool,
+}
+
 /// UE (User Equipment) configuration.
 ///
 /// Contains all configuration parameters for a 5G UE.
@@ -3237,6 +3246,9 @@ pub struct UeConfig {
     /// SMS over NAS. By default the UE does not ask for it.
     #[serde(default)]
     pub sms: SmsConfig,
+    /// Voice over IMS. By default the UE asks for nothing of it.
+    #[serde(default)]
+    pub ims: ImsConfig,
     /// `arfcnEUTRA` this UE puts in an LPP E-CID measurement report (issue #46,
     /// TS 37.355 `MeasuredResultsElement`), an `ARFCN-ValueEUTRA` in 0..65535.
     ///
@@ -3916,6 +3928,7 @@ impl Default for UeConfig {
             paging_default_cycle_frames: default_paging_cycle_frames(),
             power_saving: PowerSavingConfig::default(),
             sms: SmsConfig::default(),
+            ims: ImsConfig::default(),
             lpp_arfcn_eutra: 0,
             rlc_am_psis: Vec::new(),
             state_file: None,

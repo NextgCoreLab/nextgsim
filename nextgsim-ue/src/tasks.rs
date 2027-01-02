@@ -282,6 +282,19 @@ pub enum UeStatusUpdate {
         /// The UE is registered with "SMS over NAS allowed"
         allowed: bool,
     },
+    /// The addresses of the P-CSCF for a session that the UE asked for them with. For a new session
+    /// this comes after `SessionEstablishment`.
+    PcscfAddresses {
+        /// PDU session ID
+        psi: i32,
+        /// In the order of the network, none if it sent none
+        addresses: Vec<std::net::IpAddr>,
+    },
+    /// Whether the network supports voice over IMS changed. Only from a UE that has IMS on.
+    ImsVoiceChanged {
+        /// The UE is registered with "IMS voice over PS session supported over 3GPP access"
+        supported: bool,
+    },
     /// The serving cell broadcast a public warning message (TS 23.041)
     WarningReceived(crate::rrc::warning::WarningMessage),
     /// The NAS task's 5GMM state changed (TS 24.501 §5.1.3). The App task

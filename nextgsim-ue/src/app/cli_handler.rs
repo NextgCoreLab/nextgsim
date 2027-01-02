@@ -228,6 +228,10 @@ pub struct CliHandler {
     cm_state: CmState,
     /// Whether the network allows SMS; nothing with SMS off
     sms_allowed: Option<bool>,
+    /// Whether the network supports voice over IMS; nothing with IMS off
+    ims_voice: Option<bool>,
+    /// The P-CSCF of each session. Dropped with the session.
+    pcscf: std::collections::BTreeMap<u8, Vec<std::net::IpAddr>>,
     /// Where the UE is on the globe
     whereabouts: Whereabouts,
 }
@@ -250,6 +254,8 @@ impl CliHandler {
             warnings: std::collections::VecDeque::new(),
             cm_state: CmState::Idle,
             sms_allowed: None,
+            ims_voice: None,
+            pcscf: std::collections::BTreeMap::new(),
             whereabouts: Whereabouts::default(),
         }
     }
@@ -270,6 +276,16 @@ impl CliHandler {
     /// Records whether the network allows SMS, for `status`.
     pub fn set_sms(&mut self, allowed: bool) {
         self.sms_allowed = Some(allowed);
+    }
+
+    /// Records whether the network supports voice over IMS, for `status`.
+    pub fn set_ims_voice(&mut self, supported: bool) {
+        self.ims_voice = Some(supported);
+    }
+
+    /// Records the P-CSCF of a session, for `status`.
+    pub fn on_pcscf_addresses(&mut self, psi: u8, addresses: Vec<std::net::IpAddr>) {
+        self.pcscf.insert(psi, addresses);
     }
 
     /// Processes a CLI command and returns the result and any NAS action needed.
@@ -371,11 +387,21 @@ impl CliHandler {
         if let Some(allowed) = self.sms_allowed {
             status.set_sms(allowed);
         }
+        if let Some(supported) = self.ims_voice {
+            status.set_ims_voice(supported);
+        }
         // Add active sessions
         for &psi in &self.active_sessions {
             status.pdu_sessions.push(psi);
         }
         status.qos_flows = self.qos_flows.values().flatten().cloned().collect();
+        let pcscf = self.pcscf.iter();
+        status.pcscf = pcscf
+            .map(|(&psi, addresses)| super::PcscfInfo {
+                psi,
+                addresses: addresses.clone(),
+            })
+            .collect();
 
         match status.to_yaml() {
             Ok(yaml) => (CliCommandResult::ok(yaml), NasAction::None),
@@ -764,6 +790,7 @@ impl CliHandler {
         self.active_sessions.retain(|&p| p != psi);
         self.session_ambrs.remove(&psi);
         self.qos_flows.remove(&psi);
+        self.pcscf.remove(&psi);
     }
 
     /// Keeps a public warning message for `warnings`; the oldest of 50 makes

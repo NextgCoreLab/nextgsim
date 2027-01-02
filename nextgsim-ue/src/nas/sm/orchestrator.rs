@@ -411,6 +411,14 @@ pub enum SmOutput {
         /// The Ethernet frame payload MTU of the network, if it sent one
         payload_mtu: Option<u16>,
     },
+    /// The addresses of the P-CSCF for an IP session, none if the network sent none. Only from a
+    /// UE that asks for them. Comes after `SessionEstablished`.
+    PcscfAddresses {
+        /// PDU session identity
+        psi: u8,
+        /// In the order of the network
+        addresses: Vec<std::net::IpAddr>,
+    },
     /// PDU session establishment failed terminally for this attempt
     SessionEstablishmentFailed {
         /// PDU session identity
@@ -725,6 +733,8 @@ pub struct SmOrchestrator {
     held_retransmissions: std::collections::BTreeMap<u8, std::time::Instant>,
     /// The credentials for the secondary authentication, per DNN
     dn_credentials: Vec<DnCredentials>,
+    /// Ask for the addresses of the P-CSCF
+    ims: bool,
 }
 
 impl Default for SmOrchestrator {
@@ -754,12 +764,18 @@ impl SmOrchestrator {
             reestablish_released: true,
             held_retransmissions: std::collections::BTreeMap::new(),
             dn_credentials: Vec::new(),
+            ims: false,
         }
     }
 
     /// Sets the credentials for the secondary authentication by a DN-AAA server.
     pub fn set_dn_credentials(&mut self, credentials: Vec<DnCredentials>) {
         self.dn_credentials = credentials;
+    }
+
+    /// Whether the UE asks for the addresses of the P-CSCF with each IP session.
+    pub fn set_ims(&mut self, on: bool) {
+        self.ims = on;
     }
 
     /// Whether a configured PDU session the network released by
@@ -1363,9 +1379,7 @@ impl SmOrchestrator {
         req.ssc_mode = Some(IeSelectedSscMode::new(params.ssc_mode));
         // 5GSM capability: no reflective QoS / multi-homed IPv6 support
         req.sm_capability = Some(vec![0x00]);
-        if params.session_type == PduSessionTypeValue::Ethernet {
-            req.extended_protocol_config_options = Some(super::pco::ethernet_mtu_request());
-        }
+        req.extended_protocol_config_options = super::pco::request(params.session_type, self.ims);
         // TS 24.501 §6.4.1.2: only a non-emergency session has it
         if !params.emergency {
             req.sm_pdu_dn_request_container =
@@ -2291,10 +2305,14 @@ impl SmOrchestrator {
                 s_nssai,
             },
         ];
+        let options = acc.extended_protocol_config_options.as_deref();
         if session_type == PduSessionTypeValue::Ethernet {
-            let options = acc.extended_protocol_config_options.as_deref();
             let payload_mtu = options.and_then(super::pco::ethernet_payload_mtu);
             outs.push(SmOutput::EthernetSession { psi, payload_mtu });
+        }
+        if self.ims && is_ip(session_type) {
+            let addresses = options.map(super::pco::pcscf_addresses).unwrap_or_default();
+            outs.push(SmOutput::PcscfAddresses { psi, addresses });
         }
         if let Some(deletions) = deletions {
             outs.extend(self.send_modification_request(psi, Some(&deletions)));
@@ -3073,6 +3091,7 @@ mod tests {
     mod allowed_types;
     mod collisions_and_backoff;
     mod ethernet;
+    mod pcscf;
     mod qos_messages;
     mod secondary_auth;
 

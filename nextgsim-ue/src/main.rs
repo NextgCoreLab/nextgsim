@@ -451,6 +451,7 @@ impl UeApp {
         // format (TS 24.501 Table 8.3.2.1.1); there is no legacy compat path.
         let mut sm_orch = SmOrchestrator::new();
         sm_orch.set_dn_credentials(dn_credentials);
+        sm_orch.set_ims(task_base.config.ims.enabled);
         // URSP evaluation (TS 24.526 §5.2, #47): install the configured rules and
         // the switch. Inert unless `ursp_evaluation` is set, in which case a
         // matching rule's route selection descriptor overrides the static session
@@ -637,6 +638,14 @@ impl UeApp {
             }
             if orch.sms().is_some() {
                 if let Some(update) = mm_state_publisher.poll_sms(orch.sms_allowed()) {
+                    let _ = task_base
+                        .app_tx
+                        .send(AppMessage::StatusUpdate(update))
+                        .await;
+                }
+            }
+            if let Some(supported) = orch.ims_voice() {
+                if let Some(update) = mm_state_publisher.poll_ims_voice(supported) {
                     let _ = task_base
                         .app_tx
                         .send(AppMessage::StatusUpdate(update))
@@ -1954,6 +1963,15 @@ async fn process_sm_outputs(
                     .send(TunMessage::CreateTap { psi, payload_mtu })
                     .await;
             }
+            SmOutput::PcscfAddresses { psi, addresses } => {
+                info!("PDU session {psi}: {} P-CSCF address(es)", addresses.len());
+                let psi = i32::from(psi);
+                let update = UeStatusUpdate::PcscfAddresses { psi, addresses };
+                let _ = task_base
+                    .app_tx
+                    .send(AppMessage::StatusUpdate(update))
+                    .await;
+            }
             SmOutput::SessionEstablishmentFailed { psi, cause } => {
                 warn!(
                     "PDU session {psi} establishment failed: {:?} (#{})",
@@ -3251,6 +3269,35 @@ mod tests {
             }
             assert_eq!(sent, expected, "{enabled} {ies:02x?}");
         }
+    }
+
+    /// nextgcore#3866: the P-CSCF of a session goes to the App task, for `status`.
+    #[tokio::test]
+    async fn the_pcscf_reaches_the_app_task_3866() {
+        use nextgsim_ue::nas::mm::{MmOrchestrator, MmUeIdentity};
+        use nextgsim_ue::nas::sm::SmOutput;
+        use nextgsim_ue::TaskManager;
+
+        let config = UeConfig::default();
+        let (task_manager, mut app_rx, _nas_rx, _rrc_rx, _rls_rx) =
+            TaskManager::new(config.clone(), 16);
+        let mut orch = MmOrchestrator::new(MmUeIdentity::from_config(&config));
+        let (tun_tx, _tun_rx) = tokio::sync::mpsc::channel(4);
+        let given = vec![Ipv4Addr::new(10, 45, 0, 1).into()];
+        let output = SmOutput::PcscfAddresses {
+            psi: 2,
+            addresses: given.clone(),
+        };
+        let base = task_manager.task_base();
+        process_sm_outputs(vec![output], &mut orch, &base, &tun_tx, &mut 0).await;
+        let Ok(TaskMessage::Message(AppMessage::StatusUpdate(UeStatusUpdate::PcscfAddresses {
+            psi: 2,
+            addresses,
+        }))) = app_rx.try_recv()
+        else {
+            panic!("no P-CSCF for the App task");
+        };
+        assert_eq!(addresses, given);
     }
 
     /// #1024: an Ethernet session gets a TAP interface with the MTU of the network, and no
