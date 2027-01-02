@@ -17,21 +17,38 @@ const PCSCF_IPV6_ADDRESS: u16 = 0x0001;
 /// P-CSCF IPv4 Address Request from the UE, P-CSCF IPv4 Address from the network.
 const PCSCF_IPV4_ADDRESS: u16 = 0x000C;
 
+/// IM CN Subsystem Signaling Flag: the session is for SIP signalling (TS 24.229 §U.2.2.1).
+const IM_CN_SIGNALLING_FLAG: u16 = 0x0002;
+
+/// What an IP session has to do with the IMS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ims {
+    /// The UE has IMS off.
+    Off,
+    /// The UE has IMS on. The session asks for the P-CSCF.
+    On,
+    /// The session is also the one for the SIP signalling.
+    Signalling,
+}
+
 /// How many addresses of each IP version the UE keeps: it may ignore all but the first three.
 const MAX_PCSCF_ADDRESSES: usize = 3;
 
 /// The options of a request for a session of `session_type`, if it has any: the Ethernet frame
-/// payload MTU and, with `ims`, the P-CSCF addresses of the IP versions of the session.
-pub(super) fn request(session_type: PduSessionTypeValue, ims: bool) -> Option<Vec<u8>> {
+/// payload MTU, or with IMS on the P-CSCF addresses of the IP versions of the session.
+pub(super) fn request(session_type: PduSessionTypeValue, ims: Ims) -> Option<Vec<u8>> {
     let containers: &[u16] = match session_type {
         PduSessionTypeValue::Ethernet => &[ETHERNET_FRAME_PAYLOAD_MTU],
-        PduSessionTypeValue::Ipv4 if ims => &[PCSCF_IPV4_ADDRESS],
-        PduSessionTypeValue::Ipv6 if ims => &[PCSCF_IPV6_ADDRESS],
-        PduSessionTypeValue::Ipv4v6 if ims => &[PCSCF_IPV6_ADDRESS, PCSCF_IPV4_ADDRESS],
-        _ => return None,
+        _ if ims == Ims::Off => return None,
+        PduSessionTypeValue::Ipv4 => &[PCSCF_IPV4_ADDRESS],
+        PduSessionTypeValue::Ipv6 => &[PCSCF_IPV6_ADDRESS],
+        PduSessionTypeValue::Ipv4v6 => &[PCSCF_IPV6_ADDRESS, PCSCF_IPV4_ADDRESS],
+        PduSessionTypeValue::Unstructured => return None,
     };
+    let is_ip = session_type != PduSessionTypeValue::Ethernet;
+    let flag = (is_ip && ims == Ims::Signalling).then_some(&IM_CN_SIGNALLING_FLAG);
     let mut options = vec![CONFIGURATION_PROTOCOL];
-    for id in containers {
+    for id in flag.into_iter().chain(containers) {
         options.extend(id.to_be_bytes());
         options.push(0);
     }
@@ -164,9 +181,16 @@ mod tests {
                 Some(&[0x80, 0x00, 0x20, 0]),
             ),
         ] {
-            let options = [false, true].map(|ims| request(session_type, ims));
+            let options = [Ims::Off, Ims::On].map(|ims| request(session_type, ims));
             let options = options.each_ref().map(Option::as_deref);
             assert_eq!(options, [without, with], "{session_type:?}");
+
+            let signalling = request(session_type, Ims::Signalling);
+            let expected = match session_type {
+                Ethernet | Unstructured => with.map(<[u8]>::to_vec),
+                _ => with.map(|with| [&[0x80, 0x00, 0x02, 0], &with[1..]].concat()),
+            };
+            assert_eq!(signalling, expected, "{session_type:?}");
         }
     }
 

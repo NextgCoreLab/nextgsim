@@ -534,6 +534,14 @@ pub enum NasMessage {
         /// Where the answer goes to
         client_addr: std::net::SocketAddr,
     },
+    /// A challenge for the USIM from the CLI (from the App task), answered with
+    /// [`AppMessage::CliAnswer`]
+    UsimAuth {
+        /// The challenge
+        challenge: crate::nas::mm::UsimChallenge,
+        /// Where the answer goes to
+        client_addr: std::net::SocketAddr,
+    },
     /// NAS notify (from RRC)
     NasNotify,
     /// Downlink NAS delivery (from RRC)

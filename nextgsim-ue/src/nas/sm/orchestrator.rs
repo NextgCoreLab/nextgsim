@@ -773,6 +773,19 @@ impl SmOrchestrator {
         self.dn_credentials = credentials;
     }
 
+    /// What the session of `params` has to do with the IMS. The one with the DNN `ims` is for the
+    /// SIP signalling, and so is an emergency session (TS 24.229 §U.2.2.1, §U.2.2.6).
+    fn ims_of(&self, params: &SmSessionParams) -> super::pco::Ims {
+        let dnn = params.dnn.as_deref().unwrap_or_default();
+        if !self.ims {
+            super::pco::Ims::Off
+        } else if params.emergency || dnn.eq_ignore_ascii_case("ims") {
+            super::pco::Ims::Signalling
+        } else {
+            super::pco::Ims::On
+        }
+    }
+
     /// Whether the UE asks for the addresses of the P-CSCF with each IP session.
     pub fn set_ims(&mut self, on: bool) {
         self.ims = on;
@@ -1379,7 +1392,8 @@ impl SmOrchestrator {
         req.ssc_mode = Some(IeSelectedSscMode::new(params.ssc_mode));
         // 5GSM capability: no reflective QoS / multi-homed IPv6 support
         req.sm_capability = Some(vec![0x00]);
-        req.extended_protocol_config_options = super::pco::request(params.session_type, self.ims);
+        req.extended_protocol_config_options =
+            super::pco::request(params.session_type, self.ims_of(&params));
         // TS 24.501 §6.4.1.2: only a non-emergency session has it
         if !params.emergency {
             req.sm_pdu_dn_request_container =

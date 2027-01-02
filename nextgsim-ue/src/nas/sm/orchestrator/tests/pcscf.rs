@@ -96,3 +96,34 @@ fn the_addresses_come_with_the_accept() {
         assert_eq!(found, expected, "{ims} {session_type:?} {options:?}");
     }
 }
+
+/// TS 24.229 §U.2.2.1: the session for the SIP signalling has the flag, and so has
+/// an emergency session (§U.2.2.6).
+#[test]
+fn the_session_for_the_signalling_has_the_flag() {
+    let plain = [0x7B, 0, 4, 0x80, 0x00, 0x0C, 0];
+    let flagged = [0x7B, 0, 7, 0x80, 0x00, 0x02, 0, 0x00, 0x0C, 0];
+    for (ims, dnn, emergency, options) in [
+        (true, Some("ims"), false, &flagged[..]),
+        (true, Some("IMS"), false, &flagged),
+        (true, Some("internet"), false, &plain),
+        (true, Some("ims2"), false, &plain),
+        (true, None, false, &plain),
+        (true, None, true, &flagged),
+        (false, Some("ims"), false, &[]),
+        (false, None, true, &[]),
+    ] {
+        let request = |ims| {
+            let mut orch = new_orch();
+            orch.set_ims(ims);
+            let outs = orch.start_establishment(SmSessionParams {
+                dnn: dnn.map(String::from),
+                emergency,
+                ..test_params()
+            });
+            unwrap_ul(first_sent_pdu(&outs)).1
+        };
+        let expected = [&request(false), options].concat();
+        assert_eq!(request(ims), expected, "{ims} {dnn:?} {emergency}");
+    }
+}
